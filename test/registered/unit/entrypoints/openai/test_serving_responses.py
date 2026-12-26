@@ -1289,6 +1289,122 @@ class OutputItemsTestCase(CustomTestCase):
             ],
         )
 
+    def test_muse_buffered_output_keeps_message_order(self):
+        serving = self.serving
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        call = (
+            " to=get_weather<|message|><atem:function_calls>"
+            '<atem:invoke name="get_weather"></atem:invoke></atem:function_calls>'
+        )
+        update = " to=commentary<|message|>Checking."
+        thought = " to=self<|message|>Next city"
+        answer = " to=user<|message|>Done."
+        for messages, expected in (
+            (
+                [call, update, thought, call],
+                ["function_call", "commentary", "reasoning", "function_call"],
+            ),
+            ([update, answer], ["commentary", "final_answer"]),
+            (
+                [call, thought, " to=get_weather<|message|><atem"],
+                ["function_call", "reasoning"],
+            ),
+            (
+                [call, thought, call, " to=get_weather<|message|><atem"],
+                ["function_call", "reasoning", "function_call"],
+            ),
+        ):
+            with self.subTest(expected=expected):
+                items = serving._make_response_output_items(
+                    self._function_tool_request(),
+                    "<|eom|><|start|>assistant".join(messages),
+                    serving.tokenizer_manager.tokenizer,
+                    require_reasoning=True,
+                )
+                self.assertEqual(
+                    [
+                        item.phase if item.type == "message" else item.type
+                        for item in items
+                    ],
+                    expected,
+                )
+
+    def test_muse_items_without_a_tool_parser(self):
+        serving = self.serving
+        serving.reasoning_parser, serving.tool_call_parser = "muse", None
+        logprobs = [Mock()]
+        items = serving._make_response_output_items(
+            self._function_tool_request(),
+            " to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=user<|message|>Done.<|eot|>",
+            serving.tokenizer_manager.tokenizer,
+            output_logprobs=logprobs,
+            require_reasoning=True,
+        )
+        # The logprobs cover the whole turn, so only one item carries them.
+        self.assertEqual(
+            [(i.phase, i.content[0].text, i.content[0].logprobs) for i in items],
+            [("commentary", "Checking.", None), ("final_answer", "Done.", logprobs)],
+        )
+
+    def test_only_muse_templates_get_a_recipient_for_an_update(self):
+        serving = self.serving
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "openai"
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.apply_chat_template.return_value = [4, 5, 6]
+        history = [
+            {"role": "assistant", "phase": "commentary", "content": "Checking."},
+            {"role": "user", "content": "Next"},
+        ]
+        for reasoning, tools, expected in (
+            (None, "qwen3_coder", None),
+            ("muse", None, "commentary"),
+            (None, "muse", "commentary"),
+        ):
+            with self.subTest(reasoning=reasoning, tools=tools):
+                serving.reasoning_parser, serving.tool_call_parser = reasoning, tools
+                request = ResponsesRequest(model="x", input=history, store=False)
+                asyncio.run(serving._make_request(request, None, tokenizer))
+                rendered = tokenizer.apply_chat_template.call_args.args[0]
+                self.assertEqual(rendered[0].get("recipient"), expected)
+
+    def test_muse_update_is_replayed_as_commentary(self):
+        """The template reads recipient, so an update must not go back as an answer."""
+        serving = self.serving
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        serving.template_manager.chat_template_name = None
+        serving.template_manager.jinja_template_content_format = "openai"
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.apply_chat_template.return_value = [4, 5, 6]
+        update = " to=commentary<|message|>Checking."
+        thought = " to=self<|message|>Next city"
+        call = (
+            " to=get_weather<|message|><atem:function_calls>"
+            '<atem:invoke name="get_weather"></atem:invoke></atem:function_calls>'
+        )
+        for messages, expected in (
+            ([update, " to=user<|message|>Done."], ["commentary", None]),
+            ([update, thought, call], ["commentary", None]),
+        ):
+            with self.subTest(messages=messages):
+                items = serving._make_response_output_items(
+                    self._function_tool_request(),
+                    "<|eom|><|start|>assistant".join(messages),
+                    tokenizer,
+                    require_reasoning=True,
+                )
+                history = [{"role": "user", "content": "hi"}]
+                history += [item.model_dump() for item in items]
+                history.append({"role": "user", "content": "Next"})
+                request = ResponsesRequest(model="x", input=history, store=False)
+                asyncio.run(serving._make_request(request, None, tokenizer))
+                rendered = tokenizer.apply_chat_template.call_args.args[0]
+                self.assertEqual(
+                    [m.get("recipient") for m in rendered if m["role"] == "assistant"],
+                    expected,
+                )
+
     def test_k2_output_parser_reuses_effective_template_effort(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,
