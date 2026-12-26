@@ -67,6 +67,8 @@ source .aisbench_venv/bin/activate
 
 git clone https://github.com/AISBench/benchmark.git
 cd benchmark/
+# Pin to the AISBench release matching the examples in this guide (recorded 2026-05-14).
+git checkout v3.1-20260508-master
 pip3 install -e ./ --use-pep517
 
 pip3 install -r requirements/api.txt
@@ -75,7 +77,7 @@ pip3 install -r requirements/extra.txt
 
 Run `ais_bench -h` to verify.
 
-<Note>AISBench requires Python 3.10-3.12. After installation, all AISBench commands must be run from the `benchmark/` directory (the cloned repo root). Set `stream=True` and `ignore_eos=True` in the model config for accurate results.</Note>
+<Note>AISBench requires Python 3.10-3.12. The installation above is pinned to `v3.1-20260508-master` so the commands and example output match this guide. After installation, all AISBench commands must be run from the `benchmark/` directory (the cloned repo root). Set `stream=True` and `ignore_eos=True` in the model config for accurate results.</Note>
 
   </Tab>
 </Tabs>
@@ -162,7 +164,7 @@ Percentile results:
 
 ### 2.2 Using AISBench
 
-<Note>Prerequisites: [AISBench installed](#1-2-install-benchmarking-tools) and its virtual environment activated (`source .aisbench_venv/bin/activate`). All commands must be run from the `benchmark/` directory. SGLang server running at `http://127.0.0.1:30000`. Set `stream=True` and `ignore_eos=True` in the model config for accurate results.</Note>
+<Note>Prerequisites: [AISBench installed](#1-2-install-benchmarking-tools) and its virtual environment activated (`source .aisbench_venv/bin/activate`). Run the commands below from the `benchmark/` directory (the cloned repository root). SGLang server running at `http://127.0.0.1:30000`. Set `stream=True` and `ignore_eos=True` in the model config for accurate results.</Note>
 
 Two files need to be configured for performance testing.
 
@@ -178,7 +180,7 @@ models = [
         attr="service",
         type=VLLMCustomAPIChat,
         abbr="vllm-api-stream-chat",
-        path="Qwen/Qwen2.5-7B-Instruct",
+        path="/path/to/Qwen2.5-7B-Instruct",
         model="Qwen/Qwen2.5-7B-Instruct",
         stream=True,
         request_rate=0,
@@ -200,32 +202,40 @@ models = [
 ]
 ```
 
-<Tip>If the model has already been downloaded, point `path` to the local model path instead of the model id.</Tip>
+<Tip>`path` is required for `-m perf`: the perf summarizer loads the tokenizer from it to count tokens, so it must be an
+existing local directory containing the tokenizer files (for example, the same directory passed to
+`sglang serve --model-path`). A Hugging Face repo id is rejected.</Tip>
 
-Second, configure random prompt lengths in `ais_bench/datasets/synthetic/synthetic_config.py`:
+Second, edit the `synthetic_config` dictionary in `ais_bench/benchmark/configs/datasets/synthetic/synthetic_gen_string.py`. This
+is the config file used by `--datasets synthetic_gen_string`. Keep the rest of the file, including `synthetic_datasets`,
+unchanged. In `string` mode, `Input` is the number of space-separated `A`s placed in the prompt (roughly that
+many prompt tokens after tokenization), and `Output` becomes the request's `max_out_len`/`max_tokens`;
+neither is the full prompt or output character length.
 
-```python synthetic_config.py
+```python synthetic_gen_string.py
 # more details: https://ais-bench-benchmark.readthedocs.io/en/latest/advanced_tutorials/synthetic_dataset.html
 synthetic_config = {
-    "Type":"tokenid",
-    "RequestCount": 10,
+    "Type": "string",
+    "RequestCount": 32,
     "TrustRemoteCode": False,
-    "StringConfig" : {
-        "Input" : {
+    "StringConfig": {
+        "Input": {
             "Method": "uniform",
             "Params": {"MinValue": 1, "MaxValue": 200}
         },
-        "Output" : {
+        "Output": {
             "Method": "gaussian",
             "Params": {"Mean": 100, "Var": 200, "MinValue": 1, "MaxValue": 100}
         }
-    },
-    "TokenIdConfig" : {
-        "RequestSize": 10,
-        "PrefixLen": 0
     }
 }
 ```
+
+<Tip>Keep `RequestCount` at least equal to `batch_size` in `vllm_api_stream_chat.py` (`32` above). For steady-state
+measurements, use several times that value. With `request_rate=0`, requests are dispatched in one burst, so a small
+count cannot sustain the configured `batch_size` concurrency (and never reaches it if `RequestCount < batch_size`).</Tip>
+
+<Note>The shared `ais_bench/datasets/synthetic/synthetic_config.py` is only used by `--datasets synthetic_gen`.</Note>
 
 Run with a synthetic dataset:
 
@@ -233,7 +243,9 @@ Run with a synthetic dataset:
 ais_bench --models vllm_api_stream_chat --datasets synthetic_gen_string -m perf
 ```
 
-Example output (for illustration only — actual results depend on your hardware and configuration):
+Example output (for illustration only; recorded with a 10-request run, so `N` and `Total Requests` differ from the
+`RequestCount: 32` above, and `Max Concurrency` reports the configured `batch_size` rather than the observed peak —
+actual results depend on your hardware and configuration):
 
 ```text
 ╒══════════════════════════╤═════════╤═════════════════╤═════════════════╤═════════════════╤═════════════════╤═════════════════╤═════════════════╤═════════════════╤═════╕
@@ -500,7 +512,7 @@ evalscope perf \
 
 ### 3.2 Using AISBench
 
-<Note>Prerequisites: [AISBench installed](#1-2-install-benchmarking-tools) and its virtual environment activated (`source .aisbench_venv/bin/activate`). All commands run from the `benchmark/` directory. SGLang multimodal server running at `http://127.0.0.1:30000`. AISBench does not include a built-in multimodal dataset — you must provide your own.</Note>
+<Note>Prerequisites: [AISBench installed](#1-2-install-benchmarking-tools) and its virtual environment activated (`source .aisbench_venv/bin/activate`). Run the commands below from the `benchmark/` directory (the cloned repository root). SGLang multimodal server running at `http://127.0.0.1:30000`. AISBench provides the `mmstar_gen` dataset config used below, but does not bundle the MMStar data file — download it first.</Note>
 
 First, edit `ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py` to configure the vision model:
 
@@ -513,7 +525,7 @@ models = [
         attr="service",
         type=VLLMCustomAPIChat,
         abbr="vllm-api-stream-chat",
-        path="Qwen/Qwen2.5-VL-7B-Instruct",
+        path="/path/to/Qwen2.5-VL-7B-Instruct",
         model="Qwen/Qwen2.5-VL-7B-Instruct",
         stream=True,
         request_rate=0,
@@ -535,16 +547,16 @@ models = [
 ]
 ```
 
-<Tip>If the model has already been downloaded, point `path` to the local model path instead of the model id.</Tip>
+<Tip>`path` is required for `-m perf`: the perf summarizer loads the tokenizer from it to count tokens, so it must be an
+existing local directory containing the tokenizer files (for example, the same directory passed to
+`sglang serve --model-path`). A Hugging Face repo id is rejected.</Tip>
 
 Next, download a multimodal dataset such as MMStar:
 
 ```shell Command
 # Download the mmstar dataset (from within the benchmark/ directory)
-cd ais_bench/datasets
-mkdir mmstar
-cd mmstar
-wget https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv
+mkdir -p ais_bench/datasets/mmstar
+wget -P ais_bench/datasets/mmstar https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv
 ```
 
 Run the performance test:

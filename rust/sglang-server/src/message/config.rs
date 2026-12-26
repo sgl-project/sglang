@@ -34,6 +34,8 @@ pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;
 #[derive(Clone, Debug)]
 pub struct RustServerServerArgs {
     pub http_addr: SocketAddr,
+    /// The `--ssl-port` listener's address; `None` keeps it disabled.
+    pub tls_addr: Option<SocketAddr>,
     /// The gRPC transport's listen address; `None` keeps it disabled.
     pub grpc_addr: Option<SocketAddr>,
     pub http_api_worker_num: usize,
@@ -57,6 +59,7 @@ impl Default for RustServerServerArgs {
     fn default() -> Self {
         Self {
             http_addr: "127.0.0.1:30000".parse().unwrap(),
+            tls_addr: None,
             grpc_addr: None,
             http_api_worker_num: 2,
             to_scheduler_cap: 8192,
@@ -93,6 +96,9 @@ pub struct RuntimeConfig {
     /// Keep native `/generate` bodies as received for the MM processor that
     /// asks for them (`MmProcessor::keeps_received_body`).
     pub keep_received_body: bool,
+    /// A model package's reader of TLS client identities; `None` reads URI
+    /// SANs (`UriSanIdentities`).
+    pub client_identity_extractor: Option<Arc<dyn crate::ClientIdentityExtractor>>,
 }
 
 impl Default for RuntimeConfig {
@@ -106,6 +112,7 @@ impl Default for RuntimeConfig {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         }
     }
 }
@@ -157,6 +164,12 @@ pub struct ServerArgs {
     /// `--enable-http2`: the HTTP listener also serves HTTP/2 over cleartext
     /// (h2c) on the same port; `None` serves HTTP/1.1 only.
     pub http2: Option<Http2Config>,
+    /// `--ssl-port`: the same app also served over TLS, beside the
+    /// plaintext `port`; `None` serves plaintext only.
+    pub tls: Option<TlsConfig>,
+    /// `--plaintext-listener-routes`: which routes the plaintext listener
+    /// serves to peers on other hosts.
+    pub plaintext_listener_routes: PlaintextListenerRoutes,
     /// Optional gRPC base port. The same per-rank offset as HTTP is applied at
     /// the Python→Rust startup boundary; `None` keeps gRPC disabled.
     pub grpc_port: Option<u16>,
@@ -337,6 +350,8 @@ impl ServerArgs {
         host,
         port,
         http2,
+        tls,
+        plaintext_listener_routes,
         grpc_port,
         grpc_response_timeout_secs,
         api_key,
@@ -414,6 +429,8 @@ impl ServerArgs {
         host: String,
         port: u16,
         http2: Option<Http2Config>,
+        tls: Option<TlsConfig>,
+        plaintext_listener_routes: PlaintextListenerRoutes,
         grpc_port: Option<u16>,
         grpc_response_timeout_secs: u64,
         api_key: Option<String>,
@@ -493,6 +510,8 @@ impl ServerArgs {
             host,
             port,
             http2,
+            tls,
+            plaintext_listener_routes,
             grpc_port,
             grpc_response_timeout_secs,
             api_keys: ApiKeys::new(api_key, admin_api_key),
@@ -585,6 +604,8 @@ impl Default for ServerArgs {
             host: "127.0.0.1".into(),
             port: 30000,
             http2: None,
+            tls: None,
+            plaintext_listener_routes: PlaintextListenerRoutes::All,
             grpc_port: None,
             grpc_response_timeout_secs: DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS,
             api_keys: ApiKeys::default(),
@@ -758,6 +779,9 @@ impl DeploymentInfo {
 pub struct RustServerEndpoint {
     pub dp_rank: u32,
     pub endpoint: String,
+    /// The listener's `--ssl-port` twin (`https://host:port`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_endpoint: Option<String>,
     /// The secret this listener's control relay route requires (see
     /// `api_server::core::peer`), drawn at launch by the rank that hosts the
     /// listener and shared with the other ranks only through their startup
@@ -771,6 +795,7 @@ impl std::fmt::Debug for RustServerEndpoint {
         f.debug_struct("RustServerEndpoint")
             .field("dp_rank", &self.dp_rank)
             .field("endpoint", &self.endpoint)
+            .field("tls_endpoint", &self.tls_endpoint)
             .field(
                 "peer_token",
                 &self.peer_token.as_ref().map(|_| "<redacted>"),
@@ -838,6 +863,109 @@ impl Http2Config {
             initial_connection_window_size,
         }
     }
+}
+
+/// The TLS listener (`--ssl-port`): TLS 1.3, beside the plaintext `--port`,
+/// which stays plaintext. Every `--ssl-*` flag configures this listener.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct TlsConfig {
+    /// `--ssl-port`: the TLS listener's base port. Like the plaintext
+    /// `--port`, a DP rank's listener adds its port offset.
+    pub port: u16,
+    /// `--ssl-certfile`: the server's certificate chain, PEM.
+    pub certfile: String,
+    /// `--ssl-keyfile`: the server's private key, PEM. It may name the same
+    /// file as `certfile`.
+    pub keyfile: String,
+    /// `--ssl-client-auth required`: the client certificate every connection
+    /// must present. `None` (`--ssl-client-auth none`) requests none.
+    pub client_auth: Option<TlsClientAuth>,
+    /// `--enable-ssl-refresh`: read `certfile` and `keyfile` every 10 s in
+    /// the background, and serve their pair once their content changed and
+    /// it validates.
+    pub refresh: bool,
+}
+
+#[pyo3::pymethods]
+impl TlsConfig {
+    #[new]
+    #[pyo3(signature = (*, port, certfile, keyfile, client_auth, refresh))]
+    fn py_new(
+        port: u16,
+        certfile: String,
+        keyfile: String,
+        client_auth: Option<TlsClientAuth>,
+        refresh: bool,
+    ) -> Self {
+        Self {
+            port,
+            certfile,
+            keyfile,
+            client_auth,
+            refresh,
+        }
+    }
+}
+
+/// `--ssl-client-auth required`: a client certificate that chains to
+/// `ca_certs` and carries an allowed identity.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct TlsClientAuth {
+    /// `--ssl-ca-certs`: the roots a client certificate must chain to, PEM.
+    /// The server's own calls to peers' TLS listeners (`tls_client_config`)
+    /// trust them too.
+    pub ca_certs: String,
+    /// `--ssl-allowed-client-identities`: a client is accepted only when its
+    /// certificate's identities (see `ClientIdentityExtractor`) include one
+    /// of these, compared byte for byte. [`ANY_CLIENT_IDENTITY`] as the only
+    /// entry accepts any certificate that chains to `ca_certs`.
+    pub allowed_client_identities: Vec<String>,
+}
+
+#[pyo3::pymethods]
+impl TlsClientAuth {
+    #[new]
+    #[pyo3(signature = (*, ca_certs, allowed_client_identities))]
+    fn py_new(ca_certs: String, allowed_client_identities: Vec<String>) -> Self {
+        Self {
+            ca_certs,
+            allowed_client_identities,
+        }
+    }
+}
+
+/// The `--ssl-allowed-client-identities` entry that, as the only one, accepts
+/// any client certificate that chains to `--ssl-ca-certs`, without reading
+/// its identities.
+pub(crate) const ANY_CLIENT_IDENTITY: &str = "*";
+
+impl TlsClientAuth {
+    /// Whether the allowlist is [`ANY_CLIENT_IDENTITY`] alone.
+    pub(crate) fn allows_any_client(&self) -> bool {
+        self.allowed_client_identities == [ANY_CLIENT_IDENTITY]
+    }
+}
+
+/// `--plaintext-listener-routes`: what the plaintext listener serves to a
+/// peer on another host once the TLS listener serves every route. Peers on
+/// this host (loopback, or the listener's own address) get every route either
+/// way.
+#[pyo3::pyclass(
+    eq,
+    frozen,
+    from_py_object,
+    module = "sglang.srt.rust_extensions._server"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaintextListenerRoutes {
+    /// Every route.
+    #[default]
+    All,
+    /// Only health probes, metrics scrapes, the PD bootstrap registry and
+    /// the token-checked DP relay; every other route answers 403.
+    Probe,
 }
 
 /// Prometheus metrics, as Python serves them with `--enable-metrics`.
@@ -1503,6 +1631,57 @@ impl ServerArgs {
                 ));
             }
         }
+        if let Some(tls) = &self.tls {
+            if tls.port == 0 || tls.port == self.port {
+                return Err(format!(
+                    "'ssl_port' ({}) must be between 1 and 65535 and differ from 'port' ({})",
+                    tls.port, self.port
+                ));
+            }
+            if let Some(auth) = &tls.client_auth {
+                if auth.ca_certs.is_empty() {
+                    return Err("'ssl_client_auth' required needs 'ssl_ca_certs'".into());
+                }
+                let identities = &auth.allowed_client_identities;
+                if identities.is_empty() {
+                    return Err(
+                        "'ssl_client_auth' required needs 'ssl_allowed_client_identities'".into(),
+                    );
+                }
+                if identities.len() > 1
+                    && identities
+                        .iter()
+                        .any(|identity| identity == ANY_CLIENT_IDENTITY)
+                {
+                    return Err(format!(
+                        "'ssl_allowed_client_identities' {ANY_CLIENT_IDENTITY:?} (any client \
+                         certificate that chains to 'ssl_ca_certs') must be its only entry"
+                    ));
+                }
+            }
+        }
+        if self.plaintext_listener_routes == PlaintextListenerRoutes::Probe {
+            // Probe mode sends every other route to the TLS listener, so that
+            // listener must authenticate its clients.
+            if self
+                .tls
+                .as_ref()
+                .is_none_or(|tls| tls.client_auth.is_none())
+            {
+                return Err(
+                    "'plaintext_listener_routes' probe requires 'ssl_port' with \
+                     'ssl_client_auth' required"
+                        .into(),
+                );
+            }
+            if self.grpc_port.is_some() {
+                return Err(
+                    "'plaintext_listener_routes' probe refuses 'grpc_port': the gRPC \
+                     listener serves every request without a client certificate"
+                        .into(),
+                );
+            }
+        }
         if let Some(preferred) = &self.preferred_sampling_params {
             // The wire schema is the contract: a preferred value the decoder
             // rejects would 400 every request, so reject it at boot instead.
@@ -1687,6 +1866,64 @@ mod tests {
         }
         let err = with(0.0, -1).validate().unwrap_err();
         assert!(err.contains("mm_queue_capacity"), "{err}");
+    }
+
+    /// A TLS listener needs its own port; with client auth required, a CA and
+    /// an identity allowlist (`*` only alone). The probe-only plaintext
+    /// listener needs a TLS listener that requires client certificates, to
+    /// send the other routes to, and no plaintext gRPC listener beside it.
+    #[test]
+    fn validate_checks_tls_settings() {
+        let base = ServerArgs {
+            served_model_name: "m".into(),
+            port: 30000,
+            ..Default::default()
+        };
+        let auth = |ca: &str, allowed: &[&str]| TlsClientAuth {
+            ca_certs: ca.into(),
+            allowed_client_identities: allowed.iter().map(|id| id.to_string()).collect(),
+        };
+        let tls = |port, client_auth| TlsConfig {
+            port,
+            certfile: "server.pem".into(),
+            keyfile: "server.pem".into(),
+            client_auth,
+            refresh: false,
+        };
+        let required = |allowed: &[&str]| Some(tls(31000, Some(auth("ca.pem", allowed))));
+        let with = |tls, routes| ServerArgs {
+            tls,
+            plaintext_listener_routes: routes,
+            ..base.clone()
+        };
+        use PlaintextListenerRoutes::{All, Probe};
+        assert!(with(required(&["id"]), Probe).validate().is_ok());
+        assert!(with(required(&["*"]), Probe).validate().is_ok());
+        // `--ssl-client-auth none`: plain HTTPS, but never behind probe mode.
+        assert!(with(Some(tls(31000, None)), All).validate().is_ok());
+        let err = with(Some(tls(31000, None)), Probe).validate().unwrap_err();
+        assert!(err.contains("'ssl_client_auth' required"), "{err}");
+        let err = with(None, Probe).validate().unwrap_err();
+        assert!(err.contains("requires 'ssl_port'"), "{err}");
+        for (client_auth, error) in [
+            (auth("ca.pem", &[]), "ssl_allowed_client_identities"),
+            (auth("", &["id"]), "ssl_ca_certs"),
+            (auth("ca.pem", &["*", "id"]), "must be its only entry"),
+        ] {
+            let err = with(Some(tls(31000, Some(client_auth))), All)
+                .validate()
+                .unwrap_err();
+            assert!(err.contains(error), "{err}");
+        }
+        let err = with(Some(tls(30000, None)), All).validate().unwrap_err();
+        assert!(err.contains("differ from 'port'"), "{err}");
+        let grpc = |routes| ServerArgs {
+            grpc_port: Some(50051),
+            ..with(required(&["id"]), routes)
+        };
+        assert!(grpc(All).validate().is_ok());
+        let err = grpc(Probe).validate().unwrap_err();
+        assert!(err.contains("refuses 'grpc_port'"), "{err}");
     }
 
     /// The MM queue has its own capacity when one is set, else every stage

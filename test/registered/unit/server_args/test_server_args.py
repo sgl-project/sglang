@@ -70,6 +70,7 @@ from sglang.srt.arg_groups.memory_hook import (
     adjust_mem_fraction_for_vlm,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
+    reserve_for_graph_mb,
 )
 from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
@@ -89,6 +90,7 @@ from sglang.srt.arg_groups.parallel_hook import (
     handle_eplb_and_dispatch,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
+from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
 from sglang.srt.arg_groups.serving_hook import (
     handle_admin_api_key_env,
     handle_crash_dump_env,
@@ -3291,6 +3293,83 @@ class TestSSLArgs(unittest.TestCase):
                         )
 
     @patch("os.path.isfile", return_value=True)
+    def test_ssl_port_is_the_rust_frontends_tls_listener(self, _mock_isfile):
+        https = dict(
+            ssl_keyfile="server.pem", ssl_certfile="server.pem", ssl_port=31000
+        )
+        mtls = dict(
+            https,
+            ssl_client_auth="required",
+            ssl_ca_certs="ca.pem",
+            ssl_allowed_client_identities=["spiffe://example.org/router"],
+        )
+        with envs.SGLANG_RUST_SERVER.override(False):
+            for kwargs in (https, mtls):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, "Rust frontend only for now"),
+                ):
+                    self._validate_ssl(**kwargs)
+        with envs.SGLANG_RUST_SERVER.override(True):
+            # The plaintext --port stays the server's own URL.
+            server_args = self._validate_ssl(
+                **mtls,
+                plaintext_listener_routes="probe",
+                enable_ssl_refresh=True,
+                enable_http2=True,
+            )
+            self.assertEqual(server_args.url(), "http://127.0.0.1:30000")
+            # --ssl-client-auth none (the default): HTTPS without a client CA.
+            self._validate_ssl(**https)
+            # '*' alone: any client certificate from --ssl-ca-certs.
+            self._validate_ssl(**{**mtls, "ssl_allowed_client_identities": ["*"]})
+            for kwargs, error in (
+                ({**mtls, "ssl_ca_certs": None}, "needs --ssl-ca-certs"),
+                (
+                    {**mtls, "ssl_allowed_client_identities": None},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {**mtls, "ssl_allowed_client_identities": []},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {
+                        **mtls,
+                        "ssl_allowed_client_identities": [
+                            "*",
+                            "spiffe://example.org/router",
+                        ],
+                    },
+                    "must be its only entry",
+                ),
+                # Identities, a client CA or probe mode without client auth.
+                (
+                    {**https, "ssl_allowed_client_identities": ["x"]},
+                    "requires --ssl-client-auth required",
+                ),
+                ({**https, "ssl_ca_certs": "ca.pem"}, "would ignore it"),
+                (
+                    {**https, "plaintext_listener_routes": "probe"},
+                    "requires --ssl-port with --ssl-client-auth required",
+                ),
+                ({**mtls, "ssl_port": 30000}, "must differ from --port"),
+                # The encoder server would serve plaintext only.
+                ({**https, "encoder_only": True}, "not supported with --encoder-only"),
+                (
+                    {"ssl_keyfile": "server.pem", "ssl_certfile": "server.pem"},
+                    "serves TLS only on --ssl-port",
+                ),
+                ({"ssl_client_auth": "required"}, "requires --ssl-port"),
+                ({"plaintext_listener_routes": "probe"}, "requires --ssl-port"),
+            ):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._validate_ssl(**kwargs)
+
+    @patch("os.path.isfile", return_value=True)
     def test_enable_ssl_refresh_with_ssl_accepted(self, _mock_isfile):
         server_args = self._validate_ssl(
             ssl_keyfile="key.pem",
@@ -4392,6 +4471,143 @@ class TestCudaGraphDisaggregationRoles(CustomTestCase):
         self.assertIn((Phase.DECODE, "backend"), args._cuda_graph_config_locked)
 
 
+class TestXpuCudaGraphDefaults(CustomTestCase):
+    def _handled_args(
+        self,
+        *,
+        arch="LlamaForCausalLM",
+        is_encoder_decoder=False,
+        handle_pd=False,
+        **overrides,
+    ):
+        args = ServerArgs(model_path="dummy", device="xpu", **overrides)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch]),
+            hf_text_config=None,
+            is_encoder_decoder=is_encoder_decoder,
+            attention_arch=None,
+            has_attention_sinks=False,
+            head_dim=128,
+            v_head_dim=128,
+            attention_chunk_size=None,
+            get_num_kv_heads=lambda *_args: 4,
+            get_max_num_attention_heads=lambda: 8,
+            is_piecewise_cuda_graph_disabled_model=False,
+            is_multimodal=False,
+            is_multimodal_piecewise_cuda_graph_supported=False,
+        )
+        with (
+            patch("sglang.srt.utils.is_cuda", return_value=False),
+            override_platform(
+                is_xpu=True,
+                is_cuda=False,
+                is_hip=False,
+                has_flashinfer=False,
+            ),
+            patch(
+                "sglang.srt.arg_groups.overrides.xpu_has_xmx_support",
+                return_value=True,
+            ),
+        ):
+            if handle_pd:
+                handle_pd_disaggregation(args)
+            handle_cuda_graph_config(args)
+            handle_xpu_backends(args)
+            handle_attention_backend_compatibility(args)
+        return args
+
+    def test_decode_full_graph_is_enabled_by_default(self):
+        args = self._handled_args()
+        graph_config = resolution_result(args, "cuda_graph_config")
+
+        self.assertEqual(graph_config.decode.backend, Backend.FULL)
+        self.assertEqual(graph_config.prefill.backend, Backend.DISABLED)
+        self.assertEqual(resolution_result(args, "attention_backend"), "triton")
+
+    def test_explicit_decode_disable_is_preserved(self):
+        for overrides in (
+            {"cuda_graph_backend_decode": Backend.DISABLED},
+            {"disable_decode_cuda_graph": True},
+        ):
+            with self.subTest(overrides=overrides):
+                args = self._handled_args(**overrides)
+                self.assertEqual(
+                    resolution_result(args, "cuda_graph_config").decode.backend,
+                    Backend.DISABLED,
+                )
+
+    def test_pd_prefill_keeps_decode_graph_disabled_unless_locked(self):
+        args = self._handled_args(
+            disaggregation_mode="prefill",
+            handle_pd=True,
+        )
+        config = resolution_result(args, "cuda_graph_config")
+
+        self.assertEqual(config.decode.backend, Backend.DISABLED)
+        self.assertEqual(reserve_for_graph_mb(args), 0.0)
+
+        locked_full = self._handled_args(
+            disaggregation_mode="prefill",
+            cuda_graph_backend_decode=Backend.FULL,
+            handle_pd=True,
+        )
+        self.assertEqual(
+            resolution_result(locked_full, "cuda_graph_config").decode.backend,
+            Backend.FULL,
+        )
+
+    def test_intel_xpu_eager_only_configs_fallback_to_disabled(self):
+        cases = (
+            ("dcp", {"dcp_size": 2, "tp_size": 2, "attention_backend": "intel_xpu"}),
+            (
+                "encoder-decoder",
+                {
+                    "arch": "WhisperForConditionalGeneration",
+                    "is_encoder_decoder": True,
+                    "attention_backend": "intel_xpu",
+                },
+            ),
+            ("page-size-one", {"page_size": 1, "attention_backend": "intel_xpu"}),
+            (
+                "mamba-no-buffer",
+                {
+                    "arch": "Lfm2ForCausalLM",
+                    "mamba_radix_cache_strategy": "no_buffer",
+                    "attention_backend": "intel_xpu",
+                },
+            ),
+            (
+                "split-backend-page-size-one",
+                {
+                    "prefill_attention_backend": "intel_xpu",
+                    "decode_attention_backend": "triton",
+                    "page_size": 1,
+                },
+            ),
+        )
+        for case, kwargs in cases:
+            for locked in (False, True):
+                with self.subTest(case=case, locked=locked):
+                    options = dict(kwargs)
+                    if locked:
+                        options["cuda_graph_backend_decode"] = Backend.FULL
+                    args = self._handled_args(**options)
+                    expected = Backend.FULL if locked else Backend.DISABLED
+                    self.assertEqual(
+                        resolution_result(args, "cuda_graph_config").decode.backend,
+                        expected,
+                    )
+
+        triton_page_one = self._handled_args(
+            attention_backend="triton",
+            page_size=1,
+        )
+        self.assertEqual(
+            resolution_result(triton_page_one, "cuda_graph_config").decode.backend,
+            Backend.FULL,
+        )
+
+
 class TestPrefillCudaGraphLoRACompatibility(CustomTestCase):
     """LoRA no longer auto-disables the breakable prefill CUDA graph; guards
     test_bcg_with_lora.py against a rule re-disabling it (vacuous pass)."""
@@ -4573,6 +4789,7 @@ class TestDeepEPv2Args(CustomTestCase):
             "DeepseekV3ForCausalLM",
             "DeepseekV4ForCausalLM",
             "Qwen3MoeForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
             "Glm5NextForConditionalGeneration",
             "MiMoV2ForCausalLM",
             "MiMoV2FlashForCausalLM",
@@ -5206,6 +5423,16 @@ class TestGrpcServerArgs(CustomTestCase):
     def test_native_grpc_rejects_http_auth(self):
         sa = self._args(grpc_port=40000, api_key="secret")
         with self.assertRaises(ValueError):
+            handle_grpc_args(sa)
+
+    def test_native_grpc_rejects_a_probe_only_plaintext_listener(self):
+        # The gRPC listener has no TLS; SGLANG_GRPC_PORT counts as --grpc-port.
+        sa = self._args(plaintext_listener_routes="probe")
+        with (
+            envs.SGLANG_GRPC_PORT.override(45000),
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "--plaintext-listener-routes probe"),
+        ):
             handle_grpc_args(sa)
 
     def test_native_grpc_rejects_admin_key_from_env(self):
@@ -6293,11 +6520,7 @@ class TestLazyReexports(CustomTestCase):
 class TestRustServerUnsupportedArgs(CustomTestCase):
     # A non-default CLI setting for every refused argument.
     REFUSED = {
-        "ssl_keyfile": ["--ssl-keyfile", "key.pem"],
-        "ssl_certfile": ["--ssl-certfile", "cert.pem"],
-        "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
-        "enable_ssl_refresh": ["--enable-ssl-refresh"],
         "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
