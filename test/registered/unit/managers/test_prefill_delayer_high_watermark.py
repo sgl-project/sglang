@@ -85,6 +85,30 @@ def _delayer(**fields):
 
 
 class TestPrefillDelayerDecision(CustomTestCase):
+    def test_replica_uses_its_own_free_slots(self):
+        """Splitting a replica's budget again delays a batch that fits and
+        undercounts the free slots when a batch really does need to wait."""
+        for running, expected_allow in ((12, True), (13, False)):
+            with self.subTest(running=running):
+                delayer = _delayer(
+                    num_dp_ranks=4,
+                    _queue_trigger_enabled=False,
+                    _gather_info=MagicMock(
+                        return_value=torch.tensor([[1, 0, running, 4, 8, 0]])
+                    ),
+                )
+                executor = PrefillDelayerSinglePassExecutor(delayer, token_usage=0.8)
+                allowed = executor.negotiate_should_allow_prefill(
+                    local_prefillable=True,
+                    running_batch=running,
+                    max_prefill_bs=4,
+                    max_running_requests=16,
+                    waiting_queue_len=8,
+                )
+                self.assertEqual(allowed, expected_allow)
+                if not allowed:
+                    self.assertEqual(executor.finalize(actual_prefill_bs=0), 3)
+
     def test_queue_timeout_follows_gathered_flag(self):
         """Every rank decides on the gathered timeout flag, not its own clock,
         so ranks whose clocks disagree still decide alike."""

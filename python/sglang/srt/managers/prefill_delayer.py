@@ -371,11 +371,6 @@ class PrefillDelayer:
                     **wait_info,
                 )
 
-            if not self.attn_dp_enabled:
-                max_running_requests = (
-                    max_running_requests + self.num_dp_ranks - 1
-                ) // self.num_dp_ranks
-
             global_running_batch_max = int(global_running_batch.max().item())
             global_max_prefill_bs_max = int(global_max_prefill_bs.max().item())
             global_waiting_queue_max = int(global_waiting_queue_len.max().item())
@@ -403,6 +398,8 @@ class PrefillDelayer:
                 if queue_condition and tp0_info[:, 5].max().item() > 0:
                     queue_condition = False
 
+            # The scheduler passes its per-rank limit. Independent DP replicas
+            # each have their own request pool.
             slot_condition = (
                 max_running_requests - global_running_batch_max
                 < global_max_prefill_bs_max
@@ -616,25 +613,19 @@ class PrefillDelayerSinglePassExecutor:
         )
         return actual_prefill_bs or self._attempted_prefill_bs
 
+    @staticmethod
     def _estimate_attempted_prefill_bs(
-        self,
         *,
         running_batch: int,
         max_running_requests: int,
         waiting_queue_len: int,
     ) -> int:
-        local_max_running_requests = max_running_requests
-        if not self._prefill_delayer.attn_dp_enabled:
-            local_max_running_requests = (
-                max_running_requests + self._prefill_delayer.num_dp_ranks - 1
-            ) // self._prefill_delayer.num_dp_ranks
-
         # The delayer negotiates before PrefillAdder materializes can_run_list,
         # so a rejected pass has no exact batch size. This upper bound is exact
         # when the waiting queue is the limiter (for example, two queued
         # requests after a cached BS=10 spike), and it never exceeds the local
         # request slots available to the candidate batch.
-        free_slots = max(local_max_running_requests - running_batch, 1)
+        free_slots = max(max_running_requests - running_batch, 1)
         non_empty_queue_len = max(waiting_queue_len, 1)
         return min(non_empty_queue_len, free_slots)
 
