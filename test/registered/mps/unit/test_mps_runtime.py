@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.arg_groups.validation_hook import validate_mps_model_config
 from sglang.srt.hardware_backend.mps import runtime
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.runtime_context import create_worker_stream, override_platform
 from sglang.test.ci.ci_register import register_mps_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -16,6 +16,19 @@ register_mps_ci(est_time=1, suite="extra-unit-test-mps")
 
 
 class TestMpsRuntime(CustomTestCase):
+    def test_mps_worker_stream_omits_priority(self):
+        with mock.patch.object(torch.mps, "Stream", create=True) as stream:
+            self.assertIs(create_worker_stream(torch.mps), stream.return_value)
+            stream.assert_called_once_with()
+
+    def test_other_worker_streams_keep_priority(self):
+        from sglang.srt.environ import envs
+
+        device = mock.Mock()
+        with mock.patch.object(envs.SGLANG_PLB_STREAM_PRIORITY, "get", return_value=-1):
+            create_worker_stream(device)
+        device.Stream.assert_called_once_with(priority=-1)
+
     def test_runtime_accepts_torch_213_and_newer(self):
         for version in ("2.13.0", "2.13.7", "2.14.0", "3.0.0"):
             with (

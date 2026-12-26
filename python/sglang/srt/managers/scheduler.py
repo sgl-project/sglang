@@ -42,6 +42,7 @@ from typing import (
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
+    create_worker_stream,
     get_context,
     get_device,
     get_disagg,
@@ -2117,8 +2118,8 @@ class Scheduler(
         # work does not queue behind them; otherwise both share one stream.
         self.forward_stream = model_runner.forward_stream
         if get_schedule().runs_ahead_of_forwards:
-            self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
-                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+            self.schedule_stream = create_worker_stream(
+                torch.get_device_module(model_runner.device)
             )
         else:
             self.schedule_stream = self.forward_stream
@@ -2191,9 +2192,7 @@ class Scheduler(
         self.copy_stream: CudaStream = (
             self.forward_stream
             if self._gpu_work_on_forward_stream()
-            else self.device_module.Stream(
-                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
-            )
+            else create_worker_stream(self.device_module)
         )
         self.copy_stream_ctx: CudaStreamContext = self.device_module.stream(
             self.copy_stream

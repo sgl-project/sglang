@@ -1798,6 +1798,18 @@ def model_execution_configs_installed() -> bool:
     return bool(_CONTEXT.config_bag("model").execution_configs)
 
 
+def create_worker_stream(device_module: Any) -> Any:
+    """Create a worker stream, respecting the backend's constructor."""
+    import torch
+
+    from sglang.srt.environ import envs
+
+    # Native MPS streams reject even priority=0.
+    if device_module is torch.mps:
+        return device_module.Stream()
+    return device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
+
+
 def get_stream(name: str) -> Any:
     return _CONTEXT.get_stream(name)
 

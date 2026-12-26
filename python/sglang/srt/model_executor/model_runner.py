@@ -265,6 +265,7 @@ from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
+    create_worker_stream,
     get_context,
     get_device,
     get_exec,
@@ -604,9 +605,7 @@ class ModelRunner:
         self._announce_recover_join_width()
 
         # Init forward stream for overlap schedule
-        self.forward_stream = torch.get_device_module(self.device).Stream(
-            priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
-        )
+        self.forward_stream = create_worker_stream(torch.get_device_module(self.device))
 
         # Read-done mailbox: the scheduler's WAR barrier reads it from the runner
         # its worker names, and treats None as the coarse whole-forward fence.
