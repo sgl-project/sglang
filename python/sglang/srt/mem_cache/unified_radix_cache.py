@@ -2133,6 +2133,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # Update req fields
         req.kv.protect_prefix(len(new_indices))
         req.last_node = new_last_node
+        if len(new_indices) > new_prefix_len or (
+            not result.mamba_exist
+            and (
+                insert_params.mamba_value is not None
+                or insert_params.mamba_host_value is not None
+            )
+        ):
+            self.prefix_publish_version += 1
 
         # cleanup
         for comp in self._components_tuple:
