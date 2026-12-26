@@ -22,9 +22,17 @@ MVC = ENABLED and os.environ.get("SGLANG_OPT_H67_MVC", "0").strip() not in ("", 
 # flags: 1 fma-form exponent, 2 l from quantized P, 4 running max, 8 BF16 normalized partials, 16 FP16 P (no FP8),
 # 32 own 128-token tile max, 64 log2(p_scale) folded into the bias, 128 two CTAs per SM (T 128). Default 65 at T 128 =
 # trtllm-gen P quantization: P = e4m3(ex2(fma(s, scale, log2(448) - m*scale))), m = the 128-token tile max.
-FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "65"))
+FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "97"))
 P_SCALE = float(os.environ.get("SGLANG_OPT_H67_P_SCALE", "448"))
-TOKENS = int(os.environ.get("SGLANG_OPT_H67_TOKENS", "128"))
+# Tokens per CTA (KV split): "auto" = 256 (2 tiles, own-tile max) for rows >= SGLANG_OPT_H67_BIG_ROWS (10: B2+
+# verify), else 128 (bench r3: T256 is faster at 12 rows, T128 at 1-6 rows).
+_TOK_ENV = os.environ.get("SGLANG_OPT_H67_TOKENS", "auto").strip()
+TOKENS = 0 if _TOK_ENV == "auto" else int(_TOK_ENV)
+BIG_ROWS = int(os.environ.get("SGLANG_OPT_H67_BIG_ROWS", "10"))
+
+
+def _tokens(rows):
+    return TOKENS if TOKENS else (256 if rows >= BIG_ROWS else 128)
 # SGLANG_OPT_H67_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
 PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_H67_PREFETCH", "0").strip() not in ("", "0")
 WARPS = int(os.environ.get("SGLANG_OPT_H67_WARPS", "8"))
@@ -65,7 +73,7 @@ def _buffers(device, cols):
     key = (device, cols)
     b = _BUFS.get(key)
     if b is None:
-        splits = -(-cols // TOKENS)
+        splits = -(-cols // 128)  # the most splits any T uses
         b = (
             torch.empty(MAX_ROWS * splits * HEADS * DIM, dtype=torch.float32, device=device),
             torch.empty(MAX_ROWS * splits * HEADS * 2, dtype=torch.float32, device=device),
@@ -92,6 +100,7 @@ def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_head
         and page_table.stride(-1) == 1
         and page_table.shape[0] == q.shape[0]
         and lens.shape[0] >= q.shape[0]
+        and page_table.shape[1] <= 128 * 17
     )
 
 
@@ -101,7 +110,9 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
     if _PENDING[0] is not None:
         raise RuntimeError("H67: a deferred sparse MLA merge was not consumed by the W_UV projection")
     rows, cols = q.shape[0], page_table.shape[1]
-    partial, stats, splits = _buffers(q.device, cols)
+    partial, stats, _ = _buffers(q.device, cols)
+    tok = _tokens(rows)
+    splits = -(-cols // tok)
     mod = _module()
     sl = float(bmm1_scale) * LOG2E
     pf = [0, 0, 0, 0]
@@ -118,7 +129,7 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
         stats,
         sl,
         P_SCALE,
-        TOKENS,
+        tok,
         WARPS,
         FLAGS,
         0,
@@ -134,7 +145,7 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
     mod.merge(partial, stats, out.view(rows, HEADS * DIM), rows, splits, float(bmm2_scale), sl, FLAGS)
     if not _LOGGED[0]:
         _LOGGED[0] = True
-        logger.info(f"H67 sparse MLA core in use (tokens {TOKENS}, warps {WARPS}, flags {FLAGS}, p_scale {P_SCALE})")
+        logger.info(f"H67 sparse MLA core in use (tokens {tok} at {rows} rows, auto={TOKENS == 0}, warps {WARPS}, flags {FLAGS}, p_scale {P_SCALE})")
     return out
 
 

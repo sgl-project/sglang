@@ -436,45 +436,68 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
 // Merge NV consecutive latent values at d over the splits of (row, head) (base = row * splits * 16 + h): all stats
 // loads first, then all partial loads (unrolled to kMaxSplits, predicated): no serial L2 round trips.
 constexpr int kMaxSplits = 17;
-template <int NV>
+// KS: compile-time split bound (9 for T256, 17 for T128). Every load is issued unconditionally (invalid splits read
+// split 0 and get weight 0), so all KS stats and KS * NV/4 partial loads are in flight at once.
+template <int NV, int KS>
 __device__ __forceinline__ float merge_vals(const float* partial, const float2* stats, int64_t base, int splits, int d,
                                             bool f_fma, bool f_bfp, float scale_log2, float (&acc)[NV]) {
-  float2 st[kMaxSplits];
+  float2 st[KS];
 #pragma unroll
-  for (int c = 0; c < kMaxSplits; ++c)
-    st[c] = c < splits ? stats[base + c * kHeads] : make_float2(-INFINITY, 0.f);
+  for (int c = 0; c < KS; ++c) st[c] = stats[base + (c < splits ? c : 0) * kHeads];
   float M = -INFINITY;
 #pragma unroll
-  for (int c = 0; c < kMaxSplits; ++c) M = fmaxf(M, st[c].x);
+  for (int c = 0; c < KS; ++c)
+    if (c < splits) M = fmaxf(M, st[c].x);
 #pragma unroll
   for (int e = 0; e < NV; ++e) acc[e] = 0.f;
   float den = 0.f;
-  if (M == -INFINITY) return 0.f;
+  if (f_bfp) {
+    uint4 u[KS][NV / 8];
 #pragma unroll
-  for (int c = 0; c < kMaxSplits; ++c) {
-    if (c < splits && st[c].x != -INFINITY) {
-      const float w = ex2(f_fma ? (st[c].x - M) * scale_log2 : st[c].x - M);
-      const int64_t off = (base + c * kHeads) * kDim;
-      if (f_bfp) {
-        const __nv_bfloat16* pb = reinterpret_cast<const __nv_bfloat16*>(partial + off) + d;
-        const float wl = w * st[c].y;
+    for (int c = 0; c < KS; ++c) {
+      const __nv_bfloat16* pb =
+          reinterpret_cast<const __nv_bfloat16*>(partial + (base + (c < splits ? c : 0) * kHeads) * kDim) + d;
 #pragma unroll
-        for (int e = 0; e < NV; e += 8) {
-          const uint4 u = *reinterpret_cast<const uint4*>(pb + e);
-          const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+      for (int e = 0; e < NV / 8; ++e) u[c][e] = *reinterpret_cast<const uint4*>(pb + 8 * e);
+    }
+    if (M == -INFINITY) return 0.f;
 #pragma unroll
-          for (int i = 0; i < 4 && e + 2 * i < NV; ++i) {
-            const float2 f = __bfloat1622float2(b2[i]);
-            acc[e + 2 * i] += wl * f.x;
-            acc[e + 2 * i + 1] += wl * f.y;
+    for (int c = 0; c < KS; ++c) {
+      const bool ok = c < splits && st[c].x != -INFINITY;
+      const float w = ok ? ex2(f_fma ? (st[c].x - M) * scale_log2 : st[c].x - M) : 0.f;
+      const float wl = w * st[c].y;
+#pragma unroll
+      for (int e = 0; e < NV / 8; ++e) {
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u[c][e]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 f = __bfloat1622float2(b2[i]);
+          if (ok) {
+            acc[8 * e + 2 * i] += wl * f.x;
+            acc[8 * e + 2 * i + 1] += wl * f.y;
           }
         }
-        den += wl;
-      } else {
+      }
+      if (ok) den += wl;
+    }
+  } else {
+    float4 u[KS][NV / 4];
 #pragma unroll
-        for (int e = 0; e < NV; e += 4) {
-          const float4 u = *reinterpret_cast<const float4*>(partial + off + d + e);
-          acc[e] += w * u.x; acc[e + 1] += w * u.y; acc[e + 2] += w * u.z; acc[e + 3] += w * u.w;
+    for (int c = 0; c < KS; ++c) {
+      const float* pp = partial + (base + (c < splits ? c : 0) * kHeads) * kDim + d;
+#pragma unroll
+      for (int e = 0; e < NV / 4; ++e) u[c][e] = *reinterpret_cast<const float4*>(pp + 4 * e);
+    }
+    if (M == -INFINITY) return 0.f;
+#pragma unroll
+    for (int c = 0; c < KS; ++c) {
+      const bool ok = c < splits && st[c].x != -INFINITY;
+      if (ok) {  // same per-split order and roundings as before: acc += w * u, den += w * l
+        const float w = ex2(f_fma ? (st[c].x - M) * scale_log2 : st[c].x - M);
+#pragma unroll
+        for (int e = 0; e < NV / 4; ++e) {
+          acc[4 * e] += w * u[c][e].x; acc[4 * e + 1] += w * u[c][e].y;
+          acc[4 * e + 2] += w * u[c][e].z; acc[4 * e + 3] += w * u[c][e].w;
         }
         den += w * st[c].y;
       }
@@ -493,6 +516,7 @@ struct MergeParams {
 };
 
 // One CTA per (head, row), 128 threads x 4 dims.
+template <int KS>
 __global__ void __launch_bounds__(128) h67_merge_kernel(const __grid_constant__ MergeParams p) {
   const int h = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
   const bool f_fma = p.flags & 1, f_bfp = p.flags & 8;
@@ -501,7 +525,7 @@ __global__ void __launch_bounds__(128) h67_merge_kernel(const __grid_constant__ 
   const int64_t base = static_cast<int64_t>(row) * p.splits * kHeads + h;
   float acc[8];
   // 64 threads x 8 dims (bf16 partials need 8-wide loads)
-  const float den = tid < 64 ? merge_vals<8>(p.partial, p.stats, base, p.splits, 8 * tid, f_fma, f_bfp, p.scale_log2, acc) : 0.f;
+  const float den = tid < 64 ? merge_vals<8, KS>(p.partial, p.stats, base, p.splits, 8 * tid, f_fma, f_bfp, p.scale_log2, acc) : 0.f;
   if (tid < 64) {
     const float sc = den > 0.f ? p.out_scale / den : 0.f;
     uint4 o;
@@ -570,7 +594,7 @@ __device__ __forceinline__ float4 ld_dsmem_f4(uint32_t addr) {
   return v;
 }
 
-template <int MT, int WT>
+template <int MT, int WT, int KS>
 __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(const __grid_constant__ MvcParams p) {
   extern __shared__ __align__(128) uint8_t smem_raw[];
   MvcSmem<MT, WT>& s = *reinterpret_cast<MvcSmem<MT, WT>*>(smem_raw);
@@ -609,7 +633,7 @@ __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(128) h67_mvc_kernel(
     float den = 0.f;
     if (r < p.rows) {
       const int64_t base = static_cast<int64_t>(r) * p.splits * kHeads + h;
-      den = merge_vals<8>(p.partial, p.stats, base, p.splits, d, f_fma, f_bfp, p.scale_log2, acc);
+      den = merge_vals<8, KS>(p.partial, p.stats, base, p.splits, d, f_fma, f_bfp, p.scale_log2, acc);
     }
     const float sc = den > 0.f ? p.out_scale / den : 0.f;
     uint4 o;
@@ -783,8 +807,14 @@ struct Binding {
                   static_cast<int>(flags),
                   static_cast<float>(out_scale),
                   static_cast<float>(scale_log2)};
-    LaunchKernel(dim3(kHeads, static_cast<unsigned>(rows)), 128, out.device(), 0)
-        .config({.use_pdl = true})(h67_merge_kernel, p);
+    RuntimeCheck(splits >= 1 && splits <= kMaxSplits, "merge splits");
+    if (splits <= 9) {
+      LaunchKernel(dim3(kHeads, static_cast<unsigned>(rows)), 128, out.device(), 0)
+          .config({.use_pdl = true})(h67_merge_kernel<9>, p);
+    } else {
+      LaunchKernel(dim3(kHeads, static_cast<unsigned>(rows)), 128, out.device(), 0)
+          .config({.use_pdl = true})(h67_merge_kernel<17>, p);
+    }
   }
   static void mvc(const tvm::ffi::TensorView partial, const tvm::ffi::TensorView stats, const tvm::ffi::TensorView w,
                   const tvm::ffi::TensorView out, const int64_t rows, const int64_t splits, const double out_scale,
@@ -811,12 +841,14 @@ struct Binding {
       CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
       LaunchKernel(dim3(8, kHeads), 128, out.device(), bytes).config({.use_pdl = true})(kernel, p);
     };
+    RuntimeCheck(splits >= 1 && splits <= kMaxSplits, "mvc splits");
+    const bool s9 = splits <= 9;
     if (rows <= 16) {
-      if (wt) go(h67_mvc_kernel<1, 1>, sizeof(MvcSmem<1, 1>));
-      else go(h67_mvc_kernel<1, 0>, sizeof(MvcSmem<1, 0>));
+      if (wt) s9 ? go(h67_mvc_kernel<1, 1, 9>, sizeof(MvcSmem<1, 1>)) : go(h67_mvc_kernel<1, 1, 17>, sizeof(MvcSmem<1, 1>));
+      else s9 ? go(h67_mvc_kernel<1, 0, 9>, sizeof(MvcSmem<1, 0>)) : go(h67_mvc_kernel<1, 0, 17>, sizeof(MvcSmem<1, 0>));
     } else {
-      if (wt) go(h67_mvc_kernel<2, 1>, sizeof(MvcSmem<2, 1>));
-      else go(h67_mvc_kernel<2, 0>, sizeof(MvcSmem<2, 0>));
+      if (wt) s9 ? go(h67_mvc_kernel<2, 1, 9>, sizeof(MvcSmem<2, 1>)) : go(h67_mvc_kernel<2, 1, 17>, sizeof(MvcSmem<2, 1>));
+      else s9 ? go(h67_mvc_kernel<2, 0, 9>, sizeof(MvcSmem<2, 0>)) : go(h67_mvc_kernel<2, 0, 17>, sizeof(MvcSmem<2, 0>));
     }
   }
 };
