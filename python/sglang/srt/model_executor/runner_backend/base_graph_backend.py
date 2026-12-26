@@ -75,17 +75,13 @@ class BaseGraphBackend(ABC):
 
     def capture_profile_context(self, options):
         from sglang.srt.model_executor.runner_backend.capture_profile import (
-            create_cuda_capture_profile,
+            create_capture_profile,
         )
 
-        return create_cuda_capture_profile(options)
+        return create_capture_profile(options)
 
     def finish_capture_profile(self, options, profile_context) -> None:
-        from sglang.srt.model_executor.runner_backend.capture_profile import (
-            finish_cuda_capture_profile,
-        )
-
-        finish_cuda_capture_profile(options, profile_context)
+        profile_context.finish()
 
     @abstractmethod
     def capture_session(self, stream: torch.Stream) -> Iterator[None]: ...

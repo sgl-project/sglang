@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -11,7 +12,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from sglang.benchmark import traffic_requests
+from sglang.benchmark import server_traffic, traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
 from sglang.benchmark.server_traffic import benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
@@ -37,6 +38,11 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/start_profile":
+            self.server.profile_requests.append(body)
+            self.send_response(200)
+            self.end_headers()
+            return
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
@@ -65,6 +71,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ServerHandler)
         self.server.arrivals = []
         self.server.flushes = []
+        self.server.profile_requests = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -138,6 +145,42 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
                 self.assertEqual(len(self.server.flushes), flushes)
 
 
+class TestServerTrafficProfiling(_BenchmarkRunTestCase):
+    def test_default_activities_are_selected_by_server(self):
+        """The default benchmark request must let a CPU server choose CPU profiling."""
+        url = f"http://127.0.0.1:{self.server.server_port}/start_profile"
+
+        def request_profile(args):
+            result = asyncio.run(traffic_requests.async_request_profile(url, args))
+            self.assertTrue(result.success, result.error)
+
+        for flags, expected in (([], None), (["--profile-activities", "CPU"], ["CPU"])):
+            with (
+                self.subTest(flags=flags),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "sglang.benchmark.server_traffic",
+                        "--profile",
+                        "--profile-output-dir",
+                        self.output_dir.name,
+                        *flags,
+                    ],
+                ),
+                patch.object(
+                    server_traffic, "run_benchmark", side_effect=request_profile
+                ),
+            ):
+                server_traffic.cli_main()
+
+            payload = self.server.profile_requests[-1]
+            if expected is None:
+                self.assertNotIn("activities", payload)
+            else:
+                self.assertEqual(payload["activities"], expected)
+
+
 class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
     def test_ratio_adds_a_steady_state_report(self):
         rows = [
@@ -175,8 +218,6 @@ class TestTrafficArgs(CustomTestCase):
         parser = argparse.ArgumentParser()
         TrafficArgs.add_cli_args(parser)
         parsed = TrafficArgs.from_cli_args(parser.parse_args([]))
-        # The CLI default is a list, the dataclass's a tuple.
-        parsed.profile_activities = tuple(parsed.profile_activities)
         self.assertEqual(parsed, TrafficArgs())
 
 

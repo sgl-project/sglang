@@ -1554,7 +1554,7 @@ if _HAS_MLX:
             # Launch bookkeeping mirrors run_batch before each MLX forward.
             self.forward_ct = 0
             self.profiler_manager = SimpleNamespace(
-                _profile_batch_predicate=lambda batch: None
+                step=lambda mode, batch_size, *, dp_step_id=None: None
             )
 
         def process_batch_result(self, batch, result):

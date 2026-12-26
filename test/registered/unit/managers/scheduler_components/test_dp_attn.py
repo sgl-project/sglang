@@ -761,57 +761,67 @@ class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
     def _run(rank1_mode):
         """Two ranks over 6 numbered steps; rank 1 gets /start_profile a step
         later and runs ``rank1_mode`` batches. Returns each rank's events."""
-        from sglang.srt.managers.scheduler_components import profiler_manager
+        from sglang.srt.managers.io_struct import ProfileReq
+        from sglang.srt.observability import profile_utils
 
-        manager_cls = profiler_manager.SchedulerProfilerManager
         events = ([], [])
-        step = rank = 0
+        step = rank = forward_ct = 0
 
-        def start(mgr, stage=None):
-            mgr.profile_in_progress = True
-            events[rank].append((f"start {stage.name}", step))
-
-        def stop(mgr, stage=None):
-            mgr.profile_in_progress = False
-            events[rank].append((f"stop {stage.name}", step))
+        def create_session(manager, request, stage=None):
+            return SimpleNamespace(
+                validate=lambda: None,
+                start=lambda: events[rank].append((f"start {stage.upper()}", step)),
+                stop=lambda: events[rank].append((f"stop {stage.upper()}", step)),
+            )
 
         group = SimpleNamespace(cpu_group=None)
         with (
-            envs.SGLANG_PROFILE_V2.override(False),
-            dp_attn.get_parallel().override(
-                tp_group=group, attn_tp_group=group, attn_dp_enabled=True
-            ),
-            patch.object(manager_cls, "_start_profile", start),
-            patch.object(manager_cls, "_stop_profile", stop),
+            dp_attn.get_parallel().override(tp_group=group),
             patch.object(
-                profiler_manager.torch.distributed,
-                "barrier",
-                lambda group: events[rank].append(("barrier", step)),
+                profile_utils.ProfileManager, "_create_session", create_session
+            ),
+            patch.object(
+                profile_utils,
+                "gather_group_error",
+                lambda error, group: events[rank].append(("barrier", step)),
             ),
         ):
-            managers = [manager_cls(get_forward_ct=lambda: 0) for _ in range(2)]
+            managers = [
+                profile_utils.ProfileManager(
+                    cpu_group=None, get_forward_ct=lambda: forward_ct
+                )
+                for _ in range(2)
+            ]
+            callbacks = [manager.dp_decode_hold_callbacks() for manager in managers]
             for step in range(1, 7):
-                for rank, mgr in enumerate(managers):
+                forward_ct = step - 1
+                for rank, manager in enumerate(managers):
                     if step == rank + 1:
-                        mgr._init_profile(
-                            "/tmp", None, 2, ["CPU"], False, False, True, "test"
+                        result = manager.handle_request(
+                            ProfileReq(
+                                activities=["CPU"],
+                                profile_by_stage=True,
+                                profile_stages=["decode"],
+                                num_steps=2,
+                            )
                         )
+                        assert result.success, result.message
                 batches = [
-                    SimpleNamespace(
-                        forward_mode=mode, batch_size=lambda: 1, dp_step_id=step
-                    )
+                    SimpleNamespace(forward_mode=mode, batch_size=lambda: 1)
                     for mode in (ForwardMode.DECODE, rank1_mode)
                 ]
                 any_hold = any(
-                    mgr._holds_dp_decode_start(b) for mgr, b in zip(managers, batches)
+                    callback["get_profiler_decode_hold"](batch)
+                    for callback, batch in zip(callbacks, batches)
                 )
-                for rank, (mgr, batch) in enumerate(zip(managers, batches)):
-                    mgr._on_dp_decode_hold(step, any_hold)
-                    mgr._profile_batch_predicate(batch)
+                forward_ct = step
+                for rank, (manager, callback, batch) in enumerate(
+                    zip(managers, callbacks, batches)
+                ):
+                    callback["on_profiler_decode_hold"](step, any_hold)
+                    manager.step(batch.forward_mode, batch.batch_size, dp_step_id=step)
                     # A step only this rank launches does not count.
-                    mgr._profile_batch_predicate(
-                        SimpleNamespace(forward_mode=ForwardMode.IDLE, dp_step_id=None)
-                    )
+                    manager.step(ForwardMode.IDLE, lambda: 0)
         return events
 
     def test_ranks_ready_at_different_steps_start_and_stop_together(self):

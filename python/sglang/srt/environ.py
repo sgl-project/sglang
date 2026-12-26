@@ -562,7 +562,6 @@ class Envs:
     # ===================================================================
     SGLANG_PROFILE_WITH_STACK = EnvBool(True)
     SGLANG_PROFILE_RECORD_SHAPES = EnvBool(True)
-    SGLANG_PROFILE_V2 = EnvBool(False)
     # profile_by_stage: do not start the decode-stage capture until a decode batch
     # reaches this many requests (0 = first decode batch). Lets a batch-size bench
     # capture steady-state full-admission decode steps instead of the ramp-up.
@@ -3099,6 +3098,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING": _DeprecatedEnv(
         note="Use SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS to tune the split threshold."
+    ),
+    "SGLANG_PROFILE_V2": _DeprecatedEnv(
+        note="The platform-driven profiler is now used for all SRT profiling."
     ),
     "SGLANG_ROCM_K3_FUSE_KDA_INPROJ": _DeprecatedEnv(
         note="Set SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS=0 for split projections."
