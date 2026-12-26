@@ -869,6 +869,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 f"{time.perf_counter() - tic:.1f} s."
             )
 
+    def supports_readonly_ssm_extend(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this GDN backend can read pinned source SSM slots with inplace_update=False."""
+        if (
+            not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+            or is_cpu()
+            or is_npu()
+            or self.enable_mis
+            or forward_batch.forward_mode != ForwardMode.EXTEND
+        ):
+            return False
+        mamba_cache = self.state_pool.mamba_cache
+        return mamba_cache.temporal.is_contiguous() and all(
+            c.is_contiguous() for c in mamba_cache.conv
+        )
+
     def supports_prefill_graph_extend(self) -> bool:
         # Read here, not in __init__: the support check reads model_config.
         return (
@@ -1700,6 +1715,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
+        inplace_update = kwargs.get("inplace_update")
         result = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1709,6 +1725,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            **(
+                {"inplace_update": inplace_update} if inplace_update is not None else {}
+            ),
             state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
             num_state_checkpoints=forward_metadata.num_state_checkpoints,
             state_checkpoint_every_n_tokens=forward_metadata.state_checkpoint_every_n_tokens,
@@ -1949,6 +1968,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     g_states_buffer=g_tuple_cache,
                 )
         else:
+            readonly_ssm = (
+                forward_batch.mamba_readonly_ssm_indices is not None
+                and not needs_state_gather
+                and not forward_metadata.has_mamba_track_mask
+            )
+            ssm_cache_indices = (
+                forward_batch.mamba_readonly_ssm_indices
+                if readonly_ssm
+                else state_cache_indices
+            )
             core_attn_out, last_recurrent_state, h, h_track_buf = self._forward_prefill(
                 layer,
                 forward_batch,
@@ -1956,8 +1985,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 a,
                 b,
                 ssm_states_contig,
-                state_cache_indices,
+                ssm_cache_indices,
                 query_start_loc,
+                **({"inplace_update": False} if readonly_ssm else {}),
                 **kwargs,
             )
 

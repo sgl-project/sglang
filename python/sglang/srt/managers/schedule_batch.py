@@ -3,6 +3,7 @@ from __future__ import annotations
 from sglang.srt.runtime_context import (
     get_disagg,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import is_pin_memory_available
@@ -1109,9 +1110,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
 
         self._prepare_prefill_tracking()
-        self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init, cow_rows=cow_rows
-        )
+        self._take_pending_state_init(reqs, cow_rows=cow_rows)
 
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
@@ -1142,8 +1141,39 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             checkpoints, self.reqs, self.device, indices=indices
         )
 
+    def _take_pending_state_init(
+        self, reqs: List[Req], *, cow_rows: tuple[int, ...] = ()
+    ) -> None:
+        # A pure single-step (max_new_tokens <= 1) block-bidirectional question
+        # batch that hit every state block never decodes and never caches past
+        # bidir_prefix_len, so kernels supporting inplace_update=False can read
+        # the pinned source SSM slot directly instead of copying and discarding
+        # a working slot. Skip under PD disaggregation (prefill transfers the
+        # working slot) and speculative decoding.
+        meta = self.state_track_metadata
+        has_mamba_tracking = (
+            any(meta.mask_cpu)
+            if meta.mask_cpu is not None
+            else (meta.mask is not None and bool(meta.mask.any().item()))
+        )
+        allow_readonly_ssm = (
+            self.forward_mode == ForwardMode.EXTEND
+            and self.has_bidir_reqs
+            and not has_mamba_tracking
+            and get_disagg().disaggregation_mode == "null"
+            and get_spec().speculative_algorithm is None
+            and len(reqs) > 0
+        )
+        self.pending_state_init = take_pending_state_init(
+            reqs,
+            previous=self.pending_state_init,
+            cow_rows=cow_rows,
+            allow_readonly_ssm=allow_readonly_ssm,
+        )
+
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
+        self.pending_state_init = self.pending_state_init.without_readonly_ssm()
         running_bs = running_batch.batch_size()
 
         # Same invariant as convert_decode_to_extend: the caller ran
@@ -1480,6 +1510,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def _merge_rows(self, other: ScheduleBatch) -> None:
         """Merge membership after the caller has prepared or dropped tracking."""
+        self.pending_state_init = self.pending_state_init.without_readonly_ssm()
         strip_beam_tail(self)
         strip_beam_tail(other)
 

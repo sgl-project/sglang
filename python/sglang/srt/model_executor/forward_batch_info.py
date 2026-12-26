@@ -596,6 +596,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
     mamba_cow_rows: tuple[int, ...] = ()
+    mamba_readonly_ssm_indices: Optional[torch.Tensor] = None
     mamba_clear_indices: Optional[torch.Tensor] = None
     # recurrent history can survive a zero-length full-attention prefix after eviction
     retained_recurrent_state: Optional[torch.Tensor] = None
@@ -1193,6 +1194,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mamba_cow_rows=batch.pending_state_init.cow_rows,
             mamba_cow_src_indices=batch.pending_state_init.cow_sources,
             mamba_cow_dst_indices=batch.pending_state_init.cow_destinations,
+            mamba_readonly_ssm_indices=batch.pending_state_init.readonly_ssm_indices,
             mamba_clear_indices=batch.pending_state_init.clear_indices,
             encoder_lens=batch.encoder_lens,
             encoder_out_cache_loc=batch.encoder_out_cache_loc,
