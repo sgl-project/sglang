@@ -41,26 +41,68 @@ def _native_attn_enabled() -> bool:
     return envs.SGLANG_MINIMAX_NPU_NATIVE_ATTN.get()
 
 
+def _cache_to_bnsd(
+    cache: torch.Tensor, page_size: int, name: str
+) -> Tuple[torch.Tensor, int, int, int]:
+    """View a slot-major or FIA-flattened cache as [pages, page_size, heads, dim]."""
+    if page_size <= 0:
+        raise ValueError(f"{name}: page_size must be positive, got {page_size}")
+    if not cache.is_contiguous():
+        raise ValueError(f"{name}: expected a contiguous zero-copy cache view")
+    if cache.dim() == 3:
+        num_slots, num_heads, head_dim = cache.shape
+        if num_slots % page_size != 0:
+            raise ValueError(
+                f"{name}: slot count {num_slots} is not divisible by "
+                f"page_size={page_size}, shape={tuple(cache.shape)}"
+            )
+        num_pages = num_slots // page_size
+        return (
+            cache.view(num_pages, page_size, num_heads, head_dim),
+            num_pages,
+            num_heads,
+            head_dim,
+        )
+    if cache.dim() != 4:
+        raise ValueError(
+            f"{name}: expected a 3D or 4D cache, got shape {tuple(cache.shape)}"
+        )
+    num_pages, width, num_heads, head_dim = cache.shape
+    if width == page_size:
+        return cache, num_pages, num_heads, head_dim
+    # FIA aliases the paged allocation as [pages * page_size, 1, heads, dim].
+    if width != 1:
+        raise ValueError(
+            f"{name}: unsupported 4D cache shape {tuple(cache.shape)} for "
+            f"page_size={page_size}"
+        )
+    if num_pages % page_size != 0:
+        raise ValueError(
+            f"{name}: FIA slot count {num_pages} is not divisible by "
+            f"page_size={page_size}, shape={tuple(cache.shape)}"
+        )
+    num_pages //= page_size
+    return (
+        cache.view(num_pages, page_size, num_heads, head_dim),
+        num_pages,
+        num_heads,
+        head_dim,
+    )
+
+
 def _kv_cache_to_bnsd(
     k_cache: torch.Tensor, v_cache: torch.Tensor, page_size: int
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
-    """Reshape NHD slot-major KV caches to BNSD [pages, page_size, heads, dim].
-
-    Already-paged 4D inputs pass through unchanged.
-    """
-    if k_cache.dim() == 4:
-        num_pages, _, num_kv_heads, head_dim = k_cache.shape
-        return k_cache, v_cache, num_pages, num_kv_heads, head_dim
-    num_pages = k_cache.shape[0] // page_size
-    num_kv_heads = k_cache.shape[1]
-    head_dim = k_cache.shape[2]
-    return (
-        k_cache.view(num_pages, page_size, num_kv_heads, head_dim),
-        v_cache.view(num_pages, page_size, num_kv_heads, head_dim),
-        num_pages,
-        num_kv_heads,
-        head_dim,
+    """View KV caches as paged BNSD [pages, page_size, heads, dim], zero-copy."""
+    k_bnsd, num_pages, num_kv_heads, head_dim = _cache_to_bnsd(
+        k_cache, page_size, "k_cache"
     )
+    v_bnsd, v_num_pages, _, _ = _cache_to_bnsd(v_cache, page_size, "v_cache")
+    if v_num_pages != num_pages:
+        raise ValueError(
+            f"k_cache and v_cache page counts differ: {num_pages} != {v_num_pages}"
+        )
+    return k_bnsd, v_bnsd, num_pages, num_kv_heads, head_dim
 
 
 def _idx_cache_to_bnsd(
@@ -68,23 +110,21 @@ def _idx_cache_to_bnsd(
     idx_v_cache: Optional[torch.Tensor],
     page_size: int,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], int, int]:
-    """Reshape NHD slot-major index caches to BNSD; already-paged 4D passes through."""
-    if idx_k_cache.dim() == 4:
-        return idx_k_cache, idx_v_cache, idx_k_cache.shape[2], idx_k_cache.shape[3]
-    num_pages = idx_k_cache.shape[0] // page_size
-    idx_kv_heads = idx_k_cache.shape[1]
-    idx_dim = idx_k_cache.shape[2]
-    idx_v_bnsd = (
-        None
-        if idx_v_cache is None
-        else idx_v_cache.view(num_pages, page_size, idx_kv_heads, idx_dim)
+    """View index caches as paged BNSD; FIA 4D inputs are re-viewed zero-copy."""
+    idx_k_bnsd, num_pages, idx_kv_heads, idx_dim = _cache_to_bnsd(
+        idx_k_cache, page_size, "idx_k_cache"
     )
-    return (
-        idx_k_cache.view(num_pages, page_size, idx_kv_heads, idx_dim),
-        idx_v_bnsd,
-        idx_kv_heads,
-        idx_dim,
+    if idx_v_cache is None:
+        return idx_k_bnsd, None, idx_kv_heads, idx_dim
+    idx_v_bnsd, v_num_pages, _, _ = _cache_to_bnsd(
+        idx_v_cache, page_size, "idx_v_cache"
     )
+    if v_num_pages != num_pages:
+        raise ValueError(
+            f"idx_k_cache and idx_v_cache page counts differ: "
+            f"{num_pages} != {v_num_pages}"
+        )
+    return idx_k_bnsd, idx_v_bnsd, idx_kv_heads, idx_dim
 
 
 class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):

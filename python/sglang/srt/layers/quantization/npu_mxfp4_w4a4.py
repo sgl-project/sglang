@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.npu_mxfp4_utils import (
     MXFP4_BLOCK_SIZE,
     NpuMxfp4ConfigBase,
+    is_layer_named,
     local_input_size,
 )
 from sglang.srt.layers.quantization.unquant import (
@@ -70,6 +71,17 @@ class Mxfp4W4A4Config(NpuMxfp4ConfigBase):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 return UnquantizedLinearMethod()
+            if is_layer_named(prefix, self.fp8_channelwise_layers):
+                if is_npu():
+                    from sglang.srt.hardware_backend.npu.quantization import (
+                        linear_method_npu,
+                    )
+
+                    return linear_method_npu.NPUFP8PerChannelLinearMethod(self)
+                raise NotImplementedError(
+                    "Checkpoint FP8 channelwise projections require the NPU "
+                    "per-channel method; refusing an MXFP4 or unquantized fallback."
+                )
             # Preserve the existing fallback for non-aligned visual Linear
             # layers, such as Qwen3.5 vision FC2 with K=4304.
             local_k = local_input_size(layer)
@@ -104,9 +116,12 @@ class Mxfp4W4A4Config(NpuMxfp4ConfigBase):
                 return UnquantizedFusedMoEMethod(layer.use_flashinfer_trtllm_moe)
             if is_npu():
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
+                    NPUW4A4MXFP4OfflineMoEMethod,
                     NPUW4A4MXFP4OnlineMoEMethod,
                 )
 
+                if self.is_checkpoint_mxfp4_serialized:
+                    return NPUW4A4MXFP4OfflineMoEMethod(self)
                 return NPUW4A4MXFP4OnlineMoEMethod(self)
             logger.warning(
                 "MXFP4 W4A4 MoE is only implemented for the Ascend NPU backend "

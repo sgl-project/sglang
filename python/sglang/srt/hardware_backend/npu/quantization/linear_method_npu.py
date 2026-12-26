@@ -6,8 +6,12 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
+from sglang.srt.layers.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
-from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
+from sglang.srt.layers.quantization.npu_mxfp4_utils import (
+    MXFP4_BLOCK_SIZE,
+    validate_fp8_channelwise_layout,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -181,6 +185,83 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
         if x.ndim > 2:
             out = out.reshape(*original_shape[:-1], out.shape[-1])
         return out
+
+
+class NPUFP8PerChannelLinearMethod(_NPULinearMethodBase):
+    """Load E4M3 per-output-channel weights and dynamically quantize activations."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        from torch import float8_e4m3fn
+
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        weight = ModelWeightParameter(
+            data=torch.empty(
+                sum(output_partition_sizes),
+                input_size_per_partition,
+                dtype=float8_e4m3fn,
+            ),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight", weight)
+        scale = ChannelQuantScaleParameter(
+            data=torch.empty((sum(output_partition_sizes), 1), dtype=torch.float32),
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight_scale", scale)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if layer.weight.dtype != torch.float8_e4m3fn:
+            raise TypeError(
+                "Expected pre-quantized FP8 E4M3 weight, got "
+                f"{layer.weight.dtype}; refusing a quantization fallback."
+            )
+        if layer.weight_scale.dtype != torch.float32:
+            raise TypeError(
+                f"Expected FP32 per-channel scale, got {layer.weight_scale.dtype}."
+            )
+        validate_fp8_channelwise_layout(layer.weight.shape, layer.weight_scale.shape)
+        layer.weight = Parameter(layer.weight.data.transpose(0, 1), requires_grad=False)
+        layer.weight_scale = Parameter(
+            layer.weight_scale.data.reshape(-1), requires_grad=False
+        )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        original_shape = x.shape
+        original_dtype = x.dtype
+        x_2d = x.reshape(-1, original_shape[-1]) if x.ndim > 2 else x
+        if x_2d.numel() == 0:
+            return x.new_empty((*original_shape[:-1], layer.weight.shape[-1]))
+        # Channelwise FP8 weights require E4M3 activations too. The operator's
+        # default output is INT8, which cannot be consumed by the E4M3 matmul.
+        quantized_x, dynamic_scale = npu_quant_ops.dynamic_quant(
+            x_2d, dst_type=torch.float8_e4m3fn
+        )
+        out = npu_matmul_ops.quant_matmul(
+            quantized_x,
+            layer.weight,
+            layer.weight_scale,
+            pertoken_scale=dynamic_scale.flatten(),
+            bias=bias,
+            output_dtype=original_dtype,
+        )
+        return out.reshape(*original_shape[:-1], out.shape[-1]) if x.ndim > 2 else out
 
 
 def _npu_w8a8_mxfp8_quant_matmul(

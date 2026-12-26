@@ -3291,6 +3291,8 @@ class AscendAttnBackend(AttentionBackend):
                     and forward_batch.encoder_lens is None
                     and layer.logit_cap == 0
                     and not getattr(self, "use_native_sdpa", False)
+                    # flash_attention_qlens is arch22-only; ALiBi has its own op.
+                    and (self.use_alibi or not is_npu_arch35())
                 ):
                     if not self.use_alibi:
                         query = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
