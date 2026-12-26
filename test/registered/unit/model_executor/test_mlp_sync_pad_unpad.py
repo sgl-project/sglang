@@ -22,7 +22,7 @@ from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.managers.scheduler_components.dp_attn import MLPSyncBatchInfo
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -35,7 +35,7 @@ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -139,6 +139,51 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         self.assertEqual(pruned.shape, (0, 4))
         # Attention and MLP execution still use the padded mode.
         self.assertEqual(batch.forward_mode, ForwardMode.EXTEND)
+
+    def test_idle_dummy_extend_drops_padded_rows_before_logits(self):
+        """An idle DP rank padded to a prefill-graph bucket must drop all padded rows
+        before the LM head rather than computing logits for every padded token."""
+        padded_tokens = 128
+        vocab_size = 16
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(padded_tokens, dtype=torch.int64),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([padded_tokens]),
+            out_cache_loc=torch.zeros(padded_tokens, dtype=torch.int64),
+            seq_lens_sum=padded_tokens,
+            positions=torch.arange(padded_tokens, dtype=torch.int64),
+            extend_seq_lens=torch.tensor([padded_tokens], dtype=torch.int32),
+            extend_seq_lens_cpu=[padded_tokens],
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            _original_forward_mode=ForwardMode.IDLE,
+            _original_batch_size=0,
+        )
+        hidden = torch.randn(padded_tokens, 4)
+        hidden_before_norm = torch.randn(padded_tokens, 4)
+        aux_list = [torch.randn(padded_tokens, 4), torch.randn(padded_tokens, 4)]
+        metadata = LogitsMetadata.from_forward_batch(batch)
+        pruned, pruned_before_norm, aux_pruned, *_ = LogitsProcessor._get_pruned_states(
+            None, hidden, hidden_before_norm, aux_list, metadata
+        )
+        self.assertEqual(pruned.shape, (0, 4))
+        self.assertEqual(pruned_before_norm.shape, (0, 4))
+        self.assertEqual([t.shape for t in aux_pruned], [(0, 4), (0, 4)])
+
+        lm_head = torch.nn.Linear(4, vocab_size, bias=False).requires_grad_(False)
+        with published_topology():
+            output = LogitsProcessor(SimpleNamespace(vocab_size=vocab_size))(
+                batch.input_ids, hidden, lm_head, batch
+            )
+        self.assertEqual(output.next_token_logits.shape, (0, vocab_size))
+
+        # Decode-time IDLE batches (not relabeled to EXTEND) must keep their padded rows.
+        decode_idle_meta = LogitsMetadata(forward_mode=ForwardMode.IDLE)
+        decode_pruned, *_ = LogitsProcessor._get_pruned_states(
+            None, hidden[:4], None, None, decode_idle_meta
+        )
+        self.assertEqual(decode_pruned.shape, (4, 4))
 
     def test_init_mlp_sync_metadata_scales_speculative_request_width(self):
         spec_info = SimpleNamespace(

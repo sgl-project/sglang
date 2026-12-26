@@ -492,11 +492,18 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
+    # MLP-sync relabeled an IDLE rank into a dummy EXTEND for DP prefill graphs.
+    is_idle_dummy_extend: bool = False
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
         # graphs. It still has no real request whose last token needs logits.
         forward_mode = forward_batch.forward_mode
+        is_idle_dummy_extend = (
+            forward_batch._original_forward_mode == ForwardMode.IDLE
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+        )
         if forward_batch._original_forward_mode == ForwardMode.IDLE:
             forward_mode = ForwardMode.IDLE
         if (
@@ -562,6 +569,7 @@ class LogitsMetadata:
             dp_padding_mode=DpPaddingMode.SUM_LEN,
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
+            is_idle_dummy_extend=is_idle_dummy_extend,
         )
 
     def compute_dp_attention_metadata(self):
@@ -1128,7 +1136,16 @@ class LogitsProcessor(nn.Module):
             or logits_metadata.forward_mode.is_draft_extend_v2()
         ):
             draft_extend_select_index = logits_metadata.draft_extend_select_index
-            if draft_extend_select_index is not None:
+            if logits_metadata.is_idle_dummy_extend:
+                # A dummy EXTEND padded from IDLE carries bucket-sized rows for
+                # prefill-graph shape matching, not real requests.
+                pruned_states = hidden_states[:0]
+                pruned_states_before_norm = (
+                    hidden_states_before_norm[:0]
+                    if hidden_states_before_norm is not None
+                    else None
+                )
+            elif draft_extend_select_index is not None:
                 # The draft-extend graph returns LAST hidden states alongside
                 # selected logits. Build selected variants for every hidden-state
                 # representation; FULL capture below still uses the original
@@ -1143,7 +1160,13 @@ class LogitsProcessor(nn.Module):
                 pruned_states = hidden_states
                 pruned_states_before_norm = hidden_states_before_norm
             if aux_hidden_states is not None:
-                if draft_extend_select_index is not None:
+                if logits_metadata.is_idle_dummy_extend:
+                    aux_pruned_states = (
+                        aux_hidden_states[:0]
+                        if isinstance(aux_hidden_states, torch.Tensor)
+                        else [hidden[:0] for hidden in aux_hidden_states]
+                    )
+                elif draft_extend_select_index is not None:
                     aux_pruned_states = (
                         aux_hidden_states[draft_extend_select_index]
                         if isinstance(aux_hidden_states, torch.Tensor)
