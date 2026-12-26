@@ -5,7 +5,9 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 NORM_CTRL_HIDDEN_SIZE = 2304
-NORM_CTRL_ATTN_RES_MAX_TOKENS = 64
+# The fused BF16 kernel writes no T-sized FP32 temporary, so prefill-length
+# sequences can use it instead of the unfused attn-res path.
+NORM_CTRL_ATTN_RES_MAX_TOKENS = 1 << 20
 NORM_CTRL_LOOP_MAX_TOKENS = 32
 NORM_CTRL_GATE_RANK = 64
 
