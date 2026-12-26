@@ -188,6 +188,16 @@ fn smart_resize(
         h_bar = ceil_by_factor(h * beta, factor);
         w_bar = ceil_by_factor(w * beta, factor);
     }
+    // The downscale branch floors without a lower clamp, so a very thin frame
+    // against a small `max_pixels` can floor a side to 0. The image-side
+    // `smart_resize` rejects the same degenerate case; a 0 dimension would
+    // otherwise feed a 0-sized resize downstream, so reject it here too.
+    if h_bar == 0.0 || w_bar == 0.0 {
+        return Err(MmError::invalid_input(format!(
+            "smart_resize: {height}x{width} degenerates to {h_bar}x{w_bar} at \
+             max_pixels={max_pixels}; frame is too thin for this pixel budget"
+        )));
+    }
     Ok((h_bar as usize, w_bar as usize))
 }
 
@@ -317,6 +327,22 @@ mod tests {
         };
         assert_eq!(s.presize(&capped, 4, 288, 352).unwrap(), (196, 224));
         assert!(s.presize(&config, 4, 10, 2010).is_err(), "aspect ratio");
+    }
+
+    /// A frame within `MAX_RATIO` but very thin against a small `max_pixels`
+    /// floors a side toward 0 in the downscale branch; reject that degenerate
+    /// result rather than return a 0 dimension (parity with the image-side
+    /// `smart_resize`).
+    #[test]
+    fn smart_resize_rejects_degenerate_downscale() {
+        // 10x2000 is ratio 200 (== MAX_RATIO, allowed); at max_pixels 50_000 the
+        // height floors to 0 without the guard.
+        assert!(smart_resize(10, 2000, 28.0, 100_352.0, 50_000.0).is_err());
+        // A normal frame still resizes (matches the existing capped presize case).
+        assert_eq!(
+            smart_resize(288, 352, 28.0, 100_352.0, 50_000.0).unwrap(),
+            (196, 224)
+        );
     }
 
     #[test]
