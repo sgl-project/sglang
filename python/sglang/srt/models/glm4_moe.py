@@ -90,7 +90,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import configure_eagle3_capture
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform, get_stream
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -1366,6 +1366,12 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
         return super().load_weights(weights)
 
     def _resolve_nextn_quant_config(self, config, quant_config):
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                remap_nextn_exclusions,
+            )
+
+            quant_config = remap_nextn_exclusions(self, config, quant_config)
         if quant_config is None or quant_config.get_name() != "quark":
             return quant_config
 

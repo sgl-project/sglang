@@ -924,6 +924,14 @@ class FusedMoE(torch.nn.Module):
     ):
         # Load grouped weight scales for group quantization
         # or model weights
+        if _is_sail and loaded_weight.dtype != expert_data.dtype:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                prepare_mixed_fp4_shard,
+            )
+
+            loaded_weight = prepare_mixed_fp4_shard(
+                _weight_layout_method(self), expert_data, loaded_weight
+            )
         if shard_id == "w2":
             self._load_w2(
                 shard_id=shard_id,

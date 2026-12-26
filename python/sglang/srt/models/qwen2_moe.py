@@ -126,6 +126,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
+    is_sail,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -369,6 +370,8 @@ def _smallm_router_topk_output(block, hidden_states):
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
+    _mega_moe_front = None
+
     def __init__(
         self,
         layer_id: int,
@@ -512,6 +515,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
+        if self._use_mega_moe and is_sail():
+            from sglang.srt.hardware_backend.sail.moe.qwen import configure_mega_moe
+
+            self._mega_moe_front = configure_mega_moe(self, config)
 
     def get_moe_weights(self):
         return get_local_expert_weights(self)
@@ -749,12 +756,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
 
         num_tokens = hidden_states.shape[0]
-        shared_output = None
+        shared_output = finalize_shared = None
         topk_ids = None
         topk_weights = None
         if num_tokens > 0:
-            router_logits, _ = self.gate(hidden_states)
-            shared_output = self._forward_shared_experts(hidden_states)
+            if self._mega_moe_front is None:
+                router_logits, _ = self.gate(hidden_states)
+                shared_output = self._forward_shared_experts(hidden_states)
+            else:
+                router_logits, finalize_shared = self._mega_moe_front(
+                    self, hidden_states, forward_batch
+                )
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
@@ -782,6 +794,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
         if shared_output is not None:
             final_hidden_states.add_(shared_output)
+        elif finalize_shared is not None:
+            finalize_shared(final_hidden_states)
         return final_hidden_states
 
     @property

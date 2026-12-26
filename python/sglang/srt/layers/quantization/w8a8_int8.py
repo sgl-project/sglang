@@ -103,6 +103,15 @@ class W8A8Int8Config(QuantizationConfig):
     def from_config(cls, config: Dict[str, Any]) -> W8A8Int8Config:
         return cls(config)
 
+    if _is_sail:
+
+        def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                remap_exclusions,
+            )
+
+            remap_exclusions(self, hf_to_sglang_mapper)
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -118,6 +127,12 @@ class W8A8Int8Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return W8A8Int8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.quantization.moe import (
+                    make_int8_moe_method,
+                )
+
+                return make_int8_moe_method(self)
             return W8A8Int8MoEMethod(self)
         return None
 

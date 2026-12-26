@@ -39,7 +39,11 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_mega_moe
+
+        validate_mega_moe(platform.device_sm)
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
@@ -86,19 +90,34 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
     validate_flydsl_decode_capacity(server_args)
-    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+    platform = get_platform()
+    remote_instance = parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe import mega_moe_config as sail
+
+        sail.validate_remote_loading(cfg, remote_instance)
+    if remote_instance:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
+    limits = (
+        sail.resolve_token_budget(cfg, model_config, server_args)
+        if platform.is_sail
+        else None
+    )
     sm90_mxfp4 = (
-        get_platform().is_sm90
+        not platform.is_sail
+        and platform.is_sm90
         and model_config.is_fp4_experts
         and not envs.SGLANG_DSV4_FP4_DEQUANT.get()
     )
-    if sm90_mxfp4 or mega_moe_needs_token_budget(
+    required = sm90_mxfp4 or limits is not None
+    if required or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch, sm90_mxfp4=sm90_mxfp4)
+        validate_mega_moe_token_budget(
+            server_args, model_arch, sm90_mxfp4=sm90_mxfp4, limits=limits
+        )
 
 
 # An automatically sized request pool holds at most this many requests per
@@ -254,10 +273,10 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
 
 
 def validate_mega_moe_token_budget(
-    server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False
+    server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False, limits=None
 ) -> None:
     cfg = resolving_view(server_args)
-    if cfg.moe_a2a_backend != "megamoe":
+    if cfg.moe_a2a_backend != "megamoe" and limits is None:
         return
     if get_platform().is_hip:
         return
@@ -267,20 +286,28 @@ def validate_mega_moe_token_budget(
     )
     if cfg.disaggregation_mode != "prefill":
         request_cap = cfg.max_running_requests
-        if (sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH) and request_cap is None:
+        if (
+            sm90_mxfp4 or limits is not None or model_label == ERNIE5_5_MOE_ARCH
+        ) and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if request_cap is not None and (
             sm90_mxfp4
+            or limits is not None
             or model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
         ):
             # Repacked experts need the eager batch to fit even past the last graph.
+            if limits is not None:
+                # Even a smaller global cap allows one request per DP worker.
+                request_cap = max(request_cap, cfg.attn_dp_size)
             eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)
                 if cfg.speculative_algorithm
                 else 1
             )
+            if limits is not None:
+                tokens_per_request = max(tokens_per_request, limits.draft_width)
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
         if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
@@ -319,13 +346,14 @@ def validate_mega_moe_token_budget(
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi:
+    if kimi or (limits is not None and limits.cover_prefill):
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
             prefill_tokens = max(
                 prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
             )
+    if kimi:
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
@@ -343,7 +371,11 @@ def validate_mega_moe_token_budget(
     if cfg.enable_prefill_cp:
         token_partition_size = cfg.attn_cp_size
         token_partition_name = "attn_cp_size"
-        token_alignment = token_partition_size if kimi else 1
+        token_alignment = (
+            token_partition_size
+            if kimi or (limits is not None and limits.align_cp)
+            else 1
+        )
         local_chunked_prefill_size = (
             prefill_tokens + token_partition_size - 1
         ) // token_partition_size
@@ -355,6 +387,14 @@ def validate_mega_moe_token_budget(
             1,
         )
         local_chunked_prefill_size = cfg.chunked_prefill_size
+        if limits is not None and limits.cover_prefill:
+            local_chunked_prefill_size = prefill_tokens
+        if limits is not None and limits.sp_width > 1:
+            token_partition_size, token_alignment = limits.sp_width, 1
+            token_partition_name = "attn_tp_size (after attention DP)"
+            local_chunked_prefill_size = limits.sp_prefill_rows(
+                cfg, local_chunked_prefill_size
+            )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

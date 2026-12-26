@@ -46,6 +46,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKOutputFormat
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.quantization.utils import is_layer_skipped
@@ -79,6 +80,7 @@ from sglang.srt.models.step3p7 import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_parallel,
+    get_platform,
     get_spec,
     should_skip_vision_tower,
 )
@@ -314,6 +316,14 @@ class Step5MLP(nn.Module):
         return output
 
 
+def _local_mega_moe():
+    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+        from sglang.srt.hardware_backend.sail.moe import step5
+
+        return step5
+    return None
+
+
 class Step5MoE(nn.Module):
     def __init__(
         self,
@@ -347,10 +357,14 @@ class Step5MoE(nn.Module):
             output_format=TopKOutputFormat.STANDARD,
             layer_id=layer_id,
         )
-        keep_bf16 = quant_config is None or is_layer_skipped(
-            add_prefix("experts.w13_weight", prefix), quant_config.ignored_layers
-        )
-        self.experts = FusedMoE(
+        if local := _local_mega_moe():
+            experts_cls, keep_bf16 = local.select_experts(quant_config, prefix)
+        else:
+            experts_cls = FusedMoE
+            keep_bf16 = quant_config is None or is_layer_skipped(
+                add_prefix("experts.w13_weight", prefix), quant_config.ignored_layers
+            )
+        self.experts = experts_cls(
             num_experts=config.moe_num_experts,
             top_k=config.moe_top_k,
             layer_id=layer_id,
@@ -633,11 +647,13 @@ def final_norm_with_pre_norm(
 
 
 def _step5_stage_facts(config: Step5Config, layer_id: int):
+    # Local experts consume TP-replicated inputs and return TP partials.
+    sparse_layers = () if _local_mega_moe() else config.moe_layer_list
     return (
         declare_attn(),
         declare_ffn(
-            sparse=layer_id in config.moe_layer_list,
-            next_layer_sparse=layer_id + 1 in config.moe_layer_list,
+            sparse=layer_id in sparse_layers,
+            next_layer_sparse=layer_id + 1 in sparse_layers,
         ),
     )
 
@@ -788,9 +804,15 @@ _EXPERT_PARAMS_MAPPING = (
 )
 
 
+def _expert_params_mapping():
+    if local := _local_mega_moe():
+        return _EXPERT_PARAMS_MAPPING + local.MXFP4_SCALES
+    return _EXPERT_PARAMS_MAPPING
+
+
 def _required_shards(name: str) -> frozenset:
     for mapping, matches in (
-        (_EXPERT_PARAMS_MAPPING, lambda param: name.endswith(f".experts.{param}")),
+        (_expert_params_mapping(), lambda param: name.endswith(f".experts.{param}")),
         (_STACKED_PARAMS_MAPPING, lambda param: f".{param}." in name),
     ):
         shards = frozenset(shard for param, _, shard in mapping if matches(param))
@@ -879,7 +901,7 @@ class Step5ForCausalLM(nn.Module):
         head, marker, tail = name.rpartition(".moe.")
         if not marker:
             return None
-        for param_name, source, shard in _EXPERT_PARAMS_MAPPING:
+        for param_name, source, shard in _expert_params_mapping():
             if tail != source:
                 continue
             target = f"{head}.moe.experts.{param_name}"

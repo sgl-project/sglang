@@ -134,6 +134,8 @@ class TestPPUCISuite(unittest.TestCase):
         runner.validate_all_suites([r for r in registrations if r.backend == ppu])
         self.assertIn(SUITE, runner.PER_COMMIT_SUITES[ppu])
         enabled, _ = runner.filter_tests(registrations, ppu, [SUITE])
+        for test in enabled:
+            self.assertGreater(test.est_time, 0, test.filename)
         paths = {
             Path(r.filename).relative_to(REPO / "test/registered").as_posix()
             for r in enabled
@@ -143,7 +145,12 @@ class TestPPUCISuite(unittest.TestCase):
                 "core/test_basic_sanity.py",
                 "core/test_basic_sanity_eagle3.py",
                 "core/test_basic_sanity_dflash.py",
+                "kernels/ops/moe/test_fp8_mega_moe_ppu.py",
+                "kernels/ops/moe/test_int8_mega_moe_ppu.py",
                 "ppu/test_sail_attention_backends.py",
+                "ppu/test_sail_mega_moe_quantization.py",
+                "ppu/test_sail_qwen_megamoe.py",
+                "ppu/test_step5_mxfp4_moe.py",
             },
             paths,
         )

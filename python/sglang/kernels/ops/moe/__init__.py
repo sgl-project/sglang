@@ -22,6 +22,7 @@ for _op, _mod, _caps in (
     ("moe.pack_shared_routed", "ergo", spec.CUDA_OR_HIP),
     ("moe.expert_rmsnorm_weighted_sum_indexed", "ep_moe_kernels", spec.CUDA_OR_HIP),
     ("moe.shared_expert_gate", None, spec.CUDA_SM90_PLUS),
+    ("moe.sigmoid_gate_mul_add_bf16", "shared_gate_finalize", spec.CUDA_OR_HIP),
     ("moe.beam_decode_gemv", None, spec.CUDA_SM103_ONLY),
 ):
     register_op(_op, KernelBackend.TRITON, _caps, module=_mod)

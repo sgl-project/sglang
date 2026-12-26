@@ -23,6 +23,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.parameter import GroupQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import get_device_sm, is_sail
 
 _is_sail = is_sail()
@@ -51,10 +52,7 @@ def resolve_mixed_mxfp4_method(config, layer, prefix):
     from sglang.srt.layers.quantization.compressed_tensors.utils import (
         should_ignore_layer,
     )
-    from sglang.srt.layers.quantization.mxfp4 import (
-        Mxfp4DynamicQuantMoEMethod,
-        Mxfp4MoEMethod,
-    )
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4DynamicQuantMoEMethod
     from sglang.srt.layers.quantization.unquant import (
         UnquantizedFusedMoEMethod,
         UnquantizedLinearMethod,
@@ -90,7 +88,11 @@ def resolve_mixed_mxfp4_method(config, layer, prefix):
     ):
         return UnquantizedFusedMoEMethod()
     if config.is_checkpoint_mxfp4_serialized:
-        return Mxfp4MoEMethod(prefix=prefix)
+        from sglang.srt.hardware_backend.sail.quantization.moe import (
+            make_mxfp4_moe_method,
+        )
+
+        return make_mxfp4_moe_method(prefix)
     return Mxfp4DynamicQuantMoEMethod()
 
 
@@ -98,6 +100,127 @@ def preprocess_sail_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
     from deep_gemm import preprocess_mxfp4_scales
 
     return preprocess_mxfp4_scales(scales)
+
+
+def mega_moe_precision() -> str:
+    """Select SAIL MegaMoE precision using the framework's internal labels."""
+    w4a8 = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+    w4a16 = (
+        envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
+        or envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
+    )
+    if w4a8 and w4a16:
+        raise ValueError("SAIL MegaMoE W4A8 and W4A16 are mutually exclusive.")
+    return "fp8xmxfp4" if w4a8 else "bf16xmxfp4" if w4a16 else "mxf4xmxf4"
+
+
+def is_mixed_mega_moe(method) -> bool:
+    return (
+        getattr(method, "is_fp4_expert", False) and get_moe_a2a_backend().is_megamoe()
+    )
+
+
+def mixed_fp4_scale_kwargs(method) -> dict:
+    """Keep raw E8M0 bytes for mixed MegaMoE checkpoints only."""
+    if is_mixed_mega_moe(method):
+        return {"fp4_scale_dtype": torch.uint8}
+    return {}
+
+
+def prepare_mixed_fp4_shard(
+    method, target: torch.Tensor, shard: torch.Tensor
+) -> torch.Tensor:
+    """Encode scales after shared-expert requantization, before a lossy copy."""
+    # Mixed experts store the packed weights as int8 and only the scales as
+    # uint8. A numeric copy of a sub-unit multiplier into uint8 yields zero.
+    if target.dtype == torch.uint8 and getattr(method, "is_fp4_expert", False):
+        return _raw_mxfp4_scales(shard)
+    return shard
+
+
+def process_mixed_mega_moe_weights(method, layer) -> bool:
+    """Claim packed FP4 experts before the shared FP8 post-load processors."""
+    if not is_mixed_mega_moe(method):
+        return False
+    if method.dequant_fp4_to_fp8:
+        raise ValueError(
+            "SAIL mixed FP8/MXFP4 MegaMoE requires packed FP4 experts; "
+            "unset SGLANG_DSV4_FP4_DEQUANT."
+        )
+    process_mega_moe_weights(
+        layer,
+        mma_type=mega_moe_precision(),
+        with_bias=method.with_bias,
+        scale_names=("w13_weight_scale_inv", "w2_weight_scale_inv"),
+    )
+    return True
+
+
+def validate_mega_moe_eplb(mma_type: str, enable_eplb: bool) -> None:
+    if mma_type == "fp8xmxfp4" and enable_eplb:
+        raise ValueError(
+            "SAIL W4A8 MegaMoE does not support --enable-eplb: inverse scales "
+            "are bank-local and cannot follow mixed-source expert migration."
+        )
+
+
+def _raw_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
+    """Normalize raw E8M0 bytes or FP32 multipliers from mixed FP8 checkpoints."""
+    if scales.dtype == torch.uint8:
+        return scales.contiguous()
+    if scales.dtype == getattr(torch, "float8_e8m0fnu", None):
+        return scales.view(torch.uint8).contiguous()
+    if scales.dtype != torch.float32:
+        raise ValueError("SAIL MegaMoE requires raw E8M0 or FP32 MXFP4 scales.")
+    exponents = scales.contiguous().view(torch.int32).bitwise_right_shift(23)
+    restored = torch.ldexp(torch.ones_like(scales), exponents - 127)
+    if not torch.equal(scales, restored) or not bool(
+        ((exponents >= 0) & (exponents < 255)).all()
+    ):
+        raise ValueError("SAIL MegaMoE MXFP4 scales must be finite E8M0 powers of two.")
+    return exponents.to(torch.uint8)
+
+
+def process_mega_moe_weights(
+    layer,
+    *,
+    mma_type: str,
+    with_bias: bool,
+    scale_names: Tuple[str, str] = ("w13_weight_scale", "w2_weight_scale"),
+) -> None:
+    """Build SAIL MegaMoE weights before regular scale preprocessing."""
+    if mma_type == "fp8xmxfp4":
+        validate_mega_moe_eplb(mma_type, get_exec().moe.enable_eplb)
+    if getattr(layer, "_mega_moe_weights_built", False):
+        return
+    if with_bias:
+        raise ValueError("SAIL MegaMoE does not support expert bias")
+    import deep_gemm
+
+    transform = getattr(
+        deep_gemm,
+        {
+            "mxf4xmxf4": "transform_weights_for_mega_moe",
+            "fp8xmxfp4": "transform_weights_for_w4a8_mega_moe",
+            "bf16xmxfp4": "transform_weights_for_w4a16_mega_moe",
+        }[mma_type],
+    )
+    w13_scale, w2_scale = (getattr(layer, name) for name in scale_names)
+    l1_pair, l2_pair = transform(
+        (layer.w13_weight.data.view(torch.uint8), _raw_mxfp4_scales(w13_scale.data)),
+        (layer.w2_weight.data.view(torch.uint8), _raw_mxfp4_scales(w2_scale.data)),
+    )
+    layer.mega_l1_weights = l1_pair
+    layer.mega_l2_weights = l2_pair
+    layer.w13_weight.data = l1_pair[0]
+    w13_scale.data = l1_pair[1]
+    layer.w2_weight.data = l2_pair[0]
+    w2_scale.data = l2_pair[1]
+    layer._mega_moe_mma_type = mma_type
+    layer._mega_moe_weights_localized = True
+    layer._mega_moe_weights_built = True
+    layer._mxfp4_backend = "deep_gemm"
+    torch.cuda.empty_cache()
 
 
 def _uses_deepgemm(backend) -> bool:
@@ -130,10 +253,17 @@ def validate_w4a16_modes(
     the hook could report the combination, so that half of the check stays with
     ``Mxfp4MoEMethod``.
     """
-    if valu_enabled and mma_enabled:
-        raise ValueError("SAIL MXFP4 W4A16 VALU and MMA modes are mutually exclusive.")
+    # Resolve explicit backends during parsing; do not read flags without W4A16.
     if not (valu_enabled or mma_enabled):
         return
+    backend = get_moe_a2a_backend() if a2a_backend is None else a2a_backend
+    if backend == "megamoe" or (
+        backend is not None and not isinstance(backend, str) and backend.is_megamoe()
+    ):
+        mega_moe_precision()
+        return
+    if valu_enabled and mma_enabled:
+        raise ValueError("SAIL MXFP4 W4A16 VALU and MMA modes are mutually exclusive.")
     if check_hardware and mma_enabled and get_device_sm() < 89:
         raise ValueError("SAIL MXFP4 W4A16 MMA requires SM89+.")
     if not _uses_deepgemm(

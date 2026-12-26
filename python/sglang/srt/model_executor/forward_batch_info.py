@@ -75,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_parallel,
+    get_platform,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -2618,6 +2619,8 @@ def enable_num_token_non_padded():
         get_parallel().moe_ep_size > 1
         or world_dp_gather_enabled()
         or get_moe_a2a_backend().is_customized()
+        # A replayed SAIL MegaMoE graph can contain padding even at EP=1.
+        or (get_platform().is_sail and get_moe_a2a_backend().is_megamoe())
     ):
         return True
     # DP attention + TP MoE gathers each rank's whole padded chunk into the MoE,

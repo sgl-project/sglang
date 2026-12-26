@@ -394,12 +394,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         use_sail_deepgemm_for_auto = False
         if _is_sail:
             from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
+                compressed_fp8_layout,
                 deepgemm_moe_selected_for_a2a,
                 deepgemm_moe_selected_for_auto,
             )
 
             use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
             use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
+            self.use_flashinfer_trtllm, self._deepgemm_block_shape = (
+                compressed_fp8_layout(
+                    moe_runner_backend,
+                    self.weight_block_size,
+                    use_sail_deepgemm_for_a2a,
+                )
+            )
 
         if use_sail_deepgemm_for_a2a:
             moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
@@ -504,7 +512,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 a2_scale=layer.w2_input_scale,
             )
             return self.runner.run(dispatch_output, quant_info)
-        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:
+        elif self.weight_quant.strategy == QuantizationStrategy.BLOCK and not (
+            _is_sail and self._deepgemm_block_shape is not None
+        ):
             if self.use_flashinfer_trtllm:
                 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                     get_activation_type,
@@ -545,7 +555,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                     == QuantizationStrategy.CHANNEL,
                     w13_scale=layer.w13_weight_scale,
                     w2_scale=layer.w2_weight_scale,
-                    block_shape=None,
+                    block_shape=self._deepgemm_block_shape if _is_sail else None,
                 )
             else:
                 quant_info = self.get_triton_quant_info(layer)

@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     model_execution_configs_installed,
@@ -920,6 +921,12 @@ def resolve_shared_experts_config(
     Class hooks decide fusion, layer-appended columns and per-layer exceptions;
     ``quant_config`` is read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
+    if get_platform().is_sail and not disabled:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+            requires_separate_shared_experts,
+        )
+
+        disabled = requires_separate_shared_experts(quant_config)
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
         reason = gate(hf_config, quant_config) if gate is not None else None
