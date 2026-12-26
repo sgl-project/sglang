@@ -553,6 +553,10 @@ const RELAYED_BY: &[(&str, &[&str])] = &[
     ("BeginWeightUpdateReqInput", &["/begin_weight_update"]),
     ("EndWeightUpdateReqInput", &["/end_weight_update"]),
     ("PluginWeightUpdateReqInput", &["/plugin_weight_update"]),
+    (
+        "UpdateWeightsFromModelExpressReqInput",
+        &["/update_weights_from_modelexpress"],
+    ),
     ("PauseGenerationReqInput", &["/pause_generation"]),
     ("ContinueGenerationReqInput", &["/continue_generation"]),
     ("PdRoleSwitchReqInput", &["/pd_role_switch"]),
@@ -1365,6 +1369,7 @@ mod tests {
                 rmpv::Value::from("last_gen_throughput"),
                 rmpv::Value::from(1.5),
             ),
+            (rmpv::Value::from("world_size"), rmpv::Value::from(4)),
             (
                 rmpv::Value::from("rust_server_startup_time"),
                 rmpv::Value::Map(vec![
@@ -1461,6 +1466,7 @@ mod tests {
             3
         );
         assert_eq!(body["internal_states"][0]["last_gen_throughput"], 1.5);
+        assert_eq!(body["internal_states"][0]["world_size"], 4);
         // A registered field passes through after the typed ones, its integer
         // keys stringified as Python's are; one the scheduler did not set
         // stays absent.
