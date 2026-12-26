@@ -202,8 +202,12 @@ class HiCacheHF3FS(HiCacheStorage):
         use_mock_client: bool = False,
         enable_storage_metrics: bool = False,
         tp_size: int = 1,
+        is_rank_replicated: Optional[bool] = None,
+        is_storage_writer: Optional[bool] = None,
     ):
-        self.rank = rank
+        if is_rank_replicated is None:
+            is_rank_replicated = is_mla_model
+        self.rank = 0 if is_rank_replicated else rank
         self.tp_rank = rank
         self.tp_size = tp_size
         self.file_path = file_path
@@ -221,10 +225,9 @@ class HiCacheHF3FS(HiCacheStorage):
         self.use_mock_client = use_mock_client
         self.numel = self.bytes_per_page // self.dtype.itemsize
         self.num_pages = self.file_size // self.bytes_per_page
-        self.skip_backup = False
-        if self.is_mla_model and self.rank != 0:
-            self.skip_backup = True
-            self.rank = 0
+        if is_storage_writer is None:
+            is_storage_writer = rank == self.rank
+        self.skip_backup = not is_storage_writer
 
         self.is_zero_copy = False
 
@@ -361,10 +364,9 @@ class HiCacheHF3FS(HiCacheStorage):
             # Use local metadata client for single-machine deployment
             metadata_client = Hf3fsLocalMetadataClient()
 
-        rank_for_path = 0 if is_mla_model else rank
+        rank_for_path = 0 if storage_config.is_rank_replicated else rank
         return HiCacheHF3FS(
             rank=rank,
-            # Let all ranks use the same file path for MLA model
             file_path=f"{config['file_path_prefix']}.{rank_for_path}.bin",
             file_size=int(config["file_size"]),
             numjobs=int(config["numjobs"]),
@@ -378,6 +380,8 @@ class HiCacheHF3FS(HiCacheStorage):
             use_mock_client=use_mock_client,
             enable_storage_metrics=storage_config.enable_storage_metrics,
             tp_size=storage_config.tp_size,
+            is_rank_replicated=storage_config.is_rank_replicated,
+            is_storage_writer=storage_config.is_storage_writer,
         )
 
     def _batch_get(
@@ -438,7 +442,6 @@ class HiCacheHF3FS(HiCacheStorage):
         keys: List[str],
         values: Optional[Any] = None,
     ) -> List[bool]:
-        # In MLA backend, only one rank needs to backup the KV cache
         if self.skip_backup:
             return True
 
