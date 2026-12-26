@@ -13,6 +13,8 @@ from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
@@ -694,6 +696,99 @@ class _WriteBackBatchingSuite:
         match = match_seq(cache, younger)
         self.assertEqual(match.device_prefix_len, 0)
         self.assertEqual(match.host_hit_length, 2 * PAGE)
+        cache.sanity_check()
+
+    def test_a_swa_walk_retries_a_leaf_whose_backup_failed_after_a_demote(self):
+        """Demoting a backed leaf makes host room for an earlier declined backup."""
+        window = 4 * PAGE
+        cache, allocator, kv_host, swa_host = hybrid_write_back_cache(
+            self.tree_core_backend,
+            device_tokens=16 * PAGE,
+            swa_device_tokens=16 * PAGE,
+            host_tokens=16 * PAGE,
+            swa_host_tokens=16 * PAGE,
+            sliding_window=window,
+        )
+        short = list(range(PAGE))
+        backed = list(range(100, 100 + window))
+        insert_hybrid_seq(cache, allocator, short)
+        short_leaf = match_seq(cache, short).last_device_node
+        insert_hybrid_seq(cache, allocator, backed)
+        backed_leaf = match_seq(cache, backed).last_device_node
+        cache._execute_and_commit_kv_backup(
+            BackupKV(node_ids=[backed_leaf]), write_back=True
+        )
+        cache.writing_check(write_back=True)
+        self.assertIsNotNone(kv_host.alloc(kv_host.available_size()))
+        self.assertIsNotNone(swa_host.alloc(swa_host.available_size()))
+
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        with mock.patch.object(
+            cache, "_drop_subtree_no_host", return_value=False
+        ) as drop:
+            result = cache.evict(EvictParams(window_num_tokens={name: window + PAGE}))
+
+        self.assertEqual(result.window_num_tokens_evicted[name], window + PAGE)
+        drop.assert_called_once_with(short_leaf, mock.ANY)
+        self.assertTrue(cache.is_backuped(short_leaf))
+        cache.sanity_check()
+
+    def test_a_swa_walk_retries_a_failed_backup_after_stripping_a_window(self):
+        """Stripping a backed internal window frees no Full KV, yet its host SWA
+        makes room for an earlier declined backup."""
+        window = 4 * PAGE
+        cache, allocator, _, swa_host = hybrid_write_back_cache(
+            self.tree_core_backend,
+            device_tokens=16 * PAGE,
+            swa_device_tokens=16 * PAGE,
+            host_tokens=16 * PAGE,
+            swa_host_tokens=16 * PAGE,
+            sliding_window=window,
+        )
+
+        def insert(seq, prefix, freed_to=0, swa_prompt_end=False):
+            """Insert ``seq`` past its cached ``prefix`` slots, with its SWA freed
+            up to ``freed_to``; returns the new leaf and the path's slots."""
+            start = torch.tensor([len(prefix)])
+            end = torch.tensor([len(seq)])
+            new = allocator.alloc_extend(
+                start, start, end, end, torch.tensor([-1]), len(seq) - len(prefix)
+            ).to(torch.int64)
+            params = InsertParams(
+                key=RadixKey(array("q", seq)),
+                value=torch.cat([prefix, new]),
+                prev_prefix_len=len(prefix),
+                swa_prompt_end=swa_prompt_end,
+            )
+            if freed_to:
+                allocator.free_swa_segment(new[: freed_to - len(prefix)], start_pos=0)
+                params.set_evicted_seqlen(ComponentType.SWA, freed_to)
+            return cache.insert(params).last_device_node, params.value
+
+        empty = torch.empty(0, dtype=torch.int64)
+        prompt = list(range(100, 100 + window))
+        backed, slots = insert(prompt, empty, swa_prompt_end=True)
+        cache._execute_and_commit_kv_backup(
+            BackupKV(node_ids=[backed]), write_back=True
+        )
+        cache.writing_check(write_back=True)
+        # The reply keeps Full KV only, so the backed prompt end is internal.
+        reply = prompt + list(range(200, 200 + PAGE))
+        insert(reply, slots, freed_to=len(reply))
+        # A newer one-page leaf below its own freed window: the walk offers it first.
+        stale = list(range(300, 300 + window + PAGE))
+        stale_leaf, _ = insert(stale, empty, freed_to=window)
+        self.assertIsNotNone(swa_host.alloc(swa_host.available_size()))
+
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        with mock.patch.object(
+            cache, "_drop_subtree_no_host", return_value=False
+        ) as drop:
+            result = cache.evict(EvictParams(window_num_tokens={name: window + PAGE}))
+
+        self.assertEqual(result.window_num_tokens_evicted[name], window + PAGE)
+        drop.assert_called_once_with(stale_leaf, mock.ANY)
+        self.assertTrue(cache.is_backuped(stale_leaf))
         cache.sanity_check()
 
     def test_steady_churn_keeps_host_and_device_accounting(self):
