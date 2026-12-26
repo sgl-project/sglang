@@ -15,6 +15,7 @@ import fcntl
 import importlib
 import inspect
 import json
+import logging
 import os
 import socket
 import socketserver
@@ -36,6 +37,8 @@ import zmq
 
 from sglang.srt.mem_cache.unified_cache.linker_config import peer_transport_backend
 from sglang.srt.mem_cache.utils import hash_str_to_int64
+
+logger = logging.getLogger(__name__)
 
 # Arbitrary bounds for peer control RPC framing and liveness.
 MAX_CONTROL_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -120,16 +123,21 @@ class _ControlHandler(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            response = self.server.dispatch(_read_json_line(self.rfile))
-        except (KeyError, TypeError, ValueError):
+            message = _read_json_line(self.rfile)
+            response = self.server.dispatch(message)
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.debug("Peer control request refused: %s", exc)
             response = {"error": "Peer control request refused"}
         except (OSError, EOFError):
             return
+
         try:
             _write_json_line(self.wfile, response)
-        except OSError:
-            # A remote Pin with an unknown outcome will send Unpin.
-            return
+        except (OSError, ValueError):
+            # A rejected duplicate Pin must not release the original lease.
+            on_reply_failed = self.server.on_reply_failed
+            if on_reply_failed is not None and "error" not in response:
+                on_reply_failed(message)
 
 
 class _TlsTcpServer(socketserver.TCPServer):
@@ -148,7 +156,13 @@ class _TlsTcpServer(socketserver.TCPServer):
 class ControlService:
     """Authenticated control server for exchanging peer allocation descriptors."""
 
-    def __init__(self, endpoint: str, handler, tls_config: dict | None = None):
+    def __init__(
+        self,
+        endpoint: str,
+        handler,
+        tls_config: dict | None = None,
+        on_reply_failed=None,
+    ):
         self.socket_path: Path | None = None
         self.socket_lock = None
         self.client_tls = (
@@ -182,6 +196,7 @@ class ControlService:
             self.server = _TlsTcpServer(_tcp_address(endpoint), _ControlHandler)
             self.server.tls = _tls_context(tls_config, server=True)
         self.server.dispatch = handler
+        self.server.on_reply_failed = on_reply_failed
         self.thread = threading.Thread(
             target=self.server.serve_forever, name="peer-control", daemon=True
         )
@@ -431,14 +446,19 @@ class NVLinkTransport(PeerTransport):
         )
 
         driver = _get_cuda_driver()
-        shared = driver.CUmemFabricHandle()
-        shared.data = data
-        alloc_handle = check_drv(
-            driver.cuMemImportFromShareableHandle(
-                shared, driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-            ),
-            "import FABRIC allocation",
-        )
+        fabric_type = driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        try:
+            alloc_handle = check_drv(
+                driver.cuMemImportFromShareableHandle(data, fabric_type),
+                "import FABRIC allocation",
+            )
+        except TypeError:
+            shared = driver.CUmemFabricHandle()
+            shared.data = data
+            alloc_handle = check_drv(
+                driver.cuMemImportFromShareableHandle(shared, fabric_type),
+                "import FABRIC allocation",
+            )
         with ExitStack() as rollback:
             rollback.callback(
                 lambda: check_drv(
