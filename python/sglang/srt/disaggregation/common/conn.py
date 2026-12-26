@@ -3644,6 +3644,8 @@ class CommonKVReceiver(BaseKVReceiver):
     # Set by init() from the /route answer.
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
+    _wait_start_time: Optional[float] = None
+    _metadata_published: bool = False
     _owns_bootstrap_room: bool = True
     # generation of the bound rows (written only by _setup_bootstrap_infos);
     # send_metadata's arguments, for _rebind
@@ -3672,6 +3674,8 @@ class CommonKVReceiver(BaseKVReceiver):
         # Filled by send_metadata; staging cleanup can run before it under overlap.
         self.chunk_staging_infos: List[Tuple[int, int, int, int, int]] = []
         self.init_time: Optional[float] = None
+        self._wait_start_time: Optional[float] = None
+        self._metadata_published: bool = False
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
@@ -3757,6 +3761,7 @@ class CommonKVReceiver(BaseKVReceiver):
         if self.conclude_state == KVPoll.Failed:
             return
         if policy == "early":
+            self._wait_start_time = time.time()
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
@@ -3812,10 +3817,12 @@ class CommonKVReceiver(BaseKVReceiver):
                 return KVPoll.Failed
         elif status == KVPoll.WaitingForInput:
             # Observe readiness before evaluating the old compute deadline.
-            # send_metadata starts the transfer timeout using this same clock.
+            # _wait_start_time bounds the pre-publication wait; send_metadata()
+            # later resets the transfer deadline in init_time once all metadata
+            # messages have been sent.
             if self._prefill_wait_start is not None:
                 self._prefill_wait_start = None
-                self.init_time = time.time()
+                self._wait_start_time = time.time()
             timeout = self._check_waiting_timeout()
             if timeout is not None:
                 return timeout
@@ -4152,13 +4159,18 @@ class CommonKVReceiver(BaseKVReceiver):
             ):
                 self.invalidate_cached_bootstrap_infos()
                 return
+            self._metadata_published = True
 
         self.init_time = time.time()
+        self._wait_start_time = self.init_time
 
     def _check_waiting_timeout(self) -> Optional[KVPoll]:
-        if self.init_time is None:
+        wait_start = (
+            self.init_time if self.init_time is not None else self._wait_start_time
+        )
+        if wait_start is None:
             return None
-        elapsed = time.time() - self.init_time
+        elapsed = time.time() - wait_start
         if elapsed < self.kv_mgr.waiting_timeout:
             return None
         logger.warning_once(
@@ -4250,16 +4262,15 @@ class CommonKVReceiver(BaseKVReceiver):
             self.abort_notified = True
 
     def _send_abort_notification(self, *, force_arm: bool = False):
-        # Both abort() and the waiting timeout reach here. Once metadata is
-        # published (init_time set) prefill may be writing, so arm the ACK
-        # tracker before the ABORT goes out and an immediate ACK can land.
-        # Prealloc-queue receivers (init_time None) never enter the
-        # deferred-release flow that would clean the tracker up, so they stay
-        # unarmed -- except on a partial publish, where init_time is still None
-        # but earlier ranks already hold destinations; those callers defer and
-        # pass force_arm.
+        # Both abort() and the waiting timeout reach here. Once any destination
+        # metadata has been published (_metadata_published or init_time set),
+        # prefill may be writing, so register the ACK tracker before sending
+        # ABORT so an immediate ACK can match. Receivers that fail or abort
+        # before first metadata publication have not exposed destination
+        # addresses to prefill, so they avoid registering an ACK tracker unless
+        # a caller explicitly passes force_arm.
         if self.kv_mgr.enable_deferred_decode_kv_release and (
-            force_arm or self.init_time is not None
+            force_arm or self._metadata_published or self.init_time is not None
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room
