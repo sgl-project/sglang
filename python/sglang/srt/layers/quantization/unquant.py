@@ -231,6 +231,8 @@ _use_hopper_bf16_tiny_gemv = None
 _sm12x_bf16_gemv = None
 _use_sm12x_bf16_gemv = None
 _b12x_bf16_gemv = None
+_sm89_bf16_splitk_gemm = None
+_use_sm89_bf16_splitk_gemm = None
 # One request's rows while a Qwen model is served on SM120 (0 otherwise): the
 # SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
 _sm120_qwen_request_rows = 0
@@ -521,6 +523,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
     global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
+    global _sm89_bf16_splitk_gemm, _use_sm89_bf16_splitk_gemm
     global _sm120_qwen_request_rows
 
     _skip_aiter_unquant = (
@@ -634,6 +637,21 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         _sm12x_bf16_gemv = sm12x_bf16_gemv
         _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
         _b12x_bf16_gemv = b12x_bf16_gemv
+
+    _sm89_bf16_splitk_gemm = _use_sm89_bf16_splitk_gemm = None
+    if (
+        backend.is_auto()
+        and _is_cuda
+        and get_platform().device_sm == 89
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.sm89_bf16_splitk_gemm import (
+            sm89_bf16_splitk_gemm,
+            use_sm89_bf16_splitk_gemm,
+        )
+
+        _sm89_bf16_splitk_gemm = sm89_bf16_splitk_gemm
+        _use_sm89_bf16_splitk_gemm = use_sm89_bf16_splitk_gemm
 
     # Qwen models on SM120: one request's rows are one decode token, or its
     # speculative verify tokens.
@@ -772,13 +790,16 @@ def _bf16_gemm_dispatch_impl(
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
+    layer: Optional[torch.nn.Module] = None,
 ) -> torch.Tensor:
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
-    if _sm120_pdl_gemv_eligible(x, weight, bias, rows=m):
+    if _sm120_pdl_gemv_eligible(x, weight, bias, layer, rows=m):
         output = sm120_pdl_gemv(x, weight)
+    elif _sm89_bf16_splitk_eligible(x, weight, bias, layer):
+        output = _sm89_bf16_splitk_gemm(x, weight, bias)
     elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -907,6 +928,25 @@ def _sm12x_bf16_gemv_eligible(
         and not (x.requires_grad or weight.requires_grad)
         and (bias is None or not bias.requires_grad)
         and _use_sm12x_bf16_gemv(x, weight, bias)
+    )
+
+
+def _sm89_bf16_splitk_eligible(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    layer: Optional[torch.nn.Module] = None,
+) -> bool:
+    # MoE routers stay on cuBLAS: Split-K changes reduction order and BF16
+    # rounding can flip top-k expert selection.
+    return (
+        _sm89_bf16_splitk_gemm is not None
+        and not getattr(layer, "is_moe_router", False)
+        and not torch.compiler.is_compiling()
+        and not is_batch_invariant_mode_enabled()
+        and not (x.requires_grad or weight.requires_grad)
+        and (bias is None or not bias.requires_grad)
+        and _use_sm89_bf16_splitk_gemm(x, weight, bias)
     )
 
 
@@ -1249,6 +1289,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             return sm120_pdl_gemv(x, layer.weight)
         if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):
             return _sm12x_bf16_gemv(x, layer.weight, bias)
+        if _sm89_bf16_splitk_eligible(x, layer.weight, bias, layer):
+            return _sm89_bf16_splitk_gemm(x, layer.weight, bias)
         if bias is not None:
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.
@@ -1271,7 +1313,9 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         if _can_accumulate_into_addend(
             weight=layer.weight, x=x, addend=addend, bias=bias
         ):
-            return _bf16_gemm_dispatch_impl(x, layer.weight, bias, addend=addend)
+            return _bf16_gemm_dispatch_impl(
+                x, layer.weight, bias, addend=addend, layer=layer
+            )
         return self.apply(layer, x, bias).add_(addend)
 
     def apply_into(
@@ -1345,6 +1389,11 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             output, x, layer.weight, torch.bfloat16
         ):
             _sm12x_bf16_gemv(x, layer.weight, out=output)
+        elif _sm89_bf16_splitk_eligible(
+            x, layer.weight, layer=layer
+        ) and _sm12x_bf16_gemv_writes(output, x, layer.weight, torch.bfloat16):
+            # Reuse the row-stride non-overlap check from _sm12x_bf16_gemv_writes.
+            _sm89_bf16_splitk_gemm(x, layer.weight, out=output)
         else:
             torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:

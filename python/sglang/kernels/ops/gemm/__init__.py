@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
     from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
+_SM89 = frozenset({CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
@@ -536,6 +537,7 @@ register_op(
     spec.CUDA_SM12X,
     target="sglang.kernels.ops.gemm.sm12x_bf16_gemv:b12x_bf16_gemv",
 )
+register_op("gemm.sm89_bf16_splitk_gemm", KernelBackend.TRITON, _SM89)
 register_op("gemm.sm12x_bf16_gemv", KernelBackend.TRITON, spec.CUDA_SM12X)
 register_op(
     "gemm.sm12x_bf16_gemv_3src",
