@@ -1698,6 +1698,17 @@ class ModelConfig:
             "InternS2PreviewForConditionalGeneration",
             "InternS2MobiusForConditionalGeneration",
         ]:
+            if self.speculative_algorithm == "STANDALONE":
+                # STANDALONE never passes target hidden states, which the MTP
+                # head requires; loading it would crash during graph capture.
+                raise ValueError(
+                    "STANDALONE speculative decoding does not support "
+                    f"{self.hf_config.architectures[0]} draft models: the draft "
+                    "would be loaded as a Qwen3_5ForCausalLMMTP MTP head, which "
+                    "requires target hidden states that STANDALONE does not "
+                    "provide. Use NEXTN/EAGLE to run the checkpoint's bundled "
+                    "MTP head, or pick a draft model supported by STANDALONE."
+                )
             if (
                 self.hf_config.architectures[0]
                 == "InternS2MobiusForConditionalGeneration"
