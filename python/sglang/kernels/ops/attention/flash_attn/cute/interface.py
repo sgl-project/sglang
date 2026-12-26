@@ -853,7 +853,7 @@ def _flash_attn_fwd(
     )
     
     arch = _get_device_arch() if _arch is None else _arch
-    # SM90 has no FP8 MMA path: an fp8 KV cache is cast to fp16 in-kernel, and bf16 Q is
+    # On the SM90 cast path, an fp8 KV cache is widened to fp16 and bf16 Q is
     # narrowed to fp16, so |q| above 65504 overflows to inf.
     fp8_kv_dequant = (
         arch // 10 == 9
@@ -1442,6 +1442,34 @@ def _flash_attn_fwd(
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
                         get_broadcast_dims(v_bf16) if v_bf16 is not None else None, pv_normalizer)
 
+    # One token has only eight query heads per KV head. Put them on WGMMA's
+    # N axis. Keep the standard reduction order for batch-invariant inference.
+    fp8_kv_decode = (
+        fp8_kv_dequant
+        and not batch_invariant
+        and q_dtype == torch.bfloat16
+        and head_dim == 512
+        and (
+            seqlen_q == 1 if cu_seqlens_q is None
+            else has_max_seqlen_q_hint and host_max_seqlen_q == 1
+        )
+        and seqused_q is None
+        and cu_seqlens_k is None
+        and qhead_per_kvhead == 8
+        and config.pack_gqa
+        and config.tile_m == config.tile_n == 64
+        and config.intra_wg_overlap
+        and paged_kv_tma
+        and not local
+        and score_mod is None
+        and mask_mod is None
+        and learnable_sink is None
+        and aux_tensors is None
+        and aux_scalars is None
+    )
+    if fp8_kv_decode:
+        compile_key += ("sm90_fp8_decode",)
+
     if _needs_compile(_flash_attn_fwd.compile_cache, compile_key):
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         (
@@ -1544,6 +1572,10 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 kv_subtile_factor=kv_subtile_factor,
             )
+        elif fp8_kv_decode:
+            from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd_decode_sm90 import FlashAttentionDecodeSm90
+
+            fa_fwd = FlashAttentionDecodeSm90(head_dim, qhead_per_kvhead, is_split_kv)
         elif arch // 10 == 9:
             fa_fwd = FlashAttentionForwardSm90(
                 dtype,
