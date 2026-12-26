@@ -1225,9 +1225,11 @@ class Req(ReqDllmMixin):
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
     def _save_grammar_for_retry(self) -> None:
-        if self._initial_grammar is not None or not isinstance(
-            self.grammar, BaseGrammarObject
-        ):
+        if self._initial_grammar is not None or self.grammar is None:
+            return
+        from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+
+        if not isinstance(self.grammar, BaseGrammarObject):
             return
         if self.pending_bootstrap or (
             self.input_embeds is not None
@@ -1818,6 +1820,8 @@ class Req(ReqDllmMixin):
         if saved is None:
             return True
         live = self.grammar
+        from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+
         assert isinstance(live, BaseGrammarObject)
         if live is saved or not live.copy_is_independent:
             # Only the live wrapper knows which tokens reached the inner matcher.

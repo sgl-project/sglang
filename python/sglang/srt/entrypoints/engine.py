@@ -406,11 +406,12 @@ class Engine(EngineScoreMixin, EngineBase):
             # Python API Engine() runs no HTTP server; release any reserved FD.
             scheduler_init_result.reserved_metrics_socket.close()
             scheduler_init_result.reserved_metrics_socket = None
-        if get_spec().speculative_token_map_record and isinstance(
-            tokenizer_manager, TokenizerManager
-        ):
-            # Engine runs no warm-up request, so the profiling run dumps from here.
-            tokenizer_manager.start_token_map_record_dumps()
+        if get_spec().speculative_token_map_record:
+            from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+            if isinstance(tokenizer_manager, TokenizerManager):
+                # Engine runs no warm-up request, so the profiling run dumps from here.
+                tokenizer_manager.start_token_map_record_dumps()
         # Engine-spawned weight cache daemons owned by *this* instance (empty
         # unless --weight-cache-mode daemon), so shutdown() reaps exactly what
         # this Engine spawned.
@@ -1557,12 +1558,13 @@ class Engine(EngineScoreMixin, EngineBase):
                 subprocess_watchdog.start()
                 startup_complete = True
             finally:
-                if not startup_complete and isinstance(
-                    tokenizer_manager, TokenizerManager
-                ):
-                    tokenizer_manager.cuda_vmm_feature_transport.shutdown()
-                    if tokenizer_manager.shm_feature_writer is not None:
-                        tokenizer_manager.shm_feature_writer.shutdown()
+                if not startup_complete and tokenizer_manager is not None:
+                    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+                    if isinstance(tokenizer_manager, TokenizerManager):
+                        tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                        if tokenizer_manager.shm_feature_writer is not None:
+                            tokenizer_manager.shm_feature_writer.shutdown()
 
             scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
             reserved_metrics_socket = None
@@ -1670,13 +1672,14 @@ class Engine(EngineScoreMixin, EngineBase):
             self._multi_tokenizer_shm = None
             unlink_pushed_counts(self.port_args.instance_id)
         record_error = None
-        if get_spec().speculative_token_map_record and isinstance(
-            self.tokenizer_manager, TokenizerManager
-        ):
-            try:
-                self.tokenizer_manager.finish_token_map_record()
-            except Exception as e:  # Raised after teardown, so no GPU stays held.
-                record_error = e
+        if get_spec().speculative_token_map_record:
+            from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+            if isinstance(self.tokenizer_manager, TokenizerManager):
+                try:
+                    self.tokenizer_manager.finish_token_map_record()
+                except Exception as e:  # Raised after teardown, so no GPU stays held.
+                    record_error = e
         try:
             if (
                 self.tokenizer_manager is not None
