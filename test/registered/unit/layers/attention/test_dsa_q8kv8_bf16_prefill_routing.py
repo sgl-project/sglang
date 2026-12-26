@@ -1,18 +1,25 @@
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import MethodType, SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from sglang.srt.configs.model_config import is_q8_raw_fp8_nope_layout
+from sglang.srt.layers.attention import dsa_backend
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
 )
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    TopkTransformMethod,
+)
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _validate_flashmla_sparse_q8_backend,
 )
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -176,6 +183,180 @@ def test_pad_topk_width_does_not_share_a_buffer_across_different_real_widths():
     assert (narrow[:, 2051:] == -1).all(), (
         "stale ids from the wider call leaked into the pad band"
     )
+
+
+@pytest.mark.parametrize(
+    "enabled, phase, logit_cap, admitted",
+    [
+        (True, "prefill", 0.0, True),
+        # OPUS applies no cap, and the per-token aiter path cannot take the tail
+        (True, "prefill", 5.0, False),
+        (True, "decode", 0.0, False),
+        (False, "prefill", 0.0, False),
+    ],
+)
+def test_kpool_tail_guard_admits_exactly_the_calls_dispatched_to_aiter_sparse_prefill(
+    enabled, phase, logit_cap, admitted
+):
+    backend = SimpleNamespace(
+        dsa_index_kpool=4,
+        device_sm_major=9,
+        dsa_kv_cache_store_fp8=False,
+        aiter_sparse_prefill=enabled,
+    )
+    layer = SimpleNamespace(logit_cap=logit_cap)
+    # 2,048 top-k columns and 3 kpool tail columns
+    indices = torch.full((2, 2051), -1, dtype=torch.int32)
+
+    uses_opus = DeepseekSparseAttnBackend._uses_aiter_sparse_prefill(
+        backend, "aiter", phase, layer
+    )
+    assert uses_opus is admitted
+
+    check = DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend
+    if admitted:
+        check(backend, indices, "aiter", phase, aiter_sparse_prefill=uses_opus)
+    else:
+        with pytest.raises(NotImplementedError):
+            check(backend, indices, "aiter", phase, aiter_sparse_prefill=uses_opus)
+
+
+# GLM-5.3-Flash on gfx950: every term of the gate holds.
+_OPUS_POOL = dict(
+    is_hip=True,
+    is_gfx95=True,
+    sink_free_opus=True,
+    prefill_impl="aiter",
+    kv_cache_dtype=torch.bfloat16,
+    kv_cache_store_fp8=False,
+    qk_rope_head_dim=0,
+    kv_lora_rank=512,
+    attn_dcp_size=1,
+    shards_index_k=False,
+    hisparse_coordinator=None,
+)
+
+_ONE_FAILING_TERM = {
+    "cuda": dict(is_hip=False),
+    "not gfx950": dict(is_gfx95=False),
+    "no sink-free OPUS entry": dict(sink_free_opus=False),
+    "triton prefill": dict(prefill_impl="triton"),
+    "fp8 pool dtype": dict(kv_cache_dtype=torch.float8_e4m3fn),
+    "fp8 store": dict(kv_cache_store_fp8=True),
+    "rope": dict(qk_rope_head_dim=64),
+    "kv_lora_rank 256": dict(kv_lora_rank=256),
+    "dcp": dict(attn_dcp_size=2),
+    "sharded index k": dict(shards_index_k=True),
+    "hisparse": dict(hisparse_coordinator=object()),
+}
+
+
+@pytest.mark.parametrize(
+    "failing_term",
+    [{}, *_ONE_FAILING_TERM.values()],
+    ids=["every term holds", *_ONE_FAILING_TERM],
+)
+def test_aiter_sparse_prefill_needs_every_term_of_the_gate(failing_term):
+    gate = {**_OPUS_POOL, **failing_term}
+    with (
+        patch.object(dsa_backend, "_is_hip", gate.pop("is_hip")),
+        patch.object(dsa_backend, "_IS_GFX95", gate.pop("is_gfx95")),
+        patch.object(
+            dsa_backend,
+            "opus_sparse_prefill_without_sink_available",
+            return_value=gate.pop("sink_free_opus"),
+        ),
+    ):
+        supported = dsa_backend._aiter_sparse_prefill_supported(**gate)
+    assert supported is (not failing_term)
+
+
+@pytest.mark.parametrize(
+    "enabled, logit_cap, uses_opus",
+    [(True, 0.0, True), (True, 30.0, False), (False, 0.0, False)],
+)
+def test_forward_extend_calls_the_opus_kernel_only_when_admitted(
+    enabled, logit_cap, uses_opus
+):
+    rows, heads, rank, pool_rows = 3, 2, 512, 8
+    kv_cache = torch.randn(pool_rows, 1, rank)
+    pool = SimpleNamespace(
+        get_key_buffer=lambda _layer_id: kv_cache,
+        start_layer=0,
+        layer_transfer_counter=None,
+    )
+    per_token_output, csr, opus_output = object(), object(), object()
+    backend = SimpleNamespace(
+        dsa_prefill_impl="aiter",
+        aiter_sparse_prefill=enabled,
+        kv_lora_rank=rank,
+        dsa_index_kpool=1,
+        dsa_kv_cache_store_fp8=False,
+        dsa_shards_index_k=False,
+        use_mha=False,
+        use_fused_topk=True,
+        dsa_topk_backend=DSATopKBackend.SGL_KERNEL,
+        hisparse_coordinator=None,
+        forward_metadata=SimpleNamespace(dcp_gathered_prefill=False),
+        kv_layers=PlainPoolRouter(pool, IdSpaceKind.FULL),
+        _forward_aiter_extend=MagicMock(return_value=per_token_output),
+    )
+    for name in (
+        "_resolve_kpool_tail_backend",
+        "_uses_aiter_sparse_prefill",
+        "_check_kpool_tail_backend",
+        "get_topk_transform_method",
+        "_pad_topk_indices",
+        "_get_fused_topk_page_table",
+    ):
+        method = getattr(DeepseekSparseAttnBackend, name)
+        setattr(backend, name, MethodType(method, backend))
+    layer = SimpleNamespace(
+        layer_id=0,
+        is_cross_attention=False,
+        tp_q_head_num=heads,
+        head_dim=rank,
+        v_head_dim=rank,
+        scaling=0.125,
+        logit_cap=logit_cap,
+    )
+    q = torch.randn(rows, heads, rank)
+    topk_indices = torch.tensor(
+        [[0, 3, -1, -1], [1, -1, 5, 2], [7, 6, 4, -1]], dtype=torch.int32
+    )
+
+    with (
+        patch.object(dsa_backend, "combined_to_csr", return_value=csr) as to_csr,
+        patch.object(
+            dsa_backend, "opus_sparse_prefill", return_value=opus_output
+        ) as opus,
+    ):
+        output = DeepseekSparseAttnBackend.forward_extend(
+            backend,
+            q,
+            None,
+            None,
+            layer,
+            SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+            save_kv_cache=False,
+            topk_indices=topk_indices,
+        )
+
+    if not uses_opus:
+        assert output is per_token_output
+        to_csr.assert_not_called()
+        opus.assert_not_called()
+        return
+    assert output is opus_output
+    backend._forward_aiter_extend.assert_not_called()
+    page_table, lens, row_start, row_end = to_csr.call_args.args
+    assert torch.equal(page_table, topk_indices)
+    assert torch.equal(lens, torch.full((rows,), 4, dtype=torch.int32))
+    assert (row_start, row_end) == (0, pool_rows)
+    q_nope, kv, csr_arg, attn_sink, sm_scale = opus.call_args.args
+    assert torch.equal(q_nope, q)
+    assert kv.shape == (pool_rows, rank) and kv.data_ptr() == kv_cache.data_ptr()
+    assert (csr_arg, attn_sink, sm_scale) == (csr, None, layer.scaling)
 
 
 def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():
