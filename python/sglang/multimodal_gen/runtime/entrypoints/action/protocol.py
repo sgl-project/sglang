@@ -472,6 +472,11 @@ def _build_action_model_sampling_params(
         "seed",
         "guidance_scale",
         "guidance_scale_action",
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_generation_length",
+        "num_traj_samples",
         "rtc_guidance",
         "quality",
     ):
