@@ -43,7 +43,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE, AttnOutput
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -53,7 +53,6 @@ if TYPE_CHECKING:
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
-_mhc_is_npu = is_npu()
 
 
 def _prepare_ffn_input(layer, hidden_states, residual, post, comb, forward_batch):
@@ -253,7 +252,6 @@ class NonCudaDecoderMixin:
             self.post_attention_layernorm,
             accepts_mxfp8=False,
             hc=self.ffn_hc,
-            npu_mxfp8=(mhc.npu_mega_moe_handoff_of(self.mlp) if _mhc_is_npu else None),
         )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:
@@ -262,11 +260,6 @@ class NonCudaDecoderMixin:
                 accepts_mxfp8=self._next_layer.self_attn.accepts_mxfp8_swizzled_input(),
                 hc=self._next_layer.attn_hc,
                 accepts_mxfp8_deepgemm=self._next_layer.self_attn.accepts_deepgemm_mxfp8_input(),
-                npu_mxfp8=(
-                    mhc.npu_attention_handoff_of(self._next_layer.self_attn)
-                    if _mhc_is_npu
-                    else None
-                ),
             )
         # Built once, but Mega-mHC reads `extend` per step.
         self._extend_boundaries = tuple(
@@ -681,14 +674,12 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         return mhc.HcState(self.hc_post(x, residual, post, comb), pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
-        # Pass token-major input by identity so the dispatcher finds the
-        # MXFP8 rows that MegaMHC staged for this tensor.
-        token_major = x.ndim == 2
-        rows = x if token_major else x.reshape(-1, self.dim)
-        output = self._run_moe_ffn_dp_sync(
-            rows, forward_batch, input_ids=None, input_ids_global=None
+        shape = x.shape
+        x = x.reshape(-1, self.dim)
+        y = self._run_moe_ffn_dp_sync(
+            x, forward_batch, input_ids=None, input_ids_global=None
         )
-        return output if token_major else output.view(x.shape)
+        return y.view(shape)
 
 
 def forward_layer_fused_boundary(
