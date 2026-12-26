@@ -1355,7 +1355,8 @@ class TestRebuildableNamedTuple(CustomTestCase):
 
         self.assertIn("holds itself", self._owner_refused(make_cycle))
 
-        # Aliasing a construction-time NamedTuple subclass with __dict__ is refused.
+        # A mutation outside the tuple items must be caught even without an
+        # alias that would force the encoder to visit the tuple again.
         class StatefulTupleModel(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1369,6 +1370,8 @@ class TestRebuildableNamedTuple(CustomTestCase):
         st = StatefulTupleModel()
         st_built = load_diff.record_construction(st)
         st.record.extra = 2
+        with self.assertRaisesRegex(SnapshotError, "with __dict__"):
+            load_diff.export(model=st, constructed=st_built, spec=SPEC)
         st.alias = st.record
         with self.assertRaisesRegex(SnapshotError, "with __dict__"):
             load_diff.export(model=st, constructed=st_built, spec=SPEC)
@@ -1389,6 +1392,12 @@ class TestRebuildableNamedTuple(CustomTestCase):
             load_diff.export(model=au, constructed=au_built, spec=SPEC)
 
     def test_reader_refuses_bad_namedtuple_and_invalid_same_as(self):
+        # Even an allowlisted class must store all its state in tuple items.
+        def stateful_class(m):
+            op = next(op for op in m.ops if op[0] == "set" and op[2][0] == "ntuple")
+            op[2][2] = "_NtDictSubclass"
+
+        self.assertIn("with __dict__", self._reader_refused(stateful_class))
         self.assertIn(
             "is not a class a reader makes again",
             self._reader_refused(

@@ -66,7 +66,7 @@ from torch import nn
 
 logger = logging.getLogger(__name__)
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 1
 
 # nn.Module's own bookkeeping (_parameters, _buffers, _modules, hooks, ...):
 # never a module's plain attribute.
@@ -183,6 +183,7 @@ def step_into(obj: Any, kind: str, key: Any) -> Any:
 # the model's cannot run code on these reads.
 _TYPE_MRO = type.__dict__["__mro__"]
 _TYPE_DICT = type.__dict__["__dict__"]
+_TYPE_DICT_OFFSET = type.__dict__["__dictoffset__"]
 
 
 def vars_of(obj: Any) -> dict:
@@ -487,6 +488,13 @@ def walk_model(
         elif is_global:
             global_value(path, value)
         elif issubclass(kind, (tuple, list, dict)):
+            # The walk only records tuple items. A change to instance state
+            # on a retained tuple would never reach encode_value.
+            if _stateful_tuple(kind):
+                walk.problems.append(
+                    f"{path_str(path)}: a {kind.__module__}.{kind.__qualname__} with __dict__"
+                )
+                return
             if id(value) in on_path:
                 walk.values[path] = ("y", kind, id(value))
                 return
@@ -797,6 +805,11 @@ def is_named_tuple(kind: type) -> bool:
     return issubclass(kind, tuple) and kind is not tuple
 
 
+def _stateful_tuple(kind: type) -> bool:
+    """Whether instances can carry state outside their tuple items."""
+    return is_named_tuple(kind) and _TYPE_DICT_OFFSET.__get__(kind) != 0
+
+
 def rebuildable_namedtuple(module_name: Any, qualname: Any) -> type:
     """An allowlisted NamedTuple subclass that a module this process has
     already imported defines. Raises KeyError."""
@@ -815,6 +828,8 @@ def rebuildable_namedtuple(module_name: Any, qualname: Any) -> type:
         and all(type(f) is str for f in fields)
     ):
         raise KeyError(f"{module_name}:{qualname} is not a NamedTuple class")
+    if _stateful_tuple(cls):
+        raise KeyError(f"{module_name}:{qualname} is a NamedTuple with __dict__")
     return cls
 
 
@@ -860,7 +875,7 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
 
     def enc(v, here):
         kind = type(v)
-        if is_named_tuple(kind) and _has_dict(v):
+        if _stateful_tuple(kind):
             raise Unencodable(f"a {kind.__module__}.{kind.__qualname__} with __dict__")
         if here != path and ctx.keep is not None and ctx.keep(here, v):
             return ["keep"]
@@ -1201,6 +1216,15 @@ def encode_manifest(manifest: Manifest) -> bytes:
     """``manifest`` as msgpack bytes. Raises SnapshotError for a value msgpack
     cannot hold (an int past 64 bits)."""
     try:
+        if isinstance(manifest, Manifest) and manifest.local:
+            # msgspec always writes defaults for array-like structs. Keep the
+            # four-field v1 layout unless an alias needs the fifth field.
+            wire = msgspec.structs.asdict(manifest)
+            wire["local"] = [
+                (e.dtype, e.shape, e.where, e.places) if e.same_as is None else e
+                for e in manifest.local
+            ]
+            return msgspec.msgpack.encode(wire)
         return msgspec.msgpack.encode(manifest)
     except (msgspec.EncodeError, OverflowError, TypeError) as e:
         raise SnapshotError("cannot encode the load-diff manifest", [str(e)]) from e

@@ -17,7 +17,6 @@ from .format import (
     StorageTable,
     Unencodable,
     Walk,
-    _has_dict,
     decode_key,
     encode_path,
     encode_value,
@@ -54,10 +53,7 @@ def _encode_context(
     for path, desc in reversed(list(after.values.items())):
         if (
             desc[0] == "c"
-            and (
-                desc[1] in MUTABLE_CONTAINERS
-                or (is_named_tuple(desc[1]) and not _has_dict(after.objects[path]))
-            )
+            and (desc[1] in MUTABLE_CONTAINERS or is_named_tuple(desc[1]))
             and baseline.same(path, after.objects[path])
         ):
             paths[desc[2]] = path
