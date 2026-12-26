@@ -811,17 +811,30 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"avail mem={after_mem:.2f} GB.",
             )
 
+    def _prepare_decode_draft_batch(
+        self, batch: ScheduleBatch, *, for_extend: bool
+    ) -> ScheduleBatch:
+        """The batch whose write window the draft's decode-phase forwards use;
+        ``batch`` itself when it is the target's."""
+        return batch
+
     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
         draft_input: EagleDraftInput = batch.spec_info
+        draft_batch = self._prepare_decode_draft_batch(batch, for_extend=False)
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
             draft_input,
             self.req_to_token_pool,
-            batch,
+            draft_batch,
             self.cuda_graph_runner,
             self.draft_runner,
             self.topk,
             self.speculative_num_steps,
-            target_translator=self.target_worker.model_runner.runner_ids,
+            # The iteration plan covers one window, so a shifted draft plans its own.
+            target_translator=(
+                self.target_worker.model_runner.runner_ids
+                if draft_batch is batch
+                else None
+            ),
             num_draft_tokens=self.speculative_num_draft_tokens,
         )
         # A rank-local eager fallback can deadlock draft MoE collectives
@@ -1505,6 +1518,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_tokens_per_req=self.speculative_num_draft_tokens,
             num_tokens_for_logprob_per_req=self.speculative_num_draft_tokens,
         )
+        draft_batch = self._prepare_decode_draft_batch(batch, for_extend=True)
         # Prepare for draft extend in a separate stream
         if self.plan_stream:
             self.plan_stream.wait_stream(
@@ -1513,7 +1527,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with self.plan_stream_ctx:
             forward_batch = prepare_for_draft_extend(
                 draft_extend_input,
-                batch,
+                draft_batch,
                 next_token_ids,
                 self.speculative_num_draft_tokens,
                 self.draft_runner,
