@@ -29,10 +29,11 @@ pub use self::media::{
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
-    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml,
-    render_beam, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
-    render_qwen38, render_step3p5, takes_content_parts,
+    GLM53_IMAGE_TOKEN, MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort,
+    encode_tools_to_typescript, glm53_supports_images, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, preserve_messages, prints_arguments_as_xml, render_beam, render_deepseek_v4,
+    render_glm53, render_kimi_k3, render_minimax_m3, render_qwen38, render_step3p5,
+    takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -88,6 +89,9 @@ pub enum ChatFormatter {
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
     Glm53 {
         formatter: PromptFormatter,
+        /// The template renders `<|image|>` placeholders (GLM-5.3-Flash).
+        supports_images: bool,
+        /// Private context key, chosen not to collide with template variables.
         message_context: String,
     },
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
@@ -156,6 +160,7 @@ impl ChatFormatter {
             ChatFormatter::Glm53 {
                 formatter,
                 message_context,
+                ..
             } => {
                 let mut messages = match request.typed_messages() {
                     Some(messages) => serde_json::to_value(messages),
@@ -275,7 +280,8 @@ impl ChatFormatter {
             ChatFormatter::Glm53 {
                 formatter,
                 message_context,
-            } => render_glm53(formatter, message_context, request, default_kwargs).map(text),
+                ..
+            } => render_glm53(formatter, message_context, request, default_kwargs, None).map(text),
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
                 formatter,
@@ -320,6 +326,13 @@ impl ChatFormatter {
     /// for formatters that decline media.
     pub fn media_placeholders(&self) -> MediaPlaceholders {
         match self {
+            ChatFormatter::Glm53 {
+                supports_images: true,
+                ..
+            } => MediaPlaceholders {
+                image: Some(GLM53_IMAGE_TOKEN),
+                ..MediaPlaceholders::default()
+            },
             ChatFormatter::MiniMaxM3 {
                 content_parts: Some(true),
                 ..
@@ -339,27 +352,35 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<MediaPrompt, TemplateError> {
-        let ChatFormatter::MiniMaxM3 {
-            formatter,
-            xml_arguments,
-            content_parts,
-            message_context,
-        } = self
-        else {
-            return Err(template_error(RenderError::Declined(
-                "this formatter's media".into(),
-            )));
-        };
         let mut media = Vec::new();
-        let (prompt, prefix) = render_minimax_m3(
-            formatter,
-            *xml_arguments,
-            *content_parts,
-            message_context,
-            request,
-            default_kwargs,
-            Some(&mut media),
-        )
+        let (prompt, prefix) = match self {
+            ChatFormatter::Glm53 {
+                formatter,
+                supports_images: true,
+                message_context,
+            } => render_glm53(
+                formatter,
+                message_context,
+                request,
+                default_kwargs,
+                Some(&mut media),
+            ),
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                xml_arguments,
+                content_parts,
+                message_context,
+            } => render_minimax_m3(
+                formatter,
+                *xml_arguments,
+                *content_parts,
+                message_context,
+                request,
+                default_kwargs,
+                Some(&mut media),
+            ),
+            _ => Err(RenderError::Declined("this formatter's media".into())),
+        }
         .map_err(template_error)?;
         Ok(MediaPrompt {
             prompt: RenderedPrompt::text(prompt),

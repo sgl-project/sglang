@@ -14,7 +14,9 @@ use super::qwen38::{prints_unlike_python, template_tools};
 use super::template_context::PreservedRequest;
 use crate::py::{py_truthy, python_float, python_json_compact};
 use crate::render::RenderError;
-use crate::render::media::MediaRef;
+use crate::render::media::{
+    MediaRef, check_media_continuation, check_media_inputs, check_rendered_placeholders,
+};
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
 /// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
@@ -111,11 +113,7 @@ pub(crate) fn render(
     } else {
         split_continuation(&mut messages, continuing)
     };
-    if rendered_images > 0 && !prefix.is_empty() {
-        return Err(RenderError::Declined(
-            "images with continue_final_message".into(),
-        ));
-    }
+    check_media_continuation(rendered_images, &prefix)?;
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -142,26 +140,16 @@ pub(crate) fn render(
             "numbers serde_json prints unlike Python".into(),
         ));
     }
-    if media.is_some()
-        && (messages.iter().any(spells_image_placeholder)
-            || tools.iter().flatten().any(spells_image_placeholder)
-            || args.iter().any(|(key, value)| {
-                key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)
-            }))
-    {
-        return Err(RenderError::Declined(
-            "text that spells the image placeholder".into(),
-        ));
+    if media.is_some() {
+        check_media_inputs(IMAGE_PLACEHOLDER, &messages, tools.as_deref(), &args)?;
     }
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
         .render(&PreservedRequest { tools, args })
         .map_err(|error| format!("{error:#}"))?;
-    if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
-        return Err(RenderError::Declined(
-            "image placeholders that do not match the images".into(),
-        ));
+    if media.is_some() {
+        check_rendered_placeholders(&prompt, IMAGE_PLACEHOLDER, rendered_images)?;
     }
     Ok((prompt, prefix))
 }
@@ -433,17 +421,6 @@ fn reasoning_alias(mut message: Value) -> Value {
         message["reasoning_content"] = message["reasoning"].clone();
     }
     message
-}
-
-fn spells_image_placeholder(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains(IMAGE_PLACEHOLDER),
-        Value::Array(items) => items.iter().any(spells_image_placeholder),
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, value)| key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)),
-        _ => false,
-    }
 }
 
 fn template_message(

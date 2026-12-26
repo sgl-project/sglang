@@ -1,7 +1,11 @@
 //! Media rendering types and helpers for chat prompts.
 
+use std::collections::HashMap;
+
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Map, Value};
+
+use super::RenderError;
 
 /// Modality of a media item referenced by a placeholder in [`MediaPrompt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,69 @@ pub struct MediaPrompt {
     pub prefix: String,
     pub media: Vec<MediaRef>,
     pub placeholders: MediaPlaceholders,
+}
+
+/// Decline images paired with a `continue_final_message` prefix.
+pub(crate) fn check_media_continuation(
+    rendered_images: usize,
+    prefix: &str,
+) -> Result<(), RenderError> {
+    if rendered_images > 0 && !prefix.is_empty() {
+        return Err(RenderError::Declined(
+            "images with continue_final_message".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Decline any request whose messages, tools, or template kwargs already spell
+/// `placeholder` as literal text.
+pub(crate) fn check_media_inputs(
+    placeholder: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    args: &HashMap<String, Value>,
+) -> Result<(), RenderError> {
+    if messages.iter().any(|v| spells_placeholder(v, placeholder))
+        || tools
+            .into_iter()
+            .flatten()
+            .any(|v| spells_placeholder(v, placeholder))
+        || args
+            .iter()
+            .any(|(key, value)| key.contains(placeholder) || spells_placeholder(value, placeholder))
+    {
+        return Err(RenderError::Declined(
+            "text that spells the image placeholder".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Decline a rendered prompt whose `placeholder` count differs from the number
+/// of collected images.
+pub(crate) fn check_rendered_placeholders(
+    prompt: &str,
+    placeholder: &str,
+    rendered_images: usize,
+) -> Result<(), RenderError> {
+    if prompt.matches(placeholder).count() != rendered_images {
+        return Err(RenderError::Declined(
+            "image placeholders that do not match the images".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn spells_placeholder(value: &Value, placeholder: &str) -> bool {
+    match value {
+        Value::String(text) => text.contains(placeholder),
+        Value::Array(items) => items.iter().any(|v| spells_placeholder(v, placeholder)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            key.contains(placeholder) || spells_placeholder(value, placeholder)
+        }),
+        _ => false,
+    }
 }
 
 /// The source (URL, `data:` URL, file path or bare base64) of every image part
