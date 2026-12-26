@@ -1232,6 +1232,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return []
 
         resumed_reqs = []
+        reserved_restore_tokens = self._hicache_pending_restore_tokens()
         for req in self.retracted_queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
@@ -1240,7 +1241,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 break
 
             budget = self._admission_budget(
-                credit=None, extra_reserved_reqs=len(resumed_reqs)
+                credit=None,
+                extra_reserved_reqs=len(resumed_reqs),
+                restore_tokens=reserved_restore_tokens,
             )
             if not self.preallocator.admit_resume(req, budget):
                 break

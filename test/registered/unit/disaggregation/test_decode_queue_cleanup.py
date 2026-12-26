@@ -563,6 +563,64 @@ class TestDeferredDestinationPublish(CustomTestCase):
             first.hicache_restore_lock = object()
             self.assertEqual(queue.move_preallocated(dst), ([retry], []))
 
+    def test_move_resumed_respects_pending_restore(self):
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+
+        pending = _decode_req(_PollingReceiver())
+        pending.prefix_match = DecodePrefixMatch(torch.arange(1), 4, 0, None)
+        allocator = TokenToKVPoolAllocator(12, torch.bfloat16, "cpu", None, False)
+        queue = _deferring_queue([])
+        queue.scheduler.enable_decode_hicache = True
+        queue.scheduler.tp_worker.is_hybrid_swa = False
+        queue.scheduler.waiting_queue = []
+        queue.scheduler.last_batch = None
+        queue.token_to_kv_pool_allocator = allocator
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            bind_window_tails=False,
+        )
+        queue.tree_cache.evictable_size.return_value = 0
+        queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+        queue._pre_alloc = MagicMock(
+            side_effect=lambda req: allocator.alloc(len(req.origin_input_ids))
+        )
+        move([pending], queue.transfer_queue.queue)
+
+        ret1 = FakeReq(
+            rid="ret1",
+            is_retracted=True,
+            origin_input_ids=[1] * 8,
+            output_ids=[2],
+            kv=ReqKvInfo(),
+        )
+        ret2 = FakeReq(
+            rid="ret2",
+            is_retracted=True,
+            origin_input_ids=[1] * 4,
+            output_ids=[2],
+            kv=ReqKvInfo(),
+        )
+        move([ret1, ret2], queue.retracted_queue)
+        held = allocator.alloc(1)  # 11 free < 8 + 4 pending restore tokens
+        dst = IndexedReqList(ListKind.WAITING)
+        with (
+            get_disagg().override(disaggregation_decode_enable_radix_cache=True),
+            patch("sglang.srt.disaggregation.decode.restore_kv_cache"),
+        ):
+            self.assertEqual(queue.move_resumed(dst), [])
+            self.assertEqual(list(queue.retracted_queue), [ret1, ret2])
+            # Freeing 1 token hits the exact boundary (12 == 8 + 4): ret1 resumes, ret2 waits.
+            allocator.free(held)
+            self.assertEqual(queue.move_resumed(dst), [ret1])
+            self.assertEqual(list(queue.retracted_queue), [ret2])
+            # Once the restore holds its lock, its 4 tokens are no longer double-deducted.
+            pending.hicache_restore_lock = object()
+            self.assertEqual(queue.move_resumed(dst), [ret2])
+            self.assertEqual(list(dst), [ret1, ret2])
+
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so
         # a deferred request must own one before joining the queue, and the
@@ -949,6 +1007,7 @@ class TestDecodePreallocReclaim(CustomTestCase):
                     running_batch=SimpleNamespace(reqs=[]),
                     waiting_queue=[],
                     last_batch=None,
+                    enable_decode_hicache=False,
                     enable_hisparse=False,
                     tp_worker=SimpleNamespace(is_hybrid_swa=False),
                 )
