@@ -10,6 +10,8 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
+from sglang.srt.layers.cp import interleave
+from sglang.srt.layers.cp.seed_rows import gather_seed_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -162,6 +164,88 @@ def test_paged_and_unfused_seed_contracts_are_preserved(fused, ragged, path):
 def test_invalid_ragged_indices_are_not_clamped(invalid, path):
     with pytest.raises((IndexError, RuntimeError)):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
+
+
+@pytest.mark.parametrize("size", [2, 4, 16])
+def test_interleave_seed_only_gathers_candidates(size):
+    source = torch.arange(32 * size * 5).view(-1, 5)
+    select = torch.tensor([1, 12, 12, 31, -1])
+    for rank in range(size):
+
+        def gather(rows):
+            offsets = select.remainder(len(source)) // size
+            assert torch.equal(rows, source[rank::size][offsets])
+            return torch.cat([source[r::size][offsets] for r in range(size)])
+
+        result = gather_seed_rows(source[rank::size], select, size, gather)
+        assert torch.equal(result, source[select])
+
+
+def test_publish_nextn_preserves_carry_and_selected_seed():
+    buf = torch.zeros(2, 3, dtype=torch.int32)
+    batch = _batch(
+        True, None, is_extend=True, seed_buf=buf, seed_select=torch.tensor([1, 3])
+    )
+    state = IndexTopKShareState.from_mtp_carry(batch)
+    rows = torch.arange(12, dtype=torch.int32).view(4, 3)
+    with patch.object(
+        index_topk_share, "get_attn_backend", return_value=AttentionBackend()
+    ):
+        state.publish_nextn(rows)
+    assert batch.spec_info.dsa_topk_indices is rows
+    assert torch.equal(buf, rows[[1, 3]])
+
+
+@pytest.mark.parametrize(
+    "total,local_rows,expect_compact",
+    [(16, 8, True), (15, 8, False), (16, 9, False)],
+    ids=["dense", "ragged", "padded-shard"],
+)
+def test_publish_nextn_selects_dense_interleave_only(total, local_rows, expect_compact):
+    # Simulate the NPU device tag on CPU. Rank 0 owns even rows.
+    padded = torch.arange(local_rows * 2 * 3, dtype=torch.int32).view(-1, 3)
+    source = padded[:total]
+    local = padded[::2]
+    # -1 must select the last logical row, even when each shard has padding.
+    select = torch.tensor([1, 8, -1])
+    shard = SimpleNamespace(
+        device=SimpleNamespace(type="npu"),
+        shape=local.shape,
+        index_select=local.index_select,
+    )
+    buf = torch.empty(3, 3, dtype=source.dtype)
+    batch = _batch(False, None, is_extend=True, seed_buf=buf, seed_select=select)
+    batch.forward_mode = ForwardMode.EXTEND
+    batch.attn_cp_metadata = interleave.InterleaveCPStrategy(2).build_metadata(
+        total, [2, 7, total - 9]
+    )
+
+    def gather(rows):
+        offsets = select.remainder(local_rows * 2) // 2
+        assert torch.equal(rows, local[offsets])
+        return torch.cat([rows, padded[1::2][offsets]])
+
+    with (
+        patch.object(index_topk_share, "is_cp_active", return_value=True),
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(attn_cp_size=2),
+        ),
+        patch.object(
+            interleave, "attn_cp_interleave_gather", side_effect=gather
+        ) as compact,
+        patch.object(
+            index_topk_share, "cp_gather_after_forward", return_value=source
+        ) as full,
+        patch.object(
+            index_topk_share, "get_attn_backend", return_value=AttentionBackend()
+        ),
+    ):
+        IndexTopKShareState.from_mtp_carry(batch).publish_nextn(shard)
+
+    assert torch.equal(buf, source[select])
+    expected_calls = (1, 0) if expect_compact else (0, 1)
+    assert (compact.call_count, full.call_count) == expected_calls
 
 
 if __name__ == "__main__":

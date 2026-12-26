@@ -226,8 +226,7 @@ class DeepseekModelNextN(nn.Module):
                     hidden_states, forward_batch, self.shared_head.norm
                 )
 
-            index_topk_share.update(topk_indices)
-            index_topk_share.publish()
+            index_topk_share.publish_nextn(topk_indices)
         finally:
             exit_stack.close()
 
