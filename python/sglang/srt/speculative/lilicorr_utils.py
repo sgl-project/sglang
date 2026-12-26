@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.lilicorr import MAX_FUSED_CANDIDATE_TOPK
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_utils import _get_dflash_config
@@ -127,7 +128,7 @@ def target_input_embeddings(target_model):
     embed = target_model.get_input_embeddings()
     if embed is None:
         raise RuntimeError("DFLASH target model exposes no input embeddings.")
-    return embed
+    return unwrap_lora_layer(embed)
 
 
 def lilicorr_candidates(
