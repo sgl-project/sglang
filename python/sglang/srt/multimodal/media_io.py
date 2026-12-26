@@ -806,6 +806,22 @@ def _decode_bare_base64(value: str) -> bytes:
         ) from e
 
 
+def _decode_data_url(url: str) -> bytes:
+    header, sep, payload = url.partition(",")
+    if not sep:
+        raise ValueError(
+            f"Invalid data URL: missing comma between header and payload: "
+            f"{shorten_media_source(url)}"
+        )
+    if not header.lower().endswith(";base64"):
+        raise ValueError(
+            "Only base64-encoded data URLs are supported for media inputs; "
+            f"expected 'data:<mediatype>;base64,<payload>', got header "
+            f"{shorten_media_source(header)}"
+        )
+    return _decode_bare_base64(payload)
+
+
 def load_audio(
     audio_file: Union[str, bytes], sr: Optional[int] = None, mono: bool = True
 ) -> np.ndarray:
@@ -817,7 +833,7 @@ def load_audio(
         charge_media_buffer(audio_file)
         source = audio_file
     elif isinstance(audio_file, str) and audio_file.startswith("data:"):
-        source = _decode_bare_base64(audio_file.split(",", 1)[1])
+        source = _decode_data_url(audio_file)
     elif isinstance(audio_file, str) and (
         audio_file.startswith("http://") or audio_file.startswith("https://")
     ):
@@ -1163,8 +1179,7 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
     if image_file.startswith("/") and is_local_media_path(image_file):
         return read_local_media_file(image_file)
     if isinstance(image_file, str) and image_file.startswith("data:"):
-        _, encoded = image_file.split(",", 1)
-        return _decode_bare_base64(encoded)
+        return _decode_data_url(image_file)
     if isinstance(image_file, str):
         return _decode_bare_base64(image_file)
     raise NotImplementedError(f"Invalid image: {image_file}")
@@ -1187,8 +1202,7 @@ def _normalize_video_input(
             timeout = media_url_timeout(10)
             return download_remote_media(video_file, timeout=timeout)
         elif video_file.startswith("data:"):
-            _, encoded = video_file.split(",", 1)
-            return _decode_bare_base64(encoded)
+            return _decode_data_url(video_file)
         elif video_file.startswith("file://"):
             path = unquote(urlparse(video_file).path)
         elif is_local_media_path(video_file):
