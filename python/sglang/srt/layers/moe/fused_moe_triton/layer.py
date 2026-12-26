@@ -1981,8 +1981,30 @@ class FusedMoE(torch.nn.Module):
         )
 
         # Fused checkpoints (gpt-oss HF format) hold every global expert in one tensor;
-        # under EP keep only the experts stored on this rank.
-        if (
+        # map logical experts to this rank's physical routed slots (handling EP,
+        # non-default expert-location maps, and redundant experts).
+        metadata = (
+            get_global_expert_location_metadata()
+            if getattr(self, "uses_expert_location", False)
+            else None
+        )
+        require_global_experts = getattr(param, "_sglang_require_global_experts", False)
+        if metadata is not None:
+            expected_slots = (
+                self._num_global_routed
+                if require_global_experts
+                else self._num_local_routed
+            )
+            if (
+                loaded_weight.shape[0] == metadata.num_logical_experts
+                and expert_data.shape[0] == expected_slots
+            ):
+                loaded_weight = select_local_routed_experts(
+                    self,
+                    loaded_weight,
+                    require_global_experts=require_global_experts,
+                )
+        elif (
             self.moe_ep_size > 1
             and loaded_weight.shape[0] == self._num_global_routed
             and expert_data.shape[0] == self._num_local_routed
@@ -2359,3 +2381,40 @@ def fused_moe_bypassed_piecewise_cuda_graph_impl(
     forward_context = get_tc_piecewise_forward_context()
     moe_layer = forward_context.moe_layers[layer_id]
     return moe_layer.forward_impl(hidden_states, topk_output)
+
+
+def select_local_routed_experts(
+    experts: torch.nn.Module,
+    weight: torch.Tensor,
+    *,
+    require_global_experts: bool = False,
+) -> torch.Tensor:
+    """Select physical routed experts from a stacked logical-expert tensor."""
+    storage_rank = getattr(experts, "_expert_storage_rank", experts.moe_ep_rank)
+    num_local_routed = getattr(experts, "_num_local_routed", None)
+    if num_local_routed is None:
+        assert weight.shape[0] % experts.moe_ep_size == 0
+        num_local_routed = weight.shape[0] // experts.moe_ep_size
+    num_global_routed = getattr(experts, "_num_global_routed", weight.shape[0])
+    phys_start = 0 if require_global_experts else storage_rank * num_local_routed
+    num_slots = num_global_routed if require_global_experts else num_local_routed
+    phys_end = phys_start + num_slots
+    metadata = (
+        get_global_expert_location_metadata()
+        if getattr(experts, "uses_expert_location", False)
+        else None
+    )
+    if metadata is not None:
+        physical_to_logical = metadata.physical_to_logical_map_cpu[experts.layer_id]
+        local_logical_ids = physical_to_logical[phys_start:phys_end]
+        if not (
+            phys_end <= weight.shape[0]
+            and torch.equal(
+                local_logical_ids,
+                torch.arange(phys_start, phys_end, dtype=local_logical_ids.dtype),
+            )
+        ):
+            return weight.index_select(
+                0, local_logical_ids.to(device=weight.device, dtype=torch.long)
+            )
+    return weight.narrow(0, phys_start, num_slots)
