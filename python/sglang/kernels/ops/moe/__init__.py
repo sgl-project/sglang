@@ -288,13 +288,11 @@ register_op(
 
 # Inkling2 on gfx950 with SGLANG_INKLING2_FLYDSL_DECODE: the whole decode MoE of an EP8 rank of Inkling-2-Small
 # (route, sort, MXFP4 quantization, both expert GEMMs); inkling2_moe_aiter calls it for 1-16 tokens.
-register_kernel(
-    KernelSpec(
-        op="moe.inkling2_flydsl_decode",
-        backend=KernelBackend.FLYDSL,
-        target="sglang.kernels.ops.moe.inkling2_flydsl_decode:moe_decode",
-        capabilities=_HIP,
-    )
+register_op(
+    "moe.inkling2_flydsl_decode",
+    KernelBackend.FLYDSL,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.inkling2_flydsl_decode:moe_decode",
 )
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
