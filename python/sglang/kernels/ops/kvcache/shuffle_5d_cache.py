@@ -21,7 +21,11 @@ def reshape_and_cache_shuffle_5d(
     v_scale,
     fp8_max,
     key_stride_token,
+    key_stride_head,
     value_stride_token,
+    value_stride_head,
+    slot_stride,
+    swa_slot_stride,
     num_heads,
     head_size,
     block_size,
@@ -49,34 +53,52 @@ def reshape_and_cache_shuffle_5d(
 
     Each program handles one token and a HEAD_BLOCK-wide slice of heads.
     """
-    token_idx = tl.program_id(0)
-    head_block_idx = tl.program_id(1)
+    token_idx = tl.program_id(0).to(tl.int64)
+    head_block_idx = tl.program_id(1).to(tl.int64)
 
-    slot_idx = tl.load(slot_mapping_ptr + token_idx)
-    if HAS_SWA:
-        slot_idx = tl.load(swa_slot_mapping_ptr + slot_idx)
+    slot_idx = tl.load(slot_mapping_ptr + token_idx * slot_stride).to(tl.int64)
     if slot_idx < 0:
         return
+    if HAS_SWA:
+        slot_idx = tl.load(swa_slot_mapping_ptr + slot_idx * swa_slot_stride).to(
+            tl.int64
+        )
+        if slot_idx < 0:
+            return
 
-    block_idx = slot_idx // block_size
-    slot_in_page = slot_idx % block_size
+    block_size_i64 = tl.zeros((), dtype=tl.int64) + block_size
+    head_size_i64 = tl.zeros((), dtype=tl.int64) + head_size
+    block_idx = slot_idx // block_size_i64
+    slot_in_page = slot_idx % block_size_i64
     page_outer = slot_in_page // X
     page_inner = slot_in_page % X
 
-    head_idx = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
+    head_idx = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK).to(tl.int64)
     head_mask = head_idx < num_heads
-    d = tl.arange(0, BLOCK_D)
+    d = tl.arange(0, BLOCK_D).to(tl.int64)
     d_mask = d < head_size
     d_outer = d // X
     d_inner = d % X
 
-    src_off = token_idx * key_stride_token + head_idx[:, None] * head_size + d[None, :]
-    src_mask = head_mask[:, None] & d_mask[None, :]
-    k = tl.load(key_ptr + src_off, mask=src_mask)
-    src_off_v = (
-        token_idx * value_stride_token + head_idx[:, None] * head_size + d[None, :]
+    src_off = (
+        token_idx * key_stride_token + head_idx[:, None] * key_stride_head + d[None, :]
     )
-    v = tl.load(value_ptr + src_off_v, mask=src_mask)
+    src_mask = head_mask[:, None] & d_mask[None, :]
+    k = tl.load(
+        key_ptr + src_off,
+        mask=src_mask,
+        other=tl.zeros((), dtype=key_ptr.dtype.element_ty),
+    )
+    src_off_v = (
+        token_idx * value_stride_token
+        + head_idx[:, None] * value_stride_head
+        + d[None, :]
+    )
+    v = tl.load(
+        value_ptr + src_off_v,
+        mask=src_mask,
+        other=tl.zeros((), dtype=value_ptr.dtype.element_ty),
+    )
     if QUANT:
         if K_SCALE_IS_PTR:
             k_scale = tl.load(k_scale_ptr).to(tl.float32)
@@ -87,13 +109,13 @@ def reshape_and_cache_shuffle_5d(
     k = k.to(key_cache_ptr.dtype.element_ty)
     v = v.to(value_cache_ptr.dtype.element_ty)
 
-    layer_stride = num_heads * head_size * block_size
-    head_stride = head_size * block_size
+    head_stride = head_size_i64 * block_size_i64
+    layer_stride = head_stride * num_heads
 
     k_tgt = (
         block_idx * layer_stride
         + head_idx[:, None] * head_stride
-        + d_outer[None, :] * block_size * X
+        + d_outer[None, :] * block_size_i64 * X
         + slot_in_page * X
         + d_inner[None, :]
     )
@@ -102,7 +124,7 @@ def reshape_and_cache_shuffle_5d(
     v_tgt = (
         block_idx * layer_stride
         + head_idx[:, None] * head_stride
-        + page_outer * head_size * X
+        + page_outer * head_size_i64 * X
         + d[None, :] * X
         + page_inner
     )
@@ -155,6 +177,18 @@ def launch_reshape_and_cache_shuffle_5d(
         and vc_X == X
     )
     assert block_size % X == 0 and head_size % X == 0
+    assert key_cache.is_contiguous() and value_cache.is_contiguous(), (
+        "key_cache and value_cache must be contiguous"
+    )
+    assert key.stride(2) == 1 and value.stride(2) == 1, (
+        "K/V innermost head dimension must be contiguous"
+    )
+    assert slot_mapping.dim() == 1 and slot_mapping.numel() >= num_tokens
+    if swa_slot_mapping is not None:
+        assert swa_slot_mapping.dim() == 1
+
+    if num_tokens == 0:
+        return
 
     HEAD_BLOCK = min(4, triton.next_power_of_2(num_heads))
     BLOCK_D = triton.next_power_of_2(head_size)
@@ -177,7 +211,11 @@ def launch_reshape_and_cache_shuffle_5d(
         v_scale_value,
         fp8_max,
         key.stride(0),
+        key.stride(1),
         value.stride(0),
+        value.stride(1),
+        slot_mapping.stride(0),
+        swa_slot_mapping.stride(0) if swa_slot_mapping is not None else 0,
         num_heads,
         head_size,
         block_size,
@@ -200,6 +238,7 @@ def gather_shuffle_5d_to_linear(
     slot_mapping_ptr,  # (T,) absolute pool slot id per token
     key_out_stride_token,
     value_out_stride_token,
+    slot_stride,
     num_heads,
     head_size,
     block_size,
@@ -214,51 +253,78 @@ def gather_shuffle_5d_to_linear(
     expects in LINEAR mode. Source addressing is identical to the
     writer kernel so any bit-exact round-trip is guaranteed.
     """
-    token_idx = tl.program_id(0)
-    head_block_idx = tl.program_id(1)
+    token_idx = tl.program_id(0).to(tl.int64)
+    head_block_idx = tl.program_id(1).to(tl.int64)
 
-    slot_idx = tl.load(slot_mapping_ptr + token_idx)
+    head_size_i64 = tl.zeros((), dtype=tl.int64) + head_size
+    block_size_i64 = tl.zeros((), dtype=tl.int64) + block_size
+    head_idx = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK).to(tl.int64)
+    head_mask = head_idx < num_heads
+    d = tl.arange(0, BLOCK_D).to(tl.int64)
+    d_mask = d < head_size
+    src_mask = head_mask[:, None] & d_mask[None, :]
 
-    block_idx = slot_idx // block_size
-    slot_in_page = slot_idx % block_size
+    dst_k = (
+        token_idx * key_out_stride_token
+        + head_idx[:, None] * head_size_i64
+        + d[None, :]
+    )
+    dst_v = (
+        token_idx * value_out_stride_token
+        + head_idx[:, None] * head_size_i64
+        + d[None, :]
+    )
+
+    slot_idx = tl.load(slot_mapping_ptr + token_idx * slot_stride).to(tl.int64)
+    if slot_idx < 0:
+        tl.store(
+            key_out_ptr + dst_k,
+            tl.zeros((HEAD_BLOCK, BLOCK_D), dtype=key_out_ptr.dtype.element_ty),
+            mask=src_mask,
+        )
+        tl.store(
+            value_out_ptr + dst_v,
+            tl.zeros((HEAD_BLOCK, BLOCK_D), dtype=value_out_ptr.dtype.element_ty),
+            mask=src_mask,
+        )
+        return
+
+    block_idx = slot_idx // block_size_i64
+    slot_in_page = slot_idx % block_size_i64
     page_outer = slot_in_page // X
     page_inner = slot_in_page % X
-
-    head_idx = head_block_idx * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
-    head_mask = head_idx < num_heads
-    d = tl.arange(0, BLOCK_D)
-    d_mask = d < head_size
     d_outer = d // X
     d_inner = d % X
 
-    layer_stride = num_heads * head_size * block_size
-    head_stride = head_size * block_size
+    head_stride = head_size_i64 * block_size_i64
+    layer_stride = head_stride * num_heads
 
-    src_mask = head_mask[:, None] & d_mask[None, :]
     k_src = (
         block_idx * layer_stride
         + head_idx[:, None] * head_stride
-        + d_outer[None, :] * block_size * X
+        + d_outer[None, :] * block_size_i64 * X
         + slot_in_page * X
         + d_inner[None, :]
     )
-    k = tl.load(key_cache_ptr + k_src, mask=src_mask)
+    k = tl.load(
+        key_cache_ptr + k_src,
+        mask=src_mask,
+        other=tl.zeros((), dtype=key_cache_ptr.dtype.element_ty),
+    )
     v_src = (
         block_idx * layer_stride
         + head_idx[:, None] * head_stride
-        + page_outer * head_size * X
+        + page_outer * head_size_i64 * X
         + d[None, :] * X
         + page_inner
     )
-    v = tl.load(value_cache_ptr + v_src, mask=src_mask)
+    v = tl.load(
+        value_cache_ptr + v_src,
+        mask=src_mask,
+        other=tl.zeros((), dtype=value_cache_ptr.dtype.element_ty),
+    )
 
-    dst_k = (
-        token_idx * key_out_stride_token + head_idx[:, None] * head_size + d[None, :]
-    )
     tl.store(key_out_ptr + dst_k, k, mask=src_mask)
-    dst_v = (
-        token_idx * value_out_stride_token + head_idx[:, None] * head_size + d[None, :]
-    )
     tl.store(value_out_ptr + dst_v, v, mask=src_mask)
 
 
@@ -287,6 +353,10 @@ def launch_gather_shuffle_5d_to_linear(
     assert vc_page_over_X * X == block_size and vc_X == X
     head_size = kc_D_over_X * X
     assert vc_D == head_size
+    assert key_cache.is_contiguous() and value_cache.is_contiguous(), (
+        "key_cache and value_cache must be contiguous"
+    )
+    assert slot_mapping.dim() == 1
 
     num_tokens = slot_mapping.numel()
     key_out = torch.empty(
@@ -300,6 +370,9 @@ def launch_gather_shuffle_5d_to_linear(
         device=value_cache.device,
     )
 
+    if num_tokens == 0:
+        return key_out, value_out
+
     HEAD_BLOCK = min(4, triton.next_power_of_2(num_heads))
     BLOCK_D = triton.next_power_of_2(head_size)
     grid = (num_tokens, triton.cdiv(num_heads, HEAD_BLOCK))
@@ -312,6 +385,7 @@ def launch_gather_shuffle_5d_to_linear(
         slot_mapping,
         key_out.stride(0),
         value_out.stride(0),
+        slot_mapping.stride(0),
         num_heads,
         head_size,
         block_size,
