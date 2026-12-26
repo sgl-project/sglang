@@ -781,7 +781,10 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
         # without materializing global_num_tokens*_gpu.
         for kernel_writes in (False, True):
             with self.subTest(kernel_writes=kernel_writes):
-                runner = SimpleNamespace(dp_real_rows=torch.zeros(3, dtype=torch.int64))
+                runner = SimpleNamespace(
+                    dp_real_rows=torch.zeros(3, dtype=torch.int64),
+                    ragged_verify_mode=False,
+                )
                 fb = self._make_fb(num_tokens=2)
                 fb.init_mlp_sync_metadata(
                     self._make_batch([2, 0, 3], [2, 0, 1]), torch.device("cpu")
@@ -810,7 +813,10 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                 self.assertEqual(len(calls), 1 if kernel_writes else 0)
 
         # Missing or length-mismatched CPU counts fall back to int64.max.
-        runner = SimpleNamespace(dp_real_rows=torch.zeros(3, dtype=torch.int64))
+        runner = SimpleNamespace(
+            dp_real_rows=torch.zeros(3, dtype=torch.int64),
+            ragged_verify_mode=False,
+        )
         fb_mismatch = self._make_fb(num_tokens=2)
         fb_mismatch.global_num_tokens_cpu = [2, 1]
         DecodeCudaGraphRunner._set_dp_real_rows(runner, fb_mismatch)
