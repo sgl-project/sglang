@@ -2548,6 +2548,11 @@ class DeepseekV4AttnBackend(
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
         out_cache_loc = raw_metadata.out_cache_loc
+        if self.topk > 0 and self.speculative_num_steps > 1:
+            # Multi-step EAGLE drafting keeps forward_batch.seq_lens fixed at the
+            # pre-draft prefix length while writing step i's KV at L + i.
+            # Add step_id + 1 out of place so raw_metadata.seq_lens is untouched.
+            seq_lens = seq_lens + (self.speculative_step_id + 1)
 
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
@@ -2743,7 +2748,15 @@ class DeepseekV4AttnBackend(
                 or forward_batch.forward_mode.is_target_verify()
             ):
                 metadata.low_ratio_req_indices = token_req_indices(forward_batch)
-                metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
+                low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
+                if (
+                    forward_batch.forward_mode.is_decode()
+                    and self.topk > 0
+                    and self.speculative_num_steps > 1
+                    and self.speculative_step_id > 0
+                ):
+                    low_ratio_pos_i64 = low_ratio_pos_i64 + self.speculative_step_id
+                metadata.low_ratio_pos_i64 = low_ratio_pos_i64
 
             if (
                 self.is_dspark_draft
@@ -5520,15 +5533,42 @@ class DeepseekV4MultiStepBackend(DeepseekV4AttnBackend):
     ):
         from types import SimpleNamespace
 
+        actual_forward_mode = getattr(
+            forward_batch, "actual_forward_mode", forward_batch.forward_mode
+        )
+        out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
+        step_out_cache_locs = None
+        if (
+            not in_capture
+            and actual_forward_mode != ForwardMode.IDLE
+            and out_cache_loc is not None
+            and self.topk > 0
+            and self.speculative_num_steps > 1
+        ):
+            expected_locs = (
+                forward_batch.batch_size * self.topk * self.speculative_num_steps
+            )
+            if out_cache_loc.shape[0] < expected_locs:
+                out_cache_loc = torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, expected_locs - out_cache_loc.shape[0]),
+                    mode="constant",
+                    value=0,
+                )
+            step_out_cache_locs = per_step_draft_out_cache_loc(
+                out_cache_loc,
+                forward_batch.batch_size,
+                self.topk,
+                self.speculative_num_steps,
+            )
+
         inner_fb = SimpleNamespace(
             batch_size=forward_batch.batch_size,
             forward_mode=ForwardMode.DECODE,
             ragged_verify_layout=None,
             # Propagate the real runtime mode so inner backends can detect IDLE
             # and apply their idle substitution.
-            actual_forward_mode=getattr(
-                forward_batch, "actual_forward_mode", forward_batch.forward_mode
-            ),
+            actual_forward_mode=actual_forward_mode,
             input_ids=getattr(forward_batch, "input_ids", None),
             positions=getattr(forward_batch, "positions", None),
             req_pool_indices=forward_batch.req_pool_indices,
@@ -5536,7 +5576,11 @@ class DeepseekV4MultiStepBackend(DeepseekV4AttnBackend):
             seq_lens_sum=forward_batch.seq_lens_sum,
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             encoder_lens=None,
-            out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
+            out_cache_loc=(
+                step_out_cache_locs[0]
+                if step_out_cache_locs is not None
+                else out_cache_loc
+            ),
             spec_info=forward_batch.spec_info,
         )
         if in_capture:
@@ -5549,10 +5593,21 @@ class DeepseekV4MultiStepBackend(DeepseekV4AttnBackend):
                 return
             self.attn_backends[0].init_forward_metadata_out_graph(inner_fb)
             temp_metadata = self.attn_backends[0].forward_metadata
+            if step_out_cache_locs is not None:
+                assert isinstance(temp_metadata, DSV4RawDecodeMetadata)
             for i in range(1, self.speculative_num_steps - 1):
+                step_metadata = (
+                    temp_metadata
+                    if step_out_cache_locs is None
+                    else DSV4RawDecodeMetadata(
+                        req_pool_indices=temp_metadata.req_pool_indices,
+                        seq_lens=temp_metadata.seq_lens,
+                        out_cache_loc=step_out_cache_locs[i],
+                    )
+                )
                 self.attn_backends[i].replay_cuda_graph_metadata_from(
                     bs=forward_batch.batch_size,
-                    temp_metadata=temp_metadata,
+                    temp_metadata=step_metadata,
                     bucket=_GraphBucket.DECODE_OR_IDLE,
                 )
 
