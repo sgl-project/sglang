@@ -75,6 +75,11 @@ from sglang.srt.utils import envs, is_cuda_alike, logger
 from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
+# Shared empty mRoPE position delta for processors with 1-D-equivalent positions.
+# Shape (1, 1) so speculative decode stacks per-request deltas as (B, 1); a 1-D
+# (B,) mis-broadcasts against draft positions (B, num_draft_tokens).
+ZERO_MROPE_POSITION_DELTA = torch.zeros((1, 1), dtype=torch.long)
+
 
 @dataclasses.dataclass
 class BaseMultiModalProcessorOutput:
