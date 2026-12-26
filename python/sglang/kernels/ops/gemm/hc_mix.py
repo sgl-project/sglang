@@ -4,7 +4,8 @@ One persistent kernel replaces the five-kernel `GatedResidual._mix_compute` chai
 One CTA per SM keeps every CTA resident, so the software grid barrier cannot deadlock;
 the last CTA to finish resets the barrier counters,
 so a captured CUDA graph replays with them in their initial state.
-Row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
+SM90 has ``hc_mix_sm90_splitk`` for 33 to 256 rows;
+other row counts beyond ``_FUSED_MIX_MAX_ROWS`` stay on the torch.compile path.
 """
 
 from __future__ import annotations
@@ -14,6 +15,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm.hc_mix_sm90_splitk import (
+    can_use_hc_mix_sm90_splitk,
+    hc_mix_sm90_splitk,
+)
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -164,7 +169,12 @@ def _deterministic_inference() -> bool:
 
 
 def fused_hc_mix_supported(
-    hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    *,
+    hc: int | None = None,
+    hs: int | None = None,
 ) -> bool:
     # The persistent kernel accumulates the down projection with
     # device-scope atomics, so summation order varies across replays.
@@ -176,12 +186,19 @@ def fused_hc_mix_supported(
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and w_down.dtype == hyper_input_normed.dtype
         and w_up.dtype == hyper_input_normed.dtype
-        and hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS
         and hyper_input_normed.dim() == 2
         and hyper_input_normed.shape[1] % 2048 == 0
         and hyper_input_normed.is_contiguous()
         and w_down.is_contiguous()
         and w_up.is_contiguous()
+        and (
+            hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS
+            or (
+                hc == 4
+                and hs == 2048
+                and can_use_hc_mix_sm90_splitk(hyper_input_normed, w_down, w_up)
+            )
+        )
     )
 
 
@@ -193,6 +210,8 @@ def fused_hc_mix(
     hs: int,
 ) -> torch.Tensor:
     rows, k = hyper_input_normed.shape
+    if rows > _FUSED_MIX_MAX_ROWS:
+        return hc_mix_sm90_splitk(hyper_input_normed, w_down, w_up)
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device

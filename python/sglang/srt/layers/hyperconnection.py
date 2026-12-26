@@ -715,6 +715,8 @@ class GatedResidual(nn.Module):
             hyper_input_normed,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
+            hc=self.hc_count,
+            hs=self.hidden_size,
         ):
             mixed_input = fused_hc_mix(
                 hyper_input_normed,
