@@ -356,7 +356,9 @@ class Fp8Config(QuantizationConfig):
         if self.use_mxfp8 and _is_hip and _is_gfx95_supported:
             return 95
         if self.use_mxfp8 and _mxfp8_to_block_fp8_required:
-            return 94
+            # Converted weights are block-fp8 [128,128] and run the native
+            # block-fp8 kernels, which Hopper (SM90) supports; 94 is the HIP path.
+            return 94 if _is_hip else 90
         # TODO: torch.xpu.get_device_capability
         if self.use_mxfp8 and is_xpu():
             return 20
