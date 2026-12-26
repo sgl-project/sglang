@@ -1831,8 +1831,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         if (
             lock is not None
-            and lock.receipt.component_lock_uuids.get(self.slot_id(TREE_WINDOW))
-            is not None
+            and self.slot_id(TREE_WINDOW) in lock.receipt.component_lock_uuids
         ):
             self.release_swa(lock)
 
