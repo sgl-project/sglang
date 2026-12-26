@@ -96,7 +96,7 @@ def row_all_to_all(
         )
     if local_rows == 0:
         return out
-    if stacked.is_cuda:
+    if stacked.is_cuda or (stacked.device.type == "npu" and softcap is None):
         return gathered_softcap_logits(stacked, softcap, out)
     full = stacked[:, :local_rows].permute(1, 0, 2).reshape(local_rows, -1)
     full = full[:, :vocab_size].float()

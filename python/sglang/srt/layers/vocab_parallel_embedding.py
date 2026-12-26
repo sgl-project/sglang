@@ -463,18 +463,19 @@ class VocabParallelEmbedding(torch.nn.Module):
 
     def _use_triton_embedding(self, input_: torch.Tensor) -> bool:
         """Whether the fused Triton kernel can replace the mask+gather+fill unit."""
-        if _is_npu:
-            return False
         if self.tp_size == 1:
             return False
         if not isinstance(self.quant_method, UnquantizedEmbeddingMethod):
             return False
-        if not input_.is_cuda or not input_.is_contiguous():
+        if (
+            not (input_.is_cuda or input_.device.type == "npu")
+            or not input_.is_contiguous()
+        ):
             return False
         if input_.dtype not in (torch.int32, torch.int64):
             return False
         return (
-            self.weight.is_cuda
+            (self.weight.is_cuda or self.weight.device.type == "npu")
             and self.weight.ndim == 2
             and self.weight.stride(1) == 1
             and self.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
