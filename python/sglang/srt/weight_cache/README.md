@@ -78,7 +78,8 @@ Owner (raw load)                                  Reader (snapshot hit)
    - ordered child module keys & hook tables
    - initial plain attributes & module-level ids
 3. DefaultModelLoader.load_weights() (incl. postprocess)
-4. export(model, constructed, spec)               1. _build_skeleton() on meta device
+4. validator.attest(model, spec)
+5. export(model, constructed, spec)               1. _build_skeleton() on meta device
    - walk_model() after post-processing           2. check_install(skeleton, manifest, spec)
    - reject unsupported module edits, hook edits,    - decode & validate manifest format
      global mutations, address keys, pointer         - check storage names/sizes & structure_digest
@@ -91,6 +92,7 @@ Owner (raw load)                                  Reader (snapshot hit)
                                                      - allocate zeroed reader-owned process-local tensors
                                                      - replay attribute ops (set / fill / del)
                                                      - _verify_install() self-check (views, ops, BLAKE3)
+                                                  5. validator.validate(model, storages, attestation, spec)
 ```
 
 ### Where to read the code
@@ -123,7 +125,59 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
    - `_valid_ref_path()` and `_protected_ids()` prevent `["ref", path]` operations from aliasing a protected bookkeeping dict or global object under a new attribute.
    - `_address_keys()`, `_local_address_keys()`, and `_address_tensors()` reject raw pointer addresses stored as dict keys (including inside tuple keys) or 64-bit integer pointer tables.
 5. **Self-test vs. independent validation.**
-   `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
+   `_verify_install()` checks replay against the export manifest.
+   [The validator](validator.py) compares the installed model against a
+   separate observation of the raw model, including fields export may miss.
+
+## Final-state validation (Part E1, draft)
+
+The owner calls `attest` after post-processing and before export. Only the
+exporter records construction state. The reader checks the format before
+fetching bytes, then calls `validate` after install and evaluation setup.
+The two processes never need simultaneous access to the reference model.
+The manifest binds the reference to a load specification and rank.
+
+The 100-byte attestation contains a four-byte versioned header and three
+BLAKE3 digests. Mismatches identify the affected categories.
+
+- **Python state** includes typed final values, class names, ordered registries,
+  object references, tensor attributes and the target's global expert map.
+  A flag set only by the constructor still participates in comparison.
+- **Tensor layout** includes logical storage groups, byte offsets, strides,
+  shapes, dtypes, device kinds and gradient flags. A tied parameter stays
+  one object. Two views can share storage and remain separate objects.
+  Contained wrappers use the outer range plus a displacement. First visits
+  determine the group order, so moving the VMM base preserves the digest.
+- **Storage bytes** covers each logical allocation once, including padding
+  inside it. CUDA hashing runs on the current stream. The caller must finish
+  writes on other streams before observation. Scratch declared through
+  `_process_local_fields` keeps its layout and aliases. Reader scratch must
+  start zeroed and must not overlap fetched storage.
+
+The Python fingerprint assumes trusted, identical code in both processes.
+It preserves instance field order because a forward pass can iterate
+`vars(self)`. Supported helpers include enums, ranges, named tuples,
+`msgspec.Struct` records, partial functions, dictionary-backed dataclasses
+and the explicit helper types in `validator.py`. Function references include
+their identity in that build, defaults and captured state. Validation never
+calls a model function to discover its value.
+
+Transformers can set `_is_hf_initialized` on modules during ordinary
+construction and leave it absent on meta. The exporter replays the owner's
+boolean marker even if it predates checkpoint loading. The validator still
+compares it as an ordinary field.
+
+Communication groups are compared by logical name, ranks, rank within
+the group, world size and device kind. Each process constructs its own
+communicator handles. CUDA streams must be local and match priority and
+default-stream status. Locks must be unlocked. These objects still participate
+in reference tracking. Active hooks, unknown native objects and unsupported
+tensor types refuse the snapshot.
+
+The validator cannot infer whether a declared scratch field is actually
+written before use. Check those declarations and compare raw and installed
+inference outputs in CI. Transport checks own mapping permissions and
+provenance. A matching digest alone cannot prove zero-copy sharing.
 
 ## Coordinating weight loads (Part C)
 

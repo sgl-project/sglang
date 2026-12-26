@@ -15,7 +15,7 @@ import msgspec
 
 # Bump whenever snapshot policy or interpretation changes so older snapshots
 # produce a different LoadSpec digest and cleanly miss instead of failing load.
-SNAPSHOT_REVISION = 1
+SNAPSHOT_REVISION = 3
 
 
 class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):

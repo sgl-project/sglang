@@ -181,6 +181,15 @@ def _diff(
         if shadowed(path):
             continue
         old = before.get(path)
+        # Transformers runs post_init on the owner but skips weight
+        # initialization on meta. Replay its module marker even when loading
+        # left it unchanged. The validator compares this like any other field.
+        if (
+            len(path) == 2
+            and path[-1] == ("a", "_is_hf_initialized")
+            and type(after.objects[path]) is bool
+        ):
+            old = None
         if (
             path[-1][0] == "a"
             and path[:-1] in homes

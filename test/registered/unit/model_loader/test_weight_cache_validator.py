@@ -1,0 +1,566 @@
+"""CPU snapshot roundtrip with an owner that exits before the reader starts."""
+
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from collections import OrderedDict
+from pathlib import Path
+from unittest import mock
+
+import msgspec
+import torch
+from torch import nn
+
+from sglang.srt.weight_cache import load_diff, validator
+from sglang.srt.weight_cache.load_diff.format import (
+    decode_manifest,
+    encode_manifest,
+    storage_digests,
+)
+from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+SPEC = types.SimpleNamespace(role="draft")
+
+
+def _model():
+    model = nn.Module()
+    model.embed = nn.Embedding(4, 4)
+    model.head = nn.Linear(4, 4, bias=False)
+    model.view = None
+    return model
+
+
+def _owner(folder):
+    model = _model()
+    constructed = load_diff.record_construction(model)
+    model.embed.weight.detach().fill_(1)
+    model.head.weight = model.embed.weight
+    model.view = model.embed.weight.detach()[:2]
+    model.eval()
+    storages, manifest = _export(model, constructed)
+    (folder / "manifest").write_bytes(msgspec.msgpack.encode(manifest))
+    for name, data in storages.items():
+        (folder / name).write_bytes(data.numpy().tobytes())
+
+
+def _export(model, constructed):
+    attestation = validator.attest(model=model, spec=SPEC)
+    storages, payload = load_diff.export(
+        model=model, constructed=constructed, spec=SPEC
+    )
+    manifest = SnapshotManifest(
+        version="test",
+        spec_digest="test",
+        source={},
+        load_diff=payload,
+        attestation=attestation,
+        storages={
+            name: StorageMeta(nbytes=data.numel(), device="cpu")
+            for name, data in storages.items()
+        },
+    )
+    return storages, manifest
+
+
+class TestValidatorRoundtrip(CustomTestCase):
+    def test_self_consistent_replay_can_disagree_with_owner(self):
+        def build():
+            m = nn.Module()
+            m.register_buffer("table", torch.ones(4))
+            m.window = m.table[:2]
+            m.scale = 1
+            return m
+
+        owner = build()
+        constructed = load_diff.record_construction(owner)
+        owner.scale = 2
+        data, original = _export(owner, constructed)
+
+        # Change replay alone. Each bad plan must pass load_diff's own checks
+        # before we ask the independent validator about the original raw load.
+        for fault in (None, "Python state", "tensor layout", "storage bytes"):
+            with self.subTest(fault=fault):
+                plan = decode_manifest(original.load_diff)
+                storages = {name: t.clone() for name, t in data.items()}
+                if fault == "Python state":
+                    self.assertEqual(len(plan.ops), 1)
+                    plan.ops.clear()
+                elif fault == "tensor layout":
+                    # Move the view one element. All visible values stay equal.
+                    i = next(i for i, t in enumerate(plan.tensors) if t.shape == [2])
+                    plan.tensors[i] = msgspec.structs.replace(
+                        plan.tensors[i], offset=owner.table.element_size()
+                    )
+                elif fault == "storage bytes":
+                    storages["0"][0] ^= 1
+                    plan.storages[0] = msgspec.structs.replace(
+                        plan.storages[0], digest=storage_digests([storages["0"]])[0]
+                    )
+                manifest = msgspec.structs.replace(
+                    original, load_diff=encode_manifest(plan)
+                )
+                with torch.device("meta"):
+                    reader = build()
+                load_diff.check_install(skeleton=reader, manifest=manifest, spec=SPEC)
+                model = load_diff.install(
+                    skeleton=reader, manifest=manifest, storages=storages, spec=SPEC
+                )
+                kwargs = dict(
+                    model=model,
+                    storages=storages,
+                    attestation=original.attestation,
+                    spec=SPEC,
+                )
+                if fault is None:
+                    validator.validate(**kwargs)
+                else:
+                    with self.assertRaisesRegex(
+                        validator.ValidationError, f"^Snapshot mismatch in {fault}$"
+                    ):
+                        validator.validate(**kwargs)
+
+    def test_tied_weight_and_view(self):
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(
+                [sys.executable, "-B", __file__, "--owner", folder],
+                check=True,
+                timeout=120,
+            )
+            path = Path(folder)
+            manifest = msgspec.msgpack.decode(
+                (path / "manifest").read_bytes(), type=SnapshotManifest
+            )
+            validator.check_format(attestation=manifest.attestation)
+            with torch.device("meta"):
+                skeleton = _model()
+            load_diff.check_install(skeleton=skeleton, manifest=manifest, spec=SPEC)
+            storages = {
+                name: torch.frombuffer(
+                    bytearray((path / name).read_bytes()), dtype=torch.uint8
+                )
+                for name in manifest.storages
+            }
+
+        model = load_diff.install(
+            skeleton=skeleton, manifest=manifest, storages=storages, spec=SPEC
+        ).eval()
+
+        def validate():
+            validator.validate(
+                model=model,
+                storages=storages,
+                attestation=manifest.attestation,
+                spec=SPEC,
+            )
+
+        weight = model.embed.weight
+        self.assertIs(model.head.weight, weight)
+        self.assertEqual(model.view.data_ptr(), weight.data_ptr())
+        validate()
+
+        # Keep the values identical while breaking each alias invariant in turn.
+        model.head.weight = nn.Parameter(weight.detach())
+        with self.assertRaises(validator.ValidationError):
+            validate()
+        model.head.weight = weight
+        model.view = weight.detach()[1:3]
+        with self.assertRaises(validator.ValidationError):
+            validate()
+
+
+class _Scratch(nn.Module):
+    _process_local_fields = {"workspace", "other"}
+
+    def __init__(self, data):
+        super().__init__()
+        self.workspace = data
+        self.other = data
+
+
+class TestFinalState(CustomTestCase):
+    def check(self, owner, reader, *, storages=None):
+        attestation = validator.attest(model=owner, spec=SPEC)
+        validator.validate(
+            model=reader, spec=SPEC, storages=storages or {}, attestation=attestation
+        )
+
+    def test_format_and_length(self):
+        data = validator.attest(model=nn.Module(), spec=SPEC)
+        self.assertEqual(len(data), 100)
+        for invalid in (
+            b"",
+            b"SGV\x01" + data[4:],
+            b"SGV\x02" + data[4:],
+            data[:-1],
+            data + b"x",
+            b"SGV\\xff" + data[4:],
+        ):
+            with self.assertRaises(validator.ValidationError):
+                validator.check_format(attestation=invalid)
+
+    @mock.patch.object(nn.Module, "named_modules", side_effect=AssertionError)
+    def test_constructor_only_flag(self, named_modules):
+        def build():
+            m = nn.Module()
+            m.child = nn.Module()
+            m.child.flag = torch.empty(0).device.type != "meta"
+            return m
+
+        with torch.device("meta"):
+            reader = build()
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(build(), reader)
+        named_modules.assert_not_called()
+
+    def test_fields_references_and_cycles(self):
+        def build():
+            m = nn.Module()
+            m.scale = nn.Parameter(torch.ones(1))
+            m.scale.format_ue8m0 = True
+            m.config = types.SimpleNamespace(flags={"enabled": True})
+            m.refs = [m.config.flags, m]
+            return m
+
+        a, b = build(), build()
+        self.check(a, b)
+        b.refs[0] = b.config.flags.copy()
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+        b = build()
+        del b.scale.format_ue8m0
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_bound_loader_tracks_receiver(self):
+        a, b = _model(), _model()
+        b.load_state_dict(a.state_dict())
+        a.head.weight.loader = a.head.forward
+        b.head.weight.loader = b.head.forward
+        self.check(a, b)
+        b.head.weight.loader = b.embed.forward
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_non_persistent_buffer_and_whole_storage(self):
+        m = nn.Module()
+        data = torch.zeros(8, dtype=torch.uint8)
+        m.register_buffer("table", data[:2], persistent=False)
+        expected = validator.attest(model=m, spec=SPEC)
+        data[7] = 1
+        with self.assertRaisesRegex(validator.ValidationError, "storage bytes"):
+            validator.validate(model=m, spec=SPEC, storages={}, attestation=expected)
+        data.resize_(16)  # Validation must leave the host storage resizable.
+
+    def test_equal_bytes_wrong_storage_or_stride(self):
+        def make():
+            m = nn.Module()
+            m.a = torch.ones(4, 4)
+            m.b = torch.ones_like(m.a)
+            m.view = m.a[:2]
+            return m
+
+        a, b = make(), make()
+        for view in (b.a.T[:2], b.b[:2], b.a.clone()[:2]):
+            b.view = view
+            with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
+                self.check(a, b)
+
+    def test_inference_tensor_has_different_mutation_semantics(self):
+        owner, reader = nn.Module(), nn.Module()
+        with torch.inference_mode():
+            owner.weight = torch.ones(1)
+        reader.weight = torch.ones(1)
+        with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
+            self.check(owner, reader)
+
+    def test_contained_wrapper_is_an_offset_view(self):
+        raw = bytearray(32)
+        a, b = nn.Module(), nn.Module()
+        a.base = torch.frombuffer(raw, dtype=torch.float32)
+        a.view = torch.frombuffer(raw, dtype=torch.float32, offset=4, count=2)
+        b.base = a.base.clone()
+        b.view = b.base[1:3]
+        self.check(a, b)
+        b.view = b.base[2:4]
+        with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
+            self.check(a, b)
+        a.base = torch.frombuffer(raw, dtype=torch.float32, count=2)
+        with self.assertRaisesRegex(validator.ValidationError, "crossing"):
+            validator.attest(model=a, spec=SPEC)
+
+    def test_empty_storages_keep_identity(self):
+        a, b = nn.Module(), nn.Module()
+        for m in (a, b):
+            m.a = torch.empty(0)
+            m.b = m.a.detach()
+        self.check(a, b)
+        b.b = b.a.clone()
+        with self.assertRaisesRegex(validator.ValidationError, "tensor layout"):
+            self.check(a, b)
+
+    def test_scratch_is_private_and_starts_zero(self):
+        owner = _Scratch(torch.ones(4))
+        reader = _Scratch(torch.zeros(4))
+        self.check(owner, reader)
+        with self.assertRaisesRegex(validator.ValidationError, "overlaps fetched"):
+            self.check(
+                owner, reader, storages={"a": reader.workspace.view(torch.uint8)}
+            )
+        reader.workspace[0] = 1
+        with self.assertRaisesRegex(validator.ValidationError, "not zero"):
+            self.check(owner, reader)
+        owner.weight = owner.workspace.detach()
+        with self.assertRaisesRegex(validator.ValidationError, "scratch aliases"):
+            validator.attest(model=owner, spec=SPEC)
+
+    def test_target_checks_external_map_and_draft_skips_it(self):
+        model = nn.Module()
+        target = types.SimpleNamespace(role="target")
+        metadata = types.SimpleNamespace(mapping=torch.tensor([0, 1]))
+        with mock.patch.object(validator, "_expert_map", return_value=metadata) as get:
+            self.check(model, model)
+            get.assert_not_called()
+            expected = validator.attest(model=model, spec=target)
+            metadata.mapping = metadata.mapping.flip(0)
+            with self.assertRaisesRegex(validator.ValidationError, "storage bytes"):
+                validator.validate(
+                    model=model, spec=target, storages={}, attestation=expected
+                )
+
+    def test_ordered_dict_cannot_hide_attributes(self):
+        m = nn.Module()
+        m.options = OrderedDict()
+        m.options.flag = True
+        with self.assertRaisesRegex(
+            validator.ValidationError, "OrderedDict attributes"
+        ):
+            validator.attest(model=m, spec=SPEC)
+
+    def test_registered_scratch_refused(self):
+        m = _Scratch(torch.zeros(2))
+        m.register_buffer("table", m.workspace)
+        with self.assertRaisesRegex(validator.ValidationError, "Registered tensor"):
+            validator.attest(model=m, spec=SPEC)
+
+    def test_undeclared_scratch_alias_refused_in_either_order(self):
+        for nested in (False, True):
+            m = _Scratch(torch.full((1,), 7.0))
+            m.scale = [m.workspace] if nested else m.workspace
+            if nested:
+                m.workspace = vars(m).pop("workspace")
+                m.other = vars(m).pop("other")
+            with self.assertRaisesRegex(validator.ValidationError, "aliases scratch"):
+                validator.attest(model=m, spec=SPEC)
+
+    def test_unsupported_state_refused(self):
+        m = nn.Module()
+        for value in (
+            object(),
+            torch.empty(1, device="meta"),
+            lambda: None,
+        ):
+            m.unknown = value
+            with self.assertRaisesRegex(validator.ValidationError, "model.unknown"):
+                validator.attest(model=m, spec=SPEC)
+        if hasattr(torch.Tensor, "has_names"):
+            m.unknown = torch.zeros(2, names=("batch",))
+            with self.assertRaisesRegex(validator.ValidationError, "model.unknown"):
+                validator.attest(model=m, spec=SPEC)
+        del m.unknown
+        m.register_forward_hook(lambda *args: None, prepend=True)
+        with self.assertRaisesRegex(validator.ValidationError, "active hooks"):
+            validator.attest(model=m, spec=SPEC)
+
+
+def _affine(scale, x, *, bias):
+    return scale * x + bias
+
+
+class _OrderedOps(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.op_add = 1
+        self.op_mul = 2
+
+    def forward(self, x):
+        for name, value in vars(self).items():
+            if name == "op_add":
+                x += value
+            elif name == "op_mul":
+                x *= value
+        return x
+
+
+class TestValidatorMembers(CustomTestCase):
+    def check(self, owner, reader):
+        expected = validator.attest(model=owner, spec=SPEC)
+        validator.validate(model=reader, spec=SPEC, storages={}, attestation=expected)
+
+    def test_instance_field_order(self):
+        owner, reader = _OrderedOps(), _OrderedOps()
+        self.check(owner, reader)
+        owner.op_add = vars(owner).pop("op_add")
+        self.assertEqual(owner(1), 3)
+        self.assertEqual(reader(1), 4)
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(owner, reader)
+
+    def test_enum_members(self):
+        from enum import Enum, IntEnum
+
+        class Mode(Enum):
+            FIRST = 1
+            SECOND = 2
+
+        class Level(IntEnum):
+            LOW = 1
+            HIGH = 2
+
+        for value, changed in (
+            (Mode.FIRST, Mode.SECOND),
+            (Level.LOW, Level.HIGH),
+            (Level.LOW, 1),
+        ):
+            with self.subTest(value=value, changed=changed):
+                owner, reader = nn.Module(), nn.Module()
+                owner.mode = reader.mode = value
+                self.check(owner, reader)
+                reader.mode = changed
+                with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                    self.check(owner, reader)
+
+    def test_range_members(self):
+        owner, reader = nn.Module(), nn.Module()
+        owner.layers = range(1, 8, 2)
+        reader.layers = range(1, 8, 2)
+        self.check(owner, reader)
+        for changed in (range(0, 8, 2), range(1, 9, 2), range(1, 8, 3)):
+            with self.subTest(changed=changed):
+                reader.layers = changed
+                with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                    self.check(owner, reader)
+
+    def test_partial_arguments(self):
+        from functools import partial
+
+        owner, reader = nn.Module(), nn.Module()
+        owner.transform = partial(_affine, 2, bias=1)
+        reader.transform = partial(_affine, 2, bias=1)
+        self.check(owner, reader)
+        for scale, bias in ((3, 1), (2, 0)):
+            with self.subTest(scale=scale, bias=bias):
+                reader.transform = partial(_affine, scale, bias=bias)
+                with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                    self.check(owner, reader)
+
+    def test_activation_and_module_class(self):
+        from functools import partial
+
+        a, b = nn.Module(), nn.Module()
+        for model in (a, b):
+            model.activation = partial(torch.nn.functional.gelu, approximate="tanh")
+            model.loader_class = nn.Linear
+        self.check(a, b)
+        b.loader_class = nn.Embedding
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+        b.loader_class = nn.Linear
+        b.activation.keywords["approximate"] = "none"
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_closure_captured_scalar(self):
+        scale = 2
+
+        def transform(x):
+            return scale * x
+
+        model = nn.Module()
+        model.transform = transform
+        # SGLang uses closures in its stage plans. Capture their state without
+        # evaluating the callable. Unknown dynamic functions still fail closed.
+        with self.assertRaisesRegex(validator.ValidationError, "model.transform"):
+            validator.attest(model=model, spec=SPEC)
+        transform.__module__ = "sglang.srt.example"
+        expected = validator.attest(model=model, spec=SPEC)
+        validator.validate(model=model, spec=SPEC, storages={}, attestation=expected)
+        scale = 3
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            validator.validate(
+                model=model, spec=SPEC, storages={}, attestation=expected
+            )
+
+    def test_unknown_native_member_refused(self):
+        from io import BytesIO
+
+        model = nn.Module()
+        # The stream contents are invisible to vars().
+        model.stream = BytesIO(b"hidden state")
+        with self.assertRaisesRegex(validator.ValidationError, "model.stream"):
+            validator.attest(model=model, spec=SPEC)
+
+    def test_struct_and_set_fields(self):
+        from enum import Enum
+
+        class Axis(Enum):
+            TP = 1
+            DP = 2
+
+        class Layout(msgspec.Struct, frozen=True):
+            axes: frozenset
+            name: str
+
+        a, b = nn.Module(), nn.Module()
+        a.plan = Layout(frozenset([Axis.TP, Axis.DP]), "layer")
+        b.plan = Layout(frozenset([Axis.DP, Axis.TP]), "layer")
+        self.check(a, b)
+        b.plan = Layout(frozenset([Axis.TP]), "layer")
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_group_logical_identity(self):
+        class Group:
+            def __init__(self, name):
+                self.unique_name = name
+                self.ranks = [1, 3]
+                self.rank = 1
+                self.rank_in_group = 0
+                self.world_size = 2
+                self.device = torch.device("cuda")
+                self.device_group = object()
+
+        a, b = nn.Module(), nn.Module()
+        a.group = Group("tp:0")
+        b.group = Group("tp:5")
+        kind = f"{Group.__module__}.{Group.__qualname__}"
+        with mock.patch.object(validator, "_GROUP", kind):
+            self.check(a, b)
+            b.group.unique_name = "pp:5"
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(a, b)
+            b.group.unique_name = "tp:5"
+            b.group.ranks = [1, 2]
+            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+                self.check(a, b)
+
+    def test_lock_must_be_quiescent(self):
+        import threading
+
+        a, b = nn.Module(), nn.Module()
+        a.guard, b.guard = threading.Lock(), threading.Lock()
+        self.check(a, b)
+        with b.guard, self.assertRaisesRegex(validator.ValidationError, "lock held"):
+            self.check(a, b)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--owner"]:
+        _owner(Path(sys.argv[2]))
+    else:
+        unittest.main()

@@ -343,7 +343,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.addCleanup(patcher.stop)
         # The stand-in config has no model class: let it stand for a supported one.
         supported = mock.patch.object(
-            config, "_SNAPSHOT_MODEL_CLASSES", frozenset({""})
+            config, "_SNAPSHOT_MODEL_CLASSES", config._SNAPSHOT_MODEL_CLASSES | {""}
         )
         supported.start()
         self.addCleanup(supported.stop)
@@ -355,7 +355,7 @@ class TestSnapshotLoader(CustomTestCase):
                 {"proj": model.proj.weight.data.view(torch.uint8)},
                 b"tables",
             ),
-            "attest": lambda *, model, storages, constructed, spec: b"attestation",
+            "attest": lambda *, model, spec: b"attestation",
             "sync_ranks": _sync_failing_at(),
             **fakes,
         }
@@ -368,7 +368,6 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             mock.patch.multiple(
                 validator,
-                record_construction=lambda m: ("check", id(m), m.post_processed),
                 attest=parts["attest"],
                 check_format=lambda **kwargs: None,
             ),
@@ -440,12 +439,16 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertEqual(len(sync.calls), 1)
             self.assertIn("checkpoint identity", sync.calls[0].error)
 
-    def test_owner_records_construction_between_construct_and_load_weights(self):
+    def test_owner_attests_after_loading_before_export(self):
         seen, transport = {}, _MemoryTransport()
 
-        def attest(*, model, storages, constructed, spec):
-            seen["attest"] = (sorted(storages), constructed)
+        def attest(*, model, spec):
+            seen["attest"] = (id(model), model.post_processed)
             return b"attestation"
+
+        def export(*, model, constructed, spec):
+            seen["export"] = (constructed, "attest" in seen)
+            return {"proj": model.proj.weight.data.view(torch.uint8)}, b"tables"
 
         loader = _loader(
             _load_config(
@@ -453,7 +456,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             owner=True,
         )
-        with self._owner_parts(attest=attest):
+        with self._owner_parts(attest=attest, export=export):
             model, manifest = self._publish(loader, transport)
             raw_config = snapshot_loader.get_model_loader.call_args.args[0]
 
@@ -461,7 +464,8 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(raw_config.load_format, LoadFormat.SAFETENSORS)
         self.assertEqual(raw_config.draft_model_idx, 1)
         # Recorded before weights loaded, for the exact model returned.
-        self.assertEqual(seen["attest"], (["proj"], ("check", id(model), False)))
+        self.assertEqual(seen["export"], (("diff", id(model), False), True))
+        self.assertEqual(seen["attest"], (id(model), True))
         self.assertFalse(model.training)
         self.assertTrue(model.post_processed)
         self.assertEqual(transport.published["proj"].numel(), 16)
@@ -555,7 +559,6 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.multiple(
                 validator,
                 check_format=lambda **kw: None,
-                record_construction=lambda m: None,
                 validate=lambda **kw: None,
             ),
         ):
@@ -1124,7 +1127,6 @@ class TestSnapshotLoader(CustomTestCase):
 
         with (
             self._owner_parts(),
-            mock.patch.object(validator, "record_construction", record),
             mock.patch.object(load_diff, "record_construction", record),
             _topology(),
         ):
@@ -1202,10 +1204,9 @@ class TestSnapshotLoader(CustomTestCase):
             if attestation_error is not None:
                 raise attestation_error
 
-        def validate(*, model, storages, attestation, constructed, spec):
+        def validate(*, model, storages, attestation, spec):
             if validate_error is not None:
                 raise validate_error
-            self.assertEqual(constructed, ("check", True))
             self.assertFalse(model.training)
 
         with (
@@ -1213,7 +1214,6 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(snapshot_loader, "sync_ranks", self.sync),
             mock.patch.multiple(
                 validator,
-                record_construction=lambda m: ("check", m.proj.weight.is_meta),
                 validate=validate,
                 check_format=check_format,
             ),
@@ -1388,7 +1388,6 @@ class TestSnapshotLoader(CustomTestCase):
                 mock.patch.object(snapshot_loader, "sync_ranks", self.sync),
                 mock.patch.multiple(
                     validator,
-                    record_construction=lambda m: ("check", m.proj.weight.is_meta),
                     validate=lambda **kw: None,
                     check_format=lambda **kw: None,
                 ),
@@ -1932,11 +1931,18 @@ class TestSnapshotLoader(CustomTestCase):
     def test_snapshot_support_reads_spec_and_runtime_context(self):
         spec = _spec()
         self.assertIsNone(config.snapshot_support(spec))
+        qwen3 = msgspec.structs.replace(
+            spec, model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM"
+        )
+        self.assertIsNone(config.snapshot_support(qwen3))
         for unverified in (
-            msgspec.structs.replace(spec, quant_method="fp8"),
+            msgspec.structs.replace(
+                qwen3, model_class="sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM"
+            ),
+            msgspec.structs.replace(qwen3, quant_method="fp8"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
-            msgspec.structs.replace(spec, role="draft"),
+            msgspec.structs.replace(qwen3, role="draft"),
         ):
             self.assertIsNotNone(config.snapshot_support(unverified))
 
