@@ -170,6 +170,11 @@ class ForwardMetadata:
     seq_lens_cpu_int: Optional[torch.Tensor] = None
     # FIA Host KV lengths: global for ordinary MLA, rank-local for MLA DCP.
     # DCP refreshes this list with the live local Host bounds for replay.
+    # Must stay on the host for graph capture: passing a device
+    # actual_seq_lengths_kv to FIA inside torch.npu.graph(...) triggers a D2H
+    # copy (LocalScalarDenseNpu -> stream capture not supported) and aborts
+    # capture; host values capture and replay fine even with a pre-allocated
+    # workspace + .out(...). Keep the CPU mirror.
     seq_lens_cpu_list: Optional[List[int]] = None
     seq_lens_list_cumsum: Optional[List[int]] = None
     seq_lens: Optional[torch.Tensor] = None
@@ -799,6 +804,8 @@ class AscendAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        # FIA graph capture requires host-side KV seq lengths: see the
+        # seq_lens_cpu_list note above. Do not switch it to a device tensor.
         layout = self._get_ragged_verify_layout(forward_batch)
         bs = forward_batch.batch_size
         if layout is not None:
