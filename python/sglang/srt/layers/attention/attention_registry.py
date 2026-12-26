@@ -252,6 +252,7 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
+    from sglang.srt.configs.jet_nemotron import JetNemotronConfig
     from sglang.srt.configs.model_config import (
         get_dsa_index_kpool,
         is_deepseek_dsa,
@@ -262,6 +263,13 @@ def create_ascend_backend(runner):
     )
 
     config = runner.model_config.hf_config
+    if isinstance(config, JetNemotronConfig):
+        from sglang.srt.hardware_backend.npu.attention.ascend_jet_block_backend import (
+            AscendJetBlockFullAttnBackend,
+        )
+
+        return AscendJetBlockFullAttnBackend(runner)
+
     if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
             AscendDSAAttnBackend,
@@ -611,6 +619,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         _check_runner_linear_attn_facts(runner)
         hybrid_backend_cls = HybridLinearAttnBackend
         if hybrid_gdn_config(runner.model_config) is not None:
+            backend_cls = GDNAttnBackend
             if is_blackwell():
                 if get_platform().is_sm120:
                     allowed = {"triton", "trtllm_mha", "flashinfer"}
@@ -633,10 +642,13 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 ), (
                     "ascend backend is the only supported backend on NPU for hybrid GDN models, use --attention-backend ascend to specify the backend."
                 )
+                from sglang.srt.configs.jet_nemotron import JetNemotronConfig
+
+                if isinstance(runner.model_config.hf_config, JetNemotronConfig):
+                    spec, _ = get_linear_attn_config(runner.model_config.hf_config)
+                    backend_cls = import_backend_class(spec.backend_class_name)
             logger.info(f"Using hybrid linear attention backend for hybrid GDN models.")
-            linear_attn_backend = _create_linear_attention_backend(
-                runner, GDNAttnBackend
-            )
+            linear_attn_backend = _create_linear_attention_backend(runner, backend_cls)
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):
