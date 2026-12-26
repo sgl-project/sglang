@@ -275,6 +275,79 @@ def _load_sm120_sage_ops():
     return quantize_sage_qkv_sm120, bsa_attn_sm120_blk64_sage_fwd
 
 
+_SUBBLOCK_SINK_SCALE_KERNEL = None
+_SM120_SAGE_SINK_CAPS: tuple[bool, bool] | None = None
+
+
+def _get_subblock_sink_scale_kernel():
+    global _SUBBLOCK_SINK_SCALE_KERNEL
+    if _SUBBLOCK_SINK_SCALE_KERNEL is not None:
+        return _SUBBLOCK_SINK_SCALE_KERNEL
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _subblock_sink_scale_inplace_kernel(
+        out_ptr,
+        lse_ptr,
+        sinks_ptr,
+        S,
+        H,
+        D: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        tok = pid // H
+        head = pid % H
+        lse_v = tl.load(lse_ptr + head * S + tok).to(tl.float32)
+        sink_v = tl.load(sinks_ptr + head).to(tl.float32)
+        w = tl.sigmoid(lse_v - sink_v)
+        offs_d = tl.arange(0, D)
+        ptr = out_ptr + (tok * H + head) * D + offs_d
+        val = tl.load(ptr).to(tl.float32) * w
+        tl.store(ptr, val.to(out_ptr.dtype.element_ty))
+
+    _SUBBLOCK_SINK_SCALE_KERNEL = _subblock_sink_scale_inplace_kernel
+    return _SUBBLOCK_SINK_SCALE_KERNEL
+
+
+def _fused_subblock_sink_scale_inplace(
+    output: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor
+) -> torch.Tensor:
+    """In-place ``output *= sigmoid(lse - sinks)`` with zero temporary weight tensor."""
+    if output.numel() == 0:
+        return output
+    sinks_f32 = (
+        sinks.to(device=output.device, dtype=torch.float32).reshape(-1).contiguous()
+    )
+    if output.ndim == 4 and sinks_f32.numel() != output.shape[2]:
+        raise ValueError(
+            f"sinks length ({sinks_f32.numel()}) must match num_heads ({output.shape[2]})"
+        )
+    if (
+        not output.is_cuda
+        or output.ndim != 4
+        or output.shape[0] != 1
+        or output.shape[-1] != 128
+        or not output.is_contiguous()
+    ):
+        weight = torch.sigmoid(lse - sinks_f32.view(1, -1, 1)).transpose(1, 2)
+        return output.mul_(weight.unsqueeze(-1))
+    _, S, H, D = output.shape
+    kernel = _get_subblock_sink_scale_kernel()
+    kernel[(S * H,)](output, lse.contiguous(), sinks_f32, S, H, D=D, num_warps=4)
+    return output
+
+
+def _get_sm120_sage_sink_caps(attention) -> tuple[bool, bool]:
+    global _SM120_SAGE_SINK_CAPS
+    if _SM120_SAGE_SINK_CAPS is None:
+        import inspect
+
+        params = inspect.signature(attention).parameters
+        _SM120_SAGE_SINK_CAPS = ("sinks" in params, "sink_q_offset" in params)
+    return _SM120_SAGE_SINK_CAPS
+
+
 def _sm120_sage_fp8_sparse_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -283,31 +356,82 @@ def _sm120_sage_fp8_sparse_attention(
     topk: int,
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Quantize BSHD views online and execute a Q64 x K64 CAKE Sage plan."""
+    """Quantize BSHD views online and execute a Q64 x K64 SM120 Sage plan (with optional sinks)."""
     quantize, attention = _load_sm120_sage_ops()
     # The quantizer reads BHSD strides; only the head dimension must be
     # contiguous. Preserve packed QKV views instead of copying BF16 inputs.
     q_hnd, k_hnd, v_hnd = (x.transpose(1, 2) for x in (q, k, v))
-    quantized = quantize(q_hnd, k_hnd, v_hnd)
-    out = attention(
-        *quantized,
+    block_sizes = _cached_block_sizes(k.shape[1], k.device)
+    block_nums = block_counts.contiguous() if block_counts is not None else None
+
+    if sinks is None:
+        quantized = quantize(q_hnd, k_hnd, v_hnd)
+        out = attention(
+            *quantized,
+            q2k_block_index.contiguous(),
+            topk,
+            block_sizes=block_sizes,
+            q2k_block_nums=block_nums,
+            softmax_scale=softmax_scale,
+            out=torch.empty(q_hnd.shape, dtype=torch.bfloat16, device=q.device),
+            uniform_block_count=block_counts is None,
+            contiguous_block_indices=False,
+            backend="cake",
+        )
+        result = out.transpose(1, 2)
+        return result.contiguous() if q.is_contiguous() else result
+
+    # Learned sinks path uses CuTe-DSL with exact per-query K-centering score offset.
+    q_i8, k_i8, v_f8, q_sc, k_sc, v_sc, k_mean = quantize(
+        q_hnd, k_hnd, v_hnd, return_k_mean=True
+    )
+    Hq, Hkv = q_hnd.shape[1], k_hnd.shape[1]
+    k_mean_q = k_mean.repeat_interleave(Hq // Hkv, dim=1) if Hq != Hkv else k_mean
+    q_k_offset = (
+        (q_hnd.float() * k_mean_q.float().unsqueeze(2)).sum(dim=-1) * softmax_scale
+    ).contiguous()
+    sinks_f32 = sinks.to(device=q.device, dtype=torch.float32).reshape(-1).contiguous()
+    has_sinks_kw, has_offset_kw = _get_sm120_sage_sink_caps(attention)
+    if has_sinks_kw and has_offset_kw:
+        out = attention(
+            q_i8,
+            k_i8,
+            v_f8,
+            q_sc,
+            k_sc,
+            v_sc,
+            q2k_block_index.contiguous(),
+            topk,
+            block_sizes=block_sizes,
+            q2k_block_nums=block_nums,
+            softmax_scale=softmax_scale,
+            backend="cute_dsl",
+            sinks=sinks_f32,
+            sink_q_offset=q_k_offset,
+        )
+        result = out.transpose(1, 2)
+        return result.contiguous() if q.is_contiguous() else result
+
+    out, lse = attention(
+        q_i8,
+        k_i8,
+        v_f8,
+        q_sc,
+        k_sc,
+        v_sc,
         q2k_block_index.contiguous(),
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
-        q2k_block_nums=(
-            block_counts.contiguous() if block_counts is not None else None
-        ),
+        block_sizes=block_sizes,
+        q2k_block_nums=block_nums,
         softmax_scale=softmax_scale,
-        out=torch.empty(q_hnd.shape, dtype=torch.bfloat16, device=q.device),
-        uniform_block_count=block_counts is None,
-        contiguous_block_indices=False,
-        backend="cake",
+        backend="cute_dsl",
+        return_lse=True,
     )
-    # Preserve contiguous BSHD output for ordinary contiguous callers. Packed
-    # QKV callers copy each segment into their destination and can use the view.
-    result = out.transpose(1, 2)
-    return result.contiguous() if q.is_contiguous() else result
+    out_nhd = out.transpose(1, 2).contiguous()
+    return _fused_subblock_sink_scale_inplace(out_nhd, lse + q_k_offset, sinks_f32)
 
 
 def _sm120_sparse_attention(
@@ -318,8 +442,10 @@ def _sm120_sparse_attention(
     topk: int,
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run a SubBlock routing plan through FlashInfer's SM120 kernel."""
+    """Run a SubBlock routing plan through FlashInfer's SM120 kernel (with optional learned sinks)."""
     logger.info_once("SubBlock sparse attention kernel active: FlashInfer SM120 blk64")
     out = load_bsa_attn_sm120_blk64_fwd()(
         q,
@@ -330,8 +456,12 @@ def _sm120_sparse_attention(
         block_sizes=_cached_block_sizes(k.shape[1], k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
+        return_lse=sinks is not None,
     )
-    return out[0] if isinstance(out, tuple) else out
+    if sinks is None:
+        return out[0] if isinstance(out, tuple) else out
+    output, lse = out
+    return _fused_subblock_sink_scale_inplace(output, lse, sinks)
 
 
 @functools.lru_cache(maxsize=None)
@@ -373,6 +503,8 @@ def _run_subblock_sparse_attention(
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
     compute_mode: str = DEFAULT_COMPUTE_MODE,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dispatch a prepared routing plan to Hopper or Blackwell.
 
@@ -382,6 +514,14 @@ def _run_subblock_sparse_attention(
     rows.
     """
     runner = _get_subblock_sparse_attention_runner(q.device, compute_mode)
+    if sinks is not None:
+        if runner not in (_sm120_sparse_attention, _sm120_sage_fp8_sparse_attention):
+            raise NotImplementedError(
+                f"SubBlock learned sinks are currently supported on SM120 only, got {runner.__name__}"
+            )
+        return runner(
+            q, k, v, q2k_block_index, topk, softmax_scale, block_counts, sinks=sinks
+        )
     return runner(
         q,
         k,
