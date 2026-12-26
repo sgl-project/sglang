@@ -8,6 +8,10 @@ from torch import nn
 from transformers import PretrainedConfig
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.layernorm.iquest_qk_norm_rope import (
+    can_use_fused_qk_norm_rope,
+    fused_qk_norm_rope,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layer_boundary import (
@@ -36,6 +40,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -406,6 +411,33 @@ class IQuestQ1Attention(nn.Module):
             self.scaling,
         ).view(-1, self.q_size)
 
+    def _can_use_fused_qk_norm_rope(
+        self, qkv: torch.Tensor, positions: torch.Tensor
+    ) -> bool:
+        rotary = self.rotary_emb
+        if (
+            not isinstance(rotary, RotaryEmbedding)
+            or not rotary.is_neox_style
+            or type(rotary).forward is not RotaryEmbedding.forward
+            or type(rotary).forward_cuda is not RotaryEmbedding.forward_cuda
+            or getattr(rotary, "_force_native", False)
+            or getattr(rotary, "position_start", 0) != 0
+            or hasattr(rotary, "sin_cos_cache")
+            or self.q_norm.variance_epsilon != self.k_norm.variance_epsilon
+        ):
+            return False
+        return can_use_fused_qk_norm_rope(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            positions,
+            rotary.cos_sin_cache,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            rotary.rotary_dim,
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -413,11 +445,26 @@ class IQuestQ1Attention(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(q.shape)
-        k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(k.shape)
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+        if self._can_use_fused_qk_norm_rope(qkv, positions):
+            q, k = fused_qk_norm_rope(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+            )
+            v = qkv[:, self.q_size + self.kv_size :]
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(q.shape)
+            k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(k.shape)
+            if self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
         if self.enable_sink_attention:
             attn_output, lse = self.attn(q, k, v, forward_batch, return_lse=True)
             attn_output = self._apply_zero_value_sink(q, attn_output, lse)
