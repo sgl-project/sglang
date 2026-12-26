@@ -145,12 +145,20 @@ pub fn to_chat(
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("stop_sequences: must be a string or an array of strings".into()),
     };
+    let thinking = req
+        .get("thinking")
+        .filter(|v| !v.is_null())
+        .map(thinking_enabled)
+        .transpose()?;
     if !stop_sequences.is_empty() {
         chat.insert("stop".into(), json!(stop_sequences));
+        // Messages stops apply only to visible text. The model may think by default.
+        if thinking != Some(false) {
+            chat.insert("ignore_stop_in_reasoning".into(), Value::Bool(true));
+        }
     }
 
-    if let Some(thinking) = req.get("thinking").filter(|v| !v.is_null()) {
-        let enabled = thinking_enabled(thinking)?;
+    if let Some(enabled) = thinking {
         if mistral_common
             && chat
                 .get("chat_template_kwargs")
@@ -1173,6 +1181,35 @@ mod tests {
                 "name": "f", "parameters": {"type": "object", "properties": {}}}})
         );
         assert_eq!(c["tool_choice"]["function"]["name"], "f");
+    }
+
+    #[test]
+    fn stop_sequences_apply_to_visible_text_by_default() {
+        let mut r = req(json!([{"role": "user", "content": "q"}]));
+        let without_stops = chat(r.clone());
+        assert!(without_stops.get("ignore_stop_in_reasoning").is_none());
+        r["stop_sequences"] = json!([]);
+        assert_eq!(chat(r.clone()), without_stops);
+
+        r["stop_sequences"] = json!(["STOP"]);
+        for (thinking, ignore) in [
+            (None, true),
+            (Some("enabled"), true),
+            (Some("adaptive"), true),
+            (Some("disabled"), false),
+        ] {
+            let mut r = r.clone();
+            if let Some(kind) = thinking {
+                r["thinking"] = json!({"type": kind});
+            }
+            let c = chat(r);
+            assert_eq!(c["stop"], json!(["STOP"]));
+            assert_eq!(
+                c["ignore_stop_in_reasoning"].as_bool().unwrap_or(false),
+                ignore,
+                "thinking={thinking:?}"
+            );
+        }
     }
 
     #[test]
