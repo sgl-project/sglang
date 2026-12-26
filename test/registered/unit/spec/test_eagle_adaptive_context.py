@@ -39,6 +39,8 @@ class TestEagleAdaptiveContext(CustomTestCase):
             cuda_graph_runner=object(),
             draft_extend_attn_backend=object(),
             cuda_graph_runner_for_draft_extend=object(),
+            _topk1_parents_prealloc=None,
+            _topk1_score_indices_prealloc=None,
         )
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(

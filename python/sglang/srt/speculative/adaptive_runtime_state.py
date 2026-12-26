@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
     from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
@@ -32,6 +34,10 @@ class SpecRuntimeState:
     # -- Extend stage: draft model KV cache catch-up after verify --
     draft_extend_attn_backend: "AttentionBackend | None"
     cuda_graph_runner_for_draft_extend: "DecodeCudaGraphRunner | None"
+
+    # -- Preallocated topk=1 chain buffers (runtime-invariant per step) --
+    topk1_parents_prealloc: "torch.Tensor | None" = None
+    topk1_score_indices_prealloc: "torch.Tensor | None" = None
 
 
 class AdaptiveSpecWorker(Protocol):

@@ -1836,6 +1836,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     target_graph_runner=self._target_worker.model_runner.decode_cuda_graph_runner,
                     draft_extend_attn_backend=self._draft_worker.draft_extend_attn_backend,
                     cuda_graph_runner_for_draft_extend=self._draft_worker.cuda_graph_runner_for_draft_extend,
+                    topk1_parents_prealloc=self._draft_worker._topk1_parents_prealloc,
+                    topk1_score_indices_prealloc=self._draft_worker._topk1_score_indices_prealloc,
                 )
             )
             self.adaptive_controller.init_states(
@@ -2294,6 +2296,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 target_graph_runner=target_graph_runner,
                 draft_extend_attn_backend=self._draft_worker.draft_extend_attn_backend,
                 cuda_graph_runner_for_draft_extend=self._draft_worker.cuda_graph_runner_for_draft_extend,
+                topk1_parents_prealloc=self._draft_worker._topk1_parents_prealloc,
+                topk1_score_indices_prealloc=self._draft_worker._topk1_score_indices_prealloc,
             )
 
         after_mem = get_available_gpu_memory(self.device, self.gpu_id)
@@ -2338,7 +2342,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if state.draft_extend_attn_backend is not None:
             dw.draft_runner.attn_backend = state.draft_extend_attn_backend
         dw.cuda_graph_runner_for_draft_extend = state.cuda_graph_runner_for_draft_extend
-        dw._rebuild_topk1_chain_buffers()
+        if (
+            state.topk1_parents_prealloc is not None
+            and state.topk1_score_indices_prealloc is not None
+        ):
+            dw._topk1_parents_prealloc = state.topk1_parents_prealloc
+            dw._topk1_score_indices_prealloc = state.topk1_score_indices_prealloc
+        else:
+            dw._rebuild_topk1_chain_buffers()
 
         # Target side
         self._target_worker.model_runner.attn_backend = state.target_attn_backend
@@ -2347,7 +2358,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         )
 
         # Sync server_args
-        get_context().override(
+        get_context().override_coalesced(
             "adaptive_spec.restore",
             speculative_num_steps=state.speculative_num_steps,
             speculative_num_draft_tokens=state.speculative_num_draft_tokens,
@@ -2362,6 +2373,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ):
         """Temporarily override server_args and worker attributes for graph capture."""
         dw = self._draft_worker
+        orig_parents = dw._topk1_parents_prealloc
+        orig_score_indices = dw._topk1_score_indices_prealloc
         backup = (
             self.speculative_num_steps,
             self.speculative_num_draft_tokens,
@@ -2422,7 +2435,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 cuda_graph_bs_decode=backup[12],
                 disable_cuda_graph=backup[13],
             )
-            dw._rebuild_topk1_chain_buffers()
+            if orig_parents is not None and orig_score_indices is not None:
+                dw._topk1_parents_prealloc = orig_parents
+                dw._topk1_score_indices_prealloc = orig_score_indices
+            else:
+                dw._rebuild_topk1_chain_buffers()
 
     def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
