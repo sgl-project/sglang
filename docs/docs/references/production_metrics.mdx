@@ -145,6 +145,32 @@ sglang:spec_num_steps{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instru
 sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 ```
 
+## Detokenizer worker load
+
+With `--enable-metrics` and multiple detokenizer workers, the Python router
+exports two counters per destination. The `worker` label is the zero-based
+worker index. A successful send counts once for each token output row in
+the sub-batch. Repeated emissions of a streaming request count again.
+
+- `sglang:detokenizer_worker_dispatched_rows_total` counts rows, including rows with no new tokens.
+- `sglang:detokenizer_worker_dispatched_token_ids_total` counts only the new output IDs sent in those rows.
+
+Compare two raw Prometheus text snapshots of the same engine, taken without a
+restart. Use the configured `--detokenizer-worker-num` as the worker count.
+For example, for two workers:
+
+```bash
+python -m sglang.srt.observability.detokenizer_load before.prom after.prom --workers 2
+```
+
+The tool subtracts the counters and compares the busiest worker to the mean,
+including idle workers. It labels a ratio of 1.5 or more as `skewed` by default.
+Use `--threshold` to change the ratio or `--min-rows` to change the default
+minimum of 100 rows across workers. A window with too few rows or no data
+cannot establish balance. Similar row counts and uneven token counts mean
+one worker received longer emissions. Check worker utilization before adding
+capacity. Dispatch counts do not measure CPU cost, queue delay or completion.
+
 ## Request-level time per output token (TPOT)
 
 `sglang:request_time_per_output_token_seconds` records TPOT once per successfully finished request:
