@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_npu_ci,
+)
 
 register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=34, suite="base-b-test-1-gpu-small-amd")
+register_npu_ci(est_time=180, suite="full-test-1-npu-a3", nightly=True)
 
 # Adapted from https://github.com/vllm-project/vllm/blob/633f943e30a4444d890d26b81850f7217736f840/tests/kernels/mamba/test_mamba_ssm_ssd.py
 
@@ -22,6 +27,166 @@ from sglang.utils import is_in_ci
 
 if is_hip():
     os.environ["AMDGCN_USE_BUFFER_OPS"] = "0"
+
+
+@pytest.mark.parametrize(
+    "lengths,dstate",
+    [((2,), 128), ((2, 3), 128), ((128, 2), 128), ((130,), 128), ((2, 3), 256)],
+)
+def test_cached_chunk_scan_matches_recurrence(lengths, dstate):
+    """Cached multi-token chunk scans must compile and match recurrence on CUDA/XPU/NPU."""
+    device = get_device()
+    if device not in ("cuda", "xpu", "npu"):
+        pytest.skip("requires an accelerator")
+    generator = torch.Generator().manual_seed(419)
+    heads, groups, hdim, chunk_size = 4, 2, 80, 128
+    total = sum(lengths)
+    x = torch.randn(1, total, heads, hdim, generator=generator).bfloat16()
+    b = torch.randn(1, total, groups, dstate, generator=generator).bfloat16()
+    c = torch.randn(1, total, groups, dstate, generator=generator).bfloat16()
+    dt = torch.rand(1, total, heads, generator=generator) * 0.05 + 0.01
+    a = -torch.rand(heads, generator=generator) - 0.5
+    initial = torch.randn(len(lengths), heads, hdim, dstate, generator=generator)
+    seq_idx = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths))
+    cu_seqlens = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0).to(device)
+    chunk_indices, chunk_offsets = (
+        Mamba2Metadata._query_start_loc_to_chunk_indices_offsets(
+            cu_seqlens, chunk_size, total
+        )
+    )
+    expected = torch.empty_like(x, dtype=torch.float32)
+    expected_states = initial.clone()
+    for pos, seq in enumerate(seq_idx.tolist()):
+        step_dt = dt[0, pos, :, None, None]
+        step_b = b[0, pos].float().repeat_interleave(heads // groups, dim=0)
+        step_c = c[0, pos].float().repeat_interleave(heads // groups, dim=0)
+        expected_states[seq] = (
+            torch.exp(step_dt * a[:, None, None]) * expected_states[seq]
+            + step_dt * x[0, pos].float()[:, :, None] * step_b[:, None, :]
+        )
+        expected[0, pos] = (expected_states[seq] * step_c[:, None, :]).sum(-1)
+
+    out = torch.empty_like(x, device=device)
+    states = mamba_chunk_scan_combined(
+        x.to(device),
+        dt.to(device),
+        a.to(device),
+        b.to(device),
+        c.to(device),
+        chunk_size,
+        initial_states=initial.to(device),
+        seq_idx=seq_idx.to(device=device, dtype=torch.int32).unsqueeze(0),
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        cu_seqlens=cu_seqlens,
+        out=out,
+        return_varlen_states=True,
+    )
+    observed = out.cpu().float()
+    observed_states = states.cpu().float()
+    torch.testing.assert_close(observed, expected, atol=0.25, rtol=0.02)
+    torch.testing.assert_close(observed_states, expected_states, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("use_initial_states", [False, True])
+def test_transposed_unaligned_x_with_track_states(use_initial_states):
+    """Seqlen-contiguous transposed x (from causal_conv1d_fn().transpose(0, 1))
+    with an unaligned total token count must work with prefix-cache track states
+    on NPU without MTE alignment faults or UB overflow.
+    """
+    device = get_device()
+    if device not in ("cuda", "xpu", "npu"):
+        pytest.skip("requires an accelerator")
+    generator = torch.Generator().manual_seed(701)
+    lengths = (99, 209, 209)  # total=517 (not a multiple of 16)
+    total = sum(lengths)
+    heads, groups, hdim, dstate, chunk_size = 16, 2, 80, 128, 128
+    # Mirror causal_conv1d_fn().transpose(0, 1) stride layout: (total, 1, hdim*total, total)
+    x_raw = torch.randn(heads * hdim, total, generator=generator).bfloat16().to(device)
+    x_transposed = x_raw.transpose(0, 1).view(1, total, heads, hdim)
+    x_contig = x_transposed.contiguous()
+    b = torch.randn(1, total, groups, dstate, generator=generator).bfloat16().to(device)
+    c = torch.randn(1, total, groups, dstate, generator=generator).bfloat16().to(device)
+    dt = (
+        (torch.rand(1, total, heads, generator=generator) * 0.05 + 0.01)
+        .bfloat16()
+        .to(device)
+    )
+    a = (-torch.rand(heads, generator=generator) - 0.5).to(device)
+    initial = (
+        torch.randn(len(lengths), heads, hdim, dstate, generator=generator).to(device)
+        if use_initial_states
+        else None
+    )
+    seq_idx = (
+        torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths))
+        .to(device=device, dtype=torch.int32)
+        .unsqueeze(0)
+    )
+    cu_seqlens = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0).to(device)
+    chunk_indices, chunk_offsets = (
+        Mamba2Metadata._query_start_loc_to_chunk_indices_offsets(
+            cu_seqlens, chunk_size, total
+        )
+    )
+    # Track unaligned seqs 1 & 2 at 128-token checkpoints (99+128=227, 308+128=436)
+    track_seq_idx = torch.tensor([1, 2], dtype=torch.int64, device=device)
+    track_end_locs = torch.tensor(
+        [99 + 128, 308 + 128], dtype=torch.int64, device=device
+    )
+
+    out_t = torch.empty_like(x_contig)
+    _, varlen_t, track_t = mamba_chunk_scan_combined(
+        x_transposed,
+        dt,
+        a,
+        b,
+        c,
+        chunk_size,
+        initial_states=initial,
+        seq_idx=seq_idx,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        cu_seqlens=cu_seqlens,
+        return_varlen_states=True,
+        return_final_states=False,
+        return_track_states=True,
+        track_seq_idx=track_seq_idx,
+        track_end_locs=track_end_locs,
+        out=out_t,
+        state_dtype=torch.float32,
+    )
+    out_c = torch.empty_like(x_contig)
+    _, varlen_c, track_c = mamba_chunk_scan_combined(
+        x_contig,
+        dt,
+        a,
+        b,
+        c,
+        chunk_size,
+        initial_states=initial,
+        seq_idx=seq_idx,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        cu_seqlens=cu_seqlens,
+        return_varlen_states=True,
+        return_final_states=False,
+        return_track_states=True,
+        track_seq_idx=track_seq_idx,
+        track_end_locs=track_end_locs,
+        out=out_c,
+        state_dtype=torch.float32,
+    )
+    torch.testing.assert_close(
+        out_t.cpu().float(), out_c.cpu().float(), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(
+        varlen_t.cpu().float(), varlen_c.cpu().float(), atol=1e-3, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        track_t.cpu().float(), track_c.cpu().float(), atol=1e-3, rtol=1e-3
+    )
+
 
 # Added by the IBM Team, 2024
 
