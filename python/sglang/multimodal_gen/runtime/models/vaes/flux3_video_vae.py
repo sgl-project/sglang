@@ -241,6 +241,29 @@ class RotaryPositionEmbedding3D(nn.Module):
         self.register_buffer("inv_freq", inv_freq)
         self._cos_sin_cache: tuple | None = None
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        # In-place loading (assign=False) keeps inv_freq.data_ptr() unchanged,
+        # so the cache key cannot detect new values; drop memoized tables.
+        self._cos_sin_cache = None
+
     def cos_sin(
         self,
         t: int,
