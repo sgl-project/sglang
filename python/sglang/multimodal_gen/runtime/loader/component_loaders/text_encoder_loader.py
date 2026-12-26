@@ -10,6 +10,9 @@ from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.multimodal_gen.configs.models import EncoderConfig
+from sglang.multimodal_gen.configs.models.encoders.ideogram import (
+    Ideogram4TextEncoderConfig,
+)
 from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
 )
@@ -57,6 +60,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     normalize_quanto_int8_weights,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
+from sglang.multimodal_gen.runtime.loader.checkpoints.ideogram import (
+    inspect_ideogram_safetensors,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
@@ -77,6 +83,7 @@ from sglang.multimodal_gen.runtime.loader.quantization import (
     resolve_comfy_checkpoint_quantization,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
+    _list_safetensors_files,
     checkpoint_bytes,
     get_param_names_mapping,
     initialize_model,
@@ -735,6 +742,21 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         local_torch_device = get_local_torch_device()
         quant_config = model_config.quant_config
         param_dtype = PRECISION_TO_TYPE[dtype]
+        # Ideogram 4.6 shares this encoder but declares its layout in the config.
+        if (
+            isinstance(model_config, Ideogram4TextEncoderConfig)
+            and model_config.default_fp8
+            and not model_config.arch_config.ideogram_bnb_4bit_weight_only
+            and quant_config is None
+        ):
+            weight_files = _list_safetensors_files(
+                model_path, index_file=SAFE_WEIGHTS_INDEX_NAME
+            )
+            try:
+                layout = inspect_ideogram_safetensors(weight_files)
+            except ValueError as error:
+                raise ComponentCheckpointUnsupportedError(str(error)) from error
+            model_config.arch_config.ideogram_fp8_weight_only = layout == "fp8"
         if quant_config is not None:
             if param_dtype not in quant_config.get_supported_act_dtypes():
                 raise ValueError(

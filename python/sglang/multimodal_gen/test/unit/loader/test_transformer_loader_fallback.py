@@ -3,8 +3,13 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+import torch
+from safetensors.torch import save_file
+
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    ComponentCheckpointUnsupportedError,
     NativeComponentLoaderRequired,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
@@ -139,6 +144,92 @@ class TestTransformerLoaderFallbackAdmission(unittest.TestCase):
 
         self.assertIn("shard-00002.safetensors", str(caught.exception))
         native.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "layout", ["fp8", "bf16", "missing_scale", "distilled", "quantized"]
+)
+def test_ideogram_checkpoint_layout_before_construction(tmp_path, monkeypatch, layout):
+    """The loader must choose the projection type before building the DiT."""
+    from sglang.multimodal_gen.configs.models.dits.ideogram import (
+        Ideogram4DistilledDiTConfig,
+        Ideogram4DiTConfig,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
+        WeightOnlyFP8Linear,
+    )
+    from sglang.multimodal_gen.runtime.loader.component_loaders import (
+        transformer_loader as module,
+    )
+    from sglang.multimodal_gen.runtime.loader.utils import initialize_model
+
+    (tmp_path / "config.json").write_text(
+        '{"_class_name": "Ideogram4Transformer2DModel", "num_layers": 1}'
+    )
+    dtype = torch.bfloat16 if layout == "bf16" else torch.float8_e4m3fn
+    weights = {"input_proj.weight": torch.zeros(4, 8).to(dtype)}
+    if layout == "fp8":
+        weights["input_proj.weight_scale"] = torch.ones(4)
+    path = str(tmp_path / "model.safetensors")
+    save_file(weights, path)
+    config = (
+        Ideogram4DistilledDiTConfig() if layout == "distilled" else Ideogram4DiTConfig()
+    )
+    args = TestTransformerLoaderFallbackAdmission._server_args(
+        pipeline_config=PipelineConfig(dit_config=config),
+        model_paths={},
+        transformer_weights_path=path if layout == "bf16" else None,
+        revision=None,
+        should_start_component_on_cpu=lambda name: True,
+        direct_gpu_weight_loading=False,
+    )
+    if layout == "quantized":
+        from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
+            TransformerQuantLoadSpec,
+        )
+
+        spec = TransformerQuantLoadSpec(
+            safetensors_list=[path],
+            quant_config=mock.Mock(legacy_runtime_prefixes=None),
+            nunchaku_config=None,
+            param_dtype=None,
+        )
+        monkeypatch.setattr(
+            module, "resolve_transformer_quant_load_spec", lambda **kwargs: spec
+        )
+
+    loader = TransformerLoader()
+    construct = mock.Mock(side_effect=RuntimeError("stop at construction"))
+    monkeypatch.setattr(loader, "load_state_dict_model", construct)
+    monkeypatch.setattr(module, "get_local_torch_device", lambda: torch.device("cpu"))
+
+    if layout == "missing_scale":
+        with pytest.raises(ComponentCheckpointUnsupportedError, match="missing scale"):
+            loader.load_customized(str(tmp_path), args, "transformer")
+        construct.assert_not_called()
+        return
+
+    with pytest.raises(RuntimeError, match="stop at construction"):
+        loader.load_customized(str(tmp_path), args, "transformer")
+    assert config.use_weight_only_fp8_linears == (layout in ("fp8", "quantized"))
+    if layout == "quantized":
+        return
+
+    kwargs = construct.call_args.kwargs
+    assert kwargs["dtype"] == torch.bfloat16
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
+        lambda: 1,
+    )
+    model = initialize_model(
+        kwargs["model_cls"],
+        kwargs["init_params"],
+        kwargs["dtype"],
+        torch.device("meta"),
+    )
+    assert isinstance(model.input_proj, WeightOnlyFP8Linear) == (layout == "fp8")
+    expected_dtype = torch.float8_e4m3fn if layout == "fp8" else torch.bfloat16
+    assert model.input_proj.weight.dtype == expected_dtype
 
 
 if __name__ == "__main__":
