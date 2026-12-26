@@ -1685,6 +1685,8 @@ class Envs:
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")
+    # SM120 in-place FP4/BF16 QSA sparse decode across multi-request batches (M <= 256).
+    SGLANG_SM120_QSA_MULTI_REQ_DECODE = EnvBool(True)
 
     # ===================================================================
     # Triton and Torch compilation

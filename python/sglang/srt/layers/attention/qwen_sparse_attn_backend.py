@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -1185,6 +1186,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             is_read=False,
         )
         self._cuda_graph_max_tokens = max_num_tokens
+        device = torch.device(self.device)
+        if _sm120_fp4_sparse_decode() and device.type == "cuda":
+            from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import (
+                QsaSparseDecodeWorkspace,
+            )
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if getattr(self, "_qsa_fp4_workspace", None) is None:
+                self._qsa_fp4_workspace = QsaSparseDecodeWorkspace()
+            head_dim = getattr(
+                getattr(self.runner, "model_config", None), "head_dim", 256
+            )
+            self._qsa_fp4_workspace.preallocate_for_cap(
+                dim=head_dim,
+                device=device,
+                batch_invariant=is_batch_invariant_mode_enabled(),
+            )
         max_blocks = math.ceil(self.req_to_token_pool.row_width / self.compress_ratio)
         max_pages = max(
             1,
@@ -2772,11 +2790,15 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        sm120_max_rows = (
+            256
+            if envs.SGLANG_SM120_QSA_MULTI_REQ_DECODE.get()
+            else sm120_qwen_request_rows()
+        )
         if (
             _sm120_fp4_sparse_decode()
-            # One request's rows (a decode token or its verify tokens); larger
-            # batches keep the shared paths below.
-            and q.shape[0] <= sm120_qwen_request_rows()
+            and sm120_max_rows > 0
+            and q.shape[0] <= sm120_max_rows
             and q.dtype == torch.bfloat16
             # FP4 pools are token-major; a BF16 pool may also be HND [pages, heads, page, D].
             and (k_buffer.dim() == 3 or (kv_scales is None and k_buffer.dim() == 4))
@@ -2786,9 +2808,15 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         ):
             from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import (
+                QsaSparseDecodeWorkspace,
                 qsa_fp4_sparse_decode,
             )
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            workspace = getattr(self, "_qsa_fp4_workspace", None)
+            if workspace is None:
+                workspace = QsaSparseDecodeWorkspace()
+                self._qsa_fp4_workspace = workspace
 
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
@@ -2805,6 +2833,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata.sequence_lengths,
                 layer.scaling,
                 batch_invariant=is_batch_invariant_mode_enabled(),
+                workspace=workspace,
             )
             return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()

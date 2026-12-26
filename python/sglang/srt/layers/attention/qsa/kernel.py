@@ -9,11 +9,45 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    _sort_valid_indices,
+    topk_unfused_v2,
+)
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
+
+
+def _deterministic_qsa_topk_fallback(
+    logits: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+) -> torch.Tensor:
+    """CUDA-graph-safe deterministic top-k fallback with SMALL tie-break."""
+    rows, max_cols = logits.shape
+    output = torch.full(
+        (rows, topk),
+        -1,
+        dtype=torch.int32,
+        device=logits.device,
+    )
+    if rows == 0 or topk == 0 or max_cols == 0:
+        return output
+    col_idx = torch.arange(max_cols, dtype=torch.int32, device=logits.device)
+    starts_col = starts.unsqueeze(1)
+    valid_mask = (col_idx.unsqueeze(0) >= starts_col) & (
+        col_idx.unsqueeze(0) < (starts + lengths).unsqueeze(1)
+    )
+    masked = logits.masked_fill(~valid_mask, float("-inf"))
+    valid_topk = min(topk, max_cols)
+    order = torch.argsort(masked, dim=-1, descending=True, stable=True)[:, :valid_topk]
+    selected_valid = valid_mask.gather(1, order)
+    local_indices = order.to(torch.int32) - starts_col
+    local_indices = local_indices.masked_fill(~selected_valid, -1)
+    output[:, :valid_topk] = local_indices
+    return _sort_valid_indices(output)
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -50,17 +84,33 @@ def qsa_fast_topk(
 
     if logits.is_cuda:
         if is_batch_invariant_mode_enabled() and not is_hip():
-            from flashinfer import TopKTieBreak, top_k_ragged_transform
+            if logits.shape[0] == 0:
+                return logits.new_empty((0, topk), dtype=torch.int32)
+            nonneg_lengths = lengths.clamp_min(0)
+            if (
+                logits.dtype == torch.float32
+                and logits.shape[1] > 0
+                and logits.stride(1) == 1
+                and logits.stride(0) % 4 == 0
+                and logits.stride(0) >= logits.shape[1]
+                and 0 < topk <= 2048
+            ):
+                from sglang.kernels.ops.attention.dsv4.topk import (
+                    topk_transform_ragged_v2,
+                )
 
-            return top_k_ragged_transform(
-                logits,
-                torch.zeros_like(starts),
-                lengths,
-                topk,
-                deterministic=True,
-                tie_break=TopKTieBreak.SMALL,
-                dsa_graph_safe=True,
-                row_starts=starts,
+                out = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
+                topk_transform_ragged_v2(
+                    logits,
+                    nonneg_lengths,
+                    out_offsets=torch.zeros_like(starts),
+                    out_indices=out,
+                    row_starts=starts,
+                    deterministic=True,
+                )
+                return _sort_valid_indices(out)
+            return _deterministic_qsa_topk_fallback(
+                logits, starts, nonneg_lengths, topk
             )
         # ROCm's AOT fast_topk_v2 only supports k=2048.
         if _is_cuda or topk == 512:
