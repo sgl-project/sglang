@@ -164,8 +164,8 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
         tree_core_registry._RUST_TREE_CORE_MANIFEST.is_file.return_value = True
         tree_core_registry._RUST_TREE_CORE_MANIFEST.parent.parent = self.workspace
 
-    def test_source_install_defaults_to_rust_on_cpu_cuda_and_xpu(self):
-        for device in ("cpu", "cuda:1", "xpu:1"):
+    def test_source_install_defaults_to_rust_on_cpu_cuda_xpu_and_npu(self):
+        for device in ("cpu", "cuda:1", "xpu:1", "npu:1"):
             with self.subTest(device=device):
                 params = _cache_init_params()
                 params.token_to_kv_pool_allocator = SimpleNamespace(device=device)
