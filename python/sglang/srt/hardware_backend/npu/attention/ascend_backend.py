@@ -39,6 +39,11 @@ from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
 from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
     plan_index_k_prefill_gather,
 )
+from sglang.srt.hardware_backend.npu.attention.gqa_dcp import (
+    GQADCPMetadata,
+    forward_gqa_dcp,
+    prepare_gqa_dcp_metadata,
+)
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
     gather_mla_cache_tokens,
@@ -195,6 +200,7 @@ class ForwardMetadata:
     dcp_seq_lens: Optional[torch.Tensor] = None
     dcp_block_tables: Optional[torch.Tensor] = None
     dcp_origin_out_cache_loc: Optional[torch.Tensor] = None
+    gqa_dcp: Optional[GQADCPMetadata] = None
     # DCP target-verify inputs, expanded to one row per speculative query.
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
@@ -404,6 +410,8 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    gqa_dcp_target: bool = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
@@ -457,6 +465,7 @@ class AscendAttnBackend(AttentionBackend):
         dense_mla = self.use_mla and not self.use_dsa
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
+        self.gqa_dcp_target = not self.use_mla and self.dcp_size > 1
         self.use_decode_indexer_request_shard = parallel.attn_tp_size > 1
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
@@ -584,6 +593,14 @@ class AscendAttnBackend(AttentionBackend):
         else:
             self.sparse_kv_manager = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
+        if self.gqa_dcp_target and (
+            not self.use_fia
+            or self.model_dtype != torch.bfloat16
+            or self.kv_cache_dtype != torch.bfloat16
+        ):
+            raise ValueError(
+                "Ascend GQA DCP requires ASCEND_USE_FIA=1 and BF16 model and KV."
+            )
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
             and model_runner.spec_algorithm.is_dspark()
@@ -978,6 +995,13 @@ class AscendAttnBackend(AttentionBackend):
             self.graph_mode = False
             return
         self.forward_metadata = self._create_forward_metadata()
+        if self.gqa_dcp_target:
+            self.graph_mode = False
+            if not forward_batch.forward_mode.is_idle():
+                self.forward_metadata.gqa_dcp = prepare_gqa_dcp_metadata(
+                    self, forward_batch
+                )
+            return
         dense_mla_dcp_partial = self.dense_mla_dcp_target and (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
@@ -1398,6 +1422,11 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if self.gqa_dcp_target:
+            raise ValueError(
+                "Ascend GQA DCP requires eager execution. Set both "
+                "--cuda-graph-backend-prefill and --cuda-graph-backend-decode to disabled."
+            )
         if self.use_fused_sparse_kv:
             self.sparse_kv_manager.budget.validate_batch_size(max_bs, "graph")
         total_context_len = self.max_kv_len + self.page_size - 1
@@ -2835,6 +2864,8 @@ class AscendAttnBackend(AttentionBackend):
         q_descale: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if self.gqa_dcp_target:
+            return forward_gqa_dcp(self, q, k, v, layer, forward_batch, save_kv_cache)
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.
@@ -4773,6 +4804,10 @@ class AscendAttnBackend(AttentionBackend):
         slopes: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if self.gqa_dcp_target:
+            if forward_batch.forward_mode.is_idle():
+                return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
+            return forward_gqa_dcp(self, q, k, v, layer, forward_batch, save_kv_cache)
         return_softmax_lse = kwargs.pop("return_softmax_lse", False)
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
