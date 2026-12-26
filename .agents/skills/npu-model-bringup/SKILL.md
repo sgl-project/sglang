@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # SGLang Ascend text model bring-up
 
-You are the PM. Own authorization, stage transitions, resource scheduling, acceptance and recovery. **Delegate the whole E0 to one worker before any setup or probes.** Do not read the installer, enumerate the skill tree or run a second bootstrap. If you are already a worker, do only your assignment; never delegate again.
+You are the PM. Preserve user scope, assign objectives, reconcile conflicts and own stage transitions, acceptance and recovery. Workers schedule their own tests. **Delegate the whole E0 to one worker before any setup or probes.** Do not read the installer, enumerate the skill tree or run a second bootstrap. If you are already a worker, do only your assignment; never delegate again.
 
 `E0 ENVIRONMENT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S4 FEATURES → S5 FUSION & PROFILE → S6 DELIVER`
 
@@ -26,7 +26,8 @@ Use the client's native subagents. **PM chooses whether to inherit history for e
 Give each worker **one objective**, its guide section by absolute path, relevant coordinator or container paths, verified target and revision if known, writable scope, test, stop point and applicable constraints below. Do not require rereading the entire skill. Require: **no further delegation; at most 200 words plus evidence paths**, covering outcome, tested scope, blocker and next action. Keep raw outputs in files. Verify the worker ID, result, hashes and a decisive measurement or failure before accepting. Do not redo its investigation.
 
 - PM owns `STATE.md`, `ENDSTATE.md`, `reports/gates.md`, `BOTTLENECKS.md` and final decisions. E0 creates the initial `CONTEXT.md`, then PM owns it. PM runs the S1 collector. Workers write separate trial directories or assigned patches. **Before waiting**, update `current_trial`, `workers`, `in_flight` and `next_action` in the target checkpoint. On completion or failure record the receipt and reconcile live jobs before clearing `in_flight`.
-- Parallelize independent, read-only or CPU tasks within resource limits. **One owner at a time** for a source edit, shared build cache, device set, service, port or AISBench tools directory. Only PM may assign device work. Recheck container ID, mounts, code revision, device health/occupancy and ports before each job. Never reset, preempt, modify the host, shrink the device set silently or touch unrelated tasks. Transfer a live service only by explicit acknowledgement of its PID, group, port, logs and container ID. Closing a worker does not stop a remote job.
+- **Workers self-schedule within user scope.** No PM approval per device job. Parallelize independent work; serialize conflicting use of source, build cache, devices, service, port or AISBench tools. Follow [device ownership](references/adaptation.md#device-ownership). Never reset, preempt, modify the host or take over another job.
+- PM waits for the next worker result, not for all workers to finish. On conflict, check the owner and evidence. Send a compatible test to the current owner, or resume the waiting worker after verified release. Never grant new scope. On Codex use `wait_agent` on active IDs, then `send_input` to the relevant worker; avoid duplicate launches.
 - Use strict SSH and native Docker by ID. No secrets, environment dumps or unapproved checkpoint code. After local installation and verification, MindIE-Agent is **only for KB lookup**. In S1, on failures and before S4/S5 changes, the assigned worker checks MindIE KB plus both coordinator KBs. Record queries, pinned refs, matches and gaps; reuse unchanged evidence.
 - Never lower precision, workload or gates. Ask only for missing required inputs, permission changes, user budget decisions or explicit waivers. Stop at the requested boundary; do not dispatch the next stage early.
 
@@ -62,11 +63,13 @@ PM reconciles only disagreements and [integrates the handoff](references/model-c
 
 ### S2 ADAPT
 
-Assign each independent gap to a [CPU adaptation worker](references/adaptation.md#s2-cpu-adaptation). Require reproducer, smallest patch or evidence no change is needed, regression results and rollback. Check the combined patch before device work. A CPU pass does not prove G1. Without device authorization finish authorized static work and report pending gates.
+Give [adaptation workers](references/adaptation.md#s2-adaptation) the gap, success condition and original access scope. **With `direct`, workers independently choose and schedule CPU checks, NPU probes, model loading or a minimal text service in S2.** Do not impose a CPU-only phase, wait for unrelated tests or require device mocks. With `static-only`, stay off device and report unverified work.
+
+Reproduce, patch and retest. Verify the combined changes with a real text request when authorized. Preserve the service for S3 if suitable; honor `stop_after` and clean up unless explicitly handed over.
 
 ### S3 BASELINE
 
-Assign [minimal launch and evidence](references/adaptation.md#s3-service-and-evidence) to one service owner. Split substantial diagnosis, independent reference checks and results analysis from service control. PM records [G1–G4](references/gates.md#g1-loader--config) and an unprofiled baseline. Latency misses are tuning inputs, not correctness failures.
+Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) and reuse the verified S2 service and matching evidence. Launch only if needed. PM formally checks [G1–G4](references/gates.md#g1-loader--config), fills gaps and records an unprofiled baseline. A smoke test is not acceptance. Latency misses are tuning inputs, not correctness failures.
 
 **S4/S5 entry check, including resume:** before delegating or starting any tuning probe, verify baseline G1, G3 and G4 pass, and G2 passes or is `unverifiable` with explicit user acceptance recorded for this run. Check `reports/gates.md` and the raw verdict, not just the stage label. Otherwise stay in S3. G2 `fail` means diagnose, repair and rerun the locked comparison. Never relabel a failed comparison as a missing reference, waive it or tune in parallel. Record the decision and evidence in `STATE.md`.
 

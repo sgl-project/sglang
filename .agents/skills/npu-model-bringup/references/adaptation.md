@@ -1,17 +1,31 @@
 # Adaptation and service workers
 
-Only the assigned task, files and trial. Do not delegate, change acceptance criteria or control another worker's service. Read the model cookbook under `docs/cookbook/`, record any deviations and follow required component rules before editing. Use the pinned serving revision. Keep raw output under your trial and send only the outcome and evidence paths to PM.
+Work only on the assigned gap, files and trial. Do not delegate or change acceptance criteria. Read the model cookbook, record deviations and follow applicable component rules (e.g. `@kernel-organization`, `@env-var-conventions`, `@speculative-naming`). Use the pinned serving revision. Keep raw evidence in the trial; send PM decisions, unresolved items and paths.
 
-## S2 CPU adaptation
+## S2 adaptation
 
-Start with the S1 gap, source location and smallest discriminating test. Reuse prior scans and KB findings. Check the actual model registration, config, tensor keys and per-projection precision required by this gap. For missing loader, quantization, operator or configuration support, reproduce the failure, implement the smallest compatible text path and rerun the failed check. Preserve packing, activation math, cache semantics and required weights. Explain every exclusion.
+Choose the smallest test that answers the question. Under `direct` you can schedule and run real NPU tests yourself, including loading the checkpoint and starting a minimal text service. No separate PM approval or prior CPU pass is needed. Follow [device ownership](#device-ownership). Under `static-only` do not use devices, load the model or launch a service; report the remaining checks.
 
-Save the probe **before** running it. Capture stderr, the real producer exit code (`pipefail` when using pipelines), logs, patch and SHA256. If a mock or test harness fails, distinguish that from a runtime defect. A zero shell exit or successful meta-model build is not proof of real loading. Give PM the exact next device check, not a speculative pass. Related repository guides include `@speculative-naming`, `@large-class-style`, `@env-var-conventions`, `@kernel-organization` and `@write-sglang-test` where applicable.
+- Pure config, mapping or math: use CPU tests when sufficient. If a test needs elaborate device stubs, prefer the real backend when authorized.
+- Quantization, attention or MoE: exercise the actual installed operator at representative shapes, checking layout, scales, packing, activation and dispatch. Reuse compatible operators before implementing new ones.
+- Loader, distributed execution, memory or end-to-end behavior: go directly to the required load, collective or [minimal service](#minimal-service). Do not wait for unrelated CPU suites.
 
-## S3 service and evidence
+Save the reproducer first. Capture the first failing operation, stderr and producer exit (`pipefail` for pipelines). Distinguish harness failures from runtime defects. Check relevant KB and source evidence, make the smallest fix, rebuild as needed and rerun the failing case. Record the patch, SHA256, regression and rollback. Keep unexplained failures open. Verify the integrated text path when authorized; a CPU pass or smoke request alone is not G1–G4 acceptance.
 
-1. Use the [real serve and P/D examples](../assets/README.md#adapt-the-scripts) as syntax, not defaults. Save copies under `scripts/<full-model-name>/serve/mix/` and `bench/` inside the trial. Use `bash -n`, sync through strict SSH and verify hashes. Never execute them in static-only mode. Keep remote code disabled unless reviewed and explicitly authorized.
-2. With an explicit PM assignment and `direct` authorization, check container and image IDs, mounts, code, memory fit, every required device and ports. Start with all authorized logical devices on a compatible topology. No optional graphs, speculation, overlap or fusions on first launch. Keep required operators. Never take over a running task.
-3. Resolve the absolute trial path before `cd`. Capture PID, group, port, argv, log and real exit status of the foreground service. While waiting, check for process exit or a fatal scheduler error as well as readiness. On failure stop polling and inspect the first failing rank; do not send probes to a dead service. Verify `/health`, `/server_info` and one text request. Reconcile unknown jobs after disconnects.
-4. Check assigned [G1–G4 evidence](gates.md#g1-loader--config), including actual load, independent reference, state and concurrent serving. For accuracy use `sgl-eval` with the registered settings. On failure preserve the log, identify the first failing rank or operation and use [triage](gates.md#failure-triage-matrix). Return a minimal reproducer to the code owner. `@sglang-prod-incident-triage` and `@debug-distributed-hang` are optional.
-5. Match `tools/config.py` to the actual service. Use only official AISBench. Freeze input and request order, verify the dataset hash, exclude D warmup and report only unprofiled formal results. Apply [per-request checks](gates.md#tuning-checks-s3s5). Keep P and D separate. Do not relaunch or benchmark without ownership. Drain and verify cleanup or explicitly hand the live service to PM before closing.
+## Device ownership
+
+From S2 onward, workers schedule their own authorized tests. For a shared device set, contenders use `flock -n` on the same `$RUN` directory in the target container, never per-trial paths. Hold it from preflight through the foreground job or service lifetime, not just the SSH submission. If busy, do independent work or retry after release. If blocked, return the owner (if known), evidence and exact pending test to PM. Do not wait indefinitely for another worker's service.
+
+Under the lock, check the user scope, container and image IDs, mounts, current code and patches, all authorized logical devices, memory and ports. Use strict SSH, native Docker by ID, `npu-smi info`, `docker top` and `ss -ltnp`. Never preempt, reset or silently shrink the device set. Reconcile uncertain submissions before retrying. Only the owner controls the live service. Transfer it only with explicit acknowledgement of the container, PID, process group, port, logs and trial. Closing a worker does not stop its job.
+
+## Minimal service
+
+Use the [serve example](../assets/README.md#adapt-the-scripts) as syntax, not defaults. Save the actual launch script under the trial, use `bash -n` and verify its hash. Keep required operators but disable optional graphs, speculation, overlap and fusions. Never execute unapproved model code.
+
+Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log and real exit status. Stop polling when the process exits or a scheduler fails; inspect the first failing rank. Verify `/health`, `/server_info` and a text request. Report a live service to PM; retain it for S3 only within scope. At a stop boundary drain and verify cleanup unless the user requested a live handoff.
+
+## S3 acceptance and baseline
+
+Reuse the S2 service if its ownership, running revision, patch, weights, topology and flags match, with no debug hooks. Recheck health and effective configuration. If a restart is necessary, drain only your own service and use the [same launch rules](#device-ownership). Reuse matching evidence, rerun affected checks and fill gaps in [G1–G4](gates.md#g1-loader--config). Use `sgl-eval` for benchmark accuracy. Return failures to the code owner for [triage and retest](gates.md#failure-triage-matrix).
+
+Match `tools/config.py` to the service. Use official AISBench only. Freeze ordered inputs and hashes, exclude D warmup and report unprofiled formal P/D results separately under the [measurement rules](gates.md#tuning-checks-s3s5). Drain and verify cleanup or complete an explicit handoff.
