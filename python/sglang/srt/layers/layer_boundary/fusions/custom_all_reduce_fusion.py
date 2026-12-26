@@ -221,7 +221,15 @@ class DraftAllReduceFusion(CustomAllReduceFusion):
         import os
 
         self.allow_draft_extend = os.environ.get("SGLANG_OPT_H86_DRAFT_AR_EXTEND", "0") == "1"
+        # SGLANG_OPT_H86_DRAFT_AR_POSTATTN=0: keep the stock AR + add_rmsnorm at the post-attention boundary and fuse
+        # only the final norm (finalize + AR + add + norm); at TP8 the 4-CTA fused push lost ~1.4 us there (t1).
+        self.fuse_post_attn = os.environ.get("SGLANG_OPT_H86_DRAFT_AR_POSTATTN", "1") == "1"
         self.final_norm_weight: Optional[torch.Tensor] = None
+
+    def ffn_input_fusions(self, plan) -> tuple:
+        if not self.fuse_post_attn:
+            return ()
+        return super().ffn_input_fusions(plan)
 
     def install_terminal(self, final_norm: torch.nn.Module, *, defers_finalize: bool) -> bool:
         gamma = _bf16_norm_gamma(final_norm)
