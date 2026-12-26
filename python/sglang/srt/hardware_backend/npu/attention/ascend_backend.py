@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -77,7 +78,7 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_chain_spec_lens,
     get_dcp_lens,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
@@ -105,7 +106,6 @@ if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
         LIMSelection,
     )
-    from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
@@ -447,10 +447,29 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool,
                 modelslim_cache_layout,
             )
+        parallel = get_parallel()
+        self.attn_cp_size = parallel.attn_cp_size
+        self.use_flash_attn = self._can_use_flash_attn(model_runner)
+        if self.use_flash_attn:
+            from sgl_kernel_npu.operators.attention import (
+                flash_attn,
+                flash_attn_metadata,
+            )
+
+            self.flash_attn = flash_attn
+            self.flash_attn_metadata = flash_attn_metadata
+            self.flash_attn_num_heads = (
+                model_runner.model_config.get_num_attention_heads(
+                    get_parallel().attn_tp_size
+                )
+            )
+            self.flash_attn_num_kv_heads = model_runner.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size
+            )
+            self.flash_attn_head_dim = model_runner.model_config.head_dim
         # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
         # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
-        parallel = get_parallel()
         # Draft KV remains replicated even when the target uses DCP.
         self.dcp_size = 1 if self.is_draft_worker else parallel.attn_dcp_size
         self.dcp_rank = 0 if self.is_draft_worker else parallel.attn_dcp_rank
@@ -663,6 +682,8 @@ class AscendAttnBackend(AttentionBackend):
                 )
             else:
                 self.needs_cpu_seq_lens = False
+        if self.use_flash_attn:
+            self.needs_cpu_seq_lens = False
 
         # head num padding
         self.padding_size_list = [1, 2, 4, 8, 16, 32, 64, 128]
@@ -684,7 +705,28 @@ class AscendAttnBackend(AttentionBackend):
             self.is_dllm_model = True
             self.dllm_block_size = self.dllm_config.block_size
 
-        self.attn_cp_size = get_parallel().attn_cp_size
+    def _can_use_flash_attn(self, model_runner: ModelRunner) -> bool:
+        # Keep masks and non-causal DFlash draft attention on FIA.
+        return (
+            envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
+            and self.attn_cp_size <= 1
+            and not self.use_mla
+            and not self.use_quant_flash_attn
+            and not model_runner.spec_algorithm.is_ngram()
+            and not model_runner.spec_algorithm.is_dflash_family()
+            and not model_runner.is_hybrid_swa
+            and not model_runner.model_config.has_attention_sinks
+            and not any(
+                isinstance(layer, RadixAttention)
+                and layer.sliding_window_size is not None
+                and layer.sliding_window_size >= 0
+                for layer in chain(
+                    model_runner.model.modules(),
+                    # The Transformers backend stores its attention layers in a dict.
+                    getattr(model_runner.model, "attention_instances", {}).values(),
+                )
+            )
+        )
 
     def _init_dspark_ragged_verify(self, model_runner: ModelRunner) -> None:
         hf_config = model_runner.model_config.hf_config
@@ -986,11 +1028,13 @@ class AscendAttnBackend(AttentionBackend):
         # Data-driven branch: take the CPU-mirror path whenever the mirror is
         # present, instead of statically gating on needs_cpu_seq_lens. When the
         # mirror is absent (true mirrorless), fall through to the else branch.
-        # QFA uses device lengths even when the hybrid linear backend needs a CPU mirror.
+        # Paged FlashAttention bounds accesses with device-side seqused_kv, so
+        # it can use the full table without reading a device scalar for slicing.
         if (
             forward_batch.seq_lens_cpu is not None
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
+            and not self.use_flash_attn
         ):
             if forward_batch.forward_mode.is_target_verify():
                 if (
@@ -1049,9 +1093,9 @@ class AscendAttnBackend(AttentionBackend):
                 ]
                 // self.page_size
             )
-        if self.use_quant_flash_attn:
+        if self.use_quant_flash_attn or self.use_flash_attn:
             metadata = self.forward_metadata
-            # Match QFA's query extent before DP padding; skip FIA's host metadata.
+            # Match the query extent before DP padding and skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
             metadata.block_tables = metadata.block_tables[: seq_lens.shape[0]]
             if forward_batch.forward_mode.is_decode_or_idle():
@@ -1061,7 +1105,7 @@ class AscendAttnBackend(AttentionBackend):
                     forward_batch.spec_info.draft_token_num
                 )
             self.graph_mode = False
-            self._prepare_quant_flash_attn_metadata(
+            self._prepare_flash_attn_metadata(
                 metadata,
                 seq_lens,
                 forward_batch.forward_mode,
@@ -1329,7 +1373,7 @@ class AscendAttnBackend(AttentionBackend):
         """Create the metadata object for one forward pass."""
         return ForwardMetadata()
 
-    def _prepare_quant_flash_attn_metadata(
+    def _prepare_flash_attn_metadata(
         self,
         metadata: ForwardMetadata,
         seq_lens: torch.Tensor,
@@ -1338,16 +1382,19 @@ class AscendAttnBackend(AttentionBackend):
         spec_info: Optional[SpecInput] = None,
         extend_seq_lens: Optional[torch.Tensor] = None,
     ):
-        """Prepare QFA on device outside capture, preserving graph-bound addresses."""
+        """Prepare FlashAttention metadata on device and reuse graph-bound buffers."""
         bs = seq_lens.shape[0]
         if metadata.seq_lens is None:
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
         query_len = metadata.uniform_query_len
         if metadata.cu_seqlens_q is None:
-            groups = self.fa_num_heads // self.modelslim_cache_layout.local_kv_heads
-            metadata.fa_layout_q_descale = (
-                "N2TGD" if query_len is not None and groups * query_len <= 80 else "TND"
-            )
+            if self.use_quant_flash_attn:
+                groups = self.fa_num_heads // self.modelslim_cache_layout.local_kv_heads
+                metadata.fa_layout_q_descale = (
+                    "N2TGD"
+                    if query_len is not None and groups * query_len <= 80
+                    else "TND"
+                )
             if query_len is None:
                 metadata.cu_seqlens_q = torch.zeros(
                     bs + 1, dtype=torch.int32, device=self.device
@@ -1378,21 +1425,33 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 out=metadata.cu_seqlens_q[1:],
             )
-        schedule = self.quant_flash_attn_metadata(
-            self.fa_num_heads,
-            self.modelslim_cache_layout.local_kv_heads,
-            self.modelslim_cache_layout.key_head_dim,
-            1,
+        schedule_args = dict(
             cu_seqlens_q=metadata.cu_seqlens_q,
             seqused_kv=metadata.seq_lens,
             max_seqlen_q=query_len or -1,
             mask_mode=0 if forward_mode.is_decode_or_idle() else 3,
             layout_q="TND",
-            layout_q_descale=metadata.fa_layout_q_descale,
             layout_kv="PA_BBND",
             layout_out="TND",
         )
-        # Like FlashMLA, replay consumes the buffers bound during capture.
+        if self.use_quant_flash_attn:
+            schedule = self.quant_flash_attn_metadata(
+                self.fa_num_heads,
+                self.modelslim_cache_layout.local_kv_heads,
+                self.modelslim_cache_layout.key_head_dim,
+                1,
+                layout_q_descale=metadata.fa_layout_q_descale,
+                **schedule_args,
+            )
+        else:
+            schedule = self.flash_attn_metadata(
+                self.flash_attn_num_heads,
+                self.flash_attn_num_kv_heads,
+                self.flash_attn_head_dim,
+                win_left=-1,
+                win_right=-1,
+                **schedule_args,
+            )
         if metadata.fa_metadata is None:
             metadata.fa_metadata = torch.empty_like(schedule)
         metadata.fa_metadata.copy_(schedule)
@@ -1542,7 +1601,7 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
             metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:num_tokens]
-        if self.use_quant_flash_attn:
+        if self.use_quant_flash_attn or self.use_flash_attn:
             # Fix the query width from capture, not the live replay token count.
             if forward_mode.is_draft_extend_v2():
                 metadata.uniform_query_len = out_cache_loc.shape[0] // bs
@@ -1552,7 +1611,13 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.uniform_query_len = 1
         if self.needs_cpu_seq_lens and not self.dense_mla_dcp_target:
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
-        if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
+        if (
+            self.use_flash_mla
+            or self.use_paged_mtp
+            or self.use_quant_flash_attn
+            or self.use_flash_attn
+        ):
+            # These backends update their KV lengths in place before replay.
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
         else:
             metadata.seq_lens = seq_lens
@@ -1793,10 +1858,15 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.dcp_block_tables[:bs, dcp_pages:].fill_(0)
         metadata.block_tables[bs:, :].fill_(0)
 
-        if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
+        if (
+            self.use_flash_mla
+            or self.use_paged_mtp
+            or self.use_quant_flash_attn
+            or self.use_flash_attn
+        ):
             self.graph_mode = True
-            if self.use_quant_flash_attn:
-                self._prepare_quant_flash_attn_metadata(
+            if self.use_quant_flash_attn or self.use_flash_attn:
+                self._prepare_flash_attn_metadata(
                     metadata, seq_lens[:bs], forward_mode, spec_info=spec_info
                 )
             elif self.use_flash_mla:
@@ -1976,6 +2046,82 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=prefix_lens.device,
             )
+
+    def _forward_paged_flash_attn(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        layer: RadixAttention,
+        *,
+        attn_mask: Optional[torch.Tensor],
+        mask_mode: int,
+        num_query_tokens: Optional[int] = None,
+        pad_to_num_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+        metadata = self.forward_metadata
+        query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        if num_query_tokens is not None:
+            query = query[:num_query_tokens]
+
+        if pad_to_num_tokens is not None and query.shape[0] == 0:
+            attn_output = query.new_empty(
+                (0, layer.tp_q_head_num, layer.v_head_dim), dtype=torch.bfloat16
+            )
+        else:
+            key = k_cache.view(
+                -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
+            )
+            value = v_cache.view(
+                -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+            )
+            attn_args = dict(
+                block_table=metadata.block_tables,
+                cu_seqlens_q=metadata.cu_seqlens_q,
+                seqused_kv=metadata.seq_lens,
+                metadata=metadata.fa_metadata,
+                attn_mask=attn_mask,
+                mask_mode=mask_mode,
+                softmax_scale=layer.scaling,
+                max_seqlen_q=metadata.uniform_query_len or -1,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                layout_out="TND",
+            )
+            if self.use_quant_flash_attn:
+                query, q_scale = layer.scheme.prepare_query(
+                    query, metadata.fa_layout_q_descale
+                )
+                k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(
+                    layer.layer_id
+                )
+                attn_output, _ = self.quant_flash_attn(
+                    query,
+                    key,
+                    value,
+                    q_scale.view(torch.float8_e8m0fnu),
+                    k_scale.view(torch.float8_e8m0fnu),
+                    v_scale.view(torch.float8_e8m0fnu),
+                    1,
+                    p_scale=layer.scheme.p_scale,
+                    layout_q_descale=metadata.fa_layout_q_descale,
+                    **attn_args,
+                )
+            else:
+                attn_output, _ = self.flash_attn(query, key, value, **attn_args)
+
+        attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if pad_to_num_tokens is not None and attn_output.shape[0] != pad_to_num_tokens:
+            attn_output = torch.cat(
+                [
+                    attn_output,
+                    attn_output.new_zeros(
+                        pad_to_num_tokens - attn_output.shape[0], *attn_output.shape[1:]
+                    ),
+                ],
+                dim=0,
+            )
+        return attn_output
 
     def _forward_paged_mtp(self, q, layer, forward_batch):
         query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim).contiguous()
@@ -2937,62 +3083,17 @@ class AscendAttnBackend(AttentionBackend):
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
-            if self.use_quant_flash_attn:
-                num_token_padding = q.shape[0]
-                query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
-                query = query[: forward_batch.global_num_token_non_padded_cpu]
-                if query.shape[0] == 0:
-                    attn_output = query.new_empty(
-                        (0, layer.tp_q_head_num, layer.v_head_dim), dtype=torch.bfloat16
-                    )
-                else:
-                    query, q_scale = layer.scheme.prepare_query(
-                        query, self.forward_metadata.fa_layout_q_descale
-                    )
-                    k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(
-                        layer.layer_id
-                    )
-                    attn_output, _ = self.quant_flash_attn(
-                        query,
-                        k_cache.view(
-                            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
-                        ),
-                        v_cache.view(
-                            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
-                        ),
-                        q_scale.view(torch.float8_e8m0fnu),
-                        k_scale.view(torch.float8_e8m0fnu),
-                        v_scale.view(torch.float8_e8m0fnu),
-                        1,
-                        block_table=self.forward_metadata.block_tables,
-                        cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
-                        seqused_kv=self.forward_metadata.seq_lens,
-                        metadata=self.forward_metadata.fa_metadata,
-                        attn_mask=self.mix_mask,
-                        mask_mode=3,
-                        softmax_scale=layer.scaling,
-                        p_scale=layer.scheme.p_scale,
-                        max_seqlen_q=self.forward_metadata.uniform_query_len or -1,
-                        layout_q="TND",
-                        layout_q_descale=self.forward_metadata.fa_layout_q_descale,
-                        layout_kv="PA_BBND",
-                        layout_out="TND",
-                    )
-                attn_output = attn_output.view(
-                    -1, layer.tp_q_head_num * layer.v_head_dim
+            if self.use_quant_flash_attn or self.use_flash_attn:
+                return self._forward_paged_flash_attn(
+                    q,
+                    k_cache,
+                    v_cache,
+                    layer,
+                    attn_mask=self.mix_mask,
+                    mask_mode=3,
+                    num_query_tokens=forward_batch.global_num_token_non_padded_cpu,
+                    pad_to_num_tokens=q.shape[0],
                 )
-                if attn_output.shape[0] != num_token_padding:
-                    attn_output = torch.cat(
-                        [
-                            attn_output,
-                            attn_output.new_zeros(
-                                num_token_padding - attn_output.shape[0],
-                                *attn_output.shape[1:],
-                            ),
-                        ],
-                        dim=0,
-                    )
-                return attn_output
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
@@ -3867,65 +3968,23 @@ class AscendAttnBackend(AttentionBackend):
         )
 
         if not self.use_mla:
-            if self.use_quant_flash_attn:
+            if self.use_quant_flash_attn or self.use_flash_attn:
                 k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                 v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
-                num_token_padding = q.shape[0]
-                query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
-                if not self.graph_mode:
-                    query = query[: forward_batch.global_num_token_non_padded_cpu]
-                if query.shape[0] == 0:
-                    attn_output = query.new_empty(
-                        (0, layer.tp_q_head_num, layer.v_head_dim), dtype=torch.bfloat16
-                    )
-                else:
-                    query, q_scale = layer.scheme.prepare_query(
-                        query, self.forward_metadata.fa_layout_q_descale
-                    )
-                    k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(
-                        layer.layer_id
-                    )
-                    attn_output, _ = self.quant_flash_attn(
-                        query,
-                        k_cache.view(
-                            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
-                        ),
-                        v_cache.view(
-                            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
-                        ),
-                        q_scale.view(torch.float8_e8m0fnu),
-                        k_scale.view(torch.float8_e8m0fnu),
-                        v_scale.view(torch.float8_e8m0fnu),
-                        1,
-                        block_table=self.forward_metadata.block_tables,
-                        cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
-                        seqused_kv=self.forward_metadata.seq_lens,
-                        metadata=self.forward_metadata.fa_metadata,
-                        attn_mask=self.mix_mask,
-                        mask_mode=3,
-                        softmax_scale=layer.scaling,
-                        p_scale=layer.scheme.p_scale,
-                        max_seqlen_q=self.forward_metadata.uniform_query_len or -1,
-                        layout_q="TND",
-                        layout_q_descale=self.forward_metadata.fa_layout_q_descale,
-                        layout_kv="PA_BBND",
-                        layout_out="TND",
-                    )
-                attn_output = attn_output.view(
-                    -1, layer.tp_q_head_num * layer.v_head_dim
+                return self._forward_paged_flash_attn(
+                    q,
+                    k_cache,
+                    v_cache,
+                    layer,
+                    attn_mask=self.mix_mask,
+                    mask_mode=3,
+                    num_query_tokens=(
+                        None
+                        if self.graph_mode
+                        else forward_batch.global_num_token_non_padded_cpu
+                    ),
+                    pad_to_num_tokens=q.shape[0],
                 )
-                if attn_output.shape[0] != num_token_padding:
-                    attn_output = torch.cat(
-                        [
-                            attn_output,
-                            attn_output.new_zeros(
-                                num_token_padding - attn_output.shape[0],
-                                *attn_output.shape[1:],
-                            ),
-                        ],
-                        dim=0,
-                    )
-                return attn_output
 
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
                 -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
@@ -4448,40 +4507,12 @@ class AscendAttnBackend(AttentionBackend):
                     v,
                 )
 
-        if self.use_quant_flash_attn:
+        if self.use_quant_flash_attn or self.use_flash_attn:
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
-            query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
-            query, q_scale = layer.scheme.prepare_query(
-                query, self.forward_metadata.fa_layout_q_descale
+            return self._forward_paged_flash_attn(
+                q, k_cache, v_cache, layer, attn_mask=None, mask_mode=0
             )
-            k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
-            attn_output, _ = self.quant_flash_attn(
-                query,
-                k_cache.view(
-                    -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
-                ),
-                v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
-                q_scale.view(torch.float8_e8m0fnu),
-                k_scale.view(torch.float8_e8m0fnu),
-                v_scale.view(torch.float8_e8m0fnu),
-                1,
-                block_table=self.forward_metadata.block_tables,
-                cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
-                seqused_kv=self.forward_metadata.seq_lens,
-                metadata=self.forward_metadata.fa_metadata,
-                attn_mask=None,
-                mask_mode=0,
-                softmax_scale=layer.scaling,
-                p_scale=layer.scheme.p_scale,
-                max_seqlen_q=self.forward_metadata.uniform_query_len or -1,
-                layout_q="TND",
-                layout_q_descale=self.forward_metadata.fa_layout_q_descale,
-                layout_kv="PA_BBND",
-                layout_out="TND",
-            )
-            attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-            return attn_output
 
         if sinks is not None or self.is_hybrid_swa:
             # Use SWA block tables if hybrid SWA is enabled for this layer
@@ -4849,62 +4880,17 @@ class AscendAttnBackend(AttentionBackend):
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
-            if self.use_quant_flash_attn:
-                num_token_padding = q.shape[0]
-                query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
-                query = query[: self.forward_metadata.block_tables.shape[0]]
-                if query.shape[0] == 0:
-                    attn_output = query.new_empty(
-                        (0, layer.tp_q_head_num, layer.v_head_dim), dtype=torch.bfloat16
-                    )
-                else:
-                    query, q_scale = layer.scheme.prepare_query(
-                        query, self.forward_metadata.fa_layout_q_descale
-                    )
-                    k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(
-                        layer.layer_id
-                    )
-                    attn_output, _ = self.quant_flash_attn(
-                        query,
-                        k_cache.view(
-                            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
-                        ),
-                        v_cache.view(
-                            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
-                        ),
-                        q_scale.view(torch.float8_e8m0fnu),
-                        k_scale.view(torch.float8_e8m0fnu),
-                        v_scale.view(torch.float8_e8m0fnu),
-                        1,
-                        block_table=self.forward_metadata.block_tables,
-                        cu_seqlens_q=self.forward_metadata.cu_seqlens_q,
-                        seqused_kv=self.forward_metadata.seq_lens,
-                        metadata=self.forward_metadata.fa_metadata,
-                        attn_mask=None,
-                        mask_mode=0,
-                        softmax_scale=layer.scaling,
-                        p_scale=layer.scheme.p_scale,
-                        max_seqlen_q=self.forward_metadata.uniform_query_len or -1,
-                        layout_q="TND",
-                        layout_q_descale=self.forward_metadata.fa_layout_q_descale,
-                        layout_kv="PA_BBND",
-                        layout_out="TND",
-                    )
-                attn_output = attn_output.view(
-                    -1, layer.tp_q_head_num * layer.v_head_dim
+            if self.use_quant_flash_attn or self.use_flash_attn:
+                return self._forward_paged_flash_attn(
+                    q,
+                    k_cache,
+                    v_cache,
+                    layer,
+                    attn_mask=None,
+                    mask_mode=0,
+                    num_query_tokens=self.forward_metadata.block_tables.shape[0],
+                    pad_to_num_tokens=q.shape[0],
                 )
-                if attn_output.shape[0] != num_token_padding:
-                    attn_output = torch.cat(
-                        [
-                            attn_output,
-                            attn_output.new_zeros(
-                                num_token_padding - attn_output.shape[0],
-                                *attn_output.shape[1:],
-                            ),
-                        ],
-                        dim=0,
-                    )
-                return attn_output
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
