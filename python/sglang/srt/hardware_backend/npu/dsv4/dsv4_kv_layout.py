@@ -11,6 +11,7 @@ are NPU-only spellings — members are consumed by identity, never by value.
 """
 
 import enum
+from typing import NamedTuple
 
 import torch
 
@@ -25,6 +26,26 @@ def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
 
     # CompressorV2 needs a bank even for TP-padded rows. Slot 0 is reserved.
     return max(num_req_slots, get_eager_max_batch_size(num_req_slots - 1))
+
+
+class KVRow(NamedTuple):
+    """PA_ND stores each token and its inline scales in one contiguous row."""
+
+    dim: int
+    kv_dtype: torch.dtype
+    scale_bytes = 0
+
+    @property
+    def bytes_per_token(self) -> int:
+        return self.dim * self.kv_dtype.itemsize
+
+    data_bytes = bytes_per_token
+
+    def page_bytes(self, page_size: int) -> int:
+        return page_size * self.bytes_per_token
+
+    def row_addressing(self, page_size: int) -> tuple[int, int, int]:
+        return (self.bytes_per_token,) * 3
 
 
 class NPUDSV4KVLayout(str, enum.Enum):
@@ -44,6 +65,16 @@ class NPUDSV4KVLayout(str, enum.Enum):
         if not arch35:
             raise ValueError("DeepSeek-V4 NPU BF16 requires Ascend 950")
         return cls.V4_FULL_BF16
+
+    @classmethod
+    def resolve(
+        cls, *, arch35: bool, is_v41: bool, ratio: int = 0
+    ) -> "NPUDSV4KVLayout":
+        if is_v41 and ratio == 0:
+            return cls.V41_SWA_FP8 if arch35 else cls.V41_BF16
+        if is_v41 and ratio in cls.COMPRESSED_RATIOS:
+            return cls.V41_CMP_FP4 if arch35 else cls.V41_BF16
+        return cls.for_v4(arch35, None)
 
     @property
     def is_compressed(self) -> bool:
@@ -96,7 +127,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V41_CMP_FP4: 32,
         }[self]
 
-    def kv_info(self, nope_dim: int, rope_dim: int) -> tuple:
+    def kv_info(self, nope_dim: int, rope_dim: int) -> KVRow:
         """(kv_dim, kv_dtype) of the single-KV PA_ND buffer: last-dim size in
         store-dtype elements plus the store dtype.
 
@@ -111,11 +142,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
             NPUDSV4KVLayout.V4_FULL_BF16,
             NPUDSV4KVLayout.V41_BF16,
         ):
-            return nope_dim + rope_dim, torch.bfloat16
+            return KVRow(nope_dim + rope_dim, torch.bfloat16)
         if self is NPUDSV4KVLayout.V4_FP8:
             from sgl_kernel_npu.operators.mem_cache import get_npu_kv_quant_path
 
-            return (
+            return KVRow(
                 get_npu_kv_quant_path().packed_dim(nope_dim, rope_dim),
                 torch.float8_e4m3fn,
             )
@@ -127,12 +158,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
         dtype = (
             torch.uint8 if self is NPUDSV4KVLayout.V41_CMP_FP4 else torch.float8_e4m3fn
         )
-        return -(-raw // align) * align, dtype
-
-    def page_bytes(self, page_size: int, nope_dim: int, rope_dim: int) -> int:
-        """Bytes in one PA_ND page, including any per-row alignment."""
-        dim, dtype = self.kv_info(nope_dim, rope_dim)
-        return page_size * dim * dtype.itemsize
+        return KVRow(-(-raw // align) * align, dtype)
 
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale

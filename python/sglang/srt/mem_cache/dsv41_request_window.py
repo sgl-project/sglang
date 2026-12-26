@@ -278,12 +278,11 @@ class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):
     kv_layout: KVLayout
     dtype: torch.dtype
     kv_buffer: tuple[torch.Tensor, ...]
-    flat_row_bytes: Optional[int] = None
 
     @property
     def kv_cache_total_dim(self) -> int:
         """Packed bytes per token in the attention kernel's paged view."""
-        return self.flat_row_bytes or self.kv_layout.bytes_per_token
+        return self.kv_layout.bytes_per_token
 
 
 class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
@@ -295,14 +294,6 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
     capacity: int
     workspace_rows: int
     kv_layout: KVLayout
-    # Flat pages have model-dependent row widths and no padding between pages.
-    flat_row_bytes: Optional[int] = None
-
-    @property
-    def page_bytes(self) -> int:
-        if self.flat_row_bytes is not None:
-            return self.flat_row_bytes * self.page_size
-        return self.kv_layout.page_bytes(self.page_size)
 
     def __post_init__(self):
         if (
@@ -316,8 +307,6 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
             < 1
         ):
             raise ValueError("request-window extents must be positive")
-        if self.flat_row_bytes is not None and self.flat_row_bytes < 1:
-            raise ValueError("flat row width must be positive")
         if self.capacity % self.page_size or self.workspace_rows % self.page_size:
             raise ValueError("request-window extents must contain whole pages")
 
@@ -337,21 +326,14 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
 
     @property
     def nbytes(self):
+        page_bytes = self.kv_layout.page_bytes(self.page_size)
         return (
             self.layers * self.state_pages + self.workspace_pages
-        ) * self.page_bytes + self.layers * self.tag_rows * 8
+        ) * page_bytes + self.layers * self.tag_rows * 8
 
     @classmethod
     def create(
-        cls,
-        *,
-        num_slots,
-        layers,
-        page_size,
-        capacity,
-        workspace_rows,
-        kv_layout,
-        flat_row_bytes=None,
+        cls, *, num_slots, layers, page_size, capacity, workspace_rows, kv_layout
     ):
         return cls(
             num_slots=num_slots,
@@ -360,7 +342,6 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
             capacity=-(-capacity // page_size) * page_size,
             workspace_rows=-(-workspace_rows // page_size) * page_size,
             kv_layout=kv_layout,
-            flat_row_bytes=flat_row_bytes,
         )
 
 

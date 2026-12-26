@@ -1,6 +1,5 @@
 """Row-style request-window storage and metadata for Ascend 950 bounded replay."""
 
-from types import SimpleNamespace
 from typing import Optional
 
 import msgspec
@@ -39,26 +38,6 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
         fm.dsv41_win_topk_length = self.lengths.unsqueeze(1)
         fm.swa_page_table = self.page_table
 
-    @override
-    def copy_(self, other: WindowLayout) -> None:
-        if (
-            not isinstance(other, NPUWindowLayout)
-            or self.size != other.size
-            or self.direct != other.direct
-            or self.page_table.shape != other.page_table.shape
-            or self.indices.shape != other.indices.shape
-        ):
-            raise ValueError("request-window graph geometry must stay fixed")
-        if len(self.commit_rows) != len(other.commit_rows) or (
-            self.commit_rows and self.commit_rows[0].shape != other.commit_rows[0].shape
-        ):
-            raise ValueError("request-window commit geometry must stay fixed")
-        super().copy_(other)
-        if self.direct:
-            self.page_table.copy_(other.page_table)
-        for dst, src in zip(self.commit_rows, other.commit_rows):
-            dst.copy_(src)
-
 
 def _zero_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
     if t.numel() >= rows:
@@ -72,14 +51,7 @@ class NPURequestWindow(RequestWindow):
     @override
     def __init__(self, spec: RequestWindowSpec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
-        # Commit sees one byte row per logical page, with no separate scale plane.
         width = state.kv_cache_total_dim
-        self._commit_layout = SimpleNamespace(
-            data_bytes=width,
-            scale_bytes=0,
-            bytes_per_token=width,
-            row_addressing=lambda _: (width, width, width),
-        )
         self._state_bytes = tuple(buf.view(-1, width) for buf in state.kv_buffer)
         self._workspace_bytes = workspace.kv_buffer[0].view(-1, width)
         self._state_buffers = tuple(buf.view(state.dtype) for buf in self._state_bytes)
@@ -97,6 +69,7 @@ class NPURequestWindow(RequestWindow):
         counts,
         window: int,
         floor=None,
+        device_counts=None,
     ) -> NPUWindowLayout:
         pos = positions.reshape(-1).to(torch.int64)
         rows = pos.numel()
@@ -110,18 +83,18 @@ class NPURequestWindow(RequestWindow):
                 raise ValueError(
                     f"request-window lengths describe {total} rows for {rows} positions"
                 )
-            counts_t = async_h2d(counts, dtype=torch.int64, device=device)
         else:
-            counts_t = torch.as_tensor(
-                counts, dtype=torch.int64, device=device
-            ).reshape(-1)
-        if counts_t.numel() != bs:
+            counts = torch.as_tensor(counts, device=device).reshape(-1)
+            device_counts = counts
+        if len(counts) != bs:
             raise ValueError(
-                f"request-window lengths describe {counts_t.numel()} requests "
+                f"request-window lengths describe {len(counts)} requests "
                 f"for {bs} request slots"
             )
+        if device_counts is None:
+            device_counts = async_h2d(counts, dtype=torch.int64, device=device)
         row_req = slots.clamp(0, self.num_slots - 1).repeat_interleave(
-            counts_t, output_size=rows
+            device_counts[:bs], output_size=rows
         )
         shared = window_layout(
             row_req,
@@ -331,13 +304,18 @@ class NPURequestWindow(RequestWindow):
                 layout,
                 page_size=1,
                 capacity=self.capacity,
-                layout=self._commit_layout,
+                layout=self.state.kv_layout,
             )
         self.prepared = None
 
 
 class NPURequestWindowMemory(RequestWindowMemory):
     window_cls = NPURequestWindow
+
+    @override
+    def __init__(self, spec: RequestWindowSpec, **kwargs):
+        kwargs["dtype"] = spec.kv_layout.kv_dtype
+        super().__init__(spec, **kwargs)
 
 
 class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
@@ -373,6 +351,7 @@ class NPURequestWindowController(msgspec.Struct, kw_only=True, frozen=True):
             self._request_slots(forward_batch, forward_batch.batch_size),
             forward_batch.positions.reshape(-1)[:rows],
             counts=counts,
+            device_counts=getattr(forward_batch, "extend_seq_lens", None),
             floor=floor,
             window=self.sliding_window,
         )

@@ -7,7 +7,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     pa_nd_num_pages,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
-from sglang.srt.runtime_context import get_exec, max_speculative_num_draft_tokens
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -25,16 +25,19 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             kvc.layer_info.start_layer : kvc.layer_info.end_layer
         ]
         arch35 = is_npu_arch35()
+        encoder_replay = get_exec().features.enable_encoder_swa_bounded_replay
         self._compressed_layout = None
-        if any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios):
-            self._compressed_layout = (
-                NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
-            )
+        for ratio in model_ratios:
+            if ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
+                self._compressed_layout = NPUDSV4KVLayout.resolve(
+                    arch35=arch35, is_v41=True, ratio=ratio
+                )
+                break
         self._draft_swa_layers = 0
         if (
             self._compressed_layout is NPUDSV4KVLayout.V41_BF16
             and kvc.spec_algorithm.is_dspark()
-            and not get_exec().features.enable_encoder_swa_bounded_replay
+            and not encoder_replay
         ):
             # A3 draft stages own only a BF16 SWA pool, not compressed KV/indexers.
             aux = kvc.spec_aux_config
@@ -48,30 +51,23 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             v4_layout is NPUDSV4KVLayout.V4_FULL_BF16
             and self._compressed_layout is None
         )
-        self._npu_kv_row_bytes: dict[int, int] = {}
-        for ratio in dict.fromkeys((0, *stage_ratios)):
+        head_dims = cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
+        self._kv_info = {}
+        for ratio in {0, *stage_ratios}:
             layout = v4_layout
             if self._compressed_layout is not None:
-                if ratio == 0:
-                    layout = (
-                        NPUDSV4KVLayout.V41_SWA_FP8
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
-                elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-                    layout = self._compressed_layout
-            if ratio == 0:
-                swa_layout = layout
-            self._npu_kv_row_bytes[ratio] = layout.page_bytes(
-                1, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
-            )
-        swa_kv_bytes = self._npu_kv_row_bytes[0]
+                layout = NPUDSV4KVLayout.resolve(
+                    arch35=arch35, is_v41=True, ratio=ratio
+                )
+            self._kv_info[ratio] = layout.kv_info(*head_dims)
         k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(cfg.index_head_dim)
         c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
-        super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
+        super().__init__(
+            kvc, row_bytes=(self._kv_info[0].bytes_per_token, c4_indexer_bytes)
+        )
 
-        if self.encoder_replay:
+        if encoder_replay:
             from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
                 get_draft_swa_ring_size,
                 uses_draft_swa_ring,
@@ -84,7 +80,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             slots = self._get_num_req_slots(
                 self.requested_max_running_requests_per_worker
             )
-            draft_tokens = max_speculative_num_draft_tokens() or 0
+            draft_tokens = self.online_c128_mtp_max_draft_tokens
             spec = RequestWindowSpec.create(
                 num_slots=slots,
                 layers=self.num_layers_total,
@@ -93,8 +89,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 workspace_rows=request_window_workspace_rows(
                     slots, self.sliding_window_size, draft_tokens
                 ),
-                kv_layout=swa_layout,
-                flat_row_bytes=swa_kv_bytes,
+                kv_layout=self._kv_info[0],
             )
             draft_bytes = 0
             if kvc.spec_algorithm.is_dspark() and uses_draft_swa_ring():
@@ -104,16 +99,15 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                     self.sliding_window_size, draft_tokens, self.page_size
                 )
                 pages = pa_nd_num_pages(slots * ring, self.page_size)
-                page_bytes = v4_layout.page_bytes(
-                    self.page_size, self.qk_nope_head_dim, self.qk_rope_head_dim
-                )
-                draft_bytes = pages * layers * page_bytes
+                # DSpark reads V4 rows even when the target stores a V4.1 window.
+                draft_row = v4_layout.kv_info(*head_dims)
+                draft_bytes = pages * layers * draft_row.page_bytes(self.page_size)
             self.request_window_bytes = max(
                 self.request_window_bytes, spec.nbytes + draft_bytes
             )
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        return self._npu_kv_row_bytes[compress_ratio]
+        return self._kv_info[compress_ratio].bytes_per_token
 
     @property
     def num_swa_layers(self) -> int:
@@ -161,7 +155,9 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 + c128 * self.num_layers(128)
             )
 
-        if self._compressed_layout is not None or self.swa_cap_tokens is None:
+        if not self.encoder_replay and (
+            self._compressed_layout is not None or self.swa_cap_tokens is None
+        ):
             padding_bytes = self.page_size * self.kv_bytes * self.num_swa_layers
 
         if self._compressed_layout is not None:

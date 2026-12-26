@@ -35,9 +35,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 from sglang.srt.hardware_backend.npu.dsv4 import (
     dsv4_memory_pool,
 )
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
-    NPUDSV4KVLayout,
-)
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import KVRow, NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     DSV41NPUSingleKVPool,
@@ -54,6 +52,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_dsv4_indexer_bytes_per_token,
 )
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec, WindowLayout
+from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
@@ -676,14 +675,11 @@ class TestWindowIndices(CustomTestCase):
             page_size=4,
             capacity=16,
             workspace_rows=124,
-            kv_layout=NPUDSV4KVLayout.V41_SWA_FP8,
-            flat_row_bytes=4 * dtype.itemsize,
+            kv_layout=KVRow(4, dtype),
         )
         return NPURequestWindowMemory(spec, dtype=dtype, device="cpu").view
 
     def test_default_request_window_keeps_padded_page_size(self):
-        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
-
         layout = KVLayout.V41
         spec = RequestWindowSpec.create(
             num_slots=2,
@@ -693,20 +689,13 @@ class TestWindowIndices(CustomTestCase):
             workspace_rows=124,
             kv_layout=layout,
         )
-        memory_cls, dtype, row_bytes = DeepSeekV4TokenToKVPool._request_window_config(
-            SimpleNamespace(),
-            layout,
-            torch.uint8,
-        )
-        self.assertIsNone(row_bytes)
-        memory = memory_cls(spec, dtype=dtype, device="cpu")
-        self.assertIs(type(memory), RequestWindowMemory)
+        memory = RequestWindowMemory(spec, dtype=torch.uint8, device="cpu")
         self.assertEqual(memory.view.state.kv_cache_total_dim, layout.bytes_per_token)
         self.assertEqual(memory.view.state.kv_buffer[0].shape[-1], layout.page_bytes(4))
         self.assertEqual(memory.view.state.dtype, torch.uint8)
 
     def test_packed_window_shares_rows_and_exports_only_state(self):
-        for layout, nope, dtype, width in (
+        for fmt, nope, dtype, width in (
             (NPUDSV4KVLayout.V41_SWA_FP8, 448, torch.float8_e4m3fn, 544),
             (NPUDSV4KVLayout.V41_SWA_FP8, 512, torch.float8_e4m3fn, 640),
             (NPUDSV4KVLayout.V41_BF16, 448, torch.bfloat16, 512),
@@ -715,20 +704,12 @@ class TestWindowIndices(CustomTestCase):
             pool = SimpleNamespace(
                 num_req_slots=3,
                 sliding_window=128,
-                qk_nope_head_dim=nope,
-                qk_rope_head_dim=64,
                 compress_state_pools=[],
                 indexer_compress_state_pools=[],
             )
-            with self.subTest(layout=layout, nope=nope):
-                memory_cls, storage_dtype, row_bytes = (
-                    DSV4NPUTokenToKVPool._request_window_config(
-                        pool, layout, torch.uint8
-                    )
-                )
-                self.assertEqual(
-                    layout.page_bytes(128, nope, 64), 128 * width * dtype.itemsize
-                )
+            with self.subTest(layout=fmt, nope=nope):
+                layout = fmt.kv_info(nope, 64)
+                self.assertEqual(layout.page_bytes(128), 128 * width * dtype.itemsize)
                 spec = RequestWindowSpec.create(
                     num_slots=pool.num_req_slots,
                     layers=2,
@@ -736,10 +717,11 @@ class TestWindowIndices(CustomTestCase):
                     capacity=pool.sliding_window,
                     workspace_rows=256,
                     kv_layout=layout,
-                    flat_row_bytes=row_bytes,
                 )
-                memory = memory_cls(spec, dtype=storage_dtype, device="cpu")
+                memory_cls = DSV4NPUTokenToKVPool._request_window_memory_cls
+                memory = memory_cls(spec, dtype=torch.bfloat16, device="cpu")
                 window = memory.view
+                self.assertIs(window.state.kv_layout, layout)
                 self.assertEqual(memory.nbytes, memory.spec.nbytes)
                 self.assertEqual(
                     window.state.kv_cache_total_dim, width * dtype.itemsize
@@ -842,8 +824,8 @@ class TestWindowIndices(CustomTestCase):
                     self.assertEqual(commit_dst.unique().numel(), 18)
                     valid = layout.history_valid
                     src = layout.history_src[valid]
-                    byte_state = window.state.kv_buffer[0].view(-1, 4)
-                    width = byte_state.shape[-1]
+                    width = window.state.kv_cache_total_dim
+                    byte_state = window.state.kv_buffer[0].view(-1, width)
                     history = (
                         layout.history_pos[valid].byte()[:, None].expand(-1, width)
                     )
@@ -888,26 +870,15 @@ class TestWindowIndices(CustomTestCase):
             layout = window.build_extend_layout(req, pos, counts=counts, window=8)
             self.assertEqual(layout.commit_mask.tolist(), [False] * 4 + [True] * 18)
             window.activate(layout)
-            data = torch.arange(22, dtype=torch.uint8)[:, None].expand(-1, 4)
+            width = window.state.kv_cache_total_dim
+            data = torch.arange(22, dtype=torch.uint8)[:, None].expand(-1, width)
             window.buffer(0).view(torch.uint8)[layout.write_loc.long()] = data
             window.commit(0)
             dst = window.row_loc(layout.req[4:], pos[4:])
             self.assertTrue(
-                torch.equal(window.state.kv_buffer[0].view(-1, 4)[dst], data[4:])
+                torch.equal(window.state.kv_buffer[0].view(-1, width)[dst], data[4:])
             )
             self.assertTrue(torch.equal(window.tags[0, dst], pos[4:]))
-
-    def test_incompatible_commit_does_not_modify_layout(self):
-        window = self._request_window(torch.float8_e4m3fn)
-        req, pos = torch.tensor([1, 2]), torch.arange(24)
-        layout = window.build_extend_layout(req, pos, counts=[12, 12], window=8)
-        other = window.build_extend_layout(
-            req.flip(0), pos + 1, counts=[20, 4], window=8
-        )
-        before = layout.req.clone()
-        with self.assertRaisesRegex(ValueError, "commit geometry"):
-            layout.copy_(other)
-        self.assertTrue(torch.equal(layout.req, before))
 
     def test_buffers_are_reused_when_the_row_count_matches(self):
         backend = _low_ratio_backend(window=4)
@@ -964,20 +935,22 @@ class TestWindowIndices(CustomTestCase):
             for name in layout.__struct_fields__
             if torch.is_tensor(getattr(layout, name))
         }
-        refreshed = window.build_direct_layout(
-            torch.tensor([2, 3, 0]),
-            torch.cat(
-                (
-                    torch.arange(20, 23),
-                    torch.arange(40, 43),
-                    torch.zeros(3, dtype=torch.int64),
-                )
-            ),
-            tokens_per_req=3,
-            window=8,
-            live=torch.tensor([True] * 6 + [False] * 3),
+        new_req = torch.tensor([2, 3, 0])
+        new_pos = torch.cat(
+            (
+                torch.arange(20, 23),
+                torch.arange(40, 43),
+                torch.zeros(3, dtype=torch.int64),
+            )
         )
-        layout.copy_(refreshed)
+        new_live = torch.tensor([True] * 6 + [False] * 3)
+        refreshed = window.build_direct_layout(
+            new_req, new_pos, tokens_per_req=3, window=8, live=new_live
+        )
+        updated = window.build_direct_layout(
+            new_req, new_pos, tokens_per_req=3, window=8, live=new_live, out=layout
+        )
+        self.assertIs(updated, layout)
         for name, address in pointers.items():
             self.assertEqual(getattr(layout, name).data_ptr(), address)
             self.assertTrue(
@@ -1187,14 +1160,48 @@ class TestWindowIndices(CustomTestCase):
             self.assertEqual(
                 fm.swa_page_table.shape, (3, window.capacity // window.page_size)
             )
-            incompatible = window.build_direct_layout(
-                torch.tensor([1, 2, 3]),
-                fb.positions,
-                tokens_per_req=width,
-                window=7,
-            )
             with self.assertRaisesRegex(ValueError, "geometry"):
-                graph_layout.copy_(incompatible)
+                window.build_direct_layout(
+                    torch.tensor([1, 2, 3]),
+                    fb.positions,
+                    tokens_per_req=width,
+                    window=7,
+                    out=graph_layout,
+                )
+
+    def test_store_cache_slices_padded_rows_for_request_window(self):
+        window = self._request_window(torch.bfloat16)
+        layout = window.build_extend_layout(
+            torch.tensor([1]), torch.arange(3), counts=[3], window=8
+        )
+        backend = _low_ratio_backend(window=8)
+        backend.request_window = window
+        layout.bind(backend.forward_metadata)
+        pool = SimpleNamespace(
+            request_window=window,
+            _swa_local_layer_id=lambda layer_id: layer_id,
+            _window_kv_layout=lambda: NPUDSV4KVLayout.V41_BF16,
+            _dead_rows_to_sink=DSV4NPUTokenToKVPool._dead_rows_to_sink,
+        )
+        pool.set_swa_buffer = lambda *args, **kwargs: (
+            DSV4NPUTokenToKVPool.set_swa_buffer(pool, *args, **kwargs)
+        )
+        backend.token_to_kv_pool = pool
+        window.activate(layout)
+        buf = window.buffer(0)
+        buf.fill_(7)
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            out_cache_loc=torch.tensor([128, 129, 130, 0, 0]),
+        )
+        kv = torch.arange(1, 6, dtype=torch.bfloat16)[:, None].expand(5, 4)
+        backend.store_cache(layer_id=0, swa_k=kv, forward_batch=batch)
+        expected = torch.full_like(buf, 7)
+        expected[layout.write_loc.long()] = kv[:3]
+        torch.testing.assert_close(buf, expected)
+        # The memory pool keeps a strict 1-to-1 slot/row contract.
+        with self.assertRaises(RuntimeError):
+            pool.set_swa_buffer(0, layout.write_loc, kv, all_valid=True)
 
 
 class TestCompressedTopkLength(CustomTestCase):
@@ -3652,13 +3659,19 @@ class TestV41PrefillCapability(unittest.TestCase):
         with self._patch():
             self.assertTrue(self._backend()._supports_dsv4_prefill_graph_capture())
 
-    def test_bounded_replay_keeps_window_and_tail_metadata_eager(self):
-        with self._patch():
-            for encoder, decoder in ((True, False), (False, True), (True, True)):
-                backend = self._backend()
-                backend.enable_encoder_swa_bounded_replay = encoder
-                backend.enable_decoder_swa_bounded_replay = decoder
-                self.assertFalse(backend._supports_dsv4_prefill_graph_capture())
+    def test_bounded_replay_admits_prefill_graph_without_cp(self):
+        for encoder, decoder in ((True, False), (False, True), (True, True)):
+            backend = self._backend()
+            backend.enable_encoder_swa_bounded_replay = encoder
+            backend.enable_decoder_swa_bounded_replay = decoder
+            with self._patch(cp=1):
+                self.assertTrue(backend._supports_dsv4_prefill_graph_capture())
+            for kwargs in ({"cp": 2}, {"dcp": 2}):
+                with (
+                    self._patch(**kwargs),
+                    self.assertRaisesRegex(ValueError, "CP/DCP"),
+                ):
+                    backend._supports_dsv4_prefill_graph_capture()
 
     def test_v4_path_is_unchanged(self):
         with self._patch():
@@ -3689,10 +3702,147 @@ class TestV41PrefillCapability(unittest.TestCase):
             self.assertFalse(self._backend()._supports_dsv4_prefill_graph_capture())
 
 
+class TestV41BoundedPrefillGraph(unittest.TestCase):
+    def setUp(self):
+        backend = self.backend = _v41_prefill_backend()
+        backend.bounded_prefill_graph = True
+        backend.enable_encoder_swa_bounded_replay = True
+        backend.enable_decoder_swa_bounded_replay = True
+        backend._is_dspark_draft_worker = False
+        backend.token_to_kv_pool.full_to_swa_index_mapping = None
+        spec = RequestWindowSpec.create(
+            num_slots=4,
+            layers=1,
+            page_size=128,
+            capacity=256,
+            workspace_rows=512,
+            kv_layout=NPUDSV4KVLayout.V41_SWA_FP8.kv_info(448, 64),
+        )
+        backend.request_window = NPURequestWindowMemory(spec, device="cpu").view
+        backend.request_window_controller = NPURequestWindowController(
+            window=backend.request_window,
+            page_size=128,
+            sliding_window=128,
+            device=torch.device("cpu"),
+            graph_tokens_per_req=1,
+        )
+
+        def build_main(batch):
+            fm = backend.forward_metadata = _eager_ratio_metadata(batch)
+            backend._set_extend_q_lengths(fm, batch.extend_seq_lens_cpu, "cpu")
+            fm.actual_seq_lengths_kv = batch.seq_lens
+            backend.request_window_controller.init_forward(fm, batch)
+            fm.kernel_metadata = backend._compute_kernel_metadata(batch)
+            return fm
+
+        backend._build_npu_forward_metadata = build_main
+
+    def _batch(self, n, bucket=256):
+        non_padded = torch.tensor(n, dtype=torch.int32)
+        return SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            can_run_tbo=False,
+            batch_size=1,
+            req_pool_indices=torch.tensor([1]),
+            input_ids=torch.arange(bucket),
+            positions=torch.arange(bucket) + 7,
+            out_cache_loc=torch.arange(bucket) + 135,
+            seq_lens=torch.tensor([n + 7]),
+            seq_lens_cpu=[n + 7],
+            extend_seq_lens_cpu=[n],
+            return_logprob=False,
+            capture_hidden_mode=None,
+            spec_algorithm=None,
+            encoder_swa_row_floor=torch.full((n,), 7),
+            global_num_token_non_padded_cpu=n,
+            global_num_token_non_padded=non_padded,
+            num_token_non_padded=non_padded,
+        )
+
+    def test_long_short_and_idle_reuse_one_bucket(self):
+        backend = self.backend
+        state = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            self._batch(256)
+        )
+        self.assertEqual(state, (128, 256))
+        idx_buf, pos_buf, scatter_buf = backend._bcg_tail_buffers[:3]
+        count_ptr = None
+        for n in (3, 139):
+            batch = self._batch(n)
+            orig_non_padded = batch.global_num_token_non_padded
+            backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+                state, batch
+            )
+            main = backend.forward_metadata
+            tail = backend.tail_forward_metadata.late_layer_tail
+            live = min(128, n)
+            self.assertEqual(tail.token_indices.data_ptr(), idx_buf.data_ptr())
+            self.assertEqual(tail.positions.data_ptr(), pos_buf.data_ptr())
+            self.assertEqual(tail.scatter_indices.data_ptr(), scatter_buf.data_ptr())
+            self.assertEqual(
+                tail.rows(batch.input_ids)[:live].tolist(), list(range(n - live, n))
+            )
+            self.assertEqual(scatter_buf[live:128].tolist(), [256] * (128 - live))
+            backend.prefill_graph_enter_late_layer_tail(batch)
+            self.assertEqual(batch.global_num_token_non_padded_cpu, live)
+            self.assertEqual(int(batch.global_num_token_non_padded.item()), live)
+            self.assertIs(
+                batch.global_num_token_non_padded,
+                backend._bcg_tail_num_token_non_padded,
+            )
+            self.assertIs(
+                batch.num_token_non_padded,
+                backend._bcg_tail_num_token_non_padded,
+            )
+            if count_ptr is None:
+                count_ptr = backend._bcg_tail_num_token_non_padded.data_ptr()
+            else:
+                self.assertEqual(
+                    backend._bcg_tail_num_token_non_padded.data_ptr(), count_ptr
+                )
+            self.assertEqual(
+                backend.request_window.layout.pos.tolist(),
+                list(range(n + 7 - live, n + 7)),
+            )
+            backend.prefill_graph_exit_late_layer_tail(batch)
+            self.assertIs(backend.request_window.layout, main.request_window_layout)
+            self.assertEqual(batch.global_num_token_non_padded_cpu, n)
+            self.assertIs(batch.global_num_token_non_padded, orig_non_padded)
+            self.assertIs(batch.num_token_non_padded, orig_non_padded)
+        idle = self._batch(0)
+        backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(state, idle)
+        self.assertEqual(int(backend._bcg_tail_num_token_non_padded.item()), 0)
+        self.assertEqual(backend._bcg_tail_num_token_non_padded.data_ptr(), count_ptr)
+        self.assertTrue((idx_buf[:128] == 0).all())
+        self.assertTrue((pos_buf[:128] == 0).all())
+        self.assertTrue((scatter_buf[:128] == 256).all())
+        self.assertIsNone(backend.tail_forward_metadata.late_layer_tail)
+        backend.prefill_graph_enter_late_layer_tail(idle)
+        backend.prefill_graph_exit_late_layer_tail(idle)
+        # Smaller buckets slice the same persistent buffers without reallocating.
+        small_state = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+            self._batch(64, bucket=64)
+        )
+        self.assertEqual(small_state, (64, 64))
+        small_tail = backend.tail_forward_metadata.late_layer_tail
+        self.assertEqual(small_tail.token_indices.shape[0], 64)
+        self.assertEqual(small_tail.token_indices.data_ptr(), idx_buf.data_ptr())
+
+    def test_prompt_logprobs_over_tail_capacity_fall_back(self):
+        batch = self._batch(139)
+        batch._original_forward_mode = None
+        batch.seq_lens_cpu = batch.seq_lens
+        self.backend.max_kv_len = 512
+        self.assertTrue(self.backend.can_run_prefill_cuda_graph(batch))
+        batch.return_logprob = True
+        batch.extend_logprob_start_lens_cpu = [0]
+        self.assertFalse(self.backend.can_run_prefill_cuda_graph(batch))
+
+
 class TestV41PrefillAdmission(unittest.TestCase):
     def test_mixed_and_over_context_batches_are_rejected(self):
         backend = _low_ratio_backend()
-        backend.max_context_len = 10
+        backend.max_kv_len = 10
         mixed = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: True, is_idle=lambda: False),
             _original_forward_mode=None,

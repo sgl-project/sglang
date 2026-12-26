@@ -38,14 +38,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _is_npu_arch35() -> bool:
-    if not get_platform().is_npu:
-        return False
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-    return is_npu_arch35()
-
-
 def _attention_is_tensor_parallel(cfg) -> bool:
     # validate_deepseek_v4_cp sets attn_cp_size to the whole TP group after this runs.
     if cfg.enable_prefill_cp:
@@ -373,11 +365,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
-                "hardware other than CUDA, gfx950, or Ascend 950",
+                "hardware other than CUDA, gfx950, or Ascend NPU",
                 not (
                     get_platform().is_cuda
                     or (get_platform().is_hip and is_gfx95_supported())
-                    or _is_npu_arch35()
+                    or get_platform().is_npu
                 ),
             ),
             (
@@ -492,10 +484,13 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
                 and (
-                    get_platform().is_cuda or get_platform().is_hip or _is_npu_arch35()
+                    get_platform().is_cuda
+                    or get_platform().is_hip
+                    or get_platform().is_npu
                 )
                 and (
-                    cfg.moe_a2a_backend == "none"
+                    get_platform().is_npu
+                    or cfg.moe_a2a_backend == "none"
                     or (
                         get_platform().is_cuda
                         # Both MegaMoE backends route each rank's own tail rows.
@@ -507,10 +502,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                         get_platform().is_hip
                         and cfg.moe_a2a_backend == "megamoe"
                         and not is_gfx1250_supported()
-                    )
-                    or (
-                        _is_npu_arch35()
-                        and cfg.moe_a2a_backend in ("deepep", "ascend_ops")
                     )
                 )
             ),
