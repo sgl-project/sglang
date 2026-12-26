@@ -64,7 +64,7 @@ from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budg
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillCost, PrefillWrite
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.prefill_match import MatchScope
-from sglang.srt.mem_cache.prefill_plan import PrefillCuts
+from sglang.srt.mem_cache.prefill_plan import GridPolicy, PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
@@ -222,6 +222,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        deterministic_chunk_grid: Optional[int] = None,
     ):
         self.page_size = page_size
         self.cuts = PrefillCuts.for_cache(
@@ -229,6 +230,19 @@ class PrefillAdder:
             page_size=page_size,
             exact_fill=_use_exact_chunk_fill() and block_tokens is None,
         )
+        if deterministic_chunk_grid is not None:
+            # Deterministic DSA k-pool models: a continuing chunk cut short of the
+            # prompt ends on this grid or waits, so where a prompt is split does not
+            # follow memory or load.
+            self.cuts = msgspec.structs.replace(
+                self.cuts,
+                grid=math.lcm(self.cuts.grid, deterministic_chunk_grid),
+                policy=(
+                    self.cuts.policy
+                    if self.cuts.policy is GridPolicy.RESERVE_ONE
+                    else GridPolicy.REQUIRED
+                ),
+            )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator

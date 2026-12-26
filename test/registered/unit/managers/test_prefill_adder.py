@@ -657,6 +657,39 @@ class TestPrefillAdder(CustomTestCase):
                         self.assertEqual(adder.counted_reqs, [req])
                         self.assertFalse(adder.chunked_req_waits)
 
+    def test_deterministic_continuation_ends_on_the_chunk_grid_or_waits(self):
+        """A continuing chunk cut short of a full grid unit, by free memory or by the
+        shortest-prefill cap, waits instead of ending off the grid, so where a prompt
+        is split does not follow the server's load."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        cases = [
+            # (free tokens, chunk cap, grid, expected extend_len; None waits)
+            (100_000, None, 1024, 1024),
+            (700, None, 1024, None),
+            (100_000, 256, 1024, 1024),
+            # Without the grid the chunk takes what memory allows, off the grid.
+            (700, None, None, 700),
+        ]
+        for available, cap, grid, expected in cases:
+            with self.subTest(available=available, cap=cap, grid=grid):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=1024,
+                    deterministic_chunk_grid=grid,
+                )
+                req = self.create_shared_req("continuation")
+                req.full_untruncated_fill_ids = list(range(100_000))
+                chunk_tokens = adder.chunk_budget(req) if cap is None else cap
+                if expected is None:
+                    self.assertIs(adder.add_chunked_req(req, chunk_tokens), req)
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    adder.add_chunked_req(req, chunk_tokens)
+                    self.assertEqual(req.extend_len, expected)
+
     def test_sharded_continuation_ends_on_a_page(self):
         """Under KV sharding a continuation's chunk ends on a page boundary; a
         chunk budget shorter than the step to the next boundary still runs
