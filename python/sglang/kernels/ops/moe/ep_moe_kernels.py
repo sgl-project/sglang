@@ -1138,9 +1138,15 @@ def _silu_and_mul_kernel(
     stride_output_2,
     masked_m_ptr,
     size_n,
+    swiglu_limit,
+    gemm1_alpha,
+    gemm1_beta,
+    gemm1_clamp_limit,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
-    GEMM1_CLAMP_LIMIT: tl.constexpr,
+    HAS_SWIGLU_LIMIT: tl.constexpr,
+    HAS_GEMM1_ALPHA: tl.constexpr,
+    HAS_GEMM1_CLAMP_LIMIT: tl.constexpr,
 ):
     expert_id = tl.program_id(2)
     token_id = tl.program_id(1)
@@ -1172,11 +1178,21 @@ def _silu_and_mul_kernel(
             mask=offs_in_d < size_n,
             other=0.0,
         ).to(tl.float32)
-        gate = gate / (1 + tl.exp(-gate))
-        if GEMM1_CLAMP_LIMIT is not None:
-            gate = tl.minimum(gate, GEMM1_CLAMP_LIMIT)
-            up = tl.clamp(up, -GEMM1_CLAMP_LIMIT, GEMM1_CLAMP_LIMIT)
-        gate_up = up * gate
+        if HAS_GEMM1_ALPHA:
+            if HAS_GEMM1_CLAMP_LIMIT:
+                gate = tl.minimum(gate, gemm1_clamp_limit)
+                up = tl.minimum(tl.maximum(up, -gemm1_clamp_limit), gemm1_clamp_limit)
+            gate_up = gate * tl.sigmoid(gemm1_alpha * gate) * (up + gemm1_beta)
+        elif HAS_SWIGLU_LIMIT:
+            gate = tl.minimum(gate, swiglu_limit)
+            up = tl.minimum(tl.maximum(up, -swiglu_limit), swiglu_limit)
+            gate_up = (gate * tl.sigmoid(gate)) * up
+        else:
+            gate = gate / (1 + tl.exp(-gate))
+            if HAS_GEMM1_CLAMP_LIMIT:
+                gate = tl.minimum(gate, gemm1_clamp_limit)
+                up = tl.minimum(tl.maximum(up, -gemm1_clamp_limit), gemm1_clamp_limit)
+            gate_up = up * gate
         # Compute SiLU in fp32 for better precision, then cast back to the
         # input dtype.
         gate_up = gate_up.to(input_ptr.dtype.element_ty)
@@ -1192,6 +1208,9 @@ def silu_and_mul_masked_fwd(
     output: torch.Tensor,
     masked_m: torch.Tensor,
     gemm1_clamp_limit: Optional[float] = None,
+    swiglu_limit: Optional[float] = None,
+    gemm1_alpha: Optional[float] = None,
+    gemm1_beta: float = 1.0,
 ):
     """
     input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
@@ -1227,6 +1246,16 @@ def silu_and_mul_masked_fwd(
         expert_num,
     )
 
+    has_gemm1_alpha = gemm1_alpha is not None
+    has_swiglu_limit = (not has_gemm1_alpha) and (swiglu_limit is not None)
+    effective_clamp_limit = (
+        gemm1_clamp_limit
+        if gemm1_clamp_limit is not None
+        else (swiglu_limit if has_gemm1_alpha else None)
+    )
+    has_gemm1_clamp_limit = effective_clamp_limit is not None
+    beta = 1.0 if gemm1_beta is None else float(gemm1_beta)
+
     _silu_and_mul_kernel[grid](
         input,
         *input.stride(),
@@ -1234,9 +1263,15 @@ def silu_and_mul_masked_fwd(
         *output.stride(),
         masked_m,
         size_n,
+        float(swiglu_limit) if has_swiglu_limit else 0.0,
+        float(gemm1_alpha) if has_gemm1_alpha else 0.0,
+        beta,
+        float(effective_clamp_limit) if has_gemm1_clamp_limit else 0.0,
         BLOCK_N=BLOCK_N,
         NUM_STAGE=NUM_STAGES,
-        GEMM1_CLAMP_LIMIT=gemm1_clamp_limit,
+        HAS_SWIGLU_LIMIT=has_swiglu_limit,
+        HAS_GEMM1_ALPHA=has_gemm1_alpha,
+        HAS_GEMM1_CLAMP_LIMIT=has_gemm1_clamp_limit,
         num_warps=num_warps,
     )
     return output

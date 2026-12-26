@@ -473,6 +473,75 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 raise ValueError("limit-only clamp does not support silu_mul_keep_fp32")
             if self.use_swizzle:
                 raise ValueError("swizzle is not supported with gemm1_clamp_limit")
+        if (
+            config.activation == "silu"
+            and config.gemm1_alpha is not None
+            and self.use_swizzle
+        ):
+            raise ValueError("swizzle is not supported with gemm1_alpha")
+
+    def _apply_contiguous_silu_family_activation(
+        self, gateup_output: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply contiguous gated SiLU-family activation on a [M, 2I] BF16 buffer."""
+        all_tokens, n = gateup_output.shape
+        if self.config.gemm1_alpha is not None:
+            from sglang.kernels.ops.activation.minimax_m3_swiglu import (
+                swiglu_oai_split,
+            )
+
+            beta = 1.0 if self.config.gemm1_beta is None else self.config.gemm1_beta
+            limit = (
+                self.config.gemm1_clamp_limit
+                if self.config.gemm1_clamp_limit is not None
+                else self.swiglu_limit
+            )
+            down_input = torch.empty(
+                (all_tokens, n // 2),
+                device=gateup_output.device,
+                dtype=torch.bfloat16,
+            )
+            swiglu_oai_split(
+                gateup_output.view(-1, n),
+                self.config.gemm1_alpha,
+                beta,
+                limit,
+                out=down_input,
+            )
+            return down_input
+
+        if self.config.gemm1_clamp_limit is not None and self.swiglu_limit is None:
+            down_input = torch.empty(
+                (all_tokens, n // 2),
+                device=gateup_output.device,
+                dtype=torch.bfloat16,
+            )
+            _silu_and_mul_clamp(
+                gateup_output.view(-1, n), down_input, self.config.gemm1_clamp_limit
+            )
+            return down_input
+
+        if not _is_musa:
+            down_input = torch.empty(
+                (all_tokens, n // 2),
+                device=gateup_output.device,
+                dtype=torch.bfloat16,
+            )
+            if self.swiglu_limit is not None:
+                # Fuse the SwiGLU limit with the activation. The quantizing
+                # sibling only supports a group size of 128.
+                silu_and_mul_clamp(
+                    gateup_output.view(-1, n), down_input, self.swiglu_limit
+                )
+            else:
+                _legacy_silu_and_mul(gateup_output.view(-1, n), down_input)
+            return down_input
+
+        if self.swiglu_limit is not None:
+            gateup_output = _apply_swiglu_limit(
+                gateup_output, swiglu_limit=self.swiglu_limit
+            )
+        return _silu_and_mul_musa(gateup_output.view(-1, n))
 
     def run(
         self,
@@ -590,6 +659,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             and _is_cuda
             and self.config.activation == "silu"
             and self.swiglu_limit == 10.0
+            and self.config.gemm1_alpha is None
+            and self.config.gemm1_clamp_limit is None
             and not self.config.silu_mul_keep_fp32
             and not self.use_swizzle
             and quant_info.w13_weight.dtype == torch.float8_e4m3fn
@@ -694,31 +765,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 del down_input
         elif (
             self.config.gemm1_alpha is None
-            and self.config.gemm1_clamp_limit is not None
-            and self.swiglu_limit is None
+            and not (
+                self.config.gemm1_clamp_limit is not None and self.swiglu_limit is None
+            )
+            and (self.use_swizzle or self.config.silu_mul_keep_fp32)
         ):
-            from sglang.kernels.ops.quantization.fp8_kernel import (
-                sglang_per_token_group_quant_fp8,
-            )
-
-            down_input = torch.empty(
-                (all_tokens, N // 2),
-                device=gateup_output.device,
-                dtype=torch.bfloat16,
-            )
-            _silu_and_mul_clamp(
-                gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
-            )
-            down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
-                down_input,
-                scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-            )
-            del gateup_output
-            del down_input
-        elif self.use_swizzle or self.config.silu_mul_keep_fp32:
             swiglu_limit_arg: Optional[float] = self.swiglu_limit
             use_contig_swizzle = self.use_swizzle and not running_state.get(
                 "deepep_v2_disable_contig_swizzle", False
@@ -756,6 +807,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 and all_tokens > 0
                 and gateup_output.dtype in (torch.bfloat16, torch.float16)
                 and self.swiglu_limit is None
+                and self.config.gemm1_alpha is None
+                and self.config.gemm1_clamp_limit is None
                 and scale_block_size == 128
                 and (
                     deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or N // 2 > scale_block_size
@@ -775,26 +828,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     sglang_per_token_group_quant_fp8,
                 )
 
-                if not _is_musa:
-                    down_input = torch.empty(
-                        (all_tokens, N // 2),
-                        device=gateup_output.device,
-                        dtype=torch.bfloat16,
-                    )
-                    if self.swiglu_limit is not None:
-                        # Fuse the SwiGLU limit with the activation. The quantizing
-                        # sibling only supports a group size of 128.
-                        silu_and_mul_clamp(
-                            gateup_output.view(-1, N), down_input, self.swiglu_limit
-                        )
-                    else:
-                        _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
-                else:
-                    if self.swiglu_limit is not None:
-                        gateup_output = _apply_swiglu_limit(
-                            gateup_output, swiglu_limit=self.swiglu_limit
-                        )
-                    down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
+                down_input = self._apply_contiguous_silu_family_activation(
+                    gateup_output
+                )
                 del gateup_output
 
                 down_input_fp8, down_input_scale = sglang_per_token_group_quant_fp8(
@@ -876,6 +912,12 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         N = quant_info.w13_weight.size(1)
         K = hidden_states_shape[1]
 
+        if all_tokens == 0:
+            dispose_tensor(hidden_states)
+            return torch.empty(
+                (0, K), device=hidden_states_device, dtype=torch.bfloat16
+            )
+
         w13_weight = quant_info.w13_weight
         w2_weight = quant_info.w2_weight
 
@@ -898,41 +940,22 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         # Act: (M, N) -> (M, N/2), or in place for non-gated experts.
         if not self.config.is_gated:
             down_input = relu2(gateup_output, gateup_output, fast_math=False)
-        elif (
-            not _is_musa
-            or self.config.activation == "situ"
-            or self.config.gemm1_clamp_limit is not None
-        ):
+        elif self.config.activation == "situ":
+            from sglang.kernels.ops.activation import situ_and_mul
+
             down_input = torch.empty(
-                (
-                    all_tokens,
-                    N // 2,
-                ),
+                (all_tokens, N // 2),
                 device=gateup_output.device,
                 dtype=torch.bfloat16,
             )
-            if self.config.activation == "situ":
-                from sglang.kernels.ops.activation import situ_and_mul
-
-                situ_and_mul(
-                    gateup_output,
-                    down_input,
-                    beta=self.config.gemm1_alpha,
-                    linear_beta=self.config.gemm1_clamp_limit,
-                )
-            elif (
-                self.config.activation == "silu"
-                and self.config.gemm1_alpha is None
-                and self.config.gemm1_clamp_limit is not None
-                and self.swiglu_limit is None
-            ):
-                _silu_and_mul_clamp(
-                    gateup_output.view(-1, N), down_input, self.config.gemm1_clamp_limit
-                )
-            else:
-                _legacy_silu_and_mul(gateup_output.view(-1, N), down_input)
+            situ_and_mul(
+                gateup_output,
+                down_input,
+                beta=self.config.gemm1_alpha,
+                linear_beta=self.config.gemm1_clamp_limit,
+            )
         else:
-            down_input = _silu_and_mul_musa(gateup_output.view(-1, N))
+            down_input = self._apply_contiguous_silu_family_activation(gateup_output)
         del gateup_output
 
         # GroupGemm-2: (M, N/2) (E, K, N/2) -> (M, K)
@@ -1224,15 +1247,28 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     expected_m=expected_m,
                 )
             else:
-                limit_only = (
-                    cfg.activation == "silu"
-                    and cfg.gemm1_alpha is None
-                    and self.swiglu_limit is None
-                )
-                clamp = cfg.gemm1_clamp_limit if limit_only else None
-                silu_and_mul_masked_fwd(
-                    gateup_output, down_input, masked_m, gemm1_clamp_limit=clamp
-                )
+                if cfg.gemm1_alpha is not None:
+                    silu_and_mul_masked_fwd(
+                        gateup_output,
+                        down_input,
+                        masked_m,
+                        gemm1_clamp_limit=cfg.gemm1_clamp_limit,
+                        swiglu_limit=self.swiglu_limit,
+                        gemm1_alpha=cfg.gemm1_alpha,
+                        gemm1_beta=1.0 if cfg.gemm1_beta is None else cfg.gemm1_beta,
+                    )
+                elif self.swiglu_limit is not None:
+                    silu_and_mul_masked_fwd(
+                        gateup_output,
+                        down_input,
+                        masked_m,
+                        swiglu_limit=self.swiglu_limit,
+                    )
+                else:
+                    clamp = cfg.gemm1_clamp_limit if cfg.activation == "silu" else None
+                    silu_and_mul_masked_fwd(
+                        gateup_output, down_input, masked_m, gemm1_clamp_limit=clamp
+                    )
         else:
             from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_fwd_
 
