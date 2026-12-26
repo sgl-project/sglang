@@ -282,6 +282,36 @@ class TestK2V3Detector(CustomTestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(json.loads(calls[0].parameters), {"city": "Tokyo"})
 
+    def test_group_tag_inside_argument_keeps_multi_call_group(self):
+        # A literal opener inside a non-last call's argument must not make
+        # the group scan skip the real canonical group.
+        wire = (
+            "<ifm|tool_calls>\n"
+            "<ifm|tool_call>get_weather"
+            "<ifm|arg_key>city</ifm|arg_key>"
+            "<ifm|arg_value>a group starts with <ifm|tool_calls> here</ifm|arg_value>"
+            "</ifm|tool_call>\n"
+            "<ifm|tool_call>get_weather"
+            "<ifm|arg_key>city</ifm|arg_key>"
+            "<ifm|arg_value>Osaka</ifm|arg_value>"
+            "</ifm|tool_call>\n"
+            "</ifm|tool_calls>"
+        )
+        expected = [
+            {"city": "a group starts with <ifm|tool_calls> here"},
+            {"city": "Osaka"},
+        ]
+        result = K2V3Detector().detect_and_parse(wire, self.tools)
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual([json.loads(c.parameters) for c in result.calls], expected)
+
+        detector = K2V3Detector()
+        calls = []
+        for char in wire:
+            calls.extend(detector.parse_streaming_increment(char, self.tools).calls)
+        calls.extend(detector.finish(self.tools).calls)
+        self.assertEqual([json.loads(c.parameters) for c in calls], expected)
+
     def test_malformed_canonical_group_still_surfaces_intact(self):
         # Skipping literal group mentions must not erode the atomic failure
         # of a real canonical group: its wire text stays intact.
