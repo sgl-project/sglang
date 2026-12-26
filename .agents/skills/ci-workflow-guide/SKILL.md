@@ -1,6 +1,6 @@
 ---
 name: ci-workflow-guide
-description: Guide to SGLang CI workflow orchestration -- tiers and their workflows, stage ordering, fail-fast, gating, partitioning, execution modes, adding a runner to a tier, and debugging CI failures. Use when modifying CI workflows, adding stages or runners, debugging CI pipeline issues, or understanding how tests are dispatched and gated across stages.
+description: SGLang CI orchestration (tiers, gating, partitioning, runners); use to edit or debug CI.
 ---
 
 # SGLang CI Workflow Orchestration Guide
@@ -97,7 +97,7 @@ From fine to coarse:
 - **Layer 3**: skipped when `SKIP_PR_TEST_HEALTH_CHECK` is set (scheduled, `run_all_tests`, `test_parallel_dispatch`).
 - **Layer 4**: `wait-for-base-*` jobs run only on `pull_request_target` events without `test_parallel_dispatch`.
 
-The control labels `bypass-fail-fast`, `parallel-stages`, `max-concurrency`, and `highest-priority` (all three) relax these limits for one PR; `.github/scripts/ci-labels.cjs` resolves them, and the [contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html#ci-control-labels) describes each.
+The control labels `bypass-fail-fast`, `parallel-stages`, `max-concurrency`, and `highest-priority` (all three) relax these limits for one PR; `.github/scripts/ci-labels.cjs` resolves them, and the [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#ci-control-labels) describes each.
 
 ### Stage gating (`wait-for-jobs` action)
 
@@ -203,7 +203,7 @@ A suite left with no tests makes its stage row fail (the partition lookup return
 
 ## Slash Commands
 
-Handled by `scripts/ci/utils/slash_command_handler.py` via `.github/workflows/slash-command-handler.yml`. The commands, their permissions, and their limits are in the [contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests). Tests in the extra, nightly, and weekly tiers do not run on a normal PR; to cover what a change touches, run them with `/rerun-test` ([rerun-test](../rerun-test/SKILL.md)).
+Handled by `scripts/ci/utils/slash_command_handler.py` via `.github/workflows/slash-command-handler.yml`. The commands, their permissions, and their limits are in the [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#how-to-trigger-ci-tests). Tests in the extra, nightly, and weekly tiers do not run on a normal PR; to cover what a change touches, run them with `/rerun-test` ([rerun-test](../rerun-test/SKILL.md)).
 
 ### Opt-in CI tiers
 

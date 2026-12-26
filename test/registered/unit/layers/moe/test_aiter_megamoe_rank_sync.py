@@ -10,9 +10,9 @@ from sglang.srt.layers.moe.mega_moe_flydsl import _row_bound_kwargs
 from sglang.srt.layers.moe.topk import TopKConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.runtime_context import get_context, get_flags
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_amd_ci(est_time=11, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class _TakesMaxTokens:

@@ -92,6 +92,10 @@ env:
   SGLANG_USE_MODELSCOPE: true
   SGLANG_IS_IN_CI: true
   HF_ENDPOINT: https://hf-mirror.com
+  # Some runners mount /root/.cache/huggingface read-only, so transformers cannot
+  # write the trust-remote-code dynamic modules there and the server fails to start.
+  HF_MODULES_CACHE: /tmp/hf_modules
+  HF_DATASETS_CACHE: /tmp/hf_datasets
   TORCH_EXTENSIONS_DIR: /tmp/torch_extensions
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   STREAMS_PER_DEVICE: 32
