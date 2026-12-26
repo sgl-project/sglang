@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 
 LOG2E = 1.4426950408889634
@@ -314,19 +315,35 @@ def _rel_verify_split(
     CAUSAL: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    T2: tl.constexpr = False,
+    S_BASE: tl.constexpr = 32,
+    TARGET: tl.constexpr = 8192,
+    SKEW: tl.constexpr = False,
+    LSTAGES: tl.constexpr = 0,
+    LMIN: tl.constexpr = 64,
 ):
     """One split of the prefix keys (split 0 also takes the extend's own keys) for all
     query heads of one KV head: rows are (head, query) pairs, row = g * LP + i."""
     b = tl.program_id(0)
     kvh = tl.program_id(1)
     split = tl.program_id(2)
-    q_start = tl.load(qo_indptr + b).to(tl.int32)
-    ext_len = tl.load(qo_indptr + b + 1).to(tl.int32) - q_start
+    if SKEW:
+        # In batch-fastest launch order, an even batch strides by an even number
+        # of XCDs across splits (by zero for multiples of eight). Rotating the
+        # request index changes that to an odd stride and spreads the splits.
+        b = (b + split) % tl.num_programs(0)
     kv_start = tl.load(kv_indptr + b).to(tl.int32)
     prefix = tl.load(kv_indptr + b + 1).to(tl.int32) - kv_start
-    chunk = tl.maximum(
-        tl.cdiv(tl.cdiv(prefix, SPLITS), MIN_CHUNK) * MIN_CHUNK, MIN_CHUNK
-    )
+    if T2:
+        _, chunk = _t2_geometry(prefix, SPLITS, S_BASE, TARGET, MIN_CHUNK)
+        if (split > 0) & (split * chunk >= prefix):
+            return  # no key in this split: nothing written, the combine does not read it
+    else:
+        chunk = tl.maximum(
+            tl.cdiv(tl.cdiv(prefix, SPLITS), MIN_CHUNK) * MIN_CHUNK, MIN_CHUNK
+        )
+    q_start = tl.load(qo_indptr + b).to(tl.int32)
+    ext_len = tl.load(qo_indptr + b + 1).to(tl.int32) - q_start
     s0 = split * chunk
     s1 = tl.minimum(s0 + chunk, prefix)
 
@@ -352,13 +369,34 @@ def _rel_verify_split(
     if WINDOW < 0:
         far_end = tl.maximum(prefix - EXTENT + 1, 0) // BN * BN
         far_end = tl.minimum(far_end, prefix // BN * BN)
-    for start_n in range(s0, tl.minimum(s1, far_end), BN):
-        qk, v = _prefix_tile(
-            q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
-            stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
-            tl.full((BN,), True, tl.int1), PAGE, BN,
-        )  # fmt: skip
-        acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
+    far_hi = tl.minimum(s1, far_end)
+    if LSTAGES > 0:
+        # Programs with at least LMIN far tiles stream them with a deeper load
+        # pipeline; shorter ones keep the default loop.
+        if far_hi - s0 >= LMIN * BN:
+            for start_n in tl.range(s0, far_hi, BN, num_stages=LSTAGES):
+                qk, v = _prefix_tile(
+                    q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
+                    stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
+                    tl.full((BN,), True, tl.int1), PAGE, BN,
+                )  # fmt: skip
+                acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
+        else:
+            for start_n in range(s0, far_hi, BN):
+                qk, v = _prefix_tile(
+                    q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
+                    stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
+                    tl.full((BN,), True, tl.int1), PAGE, BN,
+                )  # fmt: skip
+                acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
+    else:
+        for start_n in range(s0, far_hi, BN):
+            qk, v = _prefix_tile(
+                q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
+                stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
+                tl.full((BN,), True, tl.int1), PAGE, BN,
+            )  # fmt: skip
+            acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
 
     near_start = tl.maximum(s0, far_end)
     if WINDOW >= 0:
@@ -422,7 +460,15 @@ def _rel_verify_split(
                 tl.where(mask, qk, float("-inf")), v, acc, m_i, l_i
             )
 
-    base = ((b * tl.num_programs(1) + kvh) * SPLITS + split).to(tl.int64) * BM
+    if T2:
+        base = (
+            _t2_part(
+                b, kvh, split, tl.num_programs(0), tl.num_programs(1), SPLITS, S_BASE
+            )
+            * BM
+        )
+    else:
+        base = ((b * tl.num_programs(1) + kvh) * SPLITS + split).to(tl.int64) * BM
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     tl.store(Mid_O + (base + r)[:, None] * D + d[None, :], acc / l_safe[:, None])
     tl.store(
@@ -452,6 +498,12 @@ def _rel_verify_combine(
     stride_st=0,
     stride_yt=0,
     GATE_SINK: tl.constexpr = False,
+    kv_indptr=None,
+    T2: tl.constexpr = False,
+    S_BASE: tl.constexpr = 32,
+    TARGET: tl.constexpr = 8192,
+    MIN_CHUNK: tl.constexpr = 64,
+    CB: tl.constexpr = 32,
 ):
     b = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -465,15 +517,50 @@ def _rel_verify_combine(
     s = tl.arange(0, SPLITS)
     d = tl.arange(0, D)
     base = ((b * tl.num_programs(1) + kvh) * SPLITS + s).to(tl.int64) * BM + r
-    lse = tl.load(Mid_L + base)
-    m = tl.max(lse, 0)
-    w = tl.exp2(lse - m)
-    o = tl.sum(
-        tl.load(Mid_O + base[:, None] * D + d[None, :]) * w[:, None], 0
-    ) / tl.sum(w, 0)
+    if T2:
+        # Load the first tile before reading the KV length and then mask inactive
+        # splits. Long requests reduce additional tiles.
+        sc = tl.arange(0, CB)
+        nb = tl.num_programs(0)
+        nkv = tl.num_programs(1)
+        rows0 = _t2_part(b, kvh, sc, nb, nkv, SPLITS, S_BASE) * BM + r
+        lse0 = tl.load(Mid_L + rows0)
+        part0 = tl.load(Mid_O + rows0[:, None] * D + d[None, :])
+        prefix = (tl.load(kv_indptr + b + 1) - tl.load(kv_indptr + b)).to(tl.int32)
+        nsplit, chunk = _t2_geometry(prefix, SPLITS, S_BASE, TARGET, MIN_CHUNK)
+        lv0 = (sc == 0) | (sc * chunk < prefix)
+        lse0 = tl.where(lv0, lse0, float("-inf"))
+        part0 = tl.where(lv0[:, None], part0, 0.0)
+        m = tl.max(lse0, 0)
+        for t0 in range(CB, nsplit, CB):
+            lv = (t0 + sc) * chunk < prefix
+            rows = _t2_part(b, kvh, t0 + sc, nb, nkv, SPLITS, S_BASE) * BM + r
+            tile_lse = tl.load(Mid_L + rows, lv, other=float("-inf"))
+            m = tl.maximum(m, tl.max(tile_lse, 0))
+        w0 = tl.exp2(lse0 - m)
+        o = tl.sum(part0 * w0[:, None], 0)
+        wsum = tl.sum(w0, 0)
+        for t0 in range(CB, nsplit, CB):
+            lv = (t0 + sc) * chunk < prefix
+            rows = _t2_part(b, kvh, t0 + sc, nb, nkv, SPLITS, S_BASE) * BM + r
+            w = tl.exp2(tl.load(Mid_L + rows, lv, other=float("-inf")) - m)
+            part = tl.load(
+                Mid_O + rows[:, None] * D + d[None, :], lv[:, None], other=0.0
+            )
+            o += tl.sum(part * w[:, None], 0)
+            wsum += tl.sum(w, 0)
+        o = o / wsum
+    else:
+        lse = tl.load(Mid_L + base)
+        m = tl.max(lse, 0)
+        w = tl.exp2(lse - m)
+        wsum = tl.sum(w, 0)
+        o = tl.sum(
+            tl.load(Mid_O + base[:, None] * D + d[None, :]) * w[:, None], 0
+        ) / tl.sum(w, 0)
     row = (q_start + i).to(tl.int64)
     h = kvh * GROUP + g
-    lse_out = (m + tl.log2(tl.sum(w, 0))) / LOG2E_C
+    lse_out = (m + tl.log2(wsum)) / LOG2E_C
     tl.store(O + row * stride_ot + h * stride_oh + d, o.to(O.dtype.element_ty))
     tl.store(LSE + row * stride_lt + h, lse_out)
     if GATE_SINK:
@@ -488,6 +575,68 @@ def _rel_verify_combine(
 
 
 VERIFY_MIN_CHUNK = 64
+
+
+@triton.jit
+def _t2_geometry(
+    prefix,
+    SPLITS: tl.constexpr,
+    S_BASE: tl.constexpr,
+    TARGET: tl.constexpr,
+    MIN_CHUNK: tl.constexpr,
+):
+    """Double the split count at successive prefix-length thresholds.
+
+    The split counts are powers of two, so the chunk size uses a shift.
+    Requests below the first threshold keep their original partition.
+    """
+    nsplit = S_BASE
+    shift = S_BASE.bit_length() - 1
+    for k in tl.static_range(8):
+        if (S_BASE << (k + 1)) <= SPLITS:
+            big = prefix > (S_BASE << k) * TARGET
+            nsplit = tl.where(big, nsplit * 2, nsplit)
+            shift = tl.where(big, shift + 1, shift)
+    per = (prefix + nsplit - 1) >> shift
+    chunk = tl.maximum((per + MIN_CHUNK - 1) // MIN_CHUNK * MIN_CHUNK, MIN_CHUNK)
+    return nsplit, chunk
+
+
+@triton.jit
+def _t2_part(b, kvh, split, nb, nkv, SPLITS: tl.constexpr, S_BASE: tl.constexpr):
+    """Index a split partial in one of two request-major blocks.
+
+    The first block holds the original split count for every request.
+    The second block holds extra splits used by long requests.
+    """
+    req = (b * nkv + kvh).to(tl.int64)
+    lo = req * S_BASE + split
+    hi = (nb * nkv).to(tl.int64) * S_BASE + req * (SPLITS - S_BASE) + (split - S_BASE)
+    return tl.where(split < S_BASE, lo, hi)
+
+
+# Long-KV verify split geometry (_t2_geometry): a request takes the base split count up
+# to base * VERIFY_LONG_KV_SPLIT_KEYS keys and doubles it at each further multiple, up
+# to VERIFY_LONG_KV_MAX_SPLITS. VERIFY_LONG_KV_SPLIT_KEYS is the kernels' TARGET.
+VERIFY_LONG_KV_SPLIT_KEYS = 8192
+VERIFY_LONG_KV_MAX_SPLITS = 128
+
+
+def long_kv_verify_splits(context_len, base_splits):
+    """Splits per request that the long-KV verify launches for prefixes of up to
+    context_len keys: base_splits, doubled while a split would hold more than
+    VERIFY_LONG_KV_SPLIT_KEYS keys, up to VERIFY_LONG_KV_MAX_SPLITS. The grid and the
+    partial buffers are sized by it, so a shorter context needs less workspace; None
+    (unknown) takes the most. A longer prefix is still reduced in full: its splits
+    just hold more keys."""
+    splits = base_splits
+    while splits < VERIFY_LONG_KV_MAX_SPLITS and (
+        context_len is None or splits * VERIFY_LONG_KV_SPLIT_KEYS < context_len
+    ):
+        splits *= 2
+    return splits
+
+
 # Extends up to this many tokens per request take rel_verify_attention.
 REL_VERIFY_MAX_EXTEND = 16
 
@@ -526,14 +675,35 @@ def rel_verify_attention(
     page_size=1,
     causal=True,
     gate_sink=None,
+    context_len=None,
 ):
     """rel_extend_attention for short extends (MTP verify): split-KV over the prefix,
     all query heads of a KV head in one tile. Same arguments and results. The grid is
     fixed by the batch and max_extend_len (graph-safe); splits beyond a request's
-    prefix (MIN_CHUNK keys each at least) exit after writing an empty partial.
+    prefix (MIN_CHUNK keys each at least) contribute an empty partial.
     causal=False makes the extend's own keys bidirectional (MTP draft blocks).
     gate_sink=(gate, sinks, y) also writes gate_sink(o, gate, lse, sinks) into y
-    (tokens, heads * d), bitwise, from the same reduction."""
+    (tokens, heads * d), bitwise, from the same reduction.
+    context_len is the most keys a prefix can hold (the server's context length): with
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV it bounds the splits, and so the partial
+    buffers, of the global layers; None takes the kernels' most."""
+    if causal and is_gfx95_supported():
+        if window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1.get():
+            from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
+                _k1_rel_verify_attention as small_batch_attention,
+            )
+        elif window >= 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LOCAL_LA.get():
+            from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
+                _la_rel_verify_attention as small_batch_attention,
+            )
+        else:
+            small_batch_attention = None
+        if small_batch_attention is not None:
+            return small_batch_attention(
+                q, k_ext, v_ext, k_buf, v_buf, rel_bias, o, lse, qo_indptr,
+                kv_indptr, kv_indices, max_extend_len, sm_scale,
+                window=window, page_size=page_size, causal=causal, gate_sink=gate_sink,
+            )  # fmt: skip
     tokens, heads, d = q.shape
     kv_heads = k_ext.shape[1]
     group = heads // kv_heads
@@ -543,6 +713,21 @@ def rel_verify_attention(
     splits, block_n, split_kw, combine_kw = _verify_launch(
         window, batch, kv_heads, is_gfx95_supported()
     )
+    t2_kw, t2_combine_kw = {}, {}
+    # The long-KV split runs on gfx950's tuned launch, the one with split kernel options.
+    if split_kw and window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.get():
+        # Each request picks its split count from the live KV length within
+        # this fixed graph grid, sized for the longest prefix the server admits.
+        base_splits = splits
+        splits = long_kv_verify_splits(context_len, base_splits)
+        t2_kw = dict(T2=True, S_BASE=base_splits, SKEW=batch % 2 == 0)
+        lstages = envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.get()
+        if lstages > 0:
+            t2_kw.update(
+                LSTAGES=lstages,
+                LMIN=envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN.get(),
+            )
+        t2_combine_kw = dict(kv_indptr=kv_indptr, T2=True, S_BASE=base_splits)
     kb = k_buf.view(-1, page_size, kv_heads, d)
     vb = v_buf.view(-1, page_size, kv_heads, d)
     mid_o = torch.empty(
@@ -561,7 +746,7 @@ def rel_verify_attention(
         rel_bias.stride(0), rel_bias.stride(1),
         group, lp, d, page_size, rel_bias.shape[-1], window,
         splits, VERIFY_MIN_CHUNK, causal, bm, block_n,
-        num_warps=4, **split_kw,
+        num_warps=4, **split_kw, **t2_kw,
     )  # fmt: skip
     epilogue = {}
     if gate_sink is not None:
@@ -574,6 +759,6 @@ def rel_verify_attention(
     _rel_verify_combine[(batch, kv_heads, group * lp)](
         mid_o, mid_l, o, lse, qo_indptr,
         o.stride(0), o.stride(1), lse.stride(0),
-        group, lp, d, splits, bm, **epilogue, **combine_kw,
+        group, lp, d, splits, bm, **epilogue, **t2_combine_kw, **combine_kw,
     )  # fmt: skip
     return o, lse

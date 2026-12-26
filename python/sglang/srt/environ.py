@@ -2542,6 +2542,17 @@ class Envs:
     # decode kernel, all draft tokens of a sequence in one launch; changes the
     # softmax reduction order.
     SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL = EnvBool(False)
+    # Use length-dependent splits for global verify attention on gfx950; the split
+    # buffers are sized by the context length.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV = EnvBool(False)
+    # Pipeline depth for long split programs of the above (0 = off), and the
+    # minimum far-key tiles a program needs to use it.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES = EnvInt(0)
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN = EnvInt(64)
+    # Separate split-KV kernels for gfx950 target-verify attention, global layers
+    # (K1) and sliding-window layers (LA); change the softmax reduction order.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1 = EnvBool(False)
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LOCAL_LA = EnvBool(False)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)

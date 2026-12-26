@@ -78,6 +78,9 @@ def stores_kv_as_given(backend, k: torch.Tensor) -> bool:
 def init_inkling2_state(backend, model_runner, max_bs) -> None:
     """The ROCm state of TritonAttnBackend.__init__ for Inkling2 and DSpark drafts."""
     backend.anchor_max_bs = max_bs
+    # No prefix is longer than the context length (a DSpark draft's equals its target's):
+    # the long-KV verify split sizes its partial buffers by it, fixed before graph capture.
+    backend.rel_verify_context_len = model_runner.model_config.context_len
     # (indptr, indices) buffers of block-anchored windows, sized on first use, and
     # (forward_batch, forward_metadata, width, (indptr, indices)) of the last fill.
     backend.anchor_window_buffers = None
@@ -375,7 +378,10 @@ def forward_rel_extend(
             gated = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
             epilogue = (gate_sink[0], gate_sink[1], gated)
         attention = functools.partial(
-            rel_verify_attention, causal=causal, gate_sink=epilogue
+            rel_verify_attention,
+            causal=causal,
+            gate_sink=epilogue,
+            context_len=backend.rel_verify_context_len,
         )
     else:
         assert causal, "rel_extend_attention is causal"
