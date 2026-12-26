@@ -38,6 +38,7 @@ class _StubReq:
         self.num_matched_prefix_tokens = 0
         self.swa_branching_seqlen = None
         self.bidir_prefix_len = -1
+        self.skip_radix_cache_insert = False
         self.kv = SimpleNamespace(cache_protected_len=None)
 
     def _compute_max_prefix_len(self, input_len):
@@ -191,6 +192,66 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
         self.assertTrue(pipeline.prepare_staged_prefetch(staged_req))
         self.assertEqual(resolved, [staged_req])
         self.assertIsNone(staged_req.staged_prefetch_plan)
+
+    @staticmethod
+    def _bidir_tree(insert_state: bool = True) -> RadixCache:
+        tree = RadixCache.create_simulated()
+        if insert_state:
+            state_req = _StubReq(list(range(10, 18)))
+            state_req.bidir_prefix_len = 8
+            tree.insert(
+                InsertParams(
+                    key=RadixKey.from_req(state_req, array("q", range(10, 18)))
+                )
+            )
+        return tree
+
+    def test_question_on_cached_state_is_not_inserted(self):
+        tree = self._bidir_tree()
+        req = _StubReq(list(range(10, 18)) + [99, 100])
+        req.bidir_prefix_len = 8
+
+        match_kv_cache(req, tree)
+
+        self.assertTrue(req.skip_radix_cache_insert)
+
+    def test_uncached_question_is_still_inserted(self):
+        tree = self._bidir_tree()
+        req = _StubReq(list(range(20, 28)) + [99, 100])
+        req.bidir_prefix_len = 8
+
+        match_kv_cache(req, tree)
+
+        self.assertFalse(req.skip_radix_cache_insert)
+
+    def test_state_only_request_is_still_inserted(self):
+        tree = self._bidir_tree()
+        req = _StubReq(list(range(10, 18)))
+        req.bidir_prefix_len = 8
+
+        match_kv_cache(req, tree)
+
+        self.assertFalse(req.skip_radix_cache_insert)
+
+    def test_rematch_after_eviction_restores_insert_unless_externally_set(self):
+        tree = self._bidir_tree()
+        req = _StubReq(list(range(10, 18)) + [99, 100])
+        req.bidir_prefix_len = 8
+
+        match_kv_cache(req, tree)
+        self.assertTrue(req.skip_radix_cache_insert)
+
+        # Simulate state eviction between probe and admission: matching an empty tree
+        # clears the bidir-set flag so this request will cache the state on finish.
+        match_kv_cache(req, self._bidir_tree(insert_state=False))
+        self.assertFalse(req.skip_radix_cache_insert)
+
+        # An externally set skip_radix_cache_insert must stay True on miss.
+        ext_req = _StubReq(list(range(20, 28)) + [99, 100])
+        ext_req.bidir_prefix_len = 8
+        ext_req.skip_radix_cache_insert = True
+        match_kv_cache(ext_req, tree)
+        self.assertTrue(ext_req.skip_radix_cache_insert)
 
 
 if __name__ == "__main__":
