@@ -30,6 +30,28 @@ class DllmConfig:
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
 
+    def default_running_requests(
+        self,
+        *,
+        token_capacity: int,
+        context_len: int,
+        vocab_size: int,
+        workspace_bytes: int,
+        max_prefill_tokens: int,
+    ) -> int:
+        """Budget a full context and a denoising block per active request."""
+        # Reserve half the non-static memory for graphs and other activations.
+        # The other half covers FP32 logits and a vocabulary-sized softmax.
+        bytes_per_block = self.block_size * vocab_size * 2 * 4
+        return max(
+            1,
+            min(
+                token_capacity // context_len,
+                workspace_bytes // 2 // bytes_per_block,
+                max_prefill_tokens // self.block_size,
+            ),
+        )
+
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
 
@@ -38,6 +60,8 @@ class DllmConfig:
     @staticmethod
     def from_server_args(
         server_args: ServerArgs,
+        *,
+        default_max_running_requests: int = 1,
     ):
 
         cfg = resolving_view(server_args)
@@ -155,7 +179,9 @@ class DllmConfig:
                 )
 
         max_running_requests = (
-            1 if cfg.max_running_requests is None else cfg.max_running_requests
+            default_max_running_requests
+            if cfg.max_running_requests is None
+            else cfg.max_running_requests
         )
 
         algorithm_config = {}
