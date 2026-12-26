@@ -143,124 +143,77 @@ class TestXPUGraphMetadata(CustomTestCase):
     def test_full_prefill_swa_page_table_with_multi_token_page_size_and_boundary_masking(
         self,
     ):
-        """Verify that with page_size > 1 and variable request lengths:
-        1. SWA page table indexes raw token slot IDs first before integer division.
-        2. Boundary / inactive token slots (e.g. -1 or unallocated slots when
-           seq_len < max_context_len) are safely masked before calling
-           translate_loc_from_full_to_swa, preventing UB or out-of-bounds indexing.
-        3. Inactive page table slots are cleanly zeroed out.
-        """
-        page_size = 16
-        max_context_len = 64
+        """Map live token slots before division and clear padding on every replay."""
+        if not torch.xpu.is_available():
+            self.skipTest("requires an XPU")
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.attention_chunk_size = None
         backend.use_sliding_window_kv_pool = True
-        backend.page_size = page_size
-        backend.max_kv_len = max_context_len
-        backend.max_num_pages = -(-max_context_len // page_size)
+        backend.page_size = 16
+        backend.max_kv_len = 64
+        backend.max_num_pages = 4
 
-        # Pool setup: 2 requests, stride indices at 0, 16, 32, 48.
-        # Req 0 has length 32 (needs 2 pages: pos 0 and 16).
-        # Req 1 has length 10 (needs 1 page: pos 0). Pos 16 has -1 (unallocated / dirty).
-        req_to_token = torch.full((2, max_context_len), -1, dtype=torch.int32)
-        req_to_token[0, 0] = 64  # Page 4
-        req_to_token[0, 16] = 80  # Page 5
-        req_to_token[1, 0] = 32  # Page 2
-        # req_to_token[1, 16] remains -1 (dirty/unallocated)
-        backend.req_to_token = req_to_token
-
-        received_translation_inputs = []
-
-        def mock_translate(token_slots):
-            # Assert no -1 or negative slot IDs are passed to translation!
-            self.assertTrue(
-                torch.all(token_slots >= 0), f"Negative slot found: {token_slots}"
-            )
-            received_translation_inputs.append(token_slots.clone())
-            return token_slots + 1000
-
+        # Unallocated page starts must never index the SWA mapping. Even slot
+        # zero maps to a nonzero page, so masking only before lookup is wrong.
+        slots = torch.full((2, 64), -1, dtype=torch.int32)
+        slots[0, 0] = 64
+        slots[0, 16] = 80
+        slots[1, 0] = 32
+        backend.req_to_token = slots.to("xpu")
+        mapping = torch.arange(96, device="xpu", dtype=torch.int64) + 1000
         backend.token_to_kv_pool = SimpleNamespace(
-            translate_loc_from_full_to_swa=mock_translate
+            full_to_swa_index_mapping=mapping,
+            translate_loc_from_full_to_swa=lambda indices: mapping[indices],
         )
 
-        forward_batch = SimpleNamespace(
-            batch_size=2,
-            seq_lens=torch.tensor([32, 10], dtype=torch.int32),
-            extend_seq_lens=torch.tensor([32, 10], dtype=torch.int32),
-            seq_lens_cpu=torch.tensor([32, 10], dtype=torch.int32),
-            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
-            out_cache_loc=torch.arange(4, dtype=torch.int64),
-            positions=torch.arange(4, dtype=torch.int64),
-        )
-
-        backend._init_full_cg_prefill_metadata(forward_batch, in_capture=True)
-
-        # Check translation input: unallocated slot (req 1, page 1) was masked to 0
-        token_slots_input = received_translation_inputs[0]
-        expected_slots = torch.tensor([[64, 80], [32, 0]], dtype=torch.int32)
-        self.assertTrue(torch.equal(token_slots_input, expected_slots))
-
-        # Check full page_table: req 1 page 1 is zeroed
-        expected_full_pages = torch.tensor([[4, 5], [2, 0]], dtype=torch.int32)
-        self.assertTrue(
-            torch.equal(
-                backend.full_cg_prefill_metadata.page_table[:, :2],
-                expected_full_pages,
+        def make_batch(lengths, extend, out):
+            return SimpleNamespace(
+                batch_size=2,
+                seq_lens=torch.tensor(lengths, dtype=torch.int32, device="xpu"),
+                extend_seq_lens=torch.tensor(extend, dtype=torch.int32, device="xpu"),
+                seq_lens_cpu=torch.tensor(lengths, dtype=torch.int32),
+                req_pool_indices=torch.tensor([0, 1], device="xpu"),
+                out_cache_loc=torch.tensor(out, dtype=torch.int64, device="xpu"),
+                positions=torch.arange(len(out), device="xpu"),
             )
-        )
 
-        # Check SWA page_table: (expected_slots + 1000) // page_size with masked entry zeroed
-        # req 0: 1064 // 16 = 66, 1080 // 16 = 67
-        # req 1: 1032 // 16 = 64, page 1 masked to 0
-        expected_swa_pages = torch.tensor([[66, 67], [64, 0]], dtype=torch.int32)
-        self.assertTrue(
-            torch.equal(
-                backend.full_cg_prefill_metadata.swa_page_table[:, :2],
-                expected_swa_pages,
-            )
-        )
-        # During capture, swa_out_cache_loc is zeroed and max_seq_len_k is baked to max_context_len
+        capture = make_batch([17, 10], [2, 2], [64, 80, 32, 33])
+        backend._init_full_cg_prefill_metadata(capture, in_capture=True)
+        m = backend.forward_metadata
+        self.assertEqual(m.max_seq_len_k, 64)
+        self.assertEqual(m.page_table.tolist(), [[4, 5, 0, 0], [2, 0, 0, 0]])
+        self.assertEqual(m.swa_page_table.tolist(), [[66, 67, 0, 0], [64, 0, 0, 0]])
+        self.assertEqual(m.swa_out_cache_loc.tolist(), [0, 0, 0, 0])
+        page_ptr = m.page_table.data_ptr()
+        swa_ptr = m.swa_page_table.data_ptr()
+
+        # A prefix hit shortens Q, the second row becomes padding, and the
+        # former second page of the first row lies past the new batch maximum.
+        replay = make_batch([16, 0], [2, 0], [78, 79])
+        backend._init_full_cg_prefill_metadata(replay, in_capture=False)
+        m = backend.forward_metadata
+        self.assertEqual(m.page_table.data_ptr(), page_ptr)
+        self.assertEqual(m.swa_page_table.data_ptr(), swa_ptr)
+        self.assertEqual(m.max_seq_len_k, 16)
+        self.assertEqual(m.cache_seqlens_int32.tolist(), [16, 0])
+        self.assertEqual(m.cu_seqlens_k.tolist(), [0, 16, 16])
+        self.assertEqual(m.cu_seqlens_q.tolist(), [0, 2, 2])
+        self.assertEqual(m.page_table.tolist(), [[4, 0, 0, 0], [0, 0, 0, 0]])
+        self.assertEqual(m.swa_page_table.tolist(), [[66, 0, 0, 0], [0, 0, 0, 0]])
+        self.assertEqual(m.swa_out_cache_loc.tolist(), [1078, 1079])
         self.assertEqual(
-            backend.full_cg_prefill_metadata.max_seq_len_k, max_context_len
-        )
-        self.assertTrue(
-            torch.equal(
-                backend.full_cg_prefill_metadata.swa_out_cache_loc,
-                torch.zeros(4, dtype=torch.int64),
-            )
+            backend.full_cg_prefill_swa_out_cache_loc.tolist(), [1078, 1079, 0, 0]
         )
 
-        # Replay (in_capture=False) with prefix hit (seq_lens != extend_seq_lens) and shorter out_cache_loc:
-        # verifies separate cu_seqlens_q/k buffers, dynamic max_seq_len_k update, and swa_out_cache_loc translation + tail zeroing
-        replay_batch = SimpleNamespace(
-            batch_size=2,
-            seq_lens=torch.tensor([32, 0], dtype=torch.int32),
-            extend_seq_lens=torch.tensor([16, 0], dtype=torch.int32),
-            seq_lens_cpu=torch.tensor([32, 0], dtype=torch.int32),
-            req_pool_indices=torch.tensor([0, 0], dtype=torch.int64),
-            out_cache_loc=torch.tensor([10, 20], dtype=torch.int64),
-            positions=torch.arange(2, dtype=torch.int64),
-        )
-        backend._init_full_cg_prefill_metadata(replay_batch, in_capture=False)
-        m = backend.full_cg_prefill_metadata
-        self.assertEqual(m.max_seq_len_k, 32)
-        self.assertTrue(
-            torch.equal(m.cu_seqlens_k, torch.tensor([0, 32, 32], dtype=torch.int32))
-        )
-        self.assertTrue(
-            torch.equal(m.cu_seqlens_q, torch.tensor([0, 16, 16], dtype=torch.int32))
-        )
-        self.assertTrue(
-            torch.equal(
-                m.swa_out_cache_loc, torch.tensor([1010, 1020], dtype=torch.int64)
-            )
-        )
-        self.assertTrue(
-            torch.equal(
-                backend.full_cg_prefill_swa_out_cache_loc[2:],
-                torch.zeros(2, dtype=torch.int64),
-            )
-        )
+        # The all-padding case has no live pages, but must overwrite the
+        # captured tables and prefix sums from the previous replay.
+        empty = make_batch([0, 0], [0, 0], [])
+        backend._init_full_cg_prefill_metadata(empty, in_capture=False)
+        self.assertEqual(m.max_seq_len_k, 0)
+        self.assertEqual(m.cu_seqlens_k.tolist(), [0, 0, 0])
+        self.assertEqual(m.cu_seqlens_q.tolist(), [0, 0, 0])
+        self.assertEqual(m.page_table.count_nonzero().item(), 0)
+        self.assertEqual(m.swa_page_table.count_nonzero().item(), 0)
 
     def test_forward_extend_hybrid_swa_and_irope_rejection(self):
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
@@ -386,7 +339,8 @@ class TestXPUGraphMetadata(CustomTestCase):
                 ):
                     PrefillCudaGraphRunner(_FakeModelRunner())
 
-    def test_full_prefill_context_aware_max_context_override(self):
+    @patch.object(XPUAttentionBackend, "_set_graph_page_metadata")
+    def test_full_prefill_context_aware_max_context_override(self, set_pages):
         """Verify that max_seq_len_override sizes the capture page table and bounds max_seq_len_k."""
         page_size = 16
         configured_max_context = 1024
@@ -417,9 +371,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         m = backend.full_cg_prefill_metadata
         expected_pages = (override_max_context + page_size - 1) // page_size
         self.assertEqual(m.page_table.shape[1], expected_pages)
-        self.assertEqual(
-            backend.full_cg_prefill_strided_indices.numel(), expected_pages
-        )
+        self.assertTrue(set_pages.call_args.kwargs["zero_tail"])
         self.assertEqual(m.max_seq_len_k, override_max_context)
 
         backend.dcp_size = 1
@@ -897,7 +849,8 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertIs(type(captured["max_seqlen_k"]), int)
         self.assertEqual(captured["max_seqlen_k"], 0)
 
-    def test_full_prefill_metadata_rejects_mismatched_capture_override(self):
+    @patch.object(XPUAttentionBackend, "_set_graph_page_metadata")
+    def test_full_prefill_metadata_rejects_mismatched_capture_override(self, set_pages):
         page_size = 16
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.attention_chunk_size = None
@@ -940,6 +893,7 @@ class TestXPUGraphMetadata(CustomTestCase):
             backend._init_full_cg_prefill_metadata(
                 make_batch(64, seq_len=80), in_capture=False
             )
+        set_pages.assert_called_once()
 
     def test_nested_output_copy_is_atomic_on_shape_mismatch(self):
         output_buffer = (torch.zeros(2, 3), torch.zeros(2, 4))
@@ -1360,7 +1314,8 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
 
-    def test_full_prefill_metadata_clears_bidirectional_block_ids(self):
+    @patch("sglang.srt.layers.attention.xpu_backend.normal_decode_set_metadata")
+    def test_full_prefill_metadata_clears_bidirectional_block_ids(self, set_metadata):
         backend = _make_xpu_attention_backend()
         backend.attention_chunk_size = None
         backend.page_size = 64
@@ -1381,6 +1336,8 @@ class TestXPUGraphMetadata(CustomTestCase):
             positions=torch.zeros((32,), dtype=torch.int64),
         )
         backend._init_full_cg_prefill_metadata(forward_batch, in_capture=True)
+        set_metadata.assert_called_once()
+        self.assertTrue(set_metadata.call_args.kwargs["zero_tail"])
         self.assertIsNone(backend.bidirectional_block_ids)
         self.assertFalse(backend.bidirectional_sliding_layers_only)
 
@@ -1510,8 +1467,9 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(decode_splits, [1, 1, 1])
         self.assertEqual(prefill_splits, [1, 1])
 
+    @patch("sglang.srt.layers.attention.xpu_backend.normal_decode_set_metadata")
     def test_decode_metadata_handles_variable_draft_extend_and_restores_identity_ramp(
-        self,
+        self, set_metadata
     ):
         backend = _make_xpu_attention_backend()
         backend.device = "cpu"
@@ -1523,7 +1481,6 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.is_encoder_decoder = False
         backend.topk = 1
         backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
-        backend._set_decode_page_metadata = lambda **kwargs: None
         backend._get_decode_tier_limits = lambda: ()
         backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
 
@@ -1537,6 +1494,8 @@ class TestXPUGraphMetadata(CustomTestCase):
             spec_info=None,
         )
         backend._init_full_cg_decode_metadata(plain_decode_capture_bs1, in_capture=True)
+        set_metadata.assert_called_once()
+        self.assertFalse(set_metadata.call_args.kwargs["zero_tail"])
         m1 = backend.decode_cuda_graph_metadata[1]
 
         draft_extend_capture = SimpleNamespace(

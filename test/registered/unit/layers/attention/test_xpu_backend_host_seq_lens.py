@@ -81,7 +81,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             max_seq_len_q=None,
         )
         backend.decode_cuda_graph_metadata = {bs: metadata}
-        backend._set_decode_page_metadata = MagicMock()
+        backend._set_graph_page_metadata = MagicMock()
         backend.req_to_token = torch.zeros(4, width, dtype=torch.int32)
         seq_lens = torch.tensor([10, 20])
         batch = SimpleNamespace(
@@ -99,7 +99,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             out_cache_loc=None,
         )
         # stop after the part under test: the call after it needs the real backend
-        backend._set_decode_page_metadata.side_effect = RuntimeError("stop")
+        backend._set_graph_page_metadata.side_effect = RuntimeError("stop")
         with (
             patch.object(
                 torch.Tensor, "item", side_effect=AssertionError("device read")
@@ -113,7 +113,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         self.assertEqual(pages, width)
         # a pool row shorter than the table's last page bounds it
         backend.max_kv_len = width * 64 - 5
-        backend._set_decode_page_metadata.reset_mock()
+        backend._set_graph_page_metadata.reset_mock()
         with (
             patch.object(
                 torch.Tensor, "item", side_effect=AssertionError("device read")
@@ -145,7 +145,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             max_seq_len_q=None,
         )
         backend.decode_cuda_graph_metadata = {bs: metadata}
-        backend._set_decode_page_metadata = MagicMock(side_effect=RuntimeError("stop"))
+        backend._set_graph_page_metadata = MagicMock(side_effect=RuntimeError("stop"))
         backend.req_to_token = torch.zeros(4, width, dtype=torch.int32)
         batch = SimpleNamespace(
             batch_size=bs,

@@ -85,11 +85,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
 )
-from sglang.srt.utils import is_cpu
+from sglang.srt.utils import is_cpu, is_xpu
 
 logger = logging.getLogger(__name__)
 
 _is_cpu = is_cpu()
+_is_xpu = is_xpu()
 if _is_cpu:
     gemma_qkv_rmsnorm = torch.ops.sgl_kernel.gemma_qkv_rmsnorm_cpu
     gemma_rmsnorm_residual_scalar = (
@@ -714,6 +715,11 @@ class Gemma4DecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=add_prefix("moe", prefix),
+                activation=(
+                    "gelu_tanh"
+                    if _is_xpu and config.hidden_activation == "gelu_pytorch_tanh"
+                    else "gelu"
+                ),
                 reduce_results=False,
             )
 
@@ -1340,6 +1346,9 @@ class Gemma4TextModel(PreTrainedModel):
 
 class Gemma4ForCausalLM(PreTrainedModel):
     config_class = Gemma4TextConfig
+    # Linear weights are not read or rewritten before process_weights_after_loading
+    # (QuantizationConfig.model_quantize_while_loading).
+    quantize_while_loading = True
     base_model_prefix = "language_model"
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_rep"}
