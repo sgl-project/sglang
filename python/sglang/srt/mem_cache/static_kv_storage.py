@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import (
     PageInterleavePoolAllocator,
     new_chain_rotation_base,
@@ -738,11 +739,16 @@ class StaticKVStorage:
                 ),
             ]
         else:
+            # Admission also checks the hot pool; occupancy counts logical KV.
+            is_hisparse = isinstance(allocator, HiSparseTokenToKVPoolAllocator)
+            token_allocator = (
+                allocator.logical_attn_allocator if is_hisparse else allocator
+            )
             # A state model's token capacity is what its requests can schedule.
             capacity = (
-                self.requests.schedulable_token_capacity(allocator.size)
+                self.requests.schedulable_token_capacity(token_allocator.size)
                 if shape.has_state
-                else shape.token_capacity
+                else (token_allocator.size if is_hisparse else shape.token_capacity)
             )
             usage = [
                 SubPoolUsage(
@@ -750,7 +756,7 @@ class StaticKVStorage:
                     metrics="full",
                     label="full",
                     capacity=capacity,
-                    available=allocator.available_size(),
+                    available=token_allocator.available_size(),
                 )
             ]
         if shape.has_state:
@@ -792,7 +798,8 @@ class StaticKVStorage:
         return self._states().wire_entries
 
     def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
-        """Raise before PD sends KV in the per token (FP4) scale layout without
+        """Raise before PD sends KV in the per token (FP4) or paged
+        per-token, per-head (MLU int8) scale layout without
         its scales. MXFP8 and ModelSlim layouts are not checked."""
         from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.mem_cache.kv.router import PlainPoolRouter
@@ -809,8 +816,9 @@ class StaticKVStorage:
             has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
         ):
             raise ValueError(
-                "PD disaggregation does not transfer the FP4 KV scales of a "
-                "speculative draft pool. Set --speculative-draft-kv-cache-dtype "
+                "PD disaggregation does not transfer the FP4 or MLU int8 "
+                "KV scales of a speculative draft pool. "
+                "Set --speculative-draft-kv-cache-dtype "
                 "to auto, bf16, fp8_e4m3 or fp8_e5m2."
             )
         states = self._states()
@@ -826,8 +834,8 @@ class StaticKVStorage:
                 view.get_kv_scale_buf_infos()[0]
             ):
                 raise ValueError(
-                    "PD disaggregation does not transfer the FP4 KV scales of "
-                    f"{type(pool).__name__}"
+                    "PD disaggregation does not transfer the FP4 or MLU int8 "
+                    f"KV scales of {type(pool).__name__}"
                     + ("" if view is pool else f" (its {type(view).__name__} layers)")
                     + "; the decode server would read the KV without them."
                 )
@@ -977,7 +985,8 @@ def _is_dsv4_npu(pool) -> bool:
 
 
 def has_per_token_kv_scales(kv_cache) -> bool:
-    """Whether an MHA pool keeps its KV scales in the per token (FP4) layout."""
+    """Whether an MHA pool keeps its KV scales in the per token (FP4) or
+    paged per-token, per-head (MLU int8) layout."""
     from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
@@ -986,7 +995,10 @@ def has_per_token_kv_scales(kv_cache) -> bool:
     # Read the layout the host pool validates; a subclass such as the NPU
     # ModelSlim pool reports it here, not in _mha_scale_buffers().
     scales = kv_cache._mha_buffer_info().scales
-    return scales is not None and scales.layout == KVScaleLayout.TOKEN
+    return scales is not None and scales.layout in (
+        KVScaleLayout.TOKEN,
+        KVScaleLayout.PAGED_PER_TOKEN_HEAD,
+    )
 
 
 def registers_plain_block_scales(token_to_kv_pool) -> bool:
@@ -1020,6 +1032,7 @@ def _static_state_entries(
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
+        HybridLinearKVPool,
         MHATokenToKVPool,
         MHATokenToKVPoolMXFP8,
         MiniMaxSparseKVPool,
@@ -1205,37 +1218,47 @@ def _static_state_entries(
             )
             # Hybrid DSA pools keep their index cache and kpool tail in the
             # full-attention sub-pool rather than in the Mamba state above.
-            # Ascend registers index-K alongside K/V in its KV entry groups.
-            # Registering it again as DSA state gives split ranks a different
-            # state schema from decode (including ranks owning no layers).
-            if getattr(token_to_kv_pool, "use_dsa", False) and not isinstance(
-                token_to_kv_pool.full_kv_pool, NPUMLATokenToKVPool
-            ):
+            if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
-                dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    dsa_pool.get_compress_tail_buf_infos()
-                )
-                # The draft's index cache and tail follow the target's in the
-                # same components, as in the plain DSA branch below.
-                if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
-                    draft_ptrs, draft_lens, draft_item_lens = (
-                        draft_token_to_kv_pool.get_state_buf_infos()
+                if isinstance(dsa_pool, NPUMLATokenToKVPool):
+                    from sglang.srt.hardware_backend.npu.disaggregation import (
+                        register_npu_indexer_state,
                     )
-                    dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
-                    dsa_lens = list(dsa_lens) + list(draft_lens)
-                    dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
-                    draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                        draft_token_to_kv_pool.get_compress_tail_buf_infos()
+
+                    register_npu_indexer_state(
+                        add,
+                        dsa_pool,
+                        draft_token_to_kv_pool,
+                        total_kv_layers,
                     )
-                    tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
-                    tail_lens = list(tail_lens) + list(draft_tail_lens)
-                    tail_item_lens = list(tail_item_lens) + list(draft_tail_item_lens)
-                # NPU includes index buffers in its main KV entries.
-                if not isinstance(dsa_pool, NPUMLATokenToKVPool):
+                else:
+                    dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    tail_ptrs, tail_lens, tail_item_lens = (
+                        dsa_pool.get_compress_tail_buf_infos()
+                    )
+                    # The draft's index cache and tail follow the target's in the
+                    # same components, as in the plain DSA branch below.
+                    draft_dsa = draft_token_to_kv_pool
+                    if isinstance(draft_dsa, HybridLinearKVPool):
+                        draft_dsa = draft_dsa.full_kv_pool
+                    if isinstance(draft_dsa, DSATokenToKVPool):
+                        draft_ptrs, draft_lens, draft_item_lens = (
+                            draft_dsa.get_state_buf_infos()
+                        )
+                        dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
+                        dsa_lens = list(dsa_lens) + list(draft_lens)
+                        dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
+                        draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
+                            draft_dsa.get_compress_tail_buf_infos()
+                        )
+                        tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
+                        tail_lens = list(tail_lens) + list(draft_tail_lens)
+                        tail_item_lens = list(tail_item_lens) + list(
+                            draft_tail_item_lens
+                        )
                     add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+                    if tail_ptrs:
+                        add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
@@ -1291,12 +1314,18 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
-            tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    token_to_kv_pool.get_compress_tail_buf_infos()
-                )
+        elif isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
+            from sglang.srt.hardware_backend.npu.disaggregation import (
+                register_npu_indexer_state,
+            )
+
+            register_npu_indexer_state(
+                add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+            )
+        elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            tail_ptrs, tail_lens, tail_item_lens = (
+                token_to_kv_pool.get_compress_tail_buf_infos()
+            )
             if draft_token_to_kv_pool is not None and isinstance(
                 draft_token_to_kv_pool, DSATokenToKVPool
             ):
@@ -1314,12 +1343,19 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            # An NPU MLA pool sends its index and tail with the KV (PD reads
-            # its buffer groups from the pool), so it adds no state entry.
-            if not isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
-                add(StateType.DSA, data_ptrs, data_lens, item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            add(StateType.DSA, data_ptrs, data_lens, item_lens)
+            if tail_ptrs:
+                add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            req_row_ptrs, req_row_lens, req_row_item_lens = (
+                token_to_kv_pool.get_request_row_buf_infos()
+            )
+            if req_row_ptrs:
+                add(
+                    StateType.REQUEST_ROW,
+                    req_row_ptrs,
+                    req_row_lens,
+                    req_row_item_lens,
+                )
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

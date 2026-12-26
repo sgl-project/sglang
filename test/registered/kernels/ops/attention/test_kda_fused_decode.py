@@ -10,6 +10,8 @@ dispatch in ``kda_fused_decode.cuh``.
 GLM-5.3-Flash TP8/TP4 add H = 8/16 with its gate lower bound.
 """
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -39,7 +41,7 @@ def _randn(shape, dtype, generator, scale=1.0):
     return (torch.randn(shape, device="cuda", generator=generator) * scale).to(dtype)
 
 
-def _make_case(heads: int, seed: int):
+def _make_case(heads: int, seed: int, state_dtype: torch.dtype = torch.float32):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     seg = heads * _HEAD_DIM
     conv_dim = 3 * seg
@@ -54,7 +56,7 @@ def _make_case(heads: int, seed: int):
         (_SLOTS, _CONV_STATE_W, conv_dim), torch.bfloat16, generator, scale=0.2
     )
     ssm_states = _randn(
-        (_SLOTS, heads, _HEAD_DIM, _HEAD_DIM), torch.float32, generator, scale=0.02
+        (_SLOTS, heads, _HEAD_DIM, _HEAD_DIM), state_dtype, generator, scale=0.02
     )
     cache_indices = torch.arange(_BATCH, device="cuda", dtype=torch.int32)
 
@@ -139,8 +141,14 @@ def _prebuild_modules() -> None:
     from sglang.kernels.jit.utils import parallel_compile
 
     parallel_compile(
-        partial(kda_fused_decode.precompile_kda_fused_decode, heads, heads in (8, 16))
+        partial(
+            kda_fused_decode.precompile_kda_fused_decode,
+            heads,
+            heads in (8, 16),
+            state_bf16,
+        )
         for heads in (3, 6, 12, 8, 16)
+        for state_bf16 in (False, True)
     )
 
 
@@ -158,7 +166,10 @@ def _prebuild_modules() -> None:
 )
 # Batch 72 takes the 3-stage state staging at H >= 8, on SM90 with streaming at H = 8.
 @pytest.mark.parametrize("batch", [4, _BATCH])
-def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch: int):
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_kda_fused_decode_matches_unfused_chain(
+    heads: int, tp_size: int, batch: int, state_dtype: torch.dtype
+):
     lower_bound = -5.0 if heads in (8, 16) else None
     (
         mixed_qkv,
@@ -173,7 +184,7 @@ def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch:
         a_log,
         dt_bias,
         onorm_weight,
-    ) = _make_case(heads=heads, seed=20260731 + tp_size)
+    ) = _make_case(heads=heads, seed=20260731 + tp_size, state_dtype=state_dtype)
     mixed_qkv, a, b, onorm_g, cache_indices = (
         t[:batch] for t in (mixed_qkv, a, b, onorm_g, cache_indices)
     )
@@ -238,8 +249,26 @@ def test_kda_fused_decode_matches_unfused_chain(heads: int, tp_size: int, batch:
     print(f"K3 fused KDA decode test used fused path: TP{tp_size}, H={heads}")
 
     torch.testing.assert_close(fused, ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(state_fused, state_ref, rtol=2e-2, atol=2e-2)
+    # States stay below 0.07, where one bf16 ulp is at most 2.4e-4 (the largest
+    # error measured); zeroing or skipping the write-back is off by >= 1.7e-2.
+    torch.testing.assert_close(state_fused, state_ref, rtol=0, atol=1e-3)
     torch.testing.assert_close(conv_fused, conv_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_kda_fused_decode_covered_rejects_misaligned_state():
+    """covered() must reject a state base the launch's 16B alignment check would
+    fail on, so decode falls back instead of raising."""
+    mixed_qkv, a, b, onorm_g, conv_states, ssm_states, cache_indices = _make_case(
+        heads=8, seed=0, state_dtype=torch.bfloat16
+    )[:7]
+    args = (mixed_qkv, a, b, conv_states)
+    assert kda_fused_decode.covered(*args, ssm_states, cache_indices, onorm_g)
+
+    # One element in: the slot pitch is still 16B-aligned, the base is not.
+    flat = torch.empty(ssm_states.numel() + 1, dtype=torch.bfloat16, device="cuda")
+    shifted = flat[1:].view(ssm_states.shape)
+    assert not kda_fused_decode.covered(*args, shifted, cache_indices, onorm_g)
 
 
 # A decoder stack of a pipeline-missing layer, one KDA layer and a non-KDA layer.
@@ -322,6 +351,22 @@ def test_glm5_next_weight_loading_publishes_fused_decode_inputs(
     cap = 2048 // heads if device_sm == 90 else float("inf")
     assert attn._kda_fused_decode_max_tokens == cap
     assert attn._direct_weight_update_error is not None
+
+
+def test_kda_fused_decode_device_tables_are_valid():
+    """A table is looked up by its file name and read per state dtype the kernel
+    accepts; a misnamed file or key silently leaves that device on the default."""
+    config_dir = Path(kda_fused_decode.__file__).parent / "configs" / "kda_fused_decode"
+    paths = sorted(config_dir.glob("device_name=*.json"))
+    assert paths
+    for path in paths:
+        table = json.loads(path.read_text())
+        device = table["meta"]["device"]
+        assert path.name == f"device_name={device.replace(' ', '_')}.json"
+        assert table["max_blocks"]
+        for state_dtype, max_blocks in table["max_blocks"].items():
+            assert state_dtype in ("float32", "bfloat16")
+            assert isinstance(max_blocks, int) and max_blocks > 0
 
 
 if __name__ == "__main__":
