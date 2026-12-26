@@ -530,6 +530,102 @@ class TestCompactVerifyDefault(CustomTestCase):
                     self.assertIsNone(eagle_utils.compact_verify_max_top_k(batch))
 
 
+class TestCheckpointHookGraphWiring(CustomTestCase):
+    def test_worker_binds_before_graph_setup_and_passes_the_same_hooks_to_eager(self):
+        hooks = SimpleNamespace(checkpoint_commit=lambda view: True)
+        with patch.object(
+            eagle_worker_v2, "bind_eagle_runtime_hooks", return_value=hooks
+        ) as bind:
+            worker = _worker(switch=True)
+        bind.assert_called_once_with(worker.target_worker, supports_sharded_verify=True)
+        self.assertIs(worker._post_verify_graphs._speculative_runtime_hooks, hooks)
+        self.assertIs(_verify_kwargs(worker)["speculative_runtime_hooks"], hooks)
+
+    def test_half_constructed_workers_and_graphs_keep_the_stock_checkpoint(self):
+        from sglang.srt.speculative.ngram_worker import NGRAMWorker
+
+        # The class default is what a worker that skipped __init__ reads.
+        for cls in (eagle_worker_v2.EAGLEWorkerV2, NGRAMWorker):
+            with self.subTest(cls=cls.__name__):
+                self.assertIs(
+                    cls._speculative_runtime_hooks,
+                    eagle_worker_v2.STOCK_SPECULATIVE_RUNTIME_HOOKS,
+                )
+                self.assertIsNone(cls._speculative_runtime_hooks.checkpoint_commit)
+
+    def test_graph_commit_hands_the_staged_slots_to_the_bound_callback(self):
+        from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as op
+
+        spec_state = SimpleNamespace(
+            temporal=torch.zeros((1, 4, 1, 16, 16), dtype=torch.bfloat16),
+            replayssm_d=torch.zeros((1, 4, 1, 16, 16), dtype=torch.bfloat16),
+            replayssm_k=torch.zeros((1, 4, 1, 16, 16), dtype=torch.bfloat16),
+            replayssm_g=torch.zeros((1, 4, 1, 16)),
+            replayssm_rawv=None,
+            replayssm_rawk=None,
+        )
+        pool = SimpleNamespace(
+            verify_scratch_by_request_unit=False,
+            replayssm_spec_fold=False,
+            replayssm_is_mamba2=False,
+            replayssm_is_kda=False,
+            replayssm_cache_base=torch.zeros(4, dtype=torch.int32),
+            replayssm_spec_write_pos=torch.zeros(4, dtype=torch.int32),
+            replayssm_is_flush=torch.zeros(4, dtype=torch.int8),
+            get_speculative_mamba2_params_all_layers=lambda: spec_state,
+        )
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=None,
+                model=torch.nn.Module(),
+                attn_backend=SimpleNamespace(
+                    replayssm_dispatcher=op.GDNReplaySSMDispatcher
+                ),
+                token_to_kv_pool=SimpleNamespace(
+                    layer_router=SimpleNamespace(part_view=lambda part: pool)
+                ),
+            )
+        )
+        views = []
+
+        def owned_commit(view):
+            views.append(view)
+            raise RuntimeError("owned commit failed")
+
+        graphs = EaglePostVerifyGraphs(
+            target_worker=target_worker,
+            simulated_acc_len_rng=simulated_acc_len_generator(0),
+            speculative_runtime_hooks=SimpleNamespace(checkpoint_commit=owned_commit),
+        )
+        slot = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            staged={
+                "seq_lens": torch.tensor([5, 9]),
+                "req_pool_indices": torch.tensor([0, 1]),
+                "state_slots": torch.tensor([3, 1], dtype=torch.int32),
+                "request_units": torch.tensor([2, 0], dtype=torch.int32),
+            },
+            tree_cache=None,
+            tokens_per_request=TOKENS,
+        )
+        accept_lens = torch.tensor([2, 1], dtype=torch.int32)
+        steps = (torch.tensor([1, 0]), None)
+        outputs = (None, accept_lens, torch.tensor([[0, 1], [7, -1]]))
+        outputs += (None, None, None, steps)
+        with (
+            patch.object(spec_utils, "mambaish_config", return_value=True),
+            # the cursor advance is a Triton launch; the callback runs right after it
+            patch.object(op, "commit_gdn_replayssm_spec"),
+            self.assertRaisesRegex(RuntimeError, "owned commit failed"),
+        ):
+            graphs._commit(slot, outputs)
+        (view,) = views
+        self.assertIs(view.checkpoint, spec_state.temporal)
+        self.assertEqual(view.state_indices.tolist(), [3, 1])
+        self.assertEqual(view.history_indices.tolist(), [2, 0])
+        self.assertIs(view.accepted_lengths, accept_lens)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestPostVerifyGraphsMatchEager(CustomTestCase):
     def setUp(self):

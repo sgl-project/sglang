@@ -40,6 +40,7 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
+from typing import Callable
 
 import torch
 import triton
@@ -1676,6 +1677,7 @@ def commit_gdn_replayssm_circular(
     mamba_track_indices: torch.Tensor | None = None,
     mamba_steps_to_track: torch.Tensor | None = None,
     null_block_id: int = -1,
+    compact_commit: Callable[[], bool] | None = None,
 ) -> None:
     """Materialize circular history only for capacity and track rows.
 
@@ -1707,69 +1709,70 @@ def commit_gdn_replayssm_circular(
         track_steps = accept_lens
         stride_track = 0
         stride_steps = 0
-    if tiled:
-        grid = (
-            V // _TILED_COMMIT_BV,
-            B,
-            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
+    if compact_commit is None or not compact_commit():
+        if tiled:
+            grid = (
+                V // _TILED_COMMIT_BV,
+                B,
+                HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
+            )
+            kernel = gdn_replayssm_compact_commit_tiled_kernel
+            extra = dict(
+                HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
+                NUM_STAGES=_TILED_COMMIT_STAGES,
+            )
+        else:
+            grid = (triton.cdiv(V, BV), B, HV * num_layers)
+            kernel = gdn_replayssm_compact_commit_kernel
+            extra = {}
+        kernel[grid](
+            checkpoint_state,
+            d_cache,
+            k_cache,
+            g_cache,
+            d_residual_buf,
+            k_residual_buf,
+            state_batch_indices,
+            replay_indices,
+            write_pos,
+            cache_base,
+            is_flush,
+            accept_lens,
+            track_indices,
+            track_steps,
+            checkpoint_state.stride(1),
+            d_cache.stride(1),
+            k_cache.stride(1),
+            g_cache.stride(1),
+            d_residual_buf.stride(1),
+            k_residual_buf.stride(1),
+            checkpoint_state.stride(0),
+            d_cache.stride(0),
+            k_cache.stride(0),
+            g_cache.stride(0),
+            d_residual_buf.stride(0),
+            k_residual_buf.stride(0),
+            state_batch_indices.stride(0),
+            replay_indices.stride(0),
+            accept_lens.stride(0),
+            stride_track,
+            stride_steps,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BV=_TILED_COMMIT_BV if tiled else BV,
+            MAX_CACHE_LEN=max_cache_len,
+            NULL_BLOCK_ID=null_block_id,
+            HAS_TRACK=has_track,
+            HAS_RESIDUAL=has_residual,
+            num_warps=_TILED_COMMIT_WARPS if tiled else 4,
+            num_stages=1 if tiled else 2,
+            STRIDE_WP=write_pos.stride(0),
+            STRIDE_CB=cache_base.stride(0),
+            STRIDE_FL=is_flush.stride(0),
+            **extra,
         )
-        kernel = gdn_replayssm_compact_commit_tiled_kernel
-        extra = dict(
-            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
-            NUM_STAGES=_TILED_COMMIT_STAGES,
-        )
-    else:
-        grid = (triton.cdiv(V, BV), B, HV * num_layers)
-        kernel = gdn_replayssm_compact_commit_kernel
-        extra = {}
-    kernel[grid](
-        checkpoint_state,
-        d_cache,
-        k_cache,
-        g_cache,
-        d_residual_buf,
-        k_residual_buf,
-        state_batch_indices,
-        replay_indices,
-        write_pos,
-        cache_base,
-        is_flush,
-        accept_lens,
-        track_indices,
-        track_steps,
-        checkpoint_state.stride(1),
-        d_cache.stride(1),
-        k_cache.stride(1),
-        g_cache.stride(1),
-        d_residual_buf.stride(1),
-        k_residual_buf.stride(1),
-        checkpoint_state.stride(0),
-        d_cache.stride(0),
-        k_cache.stride(0),
-        g_cache.stride(0),
-        d_residual_buf.stride(0),
-        k_residual_buf.stride(0),
-        state_batch_indices.stride(0),
-        replay_indices.stride(0),
-        accept_lens.stride(0),
-        stride_track,
-        stride_steps,
-        H=H,
-        HV=HV,
-        K=K,
-        V=V,
-        BV=_TILED_COMMIT_BV if tiled else BV,
-        MAX_CACHE_LEN=max_cache_len,
-        NULL_BLOCK_ID=null_block_id,
-        HAS_TRACK=has_track,
-        HAS_RESIDUAL=has_residual,
-        num_warps=_TILED_COMMIT_WARPS if tiled else 4,
-        num_stages=1 if tiled else 2,
-        STRIDE_WP=write_pos.stride(0),
-        STRIDE_CB=cache_base.stride(0),
-        STRIDE_FL=is_flush.stride(0),
-        **extra,
-    )
     block = triton.next_power_of_2(max(1, B))
     _finish_gdn_replayssm_circular_fold_kernel[(1,)](
         write_pos,
@@ -1806,6 +1809,7 @@ def commit_gdn_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     conv_raw_indices: bool = False,
+    compact_commit: Callable[[], bool] | None = None,
 ) -> None:
     """Commit one verify step of the compact GDN ring.
 
@@ -1849,6 +1853,7 @@ def commit_gdn_replayssm_after_verify(
         mamba_track_indices=mamba_track_indices,
         mamba_steps_to_track=mamba_steps_to_track,
         null_block_id=null_block_id,
+        compact_commit=compact_commit,
     )
     # Roll back the active conv state and snapshot its interval-crossing window.
     for conv_states, intermediate_conv_window in zip(
