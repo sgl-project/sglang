@@ -102,6 +102,137 @@ class TestGigaChat4Detector(CustomTestCase):
             PROSE + OPEN + invoke("unknown_tool", "value") + CLOSE, PROSE, []
         )
 
+    def test_unknown_tool_preceding_valid_tool_keeps_contiguous_stream_index(self):
+        text = (
+            PROSE
+            + OPEN
+            + invoke("unknown_tool", "bad")
+            + invoke("lookup_alpha", "alpha")
+            + CLOSE
+        )
+        self._assert_parses(text, PROSE, [(0, "lookup_alpha", {"key": "alpha"})])
+
+        two_valid_after_unknown = (
+            OPEN
+            + invoke("unknown_tool", "bad")
+            + invoke("lookup_alpha", "alpha")
+            + invoke("lookup_beta", "beta")
+            + CLOSE
+        )
+        for parser_name in ("gigachat35", "gigachat4"):
+            with self.subTest(parser_name=parser_name):
+                parser = FunctionCallParser(self.tools, parser_name)
+                _, calls = parser.parse_stream_chunk(two_valid_after_unknown)
+                _, end_calls = parser.parse_stream_end()
+                calls.extend(end_calls)
+                self.assertEqual(
+                    [(c.tool_index, c.name, json.loads(c.parameters)) for c in calls],
+                    [
+                        (0, "lookup_alpha", {"key": "alpha"}),
+                        (1, "lookup_beta", {"key": "beta"}),
+                    ],
+                )
+                self.assertEqual(
+                    parser.detector.prev_tool_call_arr,
+                    [
+                        {"name": "lookup_alpha", "arguments": {"key": "alpha"}},
+                        {"name": "lookup_beta", "arguments": {"key": "beta"}},
+                    ],
+                )
+                self.assertEqual(
+                    parser.detector.streamed_args_for_tool,
+                    ['{"key": "alpha"}', '{"key": "beta"}'],
+                )
+
+    def test_forward_unknown_tools_in_streaming(self):
+        text = (
+            OPEN
+            + invoke("unknown_tool", "value")
+            + invoke("lookup_alpha", "alpha")
+            + CLOSE
+        )
+        with patch.object(envs.SGLANG_FORWARD_UNKNOWN_TOOLS, "get", return_value=True):
+            for parser_name in ("gigachat35", "gigachat4"):
+                with self.subTest(parser_name=parser_name):
+                    non_stream = FunctionCallParser(self.tools, parser_name)
+                    _, non_stream_calls = non_stream.parse_non_stream(text)
+                    self.assertEqual(
+                        [(c.name, json.loads(c.parameters)) for c in non_stream_calls],
+                        [
+                            ("unknown_tool", {"key": "value"}),
+                            ("lookup_alpha", {"key": "alpha"}),
+                        ],
+                    )
+
+                    stream = FunctionCallParser(self.tools, parser_name)
+                    calls = []
+                    for i in range(0, len(text), 7):
+                        _, emitted = stream.parse_stream_chunk(text[i : i + 7])
+                        calls.extend(emitted)
+                    _, end_calls = stream.parse_stream_end()
+                    calls.extend(end_calls)
+                    self.assertEqual(
+                        [
+                            (c.tool_index, c.name, json.loads(c.parameters))
+                            for c in calls
+                        ],
+                        [
+                            (0, "unknown_tool", {"key": "value"}),
+                            (1, "lookup_alpha", {"key": "alpha"}),
+                        ],
+                    )
+
+    def test_non_finite_json_parameters_stay_strings(self):
+        text = (
+            OPEN
+            + '<｜GCML｜invoke name="lookup_alpha">'
+            + '<｜GCML｜parameter name="nan" string="false">NaN</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="inf" string="false">Infinity</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="neg_inf" string="false">-Infinity</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="overflow" string="false">1e999</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="nested" string="false">[1, NaN]</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="nested_overflow" string="false">{"v": 1e999}</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="valid_num" string="false">3.5</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="valid_obj" string="false">{"ok": [1, true]}</｜GCML｜parameter>'
+            + "</｜GCML｜invoke>"
+            + CLOSE
+        )
+        expected_args = {
+            "nan": "NaN",
+            "inf": "Infinity",
+            "neg_inf": "-Infinity",
+            "overflow": "1e999",
+            "nested": "[1, NaN]",
+            "nested_overflow": '{"v": 1e999}',
+            "valid_num": 3.5,
+            "valid_obj": {"ok": [1, True]},
+        }
+
+        def _reject_constant(token):
+            raise ValueError(f"Non-standard JSON constant: {token}")
+
+        for parser_name in ("gigachat35", "gigachat4"):
+            with self.subTest(parser_name=parser_name):
+                non_stream = FunctionCallParser(self.tools, parser_name)
+                _, calls = non_stream.parse_non_stream(text)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(
+                    json.loads(calls[0].parameters, parse_constant=_reject_constant),
+                    expected_args,
+                )
+
+                stream = FunctionCallParser(self.tools, parser_name)
+                _, stream_calls = stream.parse_stream_chunk(text)
+                _, end_calls = stream.parse_stream_end()
+                stream_calls.extend(end_calls)
+                self.assertEqual(len(stream_calls), 1)
+                self.assertEqual(
+                    json.loads(
+                        stream_calls[0].parameters, parse_constant=_reject_constant
+                    ),
+                    expected_args,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
