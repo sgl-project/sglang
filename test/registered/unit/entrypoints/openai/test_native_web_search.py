@@ -5,13 +5,15 @@ import sys
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import meteorjson
 import pytest
 from aiohttp import web
 from openai_harmony import Message, Role
 
-from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+from sglang.srt.entrypoints.openai import tool_server
+from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, NativeToolServer
 from sglang.srt.entrypoints.search.backend import (
     create_web_search_backend,
     native_web_search_enabled,
@@ -381,6 +383,52 @@ class TestNativeToolServer(unittest.IsolatedAsyncioTestCase):
             server = NativeToolServer()
             self.assertFalse(server.has_tool("browser"))
             await server.aclose()
+
+
+class TestMCPToolServer(unittest.IsolatedAsyncioTestCase):
+    async def test_registers_a_tool_whose_schema_has_untyped_parts(self):
+        """Pydantic writes an optional model as a union with a "$ref" and Any as
+        {}, and a property schema may be a boolean. None may abort startup."""
+        place = {"anyOf": [{"$ref": "#/$defs/Location"}, {"type": "null"}]}
+        unit = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        extra = {"anyOf": [{"type": "integer"}, {}]}
+        forecast = SimpleNamespace(
+            name="forecast",
+            description="Get a forecast",
+            annotations=None,
+            inputSchema={
+                "$defs": {"Location": {"type": "object"}},
+                "type": "object",
+                "properties": {
+                    "place": place,
+                    "unit": unit,
+                    "extra": extra,
+                    "url": False,
+                },
+            },
+        )
+
+        async def list_server_and_tools(url):
+            info = SimpleNamespace(name="weather")
+            return (
+                SimpleNamespace(serverInfo=info, instructions=None),
+                SimpleNamespace(tools=[forecast]),
+            )
+
+        server = MCPToolServer()
+        with patch.object(tool_server, "list_server_and_tools", list_server_and_tools):
+            await server.add_tool_server("localhost:1")
+
+        [tool] = server.get_tool_description("weather").tools
+        self.assertEqual(
+            tool.parameters["properties"],
+            {
+                "place": {"anyOf": [{"$ref": "#/$defs/Location"}, {"type": "null"}]},
+                "unit": {"type": ["string"]},
+                "extra": {"anyOf": [{"type": "integer"}, {}]},
+                "url": False,
+            },
+        )
 
 
 if __name__ == "__main__":
