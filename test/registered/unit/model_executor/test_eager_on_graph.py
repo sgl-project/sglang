@@ -222,6 +222,9 @@ class _FakeSegmentGraph:
     def capture_end(self):
         self.events.append("end")
 
+    def replay(self):
+        self.events.append("replay")
+
 
 def test_failed_capture_entry_restores_eager_and_allows_retry(monkeypatch):
     """A failed first segment must leave eager calls and later captures usable."""
@@ -235,24 +238,39 @@ def test_failed_capture_entry_restores_eager_and_allows_retry(monkeypatch):
         def capture_begin(self, **kwargs):
             raise torch.OutOfMemoryError("first segment")
 
+    def assert_restored():
+        assert bcg.get_breakable_capture_recorder() is None
+        assert torch.cpu.current_stream() is original_stream
+        assert bcg.get_current_stream() is original_stream
+        assert torch.cpu.Stream.wait_stream is wait_stream
+
+    @bcg.eager_on_graph
+    def increment(value):
+        value.add_(1)
+
     with pytest.raises(torch.OutOfMemoryError, match="first segment"):
         with bcg.BreakableCUDAGraphCapture(
             graph, stream=stream, segment_graph_factory=FailingGraph
         ):
             pytest.fail("capture should have failed on entry")
 
-    bcg.break_graph()
-    assert bcg.get_breakable_capture_recorder() is None
-    assert torch.cpu.current_stream() is original_stream
-    assert bcg.get_current_stream() is original_stream
-    assert torch.cpu.Stream.wait_stream is wait_stream
+    value = torch.zeros(1)
+    increment(value)
+    assert value.item() == 1
+    assert_restored()
 
     with bcg.BreakableCUDAGraphCapture(
         graph, stream=stream, segment_graph_factory=lambda: _FakeSegmentGraph("retry")
-    ) as capture:
-        assert bcg.get_breakable_capture_recorder() is capture
-    assert bcg.get_breakable_capture_recorder() is None
-    assert torch.cpu.Stream.wait_stream is wait_stream
+    ):
+        increment(value)
+    assert value.item() == 1
+    assert_restored()
+
+    graph.replay()
+    assert value.item() == 2
+    assert len(graph._segments) == 2
+    assert all(s.events == ["begin", "end", "replay"] for s in graph._segments)
+    assert_restored()
 
 
 def _capture_two_segments(monkeypatch, cuda_graph, factory):
