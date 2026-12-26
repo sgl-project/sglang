@@ -1220,21 +1220,7 @@ class DeepseekSparseAttnBackend(
                 "Disabling fused DSA top-k for IndexShare under PD disaggregation."
             )
         if self.dsa_shards_index_k:
-            max_rows = max(model_runner.max_running_requests, 1) * (
-                self.speculative_num_draft_tokens or 1
-            )
-            # the indexer returns only this rank's local KV slots, which top-k capture can't use
-            assert not get_exec().features.enable_return_indexer_topk
-            if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
-                init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
-            # gfx950's DCP top-k takes the fused top-k's place
-            if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
-                init_dcp_fused_topk(
-                    max_rows,
-                    self.dsa_index_topk,
-                    self.physical_page_size,
-                    self.max_kv_len,
-                )
+            self._init_dcp_sharded_topk(model_runner)
 
         if _is_xpu:
             self.device_capability = (0, 0)
@@ -1373,6 +1359,87 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+
+    def _dcp_topk_max_rows(self, model_runner: ModelRunner) -> int:
+        max_reqs = max(model_runner.max_running_requests, 1)
+        spec = get_spec()
+        if not spec.speculative_adaptive:
+            return max_reqs * (self.speculative_num_draft_tokens or 1)
+
+        import bisect
+
+        from sglang.srt.layers.cp.padding import get_cp_padding_align_size
+        from sglang.srt.layers.dp_attention import require_mlp_sync
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.speculative.adaptive_spec_params import _load_adaptive_config
+        from sglang.srt.utils.common import ceil_align
+
+        # Process-level DCP top-k workspaces are initialized once on first
+        # backend creation and cannot be resized after CUDA graph capture.
+        # Bound by the worst reachable eager adaptive tier (including
+        # AdaptiveSpeculativeParams._pad_to_cuda_graph_bs routing and eager
+        # MLP-sync padding) plus any wider captured decode graph so large
+        # max_running_requests does not multiply with small-batch tiers.
+        _, bs_entries = _load_adaptive_config(spec.speculative_adaptive_config)
+        bs_list = sorted(bs_entries)
+        graph = get_exec().graph
+        graph_cfg = graph.cuda_graph_config
+        decode_cg_enabled = (
+            graph_cfg is not None and graph_cfg.decode.backend != Backend.DISABLED
+        )
+        route_cg_bs = (
+            sorted(graph.cuda_graph_bs_decode)
+            if decode_cg_enabled and graph.cuda_graph_bs_decode
+            else None
+        )
+        mlp_sync = require_mlp_sync()
+        attn_tp_size = get_parallel().attn_tp_size if mlp_sync else 1
+        cp_align = get_cp_padding_align_size() if mlp_sync else 1
+
+        # Piece-wise constant routing over [1, max_reqs] achieves its max rows
+        # at interval upper endpoints: b - 1 for slot keys, g for CG pad
+        # buckets, and max_reqs itself.
+        critical_bs = {max_reqs}
+        critical_bs.update(b - 1 for b in bs_list if 1 <= b - 1 < max_reqs)
+        if route_cg_bs:
+            critical_bs.update(g for g in route_cg_bs if 1 <= g < max_reqs)
+
+        eager_tier_max = 1
+        for raw_bs in critical_bs:
+            routed_bs = raw_bs
+            if route_cg_bs:
+                idx = bisect.bisect_left(route_cg_bs, raw_bs)
+                if idx < len(route_cg_bs):
+                    routed_bs = route_cg_bs[idx]
+            slot_idx = max(0, bisect.bisect_right(bs_list, routed_bs) - 1)
+            width = max(bs_entries[bs_list[slot_idx]]["candidate_steps"]) + 1
+            rows = raw_bs * width
+            if mlp_sync:
+                rows = ceil_align(ceil_align(rows, attn_tp_size), cp_align)
+            eager_tier_max = max(eager_tier_max, rows)
+
+        capture_max_rows = (
+            model_runner.max_decode_logits_rows()
+            if decode_cg_enabled and graph_cfg.decode.bs
+            else 0
+        )
+        return max(eager_tier_max, capture_max_rows, 1)
+
+    def _init_dcp_sharded_topk(self, model_runner: ModelRunner) -> None:
+        max_rows = self._dcp_topk_max_rows(model_runner)
+        # The indexer returns only this rank's local KV slots, which top-k
+        # capture can't use.
+        assert not get_exec().features.enable_return_indexer_topk
+        if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
+            init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
+        # gfx950's DCP top-k takes the fused top-k's place
+        if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
+            init_dcp_fused_topk(
+                max_rows,
+                self.dsa_index_topk,
+                self.physical_page_size,
+                self.max_kv_len,
+            )
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
