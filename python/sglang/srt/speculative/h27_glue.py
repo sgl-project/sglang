@@ -261,6 +261,12 @@ def gather_mamba_track_indices_host(mapping: torch.Tensor, req_pool_indices: tor
         or not req_pool_indices.is_cuda
     ):
         return None
+    from sglang.srt.speculative import h79_glue
+
+    deferred = h79_glue.maybe_defer_mamba_track(mapping, req_pool_indices, positions)
+    if deferred is not None:
+        # H79: the step graph's prelude launch does this gather (or h79_glue.flush does).
+        return deferred
     out = torch.empty(bs, dtype=mapping.dtype, device=mapping.device)
     # Same encoding as write_host_ints: odd and never 1, so one compiled kernel per bs.
     enc = tuple(16 * int(p) + 3 for p in positions)

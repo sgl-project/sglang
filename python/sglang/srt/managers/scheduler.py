@@ -459,6 +459,13 @@ else:
 
 logger = logging.getLogger(__name__)
 
+
+def _h79_seq_ordered() -> bool:
+    # H79 (SGLANG_OPT_H79_SEQ_ORDERED): the stream-ordered spec-v2 seq-lens gather on CUDA too.
+    from sglang.srt.speculative import h79_glue
+
+    return h79_glue.seq_ordered()
+
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
 
@@ -5734,7 +5741,7 @@ class Scheduler(
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
-                    _is_hip
+                    (_is_hip or _h79_seq_ordered())
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
