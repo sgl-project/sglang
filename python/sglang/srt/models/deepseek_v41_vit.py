@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCache
 
 
 def _rms_norm(dim: int) -> RMSNorm:
@@ -119,17 +120,29 @@ class ViT(nn.Module):
         self.patch_embed = PatchEmbed(args)
         self.blocks = nn.ModuleList([Block(args) for _ in range(args.vision_n_layers)])
         self.norm = _rms_norm(args.vision_dim)
+        self._geometry_cache = BoundedVisionGeometryCache()
+
+    def clear_geometry_cache(self) -> None:
+        self._geometry_cache.clear()
+
+    def inputs(self, n_h: int, n_w: int, device):
+        """Device rotary tables and attention metadata for one image grid."""
+        key = (n_h, n_w, device)
+        cached = self._geometry_cache.get(key)
+        if cached is None:
+            cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
+            n = n_h * n_w
+            # The known length avoids device-to-host length discovery per layer.
+            metadata = prepare_vision_attention_metadata(
+                torch.tensor([0, n], dtype=torch.int32), device, max_seqlen=n
+            )
+            cached = (cos.to(device), sin.to(device), metadata)
+            self._geometry_cache.put(key, cached)
+        return cached
 
     def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         x = self.patch_embed(patches)
-        cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
-        cos, sin = cos.to(x.device), sin.to(x.device)
-        # Passing the known length avoids device-to-host length discovery per layer.
-        metadata = prepare_vision_attention_metadata(
-            torch.tensor([0, x.shape[0]], dtype=torch.int32),
-            x.device,
-            max_seqlen=x.shape[0],
-        )
+        cos, sin, metadata = self.inputs(n_h, n_w, x.device)
         for block in self.blocks:
             x = block(x, cos, sin, metadata)
         return self.norm(x)
@@ -149,3 +162,26 @@ class Aligner(nn.Module):
         x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
         x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
         return self.w2(F.gelu(self.w1(x)))
+
+
+def assemble_image_span(
+    features: torch.Tensor,
+    n_llm_h: int,
+    n_llm_w: int,
+    start: torch.Tensor,
+    newline: torch.Tensor,
+    end: torch.Tensor,
+) -> torch.Tensor:
+    """LLM span of one image in the image_token_types layout, without host syncs.
+
+    [start] + ([feature] * n_llm_w + [newline]) * n_llm_h + [end]
+    """
+    d = features.shape[-1]
+    rows = torch.cat(
+        [
+            features.view(n_llm_h, n_llm_w, d),
+            newline.view(1, 1, d).expand(n_llm_h, 1, d),
+        ],
+        dim=1,
+    )
+    return torch.cat([start.view(1, d), rows.view(-1, d), end.view(1, d)])

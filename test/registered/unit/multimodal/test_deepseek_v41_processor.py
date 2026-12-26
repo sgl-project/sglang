@@ -423,6 +423,8 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             image_start = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
             image_newline = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
             image_end = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
+            vit_graph_runner = None
+            _encode_image = DeepseekV4ForCausalLM._encode_image
 
             def vision(self, patches, h, w):
                 seen_patches.append(patches.cpu())
