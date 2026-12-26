@@ -6,11 +6,13 @@ forward_batch.kv_cache."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
+from sglang.srt.configs.loop_plan import build_loop_plan
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
@@ -22,10 +24,11 @@ from sglang.srt.layers.layer_boundary.residual.stream import (
 )
 from sglang.srt.layers.utils.layer_list import make_layers, make_pp_layers
 from sglang.srt.layers.utils.looped_layers import (
+    BoundLoop,
     LayerCallContract,
     LayerCallSite,
     LoopedLayerList,
-    StackLoop,
+    SequentialExecution,
     loopable_call_contract,
     plan_local_windows,
     with_loop_windows,
@@ -56,7 +59,7 @@ def _config(**overrides):
 
 
 def _loop(config):
-    return StackLoop(rule=TrainingFreeLoop(config=config), contract=CONTRACT)
+    return TrainingFreeLoop(config=config, contract=CONTRACT)
 
 
 def _batch(mode=ForwardMode.EXTEND):
@@ -362,8 +365,8 @@ class TestParseLoopConfig(CustomTestCase):
                 parse_loop_config(raw)
 
     def test_windows(self):
-        block = TrainingFreeLoop(config=LoopConfig(start=2, end=5, mode="block"))
-        layer = TrainingFreeLoop(config=LoopConfig(start=2, end=5, mode="layer"))
+        block = LoopConfig(start=2, end=5, mode="block")
+        layer = LoopConfig(start=2, end=5, mode="layer")
         self.assertEqual(block.windows(), [(2, 5)])
         self.assertEqual(layer.windows(), [(2, 3), (3, 4), (4, 5)])
 
@@ -618,6 +621,38 @@ class TestLayerList(CustomTestCase):
             end_layer=4,
         )
 
+    def test_prebound_policy_traverses_only_the_configured_core_twice(self):
+        plan = build_loop_plan(4, 1, 3, 2)
+        bound = BoundLoop(plan)
+        layers = LoopedLayerList(self._layers(), [bound])
+        self.assertEqual(layers.extra_repr(), "loop core: [1, 3), passes=2")
+        trace = layers.run_loop(
+            [],
+            forward_batch=_batch(),
+            run_layer=lambda layer, step, state: state + [(layer.idx, step.pass_idx)],
+        )
+        self.assertEqual(trace, [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (3, 0)])
+        with self.assertRaisesRegex(ValueError, "full stack depth"):
+            LoopedLayerList(self._layers(), [bound, bound])
+
+    def test_training_free_execution_is_bound_per_local_window(self):
+        loop = _loop(_config(start=1, end=3, mode="layer"))
+        layers = _layer_list(
+            self._layers(end_layer=3),
+            loop=loop,
+            num_hidden_layers=4,
+            start_layer=0,
+            end_layer=3,
+        )
+        self.assertEqual(layers.extra_repr(), "loop windows: [1, 2), [2, 3)")
+        self.assertEqual([binding.offset for binding in layers._loops], [1, 2])
+        first, last = (binding.execution for binding in layers._loops)
+        self.assertIsInstance(first, TrainingFreeLoop)
+        self.assertIsInstance(last, TrainingFreeLoop)
+        self.assertFalse(first.hands_off_to_pp)
+        self.assertTrue(last.hands_off_to_pp)
+        self.assertFalse(loop.hands_off_to_pp)
+
     def test_plain_list_without_a_local_window(self):
         for loop, start_layer, end_layer in (
             (None, 0, 4),
@@ -691,7 +726,7 @@ class TestLayerList(CustomTestCase):
 
 class TestPlanLocalWindows(CustomTestCase):
     def test_windows_and_pp_handoff(self):
-        windows = TrainingFreeLoop(config=_config(mode="layer")).windows()
+        windows = _config(mode="layer").windows()
         planned = plan_local_windows(
             windows, num_hidden_layers=N_LAYERS, start_layer=0, end_layer=5
         )
@@ -895,6 +930,132 @@ class TestStartupValidation(CustomTestCase):
 class TestMakeLayers(CustomTestCase):
     def _layer_fn(self, idx, prefix):
         return ToyLayer(idx, [])
+
+    def test_custom_execution_controls_only_the_core(self):
+        class BlendPasses:
+            def execute(self, *, plan, state, forward_batch, run_pass):
+                first = run_pass(state, 0)
+                second = run_pass(state, 1)
+                return first + forward_batch.scale * second
+
+        layers = make_layers(
+            4,
+            self._layer_fn,
+            loop=BoundLoop(build_loop_plan(4, 1, 3, 2), BlendPasses()),
+        )
+        plain = make_layers(4, self._layer_fn)
+        self.assertEqual(list(layers.state_dict()), list(plain.state_dict()))
+        self.assertIs(type(layers), LoopedLayerList)
+        self.assertIs(type(layers[1:]), nn.ModuleList)
+        self.assertIs(layers[-1], layers.physical(3))
+
+        def run_layer(layer, step, x):
+            trace.append((layer.idx, step.step_id))
+            return x + layer.weight + step.pass_idx
+
+        for scale in (2, 0):
+            trace = []
+            out = layers.run_loop(
+                torch.tensor(0.0),
+                forward_batch=SimpleNamespace(scale=scale),
+                run_layer=run_layer,
+            )
+            self.assertEqual(out.item(), 3 + scale * 5 + 1)
+            self.assertEqual(trace, [(0, 0), (1, 1), (2, 2), (1, 3), (2, 4), (3, 5)])
+
+    def test_disjoint_windows_bind_once_and_replay_their_own_physical_layers(self):
+        bindings = []
+
+        class Replay:
+            contract = LayerCallContract()
+
+            def bind_window(self, window):
+                bindings.append((window.start, window.end))
+                return self
+
+            def windows(self):
+                return [(1, 3), (4, 6)]
+
+            def should_loop(self, forward_batch):
+                return forward_batch.repeat
+
+            def execute(self, *, plan, state, forward_batch, run_pass):
+                return run_pass(run_pass(state, 0), 0)
+
+        class Record(nn.Module):
+            def __init__(self, idx, prefix):
+                super().__init__()
+                self.idx = idx
+
+            def forward(self, hidden_states, forward_batch):
+                forward_batch.trace.append(self.idx)
+                return hidden_states + self.idx
+
+        with patch(
+            "sglang.srt.layers.utils.looped_layers.build_loop_plan",
+            wraps=build_loop_plan,
+        ) as build:
+            layers = make_layers(7, Record, loop=Replay())
+            self.assertIs(type(layers), LoopedLayerList)
+            self.assertEqual(build.call_count, 2)
+            for repeat in (True, False, True):
+                batch = SimpleNamespace(repeat=repeat, trace=[])
+                result = torch.tensor(0.0)
+                for index in range(len(layers)):
+                    result = layers[index](result, batch)
+                expected = (
+                    [0, 1, 2, 1, 2, 3, 4, 5, 4, 5, 6] if repeat else list(range(7))
+                )
+                self.assertEqual(batch.trace, expected)
+                self.assertEqual(result.item(), sum(expected))
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(bindings, [(1, 3), (4, 6)])
+
+    def test_pass_boundaries_are_local_to_each_forward(self):
+        def restart(state, batch):
+            return state + [batch.marker]
+
+        layers = make_layers(
+            1,
+            self._layer_fn,
+            loop=BoundLoop(build_loop_plan(1, 0, 1, 3), SequentialExecution(restart)),
+        )
+
+        def run(marker):
+            return layers.run_loop(
+                [],
+                forward_batch=SimpleNamespace(marker=marker),
+                run_layer=lambda layer, step, state: state + [step.pass_idx],
+            )
+
+        self.assertEqual(run("a"), [0, "a", 1, "a", 2])
+        self.assertEqual(run("b"), [0, "b", 1, "b", 2])
+
+    def test_invalid_pass_cannot_alias_the_last_pass(self):
+        class InvalidPass:
+            def execute(self, *, plan, state, forward_batch, run_pass):
+                return run_pass(state, -1)
+
+        layers = make_layers(
+            1,
+            self._layer_fn,
+            loop=BoundLoop(build_loop_plan(1, 0, 1, 2), InvalidPass()),
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid loop pass"):
+            layers.run_loop(
+                None, forward_batch=_batch(), run_layer=lambda *args: self.fail()
+            )
+
+    def test_native_plan_rejects_incompatible_stacks(self):
+        loop = BoundLoop(build_loop_plan(4, 1, 3, 2))
+        with published_topology(training_free_loop='{"start":1,"end":3,"k":2}') as args:
+            args._model_config = _model_config(num_hidden_layers=4)
+            with self.assertRaisesRegex(ValueError, "training-free"):
+                make_pp_layers(4, self._layer_fn, loop=loop)
+        with self.assertRaisesRegex(NotImplementedError, "pipeline"):
+            make_layers(4, self._layer_fn, loop=loop, pp_rank=0, pp_size=2)
+        with self.assertRaisesRegex(ValueError, "depth"):
+            make_layers(3, self._layer_fn, loop=loop)
 
     def test_loop_gives_a_looped_list_with_the_same_names(self):
         plain = make_layers(4, self._layer_fn, prefix="model.layers")

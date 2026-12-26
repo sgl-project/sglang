@@ -2,6 +2,7 @@ import math
 from array import array
 from collections.abc import Collection, Iterable
 
+import msgspec
 import torch
 from torch import nn
 
@@ -17,6 +18,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.looped_layers import BoundLoop, LoopedLayerList
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -285,7 +287,7 @@ class Inkling2DecoderLayer(nn.Module):
         )[0]
 
     def forward(self, state, positions, forward_batch, *, pass_idx=0, messages=None):
-        conv_layer_id = self.config.conv_layer_id(self.layer_id, pass_idx)
+        conv_layer_id = self.attn.conv_layer_ids[pass_idx]
         with (
             self.attn_sconv.state_layer_override(conv_layer_id),
             self.mlp_sconv.state_layer_override(conv_layer_id),
@@ -421,6 +423,31 @@ def _stack_into_rows(params):
     return stacked
 
 
+class _Inkling2LoopState(msgspec.Struct):
+    residual: Inkling2AttnResState
+    scaled_queries: torch.Tensor
+    messages: LoopMessageBank | None = None
+
+
+class _Inkling2LoopExecution:
+    """Restore the prelude on each wrap, carrying only the previous pass's messages."""
+
+    def execute(self, *, plan, state, forward_batch, run_pass):
+        prelude = state.residual
+        partial, blocks = prelude.partial, list(prelude.blocks)
+        for pass_idx in range(plan.num_passes):
+            if pass_idx:
+                previous = state.residual
+                bank = (*previous.blocks[len(blocks) + 1 :], previous.partial)
+                state.messages = LoopMessageBank(bank, state.scaled_queries)
+                state.residual = Inkling2AttnResState(
+                    prelude.attn_res, partial, list(blocks)
+                )
+            state = run_pass(state, pass_idx)
+        state.messages = None
+        return state
+
+
 class Inkling2CausalLLM(nn.Module):
     def __init__(self, config: Inkling2ModelConfig, quant_config, prefix):
         super().__init__()
@@ -434,13 +461,17 @@ class Inkling2CausalLLM(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
         self.embed_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.layers = nn.ModuleList(
-            [
-                Inkling2DecoderLayer(
-                    config, i, quant_config, add_prefix(f"layers.{i}", prefix)
-                )
-                for i in range(config.num_hidden_layers)
-            ]
+        layers = [
+            Inkling2DecoderLayer(
+                config, i, quant_config, add_prefix(f"layers.{i}", prefix)
+            )
+            for i in range(config.num_hidden_layers)
+        ]
+        plan = config.loop_plan
+        self.layers = (
+            nn.ModuleList(layers)
+            if plan is None
+            else LoopedLayerList(layers, (BoundLoop(plan, _Inkling2LoopExecution()),))
         )
         self.attn_res = Inkling2AttnRes(
             config.num_hidden_layers,
@@ -563,45 +594,27 @@ class Inkling2CausalLLM(nn.Module):
             if layer.controllers is not None and layer.controller_weights is None:
                 layer.controller_weights = stack_controller_weights(layer.controllers)
 
-    def _capture(self, captures, visit, state):
-        if captures is not None and visit in self.layers_to_capture:
+    def _capture(self, captures, step_id, state):
+        if captures is not None and step_id in self.layers_to_capture:
             captures.append(state.partial.to(self.lm_head.weight.dtype))
 
     def _run_loop(self, state, positions, forward_batch, captures):
-        """Prelude once, the core num_passes times, then the coda once.
+        def run_layer(layer, step, loop_state):
+            self._capture(captures, step.step_id, loop_state.residual)
+            layer(
+                loop_state.residual,
+                positions,
+                forward_batch,
+                pass_idx=step.pass_idx,
+                messages=loop_state.messages,
+            )
+            return loop_state
 
-        Every pass starts from the prelude's residual stream; later passes see the
-        previous pass only through messages read from the blocks it wrote.
-        """
-        core = self.config.loop_core_layers
-        num_passes = self.config.loop_config["num_passes"]
-        for i, layer in enumerate(self.layers[: core.start]):
-            self._capture(captures, i, state)
-            layer(state, positions, forward_batch)
-        prelude_partial, prelude_blocks = state.partial, list(state.blocks)
-        messages = None
-        for pass_idx in range(num_passes):
-            if pass_idx:
-                bank = (*state.blocks[len(prelude_blocks) + 1 :], state.partial)
-                messages = LoopMessageBank(bank, self.loop_scaled_queries)
-                state = Inkling2AttnResState(
-                    self.attn_res, prelude_partial, list(prelude_blocks)
-                )
-            first_visit = core.start + pass_idx * len(core)
-            for offset, layer in enumerate(self.layers[core.start : core.stop]):
-                self._capture(captures, first_visit + offset, state)
-                layer(
-                    state,
-                    positions,
-                    forward_batch,
-                    pass_idx=pass_idx,
-                    messages=messages,
-                )
-        coda_first_visit = core.start + num_passes * len(core)
-        for offset, layer in enumerate(self.layers[core.stop :]):
-            self._capture(captures, coda_first_visit + offset, state)
-            layer(state, positions, forward_batch)
-        return state
+        return self.layers.run_loop(
+            _Inkling2LoopState(state, self.loop_scaled_queries),
+            forward_batch=forward_batch,
+            run_layer=run_layer,
+        ).residual
 
 
 class Inkling2ForConditionalGeneration(nn.Module):
@@ -636,9 +649,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
             config.text_config,
             quant_config,
         )
-        # Conv states are kept per layer visit, so the runner's layer range spans
-        # every visit even when looped passes share their KV cache layers.
-        self.start_layer, self.end_layer = 0, config.text_config.num_layer_visits
+        # Conv states are kept per layer step, so the runner's layer range spans
+        # every step even when looped passes share their KV cache layers.
+        self.start_layer, self.end_layer = 0, config.text_config.num_layer_steps
         self.llm = (
             None
             if self.encoder_only
@@ -711,16 +724,16 @@ class Inkling2ForConditionalGeneration(nn.Module):
         return self.llm is not None and bool(self.llm.layers_to_capture)
 
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
-        num_visits = self.llm.config.num_layer_visits
+        num_steps = self.llm.config.num_layer_steps
         if (
             not layer_ids
             or layer_ids != sorted(set(layer_ids))
             or layer_ids[0] < 0
-            or layer_ids[-1] != num_visits
+            or layer_ids[-1] != num_steps
         ):
             raise ValueError(
-                "Inkling2 draft feature layer visits must be sorted, unique, and end "
-                f"with {num_visits}, the post-final-norm hidden state, got {layer_ids}"
+                "Inkling2 draft feature layer steps must be sorted, unique, and end "
+                f"with {num_steps}, the post-final-norm hidden state, got {layer_ids}"
             )
         self.llm.layers_to_capture = list(layer_ids)
 

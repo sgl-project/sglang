@@ -3,6 +3,7 @@ from typing import Any, TypedDict
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
+from sglang.srt.configs.loop_plan import LoopPlan, build_loop_plan
 
 # config.json architectures of the target model; looped checkpoints use the second.
 INKLING2_ARCHS = (
@@ -128,18 +129,29 @@ class Inkling2ModelConfig(InklingModelConfig):
         self.loop_share_cache = share_cache
         self._set_cache_layout()
 
+    @property
+    def loop_plan(self) -> LoopPlan | None:
+        if self.loop_config is None:
+            return None
+        core = self.loop_core_layers
+        return build_loop_plan(
+            self.num_hidden_layers,
+            core.start,
+            core.stop,
+            self.loop_config["num_passes"],
+        )
+
     def _set_cache_layout(self) -> None:
-        # Each extra core pass gets its own KV cache layers, appended after the
-        # physical layers, unless the passes share them (see cache_layer_id).
-        cache_layers = list(range(self.num_hidden_layers))
-        if self.loop_config is not None and not self.loop_share_cache:
-            cache_layers += list(self.loop_core_layers) * (
-                self.loop_config["num_passes"] - 1
-            )
-        self.num_attention_layers = len(cache_layers)
+        plan = self.loop_plan
+        cache_layer_ids = (
+            plan.slot_to_layer
+            if plan is not None and not self.loop_share_cache
+            else range(self.num_hidden_layers)
+        )
+        self.num_attention_layers = len(cache_layer_ids)
         self.is_hybrid_swa = True
         self.hybrid_layer_pattern = [
-            int(i in self.local_layer_ids) for i in cache_layers
+            int(i in self.local_layer_ids) for i in cache_layer_ids
         ]
 
     def _validate_loop_config(self, loop_config: Inkling2LoopConfig) -> None:
@@ -185,31 +197,28 @@ class Inkling2ModelConfig(InklingModelConfig):
         return range(0) if loop is None else range(loop["core_start"], loop["core_end"])
 
     @property
-    def num_layer_visits(self) -> int:
-        if self.loop_config is None:
-            return self.num_hidden_layers
-        extra_passes = self.loop_config["num_passes"] - 1
-        return self.num_hidden_layers + extra_passes * len(self.loop_core_layers)
+    def num_layer_steps(self) -> int:
+        plan = self.loop_plan
+        return self.num_hidden_layers if plan is None else plan.num_steps
 
     def cache_layer_id(self, layer_id: int, pass_idx: int = 0) -> int:
-        """KV cache layer of a layer visit; shared caches reuse the physical layer."""
+        """Return the physical layer ID when steps share their KV cache."""
         if self.loop_share_cache:
             return layer_id
         return self.conv_layer_id(layer_id, pass_idx)
 
     def conv_layer_id(self, layer_id: int, pass_idx: int = 0) -> int:
-        """Conv-state layer of a layer visit; every visit keeps its own."""
+        """Return the distinct convolution state slot for this step."""
         if pass_idx == 0:
             return layer_id
-        core = self.loop_core_layers
-        assert layer_id in core and 0 < pass_idx < self.loop_config["num_passes"]
-        return (
-            self.num_hidden_layers + (pass_idx - 1) * len(core) + layer_id - core.start
-        )
+        plan = self.loop_plan
+        if plan is None:
+            raise ValueError("Extra passes require a loop configuration")
+        return plan.state_slot(layer_id, pass_idx)
 
     @property
     def conv_layer_ids(self) -> list[int]:
-        return list(range(self.num_layer_visits))
+        return list(range(self.num_layer_steps))
 
     @property
     def full_attention_layer_ids(self) -> list[int]:
@@ -324,16 +333,16 @@ class Inkling2MTPConfig(PretrainedConfig):
         ):
             raise ValueError("MTP local_layer_ids must be unique valid layer indices")
         features = draft["target_layer_ids"]
-        num_visits = text.num_layer_visits
+        num_steps = text.num_layer_steps
         if (
             len(features) < 2
             or features != sorted(set(features))
-            or features[-1] != num_visits
-            or any(i < 0 or i >= num_visits for i in features[:-1])
+            or features[-1] != num_steps
+            or any(i < 0 or i >= num_steps for i in features[:-1])
         ):
             raise ValueError(
-                "MTP target_layer_ids must contain sorted unique target layer visits "
-                f"followed by the final-norm sentinel {num_visits}, got {features}"
+                "MTP target_layer_ids must contain sorted unique target layer steps "
+                f"followed by the final-norm sentinel {num_steps}, got {features}"
             )
         if draft["num_attention_heads"] % draft["num_key_value_heads"]:
             raise ValueError("MTP query heads must be divisible by KV heads")
@@ -360,7 +369,7 @@ class Inkling2MTPConfig(PretrainedConfig):
             mask_token_id=0,
             dflash_config=dict(
                 block_size=draft["block_size"],
-                num_target_layers=num_visits,
+                num_target_layers=num_steps,
                 target_layer_ids=list(features[:-1]),
             ),
         )
