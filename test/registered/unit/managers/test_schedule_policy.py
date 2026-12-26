@@ -737,7 +737,9 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
                 key = RadixKey.from_req(r, key_ids)
                 res = ref_tree.match_prefix(MatchPrefixParams(key=key))
                 if res.device_prefix_len >= t_deprio:
-                    expected.add(r.rid)
+                    total_len = len(r.origin_input_ids) + len(r.output_ids)
+                    if r._compute_max_prefix_len(total_len) >= t_deprio:
+                        expected.add(r.rid)
                 else:
                     ref_tree.insert(
                         InsertParams(
@@ -802,6 +804,61 @@ class TestInBatchPrefixCaching(_ServerArgsTestCase):
             unique = _make_req("unique", "", list(range(900, 900 + t_deprio + 20)))
             ordered = planner.calc_priority([dup, unique, leader])
             self.assertEqual([r.rid for r in ordered], ["leader", "unique", "dup"])
+
+
+class TestDeferOnlyWhenReusable(_ServerArgsTestCase):
+    """A request must not wait for a shared prefix that it cannot reuse itself."""
+
+    def _order(self, second_is_scoring):
+        first = _make_req("first", "", [1] * 100)
+        second = _make_req("second", "", [1] * 100)
+        other = _make_req("other", "", [9] * 2048)
+        scoring = [first, second] if second_is_scoring else [first]
+        for req in scoring:
+            req.return_logprob = True
+            req.logprob_start_len = 0
+        planner = _make_planner("shortest-prefill-first")
+        return [r.rid for r in planner.calc_priority([first, second, other])]
+
+    def test_scoring_request_does_not_wait(self):
+        # second can reuse nothing
+        self.assertEqual(
+            self._order(second_is_scoring=True), ["first", "second", "other"]
+        )
+
+    def test_chat_request_waits_for_scoring_leader(self):
+        # second can reuse 99 tokens
+        self.assertEqual(
+            self._order(second_is_scoring=False), ["first", "other", "second"]
+        )
+
+    def test_tiny_reuse_is_not_worth_waiting(self):
+        first = _make_req("first", "", [1] * 100)
+        second = _make_req("second", "", [1] * 100)
+        other = _make_req("other", "", [9] * 2048)
+        second.return_logprob = True
+        second.logprob_start_len = 5
+        planner = _make_planner("shortest-prefill-first")
+        order = [r.rid for r in planner.calc_priority([first, second, other])]
+        self.assertEqual(order, ["first", "second", "other"])
+
+    def _paged_order(self, leader_ids, follower_ids):
+        planner = _make_planner(
+            "shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(page_size=64),
+        )
+        leader = _make_req("leader", "", leader_ids)
+        follower = _make_req("follower", "", follower_ids)
+        other = _make_req("other", "", [9] * 2048)
+        return [r.rid for r in planner.calc_priority([leader, follower, other])]
+
+    def test_one_page_prompt_does_not_wait(self):
+        order = self._paged_order([1] * 64, [1] * 64)
+        self.assertEqual(order, ["leader", "follower", "other"])
+
+    def test_one_page_prompt_can_lead(self):
+        order = self._paged_order([1] * 64, [1] * 64 + [2])
+        self.assertEqual(order, ["leader", "other", "follower"])
 
 
 if __name__ == "__main__":

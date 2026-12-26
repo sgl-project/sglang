@@ -437,7 +437,14 @@ class SchedulePlanner:
             elif not force_miss and len(key_ids) >= threshold:
                 in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
                 if in_batch_key in seen_in_batch_prefixes:
-                    temporary_deprioritized.add(r.rid)
+                    # Defer only if this request can reuse enough of the leader's KV.
+                    total_len = len(r.origin_input_ids) + len(r.output_ids)
+                    page_size = self.tree_cache.page_size
+                    reusable = (
+                        r._compute_max_prefix_len(total_len) // page_size * page_size
+                    )
+                    if reusable >= threshold:
+                        temporary_deprioritized.add(r.rid)
                 else:
                     seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
