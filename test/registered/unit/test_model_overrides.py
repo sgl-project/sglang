@@ -1993,6 +1993,85 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_exaone4_backend_rules_follow_the_sliding_layers(self):
+        """Sliding-window layers restrict the EXAONE 4.0 attention backend. A
+        checkpoint without them accepts any backend and keeps its default
+        backend. A pattern overridden to None resolves as it does without the
+        EXAONE override."""
+        full_only = {
+            "sliding_window": None,
+            "sliding_window_pattern": 0,
+            "layer_types": ["full_attention", "full_attention"],
+        }
+        mixed = {
+            "sliding_window": 4096,
+            "sliding_window_pattern": 4,
+            "layer_types": ["sliding_attention", "full_attention"],
+        }
+        no_pattern = '{"sliding_window_pattern": null}'
+        for device_sm, default_backend in (
+            (80, "fa3"),
+            (90, "fa3"),
+            (100, "trtllm_mha"),
+            (120, "triton"),
+        ):
+            with override_platform(
+                is_cuda=True,
+                is_hip=False,
+                is_sail=False,
+                is_sm100=device_sm == 100,
+                is_hopper_with_cuda_12_3=device_sm == 90,
+                device_sm=device_sm,
+            ):
+                for name, config in (("full_only", full_only), ("mixed", mixed)):
+                    with self.subTest(device_sm=device_sm, config=name):
+                        sa = self._construct(
+                            "Exaone4ForCausalLM", "exaone4", config_extra=config
+                        )
+                        self.assertEqual(
+                            self._resolved(sa, "attention_backend"), default_backend
+                        )
+                with self.subTest(device_sm=device_sm, requested="flashinfer"):
+                    sa = self._construct(
+                        "Exaone4ForCausalLM",
+                        "exaone4",
+                        config_extra=full_only,
+                        attention_backend="flashinfer",
+                    )
+                    self.assertEqual(
+                        self._resolved(sa, "attention_backend"), "flashinfer"
+                    )
+                    with self.assertRaisesRegex(AssertionError, "is required for"):
+                        self._construct(
+                            "Exaone4ForCausalLM",
+                            "exaone4",
+                            config_extra=mixed,
+                            attention_backend="flashinfer",
+                        )
+                for deterministic in (False, True):
+                    with self.subTest(
+                        device_sm=device_sm,
+                        pattern=None,
+                        deterministic=deterministic,
+                    ):
+                        resolved = [
+                            self._resolved(
+                                self._construct(
+                                    arch,
+                                    model_type,
+                                    config_extra=config,
+                                    json_model_override_args=no_pattern,
+                                    enable_deterministic_inference=deterministic,
+                                ),
+                                "attention_backend",
+                            )
+                            for arch, model_type, config in (
+                                ("Exaone4ForCausalLM", "exaone4", full_only),
+                                ("LlamaForCausalLM", "llama", None),
+                            )
+                        ]
+                        self.assertEqual(resolved[0], resolved[1])
+
     def test_deterministic_bf16_moe_runner_selection_and_guards(self):
         """Under --enable-deterministic-inference on SM100/103/107, unquantized
         BF16 MoE models resolve auto -> flashinfer_batch_invariant (and disable

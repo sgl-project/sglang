@@ -682,7 +682,10 @@ def handle_model_specific_adjustments(server_args: Any):
         "ExaoneMoEForCausalLM",
         "ExaoneMoeForCausalLM",
     ]:
-        if hf_config.sliding_window_pattern is not None:
+        if (
+            hf_config.sliding_window_pattern is not None
+            and "sliding_attention" in hf_config.layer_types
+        ):
             # disable_hybrid_swa_memory moved to the override registry
             # (arg_groups/model_overrides/exaone.py).
             # https://docs.sglang.ai/advanced_features/attention_backend.html
