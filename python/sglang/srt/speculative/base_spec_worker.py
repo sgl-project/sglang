@@ -24,6 +24,7 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.model_executor.model_runner import (
         ModelRunner,
@@ -522,6 +523,10 @@ class BaseSpecWorker(ABC):
         controller without forcing a GPU→CPU sync in the worker hot path.
         """
         pass
+
+    def validate_request(self, req: Req) -> Optional[str]:
+        """Return a request-level error for an unsupported speculative feature."""
+        return None
 
     @property
     def has_bound_runtime(self) -> bool:

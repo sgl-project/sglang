@@ -661,6 +661,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _aux_pending: bool = False
     _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
+    _known_draft_prefix_tokens = 1
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -3270,7 +3271,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     swa_cache_loc=ctx_swa_cache_loc,
                 )
                 continue
-            if _is_npu:
+            # Ascend's split QKV/norm/RoPE fusion does not cover Gemma norms.
+            # For HC drafts, use the equivalent K/V-only path and skip Q entirely.
+            if _is_npu and not attn.use_gemma_norm:
                 _, k, v = attn.forward_prepare_npu(ctx_positions, layer_ctx_hidden)
                 # Keep V scaling consistent with forward().
                 if attn.v_scale is not None:
@@ -4132,21 +4135,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_ids = block_ids[:, :draft_block_size]
         draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
         if draft_mask_embedding is not None:
-            anchor_ids = block_ids[:, :1]
+            prefix_ids = draft_ids[:, : self._known_draft_prefix_tokens]
             if self._full_embed_gpu is not None:
-                anchor_embed = torch.nn.functional.embedding(
-                    anchor_ids, self._full_embed_gpu
+                prefix_embeds = torch.nn.functional.embedding(
+                    prefix_ids, self._full_embed_gpu
                 )
             else:
-                anchor_embed = embed_module(anchor_ids)
+                prefix_embeds = embed_module(prefix_ids)
             if self._noise_embed_scale != 1.0:
-                anchor_embed = anchor_embed * self._noise_embed_scale
+                prefix_embeds = prefix_embeds * self._noise_embed_scale
             mask_embeds = (
-                draft_mask_embedding.to(anchor_embed.dtype)
+                draft_mask_embedding.to(prefix_embeds.dtype)
                 .view(1, 1, -1)
-                .expand(bs, draft_block_size - 1, -1)
+                .expand(bs, draft_block_size - self._known_draft_prefix_tokens, -1)
             )
-            noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
+            noise_embedding = torch.cat((prefix_embeds, mask_embeds), dim=1)
         else:
             if self._full_embed_gpu is not None:
                 # A borrowed embedding may use target-wide collectives, while

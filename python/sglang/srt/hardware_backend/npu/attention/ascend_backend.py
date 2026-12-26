@@ -4011,11 +4011,23 @@ class AscendAttnBackend(AttentionBackend):
                 mask = self.forward_metadata.ngram_attn_mask
                 sparse_mode = 0
             elif layer.attn_type == AttentionType.ENCODER_ONLY:
-                mask = None
-                sparse_mode = 0
+                mask = self.mtp_mask if is_swa_layer else None
+                sparse_mode = 4 if is_swa_layer else 0
             else:
                 mask = self.mtp_mask
                 sparse_mode = 4 if is_swa_layer else 3
+
+            bidirectional_swa = (
+                not is_ngram
+                and is_swa_layer
+                and layer.attn_type == AttentionType.ENCODER_ONLY
+            )
+            # Every query in the noncausal draft block can see the remaining
+            # draft tokens. A block-width right window is sufficient and avoids
+            # overflowing CANN's int32 position arithmetic with INT32_MAX.
+            next_tokens = 0 if is_swa_layer else FULL_ATTENTION_WINDOW
+            if bidirectional_swa:
+                next_tokens = self.speculative_num_draft_tokens
 
             if self.is_hybrid_swa or self.use_fias_v2_bsnd:
                 attn_output, _ = fused_infer_attention_score_v2(
@@ -4037,7 +4049,7 @@ class AscendAttnBackend(AttentionBackend):
                         if is_swa_layer
                         else FULL_ATTENTION_WINDOW
                     ),
-                    next_tokens=0 if is_swa_layer else FULL_ATTENTION_WINDOW,
+                    next_tokens=next_tokens,
                     learnable_sink=sinks,
                 )
             else:
@@ -4055,6 +4067,14 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_lengths=actual_seq_lengths,
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
                     sparse_mode=sparse_mode,
+                    **(
+                        dict(
+                            pre_tokens=layer.sliding_window_size,
+                            next_tokens=next_tokens,
+                        )
+                        if is_swa_layer and not is_ngram
+                        else {}
+                    ),
                 )
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             if (

@@ -4217,6 +4217,11 @@ class Scheduler(
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.uses_block_verify()
         ):
+            if isinstance(self.draft_worker, BaseSpecWorker):
+                error_msg = self.draft_worker.validate_request(req)
+                if error_msg is not None:
+                    self._reject_bad_request(req, error_msg)
+                    return
             if self.spec_algorithm.is_dfly():
                 error_msg = validate_dfly_request(
                     req,

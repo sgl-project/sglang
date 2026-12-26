@@ -371,7 +371,7 @@ class DFlashAttention(nn.Module):
             q, k = apply_qk_norm(
                 q, k, self.q_norm, self.k_norm, self.head_dim, allow_inplace=False
             )
-            q, k = self.rotary_emb(positions, q, k)
+            q, k = self.apply_qk_rope(positions, q, k)
             return q, k, v
 
         if self.attn.layer_id == 0:
@@ -559,6 +559,23 @@ class DFlashAttention(nn.Module):
         )
 
     def apply_qk_rope(self, positions, q, k):
+        if (
+            _is_npu
+            and k.ndim == 2
+            and q.dtype == torch.bfloat16
+            and self.rotary_emb.cos_sin_cache.dtype == torch.float32
+        ):
+            from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+            # Ordinary NPU RoPE selects the 3-D fused path for BF16 queries
+            # with an FP32 cache. Preserve the flattened MRoPE and other
+            # ordinary RoPE paths, which use a different operator.
+            if not isinstance(self.rotary_emb, MRotaryEmbedding):
+                q_shape, k_shape = q.shape, k.shape
+                q = q.reshape(q.shape[0], q.shape[-1] // self.head_dim, self.head_dim)
+                k = k.reshape(k.shape[0], k.shape[-1] // self.head_dim, self.head_dim)
+                q, k = self.rotary_emb(positions, q, k)
+                return q.reshape(q_shape), k.reshape(k_shape)
         return self.rotary_emb(positions, q, k)
 
     def kv_proj_only(
@@ -597,7 +614,7 @@ class DFlashAttention(nn.Module):
     def apply_k_rope(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         # Match K shape so RoPE kernel head-count check passes on all backends.
         dummy_q = k.new_empty(k.shape)
-        _, k = self.rotary_emb(positions, dummy_q, k)
+        _, k = self.apply_qk_rope(positions, dummy_q, k)
         return k
 
 
@@ -2293,6 +2310,19 @@ class CandidateSelector(nn.Module):
             anchor_token_ids=anchor_token_ids,
             top_k=self.top_k,
         )
+
+    def greedy_path(
+        self, *, candidate_ids: torch.Tensor, scores: torch.Tensor
+    ) -> torch.Tensor:
+        """Walk the same conditional argmax path without sampling or q rows."""
+        initial_indices = scores[:, 0, 0].argmax(dim=-1)
+        edges = scores.shape[1] - 1
+        if edges == 0:
+            path_indices = initial_indices[:, None]
+        else:
+            maps = scores[:, 1:].argmax(dim=-1)
+            path_indices = _follow_maps(maps, initial_indices, int(edges))
+        return candidate_ids.gather(-1, path_indices.unsqueeze(-1))[:, :, 0]
 
     def sample_path(
         self,
