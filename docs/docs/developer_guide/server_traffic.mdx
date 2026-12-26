@@ -261,10 +261,30 @@ python3 -m sglang.benchmark.server_traffic \
 Each entry is `KEY:VALUE` in milliseconds, with `KEY` one of `ttft`, `tpot`, `e2el` (end-to-end latency). A request is good if it succeeded and met every listed SLO; a single-token response has a TPOT of 0. The run then also prints:
 
 - Request goodput (req/s): good requests per second
+- Output token goodput (tok/s): output tokens of good requests per second
 - SLO attainment (%): good requests over all requests sent, so failed requests count as misses
 - One attainment line per listed SLO, which shows which SLO is the binding one
 
 Sweeping `--request-rate` and reading goodput gives the highest rate the deployment sustains within its SLOs: throughput keeps rising or flattens under overload, goodput peaks and then falls.
+
+### Cost per token
+
+Pass the hourly price of the deployment under test with `--cost-per-hour` (in dollars, e.g. the $/GPU-hour rental price times the number of GPUs, or an amortized hardware plus power cost) to turn throughput into cost per million tokens:
+
+```bash Command
+python3 -m sglang.benchmark.server_traffic \
+  --backend sglang --host 127.0.0.1 --port 30000 \
+  --dataset-name random --num-prompts 512 --max-concurrency 32 \
+  --goodput tpot:50 --cost-per-hour 1.50
+```
+
+The run then also prints:
+
+- Cost per 1M output tokens ($): `cost_per_hour / (output_throughput * 3600) * 1e6`
+- Cost per 1M total tokens ($): the same with input and output tokens counted
+- Cost per 1M good output tokens ($), with `--goodput`: the same over the output tokens of good requests only, so tokens that missed an SLO still cost money but earn none
+
+The costs use the throughput over the full benchmark duration. Sweeping `--max-concurrency` and reading the good-token cost picks the cheapest operating point that still meets the SLOs: cost per token falls as the batch grows until latency misses the SLO, then the good-token cost rises again.
 
 ### Steady state
 
@@ -287,7 +307,8 @@ When `--output-file` is set, one JSON object is appended per run. Base fields:
 - Duration and totals: completed, total_input_tokens, total_output_tokens, retokenized totals
 - Throughputs and latency statistics as printed in the console
 - `accept_length` when available (sglang)
-- `goodput_slos_ms`, `request_goodput`, `slo_attainment`, `slo_attainment_by_metric` when `--goodput` is given
+- `goodput_slos_ms`, `request_goodput`, `output_token_goodput`, `slo_attainment`, `slo_attainment_by_metric` when `--goodput` is given
+- `cost_per_hour`, `cost_per_1m_output_tokens`, `cost_per_1m_total_tokens`, `cost_per_1m_good_output_tokens` when `--cost-per-hour` is given (a cost is `null` when its throughput is 0; the good-token cost is also `null` without `--goodput`)
 - `steady_state` when `--steady-state-concurrency-ratio` is given
 
 With `--output-details`, an extended object also includes arrays:
