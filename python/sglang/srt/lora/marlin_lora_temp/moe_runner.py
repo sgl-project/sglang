@@ -90,12 +90,12 @@ def _use_multi_shared_outer_decode_factorization(
     intermediate_size: int,
     ep_active: bool,
 ) -> bool:
-    """Select the B200 direct-decode factorization for two to four slots."""
+    """Select the SM100/SM103 direct-decode factorization for two to four slots."""
 
     slots = lora_info.gate_up_lora_a_weights.shape[0]
     if not (
         hidden_states.is_cuda
-        and torch.cuda.get_device_capability(hidden_states.device) == (10, 0)
+        and torch.cuda.get_device_capability(hidden_states.device) in ((10, 0), (10, 3))
         and hidden_states.dtype == torch.bfloat16
         and not ep_active
         and slots >= 2
@@ -174,7 +174,7 @@ def _use_fused_shared_outer_tail(
         and router_topk == 6
         and lora_info.max_lora_rank == 32
         and hidden_states.dtype == torch.bfloat16
-        and torch.cuda.get_device_capability(hidden_states.device) == (10, 0)
+        and torch.cuda.get_device_capability(hidden_states.device) in ((10, 0), (10, 3))
     )
 
 
