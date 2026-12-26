@@ -1,0 +1,519 @@
+---
+title: "Reusing CUDA graphs during live code updates"
+metatags:
+    description: "Test a kernel replacement on an idle development engine and verify or undo the resulting CUDA graph changes."
+---
+
+This experimental feature is off by default. It keeps editable copies of CUDA graphs
+captured by the engine. A compatible kernel change can reuse the original graph inputs
+and outputs instead of running the model forward again to capture every batch size.
+It does not reload installed packages or provide a production update endpoint.
+
+## Try the development example
+
+Use a CUDA build with `cuda.bindings` and the PyTorch graph capture-end hook.
+Set the flag **before** initializing the engine. Do not enable CUDA graph deduplication
+or restore graphs from a persistence archive: these graphs do not have trustworthy
+editable templates.
+
+```bash
+SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python scripts/playground/live_update_cuda_graph_demo.py \
+  --model-path Qwen/Qwen3-0.6B --out-dir /tmp/graph-demo
+```
+
+The example changes SiLU to GELU-tanh on purpose. Patched generations should change;
+undo should restore the baseline. Inspect `patch.json` for the plan and node counts
+and `summary.json` for generation comparisons. Run only on an idle development
+engine, with trusted launchers and no concurrent requests.
+
+| Decision | Meaning |
+| --- | --- |
+| `KEEP` | No affected launch was found. |
+| `PATCH` | Update compatible nodes in place. |
+| `REINSTANTIATE` | Install a replacement executable from an edited template. |
+| `RECAPTURE` | Do not apply the edit. The development RPC reports this decision; the caller must arrange recapture or restart. |
+
+For a kernel sweep, check `applied` before timing or undoing a swap or edit.
+If false, the demo exits with `plan.reasons` and shuts down the engine.
+`plan.action` describes the **plan**, not the outcome. A `PATCH` can install a
+new executable if an op needs a splice or the driver refuses an in-place update.
+`receipt.installed` counts replacements made by that operation. Neither a
+splice nor a new executable implies a full recapture.
+
+Use `op="bench", graphs=1, details=True` to inspect individual replay times.
+`us` covers only the sample, but `installed` counts **all** currently replaced
+executables with the requested tag. Each `details` item reports the zero-based
+`index` within that tag's current registry order, median `us` and `replaced`
+status. Indices are not stable across recaptures.
+
+Compare matching shapes through the engine's `graph.replay()` path. For
+accuracy checks, flush the prefix cache before each generation and submit the
+same prompts together: different batch boundaries can change greedy output
+even when undo restores every node.
+
+Each swap or edit commits only when all participating ranks succeed. If swap A
+committed and swap B fails during apply, the failing rank rolls back its partial
+work and successful peers undo only B. After a clean rollback you can retry B
+or undo A. If rollback itself fails, stop using the engine and restart it:
+the development RPC cannot recapture the graphs.
+
+The dense activation RPC checks distinct captured input sizes in addition to the
+explicit probe shapes. It reads `ActivationParams` from the old launch, not just
+the grid dimensions. It cannot infer shapes for arbitrary kernel ABIs. A changed
+specialization or an unsupported activation layout requires recapture.
+
+With `infer_launch=True`, the RPC checks an inferred rule against the new
+launcher's grid, block and dynamic shared memory at every captured shape.
+An inferred override requires the canary. A mismatch requests recapture
+before replaying that shape, even if extra blocks would only process padding.
+An explicit `block` override is a separate experiment: its default grid
+scaling preserves thread coverage, not the replacement's actual CTA count.
+
+### Programmatic dependent launch (PDL)
+
+In the activation RPC, `pdl_safe=True` **requests** that the updater retain
+programmatic input dependencies. It does not override verification. For the
+reviewed dense SiLU and GELU launchers and the separate SiLU demo build, the
+updater captures a producer followed by the replacement at each distinct
+captured shape. It compares replay with a synchronized reference and checks the
+consumer's function, launch configuration, dependency type and CUDA ports.
+
+If any shape lacks this evidence, or the canary is disabled, the updater
+converts incoming PDL edges to full dependencies and reinstantiates affected
+graphs. A replay mismatch requires recapture. The updater checks live edge
+signatures again before editing a graph. This check cannot prove that arbitrary
+device code waits before reading its inputs: the reviewed kernels use the same
+compile-time flag for the launch attribute and `PDLWaitPrimary`. Direct
+`KernelSwap` and `OpSwap` users must still establish that contract themselves
+or leave `pdl_safe` off.
+
+### Region canaries and dispatch
+
+`verify_region_swap` compares bytes by default. A floating-point mismatch reports
+the output or state slot and the maximum absolute and relative error. If the
+operator has an explicit error budget, `output_tolerances={0: (1e-5, 1e-4)}`
+allows only finite values satisfying `abs(got - ref) <= 1e-5 + 1e-4 * abs(ref)`
+in output 0. Other outputs, IDs and mutable state remain byte-exact. Templates
+and private targets require exact results. Do not choose a tolerance just to
+make a failed sample pass.
+
+For a scratch-backed launcher or per-site template with multiple known launch
+configurations, pass `alternate_launchers=(other_launcher,)`. Each launcher
+must independently pass the same samples and produce one stable fingerprint
+per I/O signature. The updater checks the actual launch at every site against
+that signature's verified set before editing any graphs. An unseen launch
+requests recapture; static templates cannot select variants.
+
+On PyTorch `2.15.0+cu134`, scratch regions may opt into
+`RegionSwap(..., canonicalize_aten=True)` for the reviewed FP32 Mean/NormTwo
+reductions and BF16-to-FP32 conversion. BF16 scalar Clamp (including ReLU),
+broadcast Mul and Sum additionally require the reviewed SM 10.0/10.3
+specializations with matching parameter offsets and sizes. These ATen kernels
+can carry different bytes in unused fields on every capture. The canary and live graph both
+launch with those fields zeroed. Active dimensions, strides, scalars and
+pointers remain checked. Unrecognized kernels retain their original bytes;
+other PyTorch builds must leave this option disabled.
+
+### Supported nodes in a replacement chain
+
+`OpSwap` and `RegionSwap` support kernels, memsets and empty dependency nodes
+in a linear chain. A verified `RegionSwap` can also replace a linear or pitched
+2D/3D device-to-device memcpy on the current GPU. Both spans of a new copy must fit
+entirely in the site's declared input, output or scratch buffers. The destination must be
+an output or scratch, and the spans must not overlap. Verification binds the
+buffer slots, byte offsets and copy length, not the canary's addresses.
+For pitched copies it also binds both origins, pitches, slice heights and the
+box dimensions. The entire span from each base through the last byte, including
+padding, must fit one buffer. CUDA arrays and peer transfers are not supported.
+An old **linear** copy being removed may also read a local graph-pool intermediate
+after checking its CUDA context and allocation bounds. Its address never
+enters the replacement.
+
+For a reference that creates **private intermediate copies**, pass the same
+decorated reference to `verify_region_swap` and `record_region`:
+
+```python
+from sglang.srt.live_update.cuda_graph.registry import map_region_copies
+
+@map_region_copies
+def reference(x):
+    padded = torch.nn.functional.pad(x, (4, 4))
+    return padded[4:-4].neg()
+```
+
+During the original capture only, this tracks fresh contiguous CUDA results of
+ATen pad, clone and scalar masked-fill. It holds both storages until the region
+returns, which can increase peak capture memory but prevents the allocator from
+reusing a temporary's address for an output. Do not let temporaries escape the
+region. Removal requires a full source copy into a bounded, non-overlapping
+slice of its paired private destination. Returning even a narrow view of that
+destination makes it subject to normal output bounds. The replacement cannot
+bind private addresses; use `scratch` for its own intermediates. Use a single
+unsegmented region and opt in before recording, not after capture.
+
+For a **fixed lookup table**, a `RegionSwap` can remove one leading host-to-device
+copy followed only by kernels. Before capturing the original graph, declare the
+upload in the reference function:
+
+```python
+from sglang.srt.live_update.cuda_graph.registry import upload_region_table
+
+def reference(x):
+    table = upload_region_table(packed_cpu_table, x.device)
+    return x + table
+
+def replacement(x, *, out, table):
+    torch.add(x, table, out=out[0])
+```
+
+Use a contiguous 1-D CPU tensor that is constant across replays. The reference
+must keep the uploaded tensor private to the region. Verification checks the
+copy addresses and length and binds the table dtype, length and content hash
+to the I/O signature. Each site gets its own read-only GPU copy, separate from
+optional writable `scratch`. Undo restores the original upload from a pinned
+snapshot. Use a kernel-only launcher and byte-exact verification without mutable
+inputs, templates or private targets. An existing graph with an undeclared
+upload cannot opt in retroactively.
+
+If a **fixed upload is itself the entire output**, return
+`upload_region_table(host, x.device, as_output=True)` directly. The reference
+must contain just that one copy, returning the full vector without a cast or
+slice. The replacement takes `out=` (no `table=`) and must write it with one
+kernel. Its launch fingerprint includes literal argument bytes, so a change
+to inline constants cannot reuse a previous canary. The pinned snapshot is
+retained for undo, without creating a second device table. Never use this for
+host data that must change between replays.
+
+For **dynamic host data**, keep the transfer nodes in the original graph.
+Register each contiguous pinned CPU buffer at capture time:
+
+```python
+@recorded_region("stage", host_buffers=(incoming, outgoing))
+def stage(x):
+    x.copy_(incoming, non_blocking=True)
+    y = compute(x)
+    outgoing.copy_(y, non_blocking=True)
+    return y
+
+# Verify the pure computation, not stage(). Neither the canary nor the
+# replacement launcher should ever read or write these live host buffers.
+swap = verify_region_swap(spec, compute, replacement, [(sample,)])
+```
+
+Leading H2D must target a declared input; trailing D2H must read a declared
+output. Each linear transfer must match both buffers' addresses, byte counts
+and dtype exactly. The graph retains pinned storage through replay and undo.
+Update contents only after the previous replay has completed. Never resize
+the storage or reuse it concurrently. Do not combine this with a fixed table.
+
+`RegionSwap` also **preserves synchronization at the boundary** of a recorded
+linear region. Leading event or external semaphore waits and trailing event
+records or external semaphore signals stay in the parent graph. For example,
+`Wait → A → B → Record` can become `Wait → Fused → Record`. Keep the original
+events, imported semaphores and backing resources alive through replay and undo.
+Pass only the computation to `verify_region_swap`; neither the canary nor the
+replacement should wait on or signal production resources.
+
+```python
+def recorded(x):
+    ready.wait()
+    y = compute(x)
+    done.record()
+    return y
+
+# Capture with registry.record_region(name, recorded, x).
+swap = verify_region_swap(spec, compute, replacement, [(sample,)])
+```
+
+For **unchanged host callbacks** before or after the computation, explicitly
+opt in with `@recorded_region("name", preserve_host_callbacks=True)` or
+`registry.record_region(name, recorded, x, preserve_host_callbacks=True)`.
+The graph keeps the original callback and `userData` addresses. The caller
+must keep both alive until all replays and possible rollbacks have finished.
+Callbacks may not call CUDA APIs, refer to private intermediates of the
+replaced computation or depend on its implementation. Keep them out of both
+verification functions. Only normal replay should execute these side effects.
+
+To retain **BatchMemOp** nodes before or after the computation, set
+`preserve_batch_mem_ops=True` on `recorded_region` or `record_region`. The
+batch is opaque and stays at its original position; the update does not run,
+rewrite or rebind it. Keep flags and other external resources alive through
+undo. They must not refer to private temporaries of the replaced computation.
+`BatchMemOp` is distinct from batched memcpy and fabric copy nodes.
+
+For **synchronization or callbacks inside a linear region**, name each
+computation and mark the tensors passed across each group of side effects.
+For example, `A → B → Record → Host → Wait → C → D` can become
+`AB → Record → Host → Wait → CD`, but not a single fused kernel.
+
+```python
+from sglang.srt.live_update.cuda_graph.registry import recorded_region, region_barrier
+
+@recorded_region(("produce", "consume"), preserve_host_callbacks=True)
+def pipeline(x):
+    y = produce(x)
+    with region_barrier(y):
+        done.record()     # torch.cuda.Event(external=True)
+        enqueue_notice()  # enqueue the original CUDA host callback
+        ready.wait()      # another external event
+    return consume(y)
+
+def checked(name, reference, launcher, sample):
+    spec = RegionSwap(region=name, communication=KernelCommunication.LOCAL)
+    return verify_region_swap(spec, reference, launcher, [(sample,)])
+
+swaps = [
+    checked("produce", produce, fused_produce, sample),
+    checked("consume", consume, fused_consume, produce(sample)),
+]
+# Submit both swaps together, with op_impls keyed by "produce" and "consume".
+```
+
+`registry.record_region(("produce", "consume"), pipeline_fn, x, ...)` also
+works with an undecorated function. Use distinct names and one nonempty
+`region_barrier(*tensors)` between each pair of segments. The tensors are
+the complete output tuple of one segment and positional inputs of the next.
+Keep them live and unaliased across the barrier. Each segment
+must satisfy the ordinary region contract on its own. Verify each changed
+segment against its pure reference, including representative intermediate
+values: matching the final result alone cannot verify a producer.
+
+Event waits/records, external semaphore waits/signals, opted-in host callbacks,
+BatchMemOp and declared dynamic host copies may appear inside the block.
+Such copies must bind a handoff tensor. If H2D overwrites a handoff, supply
+post-upload samples to the consumer canary; otherwise leave the handoff
+unchanged. The block marks existing nodes; it
+does not issue synchronization itself. Keep their resources alive through
+undo and never include them in a canary or replacement launcher. Unmarked
+interior effects, empty segments, branches into the chain, changes to the
+barrier itself and fusion across it require recapture. Segmented recording
+does not support table uploads or dispatch templates. This support does not
+extend to `OpSwap`, schedule edits or isolated whole-graph `ReplayCheck`.
+
+`RegionSwap` can replace **one child graph as a unit**. Record only the
+child node in the region, leaving neighboring operations outside. For example,
+`A → Child(B → C) → D` can become `A → Fused → D`. The replacement must
+be a flat kernel chain. The original child can contain fork/join branches,
+empty dependency nodes, bounded D2D copies, output memsets and nested children
+up to eight levels deep, counting
+the recorded child as level one. Each level must have one entry and one exit,
+ordinary dependencies and at least one computation. Only local, deterministic
+kernels are allowed. The caller must ensure concurrent branches are race-free.
+Child copies must bind declared input/output spans, with writes to outputs
+only. Memset geometry, fill values and copy locations are part of the child
+fingerprint. Host transfers, callbacks, synchronization nodes and private
+intermediate addresses remain unsupported inside a child.
+
+Use flat arguments: bind all inputs and outputs directly, pass small scalar
+literals or null pointers, and do not reference hidden buffers. Unknown nonzero
+64-bit arguments are rejected, even if they are scalars. Verification binds
+each launch to its predecessors and nesting, not to CUDA node handles or
+enumeration order. Parallel nodes with identical launches and identical
+predecessors are rejected because their downstream uses cannot be distinguished.
+
+The reference must capture the child and compute the same result eagerly.
+Verification replays both the original child and the replacement against
+eager, byte for byte. A change in launches, tensor bindings, dependencies or
+nesting requires fresh verification. Templates, mutable inputs, private build switches and
+output tolerances are not supported here. Replace all children in an affected
+parent together: the install and direct kernel scans require a flat graph.
+Undo retains the original child and its kernel references.
+
+Other host transfers remain unsupported. CUDA does not allow `cuGraphClone`
+on graphs containing allocation, free or conditional nodes; these cannot use
+the clone-and-undo path. Template-based and private operator launchers require
+kernels only.
+
+## Match forward edits to captured sites
+
+With graph reuse enabled, `get_registry().scope("decode")` observes selected
+returns and tensor calls during capture. The standalone observer requires
+Python 3.12 or later and a free monitoring tool ID; it does not replace an
+existing profiler. Call-site matching depends on the Python bytecode layout.
+Missing observations are not evidence that the edit is safe.
+When the service stage recorder is armed, it remains responsible for forward
+observations. Enrolled operators use local start and return events on their
+own code objects and need a free monitoring ID. A recorder gap or unavailable
+ID prevents automatic reuse.
+
+For example, given a single-exit `Layer.forward` in `srt/layers/example.py`
+ending in `y = self.proj(x); return y`, insert `y.mul_(0.5)` before the
+return. Pass the complete old and new file contents to the adapter:
+
+```python
+from sglang.srt.live_update.cuda_graph.forward import forward_swaps
+from sglang.srt.live_update.cuda_graph.registry import get_registry
+
+mappings = forward_swaps(
+    "srt/layers/example.py::Layer.forward", old_source, new_source,
+    get_registry().entries(),
+)
+```
+
+Each pair contains a verified swap and its launcher. The caller still owns
+the source plan, eager bindings, rank agreement and rollback. Do not catch
+a refusal and continue with only some of the edits. This API does not start
+an HTTP server or execute a recapture.
+
+For edits to multiple `forward` methods in one file, use
+`source_swaps(keys, old_source, new_source, entries)` with all affected keys.
+The adapter rejects changes outside those bodies. Adjacent unary regions
+can change together only if the captured sites form a complete chain with
+matching buffers and disjoint nodes.
+
+Use only mutable, contiguous 2-D FP16, BF16 or FP32 activations. Recognized
+sites include post-logits, direct `StageBoundary.prepare` results and short
+unary or two-input gate chains. A covered local JIT kernel and a region can
+share one `REINSTANTIATE` only with disjoint nodes and sources, full launch
+coverage and unchanged launch settings. Triton MoE warmup compiles recorded
+specializations without running the candidate; it never replaces the
+per-sample eager and replay checks.
+
+### Local kernels with indexed inputs or multiple outputs
+
+`prepare_kernel_operator(provider, entries, communication=...)` in
+`cuda_graph.operator_replay` checks call counts **per graph** before sharing
+probes across identical layouts. For every output it compares the old and new
+eager results and replays the replacement on private storage. Every captured
+function and launch configuration must be covered. This path requires a
+certified local build, an unchanged launcher and equivalent results.
+
+- `TritonMoEOperator` uses the original compiled function and valid padded
+  routing indices for `fused_moe_kernel`. It also covers the reduction.
+- `RouteWarpOperator` checks the CUDA JIT manifest and recorded sites, then
+  verifies both softmax weights and integer expert IDs.
+
+Pass the result as `{prepared.key: prepared}` to `OperatorTransaction`.
+The existing `build_triton_moe_swaps` and `build_route_warp_swaps` entry
+points use the same checks; their build adapters still own module lifetimes.
+Use a dedicated provider for a new input domain, not a dense random probe.
+
+To exercise small-batch dispatch, tile changes, autotuning and expert
+selection on one GPU, run `python test/manual/live_update/bench_moe_dispatch.py`
+and repeat with `--controls`. These tests explicitly record the operator.
+They compare launches and outputs with recapture and a fresh process, not
+automatic service decisions. `apply_ms` excludes warmup and verification.
+
+## Record a trusted dense operator
+
+On CPython 3.12+, pass `operators=(op,)` to the **outermost** registry
+scope. Use `Operator.from_function(fn, output=1)` for a single launch
+that writes its second argument and returns `None`. Omit `output` for a
+function returning one fresh tensor. Monitoring is local to the registered
+Python code objects and the capture thread. It works with imported aliases.
+An empty tuple disables the default MoE reduction observer.
+
+The provider must establish locality and statelessness before enrollment.
+The observer cannot infer them from CUDA arguments. Inputs must be dense,
+disjoint FP16, BF16 or FP32 buffers. Do not register indirect indexing,
+collectives, RNG, persistent state, or operators with hidden workspace.
+Verification uses private random tensors, not captured activations. A
+missing observer, incomplete shape map or invalid canary refuses reuse.
+
+At a drained barrier, `OperatorTransaction.from_source` takes a `GraphStep`,
+the source plan, relative path, old and new source, and a mapping from
+registered keys to `(op, staged_launcher)` pairs. It resolves direct
+same-file callers of private helpers. Providers supply trusted staged
+launchers, not arbitrary code found by the source walker. A returned-tensor
+replacement must implement the original math with `out=(dst,)` and no
+allocations. A stage is checked against its new eager semantics.
+
+`OperatorTransaction.from_dispatch(step, module, plan, old, new)` also
+stages and switches the eager binding for the audited MoE reduction.
+Only private variants with equivalent math, shape-based selection, tile
+changes and bounded warp tuning are supported. No module initializer runs.
+Vote on `transaction.decision` before `commit()`. Use `rollback()` in
+reverse order, including on successful peers after a failed rank. For
+other operators the provider owns the eager switch: pass paired atomic
+`activate` and `restore` callbacks, or omit both for graph-only changes.
+`GraphStep` binds the inverse to the receipt: direct `step.undo()` during
+peer compensation restores the eager binding too. Do not restore it twice.
+The rank-local API does not implement transport or start a server.
+
+```bash
+python test/manual/live_update/bench_moe_dispatch.py --automatic
+python test/manual/live_update/bench_moe_dispatch.py --automatic --controls
+python test/manual/live_update/bench_operator_reuse.py --cycles 100
+```
+
+The cross-library benchmark reports median replay time against a fresh
+capture of the **same** replacement. It is a microbenchmark, not a serving
+throughput measurement. With a separate full Live Update server, set
+`LU_REQUIRE_OPERATOR_REUSE=1` for `check_moe_dispatch_service.py` to fail
+on restart, recapture, or a missing graph apply.
+
+## Verify a complete graph
+
+For a deterministic single-rank test, supply a `ReplayCheck` for **each affected
+graph**. The eager function runs the entire updated forward, including neighboring
+operators. Return a tuple even for one output. For example, given a captured graph
+`g` computing `activation(x).neg()` into `y` and a verified replacement `swap`:
+
+```python
+from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
+from sglang.srt.live_update.cuda_graph.spec import GraphAction
+from sglang.srt.live_update.cuda_graph.step import GraphStep
+
+step = GraphStep()
+decision = step.decide(plan=plan, swaps=[swap])
+if decision.action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+    check = ReplayCheck(
+        reset=lambda: x.copy_(saved_input),
+        eager=lambda: (new_activation(x).neg(),),
+        outputs=(y,),
+    )
+    step.rebuild(replay_checks={g: check})
+    step.undo()  # restore the original executable after the test
+```
+
+Use isolated buffers. `reset` must restore every input and mutable state in place
+before eager, before replay and after verification. Outputs must be independent,
+write-only buffers: the check overwrites them before replay to detect missing
+stores. A byte mismatch or an exception rolls back the entire update. Do not use
+this check for collectives, RNG, live KV caches or other external side effects.
+It is opt-in because the updater cannot reconstruct the model's inputs or state.
+
+## Adapter responsibilities
+
+Pass the matching old and new builds to `rank.graph_swaps`. The adapter must
+identify every affected old CUDA module through `graph_kernels` and return exact
+function mappings through `graph_swaps`. Missing provenance or a launch from
+an affected module without a mapping prevents reuse. This is a module-level
+check: the adapter still owns source and header dependency discovery. Direct
+operator probes do not by themselves establish source coverage.
+
+## Finalize a verified update
+
+Pass the bindings returned by `adapter.activate` to `step.rebuild` even on
+`KEEP`: an eager-only binding can be needed for rollback without appearing in a
+graph. After **all ranks** verify the commit, while the engine is still idle,
+finalize on each rank with the same rollback depth:
+
+```python
+step.rebuild(previous_builds=previous)
+# After the verification barrier:
+result = step.finalize(
+    adapters=adapters,
+    loaded=loaded,  # complete rank-local mapping: KernelBuild -> resident bytes or None
+    active=active,  # all current bindings, including eager-only kernels
+    keep=1,
+    max_builds=8,
+    max_bytes=512 * 1024**2,
+)
+```
+
+`keep` counts the newest undo receipts to retain. Retiring older
+receipts is irreversible. The adapter must identify all modules of each build
+and unload only the build requested. Do not include staged builds still needed
+by another transaction as release candidates: pin them in `active`. Report
+deferred builds again in the next inventory. A hidden PyTorch executable can
+still reference a library after its last undo receipt is retired.
+
+Limits apply **after** cleanup to non-baseline builds. The byte limit uses
+adapter-reported sizes, not total GPU memory or `.so` file sizes. Unknown sizes
+under a byte limit or an exceeded limit produce `result.restart_reasons`; they
+never shorten rollback history. The parent must collect every rank's result and
+warm-restart the group on any restart request or finalization failure. This
+rank API does not itself restart workers. The development `retire` RPC checks
+the ranks' history depths but has no adapter inventory; its demo libraries still
+require explicit `release`.
