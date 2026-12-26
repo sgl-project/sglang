@@ -497,7 +497,6 @@ def initialize_model_parallel(
         pipeline_parallel_degree,
         classifier_free_guidance_degree,
         data_parallel_size,
-        "tp-sp-pp-cfg-dp",
     )
     global _DP
     assert _DP is None, "data parallel group is already initialized"
