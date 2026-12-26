@@ -182,12 +182,13 @@ class SparseMqaAttnBackend(AttentionBackend):
     def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
         # Verify lengths exclude the proposed tokens. Unknown host lengths
         # always take the sparse graph without a device synchronization.
-        if self.ordered:
-            return None
         extra = captured_req_width if capture_forward_mode.is_target_verify() else 0
-        return SeqLenBucketGraphVariants(
-            ((DSA_DENSE, self.index_topk - extra),), DSA_SPARSE
-        )
+        return _graph_variants(self, extra)
+
+    @property
+    def draft_graph_variants(self):
+        # Draft extend already includes the verify window in seq_lens_cpu.
+        return _graph_variants(self, 0)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Each replay refreshes the same causal window for all target layers.
@@ -683,6 +684,14 @@ class SparseMqaAttnBackend(AttentionBackend):
         return slots
 
 
+def _graph_variants(backend: SparseMqaAttnBackend, extra: int):
+    if backend.ordered:
+        return None
+    return SeqLenBucketGraphVariants(
+        ((DSA_DENSE, backend.index_topk - extra),), DSA_SPARSE
+    )
+
+
 class SparseMqaMultiStepDraftBackend:
     """Per-step sparse MQA backends for a chain MTP draft."""
 
@@ -696,6 +705,13 @@ class SparseMqaMultiStepDraftBackend:
         self.attn_backends = [
             SparseMqaAttnBackend(model_runner) for _ in range(speculative_num_steps - 1)
         ]
+        # Chain decode advances positions inside the graph, without changing
+        # the host mirror. Reserve the full draft before choosing a dense graph.
+        self.draft_graph_variants = (
+            _graph_variants(self.attn_backends[0], speculative_num_steps)
+            if self.attn_backends
+            else None
+        )
         self.token_to_kv_pool = model_runner.token_to_kv_pool
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
