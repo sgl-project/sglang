@@ -89,8 +89,10 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import MAX_LEN, SamplingParams
+from sglang.srt.sampling.stop_regex import IncrementalStopRegex
 from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.log_utils import print_info_once
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
@@ -1340,10 +1342,13 @@ class Req(ReqDllmMixin):
             avail,
         )
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        return self._stop_window_tail_len(
-            len(self.output_ids), new_accepted_len, self._stop_search_start_idx()
+    def _stop_token_window(
+        self, new_accepted_len: int, start_idx: Optional[int]
+    ) -> Optional[array[int]]:
+        tail_len = self._stop_window_tail_len(
+            len(self.output_ids), new_accepted_len, start_idx
         )
+        return self.output_ids[-tail_len:] if tail_len else None
 
     def _preview_stop_search_start_idx(
         self, accepted_tokens: List[int], model_config: Any
@@ -1438,10 +1443,10 @@ class Req(ReqDllmMixin):
         ):
             return ""
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
-        if tail_len <= 0:
-            return ""
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+        token_window = self._stop_token_window(
+            new_accepted_len, self._stop_search_start_idx()
+        )
+        return self.tokenizer.decode(token_window) if token_window else ""
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
@@ -1512,6 +1517,7 @@ class Req(ReqDllmMixin):
         self,
         new_accepted_len: int,
         *,
+        token_window: array[int],
         tail_str: str,
         stop_str: Optional[str] = None,
         stop_regex: Optional[str] = None,
@@ -1530,11 +1536,7 @@ class Req(ReqDllmMixin):
                 return None
             return match.group(0), len(text) - match.end()
 
-        tail_len = self._stop_match_tail_len(new_accepted_len)
-        if tail_len <= 0:
-            return None
-        start = len(self.output_ids) - tail_len
-        token_window = self.output_ids[start:]
+        start = len(self.output_ids) - len(token_window)
 
         # Old prefixes were checked in the previous step.
         for token_count in range(
@@ -1554,21 +1556,56 @@ class Req(ReqDllmMixin):
         matched_text, suffix_len = hit
         return len(self.output_ids), matched_text, suffix_len
 
+    @cached_property
+    def _incremental_stop_regex(self) -> Optional[IncrementalStopRegex]:
+        params = self.sampling_params
+        if (
+            not params.stop_strs
+            and len(params.stop_regex_strs) == 1
+            and params.stop_regex_max_len >= MAX_LEN
+        ):
+            return IncrementalStopRegex.create(
+                params.stop_regex_strs[0], self.tokenizer
+            )
+        return None
+
     def _check_str_based_finish(self, new_accepted_len: int = 1):
         if (
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
-            tail_str = self.tail_str(new_accepted_len)
+            # The matcher reads all output. The boundary can change after a restart.
+            start_idx = self._stop_search_start_idx()
+            if start_idx is None:
+                return False
+            matcher = self._incremental_stop_regex
+            if (
+                matcher is not None
+                and start_idx == 0
+                and not matcher.may_match(self.output_ids, new_accepted_len)
+            ):
+                return False
+            token_window = self._stop_token_window(new_accepted_len, start_idx)
+            if not token_window:
+                return False
+            tail_str = self.tokenizer.decode(token_window)
             if not tail_str:
                 return False
+            if matcher is not None and start_idx != 0:
+                print_info_once(
+                    "Falling back from incremental stop_regex matching to "
+                    "answer-only matching at a reasoning boundary."
+                )
 
             # Check stop strings
             if len(self.sampling_params.stop_strs) > 0:
                 for stop_str in self.sampling_params.stop_strs:
                     if stop_str in tail_str:
                         match = self._locate_str_stop_match(
-                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
+                            new_accepted_len,
+                            token_window=token_window,
+                            tail_str=tail_str,
+                            stop_str=stop_str,
                         )
                         if match is not None:
                             finished_len, _, suffix_len = match
@@ -1602,20 +1639,15 @@ class Req(ReqDllmMixin):
                             "BadRequestError",
                         )
                         break
-                    if matched:
+                    # An end-anchored pattern can match after a token
+                    # accepted mid-step but not after the last one.
+                    if matched or new_accepted_len > 1:
                         match = self._locate_str_stop_match(
                             new_accepted_len,
+                            token_window=token_window,
                             tail_str=tail_str,
                             stop_regex=stop_regex_str,
-                        )
-                    elif new_accepted_len > 1:
-                        # An end-anchored pattern can match after a token
-                        # accepted mid-step but not after the last one.
-                        match = self._locate_str_stop_match(
-                            new_accepted_len,
-                            tail_str=tail_str,
-                            stop_regex=stop_regex_str,
-                            full_window_matched=False,
+                            full_window_matched=matched is not None,
                         )
                     else:
                         match = None
