@@ -918,6 +918,23 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertEqual([c.name for c in result.calls], ["get_weather"])
         self.assertEqual(json.loads(result.calls[0].parameters), {"location": "Tokyo"})
 
+    def test_non_constant_dict_key_and_unpacking_skip_only_that_call(self):
+        """Non-constant dict keys (e.g. ast.Name) and dict unpacking ({**d})
+        previously raised AttributeError on k.value, escaping the per-call
+        handler and dropping every parseable sibling call."""
+        for text in (
+            "[get_weather(location='Tokyo'), search(query={key: 'val'})]",
+            "[get_weather(location='Tokyo'), search(query={**defaults})]",
+            "[get_weather(location='Tokyo'), search(query={'nested': {**{'a': 1}}})]",
+            "[get_weather(location='Tokyo'), search(query='x', **{'extra': 1})]",
+        ):
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual([c.name for c in result.calls], ["get_weather"])
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"location": "Tokyo"}
+                )
+
 
 class TestMistralDetector(unittest.TestCase):
     def setUp(self):
