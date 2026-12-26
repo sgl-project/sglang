@@ -204,6 +204,8 @@ _EXPORTS: dict[str, str] = {
     "ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
     "apply_ltx2_split_rotary_emb": "rope.ltx2_rotary_triton",
     "fused_ltx25_decoder_rope": "rope.ltx25_decoder_rope_jit",
+    "can_use_ltx25_decoder_qknorm_rope": "rope.ltx25_decoder_qknorm_rope_triton",
+    "fused_ltx25_decoder_qknorm_rope": "rope.ltx25_decoder_qknorm_rope_triton",
     "can_use_fused_inplace_qknorm_rope": "rope.qknorm_rope_jit",
     "fused_inplace_qknorm_rope": "rope.qknorm_rope_jit",
     "can_use_fused_rmsnorm_interleaved_rope": "rope.rmsnorm_interleaved_rope_cutedsl",
@@ -554,6 +556,12 @@ _register(
     op="nomas_qk_norm_mrope",
 )
 _register("fused_ltx25_decoder_rope", KernelBackend.JIT, op="ltx25_decoder_rope")
+_register(
+    "fused_ltx25_decoder_qknorm_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="ltx25_decoder_qknorm_rope",
+)
 _register(
     "fused_rope_rotate_half_fp32", KernelBackend.TRITON, op="rope_rotate_half_fp32"
 )
