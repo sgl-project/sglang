@@ -11,7 +11,8 @@ step and no rank waits in a collective that the others left.
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 import zmq
@@ -63,6 +64,16 @@ class CancelListener:
         return bool(request_ids) and all(
             self._is_cancelled(request_id) for request_id in request_ids
         )
+
+    def cancelled_mask(self, request_ids: Sequence[str | None]) -> list[bool]:
+        """Return per-entry cancellation flags, matching parent ids of split outputs."""
+        self._receive()
+        if not self._cancelled:
+            return [False] * len(request_ids)
+        return [
+            request_id is not None and self._is_cancelled(request_id)
+            for request_id in request_ids
+        ]
 
     def _receive(self) -> None:
         while True:
@@ -116,6 +127,70 @@ def init_request_cancel(endpoint: str, context: zmq.Context | None) -> None:
 
 def _is_checked(req: Req) -> bool:
     return req.cancellable and not req.is_warmup
+
+
+def _listener_cancelled_mask(
+    listener: Any, request_ids: Sequence[str | None]
+) -> list[bool]:
+    if listener is None:
+        return [False] * len(request_ids)
+    mask_fn = getattr(listener, "cancelled_mask", None)
+    if callable(mask_fn):
+        return [bool(flag) for flag in mask_fn(request_ids)]
+    return [
+        request_id is not None and bool(listener.is_cancelled([request_id]))
+        for request_id in request_ids
+    ]
+
+
+def resolve_surviving_indices(
+    request_ids: Sequence[str | None],
+    *,
+    cancellable: Sequence[bool] | None = None,
+    is_warmup: bool = False,
+) -> list[int] | None:
+    """Agree across replica ranks on which entries in ``request_ids`` survive.
+
+    Returns ``None`` when cancellation is disabled, skipped, or no entry was
+    cancelled. Returns the ordered surviving indices when some entries were
+    cancelled. Raises ``RequestCancelledError`` when every entry is cancelled.
+
+    On a replica of more than one rank this is a collective over the replica's
+    CPU gloo group: every rank must call it at the same point with the same
+    length of ``request_ids``.
+    """
+    if not _enabled or is_warmup or not request_ids:
+        return None
+    if cancellable is None:
+        can_cancel = [rid is not None for rid in request_ids]
+    else:
+        can_cancel = [
+            bool(flag) and rid is not None
+            for flag, rid in zip(cancellable, request_ids, strict=True)
+        ]
+    if not any(can_cancel):
+        return None
+
+    raw_mask = _listener_cancelled_mask(_listener, request_ids)
+    mask = [
+        bool(is_cancelled and allowed)
+        for is_cancelled, allowed in zip(raw_mask, can_cancel, strict=True)
+    ]
+    if model_parallel_is_initialized():
+        group = get_replica_group()
+        if group.world_size > 1:
+            decision = torch.tensor([int(flag) for flag in mask], dtype=torch.int32)
+            torch.distributed.broadcast(
+                decision, src=group.ranks[0], group=group.cpu_group
+            )
+            mask = [bool(item) for item in decision.tolist()]
+
+    if not any(mask):
+        return None
+    surviving = [idx for idx, is_cancelled in enumerate(mask) if not is_cancelled]
+    if not surviving:
+        raise RequestCancelledError([rid for rid in request_ids if rid is not None])
+    return surviving
 
 
 def raise_if_cancelled(reqs: list[Req]) -> None:

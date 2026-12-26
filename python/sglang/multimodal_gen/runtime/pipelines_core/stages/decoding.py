@@ -646,6 +646,12 @@ class DecodingStage(PipelineStage):
         else:
             frames = None
 
+        active_request_indices = None
+        if isinstance(batch.extra, dict):
+            raw_active = batch.extra.get("dynamic_batch_active_request_indices")
+            if isinstance(raw_active, list):
+                active_request_indices = list(raw_active)
+
         # Update batch with decoded image
         output_batch = OutputBatch(
             output=frames,
@@ -659,6 +665,7 @@ class DecodingStage(PipelineStage):
             metrics=batch.metrics,
             noise_pred=None,
             usage=batch.usage,
+            active_request_indices=active_request_indices,
         )
 
         return output_batch

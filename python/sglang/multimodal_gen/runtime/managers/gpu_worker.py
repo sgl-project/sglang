@@ -109,6 +109,10 @@ from sglang.multimodal_gen.runtime.pipelines_core import (
     Req,
     build_pipeline,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.batch_compaction import (
+    DynamicBatchLayout,
+    compact_output_batch_after_forward,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
@@ -922,14 +926,28 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                             os.remove(path)
                 raise
             # still on the scheduler thread, before saving or handing off to a thread
-            raise_if_cancelled(log_reqs)
+            active_req = (
+                result
+                if isinstance(result, Req)
+                else (log_reqs[0] if len(log_reqs) == 1 else None)
+            )
+            if (
+                not return_req
+                and len(log_reqs) == 1
+                and active_req is not None
+                and DynamicBatchLayout.from_req(active_req) is not None
+            ):
+                output_batch = self._to_output_batch(result)
+                compact_output_batch_after_forward(active_req, output_batch)
+            else:
+                raise_if_cancelled(log_reqs)
 
-            # disagg roles return raw Req so callers can keep and transfer intermediate tensors
-            # before converting it to OutputBatch
-            if return_req and isinstance(result, Req):
-                return result
+                # disagg roles return raw Req so callers can keep and transfer intermediate tensors
+                # before converting it to OutputBatch
+                if return_req and isinstance(result, Req):
+                    return result
 
-            output_batch = self._to_output_batch(result)
+                output_batch = self._to_output_batch(result)
 
             output_metrics = self._iter_output_metrics(output_batch)
             if self.is_output_rank and output_metrics and not current_platform.is_cpu():
@@ -1013,6 +1031,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if output_batch is None:
                 output_batch = OutputBatch()
             output_batch.error = f"Error executing {error_context}: {e}"
+            if isinstance(req.extra, dict):
+                active_indices = req.extra.get("dynamic_batch_active_request_indices")
+                if isinstance(active_indices, list):
+                    output_batch.active_request_indices = list(active_indices)
             if isinstance(e, IpcPeerTimeoutError):
                 output_batch.fatal_error = str(e)
             self._record_output_peak_memory(output_batch, is_warmup=req.is_warmup)
@@ -1723,6 +1745,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     @staticmethod
     def _req_to_output_batch(result: Req) -> OutputBatch:
+        active_indices = None
+        if isinstance(result.extra, dict):
+            raw_active = result.extra.get("dynamic_batch_active_request_indices")
+            if isinstance(raw_active, list):
+                active_indices = list(raw_active)
         return OutputBatch(
             output=result.output,
             audio=getattr(result, "audio", None),
@@ -1735,6 +1762,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             rollout_trajectory_data=getattr(result, "rollout_trajectory_data", None),
             noise_pred=getattr(result, "noise_pred", None),
             trajectory_decoded=getattr(result, "trajectory_decoded", None),
+            active_request_indices=active_indices,
         )
 
     @staticmethod

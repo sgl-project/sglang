@@ -58,6 +58,9 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     init_request_cancel,
     poll_cancellations,
 )
+from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+    RequestCancelledError,
+)
 from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
     BatchAdmissionController,
 )
@@ -491,6 +494,41 @@ class Scheduler(
                         reqs=reqs, error_msg=output_batch.error, cancelled=True
                     )
                 if output_batch.error:
+                    if output_batch.active_request_indices is not None:
+                        try:
+                            active_indices = [
+                                int(idx) for idx in output_batch.active_request_indices
+                            ]
+                        except (TypeError, ValueError):
+                            active_indices = []
+                        active_set = set(active_indices)
+                        if (
+                            active_set
+                            and len(active_set) == len(active_indices)
+                            and len(active_set) < len(reqs)
+                            and all(0 <= idx < len(reqs) for idx in active_set)
+                        ):
+                            logger.error(
+                                "Dynamic batch execution returned error for active "
+                                "member(s): %s",
+                                output_batch.error,
+                            )
+                            return [
+                                OutputBatch(
+                                    error=output_batch.error,
+                                    fatal_error=output_batch.fatal_error,
+                                )
+                                if req_index in active_set
+                                else OutputBatch(
+                                    error=str(
+                                        RequestCancelledError(
+                                            original_req.client_request_ids()
+                                        )
+                                    ),
+                                    cancelled=True,
+                                )
+                                for req_index, original_req in enumerate(reqs)
+                            ]
                     logger.error(
                         "Dynamic batch execution returned error. Skipping sequential fallback and returning errors: %s",
                         output_batch.error,
@@ -1191,6 +1229,21 @@ class Scheduler(
 
         merged_req.extra = deepcopy(merged_req.extra)
         merged_req.extra["dynamic_batch_seeds"] = dynamic_batch_seeds
+        merged_req.extra["dynamic_batch_original_request_ids"] = [
+            req.request_id for req in reqs
+        ]
+        merged_req.extra["dynamic_batch_active_request_indices"] = list(
+            range(len(reqs))
+        )
+        merged_req.extra["dynamic_batch_num_outputs_per_request"] = [
+            max(1, int(req.num_outputs_per_prompt or 1)) for req in reqs
+        ]
+        merged_req.extra["dynamic_batch_member_cancellable"] = [
+            bool(req.cancellable and req.request_id is not None) for req in reqs
+        ]
+        merged_req.extra["dynamic_batch_member_report_progress"] = [
+            bool(req.report_progress and req.request_id is not None) for req in reqs
+        ]
         merged_req.return_file_paths_only = base_req.return_file_paths_only
         if merged_req.return_file_paths_only:
             dynamic_output_paths: list[str] = []
@@ -1258,9 +1311,48 @@ class Scheduler(
     def _split_batched_output(
         self, output_batch: OutputBatch, reqs: List[Req]
     ) -> List[OutputBatch] | None:
-        """Split a merged result only when outputs map one-to-one to requests."""
-        per_req_counts = [req.num_outputs_per_prompt for req in reqs]
-        total_items = sum(per_req_counts)
+        """Split a merged result back into the original request order.
+
+        When ``output_batch.active_request_indices`` records a strict subset of
+        requests that survived mid-batch compaction, dropped slots receive
+        cancelled ``OutputBatch`` entries while surviving slots keep their exact
+        output mapping (including multi-output jobs).
+        """
+        per_req_counts = [max(1, int(req.num_outputs_per_prompt or 1)) for req in reqs]
+        if output_batch.active_request_indices is None:
+            active_request_indices = list(range(len(reqs)))
+        else:
+            try:
+                active_request_indices = [
+                    int(index) for index in output_batch.active_request_indices
+                ]
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Invalid dynamic batch active_request_indices: %s",
+                    output_batch.active_request_indices,
+                )
+                return None
+
+        if (
+            not active_request_indices
+            or len(set(active_request_indices)) != len(active_request_indices)
+            or any(index < 0 or index >= len(reqs) for index in active_request_indices)
+        ):
+            logger.warning(
+                "Invalid dynamic batch active_request_indices: %s",
+                active_request_indices,
+            )
+            return None
+
+        active_offsets: dict[int, tuple[int, int]] = {}
+        active_positions: dict[int, int] = {}
+        total_items = 0
+        for active_pos, req_index in enumerate(active_request_indices):
+            req_count = per_req_counts[req_index]
+            active_offsets[req_index] = (total_items, total_items + req_count)
+            active_positions[req_index] = active_pos
+            total_items += req_count
+
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
@@ -1297,15 +1389,27 @@ class Scheduler(
             return None
 
         outputs: list[OutputBatch] = []
-        start = 0
-        for req_index, (req, req_count) in enumerate(zip(reqs, per_req_counts)):
-            end = start + req_count
-            metrics = (
-                deepcopy(output_batch.metrics_list[req_index])
-                if output_batch.metrics_list is not None
-                and req_index < len(output_batch.metrics_list)
-                else deepcopy(output_batch.metrics)
-            )
+        for req_index, req in enumerate(reqs):
+            if req_index not in active_offsets:
+                outputs.append(
+                    OutputBatch(
+                        error=str(RequestCancelledError(req.client_request_ids())),
+                        cancelled=True,
+                    )
+                )
+                continue
+
+            start, end = active_offsets[req_index]
+            active_pos = active_positions[req_index]
+            if output_batch.metrics_list is not None:
+                if len(output_batch.metrics_list) == len(active_request_indices):
+                    metrics = deepcopy(output_batch.metrics_list[active_pos])
+                elif req_index < len(output_batch.metrics_list):
+                    metrics = deepcopy(output_batch.metrics_list[req_index])
+                else:
+                    metrics = deepcopy(output_batch.metrics)
+            else:
+                metrics = deepcopy(output_batch.metrics)
             split = OutputBatch(
                 output=self._slice_batched_value(
                     output_batch.output, start, end, total_items
@@ -1346,7 +1450,6 @@ class Scheduler(
             if split.metrics is not None:
                 split.metrics.request_id = req.request_id
             outputs.append(split)
-            start = end
 
         return outputs
 

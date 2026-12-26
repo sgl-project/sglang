@@ -142,6 +142,9 @@ from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
 )
 from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
+from sglang.multimodal_gen.runtime.pipelines_core.batch_compaction import (
+    compact_denoising_batch,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
     register_loaded_transformer,
@@ -2263,6 +2266,36 @@ class DenoisingStage(PipelineStage):
         self._finalize_denoising_loop(ctx, batch, server_args)
         return batch
 
+    def _check_cancelled_or_compact(
+        self,
+        ctx: DenoisingContext,
+        batch: Req,
+        server_args: ServerArgs,
+        *,
+        progress_bar: Any = None,
+        previewer: LatentPreviewer | None = None,
+        check_all_cancelled_on_fallback: bool = True,
+    ) -> bool:
+        result = compact_denoising_batch(
+            self,
+            ctx,
+            batch,
+            server_args,
+            progress_bar=progress_bar,
+            previewer=previewer,
+            check_all_cancelled_on_fallback=check_all_cancelled_on_fallback,
+        )
+        if result.compacted:
+            self.log_info(
+                "Compacted dynamic batch after cancellation: %d -> %d request(s) "
+                "(%d -> %d output(s))",
+                result.old_request_count,
+                result.new_request_count,
+                result.old_output_count,
+                result.new_output_count,
+            )
+        return result.compacted
+
     def _run_denoising_loop(
         self,
         ctx: DenoisingContext,
@@ -2301,6 +2334,16 @@ class DenoisingStage(PipelineStage):
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
+                # Drop any dynamic-batch members cancelled during earlier stages
+                # before step 0 runs.
+                self._check_cancelled_or_compact(
+                    ctx,
+                    batch,
+                    server_args,
+                    progress_bar=progress_bar,
+                    previewer=previewer,
+                    check_all_cancelled_on_fallback=False,
+                )
                 for step_index, t_host in enumerate(timesteps_cpu):
                     self._apply_step_precision(step_index, num_timesteps)
                     # Use ``:.4g`` so flow-matching schedulers (e.g. FLUX) that
@@ -2331,10 +2374,22 @@ class DenoisingStage(PipelineStage):
                         self._run_denoising_step(ctx, step, batch, server_args)
                         if collect_trajectory:
                             self._record_trajectory(ctx, step, batch, server_args)
-                        if preview_due:
+
+                        self._check_cancelled_or_compact(
+                            ctx,
+                            batch,
+                            server_args,
+                            progress_bar=progress_bar,
+                            previewer=previewer,
+                            check_all_cancelled_on_fallback=True,
+                        )
+                        if (
+                            preview_due
+                            and previewer is not None
+                            and previewer.has_targets
+                        ):
                             self._send_preview(ctx, batch, previewer, step_index)
 
-                        self.check_cancelled(batch)
                         if step_index == num_timesteps - 1 or (
                             (step_index + 1) > ctx.num_warmup_steps
                             and (step_index + 1) % progress_step_interval == 0

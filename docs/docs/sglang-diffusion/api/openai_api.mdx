@@ -449,8 +449,11 @@ request is observed. Rank-only stages check at executor boundaries, not inside
 their sampling loops. There is also a check before output finalization is started
 or handed to a background thread. Already submitted GPU kernels and ongoing
 saves or uploads are not interrupted; the API does not return deleted jobs.
-Cancelled jobs are excluded before dynamic batching. Once a batch starts,
-it runs to the end unless every member is cancelled.
+Cancelled jobs are excluded before dynamic batching. Once a dynamic batch starts,
+cancelled members are dropped at safe denoising step boundaries and before output
+finalization while surviving members continue; pipelines, compiled models, or
+captured graphs that cannot safely shrink fall back to running until every member
+is cancelled.
 
 If a replica's cancellation channel is not connected or its queue is full,
 DELETE returns `503` with `Retry-After: 1`. The job record remains available;
