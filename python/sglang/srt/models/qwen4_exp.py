@@ -2298,6 +2298,7 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        last_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         idle_qsa = self.is_qsa and _get_ple_forward_mode(forward_batch).is_idle()
         overlap_indexer = (
@@ -2354,7 +2355,20 @@ class Qwen4ExpAttentionDecoderLayer(
         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
             attention_kwargs["output_gate"] = gate
             gate = None
-        attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        if last_index is not None:
+            if not self.is_qsa:
+                attn_output = self.attn.forward_extend_last_token(
+                    q, k, v, forward_batch, last_index, **attention_kwargs
+                )
+            else:
+                attn_output = self.attn(
+                    q, k, v, forward_batch, **attention_kwargs
+                ).index_select(0, last_index)
+            if gate is not None:
+                gate = gate.index_select(0, last_index)
+        else:
+            attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+
         if gate is not None:
             # The NPU compatibility layer can also report is_cuda.
             if _is_npu:
@@ -2398,11 +2412,33 @@ class Qwen4ExpAttentionDecoderLayer(
                     total_rows=positions.shape[-1],
                 )
             else:
+                last_index = None
+                if (
+                    self.is_single_layer_nextn
+                    and self.ple is None
+                    and not isinstance(hidden_states, tuple)
+                    and hidden_states.shape[0] > 0
+                ):
+                    from sglang.srt.speculative.draft_utils import (
+                        prune_residual_stream_to_last_token,
+                        single_layer_draft_extend_last_index,
+                    )
+
+                    last_index = single_layer_draft_extend_last_index(
+                        forward_batch,
+                        hidden_states.shape[0],
+                        has_aux_capture=(
+                            kwargs.get("captured_last_layer_outputs") is not None
+                        ),
+                    )
                 hidden_states = self.self_attention(
                     positions=positions,
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
+                    last_index=last_index,
                 )
+                if last_index is not None:
+                    prune_residual_stream_to_last_token(forward_batch, last_index)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
@@ -2430,12 +2466,24 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
-        return VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            org_num_embeddings=config.vocab_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
-        )
+
+        def build():
+            return VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                org_num_embeddings=config.vocab_size,
+                use_attn_tp_group=is_dp_attention_enabled(),
+            )
+
+        if self.is_nextn:
+            from sglang.srt.speculative.pp_draft_embedding import (
+                can_defer_draft_vocab_allocation,
+                defer_draft_vocab_module,
+            )
+
+            if can_defer_draft_vocab_allocation(config):
+                return defer_draft_vocab_module(build)
+        return build()
 
     def __init__(
         self,
