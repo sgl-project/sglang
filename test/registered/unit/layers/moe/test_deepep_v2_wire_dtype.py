@@ -1,11 +1,15 @@
 """CPU-only tests for the DeepEP v2 BF16 / FP8 wire format."""
 
+import os
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups import moe_hook
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.token_dispatcher import deepep_v2
 from sglang.srt.layers.moe.utils import (
     DeepEPv2Fp8ScaleFormat,
@@ -73,6 +77,31 @@ def _fake_quant(hidden_states, block_size, **kwargs):
     )
 
 
+@contextmanager
+def _without_capacity_env():
+    with patch.dict(os.environ, {}, clear=False):
+        envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.clear()
+        yield
+
+
+def _dispatcher_server_args():
+    return SimpleNamespace(
+        chunked_prefill_size=16384,
+        max_prefill_tokens=16384,
+        enable_dynamic_chunking=False,
+        pp_size=1,
+        tp_size=8,
+        attn_dp_size=1,
+        disaggregation_mode="null",
+        cuda_graph_config=None,
+        max_running_requests=None,
+        speculative_algorithm=None,
+        _model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        ),
+    )
+
+
 class _DeepEPv2WireDtypeBase(CustomTestCase):
     def setUp(self):
         reset_context()
@@ -90,11 +119,20 @@ class _DeepEPv2WireDtypeBase(CustomTestCase):
                 "get_deepep_v2_fp8_scale_format",
                 lambda: DeepEPv2Fp8ScaleFormat(tma_aligned=False, ue8m0=False),
             ),
+            patch.object(
+                moe_hook,
+                "get_server_args",
+                return_value=_dispatcher_server_args(),
+                create=True,
+            ),
         ]
         for item in self._patches:
             item.start()
+        self._env_override = _without_capacity_env()
+        self._env_override.__enter__()
 
     def tearDown(self):
+        self._env_override.__exit__(None, None, None)
         self._published.restore()
         reset_context()
         for item in reversed(self._patches):
@@ -158,6 +196,30 @@ class TestDeepEPv2WireDtype(_DeepEPv2WireDtypeBase):
                         )
                         self.assertEqual(out.is_expanded, expanded)
                         self.assertEqual(out.use_masked_gemm, not is_extend)
+
+
+class TestDeepEPv2DispatcherCapacity(_DeepEPv2WireDtypeBase):
+    def _new_dispatcher(self):
+        return deepep_v2.DeepEPv2Dispatcher(
+            group=_FakeGroup(),
+            router_topk=TOPK,
+            num_experts=NUM_EXPERTS,
+            num_local_experts=NUM_LOCAL_EXPERTS,
+            hidden_size=HIDDEN,
+            params_dtype=torch.bfloat16,
+            use_fp8_dispatch=False,
+        )
+
+    def test_unset_env_derives_capacity(self):
+        dispatcher = self._new_dispatcher()
+        self.assertEqual(dispatcher.num_max_dispatch_tokens_per_rank, 2048)
+        self.assertEqual(dispatcher._impl.num_max_dispatch_tokens_per_rank, 2048)
+
+    def test_explicit_env_overrides_derived_capacity(self):
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(4096):
+            dispatcher = self._new_dispatcher()
+            self.assertEqual(dispatcher.num_max_dispatch_tokens_per_rank, 4096)
+            self.assertEqual(dispatcher._impl.num_max_dispatch_tokens_per_rank, 4096)
 
 
 class TestDeepEPv2DispatcherOutputDtype(CustomTestCase):

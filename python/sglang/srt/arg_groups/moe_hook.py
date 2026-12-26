@@ -8,7 +8,10 @@ import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    ResolvedView,
+    ResolvingConfig,
     model_config_of,
+    record_of,
     resolved_view,
     resolving_view,
 )
@@ -33,7 +36,11 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import (
+    attn_dp_enabled_of,
+    get_platform,
+    get_server_args,
+)
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import (
@@ -1086,13 +1093,45 @@ def _decode_graph_dispatch_tokens_per_rank(server_args: Any) -> tuple[int, int]:
     return graph_bs, tokens_per_req
 
 
+def deepep_v2_max_dispatch_tokens_per_rank(server_args: Any = None) -> int:
+    """Per-rank token capacity of the DeepEP v2 ElasticBuffer; the allocation
+    and the startup budget check must both read it from here."""
+    configured = envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    if configured is not None:
+        return configured
+    if server_args is None:
+        server_args = get_server_args()
+    record = (
+        record_of(server_args)
+        if isinstance(server_args, (ResolvedView, ResolvingConfig))
+        else server_args
+    )
+    capacity = getattr(record, "_deepep_v2_max_dispatch_tokens_per_rank", None)
+    if capacity is not None:
+        return capacity
+    mode = resolved_view(server_args).disaggregation_mode
+    prefill_tokens = (
+        0
+        if mode == "decode"
+        else required_deepep_v2_prefill_tokens_per_rank(server_args)
+    )
+    graph_bs, tokens_per_req = _decode_graph_dispatch_tokens_per_rank(server_args)
+    capacity = max(prefill_tokens, graph_bs * tokens_per_req)
+    # Eager decode can exceed both a small prefill chunk and the largest
+    # captured graph. Preserve the old default for decode-capable ranks.
+    if mode != "prefill":
+        capacity = max(capacity, 128)
+    record._deepep_v2_max_dispatch_tokens_per_rank = capacity
+    return capacity
+
+
 def validate_deepep_v2_dispatch_token_budget(server_args: Any) -> None:
     """Check the configured prefill and decode-graph buffer bounds."""
     view = resolved_view(server_args)
     if view.moe_a2a_backend != "deepep_v2":
         return
 
-    capacity = envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    capacity = deepep_v2_max_dispatch_tokens_per_rank(server_args)
     if view.disaggregation_mode != "decode":
         prefill_tokens = required_deepep_v2_prefill_tokens_per_rank(server_args)
         if prefill_tokens > capacity:

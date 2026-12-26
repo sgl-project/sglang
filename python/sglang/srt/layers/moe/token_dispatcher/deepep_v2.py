@@ -532,9 +532,11 @@ class DeepEPv2Dispatcher(BaseDispatcher):
                 f"got {params_dtype}"
             )
         scale_format = get_deepep_v2_fp8_scale_format()
-        self.num_max_dispatch_tokens_per_rank = (
-            envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        from sglang.srt.arg_groups.moe_hook import (
+            deepep_v2_max_dispatch_tokens_per_rank,
         )
+
+        self.num_max_dispatch_tokens_per_rank = deepep_v2_max_dispatch_tokens_per_rank()
         self.use_fp8_dispatch = use_fp8_dispatch
         self._impl = _DeepEPv2Impl(
             group=group,
