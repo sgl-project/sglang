@@ -407,6 +407,46 @@ class TestInklingDetector(unittest.TestCase):
         self.assertIn("{not json at all", normal_text)
         self.assertIn("LA", normal_text)
 
+    def test_streaming_malformed_call_in_same_delta_preserves_earlier_calls(self):
+        """A malformed call arriving in the same delta as an earlier valid call
+        must not discard the already-parsed text and calls before switching to
+        raw passthrough."""
+        detector = InklingDetector()
+        source = (
+            "Checking now."
+            "<|message_model|>weather<|content_invoke_tool_json|>"
+            '{"name":"weather","args":{"city":"SF"}}<|end_message|>'
+            "<|message_model|>weather<|content_invoke_tool_json|>"
+            "{not json at all<|end_message|>"
+        )
+        result = detector.parse_streaming_increment(source, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].tool_index, 0)
+        self.assertEqual(result.calls[0].name, "weather")
+        self.assertEqual(json.loads(result.calls[0].parameters), {"city": "SF"})
+        self.assertTrue(result.normal_text.startswith("Checking now."))
+        self.assertIn("{not json at all", result.normal_text)
+        self.assertNotIn("<|", result.normal_text)
+
+    def test_streaming_recovery_in_same_delta_preserves_earlier_call_indices(self):
+        """When fallback recovery extracts a later call in the same delta as an
+        earlier valid call, both calls are emitted with contiguous indices."""
+        detector = InklingDetector()
+        source = (
+            "<|message_model|>weather<|content_invoke_tool_json|>"
+            '{"name":"weather","args":{"city":"SF"}}<|end_message|>'
+            "<|message_model|>weather<|content_invoke_tool_json|>"
+            "{not json at all<|end_message|>"
+            "<|message_model|>weather<|content_invoke_tool_json|>"
+            '{"name":"weather","args":{"city":"LA"}}<|end_message|>'
+        )
+        result = detector.parse_streaming_increment(source, self.tools)
+        self.assertEqual([c.tool_index for c in result.calls], [0, 1])
+        self.assertEqual(
+            [json.loads(c.parameters) for c in result.calls],
+            [{"city": "SF"}, {"city": "LA"}],
+        )
+
     def test_undeclared_tool_name_is_surfaced(self):
         """A call to a tool absent from the request's tool list surfaces as a
         structured tool_call (OpenAI behavior for hallucinated tools) so agent

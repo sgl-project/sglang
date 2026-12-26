@@ -186,7 +186,11 @@ class InklingDetector(BaseFormatDetector):
             if is_json:
                 call = self._canonical_json_call(body, tools, self._stream_call_index)
                 if call is None:
-                    return self._stream_recover_or_fallback(tools)
+                    fallback = self._stream_recover_or_fallback(tools)
+                    if fallback.normal_text:
+                        normal_parts.append(fallback.normal_text)
+                    calls.extend(fallback.calls)
+                    break
             else:
                 call = self._text_tool_call(body, self._stream_call_index)
             normal_parts.append(self._clean_normal_text(prefix))
