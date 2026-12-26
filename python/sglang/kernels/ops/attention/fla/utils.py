@@ -294,6 +294,18 @@ device_torch_lib = getattr(torch, device)
 device_platform = _check_platform()
 
 is_amd = device_platform == "amd"
+
+
+@lru_cache(maxsize=1)
+def _is_amd_rdna4() -> bool:
+    """Return True on AMD RDNA 4 (gfx1200 / gfx1201), excluding gfx1250."""
+    if not is_amd or not torch.cuda.is_available():
+        return False
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+    return arch.split(":")[0].startswith("gfx120")
+
+
+is_amd_rdna4 = _is_amd_rdna4()
 is_intel = device_platform == "intel"
 is_nvidia = device_platform == "nvidia"
 is_intel_alchemist = is_intel and "Intel(R) Arc(TM) A" in torch.xpu.get_device_name(0)

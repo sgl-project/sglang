@@ -14,9 +14,12 @@ from sglang.kernels.ops.attention.fla.index import (
 from sglang.kernels.ops.attention.fla.op import exp2, gather
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    is_amd_rdna4,
     is_gather_supported,
     is_tf32_supported,
 )
+
+_KDA_NUM_STAGES = [1] if is_amd_rdna4 else [2, 3, 4]
 
 if is_tf32_supported:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr("tf32")
@@ -799,7 +802,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [1, 2, 4, 8]
-        for num_stages in [2, 3, 4]
+        for num_stages in _KDA_NUM_STAGES
     ],
     key=["BT", "BC"],
     **autotune_cache_kwargs,
