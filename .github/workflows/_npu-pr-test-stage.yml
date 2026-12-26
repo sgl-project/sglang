@@ -346,6 +346,16 @@ jobs:
             install_pkg "${pkg}"
           done
 
+          # Fallback for images that predate dependencies declared in
+          # pyproject_npu.toml. meteorjson is a core dependency imported by
+          # sglang.srt (arg_utils/load_config), while the OTLP exporters live
+          # in the optional tracing extra, which nightly/full jobs never
+          # install (they reuse the image environment via PYTHONPATH).
+          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null \
+            || install_pkg "meteorjson>=3.13.0,<4"
+          ${PYTHON_FOR_SGLANG} -c "import opentelemetry.exporter.otlp.proto.grpc.trace_exporter, opentelemetry.exporter.otlp.proto.http.trace_exporter" 2>/dev/null \
+            || install_pkg "opentelemetry-exporter-otlp"
+
           # Fallback for images that predate the pin in pyproject_npu.toml. Checking
           # the version, not the command, so a stale wheel is replaced rather than kept.
           SGL_EVAL_VERSION=0.1.2
