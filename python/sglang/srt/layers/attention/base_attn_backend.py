@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC
 from enum import Enum
-from typing import TYPE_CHECKING, Hashable, Iterable, Optional, Protocol
+from typing import TYPE_CHECKING, Iterable, Optional
 
 import torch
 
@@ -82,20 +82,6 @@ class SharedReadEnds(Enum):
         return max(items, key=lambda x: x.value)
 
 
-class CudaGraphVariantManager(Protocol):
-    """Backend-owned CUDA graph variants exposed to a generic runner."""
-
-    def get_cuda_graph_capture_variants(
-        self, batch_size: int, forward_mode: ForwardMode
-    ) -> tuple[Optional[Hashable], ...]: ...
-
-    def select_cuda_graph_variant(
-        self, forward_batch: ForwardBatch, padded_batch_size: int
-    ) -> Optional[Hashable]: ...
-
-    def set_cuda_graph_variant(self, variant: Optional[Hashable]) -> None: ...
-
-
 class AttentionBackend(ABC):
     """The base class of attention backends.
 
@@ -129,6 +115,8 @@ class AttentionBackend(ABC):
 
     supports_ragged_verify_graph: bool = False
     supports_retained_recurrent_state: bool = False
+    # Whether decode runs faster when the scheduler orders rows longest KV first.
+    prefers_longest_kv_first: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 
@@ -397,12 +385,6 @@ class AttentionBackend(ABC):
     def get_cuda_graph_seq_len_fill_value(self):
         """Get the fill value for padded seq lens. Typically, it is 0 or 1."""
         raise NotImplementedError()
-
-    def get_cuda_graph_variant_manager(
-        self, forward_mode: ForwardMode
-    ) -> Optional[CudaGraphVariantManager]:
-        """Return the optional backend-owned graph variant manager."""
-        return None
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
         """Rows this rank runs from a late-layer row switch on (DeepSeek-V4.1

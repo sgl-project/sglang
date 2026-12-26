@@ -774,6 +774,29 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertFalse(new.output_ids)
         scheduler.request_retirer.retract.assert_not_called()
 
+    def test_pd_merge_orders_rows_longest_first(self):
+        """A backend that prefers it gets the merged decode batch longest KV
+        first, each row keeping its own slot."""
+        scheduler = self._pd_decode_scheduler()
+        scheduler.sort_running_longest_kv_first = True
+        scheduler.running_batch.check_decode_mem = lambda selected_indices=None: True
+        new = self._make_req("new")
+        new.origin_input_ids = list(range(8))
+        scheduler.req_to_token_pool.resident_row_lifecycle = None
+        scheduler.batch_result_processor = MagicMock()
+        prebuilt = self._make_batch(scheduler, [new], with_tensors=True)
+        prebuilt.req_pool_indices = prebuilt.req_pool_indices_cpu = torch.tensor([2])
+        prebuilt.seq_lens = prebuilt.seq_lens_cpu = torch.tensor([8])
+        scheduler.get_new_prebuilt_batch.return_value = prebuilt
+
+        plan = scheduler.get_next_disagg_decode_batch_to_run(
+            scheduler.running_batch, overlap=True
+        )
+        batch = plan.batch_to_run
+        self.assertEqual([req.rid for req in batch.reqs], ["new", "first", "second"])
+        self.assertEqual(batch.req_pool_indices.tolist(), [2, 0, 1])
+        self.assertEqual(batch.seq_lens.tolist(), [8, 4, 4])
+
     def test_pd_completion_allows_idle_sync(self):
         scheduler = self._pd_decode_scheduler()
         idle = ScheduleBatch(reqs=[], forward_mode=ForwardMode.IDLE)

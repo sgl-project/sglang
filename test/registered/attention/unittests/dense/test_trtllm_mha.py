@@ -2,19 +2,12 @@ import contextlib
 import types
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import trtllm_mha_backend
-from sglang.srt.layers.attention.trtllm_mha_backend import (
-    TRTLLMHAAttnBackend,
-    TRTLLMMHACudaGraphVariant,
-    select_trtllm_mha_decode_seq_len_splits,
-    should_reorder_trtllm_mha_decode_requests,
-)
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
@@ -48,75 +41,6 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=33, stage="base-b", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
-
-
-class TestTRTLLMMHADecodeAdaptiveScheduler(CustomTestCase):
-    RAGGED_PATTERN = (1, 4, 8, 16, 24, 29)
-
-    @classmethod
-    def ragged(cls, batch_size):
-        return (cls.RAGGED_PATTERN * batch_size)[:batch_size]
-
-    def test_selects_cta_aware_split_without_uniform_regressions(self):
-        for batch_size, expected in [(32, 2), (64, 4), (128, 6), (256, 1)]:
-            with self.subTest(batch_size=batch_size):
-                self.assertEqual(
-                    select_trtllm_mha_decode_seq_len_splits([16] * batch_size, 152),
-                    1,
-                )
-                self.assertEqual(
-                    select_trtllm_mha_decode_seq_len_splits(
-                        self.ragged(batch_size), 152
-                    ),
-                    expected,
-                )
-
-        ragged = self.ragged(192)
-        self.assertTrue(should_reorder_trtllm_mha_decode_requests(ragged, 152))
-        self.assertFalse(
-            should_reorder_trtllm_mha_decode_requests(sorted(ragged, reverse=True), 152)
-        )
-        self.assertFalse(should_reorder_trtllm_mha_decode_requests([16] * 192, 152))
-
-    def test_backend_owns_graph_variant_selection(self):
-        backend = SimpleNamespace(
-            decode_adaptive_scheduler=True,
-            _decode_num_sms=152,
-            get_cuda_graph_seq_len_fill_value=lambda: 1,
-        )
-        ragged = self.ragged(192)
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            seq_lens_cpu=torch.tensor(ragged),
-            spec_info=None,
-        )
-
-        self.assertEqual(
-            TRTLLMHAAttnBackend.select_cuda_graph_variant(backend, forward_batch, 192),
-            TRTLLMMHACudaGraphVariant(reorder_requests=True),
-        )
-        # Spec-v2 overlap leaves no CPU mirror; committed lengths still select.
-        mirrorless_batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            seq_lens_cpu=None,
-            kv_committed_lens_cpu=ragged,
-            spec_info=None,
-        )
-        self.assertEqual(
-            TRTLLMHAAttnBackend.select_cuda_graph_variant(
-                backend, mirrorless_batch, 192
-            ),
-            TRTLLMMHACudaGraphVariant(reorder_requests=True),
-        )
-        self.assertEqual(
-            TRTLLMHAAttnBackend.get_cuda_graph_capture_variants(
-                backend, 32, ForwardMode.DECODE
-            ),
-            (
-                TRTLLMMHACudaGraphVariant(),
-                TRTLLMMHACudaGraphVariant(seq_len_splits=2),
-            ),
-        )
 
 
 @unittest.skipIf(
@@ -226,18 +150,13 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
                 )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
-        for case_index, case in enumerate(self.CUDA_GRAPH_DECODE_CASES):
-            splits = 2 if case_index == 0 else 1
-            with (
-                self.subTest(case=case.name, backend=case.backend),
-                envs.SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS.override(splits),
-            ):
-                run_dense_cuda_graph_decode_case(
-                    self,
-                    case,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.run_cases(
+            self,
+            self.CUDA_GRAPH_DECODE_CASES,
+            run_dense_cuda_graph_decode_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     @unittest.skipUnless(
         is_sm100_supported(), "TRT-LLM context attention requires SM100"
@@ -551,9 +470,6 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
             max_kv_len=4096,
             _multi_ctas_kv_counter_buffer=None,
             decode_seq_len_splits=4,
-            forward_metadata=trtllm_mha_backend.TRTLLMMHAMetadata(
-                decode_seq_len_splits=4
-            ),
             decode_split_hoist=hoist,
             _split_kv_enabled=False,
             _full_attn_kv_split_scope=lambda **kwargs: contextlib.nullcontext(),

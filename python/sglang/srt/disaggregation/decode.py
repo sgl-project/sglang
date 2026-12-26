@@ -3437,6 +3437,8 @@ class SchedulerDisaggregationDecodeMixin:
                         running_batch.hisparse_coordinator = self.hisparse_coordinator
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
+                    if self.sort_running_longest_kv_first:
+                        running_batch.sort_longest_kv_first()
 
         ret = None
         if not running_batch.is_empty():

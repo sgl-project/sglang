@@ -30,9 +30,8 @@ import dataclasses
 import functools
 import inspect
 import logging
-from itertools import product
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Hashable, Optional, Union, cast
+from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
 import torch
 import tqdm
@@ -48,7 +47,6 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_verify_variants,
 )
 from sglang.srt.layers.attention.base_attn_backend import (
-    CudaGraphVariantManager,
     SharedReadEnds,
 )
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -802,20 +800,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             attention_variant=attention_variant,
         )
 
-    def _make_backend_graph_key(
-        self,
-        size,
-        variant_label=None,
-        attention_variant=None,
-        backend_attention_variant=None,
-    ):
-        key = self._make_graph_key(size, variant_label, attention_variant)
-        if backend_attention_variant is None:
-            return key
-        return dataclasses.replace(
-            key, backend_attention_variant=backend_attention_variant
-        )
-
     def _with_logits_variant(self, key, logits_variant: Optional[str]):
         if logits_variant is None:
             return key
@@ -855,34 +839,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if not self._attention_varies_at(capture_batch_size):
             return None
         return self.attention_graph_variants.select(forward_batch)
-
-    def _resolve_backend_attention_variant(
-        self, forward_batch: ForwardBatch, padded_batch_size: int
-    ):
-        manager = self._get_attention_variant_manager(
-            self.attn_backend, forward_batch.forward_mode
-        )
-        if manager is None:
-            return None
-        variant = manager.select_cuda_graph_variant(forward_batch, padded_batch_size)
-        manager.set_cuda_graph_variant(variant)
-        return variant
-
-    def _get_attention_variant_manager(
-        self, attn_backend, forward_mode
-    ) -> Optional[CudaGraphVariantManager]:
-        # Draft graphs are not keyed by backend variants, and the multi-step
-        # draft backends are not AttentionBackend subclasses with this hook.
-        if self.model_runner.is_draft_worker:
-            return None
-        return attn_backend.get_cuda_graph_variant_manager(forward_mode)
-
-    def _set_backend_attention_variant(
-        self, attn_backend, forward_mode, variant
-    ) -> None:
-        manager = self._get_attention_variant_manager(attn_backend, forward_mode)
-        if manager is not None:
-            manager.set_cuda_graph_variant(variant)
 
     def _attention_varies_at(self, bs: int) -> bool:
         sizes = self.attention_variant_sizes
@@ -1058,18 +1014,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             cuda_graph_bs = forward_batch.batch_size
 
         graph_key = self._with_logits_variant(
-            self._make_backend_graph_key(
+            self._make_graph_key(
                 cuda_graph_bs,
                 variant_label=self._resolve_lora_variant(forward_batch),
                 attention_variant=(
                     self._resolve_attention_variant(forward_batch, cuda_graph_bs)
-                    if self.disable_padding
-                    else None
-                ),
-                backend_attention_variant=(
-                    self._resolve_backend_attention_variant(
-                        forward_batch, cuda_graph_bs
-                    )
                     if self.disable_padding
                     else None
                 ),
@@ -1168,7 +1117,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         variant_label: Optional[str],
         attention_variant: Optional[str],
         logits_variant: Optional[str] = None,
-        backend_attention_variant: Optional[Hashable] = None,
     ) -> None:
         """Name the trace for one capture. bs alone is not unique: the capture
         loop multiplies it by the lora and attention variants (DSA captures
@@ -1180,8 +1128,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         parts = [f"bs_{bs}"]
         if attention_variant is not None:
             parts.append(attention_variant)
-        if backend_attention_variant is not None:
-            parts.append(str(backend_attention_variant))
         if logits_variant is not None:
             parts.append(logits_variant)
         if variant_label is not None:
@@ -1501,24 +1447,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else reversed(self.capture_bs)
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
-        variant_manager = self._get_attention_variant_manager(
-            self.attn_backend, self.capture_forward_mode
-        )
         for bs in capture_range:
-            # Runners built without __init__ (draft runners) have no
-            # ragged_verify_mode; they also have no variant manager.
-            backend_attention_variants = (
-                variant_manager.get_cuda_graph_capture_variants(
-                    (
-                        self._ragged_capture_slots(bs * self.captured_req_width)
-                        if self.ragged_verify_mode
-                        else bs
-                    ),
-                    self.capture_forward_mode,
-                )
-                if variant_manager is not None
-                else (None,)
-            )
             attention_variants = (
                 self.attention_graph_variants.capture_labels
                 if self._attention_varies_at(bs)
@@ -1536,9 +1465,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
             for variant_label in lora_variants:
                 with capture_lora_variant(variant_label):
-                    for attention_variant, backend_attention_variant in product(
-                        attention_variants, backend_attention_variants
-                    ):
+                    for attention_variant in attention_variants:
                         _set_capture_attention_variant(attention_variant)
                         for logits_variant in self.logits_graph_variants:
                             self._set_profile_trace_tag(
@@ -1546,7 +1473,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 variant_label,
                                 attention_variant,
                                 logits_variant,
-                                backend_attention_variant,
                             )
                             with (
                                 capture_logits_variant(logits_variant),
@@ -1557,21 +1483,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                     tp_group=get_parallel().tp_group,
                                 ) as forward,
                             ):
-                                extra_variants = (
-                                    ()
-                                    if backend_attention_variant is None
-                                    else (backend_attention_variant,)
-                                )
                                 self.capture_one_shape(
                                     bs,
                                     forward,
                                     variant_label,
                                     attention_variant,
-                                    *extra_variants,
                                 )
-        self._set_backend_attention_variant(
-            self.attn_backend, self.capture_forward_mode, None
-        )
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -1580,7 +1497,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward: Callable,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
-        backend_attention_variant: Optional[Hashable] = None,
     ):
         num_tokens = size * self.captured_req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
@@ -1594,10 +1510,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
-        if backend_attention_variant is not None:
-            self._set_backend_attention_variant(
-                attn_backend, self.capture_forward_mode, backend_attention_variant
-            )
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1688,11 +1600,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
             with canary_ctx:
                 shape_key = self._with_logits_variant(
-                    self._make_backend_graph_key(
+                    self._make_graph_key(
                         self._capture_graph_size(bs=bs, num_tokens=num_tokens),
                         variant_label,
                         attention_variant,
-                        backend_attention_variant,
                     ),
                     get_capture_logits_variant(),
                 )
@@ -1728,7 +1639,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     bs=bs,
                     num_tokens=num_tokens,
                     attention_variant=attention_variant,
-                    backend_attention_variant=backend_attention_variant,
                 )
 
     def _precapture_metadata_glue(
@@ -1739,7 +1649,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         bs: int,
         num_tokens: int,
         attention_variant: Optional[str],
-        backend_attention_variant: Optional[Hashable] = None,
     ) -> None:
         if (
             self._metadata_glue is None
@@ -1751,10 +1660,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return
         glue_key = self._glue_key(
-            bs,
-            str(forward_batch.forward_mode),
-            attention_variant,
-            backend_attention_variant,
+            bs, str(forward_batch.forward_mode), attention_variant
         )
         if self._metadata_glue.is_captured(glue_key):
             return
@@ -1892,16 +1798,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             variant_label = self._resolve_lora_variant(forward_batch)
             attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
-            backend_attention_variant = self._resolve_backend_attention_variant(
-                forward_batch, self.bs
-            )
             self._replay_graph_key = self._with_logits_variant(
-                self._make_backend_graph_key(
-                    graph_size_key,
-                    variant_label,
-                    attention_variant,
-                    backend_attention_variant,
-                ),
+                self._make_graph_key(graph_size_key, variant_label, attention_variant),
                 self._resolve_logits_variant(
                     forward_batch,
                     padded=self._replay_pads_rows(
@@ -1944,14 +1842,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
-        backend_attention_variant = self._resolve_backend_attention_variant(
-            forward_batch, bs
-        )
         glue_key = self._glue_key(
-            bs,
-            str(forward_batch.forward_mode),
-            attention_variant,
-            backend_attention_variant,
+            bs, str(forward_batch.forward_mode), attention_variant
         )
         staged_slots = self._take_staged_inputs(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
@@ -2023,12 +1915,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         variant_label = self._resolve_lora_variant(forward_batch)
         self._replay_graph_key = self._with_logits_variant(
-            self._make_backend_graph_key(
-                graph_size_key,
-                variant_label,
-                attention_variant,
-                backend_attention_variant,
-            ),
+            self._make_graph_key(graph_size_key, variant_label, attention_variant),
             self._resolve_logits_variant(
                 forward_batch,
                 padded=self._replay_pads_rows(
@@ -2177,22 +2064,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 
-    def _glue_key(
-        self,
-        bs: int,
-        actual_mode: str,
-        attention_variant,
-        backend_attention_variant=None,
-    ) -> tuple:
+    def _glue_key(self, bs: int, actual_mode: str, attention_variant) -> tuple:
         # actual_forward_mode belongs in the key even though the captured graph always
         # targets capture_forward_mode: DSV4's replay prep substitutes seq_lens /
         # seq_lens_cpu / seq_lens_sum / req_pool_indices / out_cache_loc when the
         # runtime mode is IDLE, so IDLE and active DECODE are different python branches
         # and must not share a captured graph.
-        key = (bs, str(self.capture_forward_mode), actual_mode)
-        if backend_attention_variant is not None:
-            key += (backend_attention_variant,)
-        return key
+        return (bs, str(self.capture_forward_mode), actual_mode)
 
     def _take_staged_inputs(
         self,

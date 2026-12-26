@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Hashable, Optional
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -28,5 +28,3 @@ class ShapeKey:
     attention_variant: Optional[str] = None
     # Target-verify logits format (vocab shards or full logits); None is the only one.
     logits_variant: Optional[str] = None
-    # Backend-owned decode scheduling, independent of model attention variants.
-    backend_attention_variant: Optional[Hashable] = None
