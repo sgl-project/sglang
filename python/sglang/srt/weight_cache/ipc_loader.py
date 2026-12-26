@@ -367,6 +367,10 @@ class WeightCacheModelLoader(BaseModelLoader):
 
         count = 0
         for _, module in model.named_modules():
+            refresh = getattr(module, "refresh_derived_weights", None)
+            if callable(refresh):
+                refresh()
+
             conv1d = getattr(module, "conv1d", None)
             attn = getattr(module, "attn", None)
             if conv1d is not None and isinstance(attn, RadixLinearAttention):

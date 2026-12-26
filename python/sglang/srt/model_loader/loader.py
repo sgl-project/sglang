@@ -2514,6 +2514,10 @@ class PreshardedModelLoader(DefaultModelLoader):
             if isinstance(module, GemmaRMSNorm):
                 module.refresh_gemma_weight()
 
+            refresh = getattr(module, "refresh_derived_weights", None)
+            if callable(refresh):
+                refresh()
+
             attn = getattr(module, "attn", None)
             conv1d = getattr(module, "conv1d", None)
             if attn is None:
