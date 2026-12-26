@@ -23,6 +23,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     can_use_xpu_fp8_moe,
+    fp8_channel_batch_invariant_on_gfx950,
     normalize_e4m3fn_to_e4m3fnuz,
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
@@ -56,6 +57,26 @@ if _use_aiter:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _check_deterministic_channel_experts(moe_runner_backend: MoeRunnerBackend) -> None:
+    """Deterministic inference on gfx950 runs channel-wise FP8 experts on the Triton
+    runner with the standard dispatch; refuse setups that would run them otherwise."""
+    if moe_runner_backend.is_aiter():
+        # AITER's fused MoE picks its kernel by the token count.
+        raise ValueError(
+            "--moe-runner-backend aiter is not batch-invariant for channel-wise FP8 "
+            "experts, so it cannot be used with --enable-deterministic-inference on "
+            "gfx950. Use --moe-runner-backend auto or triton."
+        )
+    if moe_runner_backend.is_auto() and not get_moe_a2a_backend().is_none():
+        # The Triton runner has no pre-permute for the all-to-all dispatchers.
+        raise ValueError(
+            "Deterministic inference on gfx950 runs channel-wise FP8 experts on the "
+            "Triton runner, which needs the standard token dispatcher, but "
+            f"--moe-a2a-backend is {get_moe_a2a_backend().value}. Drop "
+            "--moe-a2a-backend or --enable-deterministic-inference."
+        )
 
 
 class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
@@ -401,6 +422,11 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
             use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
 
+        if (
+            self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+            and fp8_channel_batch_invariant_on_gfx950()
+        ):
+            _check_deterministic_channel_experts(moe_runner_backend)
         if use_sail_deepgemm_for_a2a:
             moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
         elif moe_runner_backend.is_auto() or (
@@ -410,6 +436,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 _use_aiter
                 and self.weight_quant.strategy == QuantizationStrategy.CHANNEL
                 and get_moe_a2a_backend().supports_aiter()
+                # AITER's fused MoE is batch-variant; the Triton runner uses one
+                # fixed config in deterministic mode.
+                and not fp8_channel_batch_invariant_on_gfx950()
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
             elif (
