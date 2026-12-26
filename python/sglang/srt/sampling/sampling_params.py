@@ -33,8 +33,7 @@ try:
 except ImportError:
     import sre_parse  # Python < 3.11
 
-# JSON-safe value types for custom_params. Must survive msgpack IPC
-# without PickleWrapper.
+# JSON-safe value types for custom_params. Must survive msgpack IPC.
 _JsonScalar = Union[None, bool, int, float, str]
 CustomParamValue = Union[
     _JsonScalar,

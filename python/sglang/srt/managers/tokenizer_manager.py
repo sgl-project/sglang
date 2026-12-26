@@ -154,11 +154,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_customized_info,
     decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
-    unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -3374,7 +3374,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
-            tokenized_obj.wrap_pickle_fields()
+            tokenized_obj.encode_ipc_fields()
             if state is not None:
                 # Counted as sent from here (``_dispatch_to_scheduler``).
                 self._release_unsent(state)
@@ -3674,7 +3674,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
             time_stats = [tokenized_obj.time_stats for tokenized_obj in tokenized_objs]
             for tokenized_obj in tokenized_objs:
-                tokenized_obj.wrap_pickle_fields()
+                tokenized_obj.encode_ipc_fields()
 
             if isinstance(tokenized_objs[0], TokenizedGenerateReqInput):
                 batch_req = self.batch_tokenized_generate_req_type(batch=tokenized_objs)
@@ -4711,7 +4711,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ],
     ):
         if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
-            customized_info = unwrap_from_pickle(recv_obj.customized_info)
+            customized_info = decode_customized_info(recv_obj.customized_info)
         else:
             customized_info = None
         pending_notify: dict[str, ReqState] = {}
