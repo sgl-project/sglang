@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import zmq
@@ -12,21 +13,65 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+# First frame of a preview message; a progress update is a single JSON frame.
+PREVIEW_MESSAGE = b"preview"
+
 
 class ProgressReporter:
-    """Sends [request_id, completed, total] as JSON, dropping it if it cannot be sent now."""
+    """Sends [request_id, completed, total] as JSON, and latent previews,
+    dropping either if it cannot be sent now."""
 
     def __init__(self, context: zmq.Context, endpoint: str):
-        self._socket = context.socket(zmq.PUSH)
-        self._socket.setsockopt(zmq.SNDHWM, 1000)
-        self._socket.setsockopt(zmq.LINGER, 0)
-        # drop instead of queueing while the HTTP server is not connected
-        self._socket.setsockopt(zmq.IMMEDIATE, 1)
-        self._socket.connect(endpoint)
+        self._context, self._endpoint = context, endpoint
+        self._socket = self._connect(sndhwm=1000)
+        # Used only by the preview thread (a socket serves one thread), and
+        # connected now: a message sent before the connection is up is dropped.
+        # A few previews in flight at most; older ones are stale anyway.
+        self._preview_socket = self._connect(sndhwm=4)
         self._warned = False
+
+    def _connect(self, *, sndhwm: int) -> zmq.Socket:
+        socket = self._context.socket(zmq.PUSH)
+        socket.setsockopt(zmq.SNDHWM, sndhwm)
+        socket.setsockopt(zmq.LINGER, 0)
+        # drop instead of queueing while the HTTP server is not connected
+        socket.setsockopt(zmq.IMMEDIATE, 1)
+        socket.connect(self._endpoint)
+        return socket
 
     def start(self, request_ids: list[str]) -> None:
         self.step(request_ids=request_ids, completed=0, total=0)
+
+    def preview(
+        self,
+        *,
+        request_id: str,
+        output_index: int,
+        step: int,
+        total: int,
+        mime: str,
+        payload: bytes,
+    ) -> None:
+        """Send a latent preview as [b"preview", header JSON, payload]."""
+        header = json.dumps(
+            {
+                "request_id": request_id,
+                "output_index": output_index,
+                "step": step,
+                "total": total,
+                "mime": mime,
+            }
+        ).encode()
+        try:
+            self._preview_socket.send_multipart(
+                [PREVIEW_MESSAGE, header, payload], flags=zmq.NOBLOCK, copy=False
+            )
+        except zmq.Again:
+            pass
+        except zmq.ZMQError as e:
+            if not self._warned:
+                self._warned = True
+                logger.warning("Failed to send a preview: %s", e)
 
     def step(self, request_ids: list[str], completed: float, total: int) -> None:
         for request_id in request_ids:

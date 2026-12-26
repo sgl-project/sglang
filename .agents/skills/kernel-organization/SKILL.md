@@ -1,6 +1,6 @@
 ---
 name: kernel-organization
-description: Apply the SGLang kernels RFC when adding, moving, splitting, deduplicating, or reviewing kernel APIs, registry metadata, kernel tests, benchmarks, and model-specific implementations, and before optimizing an existing kernel (find the other implementations of its contract first). Use with add-jit-kernel, add-sgl-kernel, and write-sglang-test for placement and migration checks.
+description: Apply SGLang kernels RFC for kernel APIs, KernelSpec metadata, placement, dedup, optimization.
 ---
 
 # Kernel organization
@@ -45,7 +45,7 @@ logical grouping and remove the old `_jit_` filename prefix.
   logical group with a `KernelSpec` whose target points into them, and do not
   reorganize those directories.
 - External kernel libraries that load as SGLang plugins and replace a model's
-  step (sgl-nvidia-mega behind `--enable-nvidia-megakernel`, sgl-amd-mono behind
+  step (sgl-nvidia-mega behind `--enable-megakernel`, sgl-amd-mono behind
   `--enable-amd-monokernel`) are split at the kernel/runtime boundary. Their
   contracts (spec, registration, capability declarations, thin kernel wrappers)
   live in `kernels/plugin_kernels/<hardware>/<model>/` (`KernelBackend.PLUGIN`)
@@ -111,17 +111,37 @@ says so in one line.
 
 ## Register the public entry point
 
-Add lazy `KernelSpec` metadata in the owning group's `__init__.py`, or use the
-existing `BaseFusedOp` registration when the operation has interchangeable
-backends (a `BaseFusedOp` built per layer registers `module:Class.forward_<backend>`
-targets). Group imports must not import GPU implementations or compile kernels.
+Every group initializer runs on `import sglang.kernels`, including on CPU.
+Keep implementation imports and compilation behind the callable. In the
+owning group's `__init__.py`, register a group-local function like this.
 
-Use `<group>.<name>` for the op id and `module:callable` for the target. Preserve
-existing backend dispatch and describe actual device/architecture restrictions
-with `CapabilityRequirement`; JIT/AOT are not device types. Input shape/dtype
-checks remain part of the entry point's contract. Registering a torch custom op
-does not register it in the SGLang kernel inventory. Predicates, private JIT
-factories, reference helpers, and runtime classes are not separate kernel APIs.
+```python
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import KernelBackend
+
+register_op("elementwise.row_sum", KernelBackend.JIT, spec.CUDA_ONLY)
+```
+
+- `group.name` resolves to `sglang.kernels.ops.group.name:name`. Pass
+  `module="row_scale"` to change the file while keeping `:name`. For an alias,
+  bound method or external callable, pass the full `target="package.module:attr"`
+  instead. Keep one registration per `(op, backend)`. The low-level
+  `register_kernel(KernelSpec(...))` needs its own imports.
+- For a `BaseFusedOp` with an unrestricted native reference followed by CUDA-only
+  variants, `register_cuda_fused_op(op, "module:ClassOrInstance", *cuda_backends)`
+  in `sglang.kernels.fused_op` expands `BACKEND_METHODS` in order. Preserve
+  narrower gates and other devices with individual registrations.
+- JIT and AOT describe provenance. Pass a `frozenset` of allowed capabilities
+  (any match suffices, empty allows all). Match the runtime gate exactly.
+  `spec.CUDA_SM100_OR_SM103` excludes SM101/102. `spec.CUDA_SM100_TO_SM103` includes
+  both. `spec.CUDA_SM12X` includes SM121. For SM120 alone, use
+  `frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})`.
+  A CUDA platform with unknown SM passes the metadata check. Retain runtime
+  architecture, shape and dtype checks in the callable.
+
+Torch custom-op registration is separate. Inventory public entry points only.
+Exclude private factories, predicates, reference helpers and runtime classes.
 
 ## Place and preserve tests
 
@@ -157,6 +177,28 @@ or silently drop a registration. Follow `write-sglang-test` for CI registration.
 5. Run the namespace/dispatch CPU tests, the registered-test validation hook,
    pre-commit, and relevant GPU tests when available. State exactly which GPU
    checks ran; import/AST checks do not prove numerical or performance parity.
+
+### Compare registry changes on CPU
+
+From the candidate root, set `base_dir` to a separate baseline checkout.
+Run both processes with the same interpreter and dependencies.
+
+```bash
+snapshot="$PWD/.agents/skills/kernel-organization/scripts/registry_snapshot.py"
+test -d "$base_dir" && ! test "$base_dir" -ef . &&
+py=$(python3 -c 'import sys; print(sys.executable)') &&
+out=$(mktemp -d) &&
+(cd "$base_dir" && PYTHONPATH="$PWD/python" "$py" "$snapshot") > "$out/base" &&
+PYTHONPATH="$PWD/python" "$py" "$snapshot" > "$out/head" &&
+diff -u "$out/base" "$out/head"
+```
+
+The [snapshot](scripts/registry_snapshot.py) checks group reloads and records
+exports, backend order, targets, capabilities, explicit selection and simulated
+platforms. Inspect any difference. `select_kernel` returns an explicit or sole
+backend without filtering, so compare `is_available` separately. Multiple
+backends can yield no eligible choice or an ambiguity. The snapshot never
+loads a target. Test target resolution and execution on the intended device.
 
 Do not infer violations solely from a model name inside a group, a missing
 `_jit_` prefix, use of a runtime utility, or absence of `BaseFusedOp` inheritance.

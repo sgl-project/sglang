@@ -9,8 +9,9 @@ from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -67,22 +68,26 @@ class _FutureMap:
         self.tokens[rows] = payload.bonus_tokens
 
 
-def _setup():
+def _setup(with_trie=True):
     def full(*shape):
         return torch.ones(shape, dtype=torch.bool, device="cuda")
 
-    trie = BeamTrieConstraint(
-        config=TrieOutputHeadConfig(
-            tensor_path="",
-            token_start=TOKEN_START,
-            codebook_size=CODEBOOK,
-            num_codebooks=3,
-        ),
-        root_mask=full(CODEBOOK),
-        level1_masks=full(CODEBOOK, CODEBOOK),
-        level2_masks=full(CODEBOOK * CODEBOOK, CODEBOOK),
-        level2_sparse=None,
-        level_cardinalities=(CODEBOOK, CODEBOOK * CODEBOOK, CODEBOOK**3),
+    trie = (
+        None
+        if not with_trie
+        else BeamTrieConstraint(
+            config=TrieOutputHeadConfig(
+                tensor_path="",
+                token_start=TOKEN_START,
+                codebook_size=CODEBOOK,
+                num_codebooks=3,
+            ),
+            root_mask=full(CODEBOOK),
+            level1_masks=full(CODEBOOK, CODEBOOK),
+            level2_masks=full(CODEBOOK * CODEBOOK, CODEBOOK),
+            level2_sparse=None,
+            level_cardinalities=(CODEBOOK, CODEBOOK * CODEBOOK, CODEBOOK**3),
+        )
     )
     pool = _ReqToTokenPool()
     coordinator = BeamCoordinator(
@@ -101,7 +106,10 @@ def _setup():
         group = BeamGroup(
             beam_width=BEAM, max_new_tokens=3, device="cuda", device_history=True
         )
-        group.trie_prefix_codes = torch.empty((1, 0), dtype=torch.int64, device="cuda")
+        if with_trie:
+            group.trie_prefix_codes = torch.empty(
+                (1, 0), dtype=torch.int64, device="cuda"
+            )
         group.prompt_len = PROMPT_LEN
         req = _Req(
             beam_group=group,
@@ -131,7 +139,7 @@ def _forward(mode, rows, width, with_normalizer):
     return output, forward_batch
 
 
-def _run_request_steps(coordinator, reqs):
+def _run_request_steps(coordinator, reqs, with_trie=True):
     batch = SimpleNamespace(beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs)
     output, forward_batch = _forward(ForwardMode.EXTEND, NUM_GROUPS, VOCAB, False)
     capture_pre_sample_logits(batch, forward_batch, output)
@@ -154,8 +162,12 @@ def _run_request_steps(coordinator, reqs):
             reqs=reqs,
             forward_iter=tick,
         )
+        # The trie head hands the selection codebook logits and their normalizer.
         output, forward_batch = _forward(
-            ForwardMode.DECODE, NUM_GROUPS * BEAM, CODEBOOK, True
+            ForwardMode.DECODE,
+            NUM_GROUPS * BEAM,
+            CODEBOOK if with_trie else VOCAB,
+            with_trie,
         )
         capture_pre_sample_logits(batch, forward_batch, output)
         coordinator.select_and_relay_decode(batch, output)
@@ -177,6 +189,26 @@ class TestBeamLaunchHalf(CustomTestCase):
             group = req.beam_group
             self.assertEqual(group.num_generated, 3)
             self.assertEqual(len(group._pending_steps), 3)
+
+    def test_selection_without_a_trie_never_syncs_the_host(self):
+        """Selection from whole-vocabulary logits issues no host sync, on the
+        default path and with the fast selection."""
+        for use_fast_selection in (False, True):
+            with self.subTest(use_fast_selection=use_fast_selection):
+                with envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.override(
+                    use_fast_selection
+                ):
+                    # The first call compiles the kernel.
+                    _run_request_steps(*_setup(with_trie=False), with_trie=False)
+                    torch.cuda.synchronize()
+                    coordinator, reqs = _setup(with_trie=False)
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    _run_request_steps(coordinator, reqs, with_trie=False)
+                finally:
+                    torch.cuda.set_sync_debug_mode("default")
+                for req in reqs:
+                    self.assertEqual(req.beam_group.num_generated, 3)
 
 
 if __name__ == "__main__":

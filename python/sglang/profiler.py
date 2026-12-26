@@ -128,6 +128,12 @@ if __name__ == "__main__":
         help="Whether to profile memory usage (https://pytorch.org/memory_viz)",
     )
     parser.add_argument(
+        "--rocprof",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Whether to trigger ROCm rocprofv3 --selected-regions via roctxProfilerResume/Pause",
+    )
+    parser.add_argument(
         "--rpd",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -154,6 +160,8 @@ if __name__ == "__main__":
         activities.append("GPU")
     if args.mem:
         activities.append("MEM")
+    if args.rocprof:
+        activities.append("ROCPROF")
     if args.rpd:
         activities.append("RPD")
 

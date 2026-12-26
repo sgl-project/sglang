@@ -51,8 +51,8 @@ class TestXpuGdnTreeVerify(CustomTestCase):
             q,
             k,
             v,
-            a.view(1, tokens, HV) if isinstance(kernel, TritonGDNKernel) else a,
-            b.view(1, tokens, HV) if isinstance(kernel, TritonGDNKernel) else b,
+            a.view(1, tokens, HV) if type(kernel) is TritonGDNKernel else a,
+            b.view(1, tokens, HV) if type(kernel) is TritonGDNKernel else b,
             ssm_states=ssm_states,
             cache_indices=indices,
             query_start_loc=torch.arange(

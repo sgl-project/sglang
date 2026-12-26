@@ -13,7 +13,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=26, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 _QUARK_MXFP4 = {
@@ -320,6 +320,55 @@ class TestGlm5NextGate(_FusionGateCase):
             ],
         )
         self.assertEqual([entry[0].item() for entry in loaded], [1, 2, 3])
+
+
+class TestGlm5NextNextNGate(_FusionGateCase):
+    """The NextN draft fuses its shared expert under the target's gate on gfx950
+    and keeps the DeepSeek gate everywhere else."""
+
+    _config = TestGlm5NextGate._config
+
+    def _quant(self):
+        return TestGlm5NextGate._fp8(self, can_fuse_shared_expert=lambda: True)
+
+    def _draft_reason(self, *, gfx950, tp_size=4):
+        import sglang.srt.models.glm5_next as glm5_next
+        import sglang.srt.models.glm5_next_nextn as glm5_next_nextn
+
+        self._seed()
+        config = self._config(architectures=["Glm5NextForConditionalGeneration"])
+        with (
+            unittest.mock.patch.object(glm5_next, "_is_cuda", False),
+            unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True),
+            unittest.mock.patch.object(glm5_next_nextn, "_is_gfx95", gfx950),
+        ):
+            return self._reason(
+                glm5_next_nextn.Glm5NextForConditionalGenerationNextN,
+                config,
+                self._quant(),
+                tp_size=tp_size,
+            )
+
+    def test_draft_fuses_on_gfx950_only_where_the_target_does(self):
+        self.assertIsNone(self._draft_reason(gfx950=True, tp_size=4))
+        self.assertIn("TP4 and TP8", self._draft_reason(gfx950=True, tp_size=2))
+
+    def test_draft_keeps_the_deepseek_gate_off_gfx950(self):
+        self.assertIn(
+            "does not support fused shared expert",
+            self._draft_reason(gfx950=False),
+        )
+
+    def test_draft_fusable_count_reads_the_flat_draft_config(self):
+        import sglang.srt.models.glm5_next_nextn as glm5_next_nextn
+
+        draft = glm5_next_nextn.Glm5NextForConditionalGenerationNextN
+        with unittest.mock.patch.object(glm5_next_nextn, "_is_gfx95", True):
+            self.assertEqual(draft.num_fusable_shared_experts(self._config()), 1)
+            wrapped = SimpleNamespace(text_config=self._config())
+            self.assertEqual(draft.num_fusable_shared_experts(wrapped), 1)
+            with self.assertRaises(AssertionError):
+                draft.num_fusable_shared_experts(self._config(n_shared_experts=2))
 
 
 class TestMiniMaxGates(_FusionGateCase):

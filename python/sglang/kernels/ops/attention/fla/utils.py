@@ -119,6 +119,8 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         nonlocal cache_entries, cache_size
+        if torch.compiler.is_compiling():
+            return fn(*args, **kwargs)
         for i, entry in enumerate(cache_entries):
             last_args, last_kwargs, last_result = entry
             if len(args) == len(last_args) and len(kwargs) == len(last_kwargs):
@@ -198,6 +200,14 @@ def input_guard(
 
 
 contiguous = input_guard
+
+
+def has_packed_slots(state: torch.Tensor) -> bool:
+    """Whether each slot's state is contiguous and no two slots overlap: only
+    the slot stride may exceed a packed pool's."""
+    return state.is_contiguous() or (
+        state[0].is_contiguous() and state.stride(0) >= state[0].numel()
+    )
 
 
 def require_version(version, hint):

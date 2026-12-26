@@ -109,4 +109,19 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         piecewise_graph=True,
         hicache_device_kernels=True,
         supports_pynccl=True,
+        supports_flashinfer=True,
+        supported_speculative_algorithms=frozenset(
+            {
+                "EAGLE",
+                "EAGLE3",
+                "STANDALONE",
+                "FROZEN_KV_MTP",
+                "NGRAM",
+                "DFLASH",
+                "DSPARK",
+                "DFLY",
+                "UNO",
+                "CLOVER",
+            }
+        ),
     )

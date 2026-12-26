@@ -116,7 +116,12 @@ class CpuSRTPlatform(CpuDeviceMixin, SRTPlatform):
     to pin host memory to.
     """
 
-    capabilities = PlatformCapabilities(graph_capture=True)
+    capabilities = PlatformCapabilities(
+        graph_capture=True,
+        supported_speculative_algorithms=frozenset(
+            {"EAGLE", "EAGLE3", "STANDALONE", "FROZEN_KV_MTP", "NGRAM"}
+        ),
+    )
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
