@@ -794,40 +794,48 @@ class _GenerationStreamAccumulator:
                 self.input_token_ids_logprobs_idx.append([])
 
             if req.return_logprob:
-                logprob_end = (
-                    len(output_ids_) if req.is_retracted else max(len(output_ids_), 1)
+                token_logprob_end = len(output_ids_)
+                # Native scoring (max_new_tokens == 0) reads candidate logprobs
+                # from row 0 of output_top_logprobs / output_token_ids_logprobs
+                # once finished, even though zero output tokens were generated.
+                scoring_logprob_end = (
+                    max(token_logprob_end, 1)
+                    if not req.is_retracted
+                    and req.finished()
+                    and req.sampling_params.max_new_tokens == 0
+                    else token_logprob_end
                 )
                 self.output_token_logprobs_val.append(
                     req.logprob.output_token_logprobs_val[
-                        send_output_token_logprobs_offset:logprob_end
+                        send_output_token_logprobs_offset:token_logprob_end
                     ]
                 )
                 self.output_token_logprobs_idx.append(
                     req.logprob.output_token_logprobs_idx[
-                        send_output_token_logprobs_offset:logprob_end
+                        send_output_token_logprobs_offset:token_logprob_end
                     ]
                 )
                 self.output_top_logprobs_val.append(
                     req.logprob.output_top_logprobs_val[
-                        send_output_token_logprobs_offset:logprob_end
+                        send_output_token_logprobs_offset:scoring_logprob_end
                     ]
                 )
                 self.output_top_logprobs_idx.append(
                     req.logprob.output_top_logprobs_idx[
-                        send_output_token_logprobs_offset:logprob_end
+                        send_output_token_logprobs_offset:scoring_logprob_end
                     ]
                 )
                 self.output_token_ids_logprobs_val.append(
                     req.logprob.output_token_ids_logprobs_val[
-                        send_output_token_logprobs_offset:logprob_end
+                        send_output_token_logprobs_offset:scoring_logprob_end
                     ]
                 )
                 self.output_token_ids_logprobs_idx.append(
                     req.logprob.output_token_ids_logprobs_idx[
-                        send_output_token_logprobs_offset:logprob_end
+                        send_output_token_logprobs_offset:scoring_logprob_end
                     ]
                 )
-                req.send_output_token_logprobs_offset = logprob_end
+                req.send_output_token_logprobs_offset = token_logprob_end
             else:
                 self.output_token_logprobs_val.append([])
                 self.output_token_logprobs_idx.append([])

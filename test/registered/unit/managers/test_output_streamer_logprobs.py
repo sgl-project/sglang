@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import RequestOutputStats
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, ReqLogprob
 from sglang.srt.managers.scheduler_components.output_streamer import (
     OutputSink,
     _GenerationStreamAccumulator,
@@ -179,6 +179,142 @@ class TestOutputStreamerReasoningUsage(unittest.TestCase):
                         )
                         if not rust:
                             self.assertEqual(accumulator.completion_tokens, [retained])
+
+
+class TestZeroBudgetPrefillLogprobs(unittest.TestCase):
+    def _make_logprob_req(
+        self,
+        *,
+        rid: str,
+        max_new_tokens: int,
+        return_logprob: bool = True,
+        token_ids_logprob=None,
+        input_ids=None,
+        finished: bool = True,
+    ):
+        req = _FakeReq(is_retracted=False, max_new_tokens=max_new_tokens)
+        req.rid = rid
+        req.is_prefill_only = max_new_tokens == 0
+        req.return_logprob = return_logprob
+        req.input_logprob_sent = False
+        req.origin_input_ids = list(input_ids or [11, 12, 13, 14])
+        req.origin_input_ids_unpadded = array("q", req.origin_input_ids)
+        req.logprob_start_len = 0
+        req.extend_logprob_start_len = 0
+        req.extend_input_len = len(req.origin_input_ids)
+        req.token_indices_to_pool = None
+        req.multi_item_delimiter_indices = None
+        req.return_flat_raw_top_logprobs = False
+        req.input_token_logprobs = None
+        req.temp_input_top_logprobs_val = None
+        req.temp_input_top_logprobs_idx = None
+        req.temp_input_top_logprobs_weights = None
+        req.temp_input_logprob_columns = None
+        req.temp_input_token_ids_logprobs_val = None
+        req.temp_input_token_ids_logprobs_idx = None
+        req.logprob = ReqLogprob(
+            top_logprobs_num=2,
+            token_ids_logprob=token_ids_logprob,
+        )
+        req.logprob.reset_output()
+        req.finished = lambda: finished
+        if finished:
+            req.finished_reason = SimpleNamespace(to_json=lambda: {"type": "length"})
+        return req
+
+    def test_mixed_batch_zero_budget_no_phantom_output_logprob_and_preserves_scoring(
+        self,
+    ):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.managers.scheduler_components.logprob_result_processor import (
+            SchedulerLogprobResultProcessor,
+        )
+        from sglang.srt.runtime_context import reset_context
+        from sglang.srt.server_args import (
+            ServerArgs,
+            set_global_server_args_for_scheduler,
+        )
+
+        self.addCleanup(reset_context)
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+        proc = SchedulerLogprobResultProcessor(
+            model_config=SimpleNamespace(token_id_vocab_size=32000)
+        )
+        for order in ("zero_first", "gen_first"):
+            for neighbor_logprob in (True, False):
+                with self.subTest(order=order, neighbor_logprob=neighbor_logprob):
+                    r_zero = self._make_logprob_req(
+                        rid="zero",
+                        max_new_tokens=0,
+                        token_ids_logprob=[5, 6],
+                        input_ids=[11, 12, 13, 14],
+                    )
+                    r_gen = self._make_logprob_req(
+                        rid="gen",
+                        max_new_tokens=4,
+                        return_logprob=neighbor_logprob,
+                        input_ids=[21, 22, 23, 24],
+                        finished=False,
+                    )
+                    r_gen.output_ids = [99]
+                    r_gen.output_ids_through_stop = [99]
+                    reqs = [r_zero, r_gen] if order == "zero_first" else [r_gen, r_zero]
+                    logits_out = LogitsProcessorOutput(
+                        next_token_logits=None,
+                        next_token_logprobs=[-0.11, -0.22],
+                        next_token_top_logprobs_val=[[-0.1, -0.5], [-0.2, -0.6]],
+                        next_token_top_logprobs_idx=[[101, 102], [201, 202]],
+                        next_token_token_ids_logprobs_val=[[-0.3, -0.4], [-0.7, -0.8]],
+                        next_token_token_ids_logprobs_idx=[[5, 6], [5, 6]],
+                        input_token_logprobs=(-1.0,) * 4 + (-2.0,) * 4,
+                        input_top_logprobs_val=[[[-0.1, -0.2]] * 4] * 2,
+                        input_top_logprobs_idx=[[[1, 2]] * 4] * 2,
+                        input_token_ids_logprobs_val=[[[-0.3, -0.4]] * 4] * 2,
+                        input_token_ids_logprobs_idx=[[[5, 6]] * 4] * 2,
+                    )
+                    pt = 0
+                    for i, req in enumerate(reqs):
+                        n_in = proc.calculate_num_input_logprobs(req, 4, 0, 0)
+                        if req.return_logprob:
+                            proc.add_logprob_return_values(
+                                i, req, pt, [101, 201], n_in, logits_out
+                            )
+                        pt += n_in
+
+                    self.assertEqual(r_zero.logprob.output_token_logprobs_val, [])
+                    self.assertEqual(r_zero.logprob.output_token_logprobs_idx, [])
+                    self.assertEqual(len(r_zero.logprob.output_top_logprobs_val), 1)
+                    self.assertEqual(
+                        len(r_zero.logprob.output_token_ids_logprobs_val), 1
+                    )
+                    self.assertEqual(len(r_zero.logprob.input_token_logprobs_val), 4)
+
+                    acc = _make_accumulator()
+                    for req in reqs:
+                        acc.accept(req=req)
+                    zi = 0 if order == "zero_first" else 1
+                    gi = 1 - zi
+                    self.assertEqual(acc.output_token_logprobs_val[zi], [])
+                    self.assertEqual(acc.output_token_logprobs_idx[zi], [])
+                    self.assertEqual(len(acc.output_top_logprobs_val[zi]), 1)
+                    self.assertEqual(len(acc.output_token_ids_logprobs_val[zi]), 1)
+                    self.assertEqual(r_zero.send_output_token_logprobs_offset, 0)
+                    if neighbor_logprob:
+                        self.assertEqual(len(acc.output_token_logprobs_val[gi]), 1)
+                        self.assertEqual(r_gen.send_output_token_logprobs_offset, 1)
+
+    def test_unfinished_zero_budget_does_not_emit_scoring_row_early(self):
+        req = self._make_logprob_req(rid="zero_unfin", max_new_tokens=0, finished=False)
+        req.logprob.output_top_logprobs_val = [[-0.1, -0.5]]
+        req.logprob.output_top_logprobs_idx = [[101, 102]]
+        req.logprob.output_token_ids_logprobs_val = [[-0.3]]
+        req.logprob.output_token_ids_logprobs_idx = [[5]]
+        acc = _make_accumulator()
+        acc.accept(req=req)
+        self.assertEqual(acc.output_token_logprobs_val, [[]])
+        self.assertEqual(acc.output_top_logprobs_val, [[]])
+        self.assertEqual(acc.output_token_ids_logprobs_val, [[]])
+        self.assertEqual(req.send_output_token_logprobs_offset, 0)
 
 
 if __name__ == "__main__":

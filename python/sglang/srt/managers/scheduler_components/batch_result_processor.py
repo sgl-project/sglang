@@ -725,9 +725,11 @@ class SchedulerBatchResultProcessor:
                             req=req,
                             next_token_id=next_token_id,
                             # The sampling barrier may have advanced the FSM over
-                            # this token; a prefill-only batch sampled no token.
+                            # this token; a prefill-only batch or zero-budget
+                            # request produces no output token.
                             advance=result.output_ids is None
-                            and not batch.is_prefill_only,
+                            and not batch.is_prefill_only
+                            and req.sampling_params.max_new_tokens > 0,
                         )
 
                 else:
@@ -1254,7 +1256,11 @@ class SchedulerBatchResultProcessor:
                 if req is batch.chunked_req:
                     output_ids.append([])
                     continue
-                if req.grammar is not None and still_in_batch_rows[i]:
+                if (
+                    req.grammar is not None
+                    and still_in_batch_rows[i]
+                    and req.sampling_params.max_new_tokens > 0
+                ):
                     self._accept_grammar_tokens(req, next_token_ids[i])
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
                     req
