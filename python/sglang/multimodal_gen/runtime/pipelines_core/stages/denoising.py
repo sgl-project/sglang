@@ -43,6 +43,11 @@ from sglang.kernels.ops.diffusion import (
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGPolicy,
+    _unwrap,
+    _wrap,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import STA_Mode
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
@@ -82,15 +87,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-    run_two_branch_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGPolicy,
-    _unwrap,
-    _wrap,
-)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
@@ -98,7 +94,11 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     world_group_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
+    run_two_branch_cfg_parallel,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     overlap_stage_outputs,
 )
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
@@ -1729,7 +1729,6 @@ class DenoisingStage(PipelineStage):
         current_model, current_guidance_scale = self._select_and_manage_model(
             t_int=t_int,
             boundary_timestep=ctx.boundary_timestep,
-            server_args=server_args,
             batch=batch,
         )
         attn_metadata = self._prepare_step_attn_metadata(
@@ -2128,7 +2127,6 @@ class DenoisingStage(PipelineStage):
         self,
         t_int: int,
         boundary_timestep: float | None,
-        server_args: ServerArgs,
         batch: Req,
     ):
         if boundary_timestep is None or t_int >= boundary_timestep:
@@ -2450,6 +2448,8 @@ class DenoisingStage(PipelineStage):
             and dtype in (torch.float16, torch.bfloat16)
         ):
             kept.add(AttentionBackendEnum.FA)
+            if torch.version.hip is None:
+                kept.update(attention_layer._VARLEN_ATTN_IMPL_BACKENDS)
         return all(
             module.backend in kept
             for module in current_model.modules()
@@ -2806,11 +2806,7 @@ class DenoisingStage(PipelineStage):
                 attention_backend_config=server_args.attention_backend_config,
                 ring_degree=server_args.ring_degree,
             )
-        elif self.attn_backend.get_enum() in [
-            AttentionBackendEnum.BLOCK_SPARSE_ATTN,
-            AttentionBackendEnum.RAIN_FUSION_ATTN,
-            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
-        ]:
+        elif self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
             sparse_config = server_args.attention_backend_config or {}
             raw_latent_shape = batch.raw_latent_shape
             patch_size = server_args.pipeline_config.dit_config.patch_size
@@ -2824,25 +2820,16 @@ class DenoisingStage(PipelineStage):
                 else:
                     patch_size = (patch_size, patch_size, patch_size)
 
-            if self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
-                metadata_kwargs = dict(sparse_config)
-                metadata_kwargs.update(
-                    current_timestep=i,
-                    num_steps=None if timesteps is None else len(timesteps),
-                    raw_latent_shape=raw_latent_shape,
-                    patch_size=patch_size,
-                )
-                if metadata_kwargs.get("video_spans") is not None:
-                    metadata_kwargs["raw_latent_shape"] = None
-                attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
-            else:
-                attn_metadata = self.attn_metadata_builder.build(
-                    current_timestep=i,
-                    skip_first_steps=sparse_config.get("skip_first_steps", 10),
-                    sparsity=sparse_config.get("sparsity", 0.2),
-                    raw_latent_shape=raw_latent_shape,
-                    patch_size=patch_size,
-                )
+            metadata_kwargs = dict(sparse_config)
+            metadata_kwargs.update(
+                current_timestep=i,
+                num_steps=None if timesteps is None else len(timesteps),
+                raw_latent_shape=raw_latent_shape,
+                patch_size=patch_size,
+            )
+            if metadata_kwargs.get("video_spans") is not None:
+                metadata_kwargs["raw_latent_shape"] = None
+            attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
         else:
             # attn_metadata can be None for SDPA attention backend
             return None

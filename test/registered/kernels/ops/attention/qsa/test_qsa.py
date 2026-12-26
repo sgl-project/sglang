@@ -305,6 +305,62 @@ def test_qsa_sm121_direct_call_validates_inputs():
 
 
 @pytest.mark.parametrize(
+    ("capability", "shared_mem", "hip", "has_fa2", "expected"),
+    [
+        ((8, 9), 101376, False, False, True),
+        ((8, 9), 101376, False, True, False),
+        ((8, 6), 101376, False, False, True),
+        ((8, 6), 101376, False, True, False),
+        ((8, 0), 167936, False, False, False),
+        ((9, 0), 232448, False, False, False),
+        ((12, 1), 101376, False, False, False),
+        ((9, 4), 65536, True, False, True),
+    ],
+    ids=[
+        "sm89-l20-no-fa2",
+        "sm89-l20-with-fa2",
+        "sm86-no-fa2",
+        "sm86-with-fa2",
+        "sm80-a100",
+        "sm90-hopper",
+        "sm121-gb10",
+        "hip",
+    ],
+)
+def test_qsa_triton_packed_decode_arch_and_smem_gate(
+    monkeypatch, capability, shared_mem, hip, has_fa2, expected
+):
+    smem_gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
+    fa2_gate = qsa_backend_module._has_external_flash_attn
+    smem_gate.cache_clear()
+    fa2_gate.cache_clear()
+    if has_fa2:
+        flash_attn = ModuleType("flash_attn")
+        flash_attn.flash_attn_varlen_func = object()
+        monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
+    else:
+        monkeypatch.setitem(sys.modules, "flash_attn", None)
+    monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _idx=None: capability
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=None: SimpleNamespace(shared_memory_per_block_optin=shared_mem),
+    )
+
+    try:
+        assert (
+            qsa_backend_module._use_triton_packed_decode(torch.device("cuda", 0))
+            is expected
+        )
+    finally:
+        smem_gate.cache_clear()
+        fa2_gate.cache_clear()
+
+
+@pytest.mark.parametrize(
     "num_q_heads,num_kv_heads",
     [(24, 2), (12, 1), (6, 1), (3, 1)],
     ids=["tp1", "tp2", "tp4", "tp8"],
