@@ -58,11 +58,31 @@ def _fused_linear_gelu_tanh_fake(
 def fused_linear_gelu_tanh(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
 ) -> torch.Tensor:
-    """``gelu_tanh(x @ weight.T + bias)`` fused in the cublasLt GELU epilogue.
+    """``gelu_tanh(x @ weight.T + bias)`` fused in the GEMM epilogue.
 
     ``weight`` is ``[out, in]`` (nn.Linear / sglang linear layout). Registered
     as a custom op so it is opaque under torch.compile.
+
+    Two epilogues serve this contract because neither covers the other's
+    hardware: cublasLt everywhere it is tuned, and the FlyDSL TDM GEMM on
+    gfx1250, whose hipBLASLt epilogue is unusable (see
+    ``_vendor_gelu_epilogue_is_slow``).
     """
+    from sglang.multimodal_gen.runtime.layers.linear import (
+        apply_unquantized_linear,
+        flydsl_gelu_epilogue_available,
+        flydsl_linear_gelu_tanh,
+        use_flydsl_linear_gelu_tanh,
+    )
+
+    if flydsl_gelu_epilogue_available():
+        if use_flydsl_linear_gelu_tanh(x, weight, bias):
+            return flydsl_linear_gelu_tanh(x, weight, bias)
+        # Operands the TDM kernel turns down keep a separate GELU; the vendor
+        # epilogue this would otherwise reach is the slow one.
+        return torch.nn.functional.gelu(
+            apply_unquantized_linear(x, weight, bias), approximate="tanh"
+        )
     x2d = x.reshape(-1, x.shape[-1])
     out = torch._addmm_activation(bias, x2d, weight.t(), use_gelu=True)
     return out.view(*x.shape[:-1], weight.shape[0])
@@ -150,6 +170,8 @@ def _vendor_gelu_epilogue_is_slow() -> bool:
     arch = current_arch()
     # Measured on gfx1250: hipBLASLt runs the epilogue as a Tensile MT32x16x32
     # kernel ~13x slower than GEMM + GELU at every M (249 ms vs 19 ms at M=90000).
+    # The FlyDSL TDM GEMM carries its own epilogue and is dispatched ahead of
+    # this, so gfx1250 is only held back where that kernel is unavailable.
     hip = arch.hip
     return hip is not None and hip.gcn_arch.startswith("gfx12")
 
@@ -166,7 +188,11 @@ def _shape_benefits_from_gelu_epilogue(x: torch.Tensor, weight: torch.Tensor) ->
 
 
 def _input_independent_ok(linear: Any) -> bool:
-    if _vendor_gelu_epilogue_is_slow():
+    from sglang.multimodal_gen.runtime.layers.linear import (
+        flydsl_gelu_epilogue_available,
+    )
+
+    if _vendor_gelu_epilogue_is_slow() and not flydsl_gelu_epilogue_available():
         return False
     return can_use_linear_gelu_static(linear)
 

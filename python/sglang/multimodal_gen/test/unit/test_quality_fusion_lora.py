@@ -192,8 +192,17 @@ def test_mounted_fusion_keeps_the_dynamic_lora_delta(fusion, make_site):
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_linear_gelu_guard_follows_the_adapter_state():
+    from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
+        _vendor_gelu_epilogue_is_slow,
+    )
+    from sglang.multimodal_gen.runtime.layers.linear import (
+        flydsl_gelu_epilogue_available,
+    )
+
     site, (wrapper,), _, x = _site_with_dynamic_lora(_wan_gelu_mlp)
-    fusable = torch.cuda.get_device_capability() < (12, 0)
+    # The arch is incidental here; what this test pins is that the verdict
+    # tracks the adapter state. An arch with no usable epilogue never fuses.
+    fusable = not _vendor_gelu_epilogue_is_slow() or flydsl_gelu_epilogue_available()
     assert FUSED_LINEAR_GELU.mount(site)
     try:
         assert not can_use_linear_gelu(wrapper, x)

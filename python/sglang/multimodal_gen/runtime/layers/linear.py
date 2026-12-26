@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/linear.py
 
+import inspect
 from abc import abstractmethod
 
 import torch
@@ -66,6 +67,9 @@ _TDM_BLOCK_K = 128
 # aiter raises rather than reading out of range, so the check has to happen here.
 _TDM_MAX_LEADING_OFFSET = (2**32 - 1) // 2
 _USE_FLYDSL_TDM_GEMM = False
+# The GELU epilogue arrived after the TDM kernel itself, so an older aiter has
+# the GEMM but not the fused activation.
+_FLYDSL_TDM_GEMM_HAS_ACTIVATION = False
 if USE_AITER_GFX1250:
     from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16 as _flydsl_gemm
 
@@ -74,6 +78,9 @@ if USE_AITER_GFX1250:
     except ImportError:
         _flydsl_tdm_gemm = None
     _USE_FLYDSL_TDM_GEMM = _flydsl_tdm_gemm is not None
+    _FLYDSL_TDM_GEMM_HAS_ACTIVATION = _USE_FLYDSL_TDM_GEMM and (
+        "activation" in inspect.signature(_flydsl_tdm_gemm).parameters
+    )
 
     def _flydsl_tile_m(m: int, n: int, device: torch.device) -> int:
         num_cus = torch.cuda.get_device_properties(device).multi_processor_count
@@ -133,7 +140,10 @@ if USE_AITER_GFX1250:
         )
 
     def _flydsl_tdm_gemm_2d(
-        x_2d: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        activation: str | None = None,
     ) -> torch.Tensor:
         m, n = x_2d.shape[0], weight.shape[0]
         block_m = _flydsl_tile_m(m, n, x_2d.device)
@@ -158,9 +168,14 @@ if USE_AITER_GFX1250:
             n_waves=2,
             group_m=8,
             interleave=True,
+            activation=activation,
         )
         if tail:
+            # The 16-row tail launch is not interleaved, which is where the
+            # epilogue lives; its rows take the standalone activation.
             _flydsl_tdm_tail_gemm(x_2d[m - tail :], weight_t, bias, out[m - tail :])
+            if activation == "gelu_tanh":
+                out[m - tail :] = F.gelu(out[m - tail :], approximate="tanh")
         return out
 
     def _tdm_offsets_fit(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -206,6 +221,17 @@ if USE_AITER_GFX1250:
             out = _flydsl_default_gemm_2d(x_2d, weight, bias)
         return out.view(*x.shape[:-1], weight.shape[0])
 
+    @register_custom_op(
+        op_name="flydsl_gfx1250_linear_gelu_tanh",
+        fake_impl=lambda x, weight, bias: x.new_empty(*x.shape[:-1], weight.shape[0]),
+    )
+    def _flydsl_linear_gelu_tanh(
+        x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
+        x_2d = x.reshape(-1, x.shape[-1])
+        out = _flydsl_tdm_gemm_2d(x_2d, weight, bias, activation="gelu_tanh")
+        return out.view(*x.shape[:-1], weight.shape[0])
+
 
 # Only M >= 256 was measured; below it torch.compile fuses the small GEMMs into
 # neighbours (modulation mm + SiLU). K must give the 4-stage pipeline 3+ tiles.
@@ -226,6 +252,35 @@ def _use_flydsl_linear(
         and x.stride(-1) == 1
         and weight.stride(-1) == 1
     )
+
+
+def flydsl_gelu_epilogue_available() -> bool:
+    """Whether this build and arch have the FlyDSL TDM GEMM GELU epilogue."""
+    return _FLYDSL_TDM_GEMM_HAS_ACTIVATION
+
+
+def use_flydsl_linear_gelu_tanh(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> bool:
+    """Whether ``gelu_tanh(linear(x))`` can run in the FlyDSL TDM epilogue.
+
+    The epilogue only exists on the interleaved gfx1250 TDM path, so this is
+    narrower than ``_use_flydsl_linear``: everything the TDM kernel turns down
+    (unaligned operands, K not a whole number of tiles, 32-bit offset overflow)
+    keeps the separate GELU.
+    """
+    return (
+        _FLYDSL_TDM_GEMM_HAS_ACTIVATION
+        and _use_flydsl_linear(x, weight, bias)
+        and _tdm_gemm_supported(x.reshape(-1, x.shape[-1]), weight, bias)
+    )
+
+
+def flydsl_linear_gelu_tanh(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """``gelu_tanh(x @ weight.T + bias)`` with the GELU in the GEMM epilogue."""
+    return _flydsl_linear_gelu_tanh(x, weight, bias)
 
 
 # aiter gemm_a16w16 kernels index operands with int32 offsets and fault beyond this.
