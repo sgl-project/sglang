@@ -649,7 +649,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 audio_seq_lens = (audio_feature_lens - 1) // 2 + 1
                 audio_seq_lens = (audio_seq_lens - 2) // 2 + 1
 
-        if (
+        uses_video_timestamps = (
             self.model_type
             in [
                 "qwen3_vl",
@@ -661,7 +661,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 "cosmos3_omni",
             ]
             and video_timestamps is not None
-        ):
+        )
+        if uses_video_timestamps:
             input_ids, offsets, modality_list = self.build_input_ids_with_timestamps(
                 prompt, embeddings, img_grid_thw, video_grid_thw, video_timestamps
             )
@@ -697,6 +698,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         mm_items = []
         consumed_per_modality = {}
         image_index = 0
+        video_index = 0
+        video_frames_remaining = 0
 
         for modality, offset in zip(modality_list, offsets):
             num_tokens = offset[1] - offset[0] + 1
@@ -712,6 +715,36 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     image_index : image_index + 1
                 ]
                 image_index += 1
+            elif modality == Modality.VIDEO:
+                # equal embedding rows can use different M-RoPE grids or temporal strides
+                if video_grid_thw is not None:
+                    if uses_video_timestamps:
+                        if video_frames_remaining == 0:
+                            video_frames_remaining = int(video_grid_thw[video_index][0])
+                        frame_grid = video_grid_thw[
+                            video_index : video_index + 1
+                        ].clone()
+                        frame_grid[0, 0] = 1
+                        model_specific_data["video_grid_thw"] = frame_grid
+                    else:
+                        model_specific_data["video_grid_thw"] = video_grid_thw[
+                            video_index : video_index + 1
+                        ]
+                if second_per_grid_ts is not None:
+                    if isinstance(second_per_grid_ts, torch.Tensor):
+                        model_specific_data["second_per_grid_ts"] = second_per_grid_ts[
+                            video_index : video_index + 1
+                        ]
+                    else:
+                        model_specific_data["second_per_grid_ts"] = [
+                            second_per_grid_ts[video_index]
+                        ]
+                if uses_video_timestamps:
+                    video_frames_remaining -= 1
+                    if video_frames_remaining <= 0:
+                        video_index += 1
+                else:
+                    video_index += 1
             mm_items.append(
                 MultimodalDataItem(
                     modality=modality,
