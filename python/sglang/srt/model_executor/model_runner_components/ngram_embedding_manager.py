@@ -13,7 +13,6 @@ from sglang.srt.layers.dp_attention import (
     get_eager_max_batch_size,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
@@ -200,7 +199,7 @@ class NgramEmbeddingManager:
         batch.ne_skip_token_table_update = None
         if batch.forward_mode.is_prebuilt():
             self._seed_prebuilt_token_table(batch)
-        elif batch.forward_mode == ForwardMode.EXTEND:
+        elif batch.forward_mode.is_extend_without_speculative():
             all_tokens = []
             column_starts = []
             request_lengths = []
