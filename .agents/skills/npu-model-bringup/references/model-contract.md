@@ -1,6 +1,6 @@
 # S1: interpret checkpoint evidence
 
-Start with the [S1 collector](../SKILL.md#s1-contract) receipt and `summary.json`. Cite paths and fields instead of copying inventories. Static discovery proves neither loading (G1) nor numerical correctness (G2).
+Start with the [S1 collector](../SKILL.md#s1-contract) receipt and the static block in `MODEL_CONTRACT.md`. Consult named fields in `summary.json` for gaps. The collector updates only S1 progress, never a gate or waiver. Standalone `--out` without `--run` still collects files only. On resume use the saved summary digest after verifying the original run, checkpoint and script provenance. Reconcile an active job or changed stage before writing.
 
 ## Follow up only where needed
 

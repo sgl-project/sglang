@@ -1,5 +1,6 @@
 """CPU-only checks for the S1 metadata collector, independent of device libraries."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -38,7 +39,7 @@ class ContractTest(unittest.TestCase):
         raw = json.dumps(header).encode()
         path.write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(len(names)))
 
-    def collect(self, expected=0):
+    def collect(self, expected=0, *extra):
         result = subprocess.run(
             [
                 sys.executable,
@@ -49,6 +50,7 @@ class ContractTest(unittest.TestCase):
                 self.model,
                 "--out",
                 self.out,
+                *extra,
             ],
             cwd=self.model,
             env=dict(os.environ, PYTHONPATH=str(self.model)),
@@ -60,6 +62,70 @@ class ContractTest(unittest.TestCase):
         if result.stdout:
             self.assertEqual(json.loads(result.stdout)["summary"], str(self.out / "summary.json"))
             return json.loads((self.out / "summary.json").read_bytes())
+
+    def initialize_run(self):
+        self.out = self.root / "trials/scan-01/s1"
+        self.state = self.root / "STATE.md"
+        self.contract = self.root / "MODEL_CONTRACT.md"
+        self.state.write_text(
+            "- stage: S1\n- updated_at: -\n- current_trial: -\n- in_flight: unsubmitted\n"
+            "- last_evidence: E0\n- next_action: scan\n- gates: G2=pending\n- waivers: none\n"
+        )
+        self.contract.write_text("# Model contract\nReviewer note\n")
+
+    def test_checkpoint_written_before_review_and_resume_idempotent(self):
+        self.initialize_run()
+        self.shard("model.safetensors", ["head.weight"])
+        self.collect(0, "--run", self.root)
+        digest = hashlib.sha256((self.out / "summary.json").read_bytes()).hexdigest()
+        before = self.state.read_bytes(), self.contract.read_bytes()
+        self.assertIn("current_trial: scan-01", self.state.read_text())
+        self.assertIn("status=partial sha256=" + digest, self.state.read_text())
+        self.assertIn("G2=pending", self.state.read_text())
+        self.assertIn("Reviewer note", self.contract.read_text())
+        self.assertIn('"num_hidden_layers":4', self.contract.read_text())
+        self.collect(0, "--run", self.root, "--resume-summary-sha256", digest)
+        self.assertEqual(before, (self.state.read_bytes(), self.contract.read_bytes()))
+
+    def test_resume_existing_evidence_checks_binding_and_inflight(self):
+        self.initialize_run()
+        self.shard("model.safetensors", ["head.weight"])
+        self.collect()
+        data = (self.out / "summary.json").read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        old = self.state.read_text()
+        self.collect(1, "--run", self.root, "--resume-summary-sha256", "0" * 64)
+        self.assertEqual(self.state.read_text(), old)
+        for state in (old.replace("unsubmitted", "job 123"), old.replace("stage: S1", "stage: S3")):
+            self.state.write_text(state)
+            self.collect(1, "--run", self.root, "--resume-summary-sha256", digest)
+            self.assertEqual(self.state.read_text(), state)
+        self.state.write_text(old.replace("unsubmitted", "none (E0 complete)"))
+        self.collect(0, "--run", self.root, "--resume-summary-sha256", digest)
+        self.assertEqual((self.out / "summary.json").read_bytes(), data)
+        self.assertIn(digest, self.contract.read_text())
+        self.assertIn(digest, self.state.read_text())
+
+    def test_invalid_scan_never_seeds_contract_or_advances_gate(self):
+        self.initialize_run()
+        (self.model / "broken.safetensors").write_bytes(b"bad")
+        initial = self.contract.read_bytes()
+        self.collect(1, "--run", self.root)
+        self.assertEqual(initial, self.contract.read_bytes())
+        self.assertIn("status=invalid", self.state.read_text())
+        self.assertIn("stage: S1", self.state.read_text())
+
+    def test_checkpoint_refuses_foreign_paths_and_symlinks(self):
+        self.initialize_run()
+        self.shard("model.safetensors", ["x"])
+        self.collect(2, "--run", self.model)
+        self.assertFalse(self.out.exists())
+        self.contract.unlink()
+        self.contract.symlink_to(self.model / "config.json")
+        before = (self.model / "config.json").read_bytes()
+        self.collect(1, "--run", self.root)
+        self.assertEqual((self.model / "config.json").read_bytes(), before)
+        self.assertIn("last_evidence: E0", self.state.read_text())
 
     def test_separate_main_draft_and_standalone(self):
         for prefix in ("", "draft/"):

@@ -71,13 +71,13 @@ Routine model/loader/quantization/kernel/startup errors are expected adaptation 
 
 ### S1 CONTRACT
 
-Reuse a completed scan if checkpoint and script revisions match. Otherwise sync and hash-check `scripts/s1/` under `$RUN/scripts/` outside the weights. In the target container (Python 3.11+, CPU only), use E0's `$WEIGHTS` and a fresh `$TRIAL`:
+Initialize the container's [state fields](references/gates.md#state-file-templates) with `stage: S1` and `in_flight: unsubmitted` for a fresh trial. Sync and hash-check `scripts/s1/` under `$RUN/scripts/` outside the weights. In the target container (Python 3.11+, CPU only):
 
 ```bash
-python3 -I -B "$RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --out "$RUN/trials/$TRIAL/s1"
+python3 -I -B "$RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --run "$RUN" --out "$RUN/trials/$TRIAL/s1"
 ```
 
-Read the receipt and `summary.json`. Resolve `invalid`; investigate only gaps for `partial`. **Before further searches**, write the scan path, status and next open question to the container's `STATE.md` and seed `MODEL_CONTRACT.md` from the summary. On resume, recover missing entries from existing evidence first.
+The collector records static facts in `MODEL_CONTRACT.md` and a receipt in `STATE.md`. To repair a stale handoff for a verified, unchanged scan, reuse its trial and add `--resume-summary-sha256 "$SAVED_SHA256"`. Never rerun a completed scan to recover notes. Resolve `invalid`; investigate only gaps for `partial`.
 
 Check the pinned source and cookbook; query the KBs by architecture, quantization and platform. [Search related PRs or local commits](references/model-contract.md#related-prs). Log each finding as you go. Start with matching paths or symbols and short excerpts, not full files. Put unresolved loader and operator behavior into the [S2 handoff](references/model-contract.md#hand-off-decisions-not-raw-files) as focused tests instead of extending the survey. Prompt IDs are inputs only. Never execute unapproved checkpoint code.
 

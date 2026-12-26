@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 # -I excludes the script directory. Import the trusted bundle, never the checkpoint.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -265,19 +267,123 @@ def collect(root, out):
     return summary
 
 
+def save_checkpoint(run: Path, out: Path, result: dict, digest: str) -> None:
+    trial = out.parent.name
+    state = run / "STATE.md"
+    contract = run / "MODEL_CONTRACT.md"
+    if state.is_symlink() or contract.is_symlink():
+        raise ValueError("Refusing linked run files")
+    original = state.read_text(encoding="utf-8")
+    if not re.search(r"^- stage: S1 *$", original, re.M):
+        raise ValueError("Checkpoint requires an active S1 stage")
+    if not re.search(
+        r"^- in_flight: (?:none(?: \(E0 complete\))?|unsubmitted|-) *$", original, re.M
+    ):
+        raise ValueError("Reconcile in-flight jobs before updating S1")
+    status = result["status"]
+    if status not in {"ok", "partial", "invalid"}:
+        raise ValueError("Unknown S1 status")
+    evidence = f"trials/{trial}/s1/summary.json status={status} sha256={digest}"
+    if evidence in original and (status == "invalid" or contract.is_file()):
+        return
+    action = (
+        "Resolve invalid scan and retry in a fresh trial"
+        if status == "invalid"
+        else ("Record source and KB evidence, then test the first unresolved mapping in S2")
+    )
+    fields = {
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "current_trial": trial,
+        "last_evidence": evidence,
+        "next_action": action,
+    }
+    updated = original
+    for key, value in fields.items():
+        updated, count = re.subn(rf"^- {key}:.*$", f"- {key}: {value}", updated, flags=re.M)
+        if count != 1:
+            raise ValueError(f"Expected one {key} field in STATE.md")
+
+    if status != "invalid":
+        existing = (
+            contract.read_text(encoding="utf-8") if contract.exists() else "# Model contract\n"
+        )
+        if evidence not in existing:
+            # Only replace the empty pre-scan placeholder; preserve all reviewer decisions.
+            if (
+                existing.strip()
+                == "# Model contract\nStatus: pending S1 collector and source/KB evidence."
+            ):
+                existing = "# Model contract\n"
+            weights = result["weights"]
+            facts = {k: result[k] for k in ("config", "quantized_weight_labels", "prompts")}
+            facts["weights"] = {
+                k: weights[k] for k in ("shards", "tensors", "indexes", "standalone")
+            }
+            facts["open_issues"] = len(result["issues"])
+            block = json.dumps(facts, separators=(",", ":"))
+            if len(block) > 4096:
+                block = json.dumps(
+                    {
+                        "shards": weights["shards"],
+                        "tensors": weights["tensors"],
+                        "open_issues": len(result["issues"]),
+                    }
+                )
+            draft = (
+                f"\n## S1 static evidence: {trial}\n\n{evidence}\n\n"
+                "Checkpoint declarations only. Loader, state, operator and numerical checks remain open.\n\n"
+                f"    {block}\n"
+            )
+            replace_run_file(contract, existing.rstrip() + "\n" + draft)
+    replace_run_file(state, updated)
+
+
+def replace_run_file(path: Path, text: str) -> None:
+    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as tmp:
+        tmp.write(text)
+    os.replace(tmp.name, path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--run", type=Path, help="Update S1 checkpoint in an initialized run")
+    parser.add_argument(
+        "--resume-summary-sha256", help="Reuse a verified summary without rescanning"
+    )
     args = parser.parse_args()
     root, out = args.weights.resolve(), args.out.resolve()
     if not root.is_dir() or out.is_relative_to(root) or args.out.is_symlink():
-        parser.error("Require a checkpoint directory and a fresh output path outside it")
+        parser.error("Require a checkpoint directory and an output path outside it")
+    if args.run is not None:
+        run = args.run.resolve()
+        trial = out.parent.name
+        if (
+            run.is_relative_to(root)
+            or out != run / "trials" / trial / "s1"
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", trial)
+        ):
+            parser.error("Require <run>/trials/<trial>/s1 outside the checkpoint")
+    elif args.resume_summary_sha256 is not None:
+        parser.error("--resume-summary-sha256 requires --run")
     os.umask(0o077)
     try:
-        out.mkdir(parents=True, exist_ok=False)
-        result = collect(root, out)
-    except (OSError, ValueError) as exc:
+        summary = out / "summary.json"
+        if args.resume_summary_sha256 is not None:
+            if summary.is_symlink():
+                raise ValueError("Refusing linked summary")
+            data = summary.read_bytes()
+            if hashlib.sha256(data).hexdigest() != args.resume_summary_sha256:
+                raise ValueError("S1 summary hash mismatch")
+            result = json.loads(data)
+        else:
+            out.mkdir(parents=True, exist_ok=False)
+            result = collect(root, out)
+            data = summary.read_bytes()
+        if args.run is not None:
+            save_checkpoint(run, out, result, hashlib.sha256(data).hexdigest())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         sys.exit(f"S1 collection failed: {exc}")
     weights = result["weights"]
     receipt = dict(
