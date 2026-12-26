@@ -26,6 +26,7 @@ except ImportError:  # pragma: no cover
     sf = None
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import TextConditioningOutput
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -193,12 +194,16 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         )
 
     def _encode_video_to_latents(
-        self, video: torch.Tensor, server_args: ServerArgs
+        self, video: torch.Tensor, server_args: ServerArgs, *, quality: str = "exact"
     ) -> torch.Tensor:
         vae_dtype = resolve_component_precision(server_args, "vae")
         self.begin_declared_component_use(component_name="vae", module=self.vae)
         video = video.to(device=get_local_torch_device(), dtype=vae_dtype)
-        if hasattr(self.vae, "encode_video"):
+        if getattr(self.vae, "supports_fast_encode_video", False) and quality_allows(
+            quality, "high"
+        ):
+            latents = self.vae.encode_video(video, use_fast_path=True)
+        elif hasattr(self.vae, "encode_video"):
             latents = self.vae.encode_video(video)
         else:
             latent_dist = self.vae.encode(video)
@@ -246,6 +251,7 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         infer_frames: int,
         size: tuple[int, int],
         server_args: ServerArgs,
+        quality: str = "exact",
     ) -> torch.Tensor:
         height, width = size
         if pose_video is None:
@@ -294,7 +300,9 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
             )
 
         cond_tensor = torch.cat([cond_tensor[:, :, :1], cond_tensor], dim=2)
-        return self._encode_video_to_latents(cond_tensor, server_args)[:, :, 1:]
+        return self._encode_video_to_latents(cond_tensor, server_args, quality=quality)[
+            :, :, 1:
+        ]
 
     def _decode_source_audio(
         self, audio_path: str
@@ -378,6 +386,7 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
             infer_frames=infer_frames,
             size=(height, width),
             server_args=server_args,
+            quality=batch.quality,
         ).to(dtype=self.transformer.param_dtype, device=get_local_torch_device())
 
         negative_prompt = batch.negative_prompt

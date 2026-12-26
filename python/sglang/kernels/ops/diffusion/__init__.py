@@ -269,6 +269,8 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
     "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
+    "temporal_winograd": "conv.temporal_winograd",
+    "polyphase_upsample": "conv.temporal_winograd",
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
@@ -400,6 +402,8 @@ _register(
     frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 _register("rmsnorm_mean_square_bitexact", KernelBackend.TRITON)
+_register("temporal_winograd", KernelBackend.TRITON)
+_register("polyphase_upsample", KernelBackend.TRITON)
 _register("try_winograd_conv3d", KernelBackend.TRITON, op="winograd_conv3d")
 _register(
     "fused_depthwise_conv3x3_bias_glu",

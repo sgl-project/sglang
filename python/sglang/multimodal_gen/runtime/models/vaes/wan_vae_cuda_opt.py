@@ -8,7 +8,8 @@ dispatch on a decode-scoped :class:`VaeFastPathGate`: ``quality="lossless"``
 and ``quality="high"`` run the fused kernel (not bitwise-identical to aten,
 hence gated). The ``"exact"`` path preserves aten's normalization reduction
 and fuses its post-ops after first-sight exactness verification. The Wan
-encoder takes only that exact path: its latents seed the sampler.
+posterior encoder stays exact. Video conditioning can opt into the temporal
+transform when it only uses the mean.
 Install is all-or-nothing and fail-closed, per decoder and per encoder.
 """
 
@@ -132,6 +133,59 @@ class FusedWanRMSNormSiLU(nn.Module):
         # WanRMS_norm.forward (channel-first) + SiLU, same ops in the same
         # order, so the off-path stays bit-identical.
         return F.silu(F.normalize(x, dim=1) * self.scale * self.gamma + self.bias)
+
+
+def try_temporal_residual(block, x, prev1, prev2):
+    """Return the block output and both next histories, or decline before any write."""
+    for norm, conv, prev in (
+        (block.norm1, block.conv1, prev1),
+        (block.norm2, block.conv2, prev2),
+    ):
+        if (
+            type(norm) is not FusedWanRMSNormSiLU
+            or isinstance(norm.bias, torch.Tensor)
+            or norm.gamma.dtype != x.dtype
+            or norm.gamma.device != x.device
+            or not norm.gamma.is_contiguous()
+            or conv._forward_pre_hooks
+            or conv._forward_hooks
+            or getattr(conv.weight, "_sglang_layerwise_offloaded", False)
+            or conv.bias is None
+            or not conv.bias.is_contiguous()
+            or conv.bias.device != x.device
+            or conv.weight.dtype != x.dtype
+            or conv.weight.device != x.device
+            or conv.in_channels > 1024
+            # The largest packed plane index must fit in signed int32.
+            or 6 * max(conv.in_channels, conv.out_channels) * x.shape[3] * x.shape[4]
+            >= 2**31
+            or not isinstance(prev, torch.Tensor)
+            or prev.device != x.device
+            or prev.dtype != x.dtype
+            or prev.ndim != 5
+            or prev.shape[:2] != (1, conv.in_channels)
+            or prev.shape[3:] != x.shape[3:]
+            or prev.shape[2] not in (1, 2)
+            or not prev.is_contiguous(memory_format=torch.channels_last_3d)
+        ):
+            return None
+    from sglang.kernels.ops.diffusion import temporal_winograd
+
+    residual = block.conv_shortcut(x).contiguous(memory_format=torch.channels_last_3d)
+    mid, next1 = temporal_winograd(
+        x, prev1, block.norm1.gamma, block.norm1.scale, None, block.conv1.weight
+    )
+    out, next2 = temporal_winograd(
+        mid,
+        prev2,
+        block.norm2.gamma,
+        block.norm2.scale,
+        block.conv1.bias,
+        block.conv2.weight,
+        out_bias=block.conv2.bias,
+        residual=residual,
+    )
+    return out, next1, next2
 
 
 class GatedChannelsLastUpsample(nn.Module):
@@ -285,7 +339,7 @@ def _install_channels_last_upsample(
 
 
 def maybe_optimize_wan_vae(vae: nn.Module) -> nn.Module:
-    """Install the CUDA Wan VAE fast paths: quality-gated decoder, exact encoder."""
+    """Install the quality-gated CUDA fast paths for the Wan VAE."""
     from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
         AutoencoderKLWan,
         WanAttentionBlock,
@@ -305,6 +359,8 @@ def maybe_optimize_wan_vae(vae: nn.Module) -> nn.Module:
     residual_block_cls = (WanResidualBlock, WanDistResidualBlock)
     # the exact post-op kernel is NVIDIA-only
     if _HAS_TRITON and vae.config.load_encoder and torch.version.hip is None:
+        if type(vae) is AutoencoderKLWan and vae.use_feature_cache:
+            vae.supports_fast_encode_video = True
         _install_exact_encoder_norm_silu(
             vae.encoder,
             residual_block_cls=residual_block_cls,
