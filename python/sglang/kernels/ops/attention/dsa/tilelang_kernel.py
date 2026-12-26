@@ -1387,6 +1387,22 @@ def tilelang_sparse_fwd(
                 head_tile=16,
             )
         elif (
+            current_arch().is_sm(10)
+            and d_v == 512
+            and tail_dim == 64
+            and num_heads > 32
+        ):
+            # SM10x has no wgmma, so a 64-head tile with 64-row KV tiles needs 231680
+            # bytes of shared memory, above the 231424 it can use; 32-row tiles fit.
+            kernel = sparse_attention_fwd_kernel_v2(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                block_I=32,
+            )
+        elif (
             _is_sm90
             and tail_dim == 0
             and d_v == 512

@@ -759,7 +759,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 if core_for_close.is_draining() {
                     // The scheduler stops at once rather than at its next idle
                     // wake-up, and the launching process learns the drain ended.
-                    let _ = waker.send(());
+                    waker.wake();
                     if let Some(name) = drain_notify.get() {
                         notify_drained(name);
                     }

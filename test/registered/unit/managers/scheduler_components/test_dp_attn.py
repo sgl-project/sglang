@@ -372,41 +372,6 @@ class TestDPBalanceStats(CustomTestCase):
 
 
 class TestPrefillCudaGraphVote(CustomTestCase):
-    def _vote(self, mode, *, mm=None):
-        runner_cls = dp_attn.PrefillCudaGraphRunner
-        runner = Mock(spec=runner_cls)
-        runner.enable_lora = False
-        runner.max_context_size = None
-        runner.max_seq_len = None
-        runner._qwen_bcg_hc_sidechannel = True
-        runner._backend_vote_prefill_cuda_graph = None
-        runner.can_replay_locally.side_effect = lambda **kwargs: (
-            not kwargs["contains_mm_inputs"]
-            or runner_cls.can_replay_locally(self=runner, **kwargs)
-        )
-        batch = SimpleNamespace(
-            forward_mode=mode,
-            extend_num_tokens=4,
-            multimodal_inputs=mm,
-            input_embeds=None,
-            replace_embeds=None,
-            prefix_lens=[1, 1],
-            return_logprob=False,
-            batch_size=lambda: 2,
-            reqs=[],
-            has_bidir_reqs=False,
-        )
-        vote = dp_attn._local_prefill_cuda_graph_vote(
-            local_batch=batch,
-            num_tokens=4,
-            prefill_graph_runner=runner,
-            coordinated_prefill=True,
-            breakable_prefill=True,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            model_config=object(),
-        )
-        return vote, runner
-
     def test_batch_over_captured_metadata_bound_votes_eager(self):
         """An extend or mixed batch over the captured attention metadata's
         request bound votes eager, so no dp rank replays while another falls
@@ -539,86 +504,9 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
 
 
-# The ring path (2), primes, an even non-power-of-two, and two powers of two
-# with different gather / broadcast tree depths. The hosted CPU runner's
-# memory caps the largest world.
 class TestDPShutdownVote(CustomTestCase):
     """A ShutdownReq honored on one attention-DP rank reaches every rank
     through that step's MLP-sync gather."""
-
-    def _prepare(self, *, local_stop: bool, peer_stop: bool):
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            batch_size=lambda: 1,
-            spec_info=None,
-            reqs=[SimpleNamespace(rid="req-0", seqlen=1)],
-            seq_lens_cpu=None,
-            dp_balance_stats=None,
-        )
-        tbo_preparer = Mock()
-        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.DECODE.value)
-        tbo_preparer.compute_output.return_value = (None, ForwardMode.DECODE)
-
-        def fake_exchange(output, local, group, **_):
-            self.sent_before_gather = adapter.shutdown_vote_sent.value
-            peer = local.clone()
-            peer[11] = int(peer_stop)
-            output.copy_(torch.stack([local, peer]).flatten())
-
-        on_peer_shutdown = Mock()
-        adapter = dp_attn.SchedulerDPAttnAdapter(
-            model_runner=SimpleNamespace(
-                prefill_cuda_graph_runner=None,
-                spec_algorithm=SpeculativeAlgorithm.NONE,
-                model_config=object(),
-            ),
-            req_to_token_pool=None,
-            token_to_kv_pool_allocator=None,
-            tree_cache=None,
-            offload_tags=set(),
-            model_config=None,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            get_require_mlp_sync=lambda: True,
-            get_shutting_down=lambda: local_stop,
-            on_peer_shutdown=on_peer_shutdown,
-        )
-        self.last_adapter = adapter
-        with (
-            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
-            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
-            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
-            patch.object(
-                dp_attn,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    num_dp_ranks=2,
-                    attn_dp_size=2,
-                    pp_size=1,
-                    attn_tp_size=1,
-                    attn_cp_size=1,
-                    dwdp_size=1,
-                    tp_group=SimpleNamespace(
-                        device_group=object(),
-                        device="cpu",
-                        cpu_group=object(),
-                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
-                    ),
-                ),
-            ),
-            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
-            patch.object(dp_attn, "cuda_graph_fully_disabled", return_value=True),
-            patch.object(dp_attn, "require_mlp_tp_gather", return_value=True),
-            patch.object(
-                dp_attn,
-                "get_schedule",
-                return_value=SimpleNamespace(
-                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
-                ),
-            ),
-            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
-        ):
-            adapter.prepare_mlp_sync_batch(batch)
-        return on_peer_shutdown
 
     def test_local_shutdown_is_gathered(self):
         info = dp_attn.MLPSyncBatchInfo(

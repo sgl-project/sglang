@@ -73,7 +73,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import SkipValidation, ValidationError
+from pydantic import BaseModel, SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import (
@@ -162,7 +162,6 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
-    AbortReq,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
     CheckpointReqOutput,
@@ -1805,12 +1804,17 @@ async def configure_logging(
     return Response(status_code=200)
 
 
+class AbortRequest(BaseModel, extra="forbid"):
+    rid: Optional[str] = None
+    abort_all: bool = False
+
+
 @app.post("/abort_request")
-async def abort_request(obj: Annotated[AbortReq, Body()], request: Request):
+async def abort_request(obj: Annotated[AbortRequest, Body()], request: Request):
     """Abort a request."""
     try:
         _global_state.tokenizer_manager.abort_request(
-            rid=obj.rid, abort_all=obj.abort_all
+            rid=obj.rid or "", abort_all=obj.abort_all
         )
         return Response(status_code=200)
     except Exception as e:

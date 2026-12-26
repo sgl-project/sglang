@@ -744,8 +744,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # FlashMLA is CUDA-only; import lazily so CPU builds don't pull
             # FlashMLA at import time.
             from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+            from sglang.srt.layers.attention.sparse_mqa_backend import (
+                SparseMqaAttnBackend,
+            )
 
-            graph_supported_backend_types.append(FlashMLABackend)
+            graph_supported_backend_types.extend(
+                (FlashMLABackend, SparseMqaAttnBackend)
+            )
 
         graph_supported_backend = isinstance(
             self.draft_extend_attn_backend,

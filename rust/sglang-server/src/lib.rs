@@ -64,7 +64,7 @@ pub use multi_modality::worker::{
 };
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
-pub use tokenizer_manager::channel::PushedCounters;
+pub use tokenizer_manager::channel::{PushedCounters, SchedulerWaker};
 
 use std::sync::Arc;
 
@@ -606,6 +606,13 @@ impl Server {
     /// preprocessing or tokenization), which `/v1/loads` reports.
     pub fn pushed_counters(&self) -> Arc<PushedCounters> {
         self.rt.pushed.clone()
+    }
+
+    /// Ends the scheduler's parked wait for requests (`wait_request`), for an
+    /// embedding package that queues its own work for the scheduler outside
+    /// the request ring.
+    pub fn scheduler_waker(&self) -> SchedulerWaker {
+        self.rt.to_scheduler_rx.waker()
     }
 
     /// Start the shared worker pool with a processor supplied by an external

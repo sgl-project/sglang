@@ -1,10 +1,12 @@
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    set_mla_kv_buffer_dcp_sharded_triton,
     set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -195,6 +197,92 @@ def test_set_mla_kv_buffer_triton_zero_index_can_be_written_when_skip_disabled(
         rtol=0.0,
         atol=0.0,
     )
+
+
+@pytest.mark.parametrize("dcp_world_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("reserved_skip_index", [0, 3, -1])
+@pytest.mark.parametrize("empty_rope", [False, True])
+def test_set_mla_kv_buffer_norope_dcp(
+    dcp_world_size, loc_dtype, reserved_skip_index, empty_rope
+):
+    local_rows = 16
+    virtual_rows = local_rows * dcp_world_size
+    loc = torch.tensor(
+        [*range(8), *range(virtual_rows - dcp_world_size, virtual_rows)],
+        dtype=loc_dtype,
+        device=DEVICE,
+    )
+    nope = torch.randn(
+        (loc.numel(), 1, TRITON_NOPE_DIM), dtype=torch.bfloat16, device=DEVICE
+    )
+    rope = nope[..., :0] if empty_rope else None
+
+    for rank in range(dcp_world_size):
+        # Prefill the local view and guard tail so any skipped or raw virtual write fails parity.
+        actual = torch.randn(
+            (virtual_rows, 1, TRITON_NOPE_DIM), dtype=torch.bfloat16, device=DEVICE
+        )
+        expected = actual.clone()
+        set_mla_kv_buffer_naive(
+            expected[:local_rows],
+            loc,
+            nope,
+            rope,
+            reserved_skip_index=reserved_skip_index,
+            dcp_world_size=dcp_world_size,
+            dcp_rank=rank,
+        )
+        with patch("sglang.kernels.ops.kvcache.mla_buffer.get_parallel") as parallel:
+            parallel.return_value.attn_dcp_size = dcp_world_size
+            parallel.return_value.attn_dcp_rank = rank
+            set_mla_kv_buffer_dcp_sharded_triton(
+                actual[:local_rows],
+                loc,
+                nope,
+                rope,
+                reserved_skip_index=reserved_skip_index,
+            )
+        assert torch.equal(actual, expected), f"{rank=}"
+
+
+@pytest.mark.parametrize("empty_rope", [False, True])
+def test_set_mla_kv_buffer_norope_dcp_no_write(empty_rope):
+    local_rows = 16
+    dcp_world_size = 4
+    actual = torch.randn(
+        (local_rows * dcp_world_size, 1, TRITON_NOPE_DIM),
+        dtype=torch.bfloat16,
+        device=DEVICE,
+    )
+    expected = actual.clone()
+
+    # Foreign-only virtual slots (none owned by rank 1) and empty loc must leave buffer untouched.
+    foreign_loc = torch.tensor([0, 4, 8, 60], dtype=torch.int32, device=DEVICE)
+    foreign_nope = torch.randn(
+        (foreign_loc.numel(), 1, TRITON_NOPE_DIM), dtype=torch.bfloat16, device=DEVICE
+    )
+    empty_loc = torch.empty((0,), dtype=torch.int32, device=DEVICE)
+    empty_nope = torch.empty(
+        (0, 1, TRITON_NOPE_DIM), dtype=torch.bfloat16, device=DEVICE
+    )
+
+    with patch("sglang.kernels.ops.kvcache.mla_buffer.get_parallel") as parallel:
+        parallel.return_value.attn_dcp_size = dcp_world_size
+        parallel.return_value.attn_dcp_rank = 1
+        set_mla_kv_buffer_dcp_sharded_triton(
+            actual[:local_rows],
+            foreign_loc,
+            foreign_nope,
+            foreign_nope[..., :0] if empty_rope else None,
+        )
+        set_mla_kv_buffer_dcp_sharded_triton(
+            actual[:local_rows],
+            empty_loc,
+            empty_nope,
+            empty_nope[..., :0] if empty_rope else None,
+        )
+    assert torch.equal(actual, expected)
 
 
 def test_set_mla_kv_buffer_triton_fp8_quant_reserved_skip_index():

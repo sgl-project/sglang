@@ -288,6 +288,9 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 return True
             return False
 
+    def __setitem__(self, key: K, value: V) -> None:
+        self.put(key, value)
+
     def put(
         self,
         key: K,

@@ -181,9 +181,13 @@ class Mm(msgspec.Struct):
                 "artifacts. Unset selects a model-specific default (256 MiB for "
                 "Kimi-K3 and Muse Spark; off for others); 0 disables the cache. The "
                 "budget is divided across tokenizer workers, counts the bytes of "
-                "the stored tensors, and does not reserve GPU memory. Only "
-                "processors that support the cache use it (Qwen-VL family, "
-                "Kimi-K3, Muse Spark, DeepSeek-V4.1)."
+                "the stored tensors, and does not reserve GPU memory. Single-frame "
+                "Qwen-VL images (4x smaller than BF16, 8x smaller than FP32) and "
+                "DeepSeek-V4.1 images (2x smaller than BF16) are stored as lossless "
+                "packed uint8 patches and unpacked on the encoder device. Only "
+                "processors that support "
+                "the cache use it (Qwen-VL family, Kimi-K3, Muse Spark, "
+                "DeepSeek-V4.1)."
             ),
             resolvable=True,
         ),

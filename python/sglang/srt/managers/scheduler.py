@@ -464,6 +464,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -476,9 +477,6 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    validate_spec_sampling_mask_request,
-)
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
@@ -4315,34 +4313,20 @@ class Scheduler(
             return
 
         if req.return_sampling_mask:
-            if (
-                self.disaggregation_mode != DisaggregationMode.NULL
-                and not self.disagg_metadata_buffers.enable_sampling_mask
-            ):
-                self._reject_bad_request(
-                    req,
-                    "return_sampling_mask requires "
-                    "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and "
-                    "decode servers when using disaggregated serving.",
-                )
-                return
-            top_k = req.sampling_params.top_k
-            sampling_mask_cap = self.server_args.sampling_mask_max_tokens
-            if top_k != 1 and not (1 < top_k <= sampling_mask_cap):
-                error_msg = (
-                    "return_sampling_mask requires top_k=1 for greedy sampling "
-                    f"or finite 1 < top_k <= {sampling_mask_cap}; got top_k="
-                    f"{top_k}. Lower top_k or increase "
-                    "--sampling-mask-max-tokens."
-                )
-                self._reject_bad_request(req, error_msg)
-                return
-
-        if req.return_sampling_mask and not self.spec_algorithm.is_none():
-            error_msg = validate_spec_sampling_mask_request(req, self.spec_algorithm)
+            error_msg = validate_sampling_mask_request(
+                req,
+                max_tokens=self.server_args.sampling_mask_max_tokens,
+                spec_algorithm=self.spec_algorithm,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
             if error_msg is not None:
                 self._reject_bad_request(req, error_msg)
                 return
+            # Prefill raises a zero budget to 1 to sample the handoff token, for
+            # which the client gets no row.
+            if req.sampling_params.max_new_tokens == 0:
+                req.return_sampling_mask = False
 
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
@@ -4415,6 +4399,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         if req.eviction_request is not None:
             try:
                 req.eviction_request.validate_input(
@@ -4454,6 +4441,9 @@ class Scheduler(
                 # Even a queued abort would have to run a denoising block.
                 self.request_retirer.retire_unadmitted(req)
                 return
+        if req.sampling_params.max_new_tokens == 0:
+            # The clamps can also leave no output token.
+            req.return_sampling_mask = False
         if req.eviction_request is not None:
             max_pos_emb = int(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
@@ -4888,6 +4878,29 @@ class Scheduler(
             transfer_backend=self.transfer_backend,
         )
 
+    def _reject_over_mm_patch_budget(self, req: Req) -> bool:
+        mm = req.multimodal_inputs
+        if mm is None:
+            return False
+        cfg = get_schedule()
+        limits = (cfg.max_mm_patch_tokens_per_request, cfg.max_prefill_mm_patch_tokens)
+        if limits == (None, None):
+            return False
+        try:
+            total = mm.vit_patch_tokens()
+        except ValueError as error:
+            self._reject_bad_request(req, str(error))
+            return True
+        for limit, kind in zip(limits, ("per-request", "prefill batch")):
+            if limit is not None and total > limit:
+                self._reject_bad_request(
+                    req,
+                    f"The multimodal input requires {total} raw ViT patch tokens "
+                    f"after image alignment, exceeding the {kind} limit of {limit}.",
+                )
+                return True
+        return False
+
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         self._flush_linker_ingress_batch()
@@ -5114,6 +5127,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         # Validate prompts length
         error_msg = validate_input_length(
             req,
@@ -5188,6 +5204,7 @@ class Scheduler(
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
+                    exact_match=True,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
                 )
@@ -5802,6 +5819,7 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        schedule = get_schedule()
         return self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -5814,7 +5832,8 @@ class Scheduler(
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.get_max_running_requests(),
-            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_max_requests=schedule.prefill_max_requests,
+            max_prefill_mm_patch_tokens=schedule.max_prefill_mm_patch_tokens,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,

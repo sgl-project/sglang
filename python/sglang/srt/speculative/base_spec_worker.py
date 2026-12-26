@@ -75,6 +75,14 @@ def _can_pack_hicache_mtp(
     if not uses_host_pool:
         return True
     draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+    from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+    # A BF16 draft cannot share the target's packed FP8 host rows. The
+    # direct linker registers device buffers with their individual strides.
+    if isinstance(target_pool, SparseMqaTokenToKVPool):
+        return memory.enable_unified_cache_external_linker or all(
+            pool.dtype == target_pool.dtype for pool in draft_pools
+        )
     if _packed_swa_rows_match_target(target_pool, draft_pools):
         return True
     logger.info("HiCache draft SWA page size differs from target; using DRAFT_SWA.")

@@ -592,6 +592,11 @@ def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
         world_size=lease.world_size,
     )
     _PUSH_COMBINE_COMM = lease
+    logger.info(
+        "DCP push-combine: %.1f MB push slots on the %d-rank DCP group",
+        slot_bytes / 2**20,
+        lease.world_size,
+    )
 
 
 def dcp_push_combine_fits(rows: int) -> bool:
