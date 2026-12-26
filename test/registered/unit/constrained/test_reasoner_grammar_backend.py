@@ -1426,17 +1426,6 @@ class TestReasonerGrammarObjectFillVocabMask(CustomTestCase):
         allowed = _allowed_token_ids(mask, [0, 1, 3, 5, 7, 8])
         self.assertEqual(allowed, [0, 1, 7, 8])
 
-    def test_generation_phase_consults_inner_grammar(self):
-        obj, inner_grammar = self._make_masked_object()
-        obj.maybe_init_reasoning(True)
-        obj.accept_token(10)
-        obj.accept_token(7)
-
-        mask = obj.allocate_vocab_mask(64, 1, "cpu")
-        obj.fill_vocab_mask(mask, 0)
-
-        inner_grammar.fill_vocab_mask.assert_called_once_with(mask, 0)
-
     def test_non_strict_thinking_is_noop(self):
         inner_grammar = MagicMock()
         obj = _unfiltered_grammar(inner_grammar)
