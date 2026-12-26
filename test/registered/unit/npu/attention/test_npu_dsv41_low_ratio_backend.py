@@ -2022,10 +2022,8 @@ class TestPagedIndexScoring(CustomTestCase):
         # require the Ascend wheels or leave mocked imports for other tests.
         import runpy
 
-        gemm, select, ops, context = (MagicMock() for _ in range(4))
+        ops, context = MagicMock(), MagicMock()
         modules = {
-            "deep_gemm": gemm,
-            "deep_select": select,
             "sgl_kernel_npu.operators.indexer": ops,
             "sglang.srt.model_executor.forward_context": context,
         }
@@ -2045,10 +2043,10 @@ class TestPagedIndexScoring(CustomTestCase):
         owners = torch.zeros(2, dtype=torch.int32)
         ops.prepare_paged_mqa_rows.return_value = lengths, owners, pages.expand(2, -1)
         logits = torch.empty((2, 64), dtype=torch.bfloat16)
-        gemm.fp8_fp4_paged_mqa_logits.return_value = logits
-        gemm.fp8_fp4_paged_sparse_mqa_logits.return_value = logits
+        ops.paged_mqa_logits.return_value = logits
+        ops.paged_sparse_mqa_logits.return_value = logits
         ids = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32)
-        select.topk.return_value = None, ids
+        ops.indexer_topk.return_value = ids
         counts = torch.tensor([2, 3], dtype=torch.int32)
         ops.candidate_block_max.return_value = logits, counts
         compact = torch.tensor([16, 9], dtype=torch.int32)
@@ -2072,12 +2070,20 @@ class TestPagedIndexScoring(CustomTestCase):
         prepare = ops.prepare_paged_mqa_rows
         self.assertEqual(prepare.call_args.args[0].tolist(), [17])
         self.assertEqual(counts.tolist(), [2, 2])
+        self.assertIs(
+            ops.paged_mqa_logits.call_args.args[-1],
+            ops.paged_mqa_logits_metadata.return_value,
+        )
+        self.assertIs(ops.paged_mqa_logits.call_args.args[3], cache)
         for _ in range(2):
             self.assertIs(run(False), ops.restore_mqa_indices.return_value)
-        self.assertIs(select.topk.call_args.kwargs["end"], compact)
+        self.assertIs(ops.indexer_topk.call_args.args[1], compact)
         self.assertEqual(prepare.call_count, 1)
-        schedule = gemm.get_paged_sparse_mqa_logits_metadata
+        schedule = ops.paged_sparse_mqa_logits_metadata
         self.assertEqual(schedule.call_count, 1)
+        self.assertIs(
+            ops.paged_sparse_mqa_logits.call_args.args[-1], schedule.return_value
+        )
         run(False, cache.clone())
         self.assertEqual(schedule.call_count, 2)
 

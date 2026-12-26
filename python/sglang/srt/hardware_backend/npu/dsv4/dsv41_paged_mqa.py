@@ -7,15 +7,13 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from deep_gemm import (
-    fp8_fp4_paged_mqa_logits,
-    fp8_fp4_paged_sparse_mqa_logits,
-    get_paged_mqa_logits_metadata,
-    get_paged_sparse_mqa_logits_metadata,
-)
-from deep_select import topk
 from sgl_kernel_npu.operators.indexer import (
     candidate_block_max,
+    indexer_topk,
+    paged_mqa_logits,
+    paged_mqa_logits_metadata,
+    paged_sparse_mqa_logits,
+    paged_sparse_mqa_logits_metadata,
     prepare_mqa_candidate_blocks,
     prepare_paged_mqa_rows,
     restore_mqa_indices,
@@ -29,24 +27,6 @@ class _DensePlan(NamedTuple):
     owners: torch.Tensor
     pages: torch.Tensor
     schedule: object
-
-
-def _select(logits, lengths, k):
-    """Return logical columns in index order, with -1 for invisible keys."""
-    width = min(k, logits.size(1))
-    _, ids = topk(
-        logits,
-        width,
-        sorted=False,
-        end=lengths,
-        indices_type=torch.int32,
-        sorted_index=True,
-        idx_oob_fill_value=-1,
-        return_value=False,
-    )
-    if width < k:
-        ids = torch.nn.functional.pad(ids, (0, k - width), value=-1)
-    return ids
 
 
 @dataclass
@@ -80,7 +60,7 @@ def _plans(metadata):
     return plans
 
 
-def _sparse_topk(plans, query, kv, weights, packed_cache, page_size, k):
+def _sparse_topk(plans, q, scales, weights, packed_cache, page_size, k):
     candidates = plans.candidates
     if candidates is None or candidates.blocks.size(0) != weights.size(0):
         raise RuntimeError("C1 sparse scoring requires candidates from this forward")
@@ -89,40 +69,32 @@ def _sparse_topk(plans, query, kv, weights, packed_cache, page_size, k):
     # source must gather again even when the selected blocks are identical.
     if candidates.cache is not packed_cache:
         dense = candidates.source
-        candidates.schedule = get_paged_sparse_mqa_logits_metadata(
-            dense.lengths.view(-1),
+        candidates.schedule = paged_sparse_mqa_logits_metadata(
+            dense.lengths,
             dense.pages,
             dense.owners,
             page_size,
             blocks,
-            torch.int8,
             size,
         )
         candidates.cache = packed_cache
-    logits = fp8_fp4_paged_sparse_mqa_logits(
-        query, kv, weights, candidates.schedule, blocks.size(1), size
+    logits = paged_sparse_mqa_logits(
+        q, scales, weights, packed_cache, candidates.schedule
     )
-    indices = _select(logits, candidates.lengths, k)
+    indices = indexer_topk(logits, candidates.lengths, k)
     return restore_mqa_indices(indices, blocks, size)
 
 
 def paged_index_topk(metadata, layer, q, scales, weights, packed_cache, page_size, k):
     """Score index pages and return logical token IDs for sparse attention."""
-    rows, heads, width = q.shape
+    rows, heads, _ = q.shape
     if not rows:
         return q.new_empty((0, k), dtype=torch.int32)
     ratio = layer.compress_ratio
-    # The ABI describes bytes per token. A native page stores all K bytes
-    # followed by all scale bytes, selected via use_ascend_kv_layout=False.
-    query = (
-        q.view(torch.int8).unsqueeze(1),
-        scales.view(rows, 1, heads, 4).view(torch.int16),
-    )
-    kv = packed_cache.view(-1, page_size, 1, width + 4)
     plans = _plans(metadata)
     indexer = layer.indexer
     if indexer.uses_candidates:
-        return _sparse_topk(plans, query, kv, weights, packed_cache, page_size, k)
+        return _sparse_topk(plans, q, scales, weights, packed_cache, page_size, k)
 
     if ratio not in plans.dense:
         lengths, owners, pages = prepare_paged_mqa_rows(
@@ -132,29 +104,19 @@ def paged_index_topk(metadata, layer, q, scales, weights, packed_cache, page_siz
             rows,
             ratio,
         )
-        schedule = get_paged_mqa_logits_metadata(lengths, heads, owners)
+        schedule = paged_mqa_logits_metadata(lengths, pages, owners, heads)
         plans.dense[ratio] = _DensePlan(lengths, owners, pages, schedule)
     plan = plans.dense[ratio]
-    logits = fp8_fp4_paged_mqa_logits(
-        query,
-        kv,
-        weights,
-        plan.lengths,
-        plan.pages,
-        plan.schedule,
-        plan.pages.size(1) * page_size,
-        indices=plan.owners,
-        use_ascend_kv_layout=False,
-    )
+    logits = paged_mqa_logits(q, scales, weights, packed_cache, plan.schedule)
     lengths = plan.lengths.view(-1)
-    indices = _select(logits, lengths, k)
+    indices = indexer_topk(logits, lengths, k)
     if indexer.is_candidate_source:
         size = indexer.candidate_block_size
         limit = indexer.candidate_topk_blocks
         scores, counts = candidate_block_max(logits, lengths, size)
-        # DeepSelect emits the valid prefix in logical block order. Keep
+        # indexer_topk emits the valid prefix in logical block order. Keep
         # these same page rows for consumers, without a second sort.
-        selected = _select(scores, counts, limit)
+        selected = indexer_topk(scores, counts, limit)
         blocks, compact_lens = prepare_mqa_candidate_blocks(
             selected, counts.clamp_max_(limit), lengths, size
         )
