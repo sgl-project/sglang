@@ -629,6 +629,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         layer.weight.data = quantized_weight.t().detach()
         layer.weight.requires_grad_(False)
         copy_or_rebind_param(layer, "weight_scale", processed_weight_scale)
+        layer._sm100_uniform_weight_scale = not complete_shard_scales
         copy_or_rebind_param(layer, "input_scale", layer.input_scale.max())
 
     apply = StaticModelOptFp8LinearMethod.apply

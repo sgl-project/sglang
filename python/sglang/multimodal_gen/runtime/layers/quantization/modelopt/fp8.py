@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
+from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
@@ -34,6 +35,7 @@ from sglang.multimodal_gen.runtime.models.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     cutlass_fp8_supported,
@@ -41,6 +43,95 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.utils import convert_to_channelwise
 
 logger = logging.getLogger(__name__)
+
+# On Blackwell SM100 (B200), sgl_kernel.fp8_scaled_mm (CUTLASS) wins for small
+# text batches (M <= 256), while cuBLASLt torch._scaled_mm with fused bias
+# beats it by 13-37% across all diffusion shapes for M >= 384 with identical
+# FP64-oracle RMS error.
+_SM100_CUBLASLT_MIN_M = 384
+_SM100_CAP_CACHE: dict[int, bool] = {}
+
+
+def _is_sm100_cuda_device(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    dev_idx = 0 if device.index is None else int(device.index)
+    cached = _SM100_CAP_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    try:
+        res = torch.cuda.get_device_capability(dev_idx) == (10, 0)
+    except Exception:
+        res = False
+    _SM100_CAP_CACHE[dev_idx] = res
+    return res
+
+
+def try_sm100_per_tensor_fp8_linear(
+    *,
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor] = None,
+    uniform_weight_scale: bool = False,
+    pre_quant_output_dtype: Optional[torch.dtype] = None,
+) -> Optional[torch.Tensor]:
+    """Dispatch large-M per-tensor FP8 GEMMs to cuBLASLt torch._scaled_mm on SM100."""
+    if (
+        not input.is_cuda
+        or not _is_sm100_cuda_device(input.device)
+        or weight.dtype != torch.float8_e4m3fn
+        or input_scale is None
+        or input_scale.numel() != 1
+        or weight.shape[0] % 16 != 0
+        or weight.shape[1] % 16 != 0
+    ):
+        return None
+
+    if weight_scale.numel() == 1:
+        scalar_w_scale = weight_scale.view(1)
+    elif uniform_weight_scale and weight_scale.numel() > 0:
+        scalar_w_scale = weight_scale.view(-1)[:1]
+    else:
+        return None
+
+    input_2d = input.view(-1, input.shape[-1])
+    if input_2d.shape[0] < _SM100_CUBLASLT_MIN_M:
+        return None
+
+    if is_batch_invariant_mode_enabled():
+        return None
+
+    if input_2d.dtype == torch.float8_e4m3fn:
+        output_dtype = pre_quant_output_dtype or (
+            bias.dtype if bias is not None else torch.bfloat16
+        )
+        qinput = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
+        x_scale = input_scale.view(1)
+    elif input_2d.dtype in (torch.bfloat16, torch.float16):
+        output_dtype = input_2d.dtype
+        src = input_2d if input_2d.is_contiguous() else input_2d.contiguous()
+        qinput, x_scale = static_quant_fp8(src, input_scale, repeat_scale=False)
+        x_scale = x_scale.view(1)
+    else:
+        return None
+
+    if output_dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if bias is not None and (not bias.is_cuda or bias.dtype != output_dtype):
+        return None
+
+    out = torch._scaled_mm(
+        qinput,
+        weight,
+        scale_a=x_scale,
+        scale_b=scalar_w_scale,
+        out_dtype=output_dtype,
+        bias=bias,
+        use_fast_accum=True,
+    )
+    return out.view(*input.shape[:-1], weight.shape[1])
 
 
 class ModelOptFp8Config(QuantizationConfig):
@@ -187,6 +278,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         if self.cutlass_fp8_supported:
             max_w_scale = convert_to_channelwise(max_w_scale, layer.logical_widths)
         layer.weight_scale = torch.nn.Parameter(max_w_scale, requires_grad=False)
+        layer._sm100_uniform_weight_scale = True
         layer.input_scale = torch.nn.Parameter(
             layer.input_scale.max(), requires_grad=False
         )
@@ -197,6 +289,18 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        sm100_out = try_sm100_per_tensor_fp8_linear(
+            input=x,
+            weight=layer.weight,
+            weight_scale=layer.weight_scale,
+            input_scale=layer.input_scale,
+            bias=bias,
+            uniform_weight_scale=bool(
+                getattr(layer, "_sm100_uniform_weight_scale", False)
+            ),
+        )
+        if sm100_out is not None:
+            return sm100_out
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
