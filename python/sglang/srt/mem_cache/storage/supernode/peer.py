@@ -87,13 +87,15 @@ def _exclude_blocked_positions(
 class SlotGuard:
     """Protect published physical slots while another engine is reading them."""
 
-    def __init__(self, on_catalog_change: Callable[[set[str]], None]):
+    def __init__(self, on_publication_change: Callable[[set[str]], None]):
         self.lock = threading.RLock()
         self.owner = threading.get_ident()
-        self.on_catalog_change = on_catalog_change
-        self.catalog: dict[str, dict[PoolName, tuple[int, _PhysicalSlot]]] = (
+        self.on_publication_change = on_publication_change
+        # Page hash -> logical pool -> (peer copy row, physical allocator slot).
+        self.published_by_key: dict[str, dict[PoolName, tuple[int, _PhysicalSlot]]] = (
             defaultdict(dict)
         )
+        # Several keys or logical pools can share one physical slot.
         self.by_slot: dict[_PhysicalSlot, set[tuple[str, PoolName]]] = defaultdict(set)
         self.tracked_by_pool: Counter[PoolName] = Counter()
         self.refs: Counter[_PhysicalSlot] = Counter()
@@ -114,12 +116,12 @@ class SlotGuard:
 
     def publish(self, entries) -> None:
         with self.lock:
-            # Validate the whole batch before changing the catalog or notifying peers.
+            # Validate the whole batch before publishing any of its entries.
             updates = {}
             for pool, key, row, slot in entries:
                 previous = updates.get((key, pool))
                 if previous is None:
-                    previous = self.catalog.get(key, {}).get(pool)
+                    previous = self.published_by_key.get(key, {}).get(pool)
                 if previous is not None and previous[1] != slot:
                     raise RuntimeError(
                         f"Cannot move published {key=} {pool=} from {previous[1]} "
@@ -130,14 +132,14 @@ class SlotGuard:
 
             changed = set()
             for (key, pool), (row, slot) in updates.items():
-                self.catalog[key][pool] = (row, slot)
+                self.published_by_key[key][pool] = (row, slot)
                 if slot not in self.by_slot:
                     self.tracked_by_pool[slot[0]] += 1
                     if self.refs[slot]:
                         self.resident_pinned_slots_by_pool[slot[0]] += 1
                 self.by_slot[slot].add((key, pool))
                 changed.add(key)
-            self.on_catalog_change(changed)
+            self.on_publication_change(changed)
 
     def lookup_prefix_coverage(
         self,
@@ -150,11 +152,13 @@ class SlotGuard:
             contiguous_pages = 0
             valid_end_pages = []
             for page, key in enumerate(keys, start=1):
-                record = self.catalog.get(key)
-                if record is None or not per_page_pools.issubset(record):
+                record = self.published_by_key.get(key)
+                if record is None or not per_page_pools.issubset(record.keys()):
                     break
                 contiguous_pages = page
-                if prefix_end_pools.issubset(record):
+                # A missing checkpoint rules out this endpoint only. Later pages
+                # can still complete the prefix if their KV pages are contiguous.
+                if prefix_end_pools.issubset(record.keys()):
                     valid_end_pages.append(page)
             return contiguous_pages, valid_end_pages
 
@@ -179,7 +183,7 @@ class SlotGuard:
                 raise ValueError("Duplicate or cancelled Pin request")
             rows, slots = {}, set()
             for pool, keys in transfers.items():
-                records = [self.catalog[key][pool] for key in keys]
+                records = [self.published_by_key[key][pool] for key in keys]
                 rows[pool] = [row for row, _ in records]
                 slots.update(slot for _, slot in records)
             if not slots:
@@ -219,8 +223,8 @@ class SlotGuard:
     @contextmanager
     def eviction_scope(self, transfers: list[PoolTransfer]):
         with self.lock:
-            # Publication and eviction use the same page order. Keep the IDs
-            # only for complete mappings, and only for the original tensor.
+            # Use the current node's page order. Delayed frees must release by
+            # slot, since a key may have been republished on a different page.
             eviction_slots = {}
             keys = set()
             for transfer in transfers:
@@ -228,17 +232,20 @@ class SlotGuard:
                 keys.update(transfer.keys)
                 slots = []
                 for key in transfer.keys:
-                    record = self.catalog.get(key, {}).get(pool)
+                    record = self.published_by_key.get(key, {}).get(pool)
                     if record is None:
                         break
                     _, slot = record
                     slots.append(slot)
                 else:
+                    # A missing key would shift the remaining slot positions.
                     eviction_slots[pool] = (transfer.device_indices, slots)
 
+            # Unpublish all pools for each evicted key, even on a partial free.
+            # Existing leases still protect the physical slots until unpin.
             changes = set()
             for key in keys:
-                records = self.catalog.pop(key, None)
+                records = self.published_by_key.pop(key, None)
                 if not records:
                     continue
                 for logical_pool, (_, slot) in records.items():
@@ -247,8 +254,10 @@ class SlotGuard:
                         self._unpublish_slot(slot, changes)
                 changes.add(key)
             if changes:
-                self.on_catalog_change(changes)
+                self.on_publication_change(changes)
 
+        # Allocator frees inside the scope can reuse this snapshot. Restore
+        # the outer snapshot on exit, including when eviction raises.
         previous = self._eviction_slots_by_pool
         self._eviction_slots_by_pool = eviction_slots
         try:
@@ -265,14 +274,15 @@ class SlotGuard:
         if self.refs[slot]:
             self.resident_pinned_slots_by_pool[allocator_pool] -= 1
         for key, logical_pool in owners:
-            del self.catalog[key][logical_pool]
-            if not self.catalog[key]:
-                del self.catalog[key]
+            del self.published_by_key[key][logical_pool]
+            if not self.published_by_key[key]:
+                del self.published_by_key[key]
             changes.add(key)
 
     def _resolve_release_slots(
         self, pool: PoolName, slot_ids: torch.Tensor, segment: torch.Tensor | None
     ) -> list[_PhysicalSlot]:
+        # One physical slot per input position, including pinned slots.
         eviction = self._eviction_slots_by_pool.get(pool)
         if eviction is not None:
             evicted_indices, evicted_slots = eviction
@@ -299,6 +309,8 @@ class SlotGuard:
                 or self.pinned_slots_by_pool[pool]
                 or any(p == pool for p, _ in self.deferred_releases)
             )
+        # With no publications, pins or pending frees in this pool, there is
+        # nothing to unpublish or withhold. Avoid reading slot IDs back.
         if not tracked:
             return release(free_index, **kwargs)
 
@@ -317,7 +329,7 @@ class SlotGuard:
                 if slot in self.deferred_releases:
                     blocked_positions.append(i)
             if changes:
-                self.on_catalog_change(changes)
+                self.on_publication_change(changes)
 
         reusable = _exclude_blocked_positions(free_index, blocked_positions)
         if reusable is not None:
@@ -346,12 +358,12 @@ class SlotGuard:
             if pool is None:
                 if self.pins:
                     raise RuntimeError("Cannot clear slots with active remote readers")
-                old_keys = set(self.catalog.keys())
-                self.catalog = defaultdict(dict)
+                old_keys = set(self.published_by_key.keys())
+                self.published_by_key = defaultdict(dict)
                 self.by_slot.clear()
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
-                self.on_catalog_change(old_keys)
+                self.on_publication_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:
                 raise RuntimeError(
@@ -366,13 +378,24 @@ class SlotGuard:
                 for slot, release_args in self.deferred_releases.items()
                 if slot[0] != pool
             }
-            self.on_catalog_change(changed)
+            self.on_publication_change(changed)
 
     def attach(self, allocator, pool: PoolName, drain_methods) -> None:
         if pool == PoolName.KV:
             self._kv_allocator = allocator
-            self.releasers[pool] = allocator._free_page_ids
-            allocator._free_page_ids = partial(self.release, pool)
+            self.releasers[pool] = allocator.free_page_ids
+
+            def guarded_free_page_ids(page_ids):
+                self.release(pool, page_ids)
+
+            # Page conversion creates a new tensor. Keep the source view for
+            # matching against the eviction snapshot before grouping pages.
+            def guarded_free_segment(free_index, *, start_pos):
+                page_ids = allocator._segment_page_ids(free_index, start_pos=start_pos)
+                self.release(pool, page_ids, segment=free_index)
+
+            allocator.free_page_ids = guarded_free_page_ids
+            allocator.free_segment = guarded_free_segment
         else:
             self.releasers[pool] = allocator.free
             allocator.free = partial(self.release, pool)
@@ -472,7 +495,7 @@ class PeerTier:
         }
         self.layout_id = self._compute_layout_id(config["model_id"], parallel)
 
-        self.guard = SlotGuard(self._publish_catalog_changes)
+        self.guard = SlotGuard(self._publish_metadata_changes)
         self.guard.attach(
             allocator,
             PoolName.KV,
@@ -559,12 +582,12 @@ class PeerTier:
             ).encode()
         ).hexdigest()
 
-    def _publish_catalog_changes(self, keys) -> None:
+    def _publish_metadata_changes(self, keys) -> None:
         if self.metadata is None or not keys:
             return
         snapshots = {}
         for key in keys:
-            record = self.guard.catalog.get(key, {})
+            record = self.guard.published_by_key.get(key, {})
             snapshots[key] = tuple(
                 component
                 for component, pools in self.component_pools.items()
@@ -768,7 +791,7 @@ class PeerTier:
             return None
         with self.guard.lock:
             published = all(
-                t.name in self.guard.catalog.get(key, {})
+                t.name in self.guard.published_by_key.get(key, {})
                 for t in placement_transfers
                 for key in t.keys
             )

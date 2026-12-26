@@ -171,7 +171,7 @@ class TestSlotGuard(CustomTestCase):
 
         guard.unpin("active", ttl)
         guard.clear(PoolName.KV)
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
 
 
 class TestSupernodeTransport(CustomTestCase):
@@ -487,7 +487,7 @@ class TestSlotGuardTTL(CustomTestCase):
     """Relative TTL pin/unpin is immune to wall-clock skew."""
 
     def _guard(self):
-        guard = SlotGuard(on_catalog_change=lambda changes: None)
+        guard = SlotGuard(on_publication_change=lambda changes: None)
         guard.publish([(PoolName.KV, "k1", 0, (PoolName.KV, 0))])
         return guard
 
@@ -630,7 +630,7 @@ class TestSlotGuardTTL(CustomTestCase):
 
 class TestEvictionScope(CustomTestCase):
     def _guard(self, num_slots: int = 4, pool: PoolName = PoolName.KV):
-        guard = SlotGuard(on_catalog_change=lambda changes: None)
+        guard = SlotGuard(on_publication_change=lambda changes: None)
         for i in range(num_slots):
             guard.publish([(pool, f"k{i}", 0, (pool, i))])
         self.released = []
@@ -673,7 +673,7 @@ class TestEvictionScope(CustomTestCase):
             guard.release(PoolName.KV, batch)
         self.assertEqual(len(self.released), 1)
         self.assertTrue(torch.equal(self.released[0], batch))
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
     def test_pinned_slot_is_filtered_on_device_and_deferred(self):
@@ -719,7 +719,7 @@ class TestEvictionScope(CustomTestCase):
     def test_release_outside_eviction_invalidates_only_released_slots(self):
         guard = self._guard()
         guard.release(PoolName.KV, torch.tensor([0, 2]))
-        self.assertEqual(set(guard.catalog), {"k1", "k3"})
+        self.assertEqual(set(guard.published_by_key), {"k1", "k3"})
         self.assertEqual([b.tolist() for b in self.released], [[0, 2]])
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
@@ -749,7 +749,7 @@ class TestEvictionScope(CustomTestCase):
         allocator.free(free_index=tokens[6:])
         allocator.free_group_end()
         self.assertEqual(sorted(allocator.get_all_free_pages().tolist()), [1, 3])
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
 
         allocator.free_group_begin()
         allocator.free(tokens[2:4])
@@ -769,7 +769,7 @@ class TestEvictionScope(CustomTestCase):
         )
         with guard.eviction_scope([transfer]):
             guard.release(pool, indices[2:])
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
         self.assertEqual([b.tolist() for b in self.released], [[3]])
         guard.unpin("reader", 15.0)
         guard.drain()
@@ -836,7 +836,7 @@ class TestEvictionScope(CustomTestCase):
         guard.unpin("first", 15.0)
         guard.drain()
 
-        # k2 has left the catalog, but its slot still has a reader.
+        # k2 is unpublished, but its slot still has a reader.
         with guard.eviction_scope(self._transfers(2, 3)):
             guard.release(pool, torch.tensor([2, 3]))
         self.assertEqual([batch.tolist() for batch in self.released], [[0, 1], [3]])
@@ -882,7 +882,7 @@ class TestEvictionScope(CustomTestCase):
         guard.pin("next-reader", 15.0, {pool: ["a"]})
         with guard.eviction_scope(self._transfers(3)):
             guard.release(pool, torch.tensor([1, 2, 3]))
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
         self._assert_slot_guard_invariants(guard, pool)
         self.assertEqual([b.tolist() for b in self.released], [[0], [2, 3]])
         guard.unpin("next-reader", 15.0)
@@ -929,7 +929,7 @@ class TestEvictionScope(CustomTestCase):
         for key in ("k0", "k1"):
             with self.assertRaisesRegex(RuntimeError, "before eviction"):
                 guard.publish([(pool, "k1", 1, (pool, 1)), (pool, key, 2, (pool, 2))])
-            self.assertNotIn("k1", guard.catalog)
+            self.assertNotIn("k1", guard.published_by_key)
         self.assertEqual(guard.pin("next", 15.0, {pool: ["k0"]}), {pool: [0]})
         self._assert_slot_guard_invariants(guard, pool)
 
@@ -940,7 +940,7 @@ class TestEvictionScope(CustomTestCase):
         guard.pin("old", 15.0, {pool: ["k0"]})
         with guard.eviction_scope(self._transfers(0, 1)):
             guard.release(pool, torch.tensor([1]))
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
         guard.publish([(pool, "k0", 10, (pool, 10))])
         guard.release(pool, torch.tensor([0]))
         self.assertEqual(guard.pin("new", 15.0, {pool: ["k0"]}), {pool: [10]})
@@ -952,7 +952,7 @@ class TestEvictionScope(CustomTestCase):
 
         with guard.eviction_scope(self._transfers(0)):
             guard.release(pool, torch.tensor([10]))
-        self.assertFalse(guard.catalog)
+        self.assertFalse(guard.published_by_key)
         self.assertEqual([b.tolist() for b in self.released], [[1], [0]])
         guard.unpin("new", 15.0)
         guard.drain()
@@ -966,7 +966,7 @@ class TestEvictionScope(CustomTestCase):
         guard.publish([(state, "k0", 5, (state, 5))])
         guard.pin("reader", 15.0, {kv: ["k0"], state: ["k0"]})
         guard.release(state, torch.tensor([5]))
-        self.assertEqual(guard.catalog["k0"], {kv: (0, (kv, 0))})
+        self.assertEqual(guard.published_by_key["k0"], {kv: (0, (kv, 0))})
         guard.publish([(kv, "k0", 0, (kv, 0)), (state, "k0", 7, (state, 7))])
         self.assertEqual(
             guard.pin("next", 15.0, {kv: ["k0"], state: ["k0"]}),
@@ -1005,9 +1005,9 @@ class TestEvictionScope(CustomTestCase):
             )
         self.addCleanup(linker.close)
         with linker.eviction_scope(self._transfers(0)):
-            self.assertNotIn("k0", peer_tier.guard.catalog)
+            self.assertNotIn("k0", peer_tier.guard.published_by_key)
         peer_tier.guard.release(PoolName.KV, torch.tensor([1]))
-        self.assertNotIn("k1", peer_tier.guard.catalog)
+        self.assertNotIn("k1", peer_tier.guard.published_by_key)
 
     def test_pin_rejects_mismatched_deadline_identity_and_expired_deadline(self):
         guard = self._guard()
