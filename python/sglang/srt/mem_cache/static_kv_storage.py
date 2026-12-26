@@ -603,6 +603,10 @@ class StaticKVStorage:
     ) -> torch.Tensor:
         # The static window is reached through a token -> window row mapping:
         # point the kept ids at the incoming rows and clear the incoming ids.
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        if isinstance(self._allocator, SWATokenToKVPoolAllocator):
+            return self._allocator.rehome_full_to_swa_mapping(kept_ids, incoming_ids)
         window_ids = self.window_ids(sub_pool, incoming_ids)
         self._allocator.clear_full_to_swa_mapping(incoming_ids)
         self._allocator.set_full_to_swa_mapping(kept_ids, window_ids)

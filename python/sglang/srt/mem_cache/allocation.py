@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
     evict_from_tree_cache,
 )
+from sglang.srt.mem_cache.host_indices import bookkeeping_req_to_token
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -46,7 +47,7 @@ from sglang.srt.utils import (
     is_xpu,
     support_triton,
 )
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import async_h2d_tensor, is_pin_memory_available
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -94,6 +95,17 @@ def write_cache_indices(
             f"write_cache_indices: {len(prefix_tensors)=} and "
             f"{len(prefix_in_place)=} must both equal the {num_reqs} requests"
         )
+    if bookkeeping_req_to_token(req_to_token_pool).device.type == "cpu":
+        _write_cache_indices_host(
+            out_cache_loc,
+            req_pool_indices_cpu,
+            prefix_lens_cpu,
+            extend_lens_cpu,
+            prefix_tensors,
+            req_to_token_pool,
+            prefix_in_place,
+        )
+        return
     # This writer's one caller is `alloc_for_extend`, so the prefill half
     # decides; the fallback below pays several `.item()` syncs per request.
     prefill_backend, _ = attention_backends()
@@ -397,7 +409,7 @@ def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bo
     and SWA eviction runs before this call).
     """
     if req.kv.holds_kv:
-        row = batch.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        row = bookkeeping_req_to_token(batch.req_to_token_pool)[req.kv.req_pool_idx]
         return row[: req.prefix_len], True
     if req.prefix_len == 0:
         return _EMPTY_PREFIX, False
@@ -413,7 +425,8 @@ def _prefix_last_locs(
     it has no prefix. In-place prefixes (int32 views of held rows) are promoted
     to int64, the dtype their copies had: per row for a few held rows, in one
     gather above ``_HELD_LAST_LOC_MAX_PER_ROW``."""
-    device = batch.device
+    table = bookkeeping_req_to_token(batch.req_to_token_pool)
+    device = table.device
     held = [
         i
         for i, (t, in_place) in enumerate(zip(prefix_tensors, prefix_in_place))
@@ -429,8 +442,7 @@ def _prefix_last_locs(
             dtype=torch.int64,
             pin_memory=is_pin_memory_available(device),
         ).to(device, non_blocking=True)
-        req_to_token = batch.req_to_token_pool.req_to_token
-        gathered = req_to_token[rows_cols[0], rows_cols[1]].to(torch.int64)
+        gathered = table[rows_cols[0], rows_cols[1]].to(torch.int64)
         held_last = {i: gathered[j : j + 1] for j, i in enumerate(held)}
     no_prefix = None
     last_locs = []
@@ -530,10 +542,16 @@ def alloc_for_extend(
         # Paged allocation - build last_loc
         last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
         # Capacity views are separate from the logical lengths written below.
-        alloc_prefix_lens = prefix_lens_device
+        host_table = (
+            bookkeeping_req_to_token(batch.req_to_token_pool).device.type == "cpu"
+        )
+        alloc_prefix_lens = prefix_lens_cpu if host_table else prefix_lens_device
         alloc_prefix_lens_cpu = prefix_lens_cpu
-        alloc_seq_lens = batch.seq_lens
+        alloc_seq_lens = batch.seq_lens_cpu if host_table else batch.seq_lens
         alloc_seq_lens_cpu = batch.seq_lens_cpu
+        alloc_req_pool_indices = (
+            req_pool_indices_cpu if host_table else req_pool_indices_device
+        )
         alloc_extend_num_tokens = batch.extend_num_tokens
         if is_cp_sharded_padded():
             # Allocator continuation uses the last physical row, preserving -1.
@@ -572,7 +590,7 @@ def alloc_for_extend(
             seq_lens_cpu=alloc_seq_lens_cpu,
             last_loc=torch.cat(last_loc),
             extend_num_tokens=alloc_extend_num_tokens,
-            req_pool_indices=req_pool_indices_device,
+            req_pool_indices=alloc_req_pool_indices,
             batch=batch,
         )
 
@@ -652,6 +670,8 @@ def alloc_for_extend(
         req.kv.set_row_len(seq_len)
         batch.tree_cache.maybe_hand_to_session(req)
 
+    if out_cache_loc.device != torch.device(batch.device):
+        out_cache_loc = async_h2d_tensor(out_cache_loc, batch.device)
     return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu
 
 
@@ -784,8 +804,13 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
 
     batch.maybe_evict_swa()
 
-    seq_lens_gpu = batch.seq_lens
-    bs = seq_lens_gpu.shape[0]
+    table = bookkeeping_req_to_token(batch.req_to_token_pool)
+    host_table = table.device.type == "cpu"
+    seq_lens = batch.seq_lens_cpu if host_table else batch.seq_lens
+    req_pool_indices = (
+        batch.req_pool_indices_cpu if host_table else batch.req_pool_indices
+    )
+    bs = seq_lens.shape[0]
 
     page_size = _alloc_page_size(batch)
     fused_write = False
@@ -794,6 +819,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
     elif (
         _is_cuda
+        and not host_table
         and token_per_req == 1
         and not batch.model_config.is_encoder_decoder
         and type(batch.req_to_token_pool) is RequestTable
@@ -803,50 +829,46 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     ):
         # No new virtual page or window binding. Auxiliary slots and logical
         # ownership still advance in the common tail below.
-        out_cache_loc = append_in_page(
-            batch.req_to_token_pool.req_to_token, batch.req_pool_indices, seq_lens_gpu
-        )
+        out_cache_loc = append_in_page(table, req_pool_indices, seq_lens)
         fused_write = True
     else:
         # Paged allocation
         fused_write = (
-            token_per_req == 1
+            not host_table
+            and token_per_req == 1
             and not batch.model_config.is_encoder_decoder
             and type(batch.req_to_token_pool).write is ReqToTokenPool.write
             and batch.tree_cache.token_to_kv_pool_allocator.supports_fused_decode_write
         )
         last_loc = (
-            None
-            if fused_write
-            else batch.req_to_token_pool.req_to_token[
-                batch.req_pool_indices, seq_lens_gpu - 1
-            ]
+            None if fused_write else table[req_pool_indices, seq_lens - 1]
         )
-        seq_lens_next = seq_lens_gpu + token_per_req
+        seq_lens_next = seq_lens + token_per_req
         out_cache_loc = alloc_paged_token_slots_decode(
             tree_cache=batch.tree_cache,
             seq_lens=seq_lens_next,
             seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
             last_loc=last_loc,
             token_per_req=token_per_req,
-            req_pool_indices=batch.req_pool_indices,
+            req_pool_indices=req_pool_indices,
             batch=batch,
             req_to_token_write=(
-                (batch.req_to_token_pool.req_to_token, batch.req_pool_indices)
-                if fused_write
-                else None
+                (table, req_pool_indices) if fused_write else None
             ),
         )
 
     # Write to req_to_token_pool (alloc_decode already did when fused_write)
     if not fused_write:
         if batch.model_config.is_encoder_decoder:
-            locs = batch.encoder_lens + seq_lens_gpu
+            encoder_lens = (
+                batch.encoder_lens.cpu() if host_table else batch.encoder_lens
+            )
+            locs = encoder_lens + seq_lens
         else:
-            locs = seq_lens_gpu.clone()
+            locs = seq_lens.clone()
 
         batch.req_to_token_pool.write(
-            (batch.req_pool_indices, locs), out_cache_loc.to(torch.int32)
+            (req_pool_indices, locs), out_cache_loc.to(torch.int32)
         )
 
     # DSV4-NPU hook: no-op on non-DSV4 paths.
@@ -870,6 +892,8 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     for req in batch.reqs:
         req.kv.allocate_decode(token_per_req)
 
+    if out_cache_loc.device != torch.device(batch.device):
+        out_cache_loc = async_h2d_tensor(out_cache_loc, batch.device)
     return out_cache_loc
 
 
@@ -919,6 +943,72 @@ def _device_type(batch: ScheduleBatch) -> str:
     return torch.device(batch.device).type
 
 
+def _batched_row_slice_coords(
+    rows: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand per-row half-open column slices into flat ``(rows, cols)`` indices."""
+    total = int(lengths.sum())
+    if total == 0:
+        empty = torch.empty((0,), dtype=torch.int64, device=device)
+        return empty, empty
+    slot_offsets = lengths.cumsum(0) - lengths
+    columns = (starts - slot_offsets).repeat_interleave(lengths, output_size=total)
+    columns += torch.arange(total, device=device)
+    return rows.repeat_interleave(lengths, output_size=total), columns
+
+
+def _write_cache_indices_host(
+    out_cache_loc: torch.Tensor,
+    req_pool_indices_cpu: torch.Tensor,
+    prefix_lens_cpu: torch.Tensor,
+    extend_lens_cpu: torch.Tensor,
+    prefix_tensors: list[torch.Tensor],
+    req_to_token_pool: ReqToTokenPool,
+    prefix_in_place: list[bool],
+) -> None:
+    """Publish fresh prefixes and extended slots through one batched ``write``."""
+    row_parts: list[torch.Tensor] = []
+    start_parts: list[torch.Tensor] = []
+    len_parts: list[torch.Tensor] = []
+    value_parts: list[torch.Tensor] = []
+
+    req_rows = req_pool_indices_cpu.to(torch.int64)
+    prefix_lens = prefix_lens_cpu.to(torch.int64)
+    extend_lens = extend_lens_cpu.to(torch.int64)
+    fresh_idx = [
+        i
+        for i, in_place in enumerate(prefix_in_place)
+        if not in_place and int(prefix_lens[i]) > 0
+    ]
+    if fresh_idx:
+        idx_t = torch.tensor(fresh_idx, dtype=torch.int64)
+        row_parts.append(req_rows[idx_t])
+        start_parts.append(torch.zeros((len(fresh_idx),), dtype=torch.int64))
+        len_parts.append(prefix_lens[idx_t])
+        value_parts.extend(prefix_tensors[i].cpu() for i in fresh_idx)
+
+    if int(extend_lens.sum()) > 0:
+        row_parts.append(req_rows)
+        start_parts.append(prefix_lens)
+        len_parts.append(extend_lens)
+        value_parts.append(out_cache_loc.cpu().reshape(-1))
+
+    if not row_parts:
+        return
+    rows, cols = _batched_row_slice_coords(
+        torch.cat(row_parts),
+        torch.cat(start_parts),
+        torch.cat(len_parts),
+        device=torch.device("cpu"),
+    )
+    values = torch.cat([v.to(torch.int32) for v in value_parts])
+    req_to_token_pool.write((rows, cols), values)
+
+
 def _assign_req_to_token_pool_torch(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -937,10 +1027,9 @@ def _assign_req_to_token_pool_torch(
         raise ValueError("Host KV index update does not match the allocated slots.")
 
     # Each request writes its slice of out_cache_loc to table[row, start:end].
-    slot_offsets = lengths.cumsum(0) - lengths
-    columns = (starts - slot_offsets).repeat_interleave(lengths, output_size=total)
-    columns += torch.arange(total, device=req_to_token.device)
-    rows = rows.repeat_interleave(lengths, output_size=total)
+    rows, columns = _batched_row_slice_coords(
+        rows, starts, lengths, device=req_to_token.device
+    )
     req_to_token[rows, columns] = out_cache_loc.reshape(-1).to(req_to_token.dtype)
 
 
@@ -1011,6 +1100,13 @@ def alloc_for_spec_decode(
     num_needed_tokens: int,
     batch: Optional[ScheduleBatch] = None,
 ) -> None:
+    if (
+        isinstance(req_to_token_pool, ReqToTokenPool)
+        and req_to_token_pool.req_to_token_host is not None
+    ):
+        raise RuntimeError(
+            "host-side KV index bookkeeping does not support speculative decoding"
+        )
     # Nothing clamps the write below to the row: an allocation past it lands in
     # the next request's row.
     nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()

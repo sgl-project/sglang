@@ -176,7 +176,9 @@ def retire_window_rows(
     )
 
     if new_evicted_seqlen > evicted_seqlen:
-        free_slots = req_to_token_pool.req_to_token[
+        from sglang.srt.mem_cache.host_indices import bookkeeping_req_to_token
+
+        free_slots = bookkeeping_req_to_token(req_to_token_pool)[
             req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen
         ]
         if free_segment is None:

@@ -151,7 +151,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.num_pages = size // page_size
         self.debug_mode = envs.SGLANG_DEBUG_MEMORY_POOL.get()
-        self.use_triton_kernels = current_platform.capabilities.supports_triton
+        self.use_triton_kernels = (
+            current_platform.capabilities.supports_triton
+            and torch.device(device).type != "cpu"
+        )
         self.supports_fused_decode_write = (
             type(self) is PagedTokenToKVPoolAllocator
             and self.use_triton_kernels
@@ -171,6 +174,18 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
     def available_size(self):
         return (len(self.free_pages) + self.num_staged_pages) * self.page_size
+
+    def supports_host_index_bookkeeping(self) -> bool:
+        return type(self) is PagedTokenToKVPoolAllocator
+
+    def _enable_host_indices(self) -> None:
+        if self.available_size() != self.num_pages * self.page_size:
+            raise RuntimeError("host indices must be enabled on a fresh allocator")
+        self.host_indices = True
+        self.device = "cpu"
+        self.use_triton_kernels = False
+        self.supports_fused_decode_write = False
+        self.clear()
 
     def get_all_free_pages(self):
         return torch.cat((self.free_pages, *self.staged_pages))
@@ -226,6 +241,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         extend_num_tokens: int,
         num_new_pages: int = None,
     ):
+        if self.host_indices:
+            prefix_lens = prefix_lens_cpu
+            seq_lens = seq_lens_cpu
+            last_loc = last_loc.cpu()
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
@@ -301,6 +320,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """req_to_token_write=(req_to_token, req_pool_indices): read last_loc from
         and write the new slot to req_to_token in the same launch (last_loc unused).
         swa=(swa_allocator, full_to_swa): also allocate and map the SWA slot."""
+        if self.host_indices:
+            seq_lens = seq_lens_cpu
+            if last_loc is not None:
+                last_loc = last_loc.cpu()
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size
@@ -322,6 +345,10 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         out_indices = torch.empty((bs,), dtype=torch.int64, device=self.device)
         if req_to_token_write is not None:
+            if not self.supports_fused_decode_write:
+                raise ValueError(
+                    "fused decode write requires a non-CPU Triton-capable allocator"
+                )
             req_to_token, req_pool_indices = req_to_token_write
             alloc_decode_kernel[(bs,)](
                 seq_lens,
@@ -365,6 +392,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
+        if self.host_indices:
+            free_index = free_index.cpu()
 
         if self.free_group is None:
             self._release_page_ids(torch.unique(free_index // self.page_size))
@@ -379,6 +408,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         make ``free_index[::page_size]`` hit each page once; no torch.unique sync."""
         if free_index.numel() == 0:
             return
+        if self.host_indices:
+            free_index = free_index.cpu()
 
         ps = self.page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
@@ -397,6 +428,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """Free exactly these pages; no page twice, no dedup."""
         if page_ids.numel() == 0:
             return
+        if self.host_indices:
+            page_ids = page_ids.cpu()
 
         if self.free_group is None:
             self._release_page_ids(page_ids)
