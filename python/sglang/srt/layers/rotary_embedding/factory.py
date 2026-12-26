@@ -30,6 +30,7 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
     Phi3LongRoPEScaledRotaryEmbedding,
 )
 from sglang.srt.layers.rotary_embedding.yarn import YaRNScalingRotaryEmbedding
+from sglang.srt.runtime_context import get_model
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.aiter import use_aiter
 
@@ -344,6 +345,8 @@ def get_rope(
                 dtype,
                 short_factor,
                 long_factor,
+                # The default of ModelConfig._default_longrope_context_length.
+                get_model().context_length or original_max_position,
                 **extra_kwargs,
             )
         elif scaling_type == "proportional":
