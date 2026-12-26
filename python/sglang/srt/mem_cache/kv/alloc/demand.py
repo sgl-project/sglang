@@ -199,6 +199,8 @@ class WindowRetirement(msgspec.Struct, frozen=True):
     # retires window rows (`launches_before_result`): retirement then waits for
     # the second chunk and, without prefix sharing, lags a chunk behind.
     prefill_waits_for_result: bool = False
+    # Whether decode retires on a fixed forward cadence instead of token rows.
+    retire_by_forward: bool = False
 
     def kept_bound(
         self,
@@ -272,6 +274,103 @@ def _prefill_window_rows(
     # The last chunk is still live when the first decode allocates ahead, so
     # they add up.
     return retained + beside + ahead
+
+
+def decode_window_cap(
+    window: int,
+    page_size: int,
+    *,
+    eviction_interval: int,
+    checkpoint_interval: int = 0,
+    decode_retire_lag: int = 0,
+    headroom: int = 0,
+    shares_prefixes: bool = False,
+    reprefill_tail_tokens: int = 0,
+    retire_by_forward: bool = False,
+) -> int:
+    if (
+        window <= 0
+        or page_size < 1
+        or decode_retire_lag < 0
+        or eviction_interval < 1
+        or checkpoint_interval < 0
+        or headroom < 0
+        or reprefill_tail_tokens < 0
+    ):
+        raise ValueError(
+            f"window {window}, page size {page_size}, retirement lag "
+            f"{decode_retire_lag}, interval {eviction_interval}, "
+            f"checkpoint interval {checkpoint_interval}, headroom {headroom} "
+            f"and reprefill tail {reprefill_tail_tokens}"
+        )
+    own = WindowRetirement(
+        prefill_retire_lag=0,
+        decode_retire_lag=decode_retire_lag,
+        eviction_interval=eviction_interval,
+        shares_prefixes=shares_prefixes,
+    ).kept_bound(
+        window,
+        page_size,
+        ahead=decode_retire_lag,
+        checkpoint_interval=checkpoint_interval,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+    )
+    if retire_by_forward:
+        post_retire = retained_window_tokens(
+            window,
+            page_size,
+            supports_prefix_sharing=shares_prefixes,
+            reprefill_tail_tokens=reprefill_tail_tokens,
+        )
+        if checkpoint_interval:
+            post_retire = max(post_retire, window + checkpoint_interval)
+        own = max(
+            own,
+            ceil_align(
+                post_retire + page_size + eviction_interval + decode_retire_lag,
+                page_size,
+            ),
+        )
+    return own + headroom
+
+
+def decode_window_peak_tokens(
+    tail: int,
+    max_new_tokens: int,
+    *,
+    window: Optional[int],
+    page_size: int,
+    eviction_interval: int,
+    checkpoint_interval: int = 0,
+    decode_retire_lag: int = 0,
+    headroom: int = 0,
+    shares_prefixes: bool = False,
+    reprefill_tail_tokens: int = 0,
+    retire_by_forward: bool = False,
+) -> int:
+    tail, max_new_tokens = max(0, tail), max(0, max_new_tokens)
+    if page_size < 1:
+        raise ValueError(f"page size {page_size}")
+    if window is None or window <= 0:
+        return tail + max_new_tokens
+    initial = ceil_align(tail, page_size)
+    if max_new_tokens == 0:
+        return initial
+    own_cap = decode_window_cap(
+        window,
+        page_size,
+        eviction_interval=eviction_interval,
+        checkpoint_interval=checkpoint_interval,
+        decode_retire_lag=decode_retire_lag,
+        headroom=headroom,
+        shares_prefixes=shares_prefixes,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+        retire_by_forward=retire_by_forward,
+    )
+    unbounded = (
+        ceil_align(tail + max_new_tokens + decode_retire_lag, page_size) + headroom
+    )
+    return max(initial, min(unbounded, own_cap))
 
 
 def _decode_window_rows(
@@ -718,7 +817,8 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
     prefill_lag = chunk if waits and not shares_prefixes and chunk > 0 else 0
     decode_lag = get_decode_ahead()
     interval = window_retire_interval()
-    if windows_retire_by_forward():
+    retire_by_forward = windows_retire_by_forward()
+    if retire_by_forward:
         # Between two retirements every forward but the retiring one commits
         # its rows past the window, up to all of its draft tokens each.
         from sglang.srt.runtime_context import max_speculative_num_draft_tokens
@@ -735,6 +835,7 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
         interval,
         shares_prefixes,
         prefill_waits_for_result=waits,
+        retire_by_forward=retire_by_forward,
     )
 
 

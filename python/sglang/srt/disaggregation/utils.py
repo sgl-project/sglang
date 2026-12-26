@@ -1400,8 +1400,47 @@ def filter_kv_indices_for_cp_rank(
 def is_mla_backend(target_kv_pool) -> bool:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.kv.memory.views import MLAKVView
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
+    # A window pool holding MLA rows in both sub-pools registers one buffer per
+    # layer, whole on every attention TP rank, as a plain MLA pool does.
+    if isinstance(target_kv_pool, SWAKVPool):
+        return target_kv_pool.is_mla()
     return isinstance(target_kv_pool, (MLAKVView, DeepSeekV4TokenToKVPool))
+
+
+def pd_kv_is_mla(token_to_kv_pool, storage) -> bool:
+    """Whether a PD peer's KV is MLA alone: every attention TP rank holds the
+    same bytes, so one rank of a group sends and the others send dummies.
+
+    A unified pool routes its layers through a cache that is not an MLA view
+    itself, so it counts when every sub-pool's view is a rank-replicated MLA
+    latent; a recurrent state beside them keeps it out.
+    """
+    from sglang.srt.mem_cache.kv.memory.views import MLAKVView
+    from sglang.srt.mem_cache.kv.storage import KVStorage
+
+    if not isinstance(storage, KVStorage):
+        return is_mla_backend(token_to_kv_pool)
+    return all(
+        isinstance(view, MLAKVView) and view.storage_rank_replicated
+        for view in map(storage.view, storage.sub_pool_names())
+    )
+
+
+def transfer_draft_kv_pool(storage, draft_token_to_kv_pool):
+    """The draft pool whose KV entries a PD peer registers beside the target's,
+    or None when the target's entries already carry them.
+
+    A unified pool's fused draft keeps its KV rows inside the target's entries,
+    so the owner's page envelope ships them; registering the draft's views too
+    would name the same arena bytes a second time.
+    """
+    from sglang.srt.mem_cache.kv.storage import KVStorage
+
+    if isinstance(storage, KVStorage) and storage.plan.fused_draft is not None:
+        return None
+    return draft_token_to_kv_pool
 
 
 def should_send_replicated_state(
@@ -1841,7 +1880,11 @@ def append_state_component(
 
 
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
-    if getattr(pool, "use_dsa", False):
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    # A pool wrapping the DSA pool beside recurrent state or a window sub-pool
+    # keeps the index cache in its full-attention sub-pool.
+    if not isinstance(pool, DSATokenToKVPool):
         pool = pool.full_kv_pool
     if not pool.kpool_use_compress:
         return []
