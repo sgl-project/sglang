@@ -2752,6 +2752,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                     allow_inplace=not self.preserve_input_for_cache_dit,
                 )
                 x = residual
+            pending_mlp_gate = prev_gate = prev_out = None
         if h is None:
             if _accepts_mxfp8_input(self.attn.qkv_proj):
                 h = self.norm1(x)
@@ -4673,6 +4674,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     and not block.preserve_input_for_cache_dit
                     and self.blocks[block_idx + 1]._can_accept_deferred_gate_norm1()
                 )
+                cur_pending_mlp_gate = pending_mlp_gate
+                pending_mlp_gate = None
                 block_out = block(
                     hidden,
                     adaln_input=adaln_input,
@@ -4689,9 +4692,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     pre_msa_hidden=pre_msa_hidden,
                     next_norm1=next_norm1,
                     next_msa_adaln=next_msa_adaln,
-                    pending_mlp_gate=pending_mlp_gate,
+                    pending_mlp_gate=cur_pending_mlp_gate,
                     defer_mlp_gate=defer_next,
                 )
+                cur_pending_mlp_gate = None
                 if defer_next:
                     hidden, pending_mlp_gate = block_out
                     pre_msa_hidden = None

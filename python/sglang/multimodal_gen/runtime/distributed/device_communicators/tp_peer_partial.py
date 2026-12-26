@@ -334,8 +334,24 @@ class TpPeerPartials:
             and self.copy_stream is not None
             and (not self.nvlink_push or call_bytes >= _NVLINK_PUSH_MIN_BYTES)
         )
-        # Push needs a local staging buffer beyond the shared pull buffers; on
-        # OOM, cap push_oom_bytes so only >= push_bytes falls back to pull.
+        # On SM90 NVLink, allocate a transient single-slot local buffer per call
+        # so PyTorch's caching allocator reuses the existing activation pool
+        # instead of pinning a permanent 2-slot buffer through SwiGLU and VAE decode.
+        if want_push and self.nvlink_push:
+            self.calls += 1
+            slot = self.calls & 1
+            if mine is not None and mine.shape[1] >= numel:
+                done_ev = self.slot_copy_done[slot]
+                if done_ev is not None:
+                    torch.cuda.current_stream().wait_event(done_ev)
+                    self.slot_copy_done[slot] = None
+                local_mine = mine[slot, :numel]
+            else:
+                local_mine = torch.empty(numel, dtype=dtype, device=shared.device)
+            self.pushed = True
+            return local_mine, shared[slot, :numel], peer[slot, :numel]
+        # PCIe push keeps a 2-slot local staging buffer beyond the shared pull
+        # buffers; on OOM, cap push_oom_bytes so only >= push_bytes falls back.
         if (
             want_push
             and (mine is None or mine.shape[1] < numel)
@@ -480,6 +496,8 @@ def _run_staged_partials(
         copy_stream.wait_event(main.record_event())
         with torch.cuda.stream(copy_stream):
             peer_recv[s2:e2].copy_(mine[s2:e2], non_blocking=True)
+        if mine.is_cuda and isinstance(copy_stream, torch.cuda.Stream):
+            mine.record_stream(copy_stream)
         TP_PEER_PARTIALS.slot_copy_done[TP_PEER_PARTIALS.calls & 1] = (
             copy_stream.record_event()
         )

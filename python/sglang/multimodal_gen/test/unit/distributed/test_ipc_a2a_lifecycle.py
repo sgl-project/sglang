@@ -729,11 +729,14 @@ def test_tp_peer_partials_sm90_nvlink_push_mode_and_threshold(monkeypatch):
         # Below threshold (8 bf16 = 16 B < 32 B): stays on pull without push alloc.
         _, _, small_recv = state.next_slot(8, torch.bfloat16)
         assert small_recv is None
-        # At/above threshold (16 bf16 = 32 B >= 32 B): engages push staging.
-        _, _, large_recv = state.next_slot(16, torch.bfloat16)
+        # At/above threshold (16 bf16 = 32 B >= 32 B): engages transient push staging
+        # without caching a permanent 2-slot push buffer.
+        large_mine, _, large_recv = state.next_slot(16, torch.bfloat16)
         assert large_recv is not None
+        assert large_mine.shape == (16,)
+        assert state.buffers[torch.bfloat16][2] is None
 
-    assert reduces == [(device_group, 1), (device_group, 2), (cpu_group, 1)]
+    assert reduces == [(device_group, 1), (device_group, 2)]
 
 
 def test_tp_peer_partials_sm90_3stage_pipelined_ordering():
