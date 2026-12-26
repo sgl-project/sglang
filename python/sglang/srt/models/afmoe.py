@@ -57,7 +57,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    maybe_remap_kv_scale_name,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
 
@@ -601,6 +604,12 @@ class AfmoeForCausalLM(nn.Module):
             # Remap router gate weights: HF uses .mlp.router.gate., SGLang uses .mlp.gate.
             if ".mlp.router.gate." in name:
                 name = name.replace(".mlp.router.gate.", ".mlp.gate.")
+
+            # Remap KV-cache scale names before the q/k/v_proj -> qkv_proj rename.
+            if "scale" in name:
+                name = maybe_remap_kv_scale_name(name, params_dict)
+                if name is None:
+                    continue
 
             # Handle stacked params (qkv_proj, gate_up_proj)
             handled = False

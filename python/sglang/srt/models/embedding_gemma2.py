@@ -49,7 +49,10 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    maybe_remap_kv_scale_name,
+)
 from sglang.srt.models.gemma4_causal import Gemma4MLP
 from sglang.srt.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
@@ -851,6 +854,12 @@ class EmbeddingGemma2Model(nn.Module):
                 name = Gemma4ForConditionalGeneration._remap_tower_name(
                     name, params_dict
                 )
+
+            # Remap KV-cache scale names before the q/k/v_proj -> qkv_proj rename.
+            if "scale" in name:
+                name = maybe_remap_kv_scale_name(name, params_dict)
+                if name is None:
+                    continue
 
             # Persistent buffer loading (e.g. layer_scalar)
             if name in buffers_dict:
