@@ -2444,11 +2444,11 @@ class DenoisingStage(PipelineStage):
         # elsewhere (e.g. Ascend) the masked call falls back to SDPA.
         if (
             attention_layer._VARLEN_FA_ENABLED
-            and device.type == "cuda"
+            and device.type in ("cuda", "xpu")
             and dtype in (torch.float16, torch.bfloat16)
         ):
             kept.add(AttentionBackendEnum.FA)
-            if torch.version.hip is None:
+            if device.type == "cuda" and torch.version.hip is None:
                 kept.update(attention_layer._VARLEN_ATTN_IMPL_BACKENDS)
         return all(
             module.backend in kept

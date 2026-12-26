@@ -501,8 +501,10 @@ def test_attention_autotune_keeps_unequal_prompts_serial(
     "device,dtype,keeps_fa",
     [
         ("cuda", torch.bfloat16, True),
+        ("xpu", torch.bfloat16, True),
         ("cpu", torch.bfloat16, False),
         ("cuda", torch.float32, False),
+        ("xpu", torch.float32, False),
     ],
 )
 def test_fa_counts_only_where_the_varlen_kernel_runs(device, dtype, keeps_fa):

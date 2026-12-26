@@ -1460,7 +1460,10 @@ class USPAttention(nn.Module):
                 )
                 if (
                     varlen_meta_eligible
-                    and q.device.type == "cuda"
+                    and (
+                        q.device.type == "cuda"
+                        or (q.device.type == "xpu" and not self.causal)
+                    )
                     and self._supports_cuda_varlen_unpad()
                 ):
                     bs = q.shape[0]
@@ -2735,7 +2738,7 @@ class USPAttention(nn.Module):
         ctx_attn_metadata: Any,
     ) -> torch.Tensor:
         """Run dense (when ``dense_seq`` is set) or ragged varlen attention."""
-        if self.backend == AttentionBackendEnum.FA:
+        if self.backend == AttentionBackendEnum.FA and q_unpad.device.type == "cuda":
             if dense_seq is not None:
                 return flash_attn_varlen_func(
                     q=q_unpad.reshape(bs, dense_seq, *q_unpad.shape[-2:]),
