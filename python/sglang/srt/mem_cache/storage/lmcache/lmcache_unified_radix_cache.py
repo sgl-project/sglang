@@ -19,6 +19,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 )
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
+    pack_token_prefix,
 )
 
 from sglang.srt.disaggregation.kv_events import _unescape_causal_extra_key
@@ -35,6 +36,9 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.mamba import (
+    branching_checkpoint_depth,
+)
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
@@ -110,33 +114,26 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         """Report LMCache hits through host fields until GPU slots are ready."""
-        requested_key_len = len(params.key)
         req = params.req
         flow = self._external_flows.get(req.rid) if req is not None else None
-        if (
-            flow is not None
-            and flow.total_hit is not None
-            and flow.local_hit_tokens is not None
-            and flow.load is None
-        ):
-            # Use the shortest cross-rank L1 prefix for consistent admission.
-            params = dataclasses.replace(
-                params, key=params.key[: flow.local_hit_tokens]
-            )
-        elif flow is not None and flow.load is not None and params.cow_mamba:
+        if flow is not None and flow.load is not None and params.cow_mamba:
             # Re-arm Mamba COW from the retrieved checkpoint on retry.
             self._arm_external_mamba_cow(flow, req, take_slot=not params.defer_cow_slot)
             params = dataclasses.replace(params, cow_mamba=False)
         result = super().match_prefix(params)
-        if req is None:
-            return result
         if flow is None or flow.total_hit is None or flow.cancelled:
             return result
 
-        total_hit = min(flow.total_hit, requested_key_len, len(flow.key))
+        limit = min(len(params.key), len(flow.key))
+        total_hit = min(flow.total_hit, limit)
         local_hit = result.device_prefix_len
         skip = 0
-        if flow.load is not None and not flow.prefix_published:
+        if flow.load is None:
+            # The GPU prefix may have changed while waiting for admission.
+            flow.local_hit_tokens = local_hit
+            req.storage_hit_length = max(total_hit - local_hit, 0)
+            req.storage_hit_start = local_hit if req.storage_hit_length else None
+        elif not flow.prefix_published:
             # Track private slots shadowed by a concurrent tree insertion.
             skip = max(
                 min(local_hit, total_hit) - flow.load.local_hit_tokens,
@@ -145,8 +142,25 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             flow.loaded_skip_tokens = max(flow.loaded_skip_tokens, skip)
             if flow.load.result:
                 self._release_unused_loaded_slots(flow)
+        # FULL coverage can guide a checkpoint even when no state is restorable.
+        if self._mamba_component is not None:
+            full_hit = min(flow.lookup.full_hit_tokens or 0, limit)
+            if full_hit > max(result.full_kv_hit_length, total_hit):
+                result = result._replace(
+                    full_kv_hit_length=full_hit,
+                    mamba_branching_seqlen=branching_checkpoint_depth(
+                        full_hit,
+                        max(local_hit, total_hit),
+                        self._mamba_component.mamba_checkpoint_grid,
+                    ),
+                )
         if total_hit <= local_hit:
             return result
+
+        # Only rebuild checkpoints beyond the retrieved prefix.
+        branch = result.mamba_branching_seqlen
+        if branch is not None and branch <= total_hit:
+            result = result._replace(mamba_branching_seqlen=None)
 
         if flow.load is None:
             external_hit = total_hit - local_hit
@@ -161,7 +175,6 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                     else 0,
                 ),
                 mamba_host_hit_length=(1 if self._mamba_component is not None else 0),
-                mamba_branching_seqlen=None,
                 full_kv_hit_length=max(result.full_kv_hit_length, total_hit),
             )
 
@@ -174,7 +187,6 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             host_hit_length=0,
             window_host_hit_lengths={},
             mamba_host_hit_length=0,
-            mamba_branching_seqlen=None,
             full_kv_hit_length=max(result.full_kv_hit_length, total_hit),
         )
 
@@ -199,15 +211,16 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         req_id = request.rid
         if req_id in self._external_flows:
             return
-        local_tokens = list(matched_prefix_tokens or [])
-        token_ids = local_tokens + list(new_input_tokens)
+        token_ids = array("q", matched_prefix_tokens or ())
+        local_hit_tokens = len(token_ids)
+        token_ids.extend(new_input_tokens)
         anchor_extra_key, anchor_cache_salt = self.tree_core.prefetch_anchor_info(
             last_host_node_id
         )
         extra_key = extra_key or anchor_extra_key
         cache_salt = cache_salt or anchor_cache_salt
         key = RadixKey(
-            array("q", token_ids),
+            token_ids,
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
@@ -215,11 +228,19 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         ).page_aligned(self.page_size)
         if len(key) == 0:
             return
-        token_ids = key.raw_token_ids()[: len(key)]
+        try:
+            token_bytes = pack_token_prefix(key.token_ids, end=len(key))
+        except OverflowError:
+            # Multimodal padding can use int64 sentinels outside LMCache's wire range.
+            logger.warning(
+                "LMCache lookup skipped for rid=%s: token IDs must fit in uint32",
+                req_id,
+            )
+            return
         lookup = self.lmcache_connector.submit_lookup(
             req_id,
-            token_ids,
-            local_hit_tokens=min(len(local_tokens), len(key)),
+            token_bytes,
+            local_hit_tokens=min(local_hit_tokens, len(key)),
             cache_salt=self.lmcache_connector.build_cache_salt(
                 cache_salt, _unescape_causal_extra_key(extra_key)
             ),
@@ -241,36 +262,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             total_hit = self.lmcache_connector.poll_lookup(flow.lookup)
             if total_hit is None:
                 return False
-            latest = super().match_prefix(MatchPrefixParams(key=flow.key))
-            local_hit = torch.tensor(
-                [latest.device_prefix_len], dtype=torch.int64, device="cpu"
-            )
-            self.lmcache_connector.parallel_all_reduce(
-                local_hit, torch.distributed.ReduceOp.MIN
-            )
-            total_hit = min(total_hit, len(flow.key))
-            local_hit_tokens = int(local_hit.item())
-            release_end = min(
-                total_hit,
-                local_hit_tokens
-                // self.lmcache_connector.chunk_size
-                * self.lmcache_connector.chunk_size,
-            )
-            if release_end > 0:
-                # All ranks advance state; only the leader releases remote locks.
-                self.lmcache_connector.free_lookup_locks(
-                    req_id, start=0, end=release_end
-                )
-            if total_hit <= local_hit_tokens:
-                self._external_flows.pop(req_id, None)
-                self.prefetch_loaded_tokens_by_reqid[handle] = 0
-                self.prefetch_loaded_storage_start_by_reqid.pop(handle, None)
-                return True
-            flow.total_hit = total_hit
-            flow.local_hit_tokens = local_hit_tokens
-            self.prefetch_loaded_tokens_by_reqid[handle] = total_hit - local_hit_tokens
-            self.prefetch_loaded_storage_start_by_reqid[handle] = local_hit_tokens
-
+            flow.total_hit = min(total_hit, len(flow.key))
+            if flow.total_hit == 0 and (
+                self._mamba_component is None or not flow.lookup.full_hit_tokens
+            ):
+                self._external_flows.pop(req_id)
         return True
 
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
@@ -282,10 +278,22 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if req.bidir_prefix_len >= 0:
             up_to = min(up_to, req.bidir_prefix_len)
         self._publish_external_loaded_prefix(req, token_ids_len=up_to)
+        is_finished = req.finished()
+        # With Mamba extra buffers, a cold intermediate prefill chunk without
+        # a tracked boundary cannot publish a new reusable checkpoint.
+        store_possible = (
+            self._mamba_component is None
+            or not self.enable_mamba_extra_buffer
+            or req.bidir_prefix_len >= 0
+            or is_finished
+            or req.kv.mamba_last_track_seqlen is not None
+            or req.kv.cache_protected_len > 0
+        )
         super().checkpoint(req, up_to=up_to, **kwargs)
         self._retire_loaded_flow(req.rid)
-        self._submit_store(req, req.full_untruncated_fill_ids[:up_to])
-        if req.finished():
+        if store_possible:
+            self._submit_store(req, up_to)
+        if is_finished:
             self._request_session_finish(req.rid)
 
     def check_hicache_events(self) -> None:
@@ -295,8 +303,12 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             for flow in self._external_flows.values()
             if flow.load is not None and not flow.load_completed
         ]
-        ready_loads = self.lmcache_connector.ready_prefix_count(
-            [f.load for f in load_flows]
+        # Admission and completion agree on the pending queues across TP/PP.
+        if not load_flows and not self._pending_stores:
+            return
+        ready_loads, ready_stores = self.lmcache_connector.ready_prefix_counts(
+            [flow.load for flow in load_flows],
+            [pending.operation for pending in self._pending_stores],
         )
         for flow in load_flows[:ready_loads]:
             assert flow.load is not None
@@ -315,9 +327,6 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             else:
                 self._finish_successful_load(flow)
 
-        ready_stores = self.lmcache_connector.ready_prefix_count(
-            [pending.operation for pending in self._pending_stores]
-        )
         for _ in range(ready_stores):
             pending = self._pending_stores.pop(0)
             rid = pending.operation.request_id
@@ -375,7 +384,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow is None or flow.total_hit is None or flow.load is not None:
             return 0, params.best_match_node
 
-        loaded_len = self._start_external_load(flow, req)
+        loaded_len = self._start_external_load(flow, req, params.host_hit_length)
         if loaded_len is None:
             req.storage_hit_length = 0
             req.host_hit_length = 0
@@ -405,7 +414,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         connector = self.lmcache_connector
         if connector is not None:
             for flow in list(self._external_flows.values()):
-                if flow.load is not None:
+                if flow.load is None:
+                    self._retire_loaded_flow(flow.lookup.request_id)
+                else:
                     try:
                         flow.load.future.result(timeout=connector.operation_timeout)
                     except Exception:
@@ -515,24 +526,15 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if swa_tail_tokens
             else None
         )
+        demand = KVDemand(
+            full_tokens=num_tokens,
+            window_tokens={window: swa_tail_tokens} if window else {},
+        )
         if shares_memory(allocator):
-            # Sub-pools share one memory: reclaim the load's whole demand.
-            reclaim_for_load_back(
-                self,
-                allocator,
-                KVDemand(
-                    full_tokens=num_tokens,
-                    window_tokens={window: swa_tail_tokens} if window else {},
-                ),
-            )
-        elif not self.is_swa_enabled:
-            if allocator.available_size() < num_tokens:
-                self.evict(EvictParams(num_tokens=num_tokens))
+            reclaim_for_load_back(self, allocator, demand)
         else:
-            if allocator.full_attn_allocator.available_size() < num_tokens:
-                self.evict(EvictParams(num_tokens=num_tokens))
-            if allocator.swa_attn_allocator.available_size() < swa_tail_tokens:
-                self.evict(EvictParams(window_num_tokens={window: swa_tail_tokens}))
+            # Fixed pools need only the shortfall, not the entire retrieved span.
+            self.evict_for_alloc(demand)
         if not self.is_swa_enabled:
             return allocator.alloc(num_tokens)
 
@@ -564,21 +566,32 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         return full_indices
 
     def _start_external_load(
-        self, flow: LMCacheExternalFlow, req: Req
+        self, flow: LMCacheExternalFlow, req: Req, promised_host_hit: int
     ) -> Optional[int]:
         assert flow.total_hit is not None
         assert flow.local_hit_tokens is not None
         local_hit = flow.local_hit_tokens
-        latest = super().match_prefix(MatchPrefixParams(key=flow.key[:local_hit]))
         total_hit = min(flow.total_hit, len(flow.key))
         if total_hit <= local_hit:
             return 0
 
-        # Pin the common L1 boundary before allocation can trigger eviction.
-        flow.anchor_node = latest.last_device_node
-        flow.anchor_lock = self.inc_lock_ref(flow.anchor_node).to_dec_params()
         num_tokens = total_hit - local_hit
-        device_indices = self._allocate_external_slots(num_tokens)
+        device_indices = None
+        if req.prefix_len == local_hit and num_tokens == promised_host_hit:
+            # Keep the admission match pinned until the load is retired.
+            flow.anchor_node = req.last_node
+            flow.anchor_lock = self.inc_lock_ref(flow.anchor_node).to_dec_params()
+            device_indices = self._allocate_external_slots(num_tokens)
+        else:
+            logger.debug(
+                "LMCache L1 boundary changed for %s: prefetch=%d admission=%d "
+                "promised=%d available=%d",
+                req.rid,
+                local_hit,
+                req.prefix_len,
+                promised_host_hit,
+                num_tokens,
+            )
         mamba_value = None
         allocated_mamba_for_load = False
         request_mamba_value = None
@@ -617,7 +630,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 self.token_to_kv_pool_allocator.state_slots.free(request_mamba_value)
             self._release_flow_anchor(flow)
             logger.debug(
-                "LMCache retrieve declined for %s: a parallel rank cannot allocate "
+                "LMCache retrieve declined for %s: a parallel rank cannot prepare "
                 "%d GPU slots",
                 flow.lookup.request_id,
                 num_tokens,
@@ -636,8 +649,12 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             req.kv.mamba_needs_clear = False
 
         try:
-            load_start = local_hit // self.lmcache_connector.chunk_size
-            load_start *= self.lmcache_connector.chunk_size
+            chunk_size = self.lmcache_connector.chunk_size
+            load_start = local_hit // chunk_size * chunk_size
+            if load_start > flow.lookup.lock_start:
+                self.lmcache_connector.free_lookup_locks(
+                    req.rid, start=flow.lookup.lock_start, end=load_start
+                )
             # Submit asynchronously while admission can still fall back to prefill.
             flow.load = self.lmcache_connector.submit_load(
                 flow.lookup,
@@ -889,71 +906,53 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         flow.load_req = None
         flow.prefix_published = True
 
-    def _submit_store(self, req: Req, token_ids: list[int]) -> None:
+    def _submit_store(self, req: Req, up_to: int) -> None:
         key = RadixKey.from_req(
             req,
-            token_ids,
+            req.full_untruncated_fill_ids,
             is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
-        aligned_len = (
-            len(key)
-            // self.lmcache_connector.chunk_size
-            * self.lmcache_connector.chunk_size
+            limit=up_to,
         )
+        page_size = self.page_size
+        chunk_size = self.lmcache_connector.chunk_size
+        page_len = len(key) // page_size * page_size
+        aligned_len = page_len // chunk_size * chunk_size
+        if aligned_len == 0:
+            return
+        # Slice once at the aligned boundary so matching uses a key without a limit.
         key = key[:aligned_len]
-        if len(key) == 0:
-            return
         matched = super().match_prefix(MatchPrefixParams(key=key))
-        # Store the currently resident SWA prefix; later callbacks may extend it.
-        resident_len = torch.tensor(
-            [min(matched.device_prefix_len, len(key))],
-            dtype=torch.int64,
-            device="cpu",
-        )
+        # A single MIN gives both the shortest and longest device match.
+        local_len = matched.device_prefix_len
+        bounds = torch.tensor([local_len, -local_len], dtype=torch.int64, device="cpu")
         self.lmcache_connector.parallel_all_reduce(
-            resident_len, torch.distributed.ReduceOp.MIN
+            bounds, torch.distributed.ReduceOp.MIN
         )
-        resident_len = (
-            int(resident_len.item())
-            // self.lmcache_connector.chunk_size
-            * self.lmcache_connector.chunk_size
-        )
-        store_start = self.lmcache_connector.get_store_start(req.rid, len(key))
+        min_len, neg_max_len = bounds.tolist()
+        resident_len = min_len // chunk_size * chunk_size
+        if not self._pending_stores:
+            # An idle poll also propagates heartbeat recovery. Do that before
+            # using the store cursor, not on every decode step.
+            self.lmcache_connector.ready_prefix_counts()
+        store_start = self.lmcache_connector.get_store_start(req.rid, aligned_len)
         if resident_len <= store_start:
-            logger.debug(
-                "LMCache store skipped for %s: no new resident chunk "
-                "after token %d (%d/%d tokens)",
-                req.rid,
-                store_start,
-                resident_len,
-                len(key),
-            )
             return
-        if resident_len < len(key):
-            logger.debug(
-                "LMCache store for %s is limited to the common resident prefix: "
-                "%d/%d tokens",
-                req.rid,
-                resident_len,
-                len(key),
-            )
+        if resident_len != -neg_max_len:
+            # A rank that matched farther may lack a checkpoint at this boundary.
             key = key[:resident_len]
-            # Re-match so the lock and Mamba state use the shortened boundary.
             matched = super().match_prefix(MatchPrefixParams(key=key))
-        store_indices = self.path_device_indices(matched.last_device_node)[
-            store_start : len(key)
-        ]
-        if len(store_indices) != len(key) - store_start:
-            logger.debug(
-                "LMCache store skipped for %s: store indices length: %d, "
-                "store start: %d, key length: %d",
-                req.rid,
-                len(store_indices),
-                store_start,
-                len(key),
+            ready = torch.tensor(
+                [int(matched.device_prefix_len == resident_len)], device="cpu"
             )
-            return
-        lock_params = self.inc_lock_ref(matched.last_device_node).to_dec_params()
+            self.lmcache_connector.parallel_all_reduce(
+                ready, torch.distributed.ReduceOp.MIN
+            )
+            if not ready.item():
+                return
+
+        store_indices = self.path_device_indices(matched.last_device_node)[
+            store_start:resident_len
+        ]
         mamba_value = (
             self.tree_core.get_component_device_value(
                 matched.best_match_node, ComponentType.MAMBA
@@ -961,26 +960,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if self._mamba_component is not None
             else None
         )
-        mamba_is_resident = torch.tensor(
-            [int(self._mamba_component is None or mamba_value is not None)],
-            dtype=torch.int32,
-            device="cpu",
-        )
-        self.lmcache_connector.parallel_all_reduce(
-            mamba_is_resident, torch.distributed.ReduceOp.MIN
-        )
-        if not mamba_is_resident.item():
-            self.dec_lock_ref(matched.last_device_node, lock_params)
-            logger.debug(
-                "LMCache store skipped for %s: no Mamba checkpoint at token %d",
-                req.rid,
-                len(key),
-            )
-            return
+        lock_params = self.inc_lock_ref(matched.last_device_node).to_dec_params()
         try:
             operation = self.lmcache_connector.submit_store(
                 req.rid,
-                key.raw_token_ids()[: len(key)],
+                pack_token_prefix(key.token_ids, end=resident_len),
                 self.lmcache_connector.device_indices_by_group(
                     store_indices,
                     mamba_value=mamba_value,

@@ -1222,6 +1222,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             "lmcache.integration.sglang.unified_lmcache_mp_connector"
         )
         fake_conn.UnifiedLMCacheMPConnector = object
+        fake_conn.pack_token_prefix = Mock()
         fake_modules = {
             "lmcache": types.ModuleType("lmcache"),
             "lmcache.integration": types.ModuleType("lmcache.integration"),
@@ -1238,11 +1239,12 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             )
 
             lm_cache = LMCacheUnifiedRadixCache.__new__(LMCacheUnifiedRadixCache)
+            lm_cache._mamba_component = None
             lm_cache._publish_external_loaded_prefix = lambda _r, token_ids_len: (
                 lm_seen.append(token_ids_len)
             )
             lm_cache._retire_loaded_flow = lambda _rid: None
-            lm_cache._submit_store = lambda _r, toks: lm_seen.append(len(toks))
+            lm_cache._submit_store = lambda _r, up_to: lm_seen.append(up_to)
             lm_cache._request_session_finish = lambda _rid: None
             with patch.object(
                 UnifiedRadixCache,
