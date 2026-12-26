@@ -148,6 +148,26 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
                 self.assertTrue(torch.equal(capture.weights, weights[rows]))
                 self.assertIsNone(capture.token_ids)
 
+    @torch.random.fork_rng(devices=[])
+    def test_simple_case_exports_mask_weights(self):
+        """A mask request with no top-k/top-p/min-p truncation must still export
+        the softmax weights; the Ascend backend requires capture weights on every
+        mask request, including the untruncated simple sampling path."""
+        logits = torch.tensor([[2.0, 1.0, 0.0]])
+        info = SimpleNamespace(
+            temperatures=torch.ones(1),
+            sampling_mask_batch_indices=torch.tensor([0]),
+            sampling_seeds=None,
+        )
+        token, _, capture = self.sampler._forward_ascend_backend(
+            logits.clone(), info, True, False, torch.zeros(1, dtype=torch.int64)
+        )
+        self.assertEqual(tuple(capture.weights.shape), (1, 3))
+        self.assertTrue(
+            torch.allclose(capture.weights, torch.softmax(logits, dim=-1))
+        )
+        self.assertIn(token.item(), (0, 1, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
