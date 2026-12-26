@@ -91,6 +91,29 @@ class Hf3fsMetadataInterface(ABC):
         """
         pass
 
+    def get_page_indices_with_generations(
+        self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
+    ) -> List[Optional[Tuple[int, Optional[int]]]]:
+        """
+        Get (page index, generation) pairs for the specified keys.
+
+        The generation identifies one incarnation of a key: it must change
+        every time the key is (re-)confirmed after being evicted, deleted, or
+        overwritten, so a reader can detect that the page it read changed
+        owner between lookup and read by comparing the pair before and after
+        the read. ``None`` is returned for keys that are not present.
+
+        The default implementation falls back to :meth:`get_page_indices`
+        with an unknown (``None``) generation, which still detects eviction
+        and reuse by a different key, but not the same key being re-created
+        on the same page. Metadata clients should override this to return
+        real generations.
+        """
+        return [
+            (page_index, None) if page_index is not None else None
+            for page_index in self.get_page_indices(rank, keys, namespace=namespace)
+        ]
+
     @abstractmethod
     def delete_keys(
         self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
@@ -380,17 +403,64 @@ class HiCacheHF3FS(HiCacheStorage):
             tp_size=storage_config.tp_size,
         )
 
+    def _revalidate_page_ownership(
+        self,
+        keys: List[str],
+        page_refs: List[Optional[Tuple[int, Optional[int]]]],
+        namespace: PoolName = PoolName.KV,
+    ) -> List[bool]:
+        """Check that each key still maps to the page (and generation) read.
+
+        A page is not pinned between the metadata lookup and the file read,
+        so it may be evicted and reused by another key in between; the read
+        then returns that key's bytes. Comparing the (page index, generation)
+        pair from before the read with a fresh lookup detects this: eviction
+        removes the key, reuse by another key leaves it absent, and the same
+        key being re-created gets a new generation. Any mismatch must be
+        reported as a miss rather than a hit with wrong data. Eviction after
+        the read completed also reports a miss, which is safe (a false miss
+        only costs a recompute).
+        """
+        if all(page_ref is None for page_ref in page_refs):
+            return [False] * len(keys)
+        try:
+            current_refs = self.metadata_client.get_page_indices_with_generations(
+                self.rank, keys, namespace=namespace
+            )
+        except Exception:
+            logger.exception(
+                f"[Rank {self.rank}] HiCacheHF3FS get: ownership revalidation "
+                "failed; reporting misses instead of unverified hits."
+            )
+            return [False] * len(keys)
+        if len(current_refs) != len(keys):
+            logger.error(
+                f"[Rank {self.rank}] HiCacheHF3FS get: revalidation length "
+                f"{len(current_refs)} mismatch keys length {len(keys)}; "
+                "reporting misses instead of unverified hits."
+            )
+            return [False] * len(keys)
+        return [
+            page_ref is not None and current_ref == page_ref
+            for page_ref, current_ref in zip(page_refs, current_refs)
+        ]
+
     def _batch_get(
         self,
         keys: List[str],
         values: List[torch.Tensor],
     ) -> List[bool]:
-        page_indices = self.metadata_client.get_page_indices(self.rank, keys)
-        if len(page_indices) != len(keys):
+        page_refs = self.metadata_client.get_page_indices_with_generations(
+            self.rank, keys
+        )
+        if len(page_refs) != len(keys):
             logger.error(
-                f"[Rank {self.rank}] HiCacheHF3FS get: page_indices length {len(page_indices)} mismatch keys length {len(keys)}."
+                f"[Rank {self.rank}] HiCacheHF3FS get: page_indices length {len(page_refs)} mismatch keys length {len(keys)}."
             )
             return [False] * len(keys)
+        page_indices = [
+            page_ref[0] if page_ref is not None else None for page_ref in page_refs
+        ]
         batch_indices, file_offsets = [], []
         for i, page_index in enumerate(page_indices):
             if page_index is not None:
@@ -422,13 +492,23 @@ class HiCacheHF3FS(HiCacheStorage):
                 ionum / (end_time - start_time) * self.gb_per_page
             )
 
+        # The pages were not pinned during the read; only report a hit if
+        # the key still owns the page that was read (see
+        # _revalidate_page_ownership).
+        still_owned = self._revalidate_page_ownership(keys, page_refs)
+
         results = [False] * len(keys)
         for batch_index, read_result in zip(batch_indices, read_results):
-            if read_result == self.bytes_per_page:
+            if read_result == self.bytes_per_page and still_owned[batch_index]:
                 results[batch_index] = True
-            else:
+            elif read_result != self.bytes_per_page:
                 logger.error(
                     f"[Rank {self.rank}] HiCacheHF3FS get {keys[batch_index]} failed"
+                )
+            else:
+                logger.warning(
+                    f"[Rank {self.rank}] HiCacheHF3FS get {keys[batch_index]}: "
+                    "page changed owner during read; reporting a miss."
                 )
 
         return results
@@ -737,9 +817,18 @@ class HiCacheHF3FS(HiCacheStorage):
         page_num = len(keys)
 
         component_keys = [self._pool_component_key(key, pool_name) for key in keys]
-        page_indices = self.metadata_client.get_page_indices(
+        page_refs = self.metadata_client.get_page_indices_with_generations(
             self.rank, component_keys, namespace=ctx.namespace
         )
+        if len(page_refs) != page_num:
+            logger.error(
+                f"[Rank {self.rank}][Pool {pool_name.upper()}] HiCacheHF3FS get: "
+                f"page_indices length {len(page_refs)} mismatch keys length {page_num}."
+            )
+            return [False] * page_num
+        page_indices = [
+            page_ref[0] if page_ref is not None else None for page_ref in page_refs
+        ]
 
         batch_indices, file_offsets, values = [], [], []
         for i, page_index in enumerate(page_indices):
@@ -770,17 +859,29 @@ class HiCacheHF3FS(HiCacheStorage):
                 ionum / (end_time - start_time) * ctx.gb_per_page
             )
 
+        # Only copy into the host pool if the key still owns the page that
+        # was read; it may have been evicted and reused during the read.
+        still_owned = self._revalidate_page_ownership(
+            component_keys, page_refs, namespace=ctx.namespace
+        )
+
         results = [False] * page_num
         for idx, (batch_idx, read_result) in enumerate(
             zip(batch_indices, read_results)
         ):
-            if read_result == ctx.bytes_per_page:
+            if read_result == ctx.bytes_per_page and still_owned[batch_idx]:
                 host_idx = host_indices[batch_idx * page_size].item()
                 host_pool.set_from_flat_data_page(host_idx, values[idx])
                 results[batch_idx] = True
-            else:
+            elif read_result != ctx.bytes_per_page:
                 logger.error(
                     f"[Rank {self.rank}][Pool {pool_name.upper()}] HiCacheHF3FS get {keys[batch_idx]} failed"
+                )
+            else:
+                logger.warning(
+                    f"[Rank {self.rank}][Pool {pool_name.upper()}] HiCacheHF3FS "
+                    f"get {keys[batch_idx]}: page changed owner during read; "
+                    "reporting a miss."
                 )
 
         return results
