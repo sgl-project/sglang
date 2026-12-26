@@ -286,6 +286,7 @@ class TestMooncakePrefetch(CustomTestCase):
             page_size=2,
             rows_are_pages=False,
         )
+        pool.init_prefetch_buffer_meta()
         linker.pools = {PoolName.KV: pool}
         linker.pool_group = DevicePoolGroup([pool], 2, page_size=2)
         # Keep real pointer packing and byte-count validation; fake only transport.
@@ -295,10 +296,13 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.storage.unified_suffixes = None
         linker.storage.mla_suffix = "cp0_pp0"
         linker.storage.store = SimpleNamespace(batch_get_into_multi_buffers=read)
+        linker.load_io_executor = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(linker.load_io_executor.shutdown)
         linker.load_thread = threading.Thread(target=linker.load_thread_func)
         linker.load_thread.start()
 
         def stop():
+            linker.load_queue.join()
             linker.load_queue.put(None)
             linker.load_thread.join(5)
             assert not linker.load_thread.is_alive()
@@ -314,6 +318,41 @@ class TestMooncakePrefetch(CustomTestCase):
         with patch.object(linker, "record_transfer_ready", return_value=ready):
             return linker.prefetch([transfer])
 
+    def test_prefetch_reuses_page_addresses_in_request_order(self):
+        linker, _ = self._linker(None)
+        for rows_are_pages in (False, True):
+            pool = DevicePoolEntry(
+                name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=[[torch.zeros(9, 2)], [torch.zeros(9, 3)]],
+                layer_mapping={0: 0},
+                page_size=2,
+                rows_are_pages=rows_are_pages,
+            )
+            pool.init_prefetch_buffer_meta()
+            assert len(pool.prefetch_ptrs) == (9 if rows_are_pages else 4)
+            page_two = pool.prefetch_ptrs[2]
+            linker.pools[PoolName.KV] = pool
+            transfer = PoolTransfer(
+                name=PoolName.KV,
+                keys=["a", "b", "a"],
+                host_indices=torch.tensor([4, 5, 0, 1, 4, 5]),
+            )
+            keys, ptrs, sizes = linker._prepare_pool_get(transfer)
+            assert (ptrs, sizes) == linker.storage._build_pool_buffer_meta(
+                pool, transfer.host_indices, keys, 1, None
+            )
+            assert ptrs[0] is ptrs[2] is page_two
+            transfer.host_indices = torch.tensor([0, 1, 4, 5, 0, 1])
+            _, reordered, _ = linker._prepare_pool_get(transfer)
+            assert reordered[0] is ptrs[1]
+            assert reordered[1] is ptrs[0]
+            with pytest.raises(ValueError):
+                pool.get_prefetch_buffer_meta(torch.tensor([1, 2]), 1)
+            with pytest.raises(ValueError):
+                pool.get_prefetch_buffer_meta(torch.tensor([0, 1]), 2)
+
     def test_all_layers_and_queued_cancellation_quiesce_before_reset(self):
         """Neither publication nor reset may overtake the final device write."""
         ready, waiting, last_layer, release = (threading.Event() for _ in range(4))
@@ -323,7 +362,7 @@ class TestMooncakePrefetch(CustomTestCase):
             assert ready.wait(5)
 
         def read(keys, pointers, sizes):
-            assert threading.current_thread() is linker.load_thread
+            assert threading.current_thread() is not linker.load_thread
             for layer, (pointer, size) in enumerate(zip(pointers[0], sizes[0])):
                 if layer == 1:
                     last_layer.set()
@@ -338,14 +377,14 @@ class TestMooncakePrefetch(CustomTestCase):
         assert waiting.wait(5)
         assert not future.done()
         assert not any(torch.any(buffer) for buffer in buffers)
+        canceled = self._prefetch(linker, indices=(2, 3))
+        later = self._prefetch(linker, indices=(6, 7))
+        assert canceled.cancel() and not future.cancel()
         ready.set()
         assert last_layer.wait(5)
         assert not future.done()
         assert buffers[0][4:6].tolist() == [[1, 1], [1, 1]]
         assert not torch.any(buffers[1])
-        canceled = self._prefetch(linker, indices=(2, 3))
-        later = self._prefetch(linker, indices=(6, 7))
-        assert canceled.cancel() and not future.cancel()
         joining = threading.Event()
         join = linker.load_queue.join
 
@@ -366,6 +405,9 @@ class TestMooncakePrefetch(CustomTestCase):
             reset.result(timeout=5)
         assert future.result(timeout=5) and later.result(timeout=5)
         assert canceled.cancelled()
+        assert linker.total_prefetch_reqs == 2
+        assert linker.total_prefetch_tokens == 4
+        assert linker.total_prefetch_busy_us > 0
         assert linker.layer_done_counter.producer_index == -1
         for layer, buffer in enumerate(buffers):
             assert buffer[4:].tolist() == [[layer + 1] * 2] * 4
@@ -383,6 +425,9 @@ class TestMooncakePrefetch(CustomTestCase):
 
                 linker, buffers = self._linker(read)
                 assert not self._prefetch(linker).result(timeout=5)
+                assert linker.total_prefetch_reqs == 0
+                assert linker.total_prefetch_tokens == 0
+                assert linker.total_prefetch_busy_us == 0
                 assert torch.any(buffers[0])
                 assert not torch.any(buffers[1])
 

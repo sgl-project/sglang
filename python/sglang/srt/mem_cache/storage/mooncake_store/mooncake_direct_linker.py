@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from functools import partial
 from queue import Empty, Queue
 
 import numpy as np
@@ -223,6 +224,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 staging_mb << 20, dtype=torch.uint8, device=self.device
             )
             self.load_stream = device_module.Stream(device=self.device)
+        elif self.load_mode == "prefetch":
+            for pool in self.pools.values():
+                pool.init_prefetch_buffer_meta()
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
         # A page-interleaved page has one owner rank, and a load may place it
@@ -582,22 +586,56 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.storage.store.batch_get_session_end(keys)
             return True
         for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
-                list(transfer.keys), transfer
-            )
-            keys = self.storage._tag_keys(keys)
-            ptrs, sizes = self.storage._build_pool_buffer_meta(
-                self.pools[transfer.name],
-                transfer.host_indices,
-                keys,
-                multiplier,
-                None,
-            )
-            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
+            if not self._read_kv_into_buffers(*self._prepare_pool_get(transfer)):
                 return False
         return True
+
+    def _prepare_pool_get(self, transfer: PoolTransfer):
+        keys, multiplier = self.storage._get_hybrid_page_component_keys(
+            list(transfer.keys), transfer
+        )
+        keys = self.storage._tag_keys(keys)
+        pool = self.pools[transfer.name]
+        if pool.prefetch_ptrs is not None and multiplier == 1:
+            ptrs, sizes = pool.get_prefetch_buffer_meta(
+                transfer.host_indices, len(keys)
+            )
+        else:
+            ptrs, sizes = self.storage._build_pool_buffer_meta(
+                pool, transfer.host_indices, keys, multiplier, None
+            )
+        return keys, ptrs, sizes
+
+    _last_prefetch_end = 0.0
+
+    def _finish_prefetch(self, completion, kv_tokens, start, success):
+        if success and kv_tokens > 0:
+            end = time.perf_counter()
+            # Preparing this request can overlap the previous final GET.
+            busy = end - max(start, self._last_prefetch_end)
+            self._last_prefetch_end = end
+            self.total_prefetch_tokens += kv_tokens
+            self.total_prefetch_busy_us += max(1, int(busy * 1e6))
+            self.total_prefetch_reqs += 1
+        completion.set_result(success)
+
+    def _read_kv_into_buffers(self, keys, ptrs, sizes, finish=None) -> bool:
+        try:
+            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+            success = list(received) == [
+                sum(size) if isinstance(size, list) else size for size in sizes
+            ]
+        except BaseException:
+            if finish is None:
+                raise
+            logger.exception("Mooncake final prefetch GET failed")
+            success = False
+        if finish is not None:
+            try:
+                finish(success)
+            finally:
+                self.load_queue.task_done()
+        return success
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -678,42 +716,65 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready,
             )
 
+    def _pipeline_prefetch_gets(
+        self, transfers: list[PoolTransfer], finish, previous_read
+    ) -> Future | None:
+        """Return the final GET, or None if an earlier component was short."""
+        current_args = self._prepare_pool_get(transfers[0])
+        if previous_read is not None:
+            wait([previous_read])
+
+        for next_component in transfers[1:]:
+            current_get = self.load_io_executor.submit(
+                self._read_kv_into_buffers, *current_args
+            )
+            try:
+                next_args = self._prepare_pool_get(next_component)
+            finally:
+                # Finish the write before the caller can release these pages.
+                fully_read = current_get.result()
+            if not fully_read:
+                finish(False)
+                return None
+            current_args = next_args
+
+        return self.load_io_executor.submit(
+            self._read_kv_into_buffers, *current_args, finish=finish
+        )
+
     def load_thread_func(self) -> None:
+        is_prefetch = self.load_mode == "prefetch"
+        last_read = None
         while True:
             task = self.load_queue.get()
-            try:
-                if task is None:
-                    return
-                completion, pending, ready = task[:3]
-                prefetch = isinstance(completion, Future)
-                if prefetch and not completion.set_running_or_notify_cancel():
-                    continue
-                try:
-                    if prefetch:
-                        ready.synchronize()
-                        t0 = time.perf_counter()
-                        ok = self.load_all_layers(pending)
-                        kv_tokens = task[3]
-                        if ok and kv_tokens > 0:
-                            self.total_prefetch_tokens += kv_tokens
-                            self.total_prefetch_busy_us += max(
-                                1, int((time.perf_counter() - t0) * 1e6)
-                            )
-                            self.total_prefetch_reqs += 1
-                        completion.set_result(ok)
-                    else:
-                        self.load_layer_wise(completion, list(pending.values()), ready)
-                except BaseException as error:
-                    if prefetch:
-                        completion.set_result(False)
-                    else:
-                        self.layer_done_counter.fail(completion, error)
-                    logger.exception(
-                        "Mooncake %s load batch failed",
-                        "prefetch" if prefetch else "layer-wise",
-                    )
-            finally:
+            if task is None:
                 self.load_queue.task_done()
+                return
+
+            completion, transfers, ready = task[:3]
+            try:
+                if not is_prefetch:
+                    self.load_layer_wise(completion, list(transfers.values()), ready)
+                elif completion.set_running_or_notify_cancel():
+                    ready.synchronize()
+                    finish = partial(
+                        self._finish_prefetch, completion, task[3], time.perf_counter()
+                    )
+                    if self.staging is not None:
+                        finish(self.load_all_layers(transfers))
+                    else:
+                        last_read = self._pipeline_prefetch_gets(
+                            transfers, finish, last_read
+                        )
+                        if last_read is not None:
+                            continue  # The final GET calls task_done().
+            except BaseException as error:
+                if is_prefetch:
+                    completion.set_result(False)
+                else:
+                    self.layer_done_counter.fail(completion, error)
+                logger.exception("Mooncake load batch failed")
+            self.load_queue.task_done()
 
     def lookup_thread_func(self) -> None:
         while True:
