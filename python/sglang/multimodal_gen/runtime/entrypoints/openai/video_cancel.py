@@ -1,9 +1,18 @@
-"""Publishes the ids of deleted video jobs to the replica drivers, see managers/request_cancel.py."""
+"""Publishes the ids of deleted video jobs and abandoned image requests to the
+replica drivers, see managers/request_cancel.py."""
 
+import asyncio
 import os
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 
 import zmq
+from fastapi import Request
+
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 
 class CancelDeliveryError(RuntimeError):
@@ -66,3 +75,25 @@ def stop_cancel_publisher() -> None:
 def publish_cancel(request_id: str) -> None:
     if _publisher is not None:
         _publisher.publish(request_id)
+
+
+@asynccontextmanager
+async def cancel_on_disconnect(request: Request, batch: Req) -> AsyncIterator[None]:
+    """Cancel ``batch`` if the client of ``request`` disconnects."""
+    batch.cancellable = True
+    # required to cancel a request that is merged into a dynamic batch
+    batch.report_progress = True
+
+    async def watch() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        try:
+            publish_cancel(batch.request_id)
+        except CancelDeliveryError as e:
+            logger.warning("Could not cancel request %s: %s", batch.request_id, e)
+
+    watcher = asyncio.create_task(watch())
+    try:
+        yield
+    finally:
+        watcher.cancel()

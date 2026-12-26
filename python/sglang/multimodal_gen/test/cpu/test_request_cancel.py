@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import subprocess
@@ -15,7 +16,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import zmq
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from PIL import Image
 from tqdm.auto import tqdm
 
 import sglang.multimodal_gen.runtime.managers.gpu_worker as gpu_worker_module
@@ -23,6 +25,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints import http_server
+from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api, video_cancel
 from sglang.multimodal_gen.runtime.entrypoints.openai.stores import AsyncDictStore
@@ -1146,3 +1149,88 @@ def test_lifespan_starts_and_stops_the_cancel_publisher(monkeypatch):
         stopped.assert_called_once()
 
     asyncio.run(run_test())
+
+
+def _image_request(route):
+    if route == "generations":
+        return b"application/json", b'{"prompt": "p", "response_format": "b64_json"}'
+    png = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(png, format="PNG")
+    body = (
+        b'--b\r\nContent-Disposition: form-data; name="prompt"\r\n\r\np\r\n'
+        b'--b\r\nContent-Disposition: form-data; name="image"; filename="i.png"\r\n'
+        b"Content-Type: image/png\r\n\r\n" + png.getvalue() + b"\r\n--b--\r\n"
+    )
+    return b"multipart/form-data; boundary=b", body
+
+
+@pytest.mark.parametrize("route", ["generations", "edits"])
+def test_image_generation_stops_when_the_client_disconnects(monkeypatch, route):
+    endpoint = _cancel_endpoint()
+    context = zmq.Context()
+    publisher = video_cancel.CancelPublisher(endpoint)
+    listener = CancelListener(context, endpoint)
+    _deliver_cancel(publisher.publish, listener, "warmup")
+    monkeypatch.setattr(video_cancel, "_publisher", publisher)
+    monkeypatch.setattr(
+        image_api,
+        "get_global_server_args",
+        lambda: SimpleNamespace(input_save_path=None, output_path=None),
+    )
+    monkeypatch.setattr(
+        image_api, "resolve_sampling_params_cls", lambda _: SamplingParams
+    )
+    monkeypatch.setattr(
+        image_api,
+        "build_sampling_params",
+        lambda request_id, **_: SamplingParams(prompt="p", request_id=request_id),
+    )
+    monkeypatch.setattr(
+        image_api,
+        "prepare_request",
+        lambda sampling_params, **_: Req(sampling_params=sampling_params),
+    )
+    stopped = []
+
+    async def run():
+        generating = asyncio.Event()
+
+        async def forward(batch):
+            generating.set()
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                (req,) = batch
+                if req.cancellable and listener.is_cancelled(req.client_request_ids()):
+                    stopped.append(req.report_progress)
+                    return OutputBatch(error="cancelled", cancelled=True)
+            return OutputBatch(error="ran to the end")
+
+        monkeypatch.setattr(
+            image_api, "async_scheduler_client", SimpleNamespace(forward=forward)
+        )
+        content_type, body = _image_request(route)
+        messages = [{"type": "http.request", "body": body}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            await generating.wait()
+            return {"type": "http.disconnect"}
+
+        app = FastAPI()
+        app.include_router(image_api.router)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": f"/v1/images/{route}",
+            "query_string": b"",
+            "headers": [(b"content-type", content_type)],
+        }
+        await app(scope, receive, AsyncMock())
+
+    try:
+        asyncio.run(run())
+    finally:
+        context.destroy(linger=0)
+        publisher.close()
+    assert stopped == [True]
