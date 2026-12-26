@@ -513,6 +513,7 @@ async def benchmark(
         "tag": args.tag,
         "backend": args.backend,
         "dataset_name": args.dataset_name,
+        "seed": args.seed,
         "request_rate": "trace" if args.use_trace_timestamps else args.request_rate,
         "max_concurrency": args.max_concurrency,
         **dataset_specific_args(args),
