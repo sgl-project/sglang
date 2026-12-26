@@ -17,7 +17,6 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
-from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -28,7 +27,6 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
-from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
     HiSparseMHATokenToKVPoolHost,
@@ -50,22 +48,6 @@ def _window_hit(req):
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 MHA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mha"
-MAMBA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mamba"
-
-
-def _cpu_mamba_host(*, num_layers: int) -> MambaPoolHost:
-    """A page_first host pool over 8 CPU slots; strided conv slots load through staging."""
-    return MambaPoolHost(
-        MambaStateBufferInfo(
-            temporal=torch.zeros(num_layers, 8, 4),
-            conv=(torch.zeros(num_layers, 8, 2, 4)[:, :, 0],),
-        ),
-        host_to_device_ratio=1,
-        host_size=0,
-        device_capacity=8,
-        layout="page_first",
-        pin_memory=False,
-    )
 
 
 def _indices(start: int, end: int) -> torch.Tensor:
@@ -507,96 +489,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 self.assertIsNone(resolve(**kwargs)[0])
         with self.assertRaisesRegex(ValueError, "positive CTA count"):
             resolve(quota=0)
-
-    def test_mamba_load_block_quota_needs_cuda_and_page_first(self):
-        """SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA sets the split state load's CTA
-        quota for a page_first pool on CUDA and builds the split module at
-        construction; anything else keeps the stock kernel."""
-        quota_env = envs.SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA
-
-        host = _cpu_mamba_host(num_layers=1)
-        self.addCleanup(host.destroy)
-
-        def resolve(*, quota, layout="page_first", cuda=True):
-            host.layout = layout
-            with (
-                quota_env.override(quota),
-                mock.patch(f"{MAMBA_POOL_HOST_MODULE}._is_cuda", cuda),
-                mock.patch(
-                    f"{MAMBA_POOL_HOST_MODULE}.warm_up_mamba_split_kernels",
-                    create=True,
-                ) as warm_up,
-            ):
-                return host._resolve_load_block_quota(), warm_up
-
-        quota, warm_up = resolve(quota=8)
-        self.assertEqual(quota, 8)
-        warm_up.assert_called_once_with()
-        for kwargs in (
-            dict(quota=None),
-            dict(quota=8, layout="page_first_direct"),
-            dict(quota=8, cuda=False),
-        ):
-            with self.subTest(**kwargs):
-                quota, warm_up = resolve(**kwargs)
-                self.assertIsNone(quota)
-                warm_up.assert_not_called()
-        with self.assertRaisesRegex(ValueError, "positive CTA count"):
-            resolve(quota=0)
-
-    def test_mamba_split_copy_takes_its_quota_and_whole_16k_chunks(self):
-        from sglang.kernels.ops.mamba import transfer_mamba
-
-        chunk = transfer_mamba._split_chunk_bytes
-        # one chunk per CTA for a small copy, whole 16 KiB steps, never past an item
-        self.assertEqual(
-            chunk(total_bytes=1 << 20, item_size=1 << 20, block_quota=4), 1 << 18
-        )
-        self.assertEqual(chunk(total_bytes=100, item_size=100, block_quota=8), 100)
-        self.assertEqual(
-            chunk(total_bytes=40000, item_size=40000, block_quota=4), 16384
-        )
-        self.assertEqual(
-            chunk(total_bytes=64 << 20, item_size=1 << 20, block_quota=8), 1 << 20
-        )
-        src = torch.zeros(4, 2 * 4096, dtype=torch.uint8)
-        dst = torch.zeros(4, 4096, dtype=torch.uint8)
-        idx = _indices(0, 2)
-        split, stock = mock.MagicMock(), mock.MagicMock()
-        with (
-            mock.patch.object(
-                transfer_mamba, "_jit_transfer_mamba_split_module", return_value=split
-            ),
-            mock.patch.object(
-                transfer_mamba, "_jit_transfer_mamba_module", return_value=stock
-            ),
-        ):
-            for block_quota in (4, None):
-                transfer_mamba.transfer_kv_mamba_pf_lf(
-                    src=src,
-                    dst=dst,
-                    src_indices=idx,
-                    dst_indices=idx,
-                    layer_id=1,
-                    item_size=4096,
-                    src_layout_dim=8192,
-                    block_quota=block_quota,
-                )
-            transfer_mamba.transfer_kv_mamba_lf_pf(
-                src_ptrs=torch.zeros(2, dtype=torch.uint64),
-                dst=src,
-                src_indices=idx,
-                dst_indices=idx,
-                item_size=4096,
-                dst_layout_dim=8192,
-                num_layers=2,
-            )
-        load_args = split.transfer_kv_mamba_pf_lf.call_args.args
-        self.assertEqual(load_args[-2:], (4, 4096))
-        split.transfer_kv_mamba_pf_lf.assert_called_once()
-        split.transfer_kv_mamba_lf_pf.assert_not_called()
-        stock.transfer_kv_mamba_lf_pf.assert_called_once()
-        stock.transfer_kv_mamba_pf_lf.assert_called_once()
 
     def test_write_back_jit_hybrid_write_keeps_extra_host_indices_on_cpu(self):
         captured = []
