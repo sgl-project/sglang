@@ -17,6 +17,7 @@ from sglang.kernels.jit.utils.hipcc import (
     check_hip,
     hip_lib,
 )
+from sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942.prebuilt import try_prebuilt
 from sglang.srt.environ import envs
 
 _SRC = os.path.join(os.path.dirname(__file__), "smallm_fp8_blockscale_gemm.hip")
@@ -61,7 +62,7 @@ def _disable(reason):
     logger.warning("smallm_fp8_bs disabled: %s", reason)
 
 
-def try_smallm_fp8_bs_linear(x, WQ, w_scale):
+def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
     """Run the fused kernel, or return None for fallback.
 
     Covers gfx942 only, the (N, K) of SHAPES up to their max M rows: a bf16 ``x``, an
@@ -69,11 +70,15 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     block scales of ceil(N / 128) rows. The output has the bits of
     ``aiter_per1x128_quant`` + ``gemm_a8w8_blockscale_bpreshuffle``, NaN and Inf in
     ``x`` included; a signaling NaN is skipped in the amax as AITER d02f9d058 and
-    later do (older AITER restarts the amax there). Rejects every other shape, dtype
+    later do (older AITER restarts the amax there). Rejects every other dtype
     and scale layout, a strided or unaligned operand, and torch.compile tracing.
+    Other shapes, and an ``x`` quantized with its ``x_scale``, go to ``try_prebuilt``,
+    which promises these bits for finite ``x`` only.
     """
     global _mod
     (M, K), N = x.shape, WQ.shape[0]
+    if x_scale is not None or (N, K) not in SHAPES:
+        return try_prebuilt(x, WQ, w_scale, x_scale)
     cfg = _config(M, N, K)
     if not (
         _mod is not False

@@ -2354,19 +2354,15 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
-    # decode-sized M on gfx942: the same fusion as the gfx950 block above,
+    # decode-sized M on gfx942: the gfx950 block above, for a quantized input too,
     # with the bits of the quant + CK bpreshuffle GEMM below,
     # so it stands in only where that pair would run
-    if (
-        _use_aiter_gfx942
-        and bpreshuffled
-        and not use_triton
-        and input_scale is None
-        and bias is None
-    ):
+    if _use_aiter_gfx942 and bpreshuffled and not use_triton and bias is None:
         from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx942 as smallm
 
-        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        out = smallm.try_smallm_fp8_bs_linear(
+            input_2d, weight, weight_scale, input_scale
+        )
         if out is not None:
             return out.view(*output_shape)
 
