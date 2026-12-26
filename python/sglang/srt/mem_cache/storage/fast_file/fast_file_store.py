@@ -485,7 +485,6 @@ class HiCacheFastFile(HiCacheFile):
         value_bytes = sum(len(buffer) for buffer in buffers)
         tmp_path = f"{tensor_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
         reserved = False
-        fd = -1
         try:
             if not self._evictor.reserve(suffixed, value_bytes, key=key):
                 return False, 0
@@ -494,8 +493,9 @@ class HiCacheFastFile(HiCacheFile):
             try:
                 self._writev_exact(fd, buffers)
             finally:
+                # close() releases fd even when it raises (e.g. EDQUOT from an
+                # NFS writeback), so this is the only place that may close it.
                 os.close(fd)
-                fd = -1
             os.replace(tmp_path, tensor_path)
             # Publish the metadata before commit: once committed, background
             # eviction may remove both the page and its metadata entry.
@@ -507,8 +507,6 @@ class HiCacheFastFile(HiCacheFile):
             logger.error("Failed to save tensor %s: %s", key, exc)
             if reserved:
                 self._evictor.abort(suffixed)
-            if fd != -1:
-                os.close(fd)
             try:
                 os.remove(tmp_path)
             except OSError:
