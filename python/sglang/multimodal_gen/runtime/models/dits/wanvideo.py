@@ -92,10 +92,11 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.utils import is_device_stream_capturing
+from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_cpu = current_platform.is_cpu()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -107,6 +108,10 @@ if _is_cuda:
     )
 
 _ZERO_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+if _is_cpu:
+    _ZERO_SCALARS[(torch.device("cpu"), torch.bfloat16)] = torch.zeros(
+        (1,), device="cpu", dtype=torch.bfloat16
+    )
 
 
 def _get_zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -730,6 +735,8 @@ class WanTransformerBlock(nn.Module):
     ) -> str | None:
         if not all(
             type(layer) is ColumnParallelLinear
+            and isinstance(layer.quant_method, UnquantizedLinearMethod)
+            and not (_is_cpu and use_intel_amx_backend(layer))
             and layer.bias is not None
             and not layer.skip_bias_add
             and not layer.gather_output
@@ -847,6 +854,7 @@ class WanTransformerBlock(nn.Module):
             not self.qkv_fusable
             or self._qkv_fusion_kind != "unquantized"
             or torch.compiler.is_compiling()
+            or (_is_cpu and any(use_intel_amx_backend(layer) for layer in layers))
             or not all(type(layer) is ColumnParallelLinear for layer in layers)
             or self.to_q.weight.device != device
         ):

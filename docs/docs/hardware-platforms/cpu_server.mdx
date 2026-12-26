@@ -332,6 +332,43 @@ Legacy convenience parameters remain supported:
 - `--cuda-graph-max-bs-prefill`: maximum prefill total-token count on the CPU
     graph path. The name is shared with other devices for compatibility.
 
+### CPU Graph for Diffusion Models
+
+For diffusion models on Intel AMX systems, `--enable-torch-compile` enables the
+CPU compile runner for repeated DiT transformer blocks (using regional block
+compilation when the model defines `_compile_conditions`, with automatic
+whole-model fallback). The outer DiT forward, denoising loop, scheduler, text
+encoder, and VAE decode remain eager on CPU.
+
+By default, CPU diffusion compilation uses static shapes (matching LLM CPU
+Graph): exact input signatures are compiled during warmup (or on the first
+request when `--warmup-mode off`), and unseen serving shapes fall back to eager
+without runtime recompilation. For fixed-shape serving, pass matching warmup
+shapes:
+
+```bash Command
+sglang serve \
+    --model-path <MODEL_ID_OR_PATH> \
+    --enable-torch-compile \
+    --warmup-num-frames 73
+```
+
+For multi-resolution or variable-length workloads, enable dynamic-shape
+compilation with `SGLANG_TORCH_DYNAMIC_SHAPE=true` so a single warmed graph
+covers varying frame counts, resolutions, and prompt lengths without falling
+back to eager:
+
+```bash Command
+SGLANG_TORCH_DYNAMIC_SHAPE=true \
+sglang serve \
+    --model-path <MODEL_ID_OR_PATH> \
+    --enable-torch-compile
+```
+
+Requests using unsupported compile features (sequence/pipeline parallelism,
+layerwise offload/FSDP, TeaCache, Spectrum, Cache-DiT, or unmerged dynamic
+LoRA adapters) automatically bypass CPU compilation and run eager.
+
 ## Benchmarking with Requests
 
 Benchmark from another terminal with `sglang.benchmark.server_traffic`, for example:

@@ -23,6 +23,7 @@ kernel module imports upward.
 
 from __future__ import annotations
 
+import functools
 from typing import Callable, TypeVar
 
 F = TypeVar("F", bound=Callable)
@@ -70,23 +71,31 @@ def is_xpu() -> bool:
     return current_platform.is_xpu()
 
 
+def _load_fallback(kind: str, name: str) -> Callable:
+    import importlib
+
+    return getattr(
+        importlib.import_module(f"sglang.kernels.ops.diffusion.common.fallback_{kind}"),
+        name,
+    )
+
+
 def lazy_fallback(kind: str, name: str) -> Callable:
     """Name a fallback without importing its module.
 
-    ``select_impl`` is handed every candidate at once, so a plain import here
-    would pull in *all* fallback modules on every platform.  The returned shim
-    imports ``common.fallback_<kind>`` on its
-    first call instead, which for the unselected candidates never happens.
+    Calling this at module import time does no import work. ``select_impl``
+    resolves only the selected fallback (or on first call if invoked directly),
+    so unselected candidates are never imported.
     """
 
+    @functools.lru_cache(maxsize=1)
+    def _resolve() -> Callable:
+        return _load_fallback(kind, name)
+
     def _call(*args, **kwargs):
-        from importlib import import_module
+        return _resolve()(*args, **kwargs)
 
-        impl = getattr(
-            import_module(f"sglang.kernels.ops.diffusion.common.fallback_{kind}"), name
-        )
-        return impl(*args, **kwargs)
-
+    _call.resolve = _resolve
     _call.__name__ = name
     _call.__qualname__ = f"{kind}_fallback.{name}"
     return _call
@@ -103,4 +112,8 @@ def select_impl(triton_impl: F, **fallbacks: F) -> F:
     and can later be replaced wholesale by a ``BaseFusedOp`` dispatch without
     touching call sites.
     """
-    return fallbacks.get(platform_key(), triton_impl)
+    key = platform_key()
+    selected = fallbacks.get(key, triton_impl)
+    if key == "cpu" and hasattr(selected, "resolve"):
+        return selected.resolve()
+    return selected

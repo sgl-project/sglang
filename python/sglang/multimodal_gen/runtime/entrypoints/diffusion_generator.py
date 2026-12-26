@@ -61,6 +61,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import GREEN, RESET, init
 from sglang.multimodal_gen.runtime.warmup.server import (
     run_sync_client_warmup,
     should_run_explicit_client_warmup,
+    should_run_synthetic_server_warmup,
 )
 
 logger = init_logger(__name__)
