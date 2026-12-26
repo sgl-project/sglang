@@ -300,6 +300,6 @@ class L2TransferEngine:
         tensors.extend(resolved)
         for indices in tensors:
             if indices is not None and (
-                indices.is_cuda or indices.device.type == "xpu"
+                indices.is_cuda or indices.device.type in ("xpu", "npu")
             ):
                 indices.record_stream(stream)
