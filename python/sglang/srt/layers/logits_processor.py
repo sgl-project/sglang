@@ -1894,7 +1894,7 @@ class LogitsProcessor(nn.Module):
             self.use_fp32_lm_head or self.use_fp32_lm_head_output
         ):
             return mm_dtype_copy, 0
-        if self.use_fp32_lm_head:
+        if self.use_fp32_lm_head or (_is_npu and self.use_fp32_lm_head_output):
             cast_dtype = torch.float32
         elif self.rl_on_policy_target is not None:
             cast_dtype = torch.bfloat16
@@ -1961,10 +1961,11 @@ class LogitsProcessor(nn.Module):
                         out_dtype=torch.float32,
                         out=out,
                     )
-            elif self.use_fp32_lm_head:
+            elif self.use_fp32_lm_head or (_is_npu and self.use_fp32_lm_head_output):
                 logits = torch.matmul(
                     hidden_states.to(torch.float32),
                     lm_head.weight.to(torch.float32).T,
+                    out=out if out is not None and out.dtype == torch.float32 else None,
                 )
             elif use_intel_amx_backend(lm_head):
                 logits = torch.ops.sgl_kernel.weight_packed_linear(
@@ -2441,7 +2442,8 @@ def _lm_head_uses_mm_out_dtype(
     hidden_states: torch.Tensor, weight: torch.Tensor
 ) -> bool:
     return (
-        hidden_states.is_cuda
+        not _is_npu
+        and hidden_states.is_cuda
         and hidden_states.dtype == weight.dtype
         and hidden_states.dtype in (torch.float16, torch.bfloat16)
     )
