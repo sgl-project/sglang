@@ -1804,6 +1804,46 @@ class TestFlashAttention4SM90(CustomTestCase):
                     )
                     _assert_fp8_kv_close(out, ref, fp8_mma=dim == 512)
 
+    def test_fp8_kv_cache_key_split(self):
+        # Alternate which warpgroup owns the maximum. V selects the first
+        # half's probability mass, including on partially masked pages.
+        q_len, length = 65, 128
+        inputs = _gemma4_fp8_kv_inputs((length,), q_len, 64, seed=0)
+        q = inputs["q"].zero_()
+        q[::2, :, 0] = 1
+        q[1::2, :, 0] = -1
+        k = torch.zeros_like(inputs["k"], dtype=torch.float32)
+        k[:, :32, :, 0] = 2
+        k[:, 32:, :, 0] = -2
+        v = torch.zeros_like(k)
+        v[:, :32] = 1
+        out, lse, *_ = _flash_attn_fwd(
+            q,
+            k.to(torch.float8_e4m3fn),
+            v.to(torch.float8_e4m3fn),
+            cu_seqlens_q=inputs["cu_seqlens_q"],
+            seqused_k=inputs["cache_seqlens"],
+            max_seqlen_q=q_len,
+            page_table=inputs["page_table"],
+            softmax_scale=1.0,
+            causal=True,
+            scales=TensorwiseScales(
+                k=torch.ones_like(inputs["k_descale"]),
+                v=torch.ones_like(inputs["v_descale"]),
+            ),
+            num_splits=1,
+            return_lse=True,
+        )
+        scores = q[:, :1, 0].float() * k[:, :, 0, 0].flatten()
+        mask = torch.ones_like(scores, dtype=torch.bool).triu(length - q_len + 1)
+        scores.masked_fill_(mask, -torch.inf)
+        ref = scores.softmax(-1) @ v[:, :, 0, 0].flatten()
+        ref_lse = scores.logsumexp(-1)
+        torch.testing.assert_close(
+            out.float(), ref[:, None, None].expand_as(out), atol=0.005, rtol=0
+        )
+        torch.testing.assert_close(lse, ref_lse.expand_as(lse), atol=1e-4, rtol=0)
+
     def test_fp8_kv_cache_long_tail(self):
         """FP8 MMA at 64k context: the newest key scores 13, the other 65,535
         score 0. Their probabilities (e^-13 of the max) are below e4m3's range
