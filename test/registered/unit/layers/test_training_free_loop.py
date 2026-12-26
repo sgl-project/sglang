@@ -24,6 +24,7 @@ from sglang.srt.layers.layer_boundary.residual.stream import (
 )
 from sglang.srt.layers.utils.layer_list import make_layers, make_pp_layers
 from sglang.srt.layers.utils.looped_layers import (
+    BoundLoop,
     LayerCallContract,
     LayerCallSite,
     LoopedLayerList,
@@ -620,6 +621,36 @@ class TestLayerList(CustomTestCase):
             start_layer=0,
             end_layer=4,
         )
+
+    def test_prebound_policy_traverses_only_the_configured_core_twice(self):
+        plan = build_loop_plan(4, 1, 3, 2)
+        bound = BoundLoop(plan=plan, execution=SequentialLoopExecution())
+        layers = LoopedLayerList(self._layers(), [bound])
+        trace = layers.run_loop(
+            [],
+            forward_batch=_batch(),
+            run_layer=lambda layer, visit, state: state + [(layer.idx, visit.pass_idx)],
+        )
+        self.assertEqual(trace, [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1), (3, 0)])
+        with self.assertRaisesRegex(ValueError, "full stack depth"):
+            LoopedLayerList(self._layers(), [bound, bound])
+
+    def test_training_free_execution_is_bound_per_local_window(self):
+        loop = _loop(_config(start=1, end=3, mode="layer"))
+        layers = _layer_list(
+            self._layers(end_layer=3),
+            loop=loop,
+            num_hidden_layers=4,
+            start_layer=0,
+            end_layer=3,
+        )
+        self.assertEqual([binding.offset for binding in layers._loops], [1, 2])
+        first, last = (binding.execution for binding in layers._loops)
+        self.assertIsInstance(first, TrainingFreeLoop)
+        self.assertIsInstance(last, TrainingFreeLoop)
+        self.assertFalse(first.hands_off_to_pp)
+        self.assertTrue(last.hands_off_to_pp)
+        self.assertFalse(loop.rule.hands_off_to_pp)
 
     def test_plain_list_without_a_local_window(self):
         for loop, start_layer, end_layer in (
