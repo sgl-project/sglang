@@ -6,6 +6,9 @@ manager streams no tokens to any client. A scraper polling every second then
 shows up as a periodic inter-token stall on every running request. Here a
 long-lived helper process runs the same ``MultiProcessCollector`` on
 ``PROMETHEUS_MULTIPROC_DIR`` and the endpoint only awaits its pipe.
+
+NaN-valued samples ("no data" gauges, e.g. ``sglang:fwd_occupancy``) are
+dropped from the replies: JSON-based scrapers reject NaN.
 """
 
 from __future__ import annotations
@@ -35,13 +38,37 @@ _MAX_FRAME_BYTES = 256 << 20
 # are the server's, so nothing it prints (even a sitecustomize at interpreter start)
 # can desynchronize the framing.
 _HELPER_SOURCE = """
-import json, os, struct, sys
+import json, math, os, struct, sys
 out = os.fdopen(int(sys.argv[1]), "wb")
 from prometheus_client import CollectorRegistry, multiprocess
 from prometheus_client.exposition import _bake_output
 
+class _NanFilteringRegistry:
+    # NaN is a "no data" sentinel some gauges carry (e.g. sglang:fwd_occupancy);
+    # JSON-based scrapers reject it, so drop those samples from the reply only
+    # -- the multiprocess files keep the marker for other readers.
+    def __init__(self, registry):
+        self._registry = registry
+
+    def collect(self):
+        for metric in self._registry.collect():
+            samples = [
+                s
+                for s in metric.samples
+                if not (isinstance(s.value, float) and math.isnan(s.value))
+            ]
+            if not samples:
+                continue
+            metric.samples = samples
+            yield metric
+
+    def restricted_registry(self, names):
+        # _bake_output calls this for name[]-filtered scrapes.
+        return _NanFilteringRegistry(self._registry.restricted_registry(names))
+
 registry = CollectorRegistry()
 multiprocess.MultiProcessCollector(registry)
+registry = _NanFilteringRegistry(registry)
 inp = sys.stdin.buffer
 while True:
     size = inp.read(4)
