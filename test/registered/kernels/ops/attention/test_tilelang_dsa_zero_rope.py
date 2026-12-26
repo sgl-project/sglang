@@ -60,14 +60,13 @@ class TestScaledCacheLayouts(CustomTestCase):
 def _torch_sparse_attention(q, kv, indices, scale, d_v):
     rows = indices[:, 0]
     valid = rows >= 0
-    selected = kv[rows.clamp_min(0), 0]
-    scores = torch.einsum("thd,tkd->thk", q.float(), selected.float()) * scale
+    selected = kv[rows.clamp_min(0), 0].float()
+    selected.masked_fill_(~valid[..., None], 0)
+    scores = torch.einsum("thd,tkd->thk", q.float(), selected) * scale
     scores.masked_fill_(~valid[:, None, :], float("-inf"))
     probs = torch.softmax(scores, dim=-1)
     probs = torch.where(valid[:, None, :], probs, 0)
-    return torch.einsum("thk,tkd->thd", probs, selected[..., :d_v].float()).to(
-        torch.bfloat16
-    )
+    return torch.einsum("thk,tkd->thd", probs, selected[..., :d_v]).to(torch.bfloat16)
 
 
 @unittest.skipUnless(
@@ -176,7 +175,7 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                     dispatch.call_args.kwargs.get("threads", 256), expected_threads
                 )
                 expected = stock(q[None, :rows], kv[None], indices_slice[None])
-                # Compare BF16 bits, including masked-row NaNs and signed zeros.
+                # Compare BF16 bits, including fully masked rows and signed zeros.
                 torch.testing.assert_close(
                     result.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
                 )
@@ -250,6 +249,68 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                 graph.replay()
                 torch.cuda.synchronize()
                 torch.testing.assert_close(captured, actual, atol=0, rtol=0)
+
+    @unittest.skipUnless(
+        is_sm90_supported(), "Exercise CUDA BF16 single-pass kernels on SM90"
+    )
+    def test_cuda_bf16_single_pass_ignores_nonfinite_invalid_indices(self):
+        """The large target-verify path must zero invalid KV rows before both GEMMs."""
+        from sglang.kernels.ops.attention.dsa import tilelang_kernel
+
+        torch.manual_seed(7)
+        # 65 tokens with eight heads exceed the split threshold. Start with
+        # invalid indices to exercise the first tile of the v2 loader.
+        for d_tail, topk in ((0, 2112), (64, 2304)):
+            with self.subTest(d_tail=d_tail):
+                tokens, heads, d_v, kv_len = 65, 8, 512, 64
+                dim = d_v + d_tail
+                scale = 1.0 / math.sqrt(dim)
+                q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+                kv = torch.randn(kv_len, 1, dim, device="cuda", dtype=torch.bfloat16)
+                indices = torch.full(
+                    (tokens, 1, topk), -1, device="cuda", dtype=torch.int32
+                )
+                # Row zero is fully masked. Its numerator and denominator
+                # would both be zero without a guarded final normalization.
+                indices[1:, :, 64:77] = torch.arange(1, 14, device="cuda")
+                self.assertFalse(
+                    tilelang_kernel._use_cuda_bf16_split(
+                        num_tokens=tokens, num_heads=heads
+                    )
+                )
+
+                for poison in (float("nan"), float("inf"), -float("inf")):
+                    with self.subTest(poison=poison):
+                        kv[0].fill_(poison)
+                        kv[-1].fill_(poison)
+                        expected = _torch_sparse_attention(q, kv, indices, scale, d_v)
+                        actual = tilelang_kernel.tilelang_sparse_fwd(
+                            q, kv, indices, scale, d_v=d_v
+                        )
+                        self.assertTrue(torch.isfinite(actual).all().item())
+                        torch.testing.assert_close(
+                            actual.squeeze(0), expected, atol=0.04, rtol=0.04
+                        )
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = tilelang_kernel.tilelang_sparse_fwd(
+                        q, kv, indices, scale, d_v=d_v
+                    )
+                for poison in (float("nan"), float("inf")):
+                    # Move the all-masked row without changing the graph bucket.
+                    indices.copy_(indices.roll(1, dims=0))
+                    q.normal_()
+                    kv[1:-1].normal_()
+                    kv[0].fill_(poison)
+                    kv[-1].fill_(poison)
+                    expected = _torch_sparse_attention(q, kv, indices, scale, d_v)
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.isfinite(captured).all().item())
+                    torch.testing.assert_close(
+                        captured.squeeze(0), expected, atol=0.04, rtol=0.04
+                    )
 
 
 @unittest.skipUnless(
