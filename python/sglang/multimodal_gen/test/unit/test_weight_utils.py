@@ -418,7 +418,7 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 )
         self.assertEqual(
             snapshot_download.call_args.kwargs["allow_patterns"],
-            ["FL2VA/model_index.json"],
+            ["FL2VA/model_index.json", "FL2VA/modular_model_index.json"],
         )
 
     def test_partial_download_other_formats_or_quantized_weights_are_unsized(self):
@@ -610,6 +610,108 @@ class TestCheckpointComponentSizes(CustomTestCase):
                 (root / weightless / "config.json").write_text("{}")
             (root / "model_index.json").write_text(
                 '{"tokenizer": ["transformers", "K"], "scheduler": ["diffusers", "S"]}'
+            )
+            self.assertIsNone(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
+            )
+
+    def test_modular_model_index_local_cached_and_hub_are_sized(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            standard_index = json.loads((root / "model_index.json").read_text())
+            (root / "model_index.json").unlink()
+            modular_index = {
+                "_class_name": "AnimaModularPipeline",
+                "_blocks_class_name": "AnimaAutoBlocks",
+            }
+            for name, spec in standard_index.items():
+                if isinstance(spec, list):
+                    modular_index[name] = [
+                        spec[0],
+                        spec[1],
+                        {
+                            "pretrained_model_name_or_path": "org/modular-model",
+                            "subfolder": name,
+                            "revision": None,
+                            "variant": None,
+                            "type_hint": spec,
+                        },
+                    ]
+                else:
+                    modular_index[name] = spec
+            (root / "modular_model_index.json").write_text(json.dumps(modular_index))
+
+            # Local directory
+            self.assertEqual(
+                checkpoint_component_sizes(tmpdir, subfolder=None, revision=None),
+                self.SIZES,
+            )
+
+            # Cached HF hub snapshot
+            with patch(_SNAPSHOT_DOWNLOAD, return_value=tmpdir) as snapshot_download:
+                self.assertEqual(
+                    checkpoint_component_sizes(
+                        "org/modular-model", subfolder=None, revision="abc"
+                    ),
+                    self.SIZES,
+                )
+            self.assertEqual(
+                snapshot_download.call_args.kwargs["allow_patterns"],
+                ["model_index.json", "modular_model_index.json"],
+            )
+
+            # Cold HF hub listing
+            info = SimpleNamespace(
+                sha="pinned",
+                siblings=[
+                    SimpleNamespace(rfilename=f.relative_to(root).as_posix())
+                    for f in root.rglob("*")
+                    if f.is_file()
+                ],
+            )
+            with (
+                patch(_SNAPSHOT_DOWNLOAD, side_effect=LocalEntryNotFoundError("cold")),
+                patch(f"{_LOADER_UTILS}.model_info", return_value=info),
+                patch(
+                    f"{_LOADER_UTILS}.hf_hub_download",
+                    side_effect=lambda repo_id, filename, *, revision: str(
+                        root / filename
+                    ),
+                ),
+                patch(
+                    f"{_LOADER_UTILS}.parse_safetensors_file_metadata",
+                    side_effect=lambda *, repo_id, filename, revision: (
+                        parse_local_safetensors_file_metadata(root / filename)
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    checkpoint_component_sizes(
+                        "org/modular-model", subfolder=None, revision=None
+                    ),
+                    self.SIZES,
+                )
+
+    def test_modular_component_with_mismatched_subfolder_is_unsized(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_pipeline(root)
+            (root / "model_index.json").unlink()
+            (root / "modular_model_index.json").write_text(
+                json.dumps(
+                    {
+                        "_class_name": "ModularPipe",
+                        "transformer": [
+                            "diffusers",
+                            "T",
+                            {
+                                "pretrained_model_name_or_path": "org/other",
+                                "subfolder": "alt_transformer",
+                            },
+                        ],
+                    }
+                )
             )
             self.assertIsNone(
                 checkpoint_component_sizes(tmpdir, subfolder=None, revision=None)
