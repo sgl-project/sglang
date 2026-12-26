@@ -8,7 +8,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["dst_rows", "src_rows"])
 def memcpy_triton_kernel(
     dst_ptr,
     src_ptr,
@@ -17,33 +17,66 @@ def memcpy_triton_kernel(
     offset_src: tl.constexpr,
     chunk_size,  # multiplied for offset and sz
     BLOCK_SIZE: tl.constexpr,
+    ZERO_REST: tl.constexpr = False,
+    dst_rows=0,
+    src_rows=0,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     offset = tl.load(offset_ptr).to(tl.int64) * chunk_size
     sz = tl.load(sz_ptr).to(tl.int64) * chunk_size
 
-    start_index = pid * BLOCK_SIZE
-    offs = tl.arange(0, BLOCK_SIZE)
-    mask = start_index + offs < sz
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-    if offset_src:
-        data = tl.load(src_ptr + offset + start_index + offs, mask=mask)
-        tl.store(dst_ptr + start_index + offs, data, mask=mask)
+    if ZERO_REST:
+        dst_numel = tl.cast(dst_rows, tl.int64) * chunk_size
+        src_numel = tl.cast(src_rows, tl.int64) * chunk_size
+        dst_mask = offs < dst_numel
+        if offset_src:
+            src_offs = offs + offset
+            copied = offs < sz
+        else:
+            src_offs = offs - offset
+            copied = (offs >= offset) & (offs < offset + sz)
+        # Under CP the count can exceed the rows this rank holds in src.
+        copied = copied & (src_offs < src_numel)
+        data = tl.load(src_ptr + src_offs, mask=copied & dst_mask, other=0)
+        tl.store(dst_ptr + offs, data, mask=dst_mask)
+    elif offset_src:
+        mask = offs < sz
+        data = tl.load(src_ptr + offset + offs, mask=mask)
+        tl.store(dst_ptr + offs, data, mask=mask)
     else:
-        data = tl.load(src_ptr + start_index + offs, mask=mask)
-        tl.store(dst_ptr + offset + start_index + offs, data, mask=mask)
+        mask = offs < sz
+        data = tl.load(src_ptr + offs, mask=mask)
+        tl.store(dst_ptr + offset + offs, data, mask=mask)
 
 
 def prod(x):
     return functools.reduce(lambda a, b: a * b, x, 1)
 
 
-def memcpy_triton(dst, src, dim, offset, sz, offset_src):
-    max_size = min(src.numel(), dst.numel())
+def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
+    """Copy ``sz`` rows from ``src[offset:]`` to ``dst`` (``offset_src``) or from
+    ``src`` to ``dst[offset:]``. ``zero_rest`` also zeroes every other row of ``dst``."""
     assert dim == 0, "dim != 0 unsupported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same shape"
+    grid_elems = dst.numel() if zero_rest else min(src.numel(), dst.numel())
+    if grid_elems == 0:
+        return
     chunk_size = prod(src.shape[1:])
     BLOCK_SIZE = 8192
-    grid = (triton.cdiv(max_size, BLOCK_SIZE),)
+    grid = (triton.cdiv(grid_elems, BLOCK_SIZE),)
 
-    memcpy_triton_kernel[grid](dst, src, offset, sz, offset_src, chunk_size, BLOCK_SIZE)
+    memcpy_triton_kernel[grid](
+        dst,
+        src,
+        offset,
+        sz,
+        offset_src,
+        chunk_size,
+        BLOCK_SIZE,
+        ZERO_REST=zero_rest,
+        dst_rows=dst.shape[0],
+        src_rows=src.shape[0],
+        num_warps=8,
+    )
