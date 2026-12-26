@@ -35,7 +35,10 @@ from typing import Any, Callable, List, Optional, Tuple
 import numpy as np
 import torch
 
-from sglang.kernels.ops.speculative.dflash_ring_locs import dflash_ring_block_locs
+from sglang.kernels.ops.speculative.dflash_ring_locs import (
+    dflash_ring_block_locs,
+    dflash_ring_pack_kv_indices,
+)
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -46,7 +49,7 @@ from sglang.srt.runtime_context import (
 
 logger = logging.getLogger(__name__)
 
-DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
+DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4", "flashinfer")
 
 
 def dflash_dcp_mla_draft_backend() -> str:
@@ -362,6 +365,40 @@ class DFlashDraftKVRing:
         # page_cols is arange(out.shape[1]) % pages_per_req in int32.
         base = req_pool_indices.to(torch.int32) * self.pages_per_req + 1
         torch.add(page_cols, base[:, None], out=out)
+
+    def pack_kv_indices(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        indptr: torch.Tensor,
+        out: torch.Tensor,
+        kv_start_idx: Optional[torch.Tensor] = None,
+    ) -> None:
+        if not self.paged:
+            raise ValueError("pack_kv_indices requires a paged DFLASH draft KV ring.")
+        dflash_ring_pack_kv_indices(
+            req_pool_indices=req_pool_indices,
+            indptr=indptr,
+            out=out,
+            rows_per_req=self.rows_per_req,
+            sink_rows=self.sink_rows,
+            kv_start_idx=kv_start_idx,
+        )
+
+    def warm_pack_kv_indices(self) -> None:
+        if not self.paged or self.min_pos.device.type == "cpu":
+            return
+        device = self.min_pos.device
+        req = torch.zeros(1, dtype=torch.int64, device=device)
+        indptr = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        start = torch.zeros(1, dtype=torch.int32, device=device)
+        out = torch.empty(1, dtype=torch.int32, device=device)
+        self.pack_kv_indices(
+            req_pool_indices=req, indptr=indptr, out=out, kv_start_idx=None
+        )
+        self.pack_kv_indices(
+            req_pool_indices=req, indptr=indptr, out=out, kv_start_idx=start
+        )
 
     def extend_locs(
         self,

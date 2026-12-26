@@ -16,6 +16,7 @@ from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 _is_npu = is_npu()
@@ -154,6 +155,7 @@ class DFlashVerifyInput(SpecInput):
         kv_indices_buf: Optional[torch.Tensor] = None,
         kind: IdSpaceKind = IdSpaceKind.FULL,
         window: Optional[WindowRead] = None,
+        draft_kv_ring: Optional[DFlashDraftKVRing] = None,
     ):
         """CSR verify args. ``paged_kernel_lens`` excludes the verify tokens and
         is widened here; the `RunnerIds` packs the read ids straight into
@@ -197,15 +199,23 @@ class DFlashVerifyInput(SpecInput):
                 dtype=torch.int32,
                 device=device,
             )
-        runner_ids.pack_read_stream(
-            plan,
-            req_pool_indices=req_pool_indices,
-            seq_lens=paged_kernel_lens,
-            indptr=cum_kv_seq_len,
-            out=kv_indices,
-            kv_start_idx=None if window is None else window.start,
-            kind=kind,
-        )
+        if draft_kv_ring is not None:
+            draft_kv_ring.pack_kv_indices(
+                req_pool_indices=req_pool_indices,
+                indptr=cum_kv_seq_len,
+                out=kv_indices,
+                kv_start_idx=None if window is None else window.start,
+            )
+        else:
+            runner_ids.pack_read_stream(
+                plan,
+                req_pool_indices=req_pool_indices,
+                seq_lens=paged_kernel_lens,
+                indptr=cum_kv_seq_len,
+                out=kv_indices,
+                kv_start_idx=None if window is None else window.start,
+                kind=kind,
+            )
         mask = self.custom_mask
         if mask is not None:
             mask_numel = (

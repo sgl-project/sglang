@@ -5,6 +5,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_spec,
 )
 
 """
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +378,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.max_kv_len = self.req_to_token_pool.row_width
+        self._draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
@@ -955,7 +958,7 @@ class FlashInferAttnBackend(AttentionBackend):
         elif forward_mode.is_target_verify():
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
-                seq_lens[:bs],
+                self._ring_seq_lens(forward_mode, req_pool_indices[:bs], seq_lens[:bs]),
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
                 seq_lens_sum,
                 prefix_lens=None,
@@ -1208,7 +1211,11 @@ class FlashInferAttnBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_target_verify():
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
-                forward_batch.seq_lens,
+                self._ring_seq_lens(
+                    forward_batch.forward_mode,
+                    forward_batch.req_pool_indices,
+                    forward_batch.seq_lens,
+                ),
                 forward_batch.seq_lens_cpu,
                 forward_batch.seq_lens_sum,
                 prefix_lens=None,
@@ -1280,6 +1287,33 @@ class FlashInferAttnBackend(AttentionBackend):
                 swa_out_cache_loc=swa_out_cache_loc,
             )
 
+    def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
+        if (
+            not ring.paged
+            or self.use_sliding_window_kv_pool
+            or self.runner_ids.is_translating
+            or self.dispatch_reason != WrapperDispatch.SLIDING_WINDOW
+            or self.prefill_uses_dequant_workspace
+            or self.decode_uses_dequant_workspace
+            or (get_spec().speculative_eagle_topk or 1) > 1
+        ):
+            raise ValueError(
+                "FlashInfer reads only a paged ring on a sliding-window MHA pool with topk 1."
+            )
+        self._draft_kv_ring = ring
+        ring.warm_pack_kv_indices()
+
+    def _ring_seq_lens(
+        self,
+        forward_mode: ForwardMode,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        ring = self._draft_kv_ring
+        if ring is None or not forward_mode.is_target_verify():
+            return seq_lens
+        return ring.relative_seq_lens(req_pool_indices, seq_lens)
+
     def init_cuda_graph_state(
         self,
         max_bs: int,
@@ -1292,9 +1326,14 @@ class FlashInferAttnBackend(AttentionBackend):
         self.prefill_cuda_graph_metadata = {}
         self.draft_extend_cuda_graph_metadata = {}
 
+        effective_max_kv_len = (
+            self._draft_kv_ring.rows_per_req
+            if self._draft_kv_ring is not None
+            else self.max_kv_len
+        )
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.max_kv_len,),
+                (max_num_tokens * effective_max_kv_len,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -1307,6 +1346,12 @@ class FlashInferAttnBackend(AttentionBackend):
             # shared indices.
             assert self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
             self.cuda_graph_kv_indices = [window_kv_indices_buf, cuda_graph_kv_indices]
+        elif self._draft_kv_ring is not None:
+            # Pure sliding-window draft ring only uses wrapper 0.
+            self.cuda_graph_kv_indices = [cuda_graph_kv_indices] + [
+                torch.zeros((1,), dtype=torch.int32, device="cuda")
+                for _ in range(self.num_wrappers - 1)
+            ]
         else:
             self.cuda_graph_kv_indices = [cuda_graph_kv_indices] + [
                 cuda_graph_kv_indices.clone() for _ in range(self.num_wrappers - 1)
@@ -1328,7 +1373,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if not self.skip_prefill:
             self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
+                (max_num_tokens * effective_max_kv_len),
                 dtype=torch.uint8,
                 device="cuda",
             )
@@ -1938,7 +1983,8 @@ class FlashInferIndicesUpdaterDecode:
         req_pool_indices: torch.Tensor,
     ):
         assert self.sliding_window_size is not None
-        for wrapper_id in range(2):
+        num_active_wrappers = 1 if self.attn_backend._draft_kv_ring is not None else 2
+        for wrapper_id in range(num_active_wrappers):
             if wrapper_id == 0:
                 # Sliding window attention
                 paged_kernel_lens_tmp = torch.clamp(
@@ -2067,15 +2113,24 @@ class FlashInferIndicesUpdaterDecode:
                     paged_kernel_lens_sum, dtype=torch.int32, device="cuda"
                 )
 
-            runner_ids.pack_read_stream(
-                plan,
-                req_pool_indices=req_pool_indices,
-                seq_lens=paged_kernel_lens,
-                indptr=kv_indptr,
-                out=kv_indices,
-                kv_start_idx=kv_start_idx,
-                kind=read_kind,
-            )
+            ring = self.attn_backend._draft_kv_ring
+            if ring is not None:
+                ring.pack_kv_indices(
+                    req_pool_indices=req_pool_indices,
+                    indptr=kv_indptr,
+                    out=kv_indices,
+                    kv_start_idx=kv_start_idx,
+                )
+            else:
+                runner_ids.pack_read_stream(
+                    plan,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=paged_kernel_lens,
+                    indptr=kv_indptr,
+                    out=kv_indices,
+                    kv_start_idx=kv_start_idx,
+                    kind=read_kind,
+                )
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
             bs = kv_indptr.shape[0] - 1
@@ -2325,7 +2380,8 @@ class FlashInferIndicesUpdaterPrefill:
             window=sliding_window_size,
             prefix_only=use_ragged,
         )
-        for wrapper_id in range(2):
+        num_active_wrappers = 1 if self.attn_backend._draft_kv_ring is not None else 2
+        for wrapper_id in range(num_active_wrappers):
             swa_paged_custom_mask = None
             if wrapper_id == 0:
                 paged_kernel_lens = window.lens
@@ -2336,7 +2392,14 @@ class FlashInferIndicesUpdaterPrefill:
                         prefix_lens, seq_lens, kv_start_idx
                     )
                 else:
-                    if prefix_is_full_seq and seq_lens_cpu is not None:
+                    if (
+                        prefix_is_full_seq
+                        and seq_lens_cpu is not None
+                        and (
+                            self.attn_backend._draft_kv_ring is None
+                            or getattr(spec_info, "custom_mask", None) is None
+                        )
+                    ):
                         # prefix_lens is seq_lens, so the trim is min(seq_lens, window);
                         # summing the host mirror avoids draining the stream.
                         paged_kernel_lens_sum = int(
@@ -2552,6 +2615,13 @@ class FlashInferIndicesUpdaterPrefill:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
             # it returns carries the window.
+            ring = self.attn_backend._draft_kv_ring
+            ring_kwargs = (
+                {"draft_kv_ring": ring}
+                if ring is not None
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                else {}
+            )
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
                     req_pool_indices=req_pool_indices,
@@ -2561,6 +2631,7 @@ class FlashInferIndicesUpdaterPrefill:
                     plan=plan,
                     kind=read_kind,
                     window=window,
+                    **ring_kwargs,
                 )
             )
 
