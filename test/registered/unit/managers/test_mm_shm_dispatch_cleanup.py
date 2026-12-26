@@ -104,6 +104,7 @@ def _request(feature, rid="request"):
 
 def _manager():
     manager = TokenizerManager.__new__(TokenizerManager)
+    manager.disaggregation_mode = DisaggregationMode.NULL
     manager.tokenizer_ipc_name = None
     manager.mm_processor = None
     manager.cuda_vmm_feature_transport = SimpleNamespace(

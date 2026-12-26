@@ -298,9 +298,9 @@ async fn pd_chat_merges_prefill_routed_experts_into_the_choice_meta_info() {
         ),
         (
             "/v1/chat/completions",
-            chat,
+            chat.clone(),
             2,
-            routes(&[99, 0, 9]),
+            routes(&[4, 0, 9]),
             routes(&[99, 0, 9]),
         ),
         (
@@ -323,6 +323,51 @@ async fn pd_chat_merges_prefill_routed_experts_into_the_choice_meta_info() {
         want["sglext"]["routed_experts"] = json!(sglext_routes);
         assert_eq!(response, want, "{path} n={n}");
     }
+
+    // Fan-out chat with return_meta_info merges prefill rows into every choice.
+    let p_multi = json!({
+        "choices": [
+            {"meta_info": {"routed_experts": routes(&[4, 0])}},
+            {"meta_info": {"routed_experts": routes(&[5, 0])}},
+        ],
+        "sglext": {"routed_experts": routes(&[4, 0])},
+        "usage": {"prompt_tokens": 2, "completion_tokens": 2},
+    });
+    let d_multi = json!({
+        "choices": [
+            {"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                        "routed_experts": routes(&[99, 0, 9])}},
+            {"text": "b", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                        "routed_experts": routes(&[88, 0, 7])}},
+        ],
+        "sglext": {"routed_experts": routes(&[99, 0, 9])},
+        "usage": {"prompt_tokens": 2, "completion_tokens": 4},
+    });
+    let prefill_multi = MockWorker::start_returning_error(StatusCode::OK, p_multi).await;
+    let decode_multi = MockWorker::start_returning_error(StatusCode::OK, d_multi.clone()).await;
+    let app_multi = radix_router(
+        &[
+            (&prefill_multi, WorkerMode::Prefill),
+            (&decode_multi, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let mut body = json!({
+        "model": MODEL,
+        "return_routed_experts": true,
+        "return_meta_info": true,
+        "n": 2,
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(chat.as_object().unwrap().clone());
+    let res = send_to(&app_multi, "POST", "/v1/chat/completions", &body).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+    let mut want = d_multi;
+    want["choices"][0]["meta_info"]["routed_experts"] = json!(routes(&[4, 0, 9]));
+    want["choices"][1]["meta_info"]["routed_experts"] = json!(routes(&[5, 0, 7]));
+    assert_eq!(response, want);
 }
 
 /// The engine may coerce a flag or start value serde cannot read, so the request

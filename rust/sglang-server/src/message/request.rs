@@ -1549,6 +1549,36 @@ pub(crate) struct BootstrapColumns {
     pub(crate) bootstrap_rooms: Vec<Option<i64>>,
 }
 
+const SAMPLE_ROOM_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
+const DP_ALIGN_BITS: u32 = 10;
+const DP_ALIGN_MASK: u64 = (1_u64 << DP_ALIGN_BITS) - 1;
+const UPPER_ROOM_MASK: u64 = ((1_u64 << (63 - DP_ALIGN_BITS)) - 1) << DP_ALIGN_BITS;
+
+/// Derive a deterministic, distinct 63-bit room for parallel sample fan-out.
+///
+/// Sample 0 keeps `base_room` unchanged. Subsequent samples mix
+/// `(base_room, sample_index)` into bits `[10..62]` via SplitMix64 while
+/// preserving the low 10 bits of `base_room` so all samples of a prompt map to
+/// the same DP rank for power-of-two DP sizes without colliding with adjacent
+/// caller-allocated room IDs. Must stay bit-identical to Python
+/// `io_struct.derive_parallel_sample_bootstrap_room`.
+pub(crate) fn derive_parallel_sample_bootstrap_room(base_room: i64, sample_index: usize) -> i64 {
+    if sample_index == 0 {
+        return base_room;
+    }
+    let base = base_room as u64;
+    let mut x = base ^ (sample_index as u64).wrapping_mul(SAMPLE_ROOM_SALT);
+    x = x.wrapping_add(SAMPLE_ROOM_SALT);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let mut derived = ((x & UPPER_ROOM_MASK) | (base & DP_ALIGN_MASK)) as i64;
+    if derived == base_room || derived == 0 {
+        derived ^= 1_i64 << DP_ALIGN_BITS;
+    }
+    derived
+}
+
 /// Normalize native and OpenAI bootstrap fields after wire decoding.
 /// Missing values and null elements stay unset; lists must match the prompt count.
 /// Scalars broadcast, except rooms advance once per prompt.
@@ -2391,5 +2421,39 @@ mod tests {
         assert_eq!(ps[0].bootstrap_host.as_deref(), Some("2.2.2.2"));
         assert_eq!(ps[0].bootstrap_room, Some(0));
         assert_eq!(ps[0].routed_dp_rank, Some(0));
+    }
+
+    #[test]
+    fn sample_bootstrap_rooms_match_python() {
+        assert_eq!(derive_parallel_sample_bootstrap_room(100, 0), 100);
+        assert_eq!(
+            derive_parallel_sample_bootstrap_room(100, 1),
+            7826182628348269668
+        );
+        assert_eq!(
+            derive_parallel_sample_bootstrap_room(100, 2),
+            5448640233849194596
+        );
+        assert_eq!(
+            derive_parallel_sample_bootstrap_room(101, 1),
+            5808139794038648933
+        );
+        assert_eq!(
+            derive_parallel_sample_bootstrap_room(12345, 1),
+            3705696670676367417
+        );
+        assert_eq!(
+            derive_parallel_sample_bootstrap_room(12345, 2),
+            4239578640574701625
+        );
+        // Low 10 bits are preserved so power-of-two DP routing matches sample 0.
+        for dp in [2_i64, 4, 8, 16, 64, 1024] {
+            for sample in 0..4 {
+                assert_eq!(
+                    derive_parallel_sample_bootstrap_room(100, sample).rem_euclid(dp),
+                    100_i64.rem_euclid(dp)
+                );
+            }
+        }
     }
 }
