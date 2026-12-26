@@ -43,11 +43,17 @@ Attention backend arguments are fixed inside the graph:
 
 TritonAttn expects [cu_seqlens, cu_seqlens_kk, max_len]
 FA3 expects [cu_seqlens, max_len]
+FA4 and AiterAttn (`aiter_attn`, ROCm) take the same [cu_seqlens, max_len] as FA3
+
+On ROCm the Qwen3-VL graph gives the same image embeddings as eager mode, bit for bit: it keeps eager mode's
+position-embedding interpolation and compiled rotary.
 
 max_len is frozen as an int constant.
 cu_seqlens is cached into a dict during create_graph(), and its contents are not updated during subsequent replays.
 
 For the same graph_key = S, you not only require the input shape to match, but also require the segmentation pattern in cu_seqlens (and window seqlens) to be identical. Otherwise, attention will segment the sequence incorrectly.
+
+Because the key includes the segmentation pattern, every new image size or batch composition captures a new graph. At most `SGLANG_VIT_CUDA_GRAPH_CACHE_CAPACITY` graphs are captured (default 32); later layouts run the same blocks without a graph. Each graph keeps its own input, output and attention-workspace buffers (about 7 KiB per patch for a 1152-wide encoder), while all graphs share one memory pool for activations.
 
 ### Rotary buffer management
 The feature reallocates a larger sin_cos_ws when seq_len increases.

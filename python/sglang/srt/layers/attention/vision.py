@@ -1187,7 +1187,7 @@ class VisionAiterAttention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        cu_seqlens: torch.Tensor | SingletonCache | None,
+        cu_seqlens: torch.Tensor | SingletonCache | list | None,
         bsz: int,
         seq_len: int,
         softmax_scale: Optional[float] = None,
@@ -1197,6 +1197,11 @@ class VisionAiterAttention(nn.Module):
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
+        elif isinstance(cu_seqlens, list):
+            # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
+            # a runner keep passing tensors even when the graph env var is set.
+            cu_seqlens_gpu = cu_seqlens[0]
+            max_seqlen = cu_seqlens[1]
         else:
             cu_seqlens_gpu = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
             cu_seqlens_gpu = cu_seqlens_gpu.to(dtype=torch.int32).to(q.device)
@@ -1696,8 +1701,12 @@ class VisionAttention(nn.Module):
         super().__init__()
         self._dp_warms_all_ranks = dp_warms_all_ranks
         self.eager_rotary = eager_rotary
-        # read once, as the models that build ViT CUDA graphs read it at init
-        self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        # read once, as the models that build ViT CUDA graphs read it at init.
+        # ROCm keeps the compiled rotary under the graph: it captures after the
+        # runner's eager warmup, and the graph then matches eager bit for bit.
+        self._rotary_eager = eager_rotary or (
+            envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get() and not _is_hip
+        )
         self.packed_input = packed_input
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
@@ -2150,7 +2159,7 @@ class VisionAttention(nn.Module):
                 k,
                 cos,
                 sin,
-                use_eager=self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get(),
+                use_eager=self._rotary_eager,
                 allow_fused=not self._rl_on_policy_target and not self.eager_rotary,
                 eager_fn=apply_rotary_pos_emb_native_eager,
             )

@@ -108,9 +108,10 @@ from sglang.srt.runtime_context import (
     get_parallel,
     should_skip_vision_tower,
 )
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
+from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_hip, is_npu, round_up
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
 if _is_npu:
     from sglang.srt.hardware_backend.npu.graph_runner.vit_npu_graph_runner import (
@@ -200,7 +201,9 @@ def _resolve_qwen3_vision_geometry(
         if cached is not None:
             return cached
 
-    if for_graph:
+    # On ROCm the graph interpolates like eager (aligned corners, as HF), so turning
+    # it on leaves the image embeddings unchanged.
+    if for_graph and not _is_hip:
         if vision.align_corners and vision._use_vectorized_pos_embed(
             len(grid_thw_list)
         ):
