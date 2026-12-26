@@ -43,7 +43,41 @@
             "flag": {"enum": [true, false]},
             "nested": {"properties": {"a": {"type": "string"}}},
             "list": {"items": {"type": "integer"}},
-            "both": {"allOf": [{"type": "string"}, {"type": "integer"}]}
+            "both": {"allOf": [{"type": "string"}, {"type": "integer"}]},
+            "location": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Location"}]},
+            "locations": {
+              "oneOf": [{"type": "array", "items": {"$ref": "#/$defs/Location"}}, {"type": "string"}]
+            },
+            "preferred_location": {"anyOf": [{"$ref": "#/$defs/Location"}, {"type": "string"}]},
+            "nearby_locations": {
+              "oneOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/Location"}}]
+            },
+            "destination": {"oneOf": [{"type": "string"}, {"$ref": "#/$defs/Location"}, {"type": "object"}]},
+            "unresolved_location": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Missing"}]},
+            "record": {
+              "anyOf": [
+                {"type": "string"},
+                {
+                  "type": "object",
+                  "properties": {"id": {"type": "integer", "minimum": -9223372036854775808}},
+                  "required": ["id"]
+                }
+              ]
+            },
+            "bounded_record": {
+              "anyOf": [
+                {"type": "string"},
+                {
+                  "type": "object",
+                  "properties": {"id": {"type": "integer", "maximum": 18446744073709551615}},
+                  "required": ["id"]
+                }
+              ]
+            },
+            "tree": {"anyOf": [{"type": "string"}, {"type": "array"}]}
+          },
+          "$defs": {
+            "Location": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
           }
         }
       }
@@ -99,6 +133,63 @@
             "s": {"type": "null"},
             "t": {"type": "null"},
             "u": {"type": "null"}
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "select",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "late_ref": {
+              "anyOf": [{"type": "string"}, {"type": "object"}, {"$ref": "#/$defs/Missing"}],
+              "maxProperties": 0
+            },
+            "early_ref": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Missing"}, {"type": "object"}]},
+            "items": {
+              "anyOf": [
+                {"type": "string"},
+                {
+                  "type": "array",
+                  "items": {"anyOf": [{"type": "object"}, {"$ref": "#/$defs/Missing"}]}
+                }
+              ]
+            },
+            "typed_ref": {
+              "anyOf": [{"type": "string"}, {"type": "array", "$ref": "#/$defs/Missing"}, {"type": "object"}]
+            },
+            "unevaluated": {
+              "anyOf": [{"type": "string"}, {"type": "object"}, {"$ref": "#/$defs/Missing"}],
+              "unevaluatedProperties": false
+            },
+            "choice": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Choice"}, {"$ref": "#/$defs/Missing"}]}
+          },
+          "$defs": {
+            "Choice": {
+              "$id": "urn:sglang:test-choice",
+              "required": ["id"],
+              "anyOf": [{"type": "object"}, {"$ref": "#/$defs/Missing"}]
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "external",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "late_ref": {
+              "anyOf": [{"type": "string"}, {"type": "object"}, {"$ref": "https://example.invalid/missing"}]
+            },
+            "early_ref": {
+              "anyOf": [{"type": "string"}, {"$ref": "https://example.invalid/missing"}, {"type": "object"}]
+            }
           }
         }
       }
@@ -354,6 +445,82 @@
     [
       "Sure", "<", "tool_call>\n<function=calc>\n<parameter=x>\n2\n</param",
       "eter>\n</function>\n</tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=location>", "{\"city\":\"Paris\"}",
+      "</parameter>", "<parameter=locations>", "[{\"city\":\"Paris\"}]", "</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=query>{\"city\":\"Paris\"}</parameter>",
+      "<parameter=location>  {\"city\":</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=location>{\"country\":\"France\"}</parameter>",
+      "<parameter=locations>[123]</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>",
+      "<parameter=location>{\"city\":\"Paris\",\"lat\":NaN}</parameter>",
+      "<parameter=locations>[{\"city\":\"Paris\",\"lat\":1e309}]</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=preferred_location>  {\"city\":",
+      "\"Paris\"}</parameter>", "<parameter=nearby_locations>[{\"city\":\"Paris\"}]</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=destination>{\"city\":\"Paris\"}</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=location>{\"city\":123}</parameter>",
+      "<parameter=unresolved_location>{\"city\":\"Paris\"}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
+      "8}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477785",
+      "6}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":-9223372036854775809",
+      ".0}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=record>{\"id\":1844674407370955161",
+      "6}</parameter>", "<parameter=bounded_record>{\"id\":1844674407370955161", "6}</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=bounded_record>{\"id\":1844674407370955161",
+      "5}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=search>", "<parameter=tree>",
+      "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+      "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "</parameter>", "<parameter=locations>",
+      "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=select>", "<parameter=late_ref>{}</parameter>",
+      "<parameter=early_ref>{}</parameter>", "<parameter=items>[{},{}]</parameter>",
+      "<parameter=choice>{\"id\":1}</parameter>", "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=select>", "<parameter=late_ref>{\"x\":1}</parameter>",
+      "<parameter=items>[{},0]</parameter>", "<parameter=typed_ref>{}</parameter>",
+      "<parameter=unevaluated>{}</parameter>", "<parameter=choice>{}</parameter>",
+      "</function></tool_call>"
+    ],
+    [
+      "<tool_call><function=external>", "<parameter=late_ref>{}</parameter>",
+      "<parameter=early_ref>{}</parameter>", "</function></tool_call>"
     ]
   ],
   "cases": [
@@ -1733,6 +1900,346 @@
         ["", [[0, null, "{"], [0, null, "\"x\": 2"], [0, null, "}"]]]
       ],
       "unary": ["Sure", [[0, "calc", "{\"x\": 2}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=location>", "{\"city\":\"Paris\"}",
+        "</parameter>", "<parameter=locations>", "[{\"city\":\"Paris\"}]", "</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"location\": {\"city\": \"Paris\"}"]]],
+        ["", []],
+        ["", []],
+        ["", [[0, null, ", \"locations\": [{\"city\": \"Paris\"}]"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"location\": {\"city\": \"Paris\"}, \"locations\": [{\"city\": \"Paris\"}]}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=query>{\"city\":\"Paris\"}</parameter>",
+        "<parameter=location>  {\"city\":</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"query\": \"{\\\"city\\\":\\\"Paris\\\"}\""]]],
+        ["", [[0, null, ", \"location\": \"  {\\\"city\\\":\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"query\": \"{\\\"city\\\":\\\"Paris\\\"}\", \"location\": \"  {\\\"city\\\":\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=location>{\"country\":\"France\"}</parameter>",
+        "<parameter=locations>[123]</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"location\": \"{\\\"country\\\":\\\"France\\\"}\""]]],
+        ["", [[0, null, ", \"locations\": \"[123]\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"location\": \"{\\\"country\\\":\\\"France\\\"}\", \"locations\": \"[123]\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>",
+        "<parameter=location>{\"city\":\"Paris\",\"lat\":NaN}</parameter>",
+        "<parameter=locations>[{\"city\":\"Paris\",\"lat\":1e309}]</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        [
+          "",
+          [
+            [0, null, "{"],
+            [0, null, "\"location\": \"{\\\"city\\\":\\\"Paris\\\",\\\"lat\\\":NaN}\""]
+          ]
+        ],
+        ["", [[0, null, ", \"locations\": \"[{\\\"city\\\":\\\"Paris\\\",\\\"lat\\\":1e309}]\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"location\": \"{\\\"city\\\":\\\"Paris\\\",\\\"lat\\\":NaN}\", \"locations\": \"[{\\\"city\\\":\\\"Paris\\\",\\\"lat\\\":1e309}]\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=preferred_location>  {\"city\":",
+        "\"Paris\"}</parameter>", "<parameter=nearby_locations>[{\"city\":\"Paris\"}]</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"preferred_location\": {\"city\": \"Paris\"}"]]],
+        ["", [[0, null, ", \"nearby_locations\": [{\"city\": \"Paris\"}]"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"preferred_location\": {\"city\": \"Paris\"}, \"nearby_locations\": [{\"city\": \"Paris\"}]}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=destination>{\"city\":\"Paris\"}</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"destination\": \"{\\\"city\\\":\\\"Paris\\\"}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"destination\": \"{\\\"city\\\":\\\"Paris\\\"}\"}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=location>{\"city\":123}</parameter>",
+        "<parameter=unresolved_location>{\"city\":\"Paris\"}</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"location\": \"{\\\"city\\\":123}\""]]],
+        ["", [[0, null, ", \"unresolved_location\": \"{\\\"city\\\":\\\"Paris\\\"}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"location\": \"{\\\"city\\\":123}\", \"unresolved_location\": \"{\\\"city\\\":\\\"Paris\\\"}\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477580",
+        "8}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": {\"id\": -9223372036854775808}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": {\"id\": -9223372036854775808}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-922337203685477785",
+        "6}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": \"{\\\"id\\\":-9223372036854777856}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": \"{\\\"id\\\":-9223372036854777856}\"}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":-9223372036854775809",
+        ".0}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": {\"id\": -9.223372036854776e+18}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"record\": {\"id\": -9.223372036854776e+18}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=record>{\"id\":1844674407370955161",
+        "6}</parameter>", "<parameter=bounded_record>{\"id\":1844674407370955161", "6}</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"record\": {\"id\": 18446744073709551616}"]]],
+        ["", []],
+        ["", [[0, null, ", \"bounded_record\": \"{\\\"id\\\":18446744073709551616}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"record\": {\"id\": 18446744073709551616}, \"bounded_record\": \"{\\\"id\\\":18446744073709551616}\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=bounded_record>{\"id\":1844674407370955161",
+        "5}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", [[0, null, "{"], [0, null, "\"bounded_record\": {\"id\": 18446744073709551615}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "search", "{\"bounded_record\": {\"id\": 18446744073709551615}}"]]]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=search>", "<parameter=tree>",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+        "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+        "</parameter>", "<parameter=locations>",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+        "</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "search", ""]]],
+        ["", []],
+        ["", []],
+        ["", []],
+        [
+          "",
+          [
+            [0, null, "{"],
+            [
+              0, null,
+              "\"tree\": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+            ]
+          ]
+        ],
+        ["", []],
+        ["", []],
+        [
+          "",
+          [
+            [
+              0, null,
+              ", \"locations\": \"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\""
+            ]
+          ]
+        ],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "search",
+            "{\"tree\": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]], \"locations\": \"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=select>", "<parameter=late_ref>{}</parameter>",
+        "<parameter=early_ref>{}</parameter>", "<parameter=items>[{},{}]</parameter>",
+        "<parameter=choice>{\"id\":1}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "select", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"late_ref\": {}"]]],
+        ["", [[0, null, ", \"early_ref\": \"{}\""]]],
+        ["", [[0, null, ", \"items\": [{}, {}]"]]],
+        ["", [[0, null, ", \"choice\": {\"id\": 1}"]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "select",
+            "{\"late_ref\": {}, \"early_ref\": \"{}\", \"items\": [{}, {}], \"choice\": {\"id\": 1}}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=select>", "<parameter=late_ref>{\"x\":1}</parameter>",
+        "<parameter=items>[{},0]</parameter>", "<parameter=typed_ref>{}</parameter>",
+        "<parameter=unevaluated>{}</parameter>", "<parameter=choice>{}</parameter>",
+        "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "select", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"late_ref\": \"{\\\"x\\\":1}\""]]],
+        ["", [[0, null, ", \"items\": \"[{},0]\""]]],
+        ["", [[0, null, ", \"typed_ref\": \"{}\""]]],
+        ["", [[0, null, ", \"unevaluated\": \"{}\""]]],
+        ["", [[0, null, ", \"choice\": \"{}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": [
+        "",
+        [
+          [
+            0, "select",
+            "{\"late_ref\": \"{\\\"x\\\":1}\", \"items\": \"[{},0]\", \"typed_ref\": \"{}\", \"unevaluated\": \"{}\", \"choice\": \"{}\"}"
+          ]
+        ]
+      ]
+    },
+    {
+      "chunks": [
+        "<tool_call><function=external>", "<parameter=late_ref>{}</parameter>",
+        "<parameter=early_ref>{}</parameter>", "</function></tool_call>"
+      ],
+      "steps": [
+        ["", [[0, "external", ""]]],
+        ["", [[0, null, "{"], [0, null, "\"late_ref\": {}"]]],
+        ["", [[0, null, ", \"early_ref\": \"{}\""]]],
+        ["", [[0, null, "}"]]]
+      ],
+      "unary": ["", [[0, "external", "{\"late_ref\": {}, \"early_ref\": \"{}\"}"]]]
     }
   ]
 }
