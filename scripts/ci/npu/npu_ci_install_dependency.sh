@@ -12,7 +12,7 @@ TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
 TORCH_NPU_VERSION="${TORCH_NPU_VERSION:-2.13.0}"
 TORCH_NPU_INDEX_URL="${TORCH_NPU_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/pypi/simple/}"
-SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post7}"
+SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post10}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
 ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
@@ -110,7 +110,6 @@ mkdir -p sgl-kernel-npu
     ${UV_PIP_INSTALL} --no-deps ./sgl_kernel_npu*.whl
     ${UV_PIP_INSTALL} \
         ./deep_ep*.whl \
-        ./attentions*.whl \
         ./torch_memory_saver*.whl
 
     cd "$(python3 -m pip show deep-ep | grep -E '^Location:' | awk '{print $2}')"

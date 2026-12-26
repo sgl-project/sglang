@@ -17,9 +17,10 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
     SpecRuntimeState,
 )
-from sglang.srt.speculative.base_spec_worker import EagleDraftWorkerBase
+from sglang.srt.speculative.clover_worker import CloverWorker
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import (
@@ -125,8 +126,25 @@ CASES = {
     ),
     "dflash": (
         DFlashWorkerV2,
-        lambda: {"_draft_worker": _tp_worker(_model_runner(decode="draft decode"))},
-        ["draft decode"],
+        lambda: {
+            "_draft_worker": _tp_worker(_model_runner(decode="draft decode")),
+            "_aux_graph_runner": "draft aux",
+        },
+        ["draft decode", "draft aux"],
+    ),
+    "dmtp": (
+        DMTPWorkerV2,
+        lambda: {
+            "_draft_worker": _tp_worker(_model_runner(decode="draft decode")),
+            "_aux_graph_runner": "draft aux",
+            "_mtp": _eagle_draft(EagleDraftWorker),
+        },
+        ["draft decode", "draft aux", *EAGLE_DRAFT],
+    ),
+    "clover": (
+        CloverWorker,
+        lambda: {"_draft_worker": None, "draft_graph": "clover draft"},
+        ["clover draft"],
     ),
     "dspark_last_pp_stage": (
         DSparkWorkerV2,
@@ -206,14 +224,19 @@ class TestSpecCudaGraphRunners(CustomTestCase):
     def test_a_draft_worker_that_captured_nothing_lists_nothing(self):
         """The runner fields default to None, so a draft worker whose capture
         never set them does not fail shutdown."""
-        self.assertIsNone(EagleDraftWorkerBase.cuda_graph_runner)
-        self.assertIsNone(EagleDraftWorkerBase.cuda_graph_runner_for_draft_extend)
+        for cls in (
+            EagleDraftWorker,
+            MultiLayerEagleDraftWorker,
+            FrozenKVMTPDraftWorker,
+        ):
+            self.assertIsNone(cls.cuda_graph_runner)
+            self.assertIsNone(cls.cuda_graph_runner_for_draft_extend)
         draft = _bare(
             EagleDraftWorker,
             draft_worker=_tp_worker(_model_runner()),
-            cuda_graph_runner=EagleDraftWorkerBase.cuda_graph_runner,
+            cuda_graph_runner=EagleDraftWorker.cuda_graph_runner,
             cuda_graph_runner_for_draft_extend=(
-                EagleDraftWorkerBase.cuda_graph_runner_for_draft_extend
+                EagleDraftWorker.cuda_graph_runner_for_draft_extend
             ),
         )
         worker = _bare(EAGLEWorkerV2, _draft_worker=draft, adaptive_controller=None)

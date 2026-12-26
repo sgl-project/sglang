@@ -801,8 +801,11 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
-        m, weight.shape[0], weight.shape[1]
+    elif (
+        _use_cutedsl_bf16_gemm is not None
+        and _use_cutedsl_bf16_gemm(m, weight.shape[0], weight.shape[1])
+        and x.is_contiguous()
+        and weight.is_contiguous()
     ):
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
