@@ -985,6 +985,18 @@ def _message_tools_indices(messages: Any) -> List[int]:
     ]
 
 
+def _coerce_toggle(value: Any) -> bool:
+    """Normalize a request-body on/off toggle.
+
+    Typed clients send JSON booleans, but raw HTTP callers routinely send them as
+    strings, and ``bool("false")`` is ``True`` — which would invert the request.
+    Accept the same spellings the other reasoning toggles accept.
+    """
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
+
+
 class DocSplitOptions(BaseModel):
     """Options for splitting oversized document requests into page batches."""
 
@@ -1255,6 +1267,20 @@ class ChatCompletionRequest(PDRoutingFields):
         r = values.get("reasoning")
         thinking = None
 
+        # Honor the top-level enable_thinking field used by qwen3/glm-5.2
+        # chat templates. Without this, a bare "enable_thinking": false in the
+        # request body is silently dropped (it is not a declared field), so
+        # callers cannot disable thinking via the documented OpenAI-style knob.
+        # Map it onto chat_template_kwargs so the template sees it.
+        top_enable_thinking = values.get("enable_thinking")
+        # Whether the value that survives is still the top-level fallback. Any
+        # higher-priority source below clears it, and only a surviving fallback
+        # may be withheld from a chat_template_kwargs key the caller pinned.
+        from_top_level_only = False
+        if top_enable_thinking is not None:
+            thinking = _coerce_toggle(top_enable_thinking)
+            from_top_level_only = True
+
         if r is not None and isinstance(r, dict):
             effort = r.get("effort")
             if effort is None:
@@ -1267,10 +1293,20 @@ class ChatCompletionRequest(PDRoutingFields):
                 if r.get("enabled") is not None
                 else r.get("enable", False)
             )
-            if isinstance(enabled, str):
-                enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
-            if enabled:
+            if _coerce_toggle(enabled):
                 thinking = True
+                from_top_level_only = False
+            elif top_enable_thinking is not None and (
+                r.get("enabled") is not None or r.get("enable") is not None
+            ):
+                # An explicit nested false outranks the top-level toggle, as this
+                # validator's precedence documents (`enable_thinking` is the
+                # lowest-priority input). Only applied when `enable_thinking` was
+                # actually sent, so requests that never use it behave exactly as
+                # before: an explicit `enabled: false` alone still leaves the
+                # toggle unset.
+                thinking = False
+                from_top_level_only = False
 
         # thinking.effort outranks reasoning.effort and reasoning_effort;
         # chat_template_kwargs still wins, since renderers only fill unset keys.
@@ -1287,8 +1323,10 @@ class ChatCompletionRequest(PDRoutingFields):
         effort = _alias_off_effort(values.get("reasoning_effort"))
         if effort is not None:
             thinking = effort != "none"
+            from_top_level_only = False
         if thinking_type is not None:
             thinking = thinking_type != "disabled"
+            from_top_level_only = False
         elif isinstance(thinking_config, dict) and thinking is None:
             thinking = True
 
@@ -1304,8 +1342,18 @@ class ChatCompletionRequest(PDRoutingFields):
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
-            ctk.setdefault("thinking", thinking)
-            ctk.setdefault("enable_thinking", thinking)
+            #
+            # When the caller pinned one of the two keys and also sent the
+            # top-level `enable_thinking`, filling the other key would flip a
+            # detector that ORs them (`chat_template_kwargs={"thinking": false}`
+            # plus a derived `enable_thinking=True` reads as thinking enabled).
+            # Leave both keys exactly as supplied in that case; requests that do
+            # not use the top-level toggle keep the previous behaviour.
+            if from_top_level_only and ("thinking" in ctk or "enable_thinking" in ctk):
+                pass
+            else:
+                ctk.setdefault("thinking", thinking)
+                ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
         request = handler(values)

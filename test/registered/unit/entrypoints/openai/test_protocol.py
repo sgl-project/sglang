@@ -983,6 +983,122 @@ class TestThinkingObject(unittest.TestCase):
         request = self._request(reasoning_effort="none", thinking={"keep": "all"})
         self.assertIs(request.chat_template_kwargs["thinking"], False)
 
+    # --- top-level enable_thinking (qwen3 / glm templates read it by name) ---
+    def test_top_level_enable_thinking_false_turns_reasoning_off(self):
+        # Not a declared field; without the mapping it was silently dropped.
+        request = self._request(enable_thinking=False)
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+
+    def test_top_level_enable_thinking_true_turns_reasoning_on(self):
+        request = self._request(enable_thinking=True)
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
+    def test_top_level_enable_thinking_is_outranked_by_effort(self):
+        # A more specific input wins, same as for the other toggles.
+        request = self._request(enable_thinking=False, reasoning_effort="high")
+        self.assertIs(request.chat_template_kwargs["thinking"], True)
+
+    def test_top_level_enable_thinking_is_outranked_by_thinking_object(self):
+        request = self._request(enable_thinking=True, thinking={"type": "disabled"})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+
+    def test_explicit_chat_template_kwargs_win_over_top_level(self):
+        request = self._request(
+            enable_thinking=False, chat_template_kwargs={"enable_thinking": True}
+        )
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], True)
+
+    def test_absent_top_level_enable_thinking_sets_nothing(self):
+        self.assertIsNone(self._request().chat_template_kwargs)
+
+    def test_explicit_nested_false_outranks_top_level(self):
+        # `enable_thinking` is the lowest-priority input, so an explicit
+        # `reasoning.enabled=false` must win over it. Without this, both template
+        # toggles stay true and thinking is on despite the caller disabling it.
+        request = self._request(enable_thinking=True, reasoning={"enabled": False})
+        self.assertIs(request.chat_template_kwargs["thinking"], False)
+        self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+
+    def test_pinned_chat_template_key_is_not_completed_by_the_top_level_toggle(self):
+        # A detector may OR `thinking` and `enable_thinking`; injecting the other
+        # key from the top-level toggle would flip `{"thinking": false}` to
+        # thinking enabled. Both keys stay exactly as supplied.
+        request = self._request(
+            enable_thinking=True, chat_template_kwargs={"thinking": False}
+        )
+        self.assertEqual(request.chat_template_kwargs, {"thinking": False})
+
+        request = self._request(
+            enable_thinking=False, chat_template_kwargs={"enable_thinking": True}
+        )
+        self.assertEqual(request.chat_template_kwargs, {"enable_thinking": True})
+
+    def test_a_higher_priority_source_still_completes_a_pinned_key(self):
+        # Only a surviving top-level fallback may be withheld from a pinned key.
+        # `reasoning_effort` outranks it, so both keys must be filled: leaving
+        # `enable_thinking` unset would fall back to the template default.
+        request = self._request(
+            enable_thinking=False,
+            reasoning_effort="none",
+            chat_template_kwargs={"thinking": False},
+        )
+        self.assertEqual(
+            request.chat_template_kwargs,
+            {"thinking": False, "enable_thinking": False},
+        )
+
+    def test_thinking_type_still_completes_a_pinned_key(self):
+        request = self._request(
+            enable_thinking=True,
+            thinking={"type": "disabled"},
+            chat_template_kwargs={"thinking": True},
+        )
+        self.assertEqual(
+            request.chat_template_kwargs,
+            {"thinking": True, "enable_thinking": False},
+        )
+
+    def test_requests_without_the_top_level_toggle_are_unchanged(self):
+        # Everything below already worked before this PR and must keep behaving
+        # the same: the new precedence only applies when `enable_thinking` is sent.
+        self.assertIsNone(
+            self._request(reasoning={"enabled": False}).chat_template_kwargs
+        )
+        request = self._request(
+            chat_template_kwargs={"thinking": False}, reasoning_effort="high"
+        )
+        self.assertEqual(
+            request.chat_template_kwargs, {"thinking": False, "enable_thinking": True}
+        )
+
+    # --- string spellings of the toggles (raw HTTP callers send these) ---
+    def test_top_level_enable_thinking_accepts_string_spellings(self):
+        # bool("false") is True, so a bare bool() would invert the request.
+        for value in ("false", "False", "0", "no", "off", ""):
+            with self.subTest(value=value):
+                request = self._request(enable_thinking=value)
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+        for value in ("true", "True", "1", "yes", "on"):
+            with self.subTest(value=value):
+                request = self._request(enable_thinking=value)
+                self.assertIs(request.chat_template_kwargs["thinking"], True)
+
+    def test_reasoning_enabled_accepts_string_spellings(self):
+        # The string form must behave exactly like the boolean form. (An explicit
+        # `enabled: false` still leaves the toggle unset, as before.)
+        for string_value, bool_value in (("false", False), ("true", True)):
+            with self.subTest(value=string_value):
+                self.assertEqual(
+                    self._request(
+                        reasoning={"enabled": string_value}
+                    ).chat_template_kwargs,
+                    self._request(
+                        reasoning={"enabled": bool_value}
+                    ).chat_template_kwargs,
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
