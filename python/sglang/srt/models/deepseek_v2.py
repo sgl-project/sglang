@@ -103,6 +103,7 @@ from sglang.srt.layers.layer_boundary import (
     is_dense_ffn_fully_dp,
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+from sglang.srt.layers.layer_boundary.layout import batch_on_attention_rows
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -2067,6 +2068,9 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        self.experts.dispatcher.set_attention_rows(
+            batch_on_attention_rows(forward_batch)
+        )
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,

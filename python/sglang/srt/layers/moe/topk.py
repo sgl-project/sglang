@@ -2891,6 +2891,7 @@ def _post_process_topk_ids(
     _fold_pad_into_append = False
     recorder_was_fused = False
     _fold_pad_weights_into_append = False
+    _drop_padded_rows = False
     _megamoe_pad_mask = False
     if _is_cuda:
         # LP path: solve LP outside torch.compile (the solver contains an
@@ -2992,6 +2993,14 @@ def _post_process_topk_ids(
         #
         # Let append kernels materialize padded ids when remapping is disabled.
         eplb_remap_enabled = is_expert_remapping_enabled()
+        # MORI EPv2 drops negative ids at dispatch, so its padded rows reach no
+        # expert. With id 0 they are real rows of expert 0 on the first rank, which
+        # then loads that expert's weights for them.
+        _drop_padded_rows = (
+            get_moe_a2a_backend().is_mori_epv2()
+            and not eplb_remap_enabled
+            and num_shared_topk_slots == 0
+        )
         _fold_pad_into_append = (
             _aiter_append
             and not eplb_remap_enabled
@@ -3007,7 +3016,11 @@ def _post_process_topk_ids(
                     topk_ids, num_token_non_padded, fill_value=router_logits.shape[1]
                 )
         elif not _fold_pad_into_append:
-            _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=0)
+            _mask_topk_ids_padded_region(
+                topk_ids,
+                num_token_non_padded,
+                fill_value=-1 if _drop_padded_rows else 0,
+            )
         if (
             envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.get()
             and envs.SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD.get()
@@ -3175,6 +3188,7 @@ def _post_process_topk_ids(
         and not _skip_hip_pad_mask
         and not _fold_pad_weights_into_append
         and not _megamoe_pad_mask
+        and not _drop_padded_rows
     ):
         # Shared-expert append/remap can introduce non-zero weights after the
         # initial HIP padding mask above. Ensure padded tokens leave this helper

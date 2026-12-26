@@ -752,6 +752,7 @@ def build_decode_registry(
             )
         )
     if enable_num_token_non_padded:
+        from sglang.srt.layers.layer_boundary.layout import batch_on_attention_rows
         from sglang.srt.model_executor.forward_batch_info import (
             compute_local_num_token_non_padded,
             compute_local_num_token_non_padded_cpu,
@@ -770,8 +771,10 @@ def build_decode_registry(
                 if fb.num_token_non_padded is not None:
                     buf.copy_(fb.num_token_non_padded)
                 return
-            sharded = not enable_prefill_cp and attn_tp_sharded_fn(
-                ctx.padded_num_tokens
+            sharded = (
+                not enable_prefill_cp
+                and attn_tp_sharded_fn(ctx.padded_num_tokens)
+                and not batch_on_attention_rows(fb, ctx.padded_num_tokens)
             )
             if fb.global_num_token_non_padded_cpu is not None:
                 # Every writer of the device scalar sets the host count with it,

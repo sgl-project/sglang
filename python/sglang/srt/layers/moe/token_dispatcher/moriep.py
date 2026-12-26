@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import os
 from dataclasses import dataclass
@@ -96,6 +97,12 @@ def mori_recv_bound(local_rows: int, sender_rows: Optional[tuple[int, ...]]) -> 
         or any(rows < 0 for rows in sender_rows)
     ):
         return 0
+    from sglang.srt.layers.layer_boundary.layout import decode_on_attention_rows
+
+    if decode_on_attention_rows() and local_rows == sender_rows[attn_dp_rank]:
+        # Whole rows from every attention-TP rank (or a slice that happens to
+        # hold them all, which this bound also covers).
+        return attn_tp_size * sum(sender_rows)
     base, extra = divmod(sender_rows[attn_dp_rank], attn_tp_size)
     expected_local_rows = base + int(attn_tp_rank < extra)
     if local_rows != expected_local_rows:
@@ -1408,6 +1415,11 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
             self._comm_stream = CommStreamPool.get_stream_from_pool(self.group)
         self._launch_config = _get_epv2_launch_config(self._tbo_enabled)
         self._mori_op = None
+        self._passes_peak_rows = False
+        self._attention_rows = False
+        self._pair_slice = slice(None)
+        # Expert ids of the whole rows while a pair combine is pending, else None.
+        self._pair_topk_ids = None
         self.fp8_quant_func = None
         self.fp4_quant_func = None
         self.mxfp8_quant_func = None
@@ -1488,6 +1500,10 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
         )
         # Keep logical caps on the power-of-two ladder init_mori_epv2_op pre-compiled.
         self._recv_cap_pow2_buckets = _supports_dynamic_recv_cap(self._mori_op)
+        self._passes_peak_rows = (
+            "max_num_inp_token_across_ranks"
+            in inspect.signature(self._mori_op.dispatch).parameters
+        )
 
     @property
     def mori_op(self):
@@ -1499,6 +1515,44 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
             )
             self._initialize_op()
         return self._mori_op
+
+    def _peak_dispatch_rows(self) -> Optional[int]:
+        """An upper bound on the rows any rank dispatches in this call, or None.
+
+        MORI picks its low-latency kernels from it, and ranks that pick
+        differently hang, so it depends only on the DP row counts every rank
+        shares, never on this rank's own rows.
+        """
+        rows = self._dispatch_sender_rows
+        dp_size = get_parallel().attn_dp_size
+        if not self._passes_peak_rows or dp_size == 1:
+            return None
+        if rows is None or len(rows) != dp_size:
+            return None
+        return min(max(rows), self.mori_op.cfg.max_num_inp_token_per_rank)
+
+    def set_attention_rows(self, on_attention_rows: bool) -> None:
+        self._attention_rows = on_attention_rows
+
+    def _takes_pair_combine(self) -> bool:
+        """Whether this call's rows, the same whole rows on every attention-TP rank, are
+        dispatched in slices and gathered by MORI's pair combine. Every rank must agree,
+        so it depends only on shared state. The pair must also hold bit-identical rows, so
+        that both route them alike: true of the sum of two ranks, not of more."""
+        if not self._attention_rows or not envs.SGLANG_MORI_PAIR_COMBINE.get():
+            return False
+        parallel = get_parallel()
+        limit = getattr(self.mori_op, "pair_combine_rows", None)
+        peak = self._peak_dispatch_rows()
+        return (
+            limit is not None
+            and peak is not None
+            and self._comm_stream is None
+            and parallel.attn_tp_size == 2
+            and parallel.attn_cp_size == 1
+            and parallel.tp_size == parallel.moe_ep_size
+            and peak <= limit(2)
+        )
 
     def _get_physical_recv_rows(self) -> int:
         return self.mori_op.cfg.effective_max_recv
@@ -1515,12 +1569,24 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
                 "MORI EPv2 expects BF16 activations before transport quantization; "
                 f"hidden_states.dtype={hidden_states.dtype}"
             )
+        self._pair_slice = slice(None)
+        self._pair_topk_ids = None
+        self._dispatch_sender_rows = self._snapshot_sender_rows()
+        if self._takes_pair_combine():
+            # The split MORI's pair combine and mori_recv_bound expect.
+            parallel = get_parallel()
+            size, rank = parallel.attn_tp_size, parallel.attn_tp_rank
+            base, extra = divmod(hidden_states.shape[0], size)
+            start = rank * base + min(rank, extra)
+            self._pair_slice = slice(start, start + base + int(rank < extra))
+            self._pair_topk_ids = topk_output.topk_ids.to(torch.int32).contiguous()
+            hidden_states = hidden_states[self._pair_slice]
         return super().dispatch_a(hidden_states, topk_output)
 
     def _prepare_topk(self, topk_output):
         return (
-            topk_output.topk_weights.to(torch.float32),
-            topk_output.topk_ids.to(torch.int32),
+            topk_output.topk_weights[self._pair_slice].to(torch.float32),
+            topk_output.topk_ids[self._pair_slice].to(torch.int32),
         )
 
     def dispatch_b(
@@ -1537,6 +1603,9 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
                 else self._recv_cap
             )
             kwargs.update(recv_cap=dispatch_cap, clone_routing=False)
+        peak_rows = self._peak_dispatch_rows()
+        if peak_rows is not None:
+            kwargs["max_num_inp_token_across_ranks"] = peak_rows
         if self._comm_stream is None:
             result = self.mori_op.dispatch(
                 hidden_states, topk_weights, scale, topk_ids, **kwargs
@@ -1599,7 +1668,17 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
         )
 
     def combine_b(self, hidden_states, topk_ids, topk_weights, ready_event):
-        if self._comm_stream is None:
+        if self._pair_topk_ids is not None:
+            out, _ = self.mori_op.combine(
+                hidden_states,
+                None,
+                self._recv_topk_ids,
+                routing=self._routing,
+                pair_size=get_parallel().attn_tp_size,
+                pair_indices=self._pair_topk_ids,
+            )
+            self._pair_topk_ids = None
+        elif self._comm_stream is None:
             out, _ = self.mori_op.combine(
                 hidden_states, None, self._recv_topk_ids, routing=self._routing
             )
@@ -1776,6 +1855,10 @@ class MoriEPDispatcher(BaseDispatcher):
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
         return self._get_impl().combine_b(*inner_state)
+
+    def set_attention_rows(self, on_attention_rows: bool) -> None:
+        if self._is_epv2:
+            self._normal_dispatcher.set_attention_rows(on_attention_rows)
 
     def _get_impl(self) -> _MoriEPDispatcherImplBase:
         if self._is_epv2:
