@@ -203,6 +203,8 @@ class ExpertLocationMetadata:
         logical_count: torch.Tensor,
         *,
         use_flat_topology: bool = False,
+        previous_physical_to_logical_map: Optional[torch.Tensor] = None,
+        enable_locality_matching: bool = False,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
@@ -222,6 +224,11 @@ class ExpertLocationMetadata:
 
         from sglang.srt.eplb import eplb_algorithms
 
+        algorithm = eplb_algorithms.compute_algorithm(
+            raw_algorithm=get_exec().moe.eplb_algorithm,
+            num_groups=num_groups,
+            num_nodes=num_nodes,
+        )
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
@@ -229,13 +236,65 @@ class ExpertLocationMetadata:
                 num_local_physical_experts=num_physical_experts // common["ep_size"],
                 num_groups=num_groups,
                 num_nodes=num_nodes,
-                algorithm=eplb_algorithms.compute_algorithm(
-                    raw_algorithm=get_exec().moe.eplb_algorithm,
-                    num_groups=num_groups,
-                    num_nodes=num_nodes,
-                ),
+                algorithm=algorithm,
             )
         )
+
+        if (
+            enable_locality_matching
+            and previous_physical_to_logical_map is not None
+            and previous_physical_to_logical_map.shape == physical_to_logical_map.shape
+        ):
+            from sglang.srt.eplb.locality_matcher import (
+                match_expert_placement_min_movement,
+                rebuild_logical_to_all_physical_map,
+            )
+
+            is_hierarchical = algorithm in (
+                eplb_algorithms.EplbAlgorithm.deepseek_hierarchical,
+                eplb_algorithms.EplbAlgorithm.deepseek_vec_hierarchical,
+                eplb_algorithms.EplbAlgorithm.elasticity_aware_hierarchical,
+            )
+            active_ranks = None
+            if algorithm in (
+                eplb_algorithms.EplbAlgorithm.elasticity_aware,
+                eplb_algorithms.EplbAlgorithm.elasticity_aware_hierarchical,
+            ):
+                from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+
+                state = ElasticEPStateManager.instance()
+                ranks_tensor = None
+                if state is not None:
+                    # Prefer CPU mirror to avoid an unnecessary GPU->CPU sync.
+                    ranks_tensor = getattr(state, "active_ranks_cpu", None)
+                    if ranks_tensor is None:
+                        ranks_tensor = state.active_ranks
+                if ranks_tensor is None:
+                    ranks_tensor = ElasticEPStateManager.healthy_rank_state()
+                num_gpus = common["ep_size"]
+                if ranks_tensor is not None and len(ranks_tensor) >= num_gpus:
+                    ranks_tensor = ranks_tensor[:num_gpus]
+                    active_ranks = [
+                        bool(x)
+                        for x in (
+                            ranks_tensor.tolist()
+                            if hasattr(ranks_tensor, "tolist")
+                            else ranks_tensor
+                        )
+                    ]
+
+            physical_to_logical_map = match_expert_placement_min_movement(
+                previous_physical_to_logical_map,
+                physical_to_logical_map,
+                num_gpus=common["ep_size"],
+                num_nodes=num_nodes if is_hierarchical else 1,
+                active_ranks=active_ranks,
+            )
+            logical_to_all_physical_map = rebuild_logical_to_all_physical_map(
+                physical_to_logical_map,
+                num_logical_experts=model_config_for_expert_location.num_logical_experts,
+                active_ranks=active_ranks,
+            )
 
         return ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],

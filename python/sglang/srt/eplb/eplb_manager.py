@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Callable, List
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch.cuda
 import torch.distributed as dist
@@ -20,6 +20,11 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.eplb.locality_matcher import (
+    match_expert_placement_min_movement,
+    select_layers_for_rebalance,
+    update_ewma_logical_count,
+)
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
@@ -57,6 +62,7 @@ class EPLBManager:
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._ewma_logical_count: Optional[torch.Tensor] = None
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
         assert (
@@ -89,6 +95,7 @@ class EPLBManager:
     def enable_rebalance(self):
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._ewma_logical_count: Optional[torch.Tensor] = None
         self.reset_generator()
 
     # can be more complex if needed
@@ -142,9 +149,25 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
-        expert_location_metadata = self._compute_expert_location_metadata(
+        ewma_decay = envs.SGLANG_EPLB_EWMA_DECAY.get()
+        self._ewma_logical_count, effective_logical_count = update_ewma_logical_count(
+            self._ewma_logical_count,
             logical_count,
+            ewma_decay,
+        )
+
+        enable_locality_matching = envs.SGLANG_EPLB_LOCALITY_MATCHING.get()
+        old_metadata = get_global_expert_location_metadata()
+
+        expert_location_metadata = self._compute_expert_location_metadata(
+            effective_logical_count,
             broadcast_over_world=is_post_scale_rebalance,
+            previous_physical_to_logical_map=(
+                old_metadata.physical_to_logical_map
+                if old_metadata is not None
+                else None
+            ),
+            enable_locality_matching=enable_locality_matching,
         )
 
         from sglang.srt.elastic_ep.elastic_ep import (
@@ -155,7 +178,28 @@ class EPLBManager:
             init_lplb_solvers,
         )
 
-        update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
+        all_candidate_layer_ids = sorted(
+            list(self._get_model().routed_experts_weights_of_layer.keys())
+        )
+        selected_layer_ids = self._select_rebalance_layer_ids(
+            old_metadata=old_metadata,
+            new_metadata=expert_location_metadata,
+            logical_count=effective_logical_count,
+            candidate_layer_ids=all_candidate_layer_ids,
+            enable_locality_matching=enable_locality_matching,
+            is_post_scale_rebalance=is_post_scale_rebalance,
+        )
+        if not selected_layer_ids:
+            logger.info(
+                "[EPLBManager] Skipped ep rebalancing: 0/%d layers selected by "
+                "locality/hysteresis gate",
+                len(all_candidate_layer_ids),
+            )
+            return
+
+        update_layer_ids_chunks = self._compute_update_layer_ids_chunks(
+            layer_ids=selected_layer_ids
+        )
         all_update_layer_ids = [
             layer_id for chunk in update_layer_ids_chunks for layer_id in chunk
         ]
@@ -351,6 +395,11 @@ class EPLBManager:
         num_groups = ModelConfigForExpertLocation.from_model_config(
             self._model_config
         ).num_groups
+        algorithm = eplb_algorithms.compute_algorithm(
+            raw_algorithm=get_exec().moe.eplb_algorithm,
+            num_groups=num_groups,
+            num_nodes=1,
+        )
         p2l = eplb_algorithms.rebalance_experts(
             tokens_per_expert=logical_count.to(current_p2l.device),
             num_physical_experts=metadata.num_physical_experts,
@@ -358,23 +407,82 @@ class EPLBManager:
             num_groups=num_groups,
             # An arbitrary survivor set need not divide by node.
             num_nodes=1,
-            algorithm=eplb_algorithms.compute_algorithm(
-                raw_algorithm=get_exec().moe.eplb_algorithm,
-                num_groups=num_groups,
-                num_nodes=1,
-            ),
+            algorithm=algorithm,
         )[0].to(current_p2l.device)
         if p2l.shape != current_p2l.shape:
             raise ValueError(f"layout {tuple(p2l.shape)} != {tuple(current_p2l.shape)}")
+        if envs.SGLANG_EPLB_LOCALITY_MATCHING.get():
+            p2l = match_expert_placement_min_movement(
+                current_p2l,
+                p2l,
+                num_gpus=metadata.ep_size,
+                num_nodes=1,
+                active_ranks=self._active_ranks_for_algorithm(
+                    algorithm, num_gpus=metadata.ep_size
+                ),
+            )
         return p2l.contiguous()
 
+    @staticmethod
+    def _read_active_ranks_from_state(
+        *, num_gpus: Optional[int] = None
+    ) -> Optional[List[bool]]:
+        state = ElasticEPStateManager.instance()
+        ranks_tensor = None
+        if state is not None:
+            # Prefer CPU mirror to avoid an unnecessary GPU->CPU sync.
+            ranks_tensor = getattr(state, "active_ranks_cpu", None)
+            if ranks_tensor is None:
+                ranks_tensor = state.active_ranks
+        if ranks_tensor is None:
+            ranks_tensor = ElasticEPStateManager.healthy_rank_state()
+        if ranks_tensor is None:
+            return None
+        if num_gpus is not None:
+            if len(ranks_tensor) < num_gpus:
+                logger.warning(
+                    "[EPLBManager] ignoring short active_ranks state (len=%d < num_gpus=%d)",
+                    len(ranks_tensor),
+                    num_gpus,
+                )
+                return None
+            ranks_tensor = ranks_tensor[:num_gpus]
+        return [
+            bool(x)
+            for x in (
+                ranks_tensor.tolist()
+                if hasattr(ranks_tensor, "tolist")
+                else ranks_tensor
+            )
+        ]
+
+    @staticmethod
+    def _active_ranks_for_algorithm(
+        algorithm, *, num_gpus: Optional[int] = None
+    ) -> Optional[List[bool]]:
+        from sglang.srt.eplb import eplb_algorithms
+
+        if algorithm not in (
+            eplb_algorithms.EplbAlgorithm.elasticity_aware,
+            eplb_algorithms.EplbAlgorithm.elasticity_aware_hierarchical,
+        ):
+            return None
+        return EPLBManager._read_active_ranks_from_state(num_gpus=num_gpus)
+
     def _compute_expert_location_metadata(
-        self, logical_count, *, broadcast_over_world: bool
+        self,
+        logical_count,
+        *,
+        broadcast_over_world: bool,
+        previous_physical_to_logical_map: Optional[torch.Tensor] = None,
+        enable_locality_matching: bool = False,
     ) -> ExpertLocationMetadata:
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
+                previous_physical_to_logical_map=previous_physical_to_logical_map,
+                enable_locality_matching=enable_locality_matching,
             )
 
         current_metadata = get_global_expert_location_metadata()
@@ -424,9 +532,213 @@ class EPLBManager:
 
         return True
 
-    def _compute_update_layer_ids_chunks(self) -> List[List[int]]:
-        all_layer_ids = sorted(
-            list(self._get_model().routed_experts_weights_of_layer.keys())
+    @classmethod
+    def _select_rebalance_layer_ids(
+        cls,
+        *,
+        old_metadata: Optional[ExpertLocationMetadata],
+        new_metadata: ExpertLocationMetadata,
+        logical_count: torch.Tensor,
+        candidate_layer_ids: List[int],
+        enable_locality_matching: bool,
+        is_post_scale_rebalance: bool = False,
+    ) -> List[int]:
+        if is_post_scale_rebalance:
+            return candidate_layer_ids
+        min_gain = envs.SGLANG_EPLB_LAYER_MIN_GAIN.get()
+        target_balancedness = envs.SGLANG_EPLB_LAYER_TARGET_BALANCEDNESS.get()
+        if (
+            old_metadata is None
+            or old_metadata.physical_to_logical_map.shape
+            != new_metadata.physical_to_logical_map.shape
+            or (
+                not enable_locality_matching
+                and min_gain <= 0.0
+                and target_balancedness >= 1.0
+            )
+        ):
+            return candidate_layer_ids
+
+        from sglang.srt.eplb import eplb_algorithms
+
+        raw_algo = get_exec().moe.eplb_algorithm
+        if raw_algo in ("elasticity_aware", "elasticity_aware_hierarchical"):
+            active_ranks = cls._active_ranks_for_algorithm(
+                eplb_algorithms.EplbAlgorithm[raw_algo],
+                num_gpus=new_metadata.ep_size,
+            )
+        elif ElasticEPStateManager.instance() is not None:
+            # Even when eplb_algorithm == "auto", consult live Elastic EP health
+            # so fault-recovery layers are never skipped by balancedness hysteresis.
+            active_ranks = cls._read_active_ranks_from_state(
+                num_gpus=new_metadata.ep_size
+            )
+        else:
+            active_ranks = None
+        selection = select_layers_for_rebalance(
+            old_metadata.physical_to_logical_map,
+            new_metadata.physical_to_logical_map,
+            logical_count,
+            candidate_layer_ids=candidate_layer_ids,
+            num_gpus=new_metadata.ep_size,
+            min_gain=min_gain,
+            target_balancedness=target_balancedness,
+            active_ranks=active_ranks,
+        )
+        if selection.invalid_new_layer_ids:
+            logger.warning(
+                "[EPLBManager] Rejected %d/%d candidate layers whose proposed "
+                "layout regressed active expert coverage or slot validity: %s",
+                len(selection.invalid_new_layer_ids),
+                len(candidate_layer_ids),
+                list(selection.invalid_new_layer_ids),
+            )
+        if selection.recovery_layer_ids:
+            logger.info(
+                "[EPLBManager] Bypassed hysteresis for %d/%d fault-recovery layers: %s",
+                len(selection.recovery_layer_ids),
+                len(candidate_layer_ids),
+                list(selection.recovery_layer_ids),
+            )
+        if selection.skipped_layer_ids:
+            logger.info(
+                "[EPLBManager] Per-layer hysteresis selected %d/%d layers "
+                "(min_gain=%.4f, target_balancedness=%.4f)",
+                len(selection.selected_layer_ids),
+                len(candidate_layer_ids),
+                min_gain,
+                target_balancedness,
+            )
+        selected_ids = list(selection.selected_layer_ids)
+        return cls._sync_selected_layer_ids(
+            selected_ids,
+            candidate_layer_ids,
+            device=new_metadata.physical_to_logical_map.device,
+        )
+
+    @staticmethod
+    def _sync_selected_layer_ids(
+        selected_layer_ids: List[int],
+        candidate_layer_ids: List[int],
+        *,
+        device: torch.device,
+    ) -> List[int]:
+        """Synchronize the selected layer mask across live EP/TP peers.
+
+        Uses the Elastic EP TCPStore over ``live_cohort_ranks()`` when Elastic EP
+        is active (because WORLD still includes exited retirees after a shrink),
+        and otherwise broadcasts over ``get_parallel().tp_group`` so PP stages
+        with different local layer counts never collide on global WORLD.
+        """
+        if (
+            not candidate_layer_ids
+            or not dist.is_available()
+            or not dist.is_initialized()
+            or dist.get_world_size() <= 1
+        ):
+            return selected_layer_ids
+        selected_set = set(selected_layer_ids)
+        mask = torch.tensor(
+            [1 if lid in selected_set else 0 for lid in candidate_layer_ids],
+            dtype=torch.int8,
+            device=device,
+        )
+
+        # Elastic EP path: WORLD still counts exited retirees after shrink, so
+        # coordinate exclusively across live_cohort_ranks() via TCPStore using
+        # a dedicated inbox prefix (distinct from _EXPERT_MAP_INBOX_KEY so a
+        # fast rank 0 cannot overwrite an unread expert-map inbox).
+        if ElasticEPStateManager.instance() is not None:
+            from sglang.srt.elastic_ep.elastic_ep import (
+                _store_or_none,
+                cohort_vote_via_store,
+                live_cohort_ranks,
+            )
+
+            cohort_ranks = list(live_cohort_ranks())
+            if len(cohort_ranks) <= 1:
+                return selected_layer_ids
+            store = _store_or_none("[EPLBManager][layer mask]")
+            if store is not None:
+                group_rank = dist.get_rank()
+                src_rank = min(cohort_ranks)
+                mask_cpu = mask.cpu()
+                key_fmt = "sglang_eplb_layer_mask_{}"
+                if group_rank == src_rank:
+                    blob = mask_cpu.numpy().tobytes()
+                    for peer in cohort_ranks:
+                        if peer != group_rank:
+                            store.set(key_fmt.format(peer), blob)
+                else:
+                    key = key_fmt.format(group_rank)
+                    staged = torch.frombuffer(
+                        bytearray(store.get(key)), dtype=mask_cpu.dtype
+                    )
+                    store.delete_key(key)
+                    mask_cpu.copy_(staged.view(mask_cpu.shape))
+                # Rendezvous so rank 0 cannot overwrite peer inboxes before they read.
+                try:
+                    cohort_vote_via_store(
+                        True, len(cohort_ranks), tag="eplb_layer_mask_sync"
+                    )
+                except RuntimeError as exc:
+                    logger.warning(
+                        "[EPLBManager] layer-mask sync rendezvous warning: %s", exc
+                    )
+                return [
+                    lid
+                    for lid, keep in zip(candidate_layer_ids, mask_cpu.tolist())
+                    if keep
+                ]
+
+        # Standard path: broadcast within this PP stage's TP/EP group so PP>1
+        # stages with different candidate_layer_ids lengths never mismatch.
+        tp_group = None
+        try:
+            tp_group = get_parallel().tp_group
+        except Exception:
+            tp_group = None
+
+        if tp_group is not None:
+            if getattr(tp_group, "world_size", 1) <= 1:
+                return selected_layer_ids
+            src_rank = tp_group.ranks[0] if getattr(tp_group, "ranks", None) else 0
+            cpu_group = getattr(tp_group, "cpu_group", None)
+            dev_group = getattr(tp_group, "device_group", None)
+            if mask.device.type == "cpu" and cpu_group is not None:
+                dist.broadcast(mask, src=src_rank, group=cpu_group)
+            elif dev_group is not None:
+                bcast_tensor = mask
+                if mask.device.type == "cpu" and torch.cuda.is_available():
+                    bcast_tensor = mask.to(device=torch.cuda.current_device())
+                dist.broadcast(bcast_tensor, src=src_rank, group=dev_group)
+                mask = bcast_tensor
+            else:
+                dist.broadcast(mask, src=src_rank)
+        else:
+            bcast_tensor = mask
+            try:
+                backend = dist.get_backend()
+            except Exception:
+                backend = None
+            if (
+                backend == "nccl"
+                and mask.device.type == "cpu"
+                and torch.cuda.is_available()
+            ):
+                bcast_tensor = mask.to(device=torch.cuda.current_device())
+            dist.broadcast(bcast_tensor, src=0)
+            mask = bcast_tensor
+
+        return [lid for lid, keep in zip(candidate_layer_ids, mask.tolist()) if keep]
+
+    def _compute_update_layer_ids_chunks(
+        self, layer_ids: Optional[List[int]] = None
+    ) -> List[List[int]]:
+        all_layer_ids = (
+            sorted(list(self._get_model().routed_experts_weights_of_layer.keys()))
+            if layer_ids is None
+            else list(layer_ids)
         )
         chunk_size = self._rebalance_layers_per_chunk or 1000000
         return list(_chunk_list(all_layer_ids, chunk_size=chunk_size))

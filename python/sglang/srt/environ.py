@@ -1732,6 +1732,15 @@ class Envs:
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
+    # Permute proposed EPLB node/GPU bags and local slots to minimize expert movement
+    # while keeping exact per-GPU load balance.
+    SGLANG_EPLB_LOCALITY_MATCHING = EnvBool(False)
+    # Per-layer hysteresis for EPLB: skip layers already >= target balancedness or whose
+    # projected balancedness (mean / max GPU load) gain is below min gain.
+    SGLANG_EPLB_LAYER_MIN_GAIN = EnvFloat(0.0)
+    SGLANG_EPLB_LAYER_TARGET_BALANCEDNESS = EnvFloat(1.0)
+    # Exponential moving average decay in [0.0, 1.0) for EPLB logical expert counts.
+    SGLANG_EPLB_EWMA_DECAY = EnvFloat(0.0)
 
     # ===================================================================
     # DeepGEMM
