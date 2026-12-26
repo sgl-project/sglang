@@ -351,5 +351,128 @@ class TestNemotronLabsDiffusionConfig(CustomTestCase):
             self.assertNotIn("type", config.rope_parameters)
 
 
+class TestIQuestLoopCoderHybridSWAConfig(CustomTestCase):
+    @staticmethod
+    def _make_config(
+        directory: str,
+        *,
+        arch: str = "IQuestLoopCoderForCausalLM",
+        disable_hybrid_swa_memory: bool = False,
+        **extra,
+    ) -> ModelConfig:
+        payload = {
+            "model_type": "llama",
+            "architectures": [arch],
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 4,
+            "vocab_size": 1024,
+            "max_position_embeddings": 4096,
+            **extra,
+        }
+        with open(os.path.join(directory, "config.json"), "w") as f:
+            json.dump(payload, f)
+        return ModelConfig(
+            model_path=directory, disable_hybrid_swa_memory=disable_hybrid_swa_memory
+        )
+
+    def test_loop_hybrid_swa_detection_and_layer_split(self):
+        cases = (
+            (
+                {
+                    "arch": "IQuestLoopCoderForCausalLM",
+                    "loop_num": 2,
+                    "loop_window_size": 64,
+                },
+                True,
+                8,
+                64,
+                [0, 1, 2, 3],
+                [4, 5, 6, 7],
+            ),
+            (
+                {
+                    "arch": "IQuestLoopCoderForCausalLM",
+                    "loop_num": 2,
+                    "loop_window_size": 64,
+                    "disable_hybrid_swa_memory": True,
+                },
+                False,
+                8,
+                64,
+                None,
+                None,
+            ),
+            (
+                {
+                    "arch": "IQuestLoopCoderForCausalLM",
+                    "loop_num": 1,
+                    "loop_window_size": 64,
+                },
+                False,
+                4,
+                None,
+                None,
+                None,
+            ),
+            (
+                {
+                    "arch": "FutureLoopForCausalLM",
+                    "num_loops": 2,
+                    "loop_window_size": 128,
+                },
+                True,
+                8,
+                128,
+                [0, 1, 2, 3],
+                [4, 5, 6, 7],
+            ),
+            (
+                {"arch": "FutureLoopForCausalLM", "num_loops": 2},
+                False,
+                8,
+                None,
+                None,
+                None,
+            ),
+        )
+        for cfg_kw, is_swa, num_attn, win, full_ids, swa_ids in cases:
+            with self.subTest(**cfg_kw), TemporaryDirectory() as d:
+                mc = self._make_config(d, **cfg_kw)
+                self.assertEqual(mc.is_hybrid_swa, is_swa)
+                self.assertEqual(mc.num_attention_layers, num_attn)
+                self.assertEqual(mc.sliding_window_size, win)
+                self.assertEqual(mc.full_attention_layer_ids, full_ids)
+                self.assertEqual(mc.swa_attention_layer_ids, swa_ids)
+
+    def test_iquest_loop_exclusive_window_and_layer_range(self):
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            resolve_sliding_layer_window_size,
+            resolve_sliding_window_size,
+        )
+        from sglang.srt.models.iquest_loopcoder import IQuestLoopCoderForCausalLM
+        from sglang.test.model_window_utils import built_model
+
+        with TemporaryDirectory() as d_multi, TemporaryDirectory() as d_single:
+            mc = self._make_config(d_multi, loop_num=2, loop_window_size=64)
+            self.assertEqual(
+                resolve_sliding_layer_window_size(IQuestLoopCoderForCausalLM, mc), 63
+            )
+            stub = built_model(
+                IQuestLoopCoderForCausalLM,
+                config=mc.hf_config,
+                model=SimpleNamespace(start_layer=0, end_layer=4),
+            )
+            self.assertEqual((stub.start_layer, stub.end_layer), (0, 4))
+            self.assertEqual(resolve_sliding_window_size(stub, mc), 63)
+
+            mc_single = self._make_config(d_single, loop_num=1, loop_window_size=64)
+            self.assertIsNone(
+                resolve_sliding_layer_window_size(IQuestLoopCoderForCausalLM, mc_single)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

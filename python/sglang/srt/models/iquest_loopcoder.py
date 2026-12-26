@@ -45,6 +45,16 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 
+# Exclusive left window (HF loop_window_size is inclusive).
+def get_attention_sliding_window_size(config: PretrainedConfig) -> Optional[int]:
+    if int(getattr(config, "loop_num", 2) or 1) <= 1:
+        return None
+    window = getattr(config, "loop_window_size", 64)
+    if window is None or window <= 0:
+        return None
+    return window - 1
+
+
 class LoopGateProjection(nn.Module):
     """Gate projection for mixed attention in Loop 2+.
 
@@ -179,8 +189,9 @@ class LoopCoderAttention(nn.Module):
         # Each loop needs a unique layer_id to avoid KV cache conflicts
         self.attn = nn.ModuleList()
         total_layers = getattr(config, "num_hidden_layers", 24)
+        attn_window = get_attention_sliding_window_size(config)
         for loop_idx in range(self.loop_num):
-            sliding_window = -1 if loop_idx == 0 else self.loop_window_size
+            sliding_window = -1 if loop_idx == 0 or attn_window is None else attn_window
             # Use unique layer_id for each loop: loop_idx * total_layers + layer_id
             # This ensures each loop has its own KV cache space
             unique_layer_id = loop_idx * total_layers + layer_id
@@ -417,6 +428,21 @@ class IQuestLoopCoderForCausalLM(nn.Module):
             )
 
         self.logits_processor = LogitsProcessor(config)
+
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
+
+    @staticmethod
+    def sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
+        return get_attention_sliding_window_size(config)
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return self.sliding_layer_window_size(self.config)
 
     @torch.no_grad()
     def forward(

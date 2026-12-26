@@ -3196,5 +3196,88 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
             declare(attn_dp_size=2)
 
 
+class TestIQuestLoopCoderOverrides(CustomTestCase):
+    @staticmethod
+    def _resolve(*, loop_num=2, loop_window_size=64, **server_args):
+        hf_config = SimpleNamespace(
+            architectures=["IQuestLoopCoderForCausalLM"],
+            loop_num=loop_num,
+            loop_window_size=loop_window_size,
+        )
+        sa = ServerArgs(model_path="dummy", **server_args)
+        sa.resolve_once()
+        decls = collect_model_override_declarations(
+            "IQuestLoopCoderForCausalLM", sa, hf_config
+        )
+        validate_declarations(sa, decls)
+        sa._resolved_overrides.extend(decls)
+        return sa
+
+    def test_swa_ratio_override(self):
+        cases = (
+            ({"loop_num": 2, "loop_window_size": 64}, 0.2),
+            (
+                {"loop_num": 2, "loop_window_size": 64, "swa_full_tokens_ratio": 0.5},
+                0.5,
+            ),
+            (
+                {
+                    "loop_num": 2,
+                    "loop_window_size": 64,
+                    "disable_hybrid_swa_memory": True,
+                },
+                0.8,
+            ),
+            ({"loop_num": 2, "loop_window_size": 8192}, 0.8),
+            ({"loop_num": 1, "loop_window_size": 64}, 0.8),
+        )
+        for kw, expected in cases:
+            with self.subTest(**kw):
+                self.assertEqual(
+                    resolution_result(self._resolve(**kw), "swa_full_tokens_ratio"),
+                    expected,
+                )
+
+    def test_hybrid_swa_backend_disable_guards_unsupported_backends(self):
+        from sglang.srt.arg_groups.overrides import _hybrid_swa_memory_backend_disable
+
+        mc = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["IQuestLoopCoderForCausalLM"]),
+            hf_text_config=SimpleNamespace(loop_num=2, loop_window_size=64),
+        )
+        with patch("sglang.srt.arg_groups.overrides.model_config_of", return_value=mc):
+            for backend in ("torch_native", "flex_attention", "wave", "aiter"):
+                for kw in (
+                    {"attention_backend": backend},
+                    {
+                        "prefill_attention_backend": "fa3",
+                        "decode_attention_backend": backend,
+                    },
+                ):
+                    with self.subTest(backend=backend, **kw):
+                        view = SimpleNamespace(
+                            disable_hybrid_swa_memory=False,
+                            attention_backend=kw.get("attention_backend"),
+                            prefill_attention_backend=kw.get(
+                                "prefill_attention_backend"
+                            ),
+                            decode_attention_backend=kw.get("decode_attention_backend"),
+                        )
+                        self.assertEqual(
+                            _hybrid_swa_memory_backend_disable(view),
+                            {"disable_hybrid_swa_memory": True},
+                        )
+
+            for backend in ("fa3", "triton", "flashinfer", "trtllm_mha"):
+                with self.subTest(supported_backend=backend):
+                    view = SimpleNamespace(
+                        disable_hybrid_swa_memory=False,
+                        attention_backend=backend,
+                        prefill_attention_backend=None,
+                        decode_attention_backend=None,
+                    )
+                    self.assertEqual(_hybrid_swa_memory_backend_disable(view), {})
+
+
 if __name__ == "__main__":
     unittest.main()

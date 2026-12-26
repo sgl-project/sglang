@@ -2211,12 +2211,9 @@ class ModelConfig:
         )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
-        if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
-            loop_num = getattr(self.hf_text_config, "loop_num", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(loop_num))
-        if "NanbeigeForCausalLM" in self.hf_config.architectures:
-            num_loops = getattr(self.hf_text_config, "num_loops", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(num_loops))
+        loop_num = _get_loop_num(self.hf_config.architectures, self.hf_text_config)
+        if loop_num > 1:
+            self.num_attention_layers = self.num_hidden_layers * loop_num
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)
@@ -2638,6 +2635,9 @@ class ModelConfig:
             value = getattr(self.hf_text_config, key, None)
             if value is not None:
                 return value
+        loop_swa = _loop_swa_params(self.hf_config.architectures, self.hf_text_config)
+        if loop_swa is not None:
+            return loop_swa[1]
         return None
 
     def _validate_quantize_and_serve_config(self):
@@ -3483,6 +3483,37 @@ def is_layer_types_hybrid_swa_model(
     )
 
 
+def _get_loop_num(
+    model_architectures: Optional[List[str]],
+    hf_text_config: Optional[PretrainedConfig],
+) -> int:
+    if hf_text_config is None:
+        return 1
+    default = 2 if "IQuestLoopCoderForCausalLM" in (model_architectures or ()) else 1
+    return int(
+        getattr(
+            hf_text_config,
+            "loop_num",
+            getattr(hf_text_config, "num_loops", default),
+        )
+        or 1
+    )
+
+
+def _loop_swa_params(
+    model_architectures: Optional[List[str]],
+    hf_text_config: Optional[PretrainedConfig],
+) -> Optional[tuple[int, int]]:
+    if hf_text_config is None:
+        return None
+    loop_num = _get_loop_num(model_architectures, hf_text_config)
+    is_iquest_loop = "IQuestLoopCoderForCausalLM" in (model_architectures or ())
+    window = getattr(hf_text_config, "loop_window_size", 64 if is_iquest_loop else None)
+    if loop_num > 1 and window is not None and window > 0:
+        return loop_num, int(window)
+    return None
+
+
 def _is_listed_hybrid_swa_model(
     model_architectures: List[str],
     hf_text_config: Optional[PretrainedConfig] = None,
@@ -3528,6 +3559,8 @@ def _is_listed_hybrid_swa_model(
             and not getattr(hf_text_config, "sliding_window", 0)
         ):
             return False
+        return True
+    if _loop_swa_params(model_architectures, hf_text_config) is not None:
         return True
     # Also recognize models that explicitly opt-in via their HF text config,
     # so custom hybrid-SWA architectures don't need to be added to the allowlist.
@@ -3646,6 +3679,14 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i in range(num_hidden_layers) if i not in local_layer_id_set
         ]
+    elif (
+        loop_swa := _loop_swa_params(model_architectures, hf_text_config)
+    ) is not None:
+        loop_num, _ = loop_swa
+        full_attention_layer_ids = list(range(num_hidden_layers))
+        swa_attention_layer_ids = list(
+            range(num_hidden_layers, num_hidden_layers * loop_num)
+        )
     elif "UnlimitedOCRForCausalLM" in model_architectures:
         swa_attention_layer_ids = list(range(num_hidden_layers))
         full_attention_layer_ids = []
