@@ -1821,6 +1821,13 @@ class Envs:
     # deployment that expects a pre-seeded cache fails loudly at startup
     # rather than silently eating a cold compile.
     SGLANG_CRASH_ON_JIT_COMPILE = EnvBool(False)
+    # Rebuild, on a thread pool while the model loads, the JIT modules the last
+    # start of this deployment loaded, and record this start's for the next.
+    SGLANG_JIT_PREWARM = EnvBool(True)
+    # The manifest to record into and replay. None = one per deployment under
+    # the JIT cache dir; point it at a file shipped with the image to prewarm a
+    # first start.
+    SGLANG_JIT_PREWARM_MANIFEST = EnvStr(None)
     # Ask the device compiler for per-kernel resource usage (registers, spills,
     # shared memory) and log it at INFO. Changes the build flags, so it compiles
     # into its own cache entry and leaves the normal one alone -- but that entry

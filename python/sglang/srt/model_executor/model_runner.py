@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import math
@@ -597,6 +598,8 @@ class ModelRunner:
             )
             raise
 
+        self._start_jit_prewarm()
+
         # Get available memory before model loading.
         # Stored for later use by alloc_memory_pool().
         self.init_torch_distributed()
@@ -923,6 +926,46 @@ class ModelRunner:
                 local_rank=self.gpu_id,
                 port=self.dist_port,
             )
+
+    def _start_jit_prewarm(self):
+        """Rebuild the JIT modules recorded by the last start in the background."""
+        if self.device != "cuda" or self.is_draft_worker:
+            return
+        if not envs.SGLANG_JIT_PREWARM.get():
+            return
+        from sglang.kernels.jit.utils.compile import cache, prewarm
+
+        path = envs.SGLANG_JIT_PREWARM_MANIFEST.get()
+        if path is None:
+            path = cache.cache_root() / "prewarm" / f"{self._jit_prewarm_key()}.jsonl"
+        prewarm.set_manifest(path)
+        prewarm.start_replay(path)
+
+    def _jit_prewarm_key(self) -> str:
+        """Names one deployment: the model, the GPU and the settings that pick its
+        kernels. The toolkit is left out on purpose: an upgrade empties the cache but
+        leaves the set of modules, which is what the manifest is for."""
+        fields = (
+            "tp_size",
+            "pp_size",
+            "ep_size",
+            "dp_size",
+            "disaggregation_mode",
+            "speculative_algorithm",
+            "attention_backend",
+            "moe_runner_backend",
+            "quantization",
+            "kv_cache_dtype",
+            "page_size",
+        )
+        blob = repr(
+            (
+                self.model_config.hf_config.to_json_string(),
+                torch.cuda.get_device_capability(),
+                [(f, str(getattr(self.server_args, f, None))) for f in fields],
+            )
+        )
+        return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
     def initialize(self):
         self.init_memory_saver_adapter()
