@@ -3,7 +3,7 @@ import logging
 import math
 from array import array
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Any, Iterable, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -1533,6 +1533,39 @@ class Glm5NextDecoderLayer(nn.Module):
         return not is_dense_ffn_fully_dp()
 
 
+_NPU_PREFILL_MAX_INFLIGHT_LAYERS = 5
+
+
+class _NpuLayerRunwayThrottle:
+    """Cap eager prefill layers enqueued ahead of NPU to bound allocator peak.
+
+    Without per-layer backpressure, host dispatch outruns NPU by dozens of
+    layers and pins per-layer cross-stream ``record_stream`` workspaces
+    (HCCL/KDA) in ``NPUCachingAllocator`` until OOM. Synchronizing on an
+    event recorded ``window`` layers earlier bounds live workspace memory
+    while keeping a ``window``-layer async runway at the end of ``forward()``
+    to overlap inter-step host scheduling overhead.
+    """
+
+    def __init__(self, window: int = _NPU_PREFILL_MAX_INFLIGHT_LAYERS):
+        self._window = max(1, int(window))
+        self._events: List[Optional[Any]] = [None] * self._window
+        self._slot = 0
+
+    def wait_before_layer(self) -> None:
+        oldest = self._events[self._slot]
+        if oldest is not None:
+            oldest.synchronize()
+
+    def record_after_layer(self) -> None:
+        ev = self._events[self._slot]
+        if ev is None:
+            ev = torch.npu.Event()
+            self._events[self._slot] = ev
+        ev.record()
+        self._slot = (self._slot + 1) % self._window
+
+
 class Glm5NextModel(nn.Module):
     def __init__(
         self,
@@ -1646,6 +1679,9 @@ class Glm5NextModel(nn.Module):
         self.layers_to_capture = []
         self.dflash_capture = False
         self.enable_a2a_moe = is_moe_input_scattered_across_dp_ranks()
+        self._npu_runway_throttle = (
+            _NpuLayerRunwayThrottle() if (is_npu() and hasattr(torch, "npu")) else None
+        )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -1717,6 +1753,15 @@ class Glm5NextModel(nn.Module):
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
         topk_indices = None
+        use_npu_runway_throttle = (
+            self._npu_runway_throttle is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not forward_batch.forward_mode.is_idle()
+            and not (
+                hasattr(torch.npu, "is_current_stream_capturing")
+                and torch.npu.is_current_stream_capturing()
+            )
+        )
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
@@ -1741,6 +1786,8 @@ class Glm5NextModel(nn.Module):
                         owned = owned or group.world_size > 1
                     aux_hidden_states.capture(aux_hidden_state, owned=owned)
 
+                if use_npu_runway_throttle:
+                    self._npu_runway_throttle.wait_before_layer()
                 layer = self.layers[i]
                 (hidden_states, topk_indices) = layer(
                     positions,
@@ -1753,6 +1800,8 @@ class Glm5NextModel(nn.Module):
                     if i in self.layers_to_capture
                     else None,
                 )
+                if use_npu_runway_throttle:
+                    self._npu_runway_throttle.record_after_layer()
 
         if normal_end_layer != self.end_layer:
             hidden_states = model_forward_stages(
