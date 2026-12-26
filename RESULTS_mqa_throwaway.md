@@ -42,6 +42,8 @@ FlashInfer source: `rosenrodt/flashinfer:primsts-mqa-throwaway-topk-opt` (stacke
 - Independent style-only and correctness reviews completed; all 12 style items and 8 correctness findings resolved.
 
 ## Pending
+- DSv4.1 matched DeepGEMM `fp8_fp4_mqa_logits` + top-k baseline row is queued on SM103 (`/home/brayden/work/ab-mqa-throwaway/bench_dsv41_baseline.py`).
 - Full AgentX fixed-work end-to-end A/B and KL/eval gates.
-- Note: DSv4.1 ratio-2/ratio-1 numbers above have no matched DeepGEMM baseline row yet in this microbenchmark.
-- Note: ML5 prefill at small `(Q=512, N=16384)` is 0.559x of DeepGEMM H=32 because PrimsTS latency stays ~0.40 ms across small shapes; consider gating small prefill shapes back to DeepGEMM before making this default-on.
+
+## Notes
+- ML5 prefill now gates `num_rows * total_keys >= 1 << 24` (`_PRIMSTS_MIN_PREFILL_WORK`) so small shapes like `(Q=512, N=16384)` stay on DeepGEMM (`0.2235 ms` vs `0.4002 ms`) while larger shapes like `(Q=2048, N=32768)` use PrimsTS (`3.361x`).

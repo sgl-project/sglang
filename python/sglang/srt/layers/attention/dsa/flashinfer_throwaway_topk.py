@@ -28,6 +28,9 @@ from sglang.srt.utils.common import ceil_align
 # FlashInfer Throwaway TopK hard limits (flashinfer/attn_scores/mqa_topk.py).
 _PRIMSTS_MAX_QUERY_ROWS = 8192
 _PRIMSTS_MAX_KEYS = 1 << 20
+# Measured on SM103: PrimsTS has ~0.40 ms fixed prefill overhead, slower than
+# DeepGEMM H=32 at Q=512, N=16k (8.4M) and 3.36x faster at Q=2048, N=32k (67.1M).
+_PRIMSTS_MIN_PREFILL_WORK = 1 << 24
 _PRIMSTS_MAX_DECODE_BS = 256
 _PRIMSTS_MAX_NEXT_N = 8
 _PRIMSTS_PREFILL_HEADS = (4, 8, 32, 64)
@@ -231,6 +234,7 @@ class ML5ThrowawayTopK:
             and 0 < total_keys <= _PRIMSTS_MAX_KEYS
             and 0 < batch_size
             and 0 < num_rows
+            and num_rows * total_keys >= _PRIMSTS_MIN_PREFILL_WORK
             and (num_rows <= _PRIMSTS_MAX_QUERY_ROWS or batch_size == 1)
         )
 

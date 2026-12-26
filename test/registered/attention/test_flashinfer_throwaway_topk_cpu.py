@@ -53,13 +53,16 @@ class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
             patch.object(ft, "has_flashinfer_paged_mqa_topk", return_value=True),
         ):
             ok = ft.ML5ThrowawayTopK(num_heads=8, top_k=2048, page_size=64)
-            self.assertTrue(ok.can_prefill(1024, 1, 512))
-            self.assertTrue(ok.can_prefill(1024, 1, 10000))
-            self.assertFalse(ok.can_prefill(1024, 2, 10000))
+            # Small prefill shapes stay on DeepGEMM (PrimsTS ~0.40 ms fixed overhead).
+            self.assertFalse(ok.can_prefill(1024, 1, 512))
+            self.assertFalse(ok.can_prefill(16384, 1, 512))
+            self.assertTrue(ok.can_prefill(32768, 1, 2048))
+            self.assertTrue(ok.can_prefill(16384, 1, 10000))
+            self.assertFalse(ok.can_prefill(16384, 2, 10000))
             self.assertFalse(ok.can_prefill(0, 1, 512))
             self.assertFalse(ok.can_prefill((1 << 20) + 1, 1, 512))
-            self.assertFalse(ok.can_prefill(1024, 0, 512))
-            self.assertFalse(ok.can_prefill(1024, 1, 0))
+            self.assertFalse(ok.can_prefill(32768, 0, 512))
+            self.assertFalse(ok.can_prefill(32768, 1, 0))
             self.assertTrue(ok.can_paged_decode(16, 1, 32768))
             self.assertTrue(ok.can_paged_decode(8, 8, 1 << 20))
             self.assertFalse(ok.can_paged_decode(0, 1, 1024))
