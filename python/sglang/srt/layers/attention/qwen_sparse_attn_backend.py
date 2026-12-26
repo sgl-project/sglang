@@ -539,6 +539,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._mtp_shared_sparse_indices = None
         self._trtllm_workspace = None
         self._trtllm_counters = {}
+        self._fp4_decode_partial_ws: Dict[
+            torch.device, Tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._fp4_decode_graph_ws: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._flydsl_decode_workspace = None
         # FA3 page tables by row width; graphs keep raw pointers to them.
         self._fa3_page_tables: Dict[int, torch.Tensor] = {}
@@ -1246,6 +1250,26 @@ class QwenSparseAttnBackend(AttentionBackend):
             torch.zeros(max_bs, dtype=torch.int32, pin_memory=True) for _ in range(2)
         ]
         self._extend_lens_pin_idx = 0
+        graph_dev = self._graph_seq_lens.device
+        if graph_dev.type == "cuda" and self.runner is not None:
+            model_config = getattr(self.runner, "model_config", None)
+            num_heads = getattr(model_config, "num_attention_heads", 0) or 0
+            head_dim = getattr(model_config, "head_dim", 0) or 0
+            if num_heads > 0 and head_dim == 256:
+                tp_size = max(1, getattr(self.runner, "tp_size", 1) or 1)
+                tp_q_heads = max(1, num_heads // tp_size)
+                num_sms = torch.cuda.get_device_properties(
+                    graph_dev
+                ).multi_processor_count
+                max_split_rows = max(max_num_tokens, 6 * num_sms + max_num_tokens)
+                self._get_fp4_decode_partial_ws(
+                    1,
+                    max_split_rows,
+                    tp_q_heads,
+                    head_dim,
+                    graph_dev,
+                    in_graph=False,
+                )
 
     def _capture_cuda_graph_metadata(
         self,
@@ -1900,6 +1924,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.to(dtype)
         return fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
 
+    @staticmethod
+    def _as_gate_3d(
+        output_gate: Optional[torch.Tensor],
+        num_valid_rows: int,
+        num_output_rows: int,
+        num_qo_heads: int,
+        head_dim: int,
+    ) -> Optional[torch.Tensor]:
+        if output_gate is None or output_gate.shape[0] != num_output_rows:
+            return None
+        g = output_gate[:num_valid_rows]
+        if g.ndim == 3 and g.shape[1] == num_qo_heads and g.shape[2] == head_dim:
+            return g
+        if g.ndim == 2 and g.is_contiguous() and g.shape[1] == num_qo_heads * head_dim:
+            return g.view(num_valid_rows, num_qo_heads, head_dim)
+        return None
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1912,10 +1953,22 @@ class QwenSparseAttnBackend(AttentionBackend):
         output_gate: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        gate_state = [False]
         output = self._forward_extend(
-            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            save_kv_cache,
+            topk_indices,
+            output_gate=output_gate,
+            gate_fused=gate_state,
+            **kwargs,
         )
-        return self._finish_output(output, q.dtype, output_gate)
+        return self._finish_output(
+            output, q.dtype, None if gate_state[0] else output_gate
+        )
 
     def _forward_extend(
         self,
@@ -1926,6 +1979,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        gate_fused: Optional[list] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -1968,11 +2023,27 @@ class QwenSparseAttnBackend(AttentionBackend):
         # DP attention may pad q beyond the indexer's query rows.
         # The kernels see only valid rows; the output is zero-padded to q's row count.
         q = q[:num_valid_rows]
+        valid_gate = (
+            self._as_gate_3d(
+                output_gate,
+                num_valid_rows,
+                num_output_rows,
+                q.shape[1],
+                q.shape[2],
+            )
+            if gate_fused is not None
+            else None
+        )
         if layout is None and self._is_speculative_paged_mode(
             forward_batch.forward_mode
         ):
             output = self._forward_paged_attention(
-                q, layer, forward_batch, topk_indices
+                q,
+                layer,
+                forward_batch,
+                topk_indices,
+                output_gate=valid_gate,
+                gate_fused=gate_fused,
             )
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
@@ -2095,6 +2166,52 @@ class QwenSparseAttnBackend(AttentionBackend):
                         layer.scaling,
                     )
             if output is None:
+                from sglang.kernels.ops.attention.qsa_tcgen05_prefill_sm100 import (
+                    can_use_qsa_tcgen05_prefill_sm100,
+                    qsa_tcgen05_prefill_sm100,
+                )
+                from sglang.srt.batch_invariant_ops import (
+                    is_batch_invariant_mode_enabled,
+                )
+
+                seq_lens_t = torch.tensor(
+                    sequence_lens, dtype=torch.int32, device=q.device
+                )
+                cu_q_i32 = cu_seqlens_q.to(torch.int32).contiguous()
+                if (
+                    not is_batch_invariant_mode_enabled()
+                    and can_use_qsa_tcgen05_prefill_sm100(
+                        q_contig,
+                        k_valid,
+                        v_valid,
+                        topk_indices,
+                        cu_q_i32,
+                        cu_q_i32,
+                        seq_lens_t,
+                        max_seqlen,
+                        self.compress_ratio,
+                        output_gate=valid_gate,
+                    )
+                ):
+                    logger.info_once(
+                        "QSA sparse prefill runs on SM100 tcgen05 GQ16 CUDA kernel"
+                    )
+                    output = qsa_tcgen05_prefill_sm100(
+                        q_contig,
+                        k_valid,
+                        v_valid,
+                        topk_indices,
+                        cu_q_i32,
+                        cu_q_i32,
+                        seq_lens_t,
+                        layer.scaling,
+                        max(extend_lens, default=1),
+                        max_seqlen,
+                        output_gate=valid_gate,
+                    )
+                    if valid_gate is not None and gate_fused is not None:
+                        gate_fused[0] = True
+            if output is None:
                 output = sparse_gqa_fwd_interface_triton(
                     q_contig,
                     k_valid,
@@ -2163,6 +2280,67 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = (None, None)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
+        q_contig = q.contiguous()
+        max_extend_len = max(extend_lens, default=1)
+        output = None
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        batch_invariant = is_batch_invariant_mode_enabled()
+        # For long-context (>8K) or non-block4 FP4 KV prefills on Blackwell,
+        # read directly from the paged NVFP4 pool with hardware cvt + fused gate
+        # (avoids pack_qsa_prefill_kv temp BF16 allocation and fused_sigmoid_mul).
+        from sglang.kernels.arch import current_arch
+
+        arch = current_arch()
+        prefer_tcgen05 = (
+            (arch.is_sm(10, 0) or arch.is_sm(10, 3))
+            and self.compress_ratio == 4
+            and max_seqlen <= 8192
+            and q_contig.shape[0] >= 512
+        )
+        cu_q_i32 = cu_seqlens_q.to(torch.int32).contiguous()
+        if fp4_kv is not None and not batch_invariant and not prefer_tcgen05:
+            from sglang.kernels.ops.attention.qsa_nvfp4_prefill_sm100 import (
+                can_use_qsa_nvfp4_prefill_sm100,
+                qsa_nvfp4_prefill_sm100,
+            )
+
+            req_indices_i32 = req_indices.to(torch.int32).contiguous()
+            if can_use_qsa_nvfp4_prefill_sm100(
+                q_contig,
+                k_cache,
+                v_cache,
+                kv_scales[0],
+                kv_scales[1],
+                topk_indices,
+                req_to_token,
+                req_indices_i32,
+                cu_q_i32,
+                sequence_lens_tensor,
+                output_gate=valid_gate,
+            ):
+                logger.info_once(
+                    "QSA sparse prefill runs on direct paged NVFP4 SM100 CUDA kernel"
+                )
+                output = qsa_nvfp4_prefill_sm100(
+                    q_contig,
+                    k_cache,
+                    v_cache,
+                    kv_scales[0],
+                    kv_scales[1],
+                    topk_indices,
+                    req_to_token,
+                    req_indices_i32,
+                    cu_q_i32,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_extend_len,
+                    output_gate=valid_gate,
+                )
+                if valid_gate is not None and gate_fused is not None:
+                    gate_fused[0] = True
+                return self._pad_extend_output(output, num_output_rows)
+
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,
             v=v_cache,
@@ -2175,25 +2353,56 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=kv_scales[0],
             v_scales=kv_scales[1],
         )
-        q_contig = q.contiguous()
-        output = None
-        if is_fresh_unpadded:
+        if not batch_invariant and prefer_tcgen05:
+            from sglang.kernels.ops.attention.qsa_tcgen05_prefill_sm100 import (
+                can_use_qsa_tcgen05_prefill_sm100,
+                qsa_tcgen05_prefill_sm100,
+            )
+
+            cu_k_i32 = cu_seqlens_k.to(torch.int32).contiguous()
+            if can_use_qsa_tcgen05_prefill_sm100(
+                q_contig,
+                packed_k,
+                packed_v,
+                topk_indices,
+                cu_q_i32,
+                cu_k_i32,
+                sequence_lens_tensor,
+                max_seqlen,
+                self.compress_ratio,
+                output_gate=valid_gate,
+            ):
+                logger.info_once(
+                    "QSA sparse prefill runs on SM100 tcgen05 GQ16 CUDA kernel"
+                )
+                output = qsa_tcgen05_prefill_sm100(
+                    q_contig,
+                    packed_k,
+                    packed_v,
+                    topk_indices,
+                    cu_q_i32,
+                    cu_k_i32,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_extend_len,
+                    max_seqlen,
+                    output_gate=valid_gate,
+                )
+                if valid_gate is not None and gate_fused is not None:
+                    gate_fused[0] = True
+        if output is None and is_fresh_unpadded:
             from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
                 can_use_sparse_gqa_prefill_sm120,
                 sparse_gqa_prefill_sm120,
             )
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-            if (
-                not is_batch_invariant_mode_enabled()
-                and can_use_sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                )
+            if not batch_invariant and can_use_sparse_gqa_prefill_sm120(
+                q_contig,
+                packed_k,
+                packed_v,
+                max_seqlen,
+                topk_indices,
+                cu_seqlens_q,
             ):
                 output = sparse_gqa_prefill_sm120(
                     q_contig,
@@ -2375,6 +2584,33 @@ class QwenSparseAttnBackend(AttentionBackend):
         padded = output.new_zeros((num_rows, output.shape[1]))
         padded[: output.shape[0]].copy_(output)
         return padded
+
+    def _get_fp4_decode_partial_ws(
+        self,
+        num_splits: int,
+        rows: int,
+        num_qo_heads: int,
+        head_dim: int,
+        device: torch.device,
+        in_graph: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        need_out = num_splits * rows * num_qo_heads * head_dim
+        need_lse = num_splits * rows * num_qo_heads
+        ws = self._fp4_decode_partial_ws.get(device)
+        if ws is None or ws[0].numel() < need_out or ws[1].numel() < need_lse:
+            cap_out = max(need_out, ws[0].numel() if ws is not None else 0)
+            cap_lse = max(need_lse, ws[1].numel() if ws is not None else 0)
+            ws = (
+                torch.empty(cap_out, dtype=torch.float32, device=device),
+                torch.empty(cap_lse, dtype=torch.float32, device=device),
+            )
+            self._fp4_decode_partial_ws[device] = ws
+        if in_graph:
+            self._fp4_decode_graph_ws[ws[0].data_ptr()] = ws
+        return (
+            ws[0][:need_out].view(num_splits, rows, num_qo_heads, head_dim),
+            ws[1][:need_lse].view(num_splits, rows, num_qo_heads),
+        )
 
     def _get_fa2_scratch(
         self,
@@ -2697,10 +2933,22 @@ class QwenSparseAttnBackend(AttentionBackend):
         output_gate: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        gate_state = [False]
         output = self._forward_decode(
-            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            save_kv_cache,
+            topk_indices,
+            output_gate=output_gate,
+            gate_fused=gate_state,
+            **kwargs,
         )
-        return self._finish_output(output, q.dtype, output_gate)
+        return self._finish_output(
+            output, q.dtype, None if gate_state[0] else output_gate
+        )
 
     def _forward_decode(
         self,
@@ -2711,6 +2959,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        gate_fused: Optional[list] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -2725,7 +2975,14 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer, forward_batch.out_cache_loc, k, v
             )
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
-        return self._forward_paged_attention(q, layer, forward_batch, topk_indices)
+        return self._forward_paged_attention(
+            q,
+            layer,
+            forward_batch,
+            topk_indices,
+            output_gate=output_gate,
+            gate_fused=gate_fused,
+        )
 
     def _forward_paged_attention(
         self,
@@ -2733,6 +2990,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
+        output_gate: Optional[torch.Tensor] = None,
+        gate_fused: Optional[list] = None,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
         fp4_kv = self._fp4_kv(layer.layer_id)
@@ -2807,6 +3066,81 @@ class QwenSparseAttnBackend(AttentionBackend):
                 batch_invariant=is_batch_invariant_mode_enabled(),
             )
             return output.reshape(q.shape[0], -1)
+        if kv_scales is not None:
+            from sglang.kernels.ops.attention.qsa_nvfp4_sparse_decode import (
+                can_use_qsa_nvfp4_sparse_decode,
+                choose_qsa_nvfp4_decode_splits,
+                qsa_nvfp4_sparse_decode,
+            )
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
+            if row_requests.dtype != torch.int32 or not row_requests.is_contiguous():
+                row_requests = row_requests.to(torch.int32).contiguous()
+            req_to_token = self.req_to_token_pool.req_to_token
+            q_contig = q.contiguous()
+            gate_3d = (
+                self._as_gate_3d(
+                    output_gate,
+                    q_contig.shape[0],
+                    q_contig.shape[0],
+                    q_contig.shape[1],
+                    q_contig.shape[2],
+                )
+                if gate_fused is not None
+                else None
+            )
+            if (
+                not is_batch_invariant_mode_enabled()
+                and can_use_qsa_nvfp4_sparse_decode(
+                    q_contig,
+                    k_buffer,
+                    v_buffer,
+                    kv_scales[0],
+                    kv_scales[1],
+                    req_to_token,
+                    row_requests,
+                    topk_indices,
+                    metadata.sequence_lengths,
+                    output_gate=gate_3d,
+                )
+            ):
+                logger.info_once(
+                    "QSA sparse decode runs on direct paged NVFP4 CUDA kernel"
+                )
+                rows, num_qo_heads, head_dim = q_contig.shape
+                num_splits = choose_qsa_nvfp4_decode_splits(
+                    rows, k_buffer.shape[1], topk_indices.shape[1], q_contig.device
+                )
+                partial_out, partial_lse = self._get_fp4_decode_partial_ws(
+                    num_splits,
+                    rows,
+                    num_qo_heads,
+                    head_dim,
+                    q_contig.device,
+                    in_graph=metadata.is_cuda_graph,
+                )
+                output = qsa_nvfp4_sparse_decode(
+                    q_contig,
+                    k_buffer,
+                    v_buffer,
+                    kv_scales[0],
+                    kv_scales[1],
+                    req_to_token,
+                    row_requests,
+                    topk_indices,
+                    metadata.sequence_lengths,
+                    layer.scaling,
+                    output_gate=gate_3d,
+                    partial_out=partial_out,
+                    partial_lse=partial_lse,
+                    num_splits=num_splits,
+                )
+                if gate_3d is not None and gate_fused is not None:
+                    gate_fused[0] = True
+                return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             logger.info_once("QSA sparse decode runs on trtllm-gen paged decode")
