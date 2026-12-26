@@ -192,7 +192,6 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
   const uint32_t lane = tid % kWarpThreads, warp_id = tid / kWarpThreads;
   const uint32_t request = row / p.num_draft;
   const uint32_t base = crank * kChunk;
-  const uint64_t step = static_cast<uint64_t>(reinterpret_cast<volatile unsigned long long*>(p.state)[kStep]);
   if (tid == 0) {
     s_first = kNone;
     s_last = -1;
@@ -203,6 +202,8 @@ __global__ void __launch_bounds__(kThreads, 1) verify_topp_chain_kernel(const Pa
   asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 
   PDLWaitPrimary<kUsePDL>();
+  // Read after the PDL wait: the previous call's last CTA advanced it (#56677).
+  const uint64_t step = static_cast<uint64_t>(reinterpret_cast<volatile unsigned long long*>(p.state)[kStep]);
 
   const float temperature = p.temperatures[static_cast<int64_t>(request) * p.temperature_stride];
   const float top_p = p.top_ps != nullptr ? p.top_ps[static_cast<int64_t>(request) * p.top_p_stride] : 1.0f;
