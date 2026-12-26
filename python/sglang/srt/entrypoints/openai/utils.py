@@ -172,12 +172,12 @@ def to_openai_style_logprobs(
     def append_top_logprobs(top_logprobs):
         for tokens in top_logprobs:
             if tokens is not None:
-                ret_logprobs.top_logprobs.append(
-                    {
-                        _lossless_token_text(tokenizer, token_id, token_text): logprob
-                        for logprob, token_id, token_text in tokens
-                    }
-                )
+                top = {}
+                for logprob, token_id, token_text in tokens:
+                    text = _lossless_token_text(tokenizer, token_id, token_text)
+                    if text not in top or logprob > top[text]:
+                        top[text] = logprob
+                ret_logprobs.top_logprobs.append(top)
             else:
                 ret_logprobs.top_logprobs.append(None)
 
@@ -207,7 +207,8 @@ def _lossless_token_text(tokenizer, token_id, token_text):
     2. Legitimate U+FFFD text (e.g. GPT-2 token 4210 = bytes [239,191,189])
        round-trips as valid UTF-8, so we keep the original display text.
     3. The latin-1 representation is only applied to genuine fragments (bytes
-       that fail UTF-8 decode), avoiding key collisions in top_logprobs.
+       that fail UTF-8 decode). A fragment can still match valid text (e.g.
+       0xE9 and UTF-8 é), so top_logprobs keeps the highest score per key.
     """
     if token_text is not None and "\ufffd" not in token_text:
         return token_text
