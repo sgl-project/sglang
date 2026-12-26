@@ -16,6 +16,11 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch import Tensor
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    fused_silu_mul_bitexact,
+    residual_gate_add,
+)
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.krea2 import Krea2DitConfig
 from sglang.multimodal_gen.runtime.distributed import (
@@ -38,6 +43,8 @@ from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+_KREA2_SWIGLU = BitExactFusionGate("Krea2 fused SiLU-mul")
 
 
 # --------------------------------------------------------------------------- #
@@ -193,6 +200,33 @@ class RMSNorm(nn.Module):
         return t.to(dtype)
 
 
+def _krea2_silu_mul(gate: Tensor, up: Tensor) -> Tensor:
+    """``silu(gate) * up`` in one kernel, bit-exact vs the eager pair.
+
+    K2 projects gate and up with separate GEMMs, so the combined ``silu_and_mul``
+    kernels do not apply without an extra full-width cat. The two-tensor kernel
+    reproduces aten's bf16 rounding boundaries (fp32 opmath, one round for the
+    gate, one for the product); the first call verifies ``torch.equal`` against
+    the eager pair and disables the fast path permanently on any mismatch.
+    """
+    if (
+        gate.is_cuda
+        and gate.dtype is torch.bfloat16
+        and up.is_cuda
+        and up.dtype is torch.bfloat16
+        and gate.shape == up.shape
+        and gate.is_contiguous()
+        and up.is_contiguous()
+        and gate.numel() > 0
+    ):
+        return _KREA2_SWIGLU.run(
+            lambda: fused_silu_mul_bitexact(gate, up),
+            lambda: F.silu(gate) * up,
+            logger=logger,
+        )
+    return F.silu(gate) * up
+
+
 class SwiGLU(nn.Module):
     def __init__(
         self,
@@ -236,7 +270,7 @@ class SwiGLU(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         gate, _ = self.gate(x)
         up, _ = self.up(x)
-        out, _ = self.down(F.silu(gate) * up)
+        out, _ = self.down(_krea2_silu_mul(gate, up))
         return out
 
 
@@ -580,27 +614,35 @@ class SingleStreamBlock(nn.Module):
         prescale, preshift, pregate, postscale, postshift, postgate = mod.chunk(
             6, dim=-1
         )
-        hidden_states = hidden_states + pregate * self.attn(
-            norm_scale_shift(
-                hidden_states,
-                self.norm1.weight + 1,
-                prescale,
-                preshift,
-                self.norm1.eps,
+        hidden_states = residual_gate_add(
+            hidden_states,
+            self.attn(
+                norm_scale_shift(
+                    hidden_states,
+                    self.norm1.weight + 1,
+                    prescale,
+                    preshift,
+                    self.norm1.eps,
+                ),
+                freqs,
+                key_mask,
+                mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
             ),
-            freqs,
-            key_mask,
-            mask_meta,
-            num_replicated_prefix=num_replicated_prefix,
+            pregate,
         )
-        hidden_states = hidden_states + postgate * self.ff(
-            norm_scale_shift(
-                hidden_states,
-                self.norm2.weight + 1,
-                postscale,
-                postshift,
-                self.norm2.eps,
-            )
+        hidden_states = residual_gate_add(
+            hidden_states,
+            self.ff(
+                norm_scale_shift(
+                    hidden_states,
+                    self.norm2.weight + 1,
+                    postscale,
+                    postshift,
+                    self.norm2.eps,
+                )
+            ),
+            postgate,
         )
         return hidden_states
 
