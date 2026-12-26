@@ -2586,15 +2586,23 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
 class TestTrtllmMhaDcpStartupCheck(CustomTestCase):
     """TRTLLM MHA serves DCP for plain decode only; the rest fails at startup."""
 
-    def _check(self, prefill="triton", arch="Qwen3_5MoeForCausalLM", **overrides):
-        args = ServerArgs(model_path="dummy", tp_size=4, dcp_size=4, **overrides)
+    @staticmethod
+    def _args(prefill="triton", arch="Qwen3_5MoeForCausalLM", kv_heads=8, **overrides):
+        args = ServerArgs(
+            model_path="dummy", **{"tp_size": 4, "dcp_size": 4, **overrides}
+        )
         args.prefill_attention_backend = prefill
         args.decode_attention_backend = "trtllm_mha"
         model_config = MagicMock()
         model_config.hf_config.architectures = [arch]
-        model_config.get_num_kv_heads = lambda tp, dcp=1: 8 // (tp // dcp)
+        model_config.get_num_kv_heads = lambda tp, dcp=1: max(
+            1, kv_heads // (tp // dcp)
+        )
         args._model_config = model_config
-        handle_attention_backend_compatibility(args)
+        return args
+
+    def _check(self, **kwargs):
+        handle_attention_backend_compatibility(self._args(**kwargs))
 
     @override_platform(is_sm100=True)
     def test_plain_decode_with_a_separate_prefill_backend_starts(self):
@@ -2605,11 +2613,32 @@ class TestTrtllmMhaDcpStartupCheck(CustomTestCase):
         cases = {
             "trtllm_mha prefill": dict(prefill="trtllm_mha"),
             "speculative decoding": dict(speculative_algorithm="EAGLE"),
-            "KV heads differ across the DCP group": dict(arch="LlamaForCausalLM"),
         }
         for name, kwargs in cases.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, "dcp-size"):
                 self._check(**kwargs)
+
+    def test_rejects_kv_heads_that_differ_across_the_dcp_group(self):
+        # Attention DP2 splits the KV heads of TP16 over 8 ranks, not 16.
+        for overrides in ({}, dict(tp_size=16, attn_dp_size=2, dcp_size=2)):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(ValueError, "KV heads"),
+            ):
+                handle_context_parallelism(
+                    self._args(arch="LlamaForCausalLM", **overrides)
+                )
+
+    def test_kv_heads_shared_by_the_dcp_group_under_attention_dp_start(self):
+        handle_context_parallelism(
+            self._args(
+                arch="LlamaForCausalLM",
+                kv_heads=4,
+                tp_size=16,
+                attn_dp_size=2,
+                dcp_size=2,
+            )
+        )
 
     @override_platform(is_sm100=False, is_sm90=True)
     def test_rejects_xqa_platforms(self):

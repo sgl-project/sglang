@@ -145,7 +145,7 @@ sglang serve --model-path MODEL_PATH --tp 4 --dcp-size 4 \
   --prefill-attention-backend triton --decode-attention-backend trtllm_mha
 ```
 
-Each rank gathers the DCP group's query heads, runs the trtllm-gen decode kernel on its own KV shard, and merges with an LSE all-gather and an output all-reduce; `--dcp-comm-backend` does not apply to this path. Startup rejects `trtllm_mha` prefill, speculative decoding, and non-SM100 GPUs under `--dcp-size > 1`.
+Each rank gathers the DCP group's query heads, runs the trtllm-gen decode kernel on its own KV shard, and merges with an LSE all-gather and an output all-reduce; `--dcp-comm-backend` does not apply to this path. Startup rejects `trtllm_mha` prefill, speculative decoding, and non-SM100 GPUs under `--dcp-size > 1`. This path serves non-disaggregated deployments only, because PD decode with DCP supports MLA models only.
 
 ### Ascend NPU
 

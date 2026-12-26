@@ -69,7 +69,7 @@ def _check_dcp_kv_head_layout(model_config: Any, tp_size: int, dcp_size: int) ->
     )
     if not kv_head_layout_supported:
         raise ValueError(
-            f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
+            f"--dcp-size {dcp_size} over {tp_size} TP ranks needs each rank to hold "
             f"its DCP group's KV heads, which "
             f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
             "--dcp-size."
@@ -263,7 +263,6 @@ def handle_attention_backend_compatibility(server_args: Any):
                     "a separate prefill backend (e.g. --prefill-attention-backend "
                     "triton) and no speculative decoding."
                 )
-            _check_dcp_kv_head_layout(model_config, cfg.tp_size, cfg.dcp_size)
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 

@@ -2321,7 +2321,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             with use_symmetric_memory(self.dcp_group):
                 q = q.contiguous()
             q = self.dcp_group.all_gather(q, dim=1).contiguous()
-            if kv_dtype == torch.float8_e4m3fn and not use_fused_qkv:
+            if kv_dtype == torch.float8_e4m3fn:
                 q = q.to(torch.float8_e4m3fn)
         else:
             if self.decode_uses_native_fp4 and not self.is_xqa_impl:
