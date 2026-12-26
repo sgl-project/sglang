@@ -2,14 +2,18 @@ import itertools
 
 import torch
 import triton
-from sgl_kernel import topk_sigmoid
+
+from sglang.srt.utils import is_cuda, is_musa
+
+if is_cuda():
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+elif not is_musa():
+    from sgl_kernel import topk_sigmoid
 
 from sglang.srt.environ import envs
 
 # Optional MUSA import
 try:
-    from sglang.srt.utils import is_musa
-
     if is_musa():
         from sglang.srt.hardware_backend.musa.kernels.topk import (
             topk_sigmoid as musa_topk_sigmoid,
@@ -55,6 +59,16 @@ def sglang_topk_sigmoid(
     renormalize: bool,
     correction_bias: torch.Tensor = None,
 ):
+    if is_cuda():
+        return moe_fused_gate(
+            gating_output,
+            correction_bias,
+            topk=topk,
+            scoring_func="sigmoid",
+            renormalize=renormalize,
+        )
+    if is_musa():
+        return musa_topk_sigmoid_fn(gating_output, topk, renormalize, correction_bias)
     num_tokens, num_experts = gating_output.shape
 
     topk_weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")

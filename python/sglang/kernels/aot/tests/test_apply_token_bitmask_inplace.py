@@ -1,8 +1,15 @@
 import sys
 
 import pytest
+import sgl_kernel
 import torch
-from sgl_kernel import apply_token_bitmask_inplace_cuda
+
+if hasattr(sgl_kernel, "apply_token_bitmask_inplace_cuda"):
+    apply_mask = sgl_kernel.apply_token_bitmask_inplace_cuda
+else:
+    from sglang.kernels.ops.grammar.bitmask_ops import (
+        apply_token_bitmask_inplace_triton as apply_mask,
+    )
 
 
 def test_apply_token_bitmask_inplace_kernel():
@@ -15,7 +22,7 @@ def test_apply_token_bitmask_inplace_kernel():
 
     logits_gpu = logits.to("cuda")
     bitmask = torch.tensor([0b1010101010], dtype=torch.int32).to("cuda")
-    apply_token_bitmask_inplace_cuda(logits_gpu, bitmask)
+    apply_mask(logits_gpu, bitmask)
     torch.cuda.synchronize()
     torch.testing.assert_close(logits_gpu, expected.to("cuda"))
 

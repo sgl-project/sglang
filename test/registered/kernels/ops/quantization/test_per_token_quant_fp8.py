@@ -2,7 +2,6 @@ import sys
 
 import pytest
 import torch
-from sgl_kernel import sgl_per_token_quant_fp8 as aot_per_token_quant_fp8
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
@@ -18,7 +17,14 @@ def _run_impl(input: torch.Tensor, *, use_jit: bool):
     if use_jit:
         per_token_quant_fp8(input, output, scale)
     else:
-        aot_per_token_quant_fp8(input, output, scale)
+        values = input.float()
+        limit = torch.full((), 448.0, device=input.device)
+        amax = values.abs().amax(dim=1, keepdim=True)
+        if torch.cuda.get_device_capability(input.device) == (9, 0):
+            scale.copy_(amax * (1.0 / 448.0))
+        else:
+            scale.copy_(amax / limit)
+        output.copy_((values * scale.reciprocal()).clamp(-448, 448))
     return output, scale
 
 
@@ -50,7 +56,7 @@ def _persistent_num_tokens() -> int:
     ],
 )
 def test_per_token_quant_fp8_is_bit_exact(dtype, dispatch, hidden_dim):
-    """Register-cached tiers and the two-pass fallback must match AOT bit-for-bit."""
+    """Register-cached tiers and the two-pass fallback must match the reference bit-for-bit."""
     torch.manual_seed(0)
     num_tokens = 39 if dispatch == "cta" else _warp_dispatch_num_tokens()
     input = torch.randn((num_tokens, hidden_dim), dtype=dtype, device="cuda")
@@ -80,7 +86,7 @@ def test_per_token_quant_fp8_zero_rows_are_bit_exact(dtype, dispatch, hidden_dim
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("dispatch", ["cta", "warp"])
 def test_per_token_quant_fp8_midpoints_are_bit_exact(dtype, dispatch):
-    """FP8 rounding ties must select the same representable value as AOT."""
+    """FP8 rounding ties must select the same representable value as the reference."""
     num_tokens = 1 if dispatch == "cta" else _warp_dispatch_num_tokens()
     midpoint_values = torch.tensor(
         [448.0, 1.0625, 1.1875, 1.375, -1.0625, -1.1875, -1.375],
@@ -101,7 +107,7 @@ def test_per_token_quant_fp8_midpoints_are_bit_exact(dtype, dispatch):
 @pytest.mark.parametrize("hidden_dim", [1024, 1536])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_per_token_quant_fp8_persistent_paths_are_bit_exact(hidden_dim, dtype):
-    """Large batches must use the persistent kernels and stay bit-exact with AOT.
+    """Large batches must use the persistent kernels and stay bit-exact.
 
     hidden_dim 1024 exercises the SAIL AIU load path; 1536 exercises cp.async.
     """
@@ -160,6 +166,9 @@ def test_per_token_quant_fp8_preserves_padded_tail():
     scale = torch.full((17, 1), 2.0, dtype=torch.float32, device="cuda")
 
     per_token_quant_fp8(input, output, scale)
+    expected_q, expected_s = _run_impl(input, use_jit=False)
+    _assert_bitwise_equal(output[:1], expected_q)
+    _assert_bitwise_equal(scale[:1], expected_s)
 
     assert torch.all(output[1:].float() == 1.0)
     assert torch.all(scale[1:] == 2.0)

@@ -3,8 +3,8 @@ import itertools
 
 import torch
 import triton
-from sgl_kernel import moe_align_block_size as sgl_moe_align_block_size
 
+from sglang.kernels.ops.moe import moe_align_block_size as sgl_moe_align_block_size
 from sglang.srt.environ import envs
 from sglang.test.kernels.moe_align import moe_align_block_size_triton
 

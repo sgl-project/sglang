@@ -1,5 +1,4 @@
 #include <ATen/ATen.h>
-#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -9,13 +8,13 @@
 #include <cub/cub.cuh>
 
 #ifdef USE_MUSA
+#include <ATen/MemoryOverlap.h>
 #include <musa_runtime.h>
 
 #include "torch_musa/csrc/core/MUSAGuard.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
-#endif
-
 #include "gguf_moe_weights.cuh"
+#endif
 #include "utils.h"
 
 template <typename scalar_t, int TOPK>
@@ -79,12 +78,9 @@ void moe_sum(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void apply_gguf_moe_weights(torch::Tensor& outputs, const torch::Tensor& weights, const torch::Tensor& ids) {
 #ifdef USE_MUSA
+void apply_gguf_moe_weights(torch::Tensor& outputs, const torch::Tensor& weights, const torch::Tensor& ids) {
   TORCH_CHECK(outputs.device().type() == torch::kMUSA, "outputs must be a MUSA tensor");
-#else
-  TORCH_CHECK(outputs.is_cuda(), "outputs must be a CUDA tensor");
-#endif
   TORCH_CHECK(weights.device() == outputs.device() && ids.device() == outputs.device(), "tensors must share a device");
   TORCH_CHECK(
       outputs.layout() == at::kStrided && weights.layout() == at::kStrided && ids.layout() == at::kStrided,
@@ -108,13 +104,8 @@ void apply_gguf_moe_weights(torch::Tensor& outputs, const torch::Tensor& weights
   if (numel == 0) {
     return;
   }
-#ifdef USE_MUSA
   const c10::musa::OptionalMUSAGuard device_guard(device_of(outputs));
   const musaStream_t stream = c10::musa::getCurrentMUSAStream();
-#else
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(outputs));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-#endif
   constexpr int threads = 256;
   // Reuse each route's ID and score across four coalesced column groups.
   constexpr int columns_per_block = threads * 4;
@@ -145,11 +136,7 @@ void apply_gguf_moe_weights(torch::Tensor& outputs, const torch::Tensor& weights
       }
     });
   });
-#ifdef USE_MUSA
   const auto error = musaGetLastError();
   TORCH_CHECK(error == musaSuccess, "apply_gguf_moe_weights launch failed: ", musaGetErrorString(error));
-#else
-  const auto error = cudaGetLastError();
-  TORCH_CHECK(error == cudaSuccess, "apply_gguf_moe_weights launch failed: ", cudaGetErrorString(error));
-#endif
 }
+#endif

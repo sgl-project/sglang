@@ -11,10 +11,7 @@ _is_cuda = is_cuda()
 _is_cuda_alike = is_cuda_alike()
 
 if _is_cuda_alike:
-    from sgl_kernel import (
-        cutlass_w4a8_moe_mm,
-        get_cutlass_w4a8_moe_mm_data,
-    )
+    from sgl_kernel import cutlass_w4a8_moe_mm
 
 if _is_cuda:
     from sglang.kernels.ops.activation.activation import silu_and_mul
@@ -26,7 +23,8 @@ else:
 
 from sglang.kernels.ops.moe.ep_moe_kernels import (
     compute_cutlass_w4a8_moe_input_scale,
-    cutlass_w4_run_moe_ep_preproess,
+    compute_problem_sizes_w4a8,
+    prepare_w4a8_routes,
     deepep_ll_get_cutlass_w4a8_moe_mm_data,
     deepep_permute_triton_kernel,
     deepep_post_reorder_triton_kernel,
@@ -128,7 +126,7 @@ def cutlass_w4a8_moe(
     if apply_router_weight_on_input:
         assert topk == 1, "apply_router_weight_on_input is only implemented for topk=1"
 
-    # Native expert counts and reorder kernels read contiguous int32 IDs.
+    # The reorder kernels read contiguous int32 IDs.
     topk_ids = topk_ids.contiguous()
 
     device = a.device
@@ -163,7 +161,16 @@ def cutlass_w4a8_moe(
         )
         src2dst = c_map
     else:
-        src2dst = cutlass_w4_run_moe_ep_preproess(topk_ids)
+        src2dst, offsets = prepare_w4a8_routes(topk_ids, num_local_experts)
+        compute_problem_sizes_w4a8(
+            offsets,
+            problem_sizes1,
+            problem_sizes2,
+            n,
+            k,
+            num_local_experts,
+            offsets_out=expert_offsets,
+        )
 
     gateup_input = torch.empty(
         (m * topk, k),
@@ -182,21 +189,6 @@ def cutlass_w4a8_moe(
         m,
         k,
     )
-
-    if not _is_cuda:
-        a_map = torch.empty(topk_ids.numel(), dtype=torch.int32, device=device)
-        c_map = torch.empty(topk_ids.numel(), dtype=torch.int32, device=device)
-        get_cutlass_w4a8_moe_mm_data(
-            topk_ids,
-            expert_offsets,
-            problem_sizes1,
-            problem_sizes2,
-            a_map,
-            c_map,
-            num_local_experts,
-            n,
-            k,
-        )
 
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=torch.bfloat16)
     c2 = torch.empty((m * topk, k), device=device, dtype=torch.bfloat16)
@@ -343,7 +335,7 @@ def cutlass_w4a8_moe_deepep_normal(
     topk = topk_ids_.size(1)
     device = a.device
 
-    reorder_topk_ids, src2dst, _ = deepep_run_moe_deep_preprocess(
+    reorder_topk_ids, src2dst, offsets = deepep_run_moe_deep_preprocess(
         topk_ids_, num_experts
     )
     num_total_tokens = reorder_topk_ids.numel()
@@ -367,23 +359,14 @@ def cutlass_w4a8_moe_deepep_normal(
     )
     per_tensor_quant_fp8(gateup_input_pre_reorder, gateup_input, a1_scale.float(), True)
     del gateup_input_pre_reorder
-    local_topk_ids = topk_ids_
-    local_topk_ids = (
-        torch.where(local_topk_ids == -1, num_experts, topk_ids_).to(torch.int32)
-    ).contiguous()
-
-    a_map = torch.empty((local_topk_ids.numel()), dtype=torch.int32, device=device)
-    c_map = torch.empty((local_topk_ids.numel()), dtype=torch.int32, device=device)
-    get_cutlass_w4a8_moe_mm_data(
-        local_topk_ids,
-        expert_offsets,
+    compute_problem_sizes_w4a8(
+        offsets,
         problem_sizes1,
         problem_sizes2,
-        a_map,
-        c_map,
-        num_experts,
         n,
         k,
+        num_experts,
+        offsets_out=expert_offsets,
     )
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=torch.bfloat16)
     c2 = torch.zeros((m * topk, k), device=device, dtype=torch.bfloat16)

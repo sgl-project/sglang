@@ -30,7 +30,7 @@ limitations under the License.
 #define WARP_SIZE 32
 #endif
 
-#define CEILDIV(x, y) (((x) + (y) - 1) / (y))
+#define CEILDIV(x, y) (((x) + (y)-1) / (y))
 
 #define VEC_SIZE 4
 namespace sglang {
@@ -130,7 +130,7 @@ __global__ void moe_align_single_cta_kernel(
 }
 #endif
 
-template <typename scalar_t>
+template <typename scalar_t, bool kIgnoreNegative>
 __global__ void count_and_sort_expert_tokens_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -140,6 +140,9 @@ __global__ void count_and_sort_expert_tokens_kernel(
   const size_t stride = blockDim.x * gridDim.x;
 
   for (size_t i = tid; i < numel; i += stride) {
+    if constexpr (kIgnoreNegative) {
+      if (topk_ids[i] < 0) continue;
+    }
     int32_t expert_id = topk_ids[i] + 1;
     int32_t rank_post_pad = atomicAdd(&cumsum_buffer[expert_id], 1);
     sorted_token_ids[rank_post_pad] = i;
@@ -163,7 +166,12 @@ __global__ void count_and_sort_checked_expert_tokens_kernel(
   }
 }
 
-template <typename scalar_t, bool kWriteInactivePrefixCount, bool kMapInvalidExpertsToSentinel, bool kPadExpertIds>
+template <
+    typename scalar_t,
+    bool kWriteInactivePrefixCount,
+    bool kMapInvalidExpertsToSentinel,
+    bool kPadExpertIds,
+    bool kIgnoreNegative>
 __global__ void moe_align_block_size_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -211,6 +219,9 @@ __global__ void moe_align_block_size_kernel(
   __syncthreads();
 
   for (size_t i = tid; i < numel; i += stride) {
+    if constexpr (kIgnoreNegative) {
+      if (topk_ids[i] < 0) continue;
+    }
     int expert_id;
     if constexpr (kMapInvalidExpertsToSentinel) {
       expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
@@ -371,7 +382,8 @@ template <
     int32_t fill_threads,
     bool kWriteInactivePrefixCount,
     bool kMapInvalidExpertsToSentinel,
-    bool kPadExpertIds>
+    bool kPadExpertIds,
+    bool kIgnoreNegative>
 __global__ void moe_align_block_size_small_batch_expert_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -415,6 +427,9 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
   }
 
   for (size_t i = tid; i < numel; i += stride) {
+    if constexpr (kIgnoreNegative) {
+      if (topk_ids[i] < 0) continue;
+    }
     int32_t expert_id;
     if constexpr (kMapInvalidExpertsToSentinel) {
       expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
@@ -461,6 +476,9 @@ __global__ void moe_align_block_size_small_batch_expert_kernel(
   }
 
   for (size_t i = tid; i < numel; i += stride) {
+    if constexpr (kIgnoreNegative) {
+      if (topk_ids[i] < 0) continue;
+    }
     int32_t expert_id;
     if constexpr (kMapInvalidExpertsToSentinel) {
       expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
@@ -487,7 +505,8 @@ template <
     int EXPERTS_PER_THREAD,
     bool kWriteInactivePrefixCount,
     bool kMapInvalidExpertsToSentinel,
-    bool kPadExpertIds>
+    bool kPadExpertIds,
+    bool kIgnoreNegative>
 __global__ void moe_align_block_size_kernel_v2(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids,
@@ -537,6 +556,9 @@ __global__ void moe_align_block_size_kernel_v2(
   __syncthreads();
 
   for (size_t i = tid; i < numel; i += blockDim.x) {
+    if constexpr (kIgnoreNegative) {
+      if (topk_ids[i] < 0) continue;
+    }
     if constexpr (kMapInvalidExpertsToSentinel) {
       const int32_t expert_id = sentinel_expert_bucket(topk_ids[i], num_experts);
       atomicAdd(&shared_counts[expert_id], 1);
@@ -625,7 +647,8 @@ template <
     typename scalar_t,
     bool kWriteInactivePrefixCount = false,
     bool kMapInvalidExpertsToSentinel = false,
-    bool kPadExpertIds = false>
+    bool kPadExpertIds = false,
+    bool kIgnoreNegative = false>
 struct MoeAlignBlockSizeKernel {
 #ifndef USE_ROCM
   static void run_single_cta(
@@ -756,7 +779,8 @@ struct MoeAlignBlockSizeKernel {
           fill_threads,
           kWriteInactivePrefixCount,
           kMapInvalidExpertsToSentinel,
-          kPadExpertIds>;
+          kPadExpertIds,
+          kIgnoreNegative>;
       LaunchKernel(dim3(1), dim3(fill_threads + num_thread), stream, shared_mem_size)(
           kernel,
           topk_ids_ptr,
@@ -773,8 +797,12 @@ struct MoeAlignBlockSizeKernel {
       const size_t scan_size = host::round_up_pow2(static_cast<uint32_t>(num_experts));
       const size_t shared_mem_size = (num_experts + (num_experts + 1) + scan_size + WARP_SIZE) * sizeof(int32_t);
 
-      auto align_kernel = moe::
-          moe_align_block_size_kernel<scalar_t, kWriteInactivePrefixCount, kMapInvalidExpertsToSentinel, kPadExpertIds>;
+      auto align_kernel = moe::moe_align_block_size_kernel<
+          scalar_t,
+          kWriteInactivePrefixCount,
+          kMapInvalidExpertsToSentinel,
+          kPadExpertIds,
+          kIgnoreNegative>;
       LaunchKernel(dim3(2), dim3(threads), stream, shared_mem_size)(
           align_kernel,
           topk_ids_ptr,
@@ -806,7 +834,7 @@ struct MoeAlignBlockSizeKernel {
               numel,
               static_cast<int32_t>(num_experts));
         } else {
-          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t>;
+          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t, kIgnoreNegative>;
           LaunchKernel(dim3(actual_blocks), dim3(block_threads), stream)(
               sort_kernel, topk_ids_ptr, sorted_token_ids_ptr, cumsum_buffer_ptr, numel);
         }
@@ -823,7 +851,8 @@ struct MoeAlignBlockSizeKernel {
             EPT,
             kWriteInactivePrefixCount,
             kMapInvalidExpertsToSentinel,
-            kPadExpertIds>;
+            kPadExpertIds,
+            kIgnoreNegative>;
         LaunchKernel(dim3(2), dim3(threads), stream, shared_mem_size)(
             v2_kernel,
             topk_ids_ptr,
@@ -864,7 +893,7 @@ struct MoeAlignBlockSizeKernel {
               numel,
               static_cast<int32_t>(num_experts));
         } else {
-          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t>;
+          auto sort_kernel = moe::count_and_sort_expert_tokens_kernel<scalar_t, kIgnoreNegative>;
           LaunchKernel(dim3(actual_blocks), dim3(block_threads), stream)(
               sort_kernel, topk_ids_ptr, sorted_token_ids_ptr, cumsum_buffer_ptr, numel);
         }

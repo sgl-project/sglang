@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -34,7 +34,6 @@ def _jit_cutlass_prepare_moe_input_module(
         "problem_sizes2",
         "input_permutation",
         "output_permutation",
-        "blockscale_offsets",
     ],
 )
 def cutlass_prepare_moe_input(
@@ -47,7 +46,6 @@ def cutlass_prepare_moe_input(
     num_experts: int,
     n: int,
     k: int,
-    blockscale_offsets: Optional[torch.Tensor] = None,
     *,
     transpose_problem_sizes: bool = False,
 ) -> None:
@@ -55,7 +53,6 @@ def cutlass_prepare_moe_input(
 
     Routes outside [0, num_experts) have output permutation -1. Input-map
     capacity beyond expert_offsets[-1] points at token zero for full gathers.
-    Optional blockscale offsets count per-expert rows rounded up to 128.
     Transposed problem sizes put the token count in N instead of M.
     """
     _jit_cutlass_prepare_moe_input_module(transpose_problem_sizes).prepare(
@@ -68,5 +65,4 @@ def cutlass_prepare_moe_input(
         num_experts,
         n,
         k,
-        blockscale_offsets,
     )

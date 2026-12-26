@@ -23,6 +23,45 @@ class TestCutlassW4A8InactiveRoutes(CustomTestCase):
         if not torch.cuda.is_available():
             raise unittest.SkipTest("CUDA is not available")
 
+    def test_deepep_w4a8_problem_sizes(self):
+        # A partial second tile must publish the final offset, including for empty experts.
+        experts = 257
+        counts = torch.arange(experts, device="cuda", dtype=torch.int32) % 4
+        counts[-1] = 0
+        segments = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        sizes1 = torch.empty((experts, 3), device="cuda", dtype=torch.int32)
+        sizes2 = torch.empty_like(sizes1)
+        for offsets_out in (None, torch.full_like(segments, -1, dtype=torch.int32)):
+            w4a8.compute_problem_sizes_w4a8(
+                counts if offsets_out is None else segments,
+                sizes1,
+                sizes2,
+                96,
+                160,
+                experts,
+                offsets_out=offsets_out,
+            )
+            if offsets_out is not None:
+                torch.testing.assert_close(offsets_out, segments.int())
+            torch.testing.assert_close(
+                sizes1,
+                torch.stack(
+                    (
+                        torch.full_like(counts, 192),
+                        counts,
+                        torch.full_like(counts, 160),
+                    ),
+                    dim=1,
+                ),
+            )
+            torch.testing.assert_close(
+                sizes2,
+                torch.stack(
+                    (torch.full_like(counts, 160), counts, torch.full_like(counts, 96)),
+                    dim=1,
+                ),
+            )
+
     def test_input_scale_excludes_inactive_rows(self):
         """Only local-route rows affect the scale, without changing strided inputs."""
         experts, rows, width = 2, 11, 257
@@ -124,7 +163,7 @@ class TestCutlassW4A8InactiveRoutes(CustomTestCase):
                 output_s=scale,
                 num_local_experts=experts,
             )
-            permutation[0] = w4a8.cutlass_w4_run_moe_ep_preproess(ids)
+            permutation[0], _ = w4a8.prepare_w4a8_routes(ids, experts)
 
         run()
         torch.cuda.synchronize()

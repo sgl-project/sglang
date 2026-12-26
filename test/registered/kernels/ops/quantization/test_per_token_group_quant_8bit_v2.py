@@ -9,24 +9,13 @@ from sglang.kernels.ops.quantization.per_token_group_quant_8bit_v2 import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-
-try:
-    from sgl_kernel import sgl_per_token_group_quant_8bit  # AOT v2 reference op
-except ImportError:
-    sgl_per_token_group_quant_8bit = None
-
-if sgl_per_token_group_quant_8bit is None and not torch.cuda.is_available():
-    pytest.skip("sgl_kernel AOT reference op is unavailable", allow_module_level=True)
-if sgl_per_token_group_quant_8bit is None:
-    raise ImportError("sgl_kernel AOT reference op is unavailable")
-
-from sglang.kernels.ops.quantization.fp8_kernel import (  # noqa: E402
+from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
     fp8_dtype,
     fp8_max,
-    fp8_min,
 )
+
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 G = 128
 
@@ -45,6 +34,55 @@ def _alloc(x_shape, scale_ue8m0):
     )
     x_s.zero_()
     return x_q, x_s
+
+
+def _check_quant(x, q, scales, packed, fused, mask=None, fp32_pow2=False):
+    if fused:
+        gate, up = x.chunk(2, dim=-1)
+        x = torch.nn.functional.silu(gate.float()).to(x.dtype) * up
+    groups = x.float().unflatten(-1, (-1, G))
+    amax = groups.abs().amax(-1).clamp_min(1e-10)
+    scale = amax * (1.0 / float(fp8_max))
+    if packed or fp32_pow2:
+        scale = torch.exp2(scale.log2().ceil())
+    if packed:
+        # Each int32 stores four adjacent groups' biased exponents, low byte first.
+        exp = scale.log2().int() + 127
+        exp = torch.nn.functional.pad(exp, (0, -exp.size(-1) % 4)).unflatten(
+            -1, (-1, 4)
+        )
+        shifts = torch.arange(4, device=x.device) * 8
+        expected_scales = (exp.long() << shifts).sum(-1).int()
+    else:
+        expected_scales = scale
+    codes = (
+        (groups / scale.unsqueeze(-1))
+        .clamp(-float(fp8_max), float(fp8_max))
+        .to(fp8_dtype)
+        .flatten(-2)
+    )
+    expected_codes = codes.view(torch.uint8)
+    if mask is not None:
+        active = torch.arange(x.size(1), device=x.device) < mask[:, None]
+        expected_codes = expected_codes.masked_fill(~active[..., None], 0)
+        expected_scales = expected_scales.masked_fill(~active[..., None], 0)
+    torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+    if packed or fp32_pow2:
+        assert torch.equal(q.view(torch.uint8), expected_codes)
+    else:
+        # Fast reciprocal can round a midpoint to the adjacent FP8 code.
+        torch.testing.assert_close(
+            q.view(torch.uint8).int(), expected_codes.int(), rtol=0, atol=1
+        )
+
+
+def _input(shape, dtype, fused):
+    x = torch.randn(*shape, device="cuda", dtype=dtype)
+    if fused:
+        # Within this grid the fast tanh and eager SiLU round to the same input-dtype value.
+        gate = x.chunk(2, dim=-1)[0]
+        gate.copy_(gate.mul(4).round().clamp(-8, 8).mul(0.25))
+    return x
 
 
 V2_QUANT_CASES = get_ci_test_range(
@@ -71,30 +109,15 @@ V2_QUANT_CASES = get_ci_test_range(
 @pytest.mark.parametrize(
     "dtype,num_tokens,hidden,fuse_silu_and_mul,scale_ue8m0", V2_QUANT_CASES
 )
-def test_v2_jit_matches_aot(dtype, num_tokens, hidden, fuse_silu_and_mul, scale_ue8m0):
-    """JIT v2 must be bit-exact with the AOT v2 across vanilla/silu and float/ue8m0
-    scales (NaiveScheduler)."""
+def test_v2_jit_matches_torch(
+    dtype, num_tokens, hidden, fuse_silu_and_mul, scale_ue8m0
+):
     torch.manual_seed(
         hidden + num_tokens + int(fuse_silu_and_mul) + 7 * int(scale_ue8m0)
     )
     in_hidden = hidden * (2 if fuse_silu_and_mul else 1)
-    x = torch.randn(num_tokens, in_hidden, device="cuda", dtype=dtype)
+    x = _input((num_tokens, in_hidden), dtype, fuse_silu_and_mul)
     out_shape = (num_tokens, hidden)
-
-    q_ref, s_ref = _alloc(out_shape, scale_ue8m0)
-    sgl_per_token_group_quant_8bit(
-        x,
-        q_ref,
-        s_ref,
-        G,
-        1e-10,
-        float(fp8_min),
-        float(fp8_max),
-        scale_ue8m0,
-        fuse_silu_and_mul,
-        None,
-        enable_v2=True,
-    )
 
     x_q, x_s = _alloc(out_shape, scale_ue8m0)
     per_token_group_quant_8bit_v2(
@@ -107,8 +130,18 @@ def test_v2_jit_matches_aot(dtype, num_tokens, hidden, fuse_silu_and_mul, scale_
     )
     torch.cuda.synchronize()
 
-    assert torch.equal(x_q.view(torch.int8), q_ref.view(torch.int8)), "fp8 codes differ"
-    assert torch.equal(x_s, s_ref), "scales differ"
+    _check_quant(x, x_q, x_s, scale_ue8m0, fuse_silu_and_mul)
+
+
+@pytest.mark.parametrize("pow2", [False, True])
+def test_dense_fused_row_major(pow2):
+    x = _input((7, 2048), torch.float16, True)
+    q = torch.empty(7, 1024, device=x.device, dtype=fp8_dtype)
+    scales = torch.empty(7, 1024 // G, device=x.device, dtype=torch.float32)
+    per_token_group_quant_8bit_v2(
+        x, q, scales, G, scale_ue8m0=pow2, fuse_silu_and_mul=True
+    )
+    _check_quant(x, q, scales, False, True, fp32_pow2=pow2)
 
 
 # NOTE: "row-major + scale_ue8m0=True" names two different formats:
@@ -124,7 +157,7 @@ def test_v2_jit_matches_aot(dtype, num_tokens, hidden, fuse_silu_and_mul, scale_
 # Masked (EP-MoE) path: the v2 op only has a masked scheduler for the
 # column-major + ue8m0 + fused-silu+mul + masked combination. Input is 3D
 # [num_experts, tokens_padded, hidden*2]; only tokens < masked_m[e] are processed
-# (padding left untouched → zeros in both). Compare JIT vs AOT bit-exact.
+# (padding left untouched → zeros in both). Check active rows and untouched padding.
 MASKED_V2_CASES = get_ci_test_range(
     # MaskedLayoutScheduler requires hidden / group_size to be divisible by 16.
     list(itertools.product([2, 5], [2048, 4096, 8192], [128, 384])),
@@ -133,30 +166,13 @@ MASKED_V2_CASES = get_ci_test_range(
 
 
 @pytest.mark.parametrize("num_experts,hidden,tokens_pad", MASKED_V2_CASES)
-def test_v2_jit_masked_matches_aot(num_experts, hidden, tokens_pad):
+def test_v2_jit_masked_matches_torch(num_experts, hidden, tokens_pad):
     torch.manual_seed(num_experts * 1000 + hidden + tokens_pad)
-    x = torch.randn(
-        num_experts, tokens_pad, hidden * 2, device="cuda", dtype=torch.bfloat16
-    )
+    x = _input((num_experts, tokens_pad, hidden * 2), torch.bfloat16, True)
     masked_m = torch.randint(
         0, tokens_pad + 1, (num_experts,), device="cuda", dtype=torch.int32
     )
     out_shape = (num_experts, tokens_pad, hidden)
-
-    q_ref, s_ref = _alloc(out_shape, scale_ue8m0=True)
-    sgl_per_token_group_quant_8bit(
-        x,
-        q_ref,
-        s_ref,
-        G,
-        1e-10,
-        float(fp8_min),
-        float(fp8_max),
-        True,
-        True,
-        masked_m,
-        enable_v2=True,
-    )
 
     x_q, x_s = _alloc(out_shape, scale_ue8m0=True)
     per_token_group_quant_8bit_v2(
@@ -170,10 +186,7 @@ def test_v2_jit_masked_matches_aot(num_experts, hidden, tokens_pad):
     )
     torch.cuda.synchronize()
 
-    assert torch.equal(x_q.view(torch.int8), q_ref.view(torch.int8)), (
-        "masked fp8 differ"
-    )
-    assert torch.equal(x_s, s_ref), "masked scales differ"
+    _check_quant(x, x_q, x_s, True, True, masked_m)
 
 
 if __name__ == "__main__":

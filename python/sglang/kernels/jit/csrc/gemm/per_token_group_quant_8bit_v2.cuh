@@ -476,25 +476,31 @@ struct PerTokenGroupQuant8bitV2Kernel {
           masked_m);
     };
 
+    if (masked_layout) {
+      host::RuntimeCheck(
+          is_column_major && scale_ue8m0 && fuse_silu_and_mul,
+          "masked v2 quantization requires fused SiLU and column-major UE8M0 scales");
+      launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
+      return;
+    }
+
+    auto launch_dense = [&](auto colmajor, auto ue8m0) {
+      if (fuse_silu_and_mul) {
+        launch_with_config(TypeTag<NaiveScheduler>{}, colmajor, ue8m0, std::true_type{});
+      } else {
+        launch_with_config(TypeTag<NaiveScheduler>{}, colmajor, ue8m0, std::false_type{});
+      }
+    };
     if (is_column_major) {
-      if (scale_ue8m0) {
-        if (fuse_silu_and_mul) {
-          if (masked_layout)
-            launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
-          else
-            launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
-        } else {
-          launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::true_type{}, std::false_type{});
-        }
-      } else {
-        launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::false_type{}, std::false_type{});
-      }
+      if (scale_ue8m0)
+        launch_dense(std::true_type{}, std::true_type{});
+      else
+        launch_dense(std::true_type{}, std::false_type{});
     } else {
-      if (scale_ue8m0) {
-        launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::true_type{}, std::false_type{});
-      } else {
-        launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::false_type{}, std::false_type{});
-      }
+      if (scale_ue8m0)
+        launch_dense(std::false_type{}, std::true_type{});
+      else
+        launch_dense(std::false_type{}, std::false_type{});
     }
   }
 

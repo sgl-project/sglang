@@ -175,16 +175,7 @@ def moe_align_block_size(
 
     # ===== TO BE REFACTORED ====
     small_batch_no_cumsum = topk_ids.numel() < 1024 and num_experts + 1 <= 64
-    use_jit_align = (
-        return_inactive_prefix_count
-        or pad_expert_ids
-        or use_lora_jit
-        or (
-            _is_cuda
-            and not ignore_invalid_expert
-            and num_experts + 1 > _CUDA_DEFAULT_MAX_BUCKETS
-        )
-    )
+    use_jit_align = _is_cuda or use_lora_jit
     cumsum_buffer = (
         None
         if use_jit_align and small_batch_no_cumsum
@@ -196,7 +187,7 @@ def moe_align_block_size(
         )
 
         jit_moe_align_block_size(
-            topk_ids,
+            topk_ids.contiguous(),
             num_experts + 1,
             block_size,
             sorted_ids,
@@ -206,6 +197,7 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            ignore_invalid_expert=ignore_invalid_expert,
             # Skip single-CTA when disallowed or when buckets exceed one CTA.
             try_single_cta=(
                 allow_single_cta and num_experts + 1 <= _CUDA_DEFAULT_MAX_BUCKETS

@@ -200,11 +200,15 @@ def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_experts: int):
     return reorder_topk_ids, src2dst, seg_indptr
 
 
-def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
+def prepare_w4a8_routes(topk_ids: torch.Tensor, num_experts: int):
     src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int32)
-    if topk_ids.numel() == 0:
-        return src2dst
     sorted_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
+
+    bounds = torch.arange(num_experts + 1, device=topk_ids.device, dtype=topk_ids.dtype)
+    boundaries = torch.searchsorted(sorted_topk_ids, bounds, out_int32=True)
+    offsets = boundaries - boundaries[0]
+    if topk_ids.numel() == 0:
+        return src2dst, offsets
 
     BLOCK_SIZE = 512
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
@@ -212,7 +216,7 @@ def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
         sorted_topk_ids, reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE
     )
 
-    return src2dst
+    return src2dst, offsets
 
 
 @triton.jit
@@ -3110,55 +3114,55 @@ def zero_experts_compute_triton(
 
 @triton.jit
 def compute_problem_sizes_w4a8_kernel(
-    masked_m_ptr,
-    problem_sizes1_ptr,
-    problem_sizes2_ptr,
+    counts_or_offsets,
+    sizes1,
+    sizes2,
+    offsets_out,
     n,
     k,
     num_experts,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = pid < num_experts
-    final_occurrences = tl.load(masked_m_ptr + pid, mask=mask, other=0)
+    expert = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid = expert < num_experts
+    first = tl.load(counts_or_offsets + expert, mask=valid, other=0)
+    if offsets_out is None:
+        count = first
+    else:
+        end = tl.load(counts_or_offsets + expert + 1, mask=valid, other=0)
+        count = end - first
+        tl.store(offsets_out + expert, first, mask=valid)
+        tl.store(offsets_out + expert + 1, end, mask=expert == num_experts - 1)
 
-    ps1_idx_0 = pid * 3
-    ps1_idx_1 = ps1_idx_0 + 1
-    ps1_idx_2 = ps1_idx_0 + 2
-
-    ps2_idx_0 = pid * 3
-    ps2_idx_1 = ps2_idx_0 + 1
-    ps2_idx_2 = ps2_idx_0 + 2
-
-    ps1_mask_0 = ps1_idx_0 < num_experts * 3
-    ps1_mask_1 = ps1_idx_1 < num_experts * 3
-    ps1_mask_2 = ps1_idx_2 < num_experts * 3
-    ps2_mask_0 = ps2_idx_0 < num_experts * 3
-    ps2_mask_1 = ps2_idx_1 < num_experts * 3
-    ps2_mask_2 = ps2_idx_2 < num_experts * 3
-
-    tl.store(problem_sizes1_ptr + ps1_idx_0, 2 * n, mask=ps1_mask_0)
-    tl.store(problem_sizes1_ptr + ps1_idx_1, final_occurrences, mask=ps1_mask_1)
-    tl.store(problem_sizes1_ptr + ps1_idx_2, k, mask=ps1_mask_2)
-
-    tl.store(problem_sizes2_ptr + ps2_idx_0, k, mask=ps2_mask_0)
-    tl.store(problem_sizes2_ptr + ps2_idx_1, final_occurrences, mask=ps2_mask_1)
-    tl.store(problem_sizes2_ptr + ps2_idx_2, n, mask=ps2_mask_2)
+    tl.store(sizes1 + expert * 3, 2 * n, mask=valid)
+    tl.store(sizes1 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes1 + expert * 3 + 2, k, mask=valid)
+    tl.store(sizes2 + expert * 3, k, mask=valid)
+    tl.store(sizes2 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes2 + expert * 3 + 2, n, mask=valid)
 
 
 def compute_problem_sizes_w4a8(
-    masked_m, problem_sizes1, problem_sizes2, n, k, num_experts
+    counts_or_offsets,
+    problem_sizes1,
+    problem_sizes2,
+    n,
+    k,
+    num_experts,
+    *,
+    offsets_out=None,
 ):
-    BLOCK_SIZE = 256
-    grid = lambda meta: (triton.cdiv(num_experts, meta["BLOCK_SIZE"]),)
-    compute_problem_sizes_w4a8_kernel[grid](
-        masked_m,
+    """Use per-expert counts, or copy segment offsets and take their differences."""
+    block_size = 256
+    compute_problem_sizes_w4a8_kernel[(triton.cdiv(num_experts, block_size),)](
+        counts_or_offsets,
         problem_sizes1,
         problem_sizes2,
+        offsets_out,
         n,
         k,
         num_experts,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
     )
     return problem_sizes1, problem_sizes2
 

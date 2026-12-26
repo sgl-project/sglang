@@ -1,4 +1,4 @@
-"""Native GGUF route weighting for CUDA and MUSA builds."""
+"""Native GGUF route weighting for MUSA builds."""
 
 from typing import Callable, Optional
 

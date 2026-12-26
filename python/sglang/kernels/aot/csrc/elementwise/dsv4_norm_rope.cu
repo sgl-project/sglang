@@ -16,17 +16,10 @@ limitations under the License.
 // DeepSeek-V4 indexer Q RoPE + Hadamard + FP8 quant kernel, ported from the JIT kernel in
 // python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh for the ROCm build.
 
-#ifndef USE_ROCM
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
-#else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_fp8.h>
 #include <hip/hip_runtime.h>
-#endif
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -37,19 +30,13 @@ limitations under the License.
 #include "utils.h"
 
 // ============================================================================
-// Platform-compatible type aliases
+// HIP type aliases
 // ============================================================================
-#ifndef USE_ROCM
-using bf16_t = __nv_bfloat16;
-using bf16x2_t = __nv_bfloat162;
-using fp8x2_e4m3_t = __nv_fp8x2_e4m3;
-#else
 using bf16_t = __hip_bfloat16;
 using bf16x2_t = __hip_bfloat162;
 using fp8x2_e4m3_t = uint16_t;
 #ifndef __grid_constant__
 #define __grid_constant__
-#endif
 #endif
 
 // ============================================================================
@@ -88,18 +75,12 @@ __device__ __forceinline__ float bf16_to_float(bf16_t v) {
 }
 
 // ============================================================================
-// FP8 E4M3 helpers (portable CUDA + HIP)
+// FP8 E4M3 helpers
 // ============================================================================
 
 static constexpr float kFP8Max = 448.0f;
 
-#ifndef USE_ROCM
-__device__ __forceinline__ fp8x2_e4m3_t pack_fp8(float x, float y) {
-  x = fmaxf(fminf(x, kFP8Max), -kFP8Max);
-  y = fmaxf(fminf(y, kFP8Max), -kFP8Max);
-  return __nv_fp8x2_e4m3(float2{x, y});
-}
-#elif HIP_FP8_TYPE_OCP && !HIP_FP8_TYPE_FNUZ
+#if HIP_FP8_TYPE_OCP && !HIP_FP8_TYPE_FNUZ
 // gfx950/gfx12xx write OCP e4m3 natively, so take v_cvt_pk_fp8_f32 -- RNE, both lanes in
 // one instruction. Not gfx942: hardware only converts to fnuz there, and this kernel writes
 // E4M3FN on every arch (the indexer caller allocates float8_e4m3fn), so gfx942 keeps the
