@@ -1245,6 +1245,13 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
         # SM12x auto path; hopper_bf16_gemv is the opt-in gemv backend's 1-row kernel.
+        from sglang.kernels.ops.gemm.sm120_router_gemv import (
+            can_use_sm120_router_gemv,
+            sm120_router_gemv,
+        )
+
+        if can_use_sm120_router_gemv(x, layer.weight, bias, layer):
+            return sm120_router_gemv(x, layer.weight)
         if _sm120_pdl_gemv_eligible(x, layer.weight, bias, layer):
             return sm120_pdl_gemv(x, layer.weight)
         if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):

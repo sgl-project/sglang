@@ -257,9 +257,12 @@ def spec_intermediate_bytes_per_req(
         conv_numel = sum(dim * width * d for dim, width in shape.conv)
 
     hv, v_dim, k_dim = shape.temporal
+    hk = shape.num_k_heads_per_tp
+    if hk <= 0 or hv % hk != 0:
+        hk = hv
     if enable_linear_lossless_verify:
         # fp32 (u, k, g) tuples regardless of the state dtype.
-        ssm_bytes = hv * (v_dim + k_dim + 1) * d * torch.float32.itemsize
+        ssm_bytes = (hv * (v_dim + 1) + hk * k_dim) * d * torch.float32.itemsize
     else:
         ssm_bytes = hv * v_dim * k_dim * d * cache_params.dtype.temporal.itemsize
 
@@ -1164,6 +1167,9 @@ class MambaPool:
                 elif lossless_verify:
                     intermediate_ssm_state_cache = None
                     num_heads, value_dim, key_dim = temporal_state_shape
+                    num_k_heads = cache_params.shape.num_k_heads_per_tp
+                    if num_k_heads <= 0 or num_heads % num_k_heads != 0:
+                        num_k_heads = num_heads
                     tuple_shape = (
                         num_mamba_layers,
                         spec_state_size + 1,
@@ -1176,7 +1182,15 @@ class MambaPool:
                         device=device,
                     )
                     intermediate_ssm_k_cache = torch.zeros(
-                        size=(*tuple_shape, key_dim), dtype=torch.float32, device=device
+                        size=(
+                            num_mamba_layers,
+                            spec_state_size + 1,
+                            speculative_num_draft_tokens,
+                            num_k_heads,
+                            key_dim,
+                        ),
+                        dtype=torch.float32,
+                        device=device,
                     )
                     intermediate_ssm_g_cache = torch.zeros(
                         size=tuple_shape, dtype=torch.float32, device=device

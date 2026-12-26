@@ -303,6 +303,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     k_states_buffer=None,
     g_states_buffer=None,
     CACHE_U_TUPLES: tl.constexpr = False,
+    K_TUPLE_HEADS: tl.constexpr = 1,
+    K_TUPLE_GROUP: tl.constexpr = 1,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -628,17 +630,19 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                     + o_v
                 )
                 tl.store(u_ptr, b_v.to(u_ptr.dtype.element_ty), mask=mask_v)
-                # k and g are independent of the V-block, so store them once per
-                # (step, v-head) from the i_v==0 program.
+                # k is shared across GQA/GDN groups when K_TUPLE_HEADS == H, so guard the
+                # HK-strided write by (i_v == 0 and i_hv % K_TUPLE_GROUP == 0).
                 if i_v == 0:
-                    k_ptr = (
-                        k_states_buffer
-                        + cache_idx * cache_steps * HV * K
-                        + step_idx * HV * K
-                        + i_hv * K
-                        + o_k
-                    )
-                    tl.store(k_ptr, b_k.to(k_ptr.dtype.element_ty), mask=mask_k)
+                    if i_hv % K_TUPLE_GROUP == 0:
+                        k_head = i_h if K_TUPLE_HEADS == H else i_hv
+                        k_ptr = (
+                            k_states_buffer
+                            + cache_idx * cache_steps * K_TUPLE_HEADS * K
+                            + step_idx * K_TUPLE_HEADS * K
+                            + k_head * K
+                            + o_k
+                        )
+                        tl.store(k_ptr, b_k.to(k_ptr.dtype.element_ty), mask=mask_k)
                     g_ptr = (
                         g_states_buffer
                         + cache_idx * cache_steps * HV
@@ -827,6 +831,19 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         cache_stride_steps = 0
 
+    if k_states_buffer is not None:
+        k_tuple_heads = int(k_states_buffer.shape[2])
+        assert HV % k_tuple_heads == 0, (
+            f"k_states_buffer heads ({k_tuple_heads}) must divide HV ({HV})"
+        )
+        k_tuple_group = HV // k_tuple_heads
+        assert k_tuple_group == 1 or k_tuple_heads == H, (
+            f"k_states_buffer heads ({k_tuple_heads}) must equal H ({H}) or HV ({HV})"
+        )
+    else:
+        k_tuple_heads = HV
+        k_tuple_group = 1
+
     # ring strides (per-slot rings are contiguous [num_slots, heads, L, dim];
     # the kernel offsets within a slot with MAX_CACHE_LEN and the dim extents).
     if cache_ring:
@@ -926,6 +943,8 @@ def fused_sigmoid_gating_delta_rule_update(
         k_states_buffer=k_states_buffer,
         g_states_buffer=g_states_buffer,
         CACHE_U_TUPLES=u_states_buffer is not None,
+        K_TUPLE_HEADS=k_tuple_heads,
+        K_TUPLE_GROUP=k_tuple_group,
         ring_indices=ring_indices
         if ring_indices is not None
         else initial_state_indices,

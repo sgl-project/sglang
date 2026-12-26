@@ -1789,6 +1789,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             u_tuple_cache = mamba_cache_params.intermediate_ssm_u
             k_tuple_cache = mamba_cache_params.intermediate_ssm_k
             g_tuple_cache = mamba_cache_params.intermediate_ssm_g
+            if u_tuple_cache is not None and k_tuple_cache is not None:
+                assert (
+                    u_tuple_cache.shape[:2] == k_tuple_cache.shape[:2]
+                ), "GDN tuple cache (u, k) slot/step prefix mismatch"
             mamba_pool = self.state_pool
             use_replayssm_fold = (
                 mamba_cache_params.replayssm_rawv is not None

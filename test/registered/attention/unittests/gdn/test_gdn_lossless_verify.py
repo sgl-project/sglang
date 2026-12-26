@@ -260,6 +260,110 @@ class TestGdnLosslessVerify(CustomTestCase):
                     self.assertEqual(per_req * (N + 1), real)
                     self.assertEqual(c.intermediate_ssm is None, lossless)
 
+    def test_k_tuple_cache_uses_hk_heads(self):
+        for h, hv in HEADS:
+            with self.subTest(h=h, hv=hv):
+                pool = _pool(True, 8, h, hv, torch.bfloat16)
+                c = pool.mamba_cache
+                self.assertEqual(c.intermediate_ssm_u.shape[3], hv)
+                self.assertEqual(c.intermediate_ssm_k.shape[3], h)
+                self.assertEqual(c.intermediate_ssm_g.shape[3], hv)
+
+    def test_forward_extend_target_verify_4d_layer_slice_hk_lt_hv(self):
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
+            TritonGDNKernel,
+        )
+
+        d = 8
+        for h, hv in HEADS:
+            with self.subTest(h=h, hv=hv):
+                pool = _pool(True, d, h, hv, torch.bfloat16)
+                _fill([pool], 21 + h)
+                captured = []
+                triton_verify = TritonGDNKernel()
+
+                def _fake_verify_conv_update(mixed_qkv_reshaped, *args, **kwargs):
+                    return mixed_qkv_reshaped
+
+                def _fake_target_verify(**kw):
+                    captured.append(kw)
+                    return torch.zeros(
+                        1, N * d, hv, V, dtype=torch.bfloat16, device=DEVICE
+                    )
+
+                backend = types.SimpleNamespace(
+                    prefill_graph_metadata=None,
+                    mis_metadata=None,
+                    requires_contiguous_prefill_state=False,
+                    _lossless_kernel_checked=False,
+                    state_layer_cache=lambda lid: pool.mamba_cache.at_layer_idx(lid),
+                    state_pool=pool,
+                    req_to_token_pool=types.SimpleNamespace(size=MAMBA_SLOTS),
+                    verify_intermediate_state_indices=torch.arange(
+                        N + 1, dtype=torch.int32, device=DEVICE
+                    ),
+                    forward_metadata=types.SimpleNamespace(
+                        query_start_loc=torch.arange(
+                            0, N * d + 1, d, dtype=torch.int32, device=DEVICE
+                        ),
+                        mamba_cache_indices=torch.tensor(
+                            SLOTS, dtype=torch.int32, device=DEVICE
+                        ),
+                        retrieve_next_token=None,
+                        retrieve_next_sibling=None,
+                        retrieve_parent_token=None,
+                        verify_scratch_rows=None,
+                    ),
+                    _split_eager_qkv=lambda lyr, mqkv: (
+                        mqkv[..., : h * K].view(1, N * d, h, K),
+                        mqkv[..., h * K : 2 * h * K].view(1, N * d, h, K),
+                        mqkv[..., 2 * h * K :].view(1, N * d, hv, V),
+                    ),
+                    _arena_verify_indices=lambda *a, **kw: None,
+                    kernel_dispatcher=types.SimpleNamespace(
+                        verify_kernel=triton_verify,
+                        verify_conv_update=_fake_verify_conv_update,
+                        target_verify=_fake_target_verify,
+                    ),
+                )
+                backend._assert_lossless_verify_kernel = (
+                    lambda: GDNAttnBackend._assert_lossless_verify_kernel(backend)
+                )
+
+                layer = types.SimpleNamespace(
+                    layer_id=0,
+                    conv_weights=None,
+                    bias=None,
+                    activation="silu",
+                    A_log=torch.zeros(hv, dtype=torch.float32, device=DEVICE),
+                    dt_bias=torch.zeros(hv, dtype=torch.float32, device=DEVICE),
+                    num_v_heads=hv,
+                    head_v_dim=V,
+                )
+                forward_batch = types.SimpleNamespace(
+                    forward_mode=types.SimpleNamespace(is_target_verify=lambda: True),
+                    req_pool_indices=torch.arange(N, dtype=torch.int32, device=DEVICE),
+                    spec_info=types.SimpleNamespace(draft_token_num=d),
+                )
+                mixed_qkv = torch.zeros(
+                    N * d, 2 * h * K + hv * V, dtype=torch.bfloat16, device=DEVICE
+                )
+                a = torch.zeros(N * d, hv, dtype=torch.bfloat16, device=DEVICE)
+                b = torch.zeros(N * d, hv, dtype=torch.bfloat16, device=DEVICE)
+
+                out = GDNAttnBackend.forward_extend(
+                    backend, layer, forward_batch, mixed_qkv, a, b
+                )
+                self.assertEqual(out.shape, (1, N * d, hv, V))
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(
+                    tuple(captured[0]["u_states_buffer"].shape), (N + 1, d, hv, V)
+                )
+                self.assertEqual(
+                    tuple(captured[0]["k_states_buffer"].shape), (N + 1, d, h, K)
+                )
+
     def test_bit_exact_against_snapshot_verify(self):
         for h, hv in HEADS:
             for d in (2, 3, 4, 8, 16):

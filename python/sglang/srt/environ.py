@@ -1922,6 +1922,8 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # SM120 zero-splitK warp-GEMV for small-M MoE router gates (M <= 4, K=2048, N=256).
+    SGLANG_SM120_ROUTER_NOSPLITK = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM Mega MoE
