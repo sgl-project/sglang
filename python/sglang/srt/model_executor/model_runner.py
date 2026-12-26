@@ -214,6 +214,7 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
     resolve_layer_indices,
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+    WeightLoadMemory,
     build_load_config,
     load_kv_cache_scales,
     load_model_with_memory_saver,
@@ -303,12 +304,7 @@ from sglang.srt.state_capturer.routed_experts import (
     get_global_experts_capturer,
     set_global_experts_capturer,
 )
-from sglang.srt.utils import (
-    get_available_gpu_memory,
-    is_npu,
-    set_cuda_arch,
-    slow_rank_detector,
-)
+from sglang.srt.utils import is_npu, set_cuda_arch, slow_rank_detector
 from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device_timer import device_timer_ctx
@@ -1747,10 +1743,8 @@ class ModelRunner:
 
     def load_model(self):
         tic_total = time.perf_counter()
-        before_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
-        logger.info(
-            f"Load weight begin. avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
-        )
+        before = WeightLoadMemory.capture(self.device, self.gpu_id)
+        logger.info(f"Load weight begin. avail mem={before.available_gib:.2f} GB")
 
         # This can reduce thread conflicts and speed up weight loading.
         if self.device != "cpu":
@@ -1851,13 +1845,9 @@ class ModelRunner:
         with sync_after_load(
             load_group=self.load_group, deferred=self.startup_weight_load is not None
         ):
-            self._finish_model_load(
-                tic_total=tic_total, before_avail_memory=before_avail_memory
-            )
+            self._finish_model_load(tic_total=tic_total, before=before)
 
-    def _finish_model_load(
-        self, *, tic_total: float, before_avail_memory: float
-    ) -> None:
+    def _finish_model_load(self, *, tic_total: float, before: WeightLoadMemory) -> None:
         # Same leaf `configure_kv_cache_dtype` reads: the bag, not the startup
         # record, so the FP8 gate and the pool cannot disagree after an
         # override. (The runner's own stamp is not set yet -- load_model runs
@@ -1879,8 +1869,8 @@ class ModelRunner:
 
         self.dtype = self.model_config.dtype
 
-        after_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
-        self.weight_load_mem_usage = before_avail_memory - after_avail_memory
+        after = WeightLoadMemory.capture(self.device, self.gpu_id)
+        self.weight_load_mem_usage = after.usage_since(before)
         self.weight_load_time = time.perf_counter() - tic_total
         # Get quantization config from ModelConfig
         # This handles both config.json (standard) and hf_quant_config.json (ModelOpt)
@@ -1892,7 +1882,7 @@ class ModelRunner:
                 f"elapsed={self.weight_load_time:.2f} s, "
                 f"type={type(self.model).__name__}, "
                 f"{quant_str + ', ' if quant_str else ''}"
-                f"avail mem={after_avail_memory:.2f} GB, "
+                f"avail mem={after.available_gib:.2f} GB, "
                 f"mem usage={self.weight_load_mem_usage:.2f} GB."
             )
 
