@@ -61,6 +61,7 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
     """Refuse the DFLASH MLA drafts this backend cannot serve under DCP; a compact
     draft window is settled later, as for the MLA-only backends."""
     from sglang.srt.speculative.dflash_utils import (
+        get_dflash_is_causal,
         get_dflash_layer_types,
         parse_dflash_draft_config,
     )
@@ -81,6 +82,12 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
             "The triton draft attention backend serves only sliding_attention "
             f"DFLASH mla drafts under --dcp-size > 1 (layer_types={layer_types}); "
             "serve full-attention drafts without DCP."
+        )
+    if get_dflash_is_causal(draft_hf_config) is False:
+        raise ValueError(
+            "The triton draft attention backend runs DFLASH mla drafts causally "
+            "under --dcp-size > 1; this draft is non-causal (is_causal=False or "
+            "dflash_config.causal=False)."
         )
 
 

@@ -450,6 +450,13 @@ def _get_dflash_config(config: Any) -> dict:
         return {}
 
 
+def get_dflash_is_causal(config: Any) -> Optional[bool]:
+    is_causal = _cfg_get(_get_text_config(config), "is_causal")
+    if is_causal is None:
+        is_causal = _get_dflash_config(config).get("causal")
+    return is_causal
+
+
 def is_nemotron_35_draft_config(config: Any) -> bool:
     """Identify the published Nemotron 3.5 DFlash/DSpark draft layout.
 

@@ -80,6 +80,7 @@ from sglang.srt.speculative.dflash_candidate_topk import (
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
+    get_dflash_is_causal,
     get_dflash_layer_types,
     is_dense_head_weight,
     is_nemotron_35_draft_config,
@@ -158,8 +159,7 @@ def _width_adapter(in_features: int, out_features: int) -> nn.Module:
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
     """Honor explicit causality while preserving legacy layer defaults."""
-    text_config = config.get_text_config()
-    is_causal = getattr(text_config, "is_causal", None)
+    is_causal = get_dflash_is_causal(config)
     if is_causal is None:
         return default
     return AttentionType.DECODER if is_causal else AttentionType.ENCODER_ONLY
@@ -170,7 +170,9 @@ def _get_dflash_layer_attention_params(
 ) -> Tuple[int, AttentionType]:
     layer_types = get_dflash_layer_types(config)
     if layer_types is None:
-        return -1, AttentionType.ENCODER_ONLY
+        return -1, _get_dflash_attention_type(
+            config, default=AttentionType.ENCODER_ONLY
+        )
     if layer_id >= len(layer_types):
         raise ValueError(
             "DFLASH config.layer_types must contain one entry per draft layer. "
@@ -643,7 +645,8 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             ):
                 raise ValueError(
                     f"{draft_attention_backend} runs DFLASH MLA draft attention "
-                    "causally; this draft sets is_causal=False."
+                    "causally; this draft is non-causal (is_causal=False or "
+                    "dflash_config.causal=False)."
                 )
         rope_theta, rope_scaling = get_rope_config(config)
         if rope_scaling is not None and rope_scaling.get(
