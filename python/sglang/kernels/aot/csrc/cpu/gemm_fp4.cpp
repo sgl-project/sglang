@@ -432,8 +432,6 @@ INSTANTIATE_TINYGEMM_MXFP4_TEMPLATE(at::Half, float);
 // scales2: [N, K / G], actual layout: [N / BLOCK_N, K / G, BLOCK_N]
 at::Tensor mxfp4_scaled_mm_cpu(
     at::Tensor& mat1, at::Tensor& mat2, at::Tensor& scales2, const std::optional<at::Tensor>& bias, bool is_vnni) {
-  auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
-
   CHECK_INPUT(mat1);
   CHECK_INPUT(mat2);
   CHECK_INPUT(scales2);
@@ -445,6 +443,7 @@ at::Tensor mxfp4_scaled_mm_cpu(
   // mxfp4 supports only group size of 32 (2^5)
   constexpr int64_t group_size = 32;
 
+  TORCH_CHECK(K > 0 && K % group_size == 0, "mxfp4_scaled_mm_cpu: K must be a positive multiple of 32, got ", K);
   CHECK_EQ(mat1.size(1), K);
   CHECK_EQ(scales2.numel(), N * K >> 5);
 
@@ -452,6 +451,8 @@ at::Tensor mxfp4_scaled_mm_cpu(
   TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "mxfp4_scaled_mm_cpu: expect A to be bfloat16 or half.");
   TORCH_CHECK(mat2.scalar_type() == at::kByte, "mxfp4_scaled_mm_cpu: expect mat2 to be uint8.");
   TORCH_CHECK(scales2.scalar_type() == at::kByte, "mxfp4_scaled_mm_cpu: expect scales to be uint8.");
+
+  auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
   auto out = at::empty({M, N}, mat1.options());
 
   constexpr int64_t BLOCK_N = block_size_n();
@@ -1103,7 +1104,7 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
   const int64_t packed_K = get_row_size(CPUQuantMethod::MXFP4_W4A8_INT8, K);
 
   TORCH_CHECK(N % BLOCK_N == 0, "mxfp4_w4a8_scaled_mm_cpu: N must be a multiple of 32.");
-  TORCH_CHECK(K % 32 == 0, "mxfp4_w4a8_scaled_mm_cpu: K must be a multiple of 32.");
+  TORCH_CHECK(K > 0 && K % 32 == 0, "mxfp4_w4a8_scaled_mm_cpu: K must be a positive multiple of 32, got ", K);
   CHECK_EQ(mat2.size(1), packed_K);
   CHECK_EQ(scales2.numel(), N);
   CHECK_EQ(shifts2.numel(), N * (K >> 5));

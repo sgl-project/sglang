@@ -458,6 +458,31 @@ class TestGemm(CustomTestCase):
             )
             torch.testing.assert_close(out[:1], out_single, atol=0, rtol=0)
 
+    def test_mxfp4_gemm_rejects_zero_k(self):
+        """Zero-width K must raise RuntimeError instead of dividing by zero."""
+        M, N = 2, 32
+        A = torch.empty((M, 0), dtype=torch.bfloat16)
+        B = torch.empty((N, 0), dtype=torch.uint8)
+        scales_u8 = torch.empty((0,), dtype=torch.uint8)
+        for is_vnni in (True, False):
+            with self.subTest(op="mxfp4_scaled_mm_cpu", is_vnni=is_vnni):
+                with self.assertRaisesRegex(
+                    RuntimeError, "K must be a positive multiple of 32"
+                ):
+                    torch.ops.sgl_kernel.mxfp4_scaled_mm_cpu(
+                        A, B, scales_u8, None, is_vnni
+                    )
+
+        scales_f32 = torch.ones((N,), dtype=torch.float32)
+        shifts = torch.empty((N, 0), dtype=torch.uint8)
+        with self.subTest(op="mxfp4_w4a8_scaled_mm_cpu"):
+            with self.assertRaisesRegex(
+                RuntimeError, "K must be a positive multiple of 32"
+            ):
+                torch.ops.sgl_kernel.mxfp4_w4a8_scaled_mm_cpu(
+                    A, B, scales_f32, shifts, None
+                )
+
     @parametrize(
         M=[1, 32, 129],
         N=[4096],
