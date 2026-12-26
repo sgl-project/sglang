@@ -191,6 +191,7 @@ class LlamaAttention(nn.Module):
         prefix: str = "",
         bias: bool = False,
         reduce_results: bool = True,
+        qkv_proj: Optional[QKVParallelLinear] = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -221,15 +222,17 @@ class LlamaAttention(nn.Module):
         self.rope_theta = rope_theta
         self.max_position_embeddings = max_position_embeddings
 
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=bias,
-            quant_config=quant_config,
-            prefix=add_prefix("qkv_proj", prefix),
-        )
+        if qkv_proj is None:
+            qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=bias,
+                quant_config=quant_config,
+                prefix=add_prefix("qkv_proj", prefix),
+            )
+        self.qkv_proj = qkv_proj
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
@@ -332,10 +335,13 @@ class LlamaDecoderLayer(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         stage_boundaries: bool = True,
+        qkv_proj: Optional[QKVParallelLinear] = None,
+        mlp: Optional[LlamaMLP] = None,
     ) -> None:
         """``stage_boundaries=False`` is for a subclass that drives its own
         residual in its own forward(): the attention and the MLP then complete
-        their own sums and no boundaries are built."""
+        their own sums and no boundaries are built. A subclass with other
+        projection sizes passes its own ``qkv_proj`` / ``mlp``."""
         super().__init__()
         self.hidden_size = config.hidden_size
         rope_parameters = getattr(config, "rope_parameters", None)
@@ -373,16 +379,19 @@ class LlamaDecoderLayer(nn.Module):
             prefix=add_prefix("self_attn", prefix),
             bias=attention_bias,
             reduce_results=not stage_boundaries,
+            qkv_proj=qkv_proj,
         )
-        self.mlp = LlamaMLP(
-            hidden_size=self.hidden_size,
-            intermediate_size=config.intermediate_size,
-            hidden_act=config.hidden_act,
-            quant_config=quant_config,
-            prefix=add_prefix("mlp", prefix),
-            reduce_results=not stage_boundaries,
-        )
-        maybe_enable_silu_fp4_quant_fusion(self.mlp)
+        if mlp is None:
+            mlp = LlamaMLP(
+                hidden_size=self.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                prefix=add_prefix("mlp", prefix),
+                reduce_results=not stage_boundaries,
+            )
+            maybe_enable_silu_fp4_quant_fusion(mlp)
+        self.mlp = mlp
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
