@@ -418,6 +418,24 @@ class IQuestLoopCoderForCausalLM(nn.Module):
 
         self.logits_processor = LogitsProcessor(config)
 
+    # The runner expands this physical layer range once per loop.
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
+
+    @staticmethod
+    def sliding_layer_window_size(config: PretrainedConfig) -> Optional[int]:
+        if getattr(config, "loop_num", 2) <= 1:
+            return None
+        return getattr(config, "loop_window_size", 64)
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return self.sliding_layer_window_size(self.config)
+
     @torch.no_grad()
     def forward(
         self,
