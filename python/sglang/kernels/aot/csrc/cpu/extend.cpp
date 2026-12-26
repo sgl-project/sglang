@@ -4,6 +4,34 @@
 
 namespace {
 
+// Cap the scaled scores before masking: tanh would turn a masked -inf into
+// a finite score. Both the cached prefix and the new keys use this transform.
+C10_NOINLINE void apply_logit_cap(
+    float* scores,
+    int rows,
+    int cols,
+    int stride,
+    float sm_scale,
+    float logit_cap,
+    int query_start,
+    int64_t window,
+    bool causal) {
+  using Vec = at::vec::Vectorized<float>;
+  const Vec scale(sm_scale), cap(logit_cap), inv_cap(1.f / logit_cap);
+  for (int row = 0; row < rows; ++row) {
+    // query_start is relative to the first key in this tile. Skip tanh on
+    // scores that the window or the causal mask will discard.
+    const int end = query_start + row + 1;
+    const int first = window > 0 && end > window ? end - window : 0;
+    const int last = causal ? std::min(end, cols) : cols;
+    if (first >= last) {
+      continue;
+    }
+    float* ptr = scores + row * stride + first;
+    at::vec::map<float>([=](Vec x) { return cap * (x * scale * inv_cap).tanh(); }, ptr, ptr, last - first);
+  }
+}
+
 // [NOTE]: extend attention for CPU
 //   1. BLOCK_M and BLOCK_N tuned for various seq lengths
 //   2. can handle non-contiguous k_extend and v_extend
@@ -56,7 +84,8 @@ void extend_attention_kernel_impl(
     int k_strideH,
     int v_strideN,
     int v_strideH,
-    float sm_scale,
+    float qk_scale,
+    float logit_cap,
     int max_num_reqs,
     int max_context_len,
     int max_total_num_tokens,
@@ -72,6 +101,8 @@ void extend_attention_kernel_impl(
   // strides
   const int o_strideM = num_heads * head_size_v;
   const int o_strideH = head_size_v;
+  // With a cap, apply_logit_cap already includes the QK scale.
+  const float sm_scale = logit_cap > 0.f ? 1.f : qk_scale;
 
   // we use same buffer for packed key and value
   const int ldb_tmp = std::max(head_size, head_size_v);
@@ -186,6 +217,11 @@ void extend_attention_kernel_impl(
             /* B     */ Btmp,
             /* C     */ s_i);
 
+        if (logit_cap > 0.f) {
+          const int query_start = seq_len_prefix + m - n;
+          apply_logit_cap(
+              s_i, m_size, n_size, BLOCK_N, qk_scale, logit_cap, query_start, sliding_window_size, kv_from_cache);
+        }
         for (int row = 0; row < m_size; ++row) {
           bool row_is_empty = false;
           if (kv_from_cache) {
@@ -272,6 +308,10 @@ void extend_attention_kernel_impl(
               /* B     */ Btmp,
               /* C     */ s_i);
 
+          if (logit_cap > 0.f) {
+            apply_logit_cap(
+                s_i, m_size, n_size, BLOCK_N, qk_scale, logit_cap, m - n, sliding_window_size, is_causal && !tree_mask);
+          }
           // apply tree mask (speculative TARGET_VERIFY) or causal mask
           if (tree_mask != nullptr) {
             // [Note] tree mask for EAGLE topk > 1 (TreeMaskMode::QLEN_ONLY).
@@ -421,6 +461,7 @@ inline int resize_buffer(at::Tensor& buffer, int num_threads, int head_size, int
         v_strideN,                                                                         \
         v_strideH,                                                                         \
         sm_scale,                                                                          \
+        logit_cap,                                                                         \
         max_num_reqs,                                                                      \
         max_context_len,                                                                   \
         max_total_num_tokens,                                                              \
