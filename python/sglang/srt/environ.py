@@ -2455,6 +2455,12 @@ class Envs:
     SGLANG_HIP_DSV41_RADIX_TOPK_MIN_WIDTH = EnvInt(40960)
     # Debug: run both top-k paths on every radix call and log rows whose index sets differ.
     SGLANG_DEBUG_DSV41_RADIX_TOPK = EnvBool(False)
+    # Ascend 950 (arch35) DeepSeek-V4.1 prefill: use FlashMLA sparse/fused prefill with
+    # TileLang paged KV dequantization on the existing 544B/320B KV pools.
+    SGLANG_NPU_DSV41_FLASHMLA_PREFILL = EnvBool(False)
+    # When SGLANG_NPU_DSV41_FLASHMLA_PREFILL is enabled, fuse Q-RoPE + sparse attention +
+    # inverse O-RoPE + per-32 MXFP8 cast into flash_mla.fused_norm_rope_attn_rope_cast.prefill.
+    SGLANG_NPU_DSV41_FUSED_FLASHMLA_PREFILL = EnvBool(True)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
