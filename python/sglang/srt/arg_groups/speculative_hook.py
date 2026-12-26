@@ -140,6 +140,16 @@ def _resolve_speculative_algorithm_alias(
             "not supported for this draft architecture."
         )
 
+    if speculative_draft_model_path:
+        from sglang.srt.configs.dspine2 import is_qwen4_dspine2_draft_config
+
+        if is_qwen4_dspine2_draft_config(cfg):
+            if speculative_algorithm not in ("DSPINE", "DSPINE2", "DFLASH"):
+                raise ValueError("Qwen4 DSpine2 requires --speculative-algorithm DSPINE2.")
+            return "DSPINE2"
+    if speculative_algorithm == "DSPINE2":
+        raise ValueError("DSPINE2 requires a Qwen4DSpine2DraftModel checkpoint.")
+
     if speculative_algorithm == "DSPINE":
         if not speculative_draft_model_path or "DSpineDraftModel" not in (
             getattr(cfg, "architectures", None) or []
@@ -359,6 +369,53 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+def _handle_dspine2(server_args: ServerArgs) -> None:
+    from sglang.srt.configs.dspine2 import Qwen4DSpine2Config
+    from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+    from sglang.srt.runtime_context import attn_dcp_size_of
+
+    cfg = resolving_view(server_args)
+    if not cfg.device.startswith("cuda") or not current_platform.is_cuda():
+        raise ValueError("DSPINE2 requires an NVIDIA CUDA device.")
+    if (
+        cfg.tp_size not in (1, 2, 4, 8, 16)
+        or cfg.pp_size != 1
+        or attn_dp_enabled_of(cfg)
+        or cfg.attn_cp_size != 1
+        or attn_dcp_size_of(cfg) != 1
+        or cfg.disaggregation_mode != "null"
+    ):
+        raise ValueError("DSPINE2 requires TP-only colocated serving (TP=1/2/4/8/16).")
+    if (cfg.enable_lora or cfg.enable_hierarchical_cache or cfg.enable_unified_memory or cfg.enable_layernorm_sp or cfg.enable_kv_cache_sharding):
+        raise ValueError("DSPINE2 requires replicated token rows, resident target KV and unmodified target weights.")
+    if cfg.speculative_draft_window_size is not None or cfg.speculative_draft_attention_backend is not None:
+        raise ValueError("DSPINE2 reads target KV directly and owns its draft attention geometry.")
+    draft = Qwen4DSpine2Config.from_hf_config(_load_draft_hf_config(cfg))
+    for name, value in (
+        ("speculative_num_steps", 1),
+        ("speculative_eagle_topk", 1),
+        ("speculative_num_draft_tokens", draft.block_size),
+        ("speculative_dflash_block_size", draft.block_size),
+    ):
+        if getattr(cfg, name) not in (None, value):
+            raise ValueError(f"DSPINE2 requires {name}={value}.")
+        declare_resolution(server_args, "_handle_dspine2", **{name: value})
+    # The draft has no private KV; it snapshots target boundary features during
+    # eager prefill and uses a fixed-width verify graph during decode.
+    resolutions = dict(
+        enable_mixed_chunk=False,
+        speculative_dflash_draft_kv_ring=False,
+    )
+    graph_cfg = cfg.cuda_graph_config
+    if graph_cfg is not None and graph_cfg.prefill.backend != Backend.DISABLED:
+        resolutions["cuda_graph_config"] = with_phase(
+            graph_cfg, Phase.PREFILL, backend=Backend.DISABLED
+        )
+    if cfg.max_running_requests is None:
+        resolutions["max_running_requests"] = 32
+    declare_resolution(server_args, "_handle_dspine2", **resolutions)
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
