@@ -256,6 +256,91 @@ def _try_routed_bf16_sm120(
     )
 
 
+def _try_small_batch_bf16_moe(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: TritonMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> Optional[torch.Tensor]:
+    from sglang.kernels.ops.moe.small_batch_bf16_moe import (
+        SMALL_BATCH_BF16_MOE_MAX_TOKENS,
+        can_use_small_batch_bf16_moe,
+        small_batch_bf16_moe,
+    )
+
+    hidden_states = dispatch_output.hidden_states
+    if not (
+        is_cuda()
+        and hidden_states.ndim == 2
+        and 0 < hidden_states.shape[0] <= SMALL_BATCH_BF16_MOE_MAX_TOKENS
+        and dispatch_output.hidden_states_pre_quant is None
+        and not quant_info.use_mxfp8
+        and not quant_info.use_fp8_w8a8
+        and not quant_info.use_int8_w8a8
+        and not quant_info.use_int8_w8a16
+        and not quant_info.use_int4_w4a16
+        and quant_info.b13 is None
+        and quant_info.b2 is None
+        and not quant_info.fuse_swiglu_interleaved
+        and runner_config.activation == "silu"
+        and runner_config.is_gated
+        and not runner_config.no_combine
+        and not runner_config.apply_router_weight_on_input
+        and runner_config.gemm1_alpha is None
+        and runner_config.gemm1_clamp_limit is None
+        and runner_config.swiglu_limit is None
+        and runner_config.paged_expert_info is None
+    ):
+        return None
+
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    if (
+        is_batch_invariant_mode_enabled()
+        or (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.enable_deterministic_inference
+        )
+        or not TopKOutputChecker.format_is_standard(dispatch_output.topk_output)
+    ):
+        return None
+
+    topk_weights, topk_ids, _ = dispatch_output.topk_output
+    if not can_use_small_batch_bf16_moe(
+        hidden_states,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        topk_weights,
+        topk_ids,
+    ):
+        return None
+
+    out = None
+    if not runner_config.inplace:
+        from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+        if is_allocation_symmetric():
+            from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+                use_symmetric_memory,
+            )
+            from sglang.srt.runtime_context import get_parallel
+
+            with use_symmetric_memory(get_parallel().tp_group):
+                out = torch.empty_like(hidden_states)
+
+    return small_batch_bf16_moe(
+        hidden_states,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        topk_weights,
+        topk_ids,
+        inplace=runner_config.inplace,
+        routed_scaling_factor=runner_config.routed_scaling_factor,
+        out=out,
+    )
+
+
 @register_fused_func("none", "triton")
 def fused_experts_none_to_triton(
     dispatch_output: StandardDispatchOutput,
@@ -267,6 +352,12 @@ def fused_experts_none_to_triton(
     sm120_output = _try_routed_bf16_sm120(dispatch_output, quant_info, runner_config)
     if sm120_output is not None:
         return StandardCombineInput(hidden_states=sm120_output)
+
+    small_batch_output = _try_small_batch_bf16_moe(
+        dispatch_output, quant_info, runner_config
+    )
+    if small_batch_output is not None:
+        return StandardCombineInput(hidden_states=small_batch_output)
 
     if quant_info.use_mxfp8 and is_hip() and is_gfx95_supported():
         from sglang.kernels.ops.moe.mxfp8_moe_amd_gfx95 import (

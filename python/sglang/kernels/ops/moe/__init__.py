@@ -327,5 +327,6 @@ register_op(
     target="sglang.kernels.ops.moe.gluon_moe_gfx1250.moe_gemm_a8w8:moe_gemm_a8w8",
 )
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
+register_op("moe.small_batch_bf16_moe", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
