@@ -1715,6 +1715,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 intermediate_state_indices=intermediate_state_indices,
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
+                draft_token_num=draft_token_num,
+                is_ragged=ragged_layout is not None,
                 replayssm_rawv=replayssm_rawv,
                 replayssm_rawk=mamba_cache_params.replayssm_rawk,
                 replayssm_g=mamba_cache_params.replayssm_g,
@@ -2285,7 +2287,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False
         if importlib.util.find_spec("cutlass") is None:
             return False
-        if ragged_layout is not None or retrieve_parent_token is not None:
+        if retrieve_parent_token is not None:
             return False
         # draft_token_num = 1 bonus + dspark block size; the CuTe kernel is
         # specialized per block size and capped at 8 by shared-memory growth.
@@ -2371,6 +2373,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         intermediate_state_indices: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        draft_token_num: Optional[int] = None,
+        is_ragged: bool = False,
         replayssm_rawv: Optional[torch.Tensor] = None,
         replayssm_rawk: Optional[torch.Tensor] = None,
         replayssm_g: Optional[torch.Tensor] = None,
@@ -2416,6 +2420,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             onorm_eps = None
             onorm_gate = None
 
+        num_reqs = query_start_loc.shape[0] - 1
         a = a.reshape(1, seq_len, h, layer.head_k_dim)
         out = fused_kda_decode_mtp_dspark(
             x_q=x_q,
@@ -2433,11 +2438,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             dt_bias=layer.dt_bias.reshape(-1),
             recurrent_state=ssm_states,
             intermediate_ssm=intermediate_state_cache,
-            intermediate_state_indices=intermediate_state_indices,
+            intermediate_state_indices=intermediate_state_indices[:num_reqs],
             intermediate_conv_q=ic_q,
             intermediate_conv_k=ic_k,
             intermediate_conv_v=ic_v,
-            ssm_state_indices=cache_indices.to(torch.int32),
+            ssm_state_indices=cache_indices[:num_reqs].to(torch.int32),
             cu_seqlens=query_start_loc.to(torch.int32),
             lower_bound=float(layer.lower_bound),
             scale=layer.head_q_dim**-0.5,
@@ -2445,10 +2450,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
             replayssm_rawk=replayssm_rawk,
             replayssm_g=replayssm_g,
             replayssm_beta=replayssm_beta,
-            replayssm_ring_indices=replayssm_ring_indices,
+            replayssm_ring_indices=(
+                replayssm_ring_indices[:num_reqs]
+                if replayssm_ring_indices is not None
+                else None
+            ),
             onorm_gate=onorm_gate,
             onorm_weight=onorm_weight,
             onorm_eps=onorm_eps,
+            num_spec=(
+                (draft_token_num - 1)
+                if (is_ragged and draft_token_num is not None)
+                else None
+            ),
         )
         if apply_onorm:
             layer._k3_onorm_consumed = True

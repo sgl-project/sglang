@@ -444,30 +444,33 @@ class TestPLAKDADispatch(CustomTestCase):
         signature = inspect.signature(parent._run_dspark_cutedsl_mtp)
         self.assertEqual(signature, inspect.signature(override, eval_str=True))
         kwargs = {name: getattr(sentinel, name) for name in signature.parameters}
+        native_only = ("replayssm_ring_indices", "draft_token_num", "is_ragged")
         for enabled in (False, True):
-            for ring in (None, sentinel.ring):
-                with self.subTest(enabled=enabled, ring=ring):
-                    kwargs["replayssm_ring_indices"] = ring
-                    with (
-                        envs.SGLANG_SAIL_PLA.override(enabled),
-                        patch.object(parent, "_run_dspark_cutedsl_mtp") as native,
-                        patch.object(sail_kda, "decode_mtp") as pla,
-                    ):
-                        actual = override(**kwargs)
-                    if not enabled or ring is not None:
-                        self.assertIs(actual, native.return_value)
-                        native.assert_called_once_with(**kwargs)
-                        pla.assert_not_called()
-                    else:
-                        self.assertIs(actual, pla.return_value)
-                        pla.assert_called_once_with(
-                            **{
-                                k: v
-                                for k, v in kwargs.items()
-                                if k != "replayssm_ring_indices"
-                            }
-                        )
-                        native.assert_not_called()
+            for is_ragged in (False, True):
+                for ring in (None, sentinel.ring):
+                    with self.subTest(enabled=enabled, is_ragged=is_ragged, ring=ring):
+                        kwargs["is_ragged"] = is_ragged
+                        kwargs["replayssm_ring_indices"] = ring
+                        with (
+                            envs.SGLANG_SAIL_PLA.override(enabled),
+                            patch.object(parent, "_run_dspark_cutedsl_mtp") as native,
+                            patch.object(sail_kda, "decode_mtp") as pla,
+                        ):
+                            actual = override(**kwargs)
+                        if not enabled or is_ragged or ring is not None:
+                            self.assertIs(actual, native.return_value)
+                            native.assert_called_once_with(**kwargs)
+                            pla.assert_not_called()
+                        else:
+                            self.assertIs(actual, pla.return_value)
+                            pla.assert_called_once_with(
+                                **{
+                                    k: v
+                                    for k, v in kwargs.items()
+                                    if k not in native_only
+                                }
+                            )
+                            native.assert_not_called()
 
     def test_tracking_schedule_is_platform_specific(self):
         from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata

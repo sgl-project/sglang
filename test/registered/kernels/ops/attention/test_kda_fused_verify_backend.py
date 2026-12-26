@@ -404,6 +404,64 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                 self._verify(cute, layers, batch, rounds[1])
             self.assertEqual(run_eager.call_count, 0)
 
+    def test_sail_cutedsl_override_accepts_and_forwards_ragged_kwargs(self):
+        from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+            SailKDAAttnBackend,
+        )
+        from sglang.srt.hardware_backend.sail.kernels import kda as sail_kda
+
+        sentinel_pla = object()
+        sentinel_base = object()
+        common_kwargs = dict(
+            layer=SimpleNamespace(),
+            mixed_qkv=object(),
+            a=object(),
+            b=object(),
+            conv_states=object(),
+            ssm_states=object(),
+            intermediate_state_cache=None,
+            intermediate_conv_window_cache=object(),
+            intermediate_state_indices=object(),
+            cache_indices=object(),
+            query_start_loc=object(),
+            draft_token_num=8,
+            is_ragged=False,
+            replayssm_rawv=object(),
+            replayssm_rawk=object(),
+            replayssm_g=object(),
+            replayssm_beta=object(),
+            replayssm_ring_indices=None,
+        )
+
+        # Dense verify with PLA enabled must accept the new keywords and invoke PLA.
+        with (
+            patch.object(sail_kda, "pla_enabled", return_value=True),
+            patch.object(sail_kda, "decode_mtp", return_value=sentinel_pla) as mock_pla,
+            patch.object(
+                KDAAttnBackend, "_run_dspark_cutedsl_mtp", return_value=sentinel_base
+            ) as mock_base,
+        ):
+            res = SailKDAAttnBackend._run_dspark_cutedsl_mtp(**common_kwargs)
+        self.assertIs(res, sentinel_pla)
+        mock_pla.assert_called_once()
+        mock_base.assert_not_called()
+
+        # When PLA is disabled (or batch is ragged), forward draft_token_num/is_ragged.
+        ragged_kwargs = {**common_kwargs, "is_ragged": True}
+        with (
+            patch.object(sail_kda, "pla_enabled", return_value=False),
+            patch.object(sail_kda, "decode_mtp", return_value=sentinel_pla) as mock_pla,
+            patch.object(
+                KDAAttnBackend, "_run_dspark_cutedsl_mtp", return_value=sentinel_base
+            ) as mock_base,
+        ):
+            res = SailKDAAttnBackend._run_dspark_cutedsl_mtp(**ragged_kwargs)
+        self.assertIs(res, sentinel_base)
+        mock_pla.assert_not_called()
+        mock_base.assert_called_once()
+        self.assertEqual(mock_base.call_args.kwargs["draft_token_num"], 8)
+        self.assertIs(mock_base.call_args.kwargs["is_ragged"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

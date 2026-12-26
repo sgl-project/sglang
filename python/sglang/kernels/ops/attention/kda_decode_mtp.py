@@ -297,8 +297,10 @@ def kda_decode_mtp_kernel(
     if slot < 0:
         cute.arch.griddepcontrol_wait()
         pad_bos = cu_seqlens[i_n]
+        pad_eos = cu_seqlens[i_n + 1]
+        pad_n = pad_eos - pad_bos
         for i_t in cutlass.range_constexpr(T_LOOP):
-            if tidx < HEAD_DIM:
+            if tidx < HEAD_DIM and i_t < pad_n:
                 o[0, pad_bos + i_t, i_hv, tidx] = cutlass.BFloat16(0.0)
         cute.arch.griddepcontrol_launch_dependents()
         # nvvm.exit, not `return`: the DSL rejects an early return out of a
@@ -361,6 +363,10 @@ def kda_decode_mtp_kernel(
     bos = cu_seqlens[i_n]
     eos = cu_seqlens[i_n + 1]
     n_tok = eos - bos
+    if n_tok <= 0:
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.griddepcontrol_launch_dependents()
+        nvvm.exit()
     # int64 like `slot`: request-unit scratch rows are a whole entry apart.
     scratch_row = cutlass.Int64(intermediate_state_indices[i_n])
     r_exp_A = cutlass.Float32(0.0)
@@ -514,11 +520,12 @@ def kda_decode_mtp_kernel(
                                 ] = r_xk
                             # Complete independent key chains before raw-ring stores.
                             if cutlass.const_expr(CACHE_RING):
-                                for i in range(VEC_SIZE):
-                                    k_idx = i * WARP_SIZE + in_warp_tid
-                                    ring_rawk[ring_slot, i_hv, i_t, k_idx] = (
-                                        cutlass.BFloat16(r_k[i])
-                                    )
+                                if i_t < n_tok:
+                                    for i in range(VEC_SIZE):
+                                        k_idx = i * WARP_SIZE + in_warp_tid
+                                        ring_rawk[ring_slot, i_hv, i_t, k_idx] = (
+                                            cutlass.BFloat16(r_k[i])
+                                        )
                             sum_k = 0.0
                             for i in range(VEC_SIZE):
                                 sum_k += r_k[i] * r_k[i]
@@ -545,7 +552,8 @@ def kda_decode_mtp_kernel(
                                     + cute.math.exp(-r_b_raw, fastmath=True)
                                 )
                                 if cutlass.const_expr(CACHE_RING):
-                                    ring_beta[ring_slot, i_hv, i_t] = sBeta[i_t]
+                                    if i_t < n_tok:
+                                        ring_beta[ring_slot, i_hv, i_t] = sBeta[i_t]
                         else:
                             # Gate warps do not otherwise use r_q in this phase.
                             for i in range(VEC_SIZE):
@@ -570,33 +578,35 @@ def kda_decode_mtp_kernel(
                                     qk_j % 4,
                                 ] = cute.math.exp(r_gk, fastmath=True)
                                 if cutlass.const_expr(CACHE_RING):
-                                    ring_g[ring_slot, i_hv, i_t, k_idx] = r_gk
-                        if cutlass.const_expr(_job == 0):
-                            for i in range(VEC_SIZE):
-                                k_idx = i * 32 + in_warp_tid
-                                for w in range(KERNEL_WIDTH - 1):
-                                    intermediate_conv_q[
-                                        scratch_row, i_t, head_off + k_idx, w
-                                    ] = cutlass.BFloat16(r_state[w * VEC_SIZE + i])
-                        elif cutlass.const_expr(_job == 1):
-                            for i in range(VEC_SIZE):
-                                k_idx = i * 32 + in_warp_tid
-                                for w in range(KERNEL_WIDTH - 1):
-                                    intermediate_conv_k[
-                                        scratch_row, i_t, head_off + k_idx, w
-                                    ] = cutlass.BFloat16(
-                                        r_state[
-                                            (KERNEL_WIDTH - 1) * VEC_SIZE
-                                            + w * VEC_SIZE
-                                            + i
-                                        ]
-                                    )
+                                    if i_t < n_tok:
+                                        ring_g[ring_slot, i_hv, i_t, k_idx] = r_gk
+                        if i_t < n_tok:
+                            if cutlass.const_expr(_job == 0):
+                                for i in range(VEC_SIZE):
+                                    k_idx = i * 32 + in_warp_tid
+                                    for w in range(KERNEL_WIDTH - 1):
+                                        intermediate_conv_q[
+                                            scratch_row, i_t, head_off + k_idx, w
+                                        ] = cutlass.BFloat16(r_state[w * VEC_SIZE + i])
+                            elif cutlass.const_expr(_job == 1):
+                                for i in range(VEC_SIZE):
+                                    k_idx = i * 32 + in_warp_tid
+                                    for w in range(KERNEL_WIDTH - 1):
+                                        intermediate_conv_k[
+                                            scratch_row, i_t, head_off + k_idx, w
+                                        ] = cutlass.BFloat16(
+                                            r_state[
+                                                (KERNEL_WIDTH - 1) * VEC_SIZE
+                                                + w * VEC_SIZE
+                                                + i
+                                            ]
+                                        )
                         # Reach token i_t + P1_JOB_WARPS. The conv body already
-                        # advanced one step; clamp the rest so the final iteration's
-                        # unread advance stays in bounds at the last request.
+                        # advanced one step; clamp the rest to n_tok - 1 so
+                        # ragged rows and the final request never read past eos.
                         if cutlass.const_expr(_job == 0):
                             for _a in range(P1_JOB_WARPS - 1):
-                                _nx = bos + cutlass.min(i_t + 1 + _a, T_LOOP - 1)
+                                _nx = bos + cutlass.min(i_t + 1 + _a, n_tok - 1)
                                 for i in range(VEC_SIZE):
                                     _xn = _ld_p1(
                                         P1_NC,
@@ -612,7 +622,7 @@ def kda_decode_mtp_kernel(
                                     r_state[2 * VEC_SIZE + i] = _xn
                         elif cutlass.const_expr(_job == 1):
                             for _a in range(P1_JOB_WARPS - 1):
-                                _nx = bos + cutlass.min(i_t + 1 + _a, T_LOOP - 1)
+                                _nx = bos + cutlass.min(i_t + 1 + _a, n_tok - 1)
                                 for i in range(VEC_SIZE):
                                     _xn = _ld_p1(
                                         P1_NC,
@@ -671,12 +681,15 @@ def kda_decode_mtp_kernel(
                     sOnormGate[_t * HEAD_DIM + _v_idx] = cute.arch.rcp_approx(
                         cutlass.Float32(1.0) + cute.math.exp(-gate_raw, fastmath=True)
                     )
-                if cutlass.const_expr(CACHE_RING):
-                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
-                for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
-                    intermediate_conv_v[scratch_row, _t, head_off + _v_idx, _w] = (
-                        cutlass.BFloat16(_win[_t + 1 + _w])
-                    )
+                if _t < n_tok:
+                    if cutlass.const_expr(CACHE_RING):
+                        ring_rawv[ring_slot, i_hv, _t, _v_idx] = cutlass.BFloat16(
+                            _vconv
+                        )
+                    for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
+                        intermediate_conv_v[
+                            scratch_row, _t, head_off + _v_idx, _w
+                        ] = cutlass.BFloat16(_win[_t + 1 + _w])
 
     k_grp = in_warp_tid % P2_LANES_K
     row_grp = in_warp_tid // P2_LANES_K
@@ -826,48 +839,51 @@ def kda_decode_mtp_kernel(
                                 shq
                             )
                 if cutlass.const_expr(not CACHE_RING):
-                    for b in range(P2_BATCHES):
-                        _st = (i_l * P2_BATCHES + b) * P2_VEC
-                        v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
-                        for j in range(P2_VEC):
-                            if cutlass.const_expr(ht.element_type == cutlass.Float32):
-                                ht[
-                                    scratch_row,
-                                    i_t,
-                                    i_hv,
-                                    v_base + v_row,
-                                    j * P2_LANES_K + k_grp,
-                                ] = r_state[_st + j]
-                            else:
-                                # Narrow (bf16 state) snapshot; compute stays fp32.
-                                ht[
-                                    scratch_row,
-                                    i_t,
-                                    i_hv,
-                                    v_base + v_row,
-                                    j * P2_LANES_K + k_grp,
-                                ] = ht.element_type(r_state[_st + j])
+                    if i_t < n_tok:
+                        for b in range(P2_BATCHES):
+                            _st = (i_l * P2_BATCHES + b) * P2_VEC
+                            v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
+                            for j in range(P2_VEC):
+                                if cutlass.const_expr(
+                                    ht.element_type == cutlass.Float32
+                                ):
+                                    ht[
+                                        scratch_row,
+                                        i_t,
+                                        i_hv,
+                                        v_base + v_row,
+                                        j * P2_LANES_K + k_grp,
+                                    ] = r_state[_st + j]
+                                else:
+                                    # Narrow (bf16 state) snapshot; compute stays fp32.
+                                    ht[
+                                        scratch_row,
+                                        i_t,
+                                        i_hv,
+                                        v_base + v_row,
+                                        j * P2_LANES_K + k_grp,
+                                    ] = ht.element_type(r_state[_st + j])
 
     if cutlass.const_expr(APPLY_ONORM):
         cute.arch.barrier()
         for i_t in cutlass.range(warp_idx, T_LOOP, NUM_WARPS):
-            sumsq = cutlass.Float32(0.0)
-            for i in range(VEC_SIZE):
-                _o = sOall[i_t * HEAD_DIM + i * 32 + in_warp_tid]
-                sumsq += _o * _o
-            for offset in [16, 8, 4, 2, 1]:
-                sumsq += cute.arch.shuffle_sync_bfly(
-                    sumsq, offset=offset, mask=-1, mask_and_clamp=31
+            if i_t < n_tok:
+                sumsq = cutlass.Float32(0.0)
+                for i in range(VEC_SIZE):
+                    _o = sOall[i_t * HEAD_DIM + i * 32 + in_warp_tid]
+                    sumsq += _o * _o
+                for offset in [16, 8, 4, 2, 1]:
+                    sumsq += cute.arch.shuffle_sync_bfly(
+                        sumsq, offset=offset, mask=-1, mask_and_clamp=31
+                    )
+                rms = cute.math.rsqrt(
+                    sumsq / cutlass.Float32(HEAD_DIM) + onorm_eps, fastmath=True
                 )
-            rms = cute.math.rsqrt(
-                sumsq / cutlass.Float32(HEAD_DIM) + onorm_eps, fastmath=True
-            )
-            for i in range(VEC_SIZE):
-                v_idx = i * 32 + in_warp_tid
-                raw_o = sOall[i_t * HEAD_DIM + v_idx]
-                gate = sOnormGate[i_t * HEAD_DIM + v_idx]
-                weight = sOnormWeight[v_idx]
-                if i_t < n_tok:
+                for i in range(VEC_SIZE):
+                    v_idx = i * 32 + in_warp_tid
+                    raw_o = sOall[i_t * HEAD_DIM + v_idx]
+                    gate = sOnormGate[i_t * HEAD_DIM + v_idx]
+                    weight = sOnormWeight[v_idx]
                     o[0, bos + i_t, i_hv, v_idx] = cutlass.BFloat16(
                         raw_o * rms * weight * gate
                     )
@@ -1122,14 +1138,18 @@ def fused_kda_decode_mtp_dspark(
     onorm_weight=None,
     onorm_eps=None,
     replayssm_ring_indices=None,
+    num_spec=None,
 ):
     """Run Kimi-K3 KDA verify while preserving DSpARK rollback semantics.
 
     Persistent recurrent/conv states are read-only.  Every post-token state and
     convolution window is written to DSpARK's existing intermediate buffers.
-    The caller is responsible for enforcing the fixed dense token contract:
-    every request contributes exactly 1 + num_spec tokens (num_spec ==
-    --speculative-dspark-block-size), inferred here from T // N - 1.
+    When ``num_spec`` is None, the caller enforces the fixed dense token
+    contract: every request contributes exactly 1 + num_spec tokens (inferred
+    from T // N - 1). Passing an explicit ``num_spec`` enables compact ragged
+    verify where each request contributes 0..1+num_spec tokens delineated by
+    ``cu_seqlens`` and any uncovered tail rows in ``[cu_seqlens[N], T)`` are
+    zero-filled.
 
     ReplaySSM: passing the four replayssm_* rings switches the kernel to
     CACHE_RING mode — per-step raw inputs go to the rings (consumed by the
@@ -1153,16 +1173,30 @@ def fused_kda_decode_mtp_dspark(
         raise ValueError(f"expected v/g shape {expected_shape}")
     if tuple(beta.shape) != (1, T, H):
         raise ValueError(f"expected beta shape {(1, T, H)}")
-    # T // N == 1 is num_spec == 0: one token per request, i.e. a plain decode
-    # step. The backend never dispatches here for it (that is the dedicated
-    # decode kernel's job), but the layout is legal and benchmarks compare the
-    # two at this point, so the wrapper accepts it.
-    if N <= 0 or T % N != 0 or T // N < 1:
-        raise ValueError(
-            f"DSpARK KDA MTP requires a fixed 1 + num_spec dense tokens per "
-            f"request; got T={T}, N={N}"
-        )
-    num_spec = T // N - 1
+    if num_spec is None:
+        # T // N == 1 is num_spec == 0: one token per request, i.e. a plain decode
+        # step. The backend never dispatches here for it (that is the dedicated
+        # decode kernel's job), but the layout is legal and benchmarks compare the
+        # two at this point, so the wrapper accepts it.
+        if N <= 0 or T % N != 0 or T // N < 1:
+            raise ValueError(
+                f"DSpARK KDA MTP requires a fixed 1 + num_spec dense tokens per "
+                f"request; got T={T}, N={N}"
+            )
+        num_spec = T // N - 1
+        is_ragged = False
+    else:
+        num_spec = int(num_spec)
+        if N <= 0 or T < 1 or not (0 <= num_spec <= 7):
+            raise ValueError(
+                f"DSpARK KDA MTP ragged verify requires N>0, T>=1, 0<=num_spec<=7; "
+                f"got T={T}, N={N}, num_spec={num_spec}"
+            )
+        # An explicit num_spec opts into ragged varlen semantics: even when the
+        # graph tier T happens to equal N * (1 + num_spec), individual requests
+        # may still verify fewer than (1 + num_spec) tokens leaving an uncovered
+        # tail [cu_seqlens[N], T) that must stay zeroed and off dense-only paths.
+        is_ragged = True
     if recurrent_state.shape[1:] != (H, TILE_K, TILE_K):
         raise ValueError("expected recurrent state layout [pool, H, V=128, K=128]")
     # 16-byte cp.async: slot pitch / offset must be a multiple of 4 fp32 or
@@ -1247,7 +1281,7 @@ def fused_kda_decode_mtp_dspark(
         if onorm_gate.dtype != torch.bfloat16 or onorm_weight.dtype != torch.float32:
             raise ValueError("expected output-norm gate=bf16 and weight=fp32")
     arch = current_arch()
-    if cache_ring and H * N > arch.num_sms and arch.is_sm(10, 7):
+    if not is_ragged and cache_ring and H * N > arch.num_sms and arch.is_sm(10, 7):
         from sglang.kernels.ops.attention.kda_decode_mtp_wy import (
             MAX_NUM_SPEC,
             _fused_kda_decode_mtp_wy,
@@ -1290,7 +1324,10 @@ def fused_kda_decode_mtp_dspark(
                 replayssm_ring_indices=replayssm_ring_indices,
             )
     block_threads = _block_threads(H=H, N=N, num_spec=num_spec, cache_ring=cache_ring)
-    out = torch.empty_like(x_v)
+    # Zero-initialize `out` unconditionally: dense CUDA-graph replays with
+    # padded requests repeat the final query offset (pad_n == 0), and compact
+    # ragged replays can leave uncovered tail rows in [cu_seqlens[N], T).
+    out = torch.zeros_like(x_v)
     args = (
         recurrent_state,
         x_q,
