@@ -180,7 +180,7 @@ class TpPeerPartials:
         self.copy_stream = None
         # True when using SM90 NVLink large-tensor 3-stage pipelined push
         self.nvlink_push = False
-        # written by the peer: [0] = all chunks done, [1] = early chunks ready
+        # written by the peer: [0] = all chunks done, [1] = early chunks ready, [2] = buffers consumed
         self.flag = None
         self.peer_flag = None
         # dtype -> (shared, peer, push_mine); push_mine is absent or smaller after OOM
@@ -261,7 +261,7 @@ class TpPeerPartials:
         push_mode = int(push.item())
         self.memops = memops
         self.nvlink_push = push_mode == 2
-        flag_len = 2 if self.nvlink_push else 1
+        flag_len = 3 if self.nvlink_push else 1
         self.flag = ipc_shareable_zeros(flag_len, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
         self.group = group
@@ -309,6 +309,15 @@ class TpPeerPartials:
             and self.peer_flag.numel() >= 2
         )
 
+    @property
+    def has_consumed_flag(self) -> bool:
+        return (
+            isinstance(self.flag, torch.Tensor)
+            and isinstance(self.peer_flag, torch.Tensor)
+            and self.flag.numel() >= 3
+            and self.peer_flag.numel() >= 3
+        )
+
     def next_slot(
         self, numel: int, dtype: torch.dtype, *, allow_push: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -332,24 +341,46 @@ class TpPeerPartials:
         want_push = (
             allow_push
             and self.copy_stream is not None
-            and (not self.nvlink_push or call_bytes >= _NVLINK_PUSH_MIN_BYTES)
+            and (
+                not self.nvlink_push
+                or (call_bytes >= _NVLINK_PUSH_MIN_BYTES and self.has_consumed_flag)
+            )
         )
-        # On SM90 NVLink, allocate a transient single-slot local buffer per call
-        # so PyTorch's caching allocator reuses the existing activation pool
-        # instead of pinning a permanent 2-slot buffer through SwiGLU and VAE decode.
-        if want_push and self.nvlink_push:
+        # On SM90 NVLink, reuse the existing 2-slot IPC buffer with ZERO extra
+        # allocation: shared[0] holds local partials (mine) and shared[1] holds
+        # the peer's pushed partials (theirs). This avoids pinning an extra
+        # 2-slot buffer AND avoids per-call torch.empty + record_stream growth.
+        if self.nvlink_push:
+            main = torch.cuda.current_stream()
+            prev_seq = self.calls
+            if prev_seq > 0 and self.has_consumed_flag:
+                # Signal peer that our main stream has finished reading call prev_seq.
+                self.memops.write(main, self.peer_flag[2:3], prev_seq)
+            if self.pushed:
+                done_ev = self.slot_copy_done[0]
+                if done_ev is not None:
+                    main.wait_event(done_ev)
+                    self.slot_copy_done[0] = None
+            if want_push:
+                if prev_seq > 0 and self.has_consumed_flag:
+                    if not self.pushed:
+                        # Transition PULL -> PUSH: ensure peer finished pulling shared[0].
+                        self.memops.wait(main, self.flag[2:3], prev_seq)
+                    # Ensure peer finished reading peer[1] before copy_stream overwrites it.
+                    self.memops.wait(self.copy_stream, self.flag[2:3], prev_seq)
+                self.calls += 1
+                self.pushed = True
+                return shared[0, :numel], shared[1, :numel], peer[1, :numel]
+            # Transition PUSH -> PULL (e.g. small < 32 MiB audio projection):
+            if self.pushed:
+                if prev_seq > 0:
+                    # Ensure peer copy_stream finished writing shared[1] from prev_seq.
+                    self.memops.wait(main, self.flag, prev_seq)
+                main.wait_event(self.copy_stream.record_event())
+                self.pushed = False
             self.calls += 1
             slot = self.calls & 1
-            if mine is not None and mine.shape[1] >= numel:
-                done_ev = self.slot_copy_done[slot]
-                if done_ev is not None:
-                    torch.cuda.current_stream().wait_event(done_ev)
-                    self.slot_copy_done[slot] = None
-                local_mine = mine[slot, :numel]
-            else:
-                local_mine = torch.empty(numel, dtype=dtype, device=shared.device)
-            self.pushed = True
-            return local_mine, shared[slot, :numel], peer[slot, :numel]
+            return shared[slot, :numel], peer[slot, :numel], None
         # PCIe push keeps a 2-slot local staging buffer beyond the shared pull
         # buffers; on OOM, cap push_oom_bytes so only >= push_bytes falls back.
         if (
@@ -496,11 +527,7 @@ def _run_staged_partials(
         copy_stream.wait_event(main.record_event())
         with torch.cuda.stream(copy_stream):
             peer_recv[s2:e2].copy_(mine[s2:e2], non_blocking=True)
-        if mine.is_cuda and isinstance(copy_stream, torch.cuda.Stream):
-            mine.record_stream(copy_stream)
-        TP_PEER_PARTIALS.slot_copy_done[TP_PEER_PARTIALS.calls & 1] = (
-            copy_stream.record_event()
-        )
+        TP_PEER_PARTIALS.slot_copy_done[0] = copy_stream.record_event()
         if can_pipeline:
             TP_PEER_PARTIALS.publish_done()
             wait_early, wait_done = TP_PEER_PARTIALS.make_pipelined_waiters()
