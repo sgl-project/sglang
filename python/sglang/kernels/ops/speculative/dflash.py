@@ -484,8 +484,10 @@ def _selector_walk_kernel(
     greedy_ptr,
     tokens_ptr,
     q_ptr,
+    path_ptr,
     slots: tl.constexpr,
     top_k: tl.constexpr,
+    WRITE_PATH: tl.constexpr,
 ):
     """One program per request: a slot's K scores stay in registers and the walk is a
     loop, so the slot-to-slot dependency costs nothing instead of one kernel each."""
@@ -518,6 +520,8 @@ def _selector_walk_kernel(
             index = tl.minimum(index, top_k - 1)
         tl.store(q_ptr + base + offsets, probabilities)
         tl.store(tokens_ptr + row * slots + slot, tl.load(candidate_ptr + base + index))
+        if WRITE_PATH:
+            tl.store(path_ptr + row * slots + slot, index.to(tl.int64))
         previous = index
 
 
@@ -528,11 +532,17 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    return_path_indices: bool = False,
 ):
     batch, slots, top_k = candidate_ids.shape
     tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
     q_rows = torch.empty(
         (batch, slots, top_k), dtype=torch.float32, device=scores.device
+    )
+    path_indices = (
+        torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+        if return_path_indices
+        else tokens
     )
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
@@ -542,10 +552,14 @@ def selector_walk_triton(
         greedy_mask.contiguous(),
         tokens,
         q_rows,
+        path_indices,
         slots=slots,
         top_k=top_k,
+        WRITE_PATH=return_path_indices,
         num_warps=1,
     )
+    if return_path_indices:
+        return tokens, q_rows, path_indices
     return tokens, q_rows
 
 
