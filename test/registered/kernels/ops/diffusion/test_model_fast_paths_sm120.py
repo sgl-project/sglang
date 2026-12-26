@@ -405,6 +405,28 @@ def test_sana_glumbconv_forward_is_bit_exact(monkeypatch):
     assert _sana_bit_equal(actual, expected)
     assert inv_gate.verified and dw_gate.verified
     assert not inv_gate.disabled and not dw_gate.disabled
+@torch.no_grad()
+def test_sana_glumb_inverted_signature_distinguishes_weight_shape(monkeypatch):
+    """A contiguous 1x1 weight has the same strides for different
+    out_channels, so the signature must carry the weight shape or one
+    expansion width reuses another's bit-exact verdict."""
+    gate = BitExactFusionGate("test Sana GLUMB width", per_signature=True)
+    monkeypatch.setattr(sana, "_SANA_GLUMB_INVERTED", gate)
+    torch.manual_seed(606)
+    conv_a = nn.Conv2d(_SANA_DIM, _SANA_HIDDEN, 1, 1, 0).cuda().bfloat16()
+    conv_b = nn.Conv2d(_SANA_DIM, 2 * _SANA_HIDDEN, 1, 1, 0).cuda().bfloat16()
+    assert conv_a.weight.stride() == conv_b.weight.stride()
+    x = _sana_channels_last((1, _SANA_DIM, 16, 16), seed=606)
+    assert _sana_bit_equal(
+        sana.sana_glumb_inverted_silu(conv_a, x), sana.sana_conv_bias_silu(conv_a, x)
+    )
+    first_sig = next(iter(gate.verified_sigs))
+    assert _sana_bit_equal(
+        sana.sana_glumb_inverted_silu(conv_b, x), sana.sana_conv_bias_silu(conv_b, x)
+    )
+    assert len(gate.verified_sigs) == 2
+    assert any(sig != first_sig for sig in gate.verified_sigs)
+
 
 
 if __name__ == "__main__":
