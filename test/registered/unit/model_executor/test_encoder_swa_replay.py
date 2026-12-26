@@ -21,7 +21,9 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.mm_utils import pad_mm_tokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.dsv41_request_window import window_layout
 from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
@@ -38,6 +40,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -156,6 +159,48 @@ def _build_metadata(fx, forward_batch, *, use_prefill_cuda_graph=False):
         return _backend(fx)._build_forward_metadata(
             forward_batch, use_prefill_cuda_graph=use_prefill_cuda_graph
         )
+
+
+class TestPrefillReplayResets(CustomTestCase):
+    def test_reset_decisions_precede_slot_allocation(self):
+        reqs = [
+            Req(str(i), None, array("q", [1]), SamplingParams(max_new_tokens=1))
+            for i in range(3)
+        ]
+        for req in reqs:
+            req.refresh_fill_ids()
+            req.extend_end = 1
+        reqs[1].kv.req_pool_idx = 1
+        reqs[2].kv.req_pool_idx = 2
+        reqs[2].is_retracted = True
+        batch = ScheduleBatch(reqs=reqs, device="cpu")
+
+        class AllocationStarted(Exception):
+            pass
+
+        with patch(
+            "sglang.srt.managers.schedule_batch.alloc_for_extend",
+            side_effect=AllocationStarted,
+        ):
+            with get_context().override_server_args(
+                enable_encoder_swa_bounded_replay=True
+            ):
+                with self.assertRaises(AllocationStarted):
+                    batch.prepare_for_extend()
+                self.assertEqual(batch.encoder_swa_reset, [True, False, True])
+
+                reqs[0].input_embeds = [[0.0]]
+                with self.assertRaisesRegex(ValueError, "input_embeds"):
+                    batch.prepare_for_extend()
+
+            with (
+                get_context().override_server_args(
+                    enable_encoder_swa_bounded_replay=False
+                ),
+                self.assertRaises(AllocationStarted),
+            ):
+                batch.prepare_for_extend()
+            self.assertEqual(batch.encoder_swa_reset, [True, False, True])
 
 
 class TestFoldedExtendRows(CustomTestCase):

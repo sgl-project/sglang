@@ -204,6 +204,12 @@ def validate_custom_params(custom_params: Any) -> None:
     # msgpack IPC, and custom logit processors read it as a dict.
     try:
         msgspec.convert(custom_params, Dict[str, CustomParamValue])
+        # convert accepts arbitrary Python ints, but scheduler IPC cannot.
+        msgspec.msgpack.encode(custom_params)
+    except OverflowError:
+        raise ValueError(
+            "custom_params integers must be in the MessagePack range [-2**63, 2**64 - 1]"
+        ) from None
     except msgspec.ValidationError as e:
         raise ValueError(
             "custom_params must be an object whose values are scalars, "
@@ -263,6 +269,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
     watermark: Optional[WatermarkRequestConfig] = None
+    stop_token_ids_only: bool = False
 
     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
@@ -306,6 +313,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.n = self.n if self.n is not None else 1
         self.ignore_eos = self.ignore_eos if self.ignore_eos is not None else False
+        self.stop_token_ids_only = (
+            self.stop_token_ids_only if self.stop_token_ids_only is not None else False
+        )
+        if self.stop_token_ids_only and (self.ignore_eos or not self.stop_token_ids):
+            raise ValueError(
+                "stop_token_ids_only requires explicit stop_token_ids and ignore_eos=False."
+            )
         self.skip_special_tokens = (
             self.skip_special_tokens if self.skip_special_tokens is not None else True
         )
@@ -518,23 +532,6 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         params = copy.copy(self)
         params.sampling_seed = seed
         return params
-
-
-def validate_sampling_mask_request(
-    sampling_params: SamplingParams, sampling_mask_max_tokens: int
-) -> Optional[str]:
-    """Check parameter admission; the producer enforces each row's exact size."""
-    top_k = sampling_params.top_k
-    finite_top_k = top_k != TOP_K_ALL and 1 <= top_k <= sampling_mask_max_tokens
-    unbounded_filtered = top_k == TOP_K_ALL and (
-        sampling_params.top_p < 1 or sampling_params.min_p > 0
-    )
-    if finite_top_k or unbounded_filtered:
-        return None
-    return (
-        f"return_sampling_mask requires 1 <= top_k <= {sampling_mask_max_tokens} "
-        "or top_p < 1 or min_p > 0 with top_k unset or -1."
-    )
 
 
 # This function gets a strict upperbound on the maximum number of tokens that would need

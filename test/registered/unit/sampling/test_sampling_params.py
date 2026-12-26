@@ -29,7 +29,6 @@ from sglang.srt.sampling.sampling_params import (
     UNCOMMITTED_OUTPUT_IDS_KEY,
     SamplingParams,
     get_max_seq_length,
-    validate_sampling_mask_request,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -105,23 +104,6 @@ class TestSamplingParamsInit(CustomTestCase):
 
 
 class TestSamplingParamsVerify(CustomTestCase):
-    def test_sampling_mask_admission(self):
-        """Admit finite top-k and unbounded requests with a probability filter."""
-        for params, admitted in (
-            ({"top_k": 1}, True),
-            ({"top_k": 64, "top_p": 0.9, "min_p": 0.2}, True),
-            ({"top_k": 65}, False),
-            ({"top_p": 0.7}, True),
-            ({"top_p": 1.0}, False),
-            ({"top_p": 0.7, "min_p": 0.1}, True),
-            ({"min_p": 0.1}, True),
-        ):
-            with self.subTest(params=params):
-                error = validate_sampling_mask_request(SamplingParams(**params), 64)
-                self.assertEqual(error is None, admitted)
-                if error:
-                    self.assertIn("1 <= top_k <= 64", error)
-
     VOCAB_SIZE = 32000
     GRAMMAR_VALUES = {
         "json_schema": '{"type":"object"}',
@@ -190,6 +172,7 @@ class TestSamplingParamsVerify(CustomTestCase):
         valid_values = [
             {},
             {"thinking_budget": 512},
+            {"ids": [-(2**63), 2**64 - 1]},
             {"token_ids": [1, 2]},
             {REQUEST_REASONING_END_TOKEN_IDS_KEY: [17, 18]},
             {"simulation": {"created_time_ms": 1.0, "total_request": 3}},
@@ -219,6 +202,13 @@ class TestSamplingParamsVerify(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "custom_params must be an object"),
             ):
                 self._make(custom_params=value).verify(self.VOCAB_SIZE)
+
+        for value in (2**64, [-(2**63) - 1], {"id": 2**64}):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "MessagePack"),
+            ):
+                self._make(custom_params={"doc": value}).verify(self.VOCAB_SIZE)
 
     def test_negative_temperature_raises(self):
         """Test that verify() rejects negative temperature (must be >= 0)."""

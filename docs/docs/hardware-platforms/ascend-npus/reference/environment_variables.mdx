@@ -116,6 +116,11 @@ attention path for that worker. The DeepSeek-V4 NPU attention backend also honor
 for DFlash-family speculative decoding (DFlash/DSpark verify) without the kernel switches
 above, deriving all attention metadata from the device-side `seq_lens` instead.
 
+## Experimental diffusion caching
+
+Set `SGLANG_CACHE_DIT_ADAPTIVE_RDT=1` to let Cache-DiT adjust its reuse threshold using TaylorSeer prediction errors. This requires TaylorSeer and a supported adapter. The default (`0`) keeps the configured threshold.
+This flag is temporary and may be removed once the feature is stable.
+
 ## Profiling
 
 Used by the built-in PyTorch Profiler — see

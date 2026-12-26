@@ -30,6 +30,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -67,6 +68,12 @@ logger = logging.getLogger(__name__)
 #########################
 # Constants & Enums
 #########################
+
+
+def defers_decode_allocation(policy: Optional[str] = None) -> bool:
+    if policy is None:
+        policy = get_disagg().disaggregation_decode_allocation_policy
+    return policy in DEFERRED_DECODE_ALLOCATION_POLICIES
 
 
 def pp_sync_polls(
@@ -462,11 +469,6 @@ def answered_by_prefill(
     return True
 
 
-def pre_alloc_fill_len(req: Req) -> int:
-    """The last output id is the pending decode input, so its KV is not written."""
-    return len(req.origin_input_ids) + max(len(req.output_ids) - 1, 0)
-
-
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     """Downgrade Success → Transferring for requests whose metadata hasn't landed.
 
@@ -831,7 +833,7 @@ def metadata_buffer_device(custom_mem_pool=None) -> str:
     if custom_mem_pool:
         # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
         return "cpu"
-    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+    if envs.SGLANG_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
         return "cuda"
     return "cpu"
 
@@ -1160,9 +1162,7 @@ class MetadataBuffers:
                     dtype=torch.int32,
                     device="cpu",
                 )
-        # A standalone prefill returns its sampled row directly to the client.
-        # Only a real handoff requires the optional wire buffers at admission.
-        if req.return_sampling_mask and self.enable_sampling_mask:
+        if req.return_sampling_mask:
             # Prefill streams a request only once its KV transfer ends or it aborts,
             # so the first token's row is the only one queued here.
             chunk = req.sampling_mask_rows.view()
@@ -2187,6 +2187,9 @@ def setup_state_kv_args(
         if draft_kv_ring.paged:
             # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
             kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
+            kv_args.draft_kv_ring_whole_heads = getattr(
+                draft_kv_ring, "whole_heads", False
+            )
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
@@ -2332,10 +2335,12 @@ def is_unadmitted_reject(req: Req) -> bool:
     `is_rebootstrap` parameters as well, since they state the caller's intent
     rather than inferring it.
     """
+    # Transport utilities are also imported by processes without a KV cache.
+    from sglang.srt.mem_cache.common import holds_kv_resources
+
     return is_aborted(req) and not (
         req.is_retracted
-        or req.kv.holds_kv
-        or req.kv.holds_mamba
+        or holds_kv_resources(req)
         or req.metadata_buffer_index >= 0
         or req.kv.retraction_backup is not None
     )
