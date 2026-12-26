@@ -633,6 +633,10 @@ POSITIONAL_FIELD_ORDER = (
     "hybrid_cache_checkpoint_policy",
     "max_mm_patch_tokens_per_request",
     "max_prefill_mm_patch_tokens",
+    "ssl_port",
+    "ssl_allowed_client_identities",
+    "plaintext_listener_routes",
+    "ssl_client_auth",
     "eplb_async_rebalance",
 )
 # fmt: on
