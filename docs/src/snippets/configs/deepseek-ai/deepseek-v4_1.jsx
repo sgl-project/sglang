@@ -1224,7 +1224,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--chunked-prefill-size 65536",
         "--kv-cache-dtype auto",
         `--json-model-override-args '{"architectures": ["DeepseekV4ForCausalLM"]}'`,
-        "--reasoning-parser deepseek-v4",
+        "--reasoning-parser deepseek-v41",
         "--language-model-only",
         "--moe-a2a-backend deepep",
         "--deepep-mode auto",
