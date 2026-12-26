@@ -8,6 +8,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 # VAE downsampling (8) times the DiT patch size (2)
 _ZIMAGE_SIZE_MULTIPLE = 16
@@ -24,6 +25,28 @@ class ZImageSamplingParams(SamplingParams):
     negative_prompt: str = ""
     guidance_scale: float = 5.0
     cfg_normalization: float | bool = True
+    strength: float = 0.6
+
+    @classmethod
+    def image_request_extra_fields(cls) -> frozenset[str]:
+        return super().image_request_extra_fields() | {"strength"}
+
+    def _validate(self):
+        super()._validate()
+        if (
+            isinstance(self.strength, bool)
+            or not isinstance(self.strength, (int, float))
+            or not 0.0 < self.strength <= 1.0
+        ):
+            raise ValueError("strength must be in (0, 1]")
+
+    def _validate_with_pipeline_config(self, pipeline_config):
+        super()._validate_with_pipeline_config(pipeline_config)
+        if self.resolve_task_type(pipeline_config) == ModelTaskType.I2I:
+            if isinstance(self.image_path, list) and len(self.image_path) != 1:
+                raise ValueError("Z-Image img2img requires exactly one input image")
+            if self.progressive_mode != "fullres":
+                raise ValueError("Z-Image img2img requires progressive_mode='fullres'")
 
     def _request_size_multiple(self, pipeline_config) -> int | None:
         from sglang.multimodal_gen.configs.pipeline_configs.zimage import (

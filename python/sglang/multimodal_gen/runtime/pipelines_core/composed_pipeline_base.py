@@ -358,6 +358,7 @@ class ComposedPipelineBase(ABC):
     ) -> set[str]:
         role_to_pipeline_modules: dict[RoleType, dict[str, set[str]]] = {
             RoleType.ENCODER: {
+                "ZImagePipeline": {"vae"},
                 "Flux2Pipeline": {"vae"},
                 "Flux2KleinPipeline": {"vae"},
                 "QwenImageEditPipeline": {"vae"},

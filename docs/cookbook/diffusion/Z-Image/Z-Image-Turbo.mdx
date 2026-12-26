@@ -87,6 +87,28 @@ with open("output.png", "wb") as f:
     f.write(image_bytes)
 ```
 
+#### 4.1.1 Image-to-image generation
+
+The native Z-Image pipeline also accepts a single input image on the same server.
+Use the OpenAI-compatible image edits endpoint and set `strength` in `(0, 1]`
+(default `0.6`). Lower values retain more of the input image and use fewer
+denoising steps. If you omit `size`, the output uses the input image dimensions
+aligned to the 16-pixel grid.
+
+```python Example
+with open("input.png", "rb") as image:
+    response = client.images.edit(
+        model="Tongyi-MAI/Z-Image-Turbo",
+        image=image,
+        prompt="A watercolor painting of the scene",
+        response_format="b64_json",
+        extra_body={"strength": 0.6, "num_inference_steps": 9},
+    )
+
+with open("edited.png", "wb") as f:
+    f.write(base64.b64decode(response.data[0].b64_json))
+```
+
 ### 4.2 Advanced Usage
 
 Z-Image uses `positive + guidance_scale * (positive - negative)` guidance, unlike

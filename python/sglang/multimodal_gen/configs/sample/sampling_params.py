@@ -1430,6 +1430,11 @@ class SamplingParams:
             help="Request task (for example t2i, i2i, t2v, i2v, v2v, f2v); must be supported by the pipeline.",
         )
         add_argument("--use-diffusion-decoder", action="store_true")
+        add_argument(
+            "--strength",
+            type=float,
+            help="Image-to-image noise strength for models that support it.",
+        )
         # Predict the shot length from the caption, overriding `--num-frames`.
         add_argument("--auto-duration", action="store_true")
         add_argument("--auto-duration-min-seconds", type=float)
