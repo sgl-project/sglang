@@ -97,7 +97,7 @@ export const agentx = {
    "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
    "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
    "SGLANG_K3_SHARDED_MOE": "0",
-   "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+   "SGLANG_CUSTOM_MEM_POOL": "True",
    "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
    "TORCH_DISTRIBUTED_DEFAULT_TIMEOUT": "1800"
   }
@@ -278,7 +278,7 @@ export const agentx = {
         ["--dyn-reasoning-parser", "kimi_k3"],
         ["--dyn-tool-call-parser", "kimi_k3"],
         ["--enable-linear-replayssm-spec"],
-        ["--enable-nvidia-megakernel"],
+        ["--enable-megakernel"],
         ["--expert-parallel-size", "1"],
         ["--gc-threshold", "700", "10", "1000"],
         ["--hybrid-cache-checkpoints-level", "3"],
@@ -442,7 +442,7 @@ export const agentx = {
         "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "3600",
         "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
         "SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION": "0.1",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+        "SGLANG_CUSTOM_MEM_POOL": "True",
         "SGLANG_NUMA_BIND_V2": "0",
         "SGLANG_PD_LATE_BIND": "1",
         "WITH_NVIDIA_PEERMEM": "0"
@@ -526,7 +526,7 @@ export const agentx = {
         "SGLANG_DCP_PUSH_COMBINE_MAX_ROWS": "1536",
         "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "3600",
         "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3600",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+        "SGLANG_CUSTOM_MEM_POOL": "True",
         "SGLANG_PD_DECODE_ADMIT_CAP": "1",
         "SGLANG_PD_DECODE_ADMIT_MAX_WAIT_MS": "1500",
         "WITH_NVIDIA_PEERMEM": "0"
@@ -553,7 +553,7 @@ export const agentx = {
         ["--dyn-reasoning-parser", "kimi_k3"],
         ["--dyn-tool-call-parser", "kimi_k3"],
         ["--enable-linear-replayssm-spec"],
-        ["--enable-nvidia-megakernel"],
+        ["--enable-megakernel"],
         ["--expert-parallel-size", "1"],
         ["--flashinfer-autotune-skip-ops", "trtllm_batch_decode_mla"],
         ["--gc-threshold", "700", "10", "1000"],
@@ -1205,7 +1205,7 @@ export const agentx = {
          "--tensor-parallel-size": ["32"],
          "--cuda-graph-bs-decode": null,
          "--disable-flashinfer-autotune": null,
-         "--enable-nvidia-megakernel": null,
+         "--enable-megakernel": null,
          "--flashinfer-autotune-skip-ops": null,
          "--language-only": null,
          "--moe-runner-backend": null

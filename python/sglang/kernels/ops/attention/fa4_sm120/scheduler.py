@@ -9,7 +9,7 @@ import cutlass.cute as cute
 from cutlass import Int32
 from quack.cute_dsl_utils import ParamsBase
 
-from sglang.kernels.ops.attention.flash_attn.cute.tile_scheduler import (
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.tile_scheduler import (
     SchedulingMode,
     TileSchedulerArguments,
     WorkTileInfo,

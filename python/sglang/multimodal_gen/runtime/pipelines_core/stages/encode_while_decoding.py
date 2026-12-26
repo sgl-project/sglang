@@ -61,7 +61,9 @@ def output_rank_video_path(
         return None
     save_file_path = batch.output_file_path(1, 0)
     if device is not None:
-        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+        from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+            CudaVideoEncoder,
+        )
 
         if not CudaVideoEncoder.can_open(
             save_file_path,
@@ -155,7 +157,9 @@ class EncodeWhileDecoding:
             self._fail()
 
     def _open(self, frames: torch.Tensor):
-        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+        from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+            CudaVideoEncoder,
+        )
 
         height, width = int(frames.shape[-2]), int(frames.shape[-1])
         os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
@@ -170,7 +174,7 @@ class EncodeWhileDecoding:
             x264_preset=self._batch.x264_preset,
         )
         if self._use_nvenc:
-            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+            from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
                 NvencVideoEncoder,
             )
 
@@ -200,7 +204,7 @@ class EncodeWhileDecoding:
         try:
             self._encoder.close()
             if self._nvenc_started and self._audio is not None:
-                from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
                     _maybe_mux_audio_into_mp4,
                 )
 

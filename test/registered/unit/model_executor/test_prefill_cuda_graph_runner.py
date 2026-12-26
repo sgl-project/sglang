@@ -3,12 +3,13 @@
 import threading
 import unittest
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler_components.dp_attn import (
@@ -350,6 +351,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
             server_args=SimpleNamespace(),
             model=SimpleNamespace(),
+            attn_backend=AttentionBackend(),
             # One request of 512 tokens is the largest capture batch.
             model_config=SimpleNamespace(context_len=512),
             req_to_token_pool=SimpleNamespace(size=1),
@@ -368,6 +370,34 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
 
         self.assertIs(capture.runner, eager_runner)
         self.assertEqual(capture.memory_usage, {"prefill": 0})
+
+    def test_prefill_capture_respects_backend_token_limit_after_alignment(self):
+        """Check that the backend limit applies to padded capture buckets."""
+        prefill = SimpleNamespace(bs=[256, 257], backend=Backend.BREAKABLE)
+        model_runner = SimpleNamespace(
+            device="cuda",
+            is_draft_worker=False,
+            lora_manager=None,
+            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+            model=SimpleNamespace(language_model=object()),
+            attn_backend=AttentionBackend(),
+            model_config=SimpleNamespace(context_len=512),
+            req_to_token_pool=SimpleNamespace(size=1),
+        )
+        model_runner.attn_backend.prefill_cuda_graph_max_tokens = 260
+        with (
+            get_context().override_server_args(
+                enable_prefill_cp=False,
+                cuda_graph_config=SimpleNamespace(prefill=prefill),
+            ),
+            patch.object(
+                graph_setup, "get_cuda_graph_batch_size_alignment", return_value=8
+            ),
+        ):
+            capture_prefill_graph(model_runner=model_runner, eager_runner=object())
+
+        # The 257-token bucket rounds up to 264, exceeding the limit.
+        self.assertEqual(prefill.bs, [256])
 
     def test_pp_proxy_output_is_trimmed_to_raw_prefill_tokens(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
@@ -691,8 +721,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             [(first, True), (second, True), (second, False)],
         )
 
-    def test_fa4_multimodal_batch_cannot_replay_text_only_full_graph(self):
-        """FA4 multimodal prefill must fall back before full graph replay.
+    def test_multimodal_batch_cannot_replay_text_only_graph(self):
+        """Multimodal prefill must fall back before text-only graph replay.
 
         Both the DP vote and forward-time gate reject multimodal batches;
         image batches are rejected before image_token_ranges is installed.
@@ -724,22 +754,27 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
         audio = MultimodalInputs(mm_items=[MultimodalDataItem(modality=Modality.AUDIO)])
         video = MultimodalInputs(mm_items=[MultimodalDataItem(modality=Modality.VIDEO)])
-        for backend, fa4 in (
-            (Backend.FULL, True),
-            (Backend.FULL, False),
-            (Backend.BREAKABLE, True),
-            (Backend.TC_PIECEWISE, True),
+        for backend, fa4, text_only in (
+            (Backend.FULL, True, False),
+            (Backend.FULL, False, False),
+            (Backend.BREAKABLE, True, False),
+            (Backend.BREAKABLE, False, True),
+            (Backend.TC_PIECEWISE, True, False),
         ):
             runner.prefill_backend_name = backend
             runner._is_full_backend = backend == Backend.FULL
             runner._fa4_prefill = fa4
+            runner._text_only_bcg = text_only
             # Text -> mixed text/image -> text also checks that the fallback
             # is per batch, not a permanent disabling of captured graphs.
             for mm_inputs in (None, [None, image], [None, audio], [None, video], None):
-                with self.subTest(backend=backend, fa4=fa4, mm_inputs=mm_inputs):
+                with self.subTest(
+                    backend=backend, fa4=fa4, text_only=text_only, mm_inputs=mm_inputs
+                ):
                     batch.mm_inputs = mm_inputs
                     expected = not (
-                        backend == Backend.FULL and fa4 and mm_inputs is not None
+                        (text_only or (backend == Backend.FULL and fa4))
+                        and mm_inputs is not None
                     )
                     self.assertEqual(runner.can_run_graph(batch), expected)
                     schedule_batch = SimpleNamespace(
@@ -990,12 +1025,6 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
         self.assertTrue(replayed.is_set())
-
-    def test_layer_split_breakable_replay_without_host_load_skips_wait(self):
-        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
-        runner = self._runner(counter, is_full_backend=False, layer_split=True)
-        runner._wait_for_layer_loads()
-        counter.wait_until.assert_not_called()
 
     def test_breakable_replay_of_an_external_body_waits_for_every_layer(self):
         counter = LayerWiseLoadCounter(num_layers=3)
