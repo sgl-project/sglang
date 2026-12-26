@@ -9,9 +9,9 @@ Persistent Fused K1+K2+K3 Kernel for KDA.
 Fuses gate activation + cumsum + scaling (K1), intra sub-chunk Aqk/Akk (K2),
 and inter sub-chunk solve + merged inverse (K3) into a single persistent kernel.
 
-Grid: (NUM_SMS, 1, 1) — 148 persistent blocks, each loops over work units
+Grid: up to one persistent block per SM, each loops over work units
   Total work units = (NT/4) * H * B, distributed round-robin across SMs
-  Block i processes work units i, i+NUM_SMS, i+2*NUM_SMS, ...
+  Block i processes work units i, i+grid_x, i+2*grid_x, ...
 Block: 1024 threads (32 warps), warp-specialized with setmaxnreg (all groups 4-aligned):
   Warps 0-15:  TMA+K1 fused (8×2, vec2, prefetch pipeline) – 4 WGs, 56 regs
   Warps 16-27: K2 MMA compute (10 active + 2 idle for WG alignment) – 3 WGs, 72 regs
@@ -70,7 +70,6 @@ K_DIM = 128
 K_PAD = 8
 K_STRIDE = K_DIM + K_PAD  # 136, padded row stride to avoid bank conflicts
 CHUNKS_PER_BLOCK = 4
-NUM_SMS = 148  # Persistent kernel: one resident block per SM
 
 NUM_K1_TMA_WARPS = 16  # Warps 0-15:  K1 compute (4 warpgroups, 8×2) -- TMA offloaded
 NUM_MMA_WARPS = (
@@ -291,6 +290,7 @@ def fused_kernel123(
     lower_bound: cutlass.Float32,
     HAS_BIAS: cutlass.Constexpr[int],
     USE_SAFE_GATE: cutlass.Constexpr[int],
+    GRID_X: cutlass.Constexpr[int],
     VARLEN_PURE: cutlass.Constexpr[int] = 0,
 ):
     block_id, _, _ = cute.arch.block_idx()
@@ -406,7 +406,7 @@ def fused_kernel123(
     # Opaque asm barrier on work_id prevents MLIR LICM from hoisting
     # get_slice() and scalar layout invariants to the kernel prologue,
     # keeping register pressure < 64 and eliminating prologue spill.
-    for work_id in for_generate(block_id, total_cgs, NUM_SMS):
+    for work_id in for_generate(block_id, total_cgs, GRID_X):
         i_cg = cutlass.Int32(0)
         i_h = cutlass.Int32(0)
         i_b = cutlass.Int32(0)
@@ -1473,6 +1473,7 @@ def make_host_function(
     B,
     NT,
     H,
+    num_sms,
     is_varlen=False,
     T_padded=None,
     has_bias=False,
@@ -1654,7 +1655,7 @@ def make_host_function(
             + 512
         )
 
-        _grid_x = min(NUM_SMS, _total_cgs_val)
+        _grid_x = min(num_sms, _total_cgs_val)
 
         fused_kernel123(
             tma_atom_Q,
@@ -1693,6 +1694,7 @@ def make_host_function(
             lower_bound_val,
             _HAS_BIAS,
             _USE_SAFE_GATE,
+            _grid_x,
             _VARLEN_PURE,
         ).launch(
             grid=(_grid_x, 1, 1),

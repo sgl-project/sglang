@@ -243,9 +243,8 @@ void launch_sm100_fp8_blockwise_scaled_group_mm(
 
   cutlass::KernelHardwareInfo hw_info;
 
-  hw_info.device_id = 0;
-  // sm_count is the number of SMs on the current device, since we only support SM100 blackwell, so we set it to 148
-  hw_info.sm_count = 148;
+  hw_info.device_id = a_ptrs.get_device();
+  hw_info.sm_count = at::cuda::getDeviceProperties(hw_info.device_id)->multiProcessorCount;
   typename GemmKernel::EpilogueArguments epilogue_args{
       {},
       nullptr,

@@ -1039,7 +1039,7 @@ def k4_persistent_kernel(
         o_store_prod.tail()
 
 
-def make_host_fn(num_sm=148):
+def make_host_fn(num_sm):
     _num_sm = num_sm
 
     @cute.jit

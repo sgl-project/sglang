@@ -379,7 +379,6 @@ def _launch_k4_persistent(
     cu_seqlens,
     chunk_offsets,
     cu_eqlen_passed=False,
-    num_sm=148,
     H=None,
     V_dim=None,
     use_fast_sync=False,
@@ -415,8 +414,8 @@ def _launch_k4_persistent(
     fp32 = cutlass.Float32
     N_seqs = cu_seqlens.shape[0] - 1
     BH = N_seqs * H
-    nsm = min(BH, num_sm)
     dev = v_beta.device
+    nsm = min(BH, torch.cuda.get_device_properties(dev).multi_processor_count)
     dev_idx = dev.index or 0
 
     s_ct = cute_wrappers["s_ct"]
@@ -631,6 +630,7 @@ def _launch_fused_k123_inv(
             B,
             NT,
             H,
+            num_sms=torch.cuda.get_device_properties(q.device).multi_processor_count,
             is_varlen=is_varlen,
             T_padded=T_padded,
             has_bias=has_bias,
