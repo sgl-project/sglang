@@ -197,6 +197,7 @@ register_op(
     spec.CUDA_ONLY,
     module="gemma4_routing",
 )
+register_op("moe.w4a16_expert_routing", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
 for _op, _caps in (
     ("moe.mask_topk_ids", spec.CUDA_OR_HIP),
