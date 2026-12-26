@@ -782,6 +782,83 @@ def test_mamba_chunk_scan_track_states_at_request_boundary(chunk_size, seqlens):
         )
 
 
+def test_ssd_autotune_shared_mem_pruning():
+    """Verify shared-memory pruning drops overflowing tiles and never returns an empty set."""
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.mamba.triton_ops.autotune import prune_oversized_tiles
+    from sglang.kernels.ops.mamba.triton_ops.ssd_bmm import _bmm_shared_mem_bytes
+    from sglang.kernels.ops.mamba.triton_ops.ssd_chunk_scan import (
+        _chunk_scan_shared_mem_bytes,
+    )
+    from sglang.kernels.ops.mamba.triton_ops.ssd_chunk_state import (
+        _chunk_state_shared_mem_bytes,
+    )
+
+    def tile(m, n, k, stages):
+        return triton.Config(
+            {"BLOCK_SIZE_M": m, "BLOCK_SIZE_N": n, "BLOCK_SIZE_K": k},
+            num_stages=stages,
+        )
+
+    bf16 = torch.empty(1, dtype=torch.bfloat16, device="cpu")
+    fp32 = torch.empty(1, dtype=torch.float32, device="cpu")
+    low_stage = [tile(64, 64, 32, 1), tile(64, 64, 64, 2)]
+    square = tile(128, 128, 32, 4)
+    tall = tile(128, 64, 64, 4)
+    wide = tile(128, 256, 64, 3)
+    configs = [*low_stage, square, tall, wide]
+    dims = {"BLOCK_SIZE_N": ("n",)}
+
+    def check(estimate, args, expected):
+        small = prune_oversized_tiles(
+            dims, shared_mem_bytes=estimate, max_shared_mem=65536
+        )
+        large = prune_oversized_tiles(
+            dims, shared_mem_bytes=estimate, max_shared_mem=232448
+        )
+        assert small(configs, args, n=256) == low_stage + expected
+        assert large(configs, args, n=256) == configs
+
+    check(
+        _bmm_shared_mem_bytes,
+        {"a_ptr": bf16, "b_ptr": bf16, "dot_dtype": tl.bfloat16},
+        [square],
+    )
+    check(
+        _bmm_shared_mem_bytes,
+        {"a_ptr": fp32, "b_ptr": bf16, "dot_dtype": tl.bfloat16},
+        [],
+    )
+    check(_chunk_state_shared_mem_bytes, {"x_ptr": bf16}, [square, tall])
+    check(_chunk_state_shared_mem_bytes, {"x_ptr": fp32}, [])
+    for x, states, dstate, expected in (
+        (bf16, bf16, 64, [square, tall]),
+        (bf16, fp32, 128, [tall]),
+        (bf16, bf16, 256, [square]),
+        (bf16, fp32, 256, []),
+        (fp32, fp32, 128, []),
+    ):
+        args = {
+            "C_ptr": x,
+            "states_ptr": states,
+            "x_ptr": x,
+            "BLOCK_SIZE_DSTATE": dstate,
+        }
+        check(_chunk_scan_shared_mem_bytes, args, expected)
+
+    bmm_fp32 = {"a_ptr": fp32, "b_ptr": fp32, "dot_dtype": torch.float32}
+    prune = prune_oversized_tiles(
+        dims, shared_mem_bytes=_bmm_shared_mem_bytes, max_shared_mem=65536
+    )
+    narrow = tile(128, 32, 64, 4)
+    outside_cap = tile(128, 256, 32, 1)
+    assert prune([*low_stage, outside_cap], bmm_fp32, n=128) == low_stage
+    assert prune([narrow, square, outside_cap], bmm_fp32, n=128) == [outside_cap]
+    assert prune([narrow, square], bmm_fp32, n=128) == [square]
+
+
 if __name__ == "__main__":
     import sys
 

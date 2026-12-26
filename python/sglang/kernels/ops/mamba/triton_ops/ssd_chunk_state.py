@@ -9,12 +9,17 @@
 # ruff: noqa: E501
 
 import math
+from typing import Mapping
 
 import torch
 import triton
 import triton.language as tl
 
-from .autotune import autotune_cache_kwargs, prune_oversized_tiles
+from .autotune import (
+    autotune_cache_kwargs,
+    pipelined_dot_shared_mem_bytes,
+    prune_oversized_tiles,
+)
 from .mamba_ssm import softplus
 
 
@@ -125,8 +130,23 @@ def _chunk_cumsum_fwd_kernel(
     )
 
 
-@triton.autotune(
-    configs=[
+def _chunk_state_shared_mem_bytes(
+    config: triton.Config, args: Mapping[str, object]
+) -> int:
+    # Only x is pipelined; B is rescaled in registers before tl.dot.
+    return pipelined_dot_shared_mem_bytes(
+        config.kwargs["BLOCK_SIZE_M"],
+        config.kwargs["BLOCK_SIZE_N"],
+        config.kwargs["BLOCK_SIZE_K"],
+        args["x_ptr"].element_size(),
+        config.num_stages,
+        pipeline_a=True,
+        pipeline_b=False,
+    )
+
+
+def _chunk_state_configs() -> list[triton.Config]:
+    return [
         # Small headdim/dstate configs (hdim<=64, dstate<=128) - increased parallelism
         triton.Config(
             {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
@@ -200,7 +220,41 @@ def _chunk_cumsum_fwd_kernel(
             num_stages=4,
             num_warps=2,
         ),
-    ],
+        triton.Config(
+            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
+            num_stages=2,
+            num_warps=4,
+        ),
+    ]
+
+
+@triton.autotune(
+    configs=_chunk_state_configs(),
     key=["hdim", "dstate", "chunk_size"],
     prune_configs_by={
         "early_config_prune": prune_oversized_tiles(
@@ -208,7 +262,8 @@ def _chunk_cumsum_fwd_kernel(
                 "BLOCK_SIZE_M": ("hdim",),
                 "BLOCK_SIZE_N": ("dstate",),
                 "BLOCK_SIZE_K": ("chunk_size",),
-            }
+            },
+            shared_mem_bytes=_chunk_state_shared_mem_bytes,
         )
     },
     **autotune_cache_kwargs,
@@ -364,81 +419,7 @@ def _chunk_state_fwd_kernel(
 
 
 @triton.autotune(
-    configs=[
-        # Small headdim/dstate configs (hdim<=64, dstate<=128) - increased parallelism
-        triton.Config(
-            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
-            num_stages=3,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
-            num_stages=3,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
-            num_stages=3,
-            num_warps=4,
-        ),
-        # Low register pressure configs for large dstate (dstate=128)
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64},
-            num_stages=2,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64},
-            num_stages=2,
-            num_warps=4,
-        ),
-        # original configs for larger headdim/dstate values
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64},
-            num_stages=3,
-            num_warps=8,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32},
-            num_stages=4,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32},
-            num_stages=4,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
-            num_stages=4,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32},
-            num_stages=4,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
-            num_stages=4,
-            num_warps=4,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
-            num_stages=5,
-            num_warps=2,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
-            num_stages=5,
-            num_warps=2,
-        ),
-        triton.Config(
-            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
-            num_stages=4,
-            num_warps=2,
-        ),
-    ],
+    configs=_chunk_state_configs(),
     key=["hdim", "dstate", "chunk_size"],
     prune_configs_by={
         "early_config_prune": prune_oversized_tiles(
@@ -446,7 +427,8 @@ def _chunk_state_fwd_kernel(
                 "BLOCK_SIZE_M": ("hdim",),
                 "BLOCK_SIZE_N": ("dstate",),
                 "BLOCK_SIZE_K": ("chunk_size",),
-            }
+            },
+            shared_mem_bytes=_chunk_state_shared_mem_bytes,
         )
     },
     **autotune_cache_kwargs,

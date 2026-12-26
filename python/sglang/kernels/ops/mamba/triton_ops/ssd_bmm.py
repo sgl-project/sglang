@@ -9,12 +9,47 @@
 # ruff: noqa: E501,SIM102
 
 import math
+from typing import Mapping
 
 import torch
 import triton
 import triton.language as tl
 
-from .autotune import autotune_cache_kwargs, prune_oversized_tiles
+from .autotune import (
+    autotune_cache_kwargs,
+    pipelined_dot_shared_mem_bytes,
+    prune_oversized_tiles,
+)
+
+
+def _bmm_shared_mem_bytes(config: triton.Config, args: Mapping[str, object]) -> int:
+    dot_dtype = args["dot_dtype"]
+    if isinstance(dot_dtype, tl.dtype):
+        dot_bytes = dot_dtype.primitive_bitwidth // 8
+    elif isinstance(dot_dtype, torch.dtype):
+        dot_bytes = dot_dtype.itemsize
+    else:
+        dot_bytes = args["a_ptr"].element_size()
+    a_ptr = args.get("a_ptr")
+    b_ptr = args.get("b_ptr")
+    elem_bytes_a = (
+        max(dot_bytes, a_ptr.element_size())
+        if isinstance(a_ptr, torch.Tensor)
+        else dot_bytes
+    )
+    elem_bytes_b = (
+        max(dot_bytes, b_ptr.element_size())
+        if isinstance(b_ptr, torch.Tensor)
+        else elem_bytes_a
+    )
+    return pipelined_dot_shared_mem_bytes(
+        config.kwargs["BLOCK_SIZE_M"],
+        config.kwargs["BLOCK_SIZE_N"],
+        config.kwargs["BLOCK_SIZE_K"],
+        elem_bytes_a,
+        config.num_stages,
+        elem_bytes_b=elem_bytes_b,
+    )
 
 
 @triton.autotune(
@@ -64,6 +99,31 @@ from .autotune import autotune_cache_kwargs, prune_oversized_tiles
             num_stages=4,
             num_warps=2,
         ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
+            num_stages=1,
+            num_warps=4,
+        ),
+        triton.Config(
+            {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64},
+            num_stages=2,
+            num_warps=4,
+        ),
     ],
     key=["chunk_size", "K", "IS_CAUSAL"],
     prune_configs_by={
@@ -72,7 +132,8 @@ from .autotune import autotune_cache_kwargs, prune_oversized_tiles
                 "BLOCK_SIZE_M": ("chunk_size",),
                 "BLOCK_SIZE_N": ("chunk_size",),
                 "BLOCK_SIZE_K": ("K",),
-            }
+            },
+            shared_mem_bytes=_bmm_shared_mem_bytes,
         )
     },
     **autotune_cache_kwargs,

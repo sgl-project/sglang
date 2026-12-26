@@ -8,14 +8,61 @@
 
 # ruff: noqa: E501,SIM102
 
+from typing import Mapping
+
 import torch
 import triton
 import triton.language as tl
 from packaging import version
 
-from .autotune import autotune_cache_kwargs, prune_oversized_tiles
+from .autotune import (
+    autotune_cache_kwargs,
+    pipelined_dot_shared_mem_bytes,
+    prune_oversized_tiles,
+)
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
+
+
+def _chunk_scan_shared_mem_bytes(
+    config: triton.Config, args: Mapping[str, object]
+) -> int:
+    # State dot and cb@x scan do not overlap; cb is rescaled in registers before tl.dot.
+    block_m = config.kwargs["BLOCK_SIZE_M"]
+    block_n = config.kwargs["BLOCK_SIZE_N"]
+    block_k = config.kwargs["BLOCK_SIZE_K"]
+    num_stages = config.num_stages
+    c_elem_bytes = args["C_ptr"].element_size()
+    states_elem_bytes = max(c_elem_bytes, args["states_ptr"].element_size())
+    initstates_ptr = args.get("initstates_ptr")
+    if isinstance(initstates_ptr, torch.Tensor):
+        states_elem_bytes = max(states_elem_bytes, initstates_ptr.element_size())
+    x_elem_bytes = args["x_ptr"].element_size()
+    block_dstate = args["BLOCK_SIZE_DSTATE"]
+
+    if block_dstate <= 128:
+        state_bytes = (
+            max(block_m * c_elem_bytes, block_n * states_elem_bytes) * block_dstate
+        )
+    else:
+        state_bytes = pipelined_dot_shared_mem_bytes(
+            block_m,
+            block_n,
+            block_k,
+            c_elem_bytes,
+            num_stages,
+            elem_bytes_b=states_elem_bytes,
+        )
+    scan_bytes = pipelined_dot_shared_mem_bytes(
+        block_m,
+        block_n,
+        block_k,
+        x_elem_bytes,
+        num_stages,
+        pipeline_a=False,
+        pipeline_b=True,
+    )
+    return max(state_bytes, scan_bytes)
 
 
 @triton.autotune(
@@ -153,7 +200,8 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
                 "BLOCK_SIZE_M": ("chunk_size",),
                 "BLOCK_SIZE_N": ("hdim",),
                 "BLOCK_SIZE_K": ("chunk_size",),
-            }
+            },
+            shared_mem_bytes=_chunk_scan_shared_mem_bytes,
         )
     },
     **autotune_cache_kwargs,
