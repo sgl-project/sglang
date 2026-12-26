@@ -484,6 +484,11 @@ def _build_kv_device_pool_group(
             "Unified linker keys require a plain MLA pool at the tree page size "
             "without packed drafts."
         )
+    if kvcache.mla_seg_page_layout:
+        raise ValueError(
+            "Unified linker keys require token-major MLA pages. "
+            "Disable seg-packed MLA to use the direct linker."
+        )
     entry = DevicePoolEntry(
         name=PoolName.KV,
         indices_from_pool=PoolName.KV,

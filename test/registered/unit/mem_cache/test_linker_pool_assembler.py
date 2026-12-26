@@ -436,7 +436,8 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             broadcaster.broadcast_loaded_layer(layer, prepared)
         self.assertEqual(sorted(index for is_kv, index in sent if is_kv), [0, 1, 2])
 
-    def test_unified_linker_rejects_side_pools_and_packed_drafts(self):
+    def test_unified_linker_requires_plain_mla(self):
+        """Only token-major MLA pages may use the shared MLA keys."""
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
             build_linker_storage_layout,
@@ -487,6 +488,10 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                 build(dsa)
             with self.assertRaisesRegex(ValueError, "without packed drafts"):
                 build(mla, drafts=(MLATokenToKVPool(**pool_kwargs),))
+            # Seg-packing changes the byte order without changing the tensor shape.
+            mla.mla_seg_page_layout = True
+            with self.assertRaisesRegex(ValueError, "seg-packed MLA"):
+                build(mla)
 
     def test_unified_linker_rejects_non_token_major_mha(self):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
