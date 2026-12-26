@@ -1773,16 +1773,24 @@ class Scheduler(
         # the interval only protects decode once the batch is large enough.
         # With nothing decoding there is no decode to protect, and waiting only
         # idles the GPU between chunks. DP attention keeps the synchronized
-        # cadence because peer ranks may still be decoding.
+        # cadence because peer ranks may still be decoding; non-DP MoE A2A can
+        # still set require_mlp_sync while sharing one request stream.
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
         if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            nothing_decodes and not self.require_mlp_sync
+            nothing_decodes and not self.attn_dp_enabled and self._no_decode_in_flight()
         ):
             self._prefill_decode_interval_remaining = 0
             return False
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _no_decode_in_flight(self) -> bool:
+        # A mixed step can own a decode row even if all PP slots have empty
+        # running batches. The scheduler-wide list also covers those rows.
+        if not self.running_reqs:
+            return True
+        return all(req.is_prefill_only for req in self.running_reqs)
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
         # A DP peer below prefill_decode_interval_min_bs does not defer and runs
