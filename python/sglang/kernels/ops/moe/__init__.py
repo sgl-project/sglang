@@ -288,6 +288,12 @@ for _mod, _fn in (
 ):
     register_op(f"moe.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
+# gfx942 (MI300X): the routed experts of a Quark MXFP4 layer, up to 64 rows a call;
+# BF16 activations x MXFP4 weights read where the W4A16 fallback keeps them.
+register_op("moe.w4a16_experts_gfx942", KernelBackend.FLYDSL, spec.HIP_ONLY)
+# gfx942 (MI300X): the two products of the same layer's routed experts and the SwiGLU
+# between them for a batch above 64 rows, grouped GEMMs over the pairs in expert order.
+register_op("moe.w4a16_experts_gemm_gfx942", KernelBackend.FLYDSL, spec.HIP_ONLY)
 register_op(
     "moe.multi_router_topk", KernelBackend.TRITON, spec.CUDA_ONLY, module="multi_router"
 )
