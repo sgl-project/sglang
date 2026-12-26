@@ -1339,7 +1339,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             page_size,
             supports_prefix_sharing=radix_enabled,
         )
-        own_window = window_retirement(shares_prefixes=radix_enabled).kept_bound(
+        retirement = window_retirement(shares_prefixes=radix_enabled)
+        own_window = retirement.kept_bound(
             window,
             page_size,
             ahead=get_max_decode_ahead(page_size),
@@ -1352,10 +1353,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         elif radix_enabled:
             prefill_peak = ceil_align(max(chunk, window), page_size) + page_size
         else:
-            # Unretired prefill chunks stay resident until retire_window runs.
-            chunks_in_flight = 1 if schedule.disable_overlap_schedule else 2
+            # Unretired prefill chunks stay resident behind the retained window.
             prefill_peak = (
-                ceil_align(max(chunks_in_flight * chunk, window), page_size)
+                ceil_align(kept + retirement.prefill_retire_lag + chunk, page_size)
                 + 2 * page_size
             )
         inflight_extra = max(page_size, prefill_peak - per_req_swa)

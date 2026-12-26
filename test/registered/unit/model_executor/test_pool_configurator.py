@@ -2186,12 +2186,53 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 sampling_params=SamplingParams(max_new_tokens=1),
             )
             req.init_next_round_input(cache)
-            res = adder.add_one_req(
-                req, has_chunked_req=False, truncation_align_size=None
-            )
+            with patch.object(
+                cache, "window_evictable_size", wraps=cache.window_evictable_size
+            ) as hit_reads:
+                res = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
             self.assertNotEqual(res, AddReqResult.NO_TOKEN)
             self.assertIn(req, adder.can_run_list)
             self.assertGreater(req.extend_len, 0)
+            # Post-lock evictable count is reused in check_prefill (2 lock reads + 1 commit check).
+            self.assertLessEqual(hit_reads.call_count, 3)
+
+            # Cold miss (prefix_len == 0) skips prefix-lock eviction reads.
+            cold_alloc, cold_cache, cold_adder, _ = self._make_swa_scheduler_stack(
+                gpt_small.full_max_total_num_tokens,
+                gpt_small.swa_max_total_num_tokens,
+                page_size=64,
+                sliding_window_size=127,
+                chunk_size=8_192,
+            )
+            cold_req = Req(
+                rid="gpt-oss-cold-miss",
+                origin_input_text="",
+                origin_input_ids=array("q", range(30_000, 30_000 + 256)),
+                sampling_params=SamplingParams(max_new_tokens=1),
+            )
+            cold_req.init_next_round_input(cold_cache)
+            self.assertEqual(cold_req.prefix_len, 0)
+            with patch.object(
+                cold_cache,
+                "window_evictable_size",
+                wraps=cold_cache.window_evictable_size,
+            ) as cold_reads:
+                cold_adder.add_one_req(
+                    cold_req, has_chunked_req=False, truncation_align_size=None
+                )
+            self.assertLessEqual(cold_reads.call_count, 2)
+
+        # Radix off + small chunk budgets retained window alongside overlap lag.
+        mr_small_chunk = self._make_inkling_runner(
+            disable_radix_cache=True, chunked_prefill_size=512
+        )
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            small_cfg = _make_configurator(mr_small_chunk).calculate_pool_sizes(
+                460 * (1 << 20), 128
+            )
+        self.assertGreaterEqual(small_cfg.swa_max_total_num_tokens, 2_304)
 
 
 if __name__ == "__main__":
