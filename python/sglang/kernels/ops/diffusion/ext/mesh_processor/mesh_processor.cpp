@@ -426,8 +426,7 @@ std::pair<py::array_t<double>, py::array_t<int64_t>> qemDecimate(
       uint64_t max_key = 0;
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads)                                 \
-    reduction(max                                                              \
-              : max_key) if (nf > 16384 && nthreads > 1)
+    reduction(max : max_key) if (nf > 16384 && nthreads > 1)
 #endif
       for (size_t i = 0; i < nf; ++i) {
         int32_t a = f[i * 3 + 0];

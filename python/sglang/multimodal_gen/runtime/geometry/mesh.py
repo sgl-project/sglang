@@ -853,7 +853,9 @@ class MeshRender:
                 vtx_normals = self._compute_vertex_normals(pos_camera_3d)[None, ...]
 
             normal = self._interpolate(vtx_normals, rast_out, self.pos_idx)
-            normal = (normal * visible_mask + bg_tensor * (1.0 - visible_mask) + 1.0) * 0.5
+            normal = (
+                normal * visible_mask + bg_tensor * (1.0 - visible_mask) + 1.0
+            ) * 0.5
             normal_u8 = (normal[0] * 255.0).to(torch.uint8).cpu().numpy()
             normal_maps.append(Image.fromarray(normal_u8))
 
@@ -1098,8 +1100,6 @@ class MeshRender:
             .to(device=self.device, dtype=torch.float32)
             .mul_(1.0 / 255.0)
         )
-
-
 
 
 __all__ = [

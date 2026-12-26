@@ -73,7 +73,6 @@ def meshVerticeInpaint(
 
 
 
-
 def qemDecimate(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -85,5 +84,6 @@ def qemDecimate(
     vertices = np.ascontiguousarray(vertices, dtype=np.float64)
     faces = np.ascontiguousarray(faces, dtype=np.int64)
     return kernel.qemDecimate(vertices, faces, int(target_faces), int(max_rounds))
+
 
 __all__ = ["load_mesh_processor", "meshVerticeInpaint", "qemDecimate"]
