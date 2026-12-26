@@ -374,9 +374,9 @@ class SDPAImpl(AttentionImpl):
                 # equal segments (e.g. packed CFG pairs) run as one batch instead.
                 segments = len(bounds) - 1
                 output = self.forward(
-                    query.reshape(segments, -1, *query.shape[1:]),
-                    key.reshape(segments, -1, *key.shape[1:]),
-                    value.reshape(segments, -1, *value.shape[1:]),
+                    query.unflatten(0, (segments, -1)),
+                    key.unflatten(0, (segments, -1)),
+                    value.unflatten(0, (segments, -1)),
                     None,
                 )
                 return output.reshape(query.shape)
@@ -621,6 +621,37 @@ def _build_sm100_flashinfer_cute_dsl_impl(
     )
 
 
+def _build_sm120_flashinfer_cudnn_impl(
+    *,
+    num_heads: int,
+    head_size: int,
+    causal: bool,
+    softmax_scale: float,
+    num_kv_heads: int | None,
+    prefix: str,
+    extra_impl_args: dict,
+):
+    """Lazily instantiate FlashInferCudnnSM120Impl on SM120 if flashinfer supports it."""
+    if causal or head_size != 128:
+        return None
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cudnn_sm120 import (
+        FlashInferCudnnSM120Impl,
+        is_flashinfer_cudnn_sm120_available,
+    )
+
+    if not is_flashinfer_cudnn_sm120_available():
+        return None
+    return FlashInferCudnnSM120Impl(
+        num_heads=num_heads,
+        head_size=head_size,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        num_kv_heads=num_kv_heads,
+        prefix=f"{prefix}.flashinfer_cudnn_sm120",
+        **extra_impl_args,
+    )
+
+
 class DynamicCudnnSDPABackend(SDPABackend):
     @staticmethod
     def get_enum() -> AttentionBackendEnum:
@@ -678,6 +709,19 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                 extra_impl_args=extra_impl_args,
             )
             if self._is_sm100_b200
+            else None
+        )
+        self.flashinfer_cudnn_sm120_impl = (
+            _build_sm120_flashinfer_cudnn_impl(
+                num_heads=num_heads,
+                head_size=head_size,
+                causal=causal,
+                softmax_scale=softmax_scale,
+                num_kv_heads=num_kv_heads,
+                prefix=prefix,
+                extra_impl_args=extra_impl_args,
+            )
+            if self._is_sm120
             else None
         )
         if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
@@ -805,6 +849,133 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             device_type=query.device.type,
         )
 
+    def _use_flashinfer_cudnn_sm120_for_shape(
+        self,
+        *,
+        batch: int,
+        sq: int,
+        skv: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+        v_dtype: torch.dtype | None = None,
+        device_type: str,
+        use_routing_override: bool = True,
+        check_failed_plans: bool = True,
+    ) -> bool:
+        if not self._is_sm120 or self.flashinfer_cudnn_sm120_impl is None:
+            return False
+        if q_dtype != kv_dtype or (v_dtype is not None and v_dtype != q_dtype):
+            return False
+        if not _quality_allows_lossless():
+            return False
+        if check_failed_plans and self._flashinfer_failed_plans:
+            plan_key = _flashinfer_plan_key(
+                batch=batch,
+                sq=sq,
+                skv=skv,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+            )
+            if plan_key in self._flashinfer_failed_plans:
+                return False
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cudnn_sm120 import (
+            prefers_flashinfer_cudnn_sm120,
+        )
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+            effective_routing_heads,
+        )
+
+        eff_heads, eff_kv_heads = (
+            effective_routing_heads(num_heads, num_kv_heads)
+            if use_routing_override
+            else (num_heads, num_kv_heads)
+        )
+        return prefers_flashinfer_cudnn_sm120(
+            sq=sq,
+            skv=skv,
+            num_heads=eff_heads,
+            num_kv_heads=eff_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            dtype=q_dtype,
+            device_type=device_type,
+            causal=self.causal,
+        )
+
+    def _use_flashinfer_cudnn_sm120(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> bool:
+        return self._use_flashinfer_cudnn_sm120_for_shape(
+            batch=query.shape[0],
+            sq=query.shape[1],
+            skv=key.shape[1],
+            num_heads=query.shape[2],
+            num_kv_heads=key.shape[2],
+            head_dim=query.shape[3],
+            value_head_dim=value.shape[3],
+            q_dtype=query.dtype,
+            kv_dtype=key.dtype,
+            v_dtype=value.dtype,
+            device_type=query.device.type,
+        )
+
+    def _use_flashinfer_cudnn_sm120_varlen(
+        self,
+        *,
+        seg_lens: tuple[int, ...],
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        value_head_dim: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+        v_dtype: torch.dtype,
+        device_type: str,
+    ) -> bool:
+        if not self._is_sm120 or self.flashinfer_cudnn_sm120_impl is None:
+            return False
+        if q_dtype != kv_dtype or v_dtype != q_dtype:
+            return False
+        if not _quality_allows_lossless():
+            return False
+        if self._flashinfer_failed_plans:
+            min_seg = min(seg_lens)
+            plan_key = _flashinfer_plan_key(
+                batch=len(seg_lens),
+                sq=min_seg,
+                skv=min_seg,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                value_head_dim=value_head_dim,
+                q_dtype=q_dtype,
+                kv_dtype=kv_dtype,
+            )
+            if plan_key in self._flashinfer_failed_plans:
+                return False
+        from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cudnn_sm120 import (
+            prefers_flashinfer_cudnn_sm120_varlen,
+        )
+
+        return prefers_flashinfer_cudnn_sm120_varlen(
+            seg_lens=seg_lens,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            dtype=q_dtype,
+            device_type=device_type,
+            causal=self.causal,
+        )
+
     def pipeline_routing_decision(
         self,
         *,
@@ -839,6 +1010,21 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             check_failed_plans=False,
         ):
             return "flashinfer_cute_dsl"
+        if self._use_flashinfer_cudnn_sm120_for_shape(
+            batch=batch,
+            sq=sq,
+            skv=skv,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            value_head_dim=value_head_dim,
+            q_dtype=dtype,
+            kv_dtype=dtype,
+            device_type=device.type,
+            use_routing_override=False,
+            check_failed_plans=False,
+        ):
+            return "flashinfer_cudnn_sm120"
         if _use_cudnn_sdpa_for_shape(
             self,
             batch=batch,
@@ -864,10 +1050,11 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         key: torch.Tensor,
         value: torch.Tensor,
     ) -> bool:
-        """Whether 3D ``[T, H, D]`` Q/K/V will route to FlashInfer CuTe-DSL."""
+        """Whether 3D ``[T, H, D]`` Q/K/V will route to FlashInfer Blackwell FMHA."""
+        q4, k4, v4 = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
         return self._use_flashinfer_cute_dsl(
-            query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
-        )
+            q4, k4, v4
+        ) or self._use_flashinfer_cudnn_sm120(q4, k4, v4)
 
     def _handle_flashinfer_error_for_plan(
         self,
@@ -963,7 +1150,12 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                 q_live = query[:used].unsqueeze(0)
                 k_live = key[:used].unsqueeze(0)
                 v_live = value[:used].unsqueeze(0)
+                flashinfer_impl = None
                 if self._use_flashinfer_cute_dsl(q_live, k_live, v_live):
+                    flashinfer_impl = self.flashinfer_cute_dsl_impl
+                elif self._use_flashinfer_cudnn_sm120(q_live, k_live, v_live):
+                    flashinfer_impl = self.flashinfer_cudnn_sm120_impl
+                if flashinfer_impl is not None:
                     output = query.new_empty(
                         query.shape[0], query.shape[1], value.shape[2]
                     )
@@ -971,7 +1163,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                     dst = output[:used].unsqueeze(0)
                     written = False
                     try:
-                        written = self.flashinfer_cute_dsl_impl.forward_into(
+                        written = flashinfer_impl.forward_into(
                             q_live, k_live, v_live, dst, None
                         )
                     except RuntimeError as e:
@@ -1080,6 +1272,63 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                             max_seqlen=max_seqlen,
                             cu_seqlens_host=bounds,
                         )
+        if (
+            self._is_sm120
+            and self.flashinfer_cudnn_sm120_impl is not None
+            and query.ndim == 3
+            and query.shape[0] > 0
+            and query.shape[0] == key.shape[0] == value.shape[0]
+        ):
+            if bounds is None:
+                bounds = tuple(int(item) for item in cu_seqlens.tolist())
+            if len(bounds) > 2 and bounds[0] == 0 and bounds[-1] == query.shape[0]:
+                seg_lens = tuple(
+                    stop - start for start, stop in zip(bounds[:-1], bounds[1:])
+                )
+                if self._use_flashinfer_cudnn_sm120_varlen(
+                    seg_lens=seg_lens,
+                    num_heads=query.shape[1],
+                    num_kv_heads=key.shape[1],
+                    head_dim=query.shape[2],
+                    value_head_dim=value.shape[2],
+                    q_dtype=query.dtype,
+                    kv_dtype=key.dtype,
+                    v_dtype=value.dtype,
+                    device_type=query.device.type,
+                ):
+                    try:
+                        return self.flashinfer_cudnn_sm120_impl.forward_varlen(
+                            query,
+                            key,
+                            value,
+                            cu_seqlens=cu_seqlens,
+                            max_seqlen=max_seqlen,
+                            cu_seqlens_host=bounds,
+                        )
+                    except RuntimeError as e:
+                        min_seg = min(seg_lens)
+                        plan_key = _flashinfer_plan_key(
+                            batch=len(seg_lens),
+                            sq=min_seg,
+                            skv=min_seg,
+                            num_heads=query.shape[1],
+                            num_kv_heads=key.shape[1],
+                            head_dim=query.shape[2],
+                            value_head_dim=value.shape[2],
+                            q_dtype=query.dtype,
+                            kv_dtype=key.dtype,
+                        )
+                        shape_desc = (
+                            f"sm120 varlen B={len(seg_lens)}, min_S={min_seg}, "
+                            f"max_S={max_seqlen}, H={query.shape[1]}, "
+                            f"Hkv={key.shape[1]}, D={query.shape[2]}/{value.shape[2]}, "
+                            f"dtype={query.dtype}"
+                        )
+                        self._handle_flashinfer_error_for_plan(
+                            plan_key=plan_key,
+                            shape_desc=shape_desc,
+                            exc=e,
+                        )
         return super().forward_varlen(
             query,
             key,
@@ -1105,8 +1354,18 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             except RuntimeError as e:
                 self._handle_flashinfer_error(query, key, value, e)
                 return False
-        if self._use_cudnn_sdpa(query, key, value) or self._use_flashinfer_cute_dsl(
-            query, key, value
+        if out is not None and self._use_flashinfer_cudnn_sm120(query, key, value):
+            try:
+                return self.flashinfer_cudnn_sm120_impl.forward_into(
+                    query, key, value, out, attn_metadata
+                )
+            except RuntimeError as e:
+                self._handle_flashinfer_error(query, key, value, e)
+                return False
+        if (
+            self._use_cudnn_sdpa(query, key, value)
+            or self._use_flashinfer_cute_dsl(query, key, value)
+            or self._use_flashinfer_cudnn_sm120(query, key, value)
         ):
             return False
         return self.fa_impl.forward_into(query, key, value, out, attn_metadata)
@@ -1125,6 +1384,15 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         ):
             try:
                 return self.flashinfer_cute_dsl_impl.forward(
+                    query, key, value, attn_metadata
+                )
+            except RuntimeError as e:
+                self._handle_flashinfer_error(query, key, value, e)
+        if not kwargs.get("return_softmax_lse") and self._use_flashinfer_cudnn_sm120(
+            query, key, value
+        ):
+            try:
+                return self.flashinfer_cudnn_sm120_impl.forward(
                     query, key, value, attn_metadata
                 )
             except RuntimeError as e:

@@ -32,6 +32,7 @@
 
 # Adapted from OpenMOSS-Team/MOSS-Image-Base, revision 355120bd6b44ff67b8df18f57e40b928fc886cd3.
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
@@ -73,12 +74,16 @@ from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 logger = init_logger(__name__)
 _SITU_FUSION = BitExactFusionGate("MOSSImage SiTU")
@@ -91,6 +96,54 @@ _CUDA_GATED_RESNORM_FUSION = BitExactFusionGate(
 )
 _CUDA_NORM_MOD_FUSION = BitExactFusionGate("MOSSImage CUDA RMSNorm + modulation")
 _CUDA_QK_ROPE_FUSION = BitExactFusionGate("MOSSImage CUDA Q/K RMSNorm + RoPE")
+_MAX_PAIR_CU_SEQLENS_CACHE = 512
+_MAX_PINNED_PAIR_CU_SEQLENS = 1024
+_PAIR_CU_SEQLENS_CACHE: OrderedDict[tuple[int, int, int], torch.Tensor] = OrderedDict()
+_PINNED_PAIR_CU_SEQLENS: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except RuntimeError:
+        return False
+
+
+def _get_pair_cu_seqlens(
+    device: torch.device, n_pos: int, n_total: int
+) -> torch.Tensor | None:
+    """Return cached int32 [0, n_pos, n_total] on ``device`` without H2D during capture."""
+    device_index = (
+        -1
+        if device.type != "cuda"
+        else (device.index if device.index is not None else torch.cuda.current_device())
+    )
+    key = (device_index, n_pos, n_total)
+    cached = _PINNED_PAIR_CU_SEQLENS.get(key)
+    if cached is not None:
+        return cached
+    cached = _PAIR_CU_SEQLENS_CACHE.get(key)
+    if cached is not None:
+        _PAIR_CU_SEQLENS_CACHE.move_to_end(key)
+        if (_is_cuda_stream_capturing(device) or is_in_breakable_cuda_graph()) and len(
+            _PINNED_PAIR_CU_SEQLENS
+        ) < _MAX_PINNED_PAIR_CU_SEQLENS:
+            _PINNED_PAIR_CU_SEQLENS[key] = cached
+        return cached
+    if _is_cuda_stream_capturing(device):
+        return None
+    tensor = torch.tensor([0, n_pos, n_total], device=device, dtype=torch.int32)
+    _PAIR_CU_SEQLENS_CACHE[key] = tensor
+    while len(_PAIR_CU_SEQLENS_CACHE) > _MAX_PAIR_CU_SEQLENS_CACHE:
+        _PAIR_CU_SEQLENS_CACHE.popitem(last=False)
+    if (
+        is_in_breakable_cuda_graph()
+        and len(_PINNED_PAIR_CU_SEQLENS) < _MAX_PINNED_PAIR_CU_SEQLENS
+    ):
+        _PINNED_PAIR_CU_SEQLENS[key] = tensor
+    return tensor
 
 
 def validate_skip_layers(skip_layers, num_layers):
@@ -373,7 +426,7 @@ class _Block(nn.Module):
             if model_parallel_is_initialized() and get_sp_world_size() > 1
             else LocalAttention
         )
-        # No pinned default: sm_10x then gets the platform's dynamic cuDNN SDPA.
+        # No pinned default: sm_10x/sm_12x then gets the platform's dynamic cuDNN SDPA.
         self.attention = attention_cls(
             num_heads=heads,
             head_size=dim // heads,
@@ -382,6 +435,7 @@ class _Block(nn.Module):
                 AttentionBackendEnum.TORCH_SDPA,
             },
             compute_dtype=torch.bfloat16,
+            capture_dense_attention=(attention_cls is LocalAttention),
         )
         self.norm1, self.norm2 = _RMSNorm(dim), _RMSNorm(dim)
         self.q_norm, self.k_norm = _RMSNorm(dim // heads), _RMSNorm(dim // heads)
@@ -411,6 +465,53 @@ class _Block(nn.Module):
         )
         return self.attention(q4.to(v4.dtype), k4.to(v4.dtype), v4, **kwargs).flatten(2)
 
+    def _attend_paired_heads(
+        self, q4_pair, k4_pair, v_pair, n_pos, pair_cu_seqlens=None
+    ):
+        n_total = q4_pair.shape[1]
+        n_neg = n_total - n_pos
+        if (
+            type(self.attention) is LocalAttention
+            and not self.attention._forward_pre_hooks
+            and not self.attention._forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and n_pos > 0
+            and n_neg > 0
+            and (
+                not is_in_breakable_cuda_graph()
+                or self.attention.backend
+                in (
+                    AttentionBackendEnum.TORCH_SDPA,
+                    AttentionBackendEnum.TORCH_CUDNN_SDPA,
+                    AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+                )
+            )
+        ):
+            if get_forward_context().attn_metadata is None:
+                cu_seqlens = (
+                    pair_cu_seqlens
+                    if pair_cu_seqlens is not None
+                    else _get_pair_cu_seqlens(q4_pair.device, n_pos, n_total)
+                )
+                if cu_seqlens is not None:
+                    v4_pair = v_pair.unflatten(-1, (self.heads, -1))
+                    return self.attention.attn_impl.forward_varlen(
+                        q4_pair[0].to(v4_pair.dtype),
+                        k4_pair[0].to(v4_pair.dtype),
+                        v4_pair[0],
+                        cu_seqlens=cu_seqlens,
+                        max_seqlen=max(n_pos, n_neg),
+                        cu_seqlens_host=(0, n_pos, n_total),
+                    ).reshape(1, n_total, -1)
+        out_pos = self._attend_heads(
+            q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
+        )
+        out_neg = self._attend_heads(
+            q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
+        )
+        return torch.cat((out_pos, out_neg), dim=1)
+
     def _attention_proj(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
         shift_a, scale_a, _gate_a = params
         if isinstance(x, tuple):
@@ -438,6 +539,7 @@ class _Block(nn.Module):
         *,
         fuse_qkv=False,
         defer_output_residual=False,
+        pair_cu_seqlens=None,
     ):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         if isinstance(x_pair, tuple):
@@ -450,13 +552,15 @@ class _Block(nn.Module):
         q4_pair, k4_pair = _qk_norm_rope(
             self.q_norm, self.k_norm, q_pair, k_pair, pair_rope, self.heads
         )
-        out_pos = self._attend_heads(
-            q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
+        o_pair = self.proj["o"](
+            self._attend_paired_heads(
+                q4_pair,
+                k4_pair,
+                v_pair,
+                n_pos,
+                pair_cu_seqlens=pair_cu_seqlens,
+            )
         )
-        out_neg = self._attend_heads(
-            q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
-        )
-        o_pair = self.proj["o"](torch.cat((out_pos, out_neg), dim=1))
         y2_pair, x_pair = _gated_resnorm_modulate(
             x_pair, o_pair, gate_a, self.norm2, scale_f, shift_f
         )
@@ -833,6 +937,7 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                     torch.cat((rope[0], other.rope[0]), dim=1),
                     torch.cat((rope[1], other.rope[1]), dim=1),
                 )
+                pair_cu_seqlens = _get_pair_cu_seqlens(x.device, n_pos, n_pos + n_neg)
                 paired_state = None
                 for layer_index, layer in enumerate(self.layers):
                     if layer_index in skip_layers:
@@ -850,6 +955,7 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                                 group_mod,
                                 fuse_qkv=fuse_qkv,
                                 defer_output_residual=True,
+                                pair_cu_seqlens=pair_cu_seqlens,
                             )
                         else:
                             if isinstance(paired_state, tuple):
