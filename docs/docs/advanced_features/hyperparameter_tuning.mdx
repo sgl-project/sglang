@@ -119,3 +119,137 @@ For mixed prompt lengths, such as agentic RL rollouts, `uniboost` admits request
 - `--uniboost-gamma` (default `10.0`) sets the boost decay rate. Lower values behave more like shortest-job-first; higher values behave more like `fcfs`.
 - `--enable-uniboost-gamma-ada` tunes gamma online from the observed p95/p99 latency, so you do not have to pick it per workload.
 - With `--tp-size` or `--pp-size` above 1, a request's arrival is measured in prefill tokens processed before it was queued, not wall time, so every rank admits the same batch.
+
+## Tune fixed-width beam search for semantic IDs
+
+In generative recommendation (GR), a model can use a user's interaction
+history to generate semantic IDs (SIDs), short token sequences that represent
+candidate items. Beam search explores many candidates in just a few decode
+steps. A long prefill between steps can delay the whole response.
+
+### Choose an interval
+
+Prefill produces the first token, so start with **output tokens minus one**.
+For a three-token SID, `--prefill-decode-interval 2` gives the two remaining
+decode steps priority over the next prefill.
+
+Compare interval `0`, your starting value and shorter intervals using the
+same prompts and arrival times. Replay mixed output lengths together because
+the interval applies to the whole server.
+
+The interval affects which requests run together. We observed
+**top-1 mismatches** for some identical prompts. Compare each prompt's
+top-level `output_ids` across settings and repeated runs.
+
+**Without a trie**, we measured latency at 32 requests/s and throughput
+separately with eight concurrent clients. **End-to-end (E2E) latency includes
+server queue time.** We calculate queue P99 separately across requests.
+
+<div
+  className="sg-bench-scroll"
+  style={{ overflowX: "auto" }}
+  tabIndex={0}
+  role="group"
+  aria-label="SID tuning results without a trie"
+>
+  <div style={{ minWidth: "44rem" }}>
+
+| Tokens | Interval | E2E P50 (ms) | E2E P99 (ms) | Queue P99 (ms) | Req/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 0 → 2 | 27.9 → 26.0 | 79.0 → 57.6 | 0.4 → 9.4 | 85.2 → 94.7 |
+| 4 | 0 → 3 | 34.7 → 31.5 | 110.2 → 77.8 | 0.5 → 14.8 | 73.2 → 75.2 |
+| 5 | 0 → 4 | 45.0 → 39.7 | 134.1 → 108.4 | 0.5 → 22.8 | 64.8 → 64.8 |
+| 6 | 0 → 5 | 58.6 → 50.7 | 174.8 → 142.0 | 20.2 → 37.5 | 57.9 → 57.5 |
+
+  </div>
+</div>
+
+For six tokens, also try `3` and `4`. Compared with `5`, interval `4` had
+lower median E2E P99 (135.6 ms) and queue P99 (28.3 ms). Its E2E P99
+was lower in only three of six paired rounds.
+
+**With a three-codebook trie** (`n=256`, 68 requests/s), raising the interval
+from `0` to `2` cut P50 from 57.6 to 55.3 ms and P99 from 147.5 to 136.3 ms.
+
+<Accordion title="How we measured latency and throughput">
+  Both experiments used one NVIDIA RTX PRO 6000 Blackwell Server Edition,
+  Qwen3-0.6B in BF16, `beam_width=256` and a cap of eight running requests.
+  We used FA4 prefill and FlashInfer decode with chunked prefill and radix
+  caching disabled. Prompts alternated between 256 and 2,048 random tokens.
+
+  After 16 warmups per round, we measured latency from scheduled arrival
+  to the full HTTP response under Poisson arrivals. For each percentile,
+  we report the median of the per-round values. To measure P99 excluding
+  queue time, subtract each request's queue time from its E2E latency
+  before computing the percentile.
+
+  - **Without a trie**, we used `n=16` and graph capacity `6` for all four
+    output lengths. Each setting ran for six latency rounds of 256 requests
+    using the same three seeds twice. Throughput is the mean completion
+    rate over three unpaced rounds at concurrency eight.
+  - **With a trie**, we used a catalog of one million three-token SIDs.
+    Each interval ran for five rounds of 1,000 requests.
+</Accordion>
+
+### Run a single-GPU example
+
+This example serves three-token SIDs (`max_new_tokens=3`, `beam_width=256`)
+on Linux with one NVIDIA GPU. It uses FlashInfer for both prefill and decode
+to keep the page size at `1`, as beam search requires.
+
+- **Without a trie**, leave `MODEL_PATH` unset. Full-vocabulary search can
+  return IDs outside your catalog. The [graph capacity](/docs/references/environment_variables)
+  of `3` covers the prefill token and two decode steps. For longer outputs,
+  raise `SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY` to the longest output
+  length you want to capture. Uncovered steps run eagerly.
+- **With a trie**, export `MODEL_PATH` pointing to a checkpoint with
+  `"beam_trie_output_head": true` in `config.json` and a matching
+  `trie_output_head.safetensors` that supports 256 beams. SGLang derives
+  the capacity from the three codebooks and ignores the environment override.
+  The request must use `max_new_tokens=3`.
+
+```bash
+SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1 \
+SGLANG_BEAM_SHARED_CONTEXT_KERNEL=split_kv \
+SGLANG_ENABLE_BEAM_DECODE_GRAPH=1 \
+SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH=256 \
+SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY=3 \
+sglang serve --model-path "${MODEL_PATH:-Qwen/Qwen3-0.6B}" \
+  --tp-size 1 --page-size 1 --attention-backend flashinfer \
+  --max-running-requests 4096 --max-running-requests-cap 8 \
+  --cuda-graph-bs-decode 256 512 768 1024 1280 1536 1792 2048 \
+  --prefill-decode-interval 2 --prefill-decode-interval-min-bs 0 \
+  --enable-metrics
+```
+
+Send a non-streaming [`/generate`](/docs/basic_usage/native_api) request.
+Here, `n=16` returns 16 candidates in `meta_info.beam_results`, while
+`beam_width=256` uses 256 decode rows for one running request.
+
+```bash
+curl -sS http://127.0.0.1:30000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"input_ids":[5,12,36],"stream":false,
+       "sampling_params":{"beam_width":256,"n":16,"max_new_tokens":3,"ignore_eos":true}}'
+```
+
+### Check queue time and graph coverage
+
+- **If E2E P99 exceeds your target**, check queue times for the slowest
+  requests. With `--enable-metrics`, `meta_info.queue_time` reports seconds.
+  Multiply by 1,000 to get milliseconds. If deferring prefill accounts for
+  much of the delay, try a shorter interval. You can also try
+  `--prefill-decode-interval-min-bs 2` to let prefill resume when only one
+  request is decoding, even with 256 beams. Compare E2E P99 at the same
+  arrival rate.
+- **If long prompts delay short ones**, try `--prefill-max-requests 1`
+  and compare P99 by prompt length.
+- **If you change the request cap**, keep the pool and graph sizes fixed
+  for the comparison. Eight requests need up to 2,048 rows. The larger
+  pool (`--max-running-requests 4096`) leaves room for beam reservations.
+- **If throughput drops**, check for eager decode. With `split_kv`, the
+  batch must match a captured row count exactly. Five requests decoding
+  together need 1,280 rows. If you omit `1280` from `--cuda-graph-bs-decode`,
+  that batch runs eagerly even if a 1,536-row graph is available. Check the
+  startup log for `Beam decode graphs captured` and compare
+  `sglang:cuda_graph_passes_total` deltas for `decode_none` and `decode_cuda_graph`.
