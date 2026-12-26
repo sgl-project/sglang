@@ -15,6 +15,7 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -86,6 +87,72 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._dynamo.config.suppress_errors = True
 
 
+# FlashInfer cascade MergeState instantiates only these head dims
+# (DISPATCH_HEAD_DIM). Other values raise "Unsupported head_dim".
+# FlashInfer LSE is base-2; merge_state_triton consumes natural-log LSE.
+_FLASHINFER_MERGE_STATE_HEAD_DIMS = frozenset({64, 128, 256, 512})
+# FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
+# When num_heads is large (e.g. with DP attention where attention_tp_size=1), the
+# total threads per block can exceed CUDA's limit of 1024 and the kernel launch fails
+# with `invalid configuration argument`. Fall back to the in-tree Triton implementation,
+# which uses (token, head) as the launch grid and is therefore unaffected.
+_MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
+_LOG2_TO_LN = math.log(2.0)
+
+# Bound when FlashInfer is available; CPU tests patch these dispatch targets.
+merge_state = None
+merge_state_triton = None
+
+
+def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
+    # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
+    vec_size = max(16 // element_size, head_dim // 32)
+    bdx = head_dim // vec_size
+    if bdx <= 0:
+        return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK
+    return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK // bdx
+
+
+def _use_flashinfer_merge_state(
+    head_dim: int, num_heads: int, element_size: int
+) -> bool:
+    if merge_state is None:
+        return False
+    if head_dim not in _FLASHINFER_MERGE_STATE_HEAD_DIMS:
+        return False
+    return num_heads <= _merge_state_max_safe_num_heads(head_dim, element_size)
+
+
+def _merge_state_triton_log2(
+    v_a: torch.Tensor,
+    s_a: torch.Tensor,
+    v_b: torch.Tensor,
+    s_b: torch.Tensor,
+):
+    triton_merge = merge_state_triton
+    if triton_merge is None:
+        from sglang.kernels.ops.attention.merge_state import (
+            merge_state_triton as triton_merge,
+        )
+
+    # Convert FlashInfer base-2 LSE to natural log, then convert the merged LSE back.
+    v_merged, s_merged_ln = triton_merge(v_a, s_a * _LOG2_TO_LN, v_b, s_b * _LOG2_TO_LN)
+    return v_merged, s_merged_ln / _LOG2_TO_LN
+
+
+def _safe_merge_state(
+    v_a: torch.Tensor,
+    s_a: torch.Tensor,
+    v_b: torch.Tensor,
+    s_b: torch.Tensor,
+):
+    num_heads = v_a.shape[1]
+    head_dim = v_a.shape[2]
+    if _use_flashinfer_merge_state(head_dim, num_heads, v_a.element_size()):
+        return merge_state(v_a, s_a, v_b, s_b)
+    return _merge_state_triton_log2(v_a, s_a, v_b, s_b)
+
+
 if is_flashinfer_available():
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
@@ -96,34 +163,6 @@ if is_flashinfer_available():
     from flashinfer.cascade import merge_state
 
     from sglang.kernels.ops.attention.merge_state import merge_state_triton
-
-    # FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
-    # When num_heads is large (e.g. with DP attention where attention_tp_size=1), the
-    # total threads per block can exceed CUDA's limit of 1024 and the kernel launch fails
-    # with `invalid configuration argument`. Fall back to the in-tree Triton implementation,
-    # which uses (token, head) as the launch grid and is therefore unaffected.
-    _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
-
-    def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
-        # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
-        vec_size = max(16 // element_size, head_dim // 32)
-        bdx = head_dim // vec_size
-        if bdx <= 0:
-            return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK
-        return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK // bdx
-
-    def _safe_merge_state(
-        v_a: torch.Tensor,
-        s_a: torch.Tensor,
-        v_b: torch.Tensor,
-        s_b: torch.Tensor,
-    ):
-        num_heads = v_a.shape[1]
-        head_dim = v_a.shape[2]
-        max_heads = _merge_state_max_safe_num_heads(head_dim, v_a.element_size())
-        if num_heads <= max_heads:
-            return merge_state(v_a, s_a, v_b, s_b)
-        return merge_state_triton(v_a, s_a, v_b, s_b)
 
 
 class WrapperDispatch(Enum):
