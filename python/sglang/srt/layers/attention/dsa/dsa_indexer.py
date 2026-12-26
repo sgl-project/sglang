@@ -204,7 +204,7 @@ if _is_gfx95_supported or _use_aiter_gfx942:
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.kv_shard_hooks import get_kv_shard_pool
 from sglang.srt.layers.cp.base import get_cp_strategy
-from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.utils import cp_live_store_rows, is_cp_active
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k, get_dcp_lens
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -3030,11 +3030,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         Preferred: fused_store_index_k_cache(key, cache, out_cache_loc, page_size)
         Fallback : act_quant(key) + token_to_kv_pool.set_index_k_scale_buffer(...)
 
-        out_cache_loc will default to forward_batch.out_cache_loc if not provided.
+        out_cache_loc will default to forward_batch.out_cache_loc if not provided
+        (sliced to the live CP rows when prefill CP is active).
         """
 
         if out_cache_loc is None:
-            out_cache_loc = forward_batch.out_cache_loc
+            if self.dsa_enable_prefill_cp and is_cp_active(forward_batch):
+                # Interleave CP BCG replay retains a bucket-sized static
+                # out_cache_loc while the gathered key covers the live CP rows;
+                # slice both to live rows so fused_store_index_k_cache sees matching N.
+                n_store = cp_live_store_rows(forward_batch, key.shape[0], "indexer K")
+                key = key[:n_store]
+                out_cache_loc = forward_batch.out_cache_loc[:n_store]
+            else:
+                out_cache_loc = forward_batch.out_cache_loc
 
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
