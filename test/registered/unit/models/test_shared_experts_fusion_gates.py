@@ -343,13 +343,60 @@ class TestGlm5NextGate(_FusionGateCase):
                 )
             )
 
+    def test_mixed_precision_keeps_bf16_shared_experts_out_of_nvfp4_slots(self):
+        """GLM-5.4-NVFP4 quantizes the routed experts only. On one GPU per MoE
+        (pure PP) the gate fused its BF16 shared expert into the packed 4-bit
+        buffers and the load failed on their shape."""
+        import sglang.srt.models.glm5_next as glm5_next
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        self._seed()
+        layer, nvfp4 = "model.language_model.layers.3.mlp", {"quant_algo": "NVFP4"}
+        projs = ("gate_proj", "up_proj", "down_proj")
+        experts = {f"{layer}.experts.0.{proj}": nvfp4 for proj in projs}
+        shared = {f"{layer}.shared_experts.{proj}": nvfp4 for proj in projs}
+
+        def reason(quantized_layers, ignore):
+            quant_config = ModelOptMixedPrecisionConfig.from_config(
+                {
+                    "quant_method": "modelopt_mixed",
+                    "quant_algo": "MIXED_PRECISION",
+                    "group_size": 16,
+                    "quantized_layers": quantized_layers,
+                    "ignore": ignore,
+                }
+            )
+            return self._reason(
+                glm5_next.Glm5NextForConditionalGeneration,
+                self._config(),
+                quant_config,
+            )
+
+        with (
+            self._on_cuda(glm5_next),
+            unittest.mock.patch.object(glm5_next, "_device_sm", 90),
+        ):
+            self.assertIn("higher precision", reason(experts, ["*shared_experts*"]))
+            self.assertIsNone(reason({**experts, **shared}, ["lm_head"]))
+
     def test_forget_gate_ignore_entries_map_to_linear_attention_projections(self):
+        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+
+        mapper = Glm5NextForConditionalGeneration.hf_to_sglang_mapper
         quant = self._compressed_tensors()
         dummy = torch.nn.Linear(1, 1)
         for proj in ("f_a_proj", "f_b_proj"):
             with self.subTest(proj=proj):
-                self.assertIsNone(
-                    quant.get_linear_scheme(dummy, f"model.layers.0.self_attn.{proj}")
+                name = f"model.layers.0.self_attn.{proj}"
+                self.assertIsNone(quant.get_linear_scheme(dummy, name))
+                # The loader maps checkpoint weight names with the same mapper.
+                hf_name = (
+                    f"model.language_model.layers.0.self_attn.forget_gate.{proj}.weight"
+                )
+                self.assertEqual(
+                    list(mapper.apply([(hf_name, None)])), [(f"{name}.weight", None)]
                 )
 
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
