@@ -113,19 +113,10 @@ class ConfigManager:
         config = cls._get_raw_config()
         platform_config = config.get("platform", {})
         acc_info = platform_config.get("accelerator", {})
-        hw = AcceleratorInfo.find_by_hw_name(acc_info.get("name"))
-        if hw is None:
+        hw = AcceleratorInfo.from_config(acc_info)
+        if AcceleratorInfo.find_by_hw_name(acc_info.get("name")) is None:
             logger.debug(
                 f"Failed to initialize device info with {acc_info.get('name')}. All available devices are: {AcceleratorInfo.list_all_hws().keys()}"
-            )
-            hw = AcceleratorInfo(
-                name=acc_info.get("name"),
-                vendor=acc_info.get("vendor"),
-                hbm_bandwidth_gb=acc_info.get("hbm_bandwidth_gb"),
-                hbm_capacity_gb=acc_info.get("hbm_capacity_gb"),
-                inter_node_bandwidth_gb=acc_info.get("inter_node_bandwidth_gb"),
-                intra_node_bandwidth_gb=acc_info.get("intra_node_bandwidth_gb"),
-                tflops=acc_info.get("tflops"),
             )
         else:
             logger.info(f"Device info initialized: {hw}")
