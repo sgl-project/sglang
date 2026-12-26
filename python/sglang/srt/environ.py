@@ -665,6 +665,10 @@ class Envs:
     SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH = EnvStr("")
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
+    # Auto-profile the DSpark SPS cost table by replaying captured target-verify
+    # ragged CUDA graphs at startup when --speculative-dspark-sps-table-path is
+    # unset. Set to 0 to keep the uninitialized flat (verify-all) fallback.
+    SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE = EnvBool(True)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
     # A sampled verify accepts on each rank's vocab shard of the target logits and skips the
     # fp32 logits all-gather (HIP, TP vocab shards, sharded sampling accept); batches that need
