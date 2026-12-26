@@ -24,8 +24,8 @@ from sglang.srt.utils.device import async_h2d
 
 
 class SynthIDStatePool:
-    """SynthID state for every request slot, on one device: Triton on CUDA; the
-    CPU torch path is the reference the kernel tests compare against."""
+    """SynthID state for every request slot, on one device: Triton on CUDA and
+    the PyTorch reference path on other devices."""
 
     def __init__(
         self,
@@ -44,7 +44,7 @@ class SynthIDStatePool:
         )
         self.history_cursor = torch.zeros(num_slots, dtype=torch.int64, device=device)
         self.num_calls = torch.zeros(num_slots, dtype=torch.int64, device=device)
-        self.use_triton = self.context.is_cuda
+        self.use_triton = self.context.device.type == "cuda"
 
     def seed(
         self,
@@ -138,6 +138,7 @@ class SynthIDStatePool:
                 skip_first_ngram_calls=self.config.skip_first_ngram_calls,
             )
 
+        verify_tokens = verify_tokens.to(torch.int64)
         context = self.context[slots]
         history = self.context_history[slots]
         history_cursor = self.history_cursor[slots]

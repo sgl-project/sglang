@@ -102,7 +102,7 @@ The Gumbel Triton selector and state kernels live in `sglang/kernels/ops/samplin
 
 ## Server configuration
 
-`--enable-watermark` allocates CUDA watermark state and accepts request configuration. All other settings come from one JSON object passed with `--watermark-config`, as a file path or inline JSON (a value starting with `{`); every field is optional and unknown fields are rejected.
+`--enable-watermark` allocates device watermark state (Triton on CUDA, PyTorch fallback on Ascend NPU) and accepts request configuration. All other settings come from one JSON object passed with `--watermark-config`, as a file path or inline JSON (a value starting with `{`); every field is optional and unknown fields are rejected.
 
 | Field | Default | Behavior |
 | --- | --- | --- |
