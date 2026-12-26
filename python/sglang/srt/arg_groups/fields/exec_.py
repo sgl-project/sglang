@@ -159,14 +159,15 @@ class ExecFeatures(msgspec.Struct):
     enable_return_hidden_states: A[
         bool,
         "Enable returning full hidden states with responses. Equivalent to "
-        "`--return-hidden-states-mode full`.",
+        "`--return-hidden-states-mode full`. Requires pp_size == 1.",
     ] = False
     return_hidden_states_mode: A[
         Optional[str],
         Arg(
             help="Set the maximum hidden-state return mode supported by the "
             "server. `last` allows requests with return_hidden_states=False or "
-            "`last`; `full` also allows return_hidden_states=True.",
+            "`last`; `full` also allows return_hidden_states=True. "
+            "Requires pp_size == 1.",
             choices=["last", "full"],
         ),
     ] = None
