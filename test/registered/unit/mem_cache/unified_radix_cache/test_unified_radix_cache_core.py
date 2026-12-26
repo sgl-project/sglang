@@ -1844,6 +1844,53 @@ class UnifiedLRUListBoundedRefreshTest(
         self.assertEqual(self._lru_order(lru), before)
 
 
+class TestSingleWindowPrefixLock(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=4,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=8,
+        enable_mamba_extra_buffer=True,
+    )
+
+    def _locked_prefix(self):
+        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=4)
+        tokens = list(range(12))
+        self._insert(cache, allocator, pool, tokens)
+        req = self._make_req(pool)
+        req.lock = cache.lock(match_prefix(cache, tokens).last_device_node)
+        req.kv.cache_protected_len = len(tokens)
+        req.decode_batch_idx = 8
+        return cache, req, tokens
+
+    def test_lagging_checkpoint_keeps_last_prefix_page(self):
+        cache, req, tokens = self._locked_prefix()
+        window = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        pressure = EvictParams(window_num_tokens={window: 12})
+
+        # The checkpoint at 16 still reads prefix rows [8, 12).
+        for track, expected in ((16, 12), (20, 0)):
+            req.kv.mamba_last_track_seqlen = track
+            cache.release_swa_prefix_lock(req)
+            cache.evict(pressure)
+            self.assertEqual(match_prefix(cache, tokens).device_prefix_len, expected)
+            self.assertEqual(cache.protected_size(), 12)
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_released_window_does_not_take_another_holders_lock(self):
+        cache, req, _ = self._locked_prefix()
+        node, receipt = req.lock.node, req.lock.receipt
+        other = cache.lock(node)
+        cache.tree_core.dec_window_lock_only(node, ComponentType.SWA, receipt)
+        receipt.skipped_lock_components += (ComponentType.SWA,)
+
+        cache.release_swa_prefix_lock(req)
+        self.assertEqual(node_device_lock_ref(cache, node, ComponentType.SWA), 1)
+        cache.unlock(req.lock)
+        cache.unlock(other)
+        cache.sanity_check()
+
+
 class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
     cfg = CacheConfig(
         page_size=64,
