@@ -223,6 +223,38 @@ class _FakeSegmentGraph:
         self.events.append("end")
 
 
+def test_failed_capture_entry_restores_eager_and_allows_retry(monkeypatch):
+    """A failed first segment must leave eager calls and later captures usable."""
+    monkeypatch.setattr(bcg, "get_device_module", lambda: torch.cpu)
+    original_stream = torch.cpu.current_stream()
+    wait_stream = torch.cpu.Stream.wait_stream
+    graph = bcg.BreakableCUDAGraph()
+    stream = torch.cpu.Stream()
+
+    class FailingGraph:
+        def capture_begin(self, **kwargs):
+            raise torch.OutOfMemoryError("first segment")
+
+    with pytest.raises(torch.OutOfMemoryError, match="first segment"):
+        with bcg.BreakableCUDAGraphCapture(
+            graph, stream=stream, segment_graph_factory=FailingGraph
+        ):
+            pytest.fail("capture should have failed on entry")
+
+    bcg.break_graph()
+    assert bcg.get_breakable_capture_recorder() is None
+    assert torch.cpu.current_stream() is original_stream
+    assert bcg.get_current_stream() is original_stream
+    assert torch.cpu.Stream.wait_stream is wait_stream
+
+    with bcg.BreakableCUDAGraphCapture(
+        graph, stream=stream, segment_graph_factory=lambda: _FakeSegmentGraph("retry")
+    ) as capture:
+        assert bcg.get_breakable_capture_recorder() is capture
+    assert bcg.get_breakable_capture_recorder() is None
+    assert torch.cpu.Stream.wait_stream is wait_stream
+
+
 def _capture_two_segments(monkeypatch, cuda_graph, factory):
     monkeypatch.setattr(bcg, "_install_wait_stream_hook", lambda: None)
     monkeypatch.setattr(bcg, "_uninstall_wait_stream_hook", lambda: None)

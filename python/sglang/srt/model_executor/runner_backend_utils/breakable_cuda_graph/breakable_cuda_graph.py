@@ -25,7 +25,7 @@ captured region needs no other owner.
 import functools
 import threading
 import warnings
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
@@ -463,10 +463,7 @@ class BreakableCUDAGraphCapture:
         # capture_begin/capture_end directly.
         self._segment_capture = segment_capture
         self._segment_ctx: Optional[AbstractContextManager] = None
-        self._stream_ctx = None
-        self._capture_recorder_ctx = None
-        self._stream_token = None
-        self._forked_token = None
+        self._capture_stack: ExitStack
         self._current_graph = None
         self._current_graph_needs_instantiate = False
         self._arc_capture_ctx = None
@@ -484,32 +481,26 @@ class BreakableCUDAGraphCapture:
         if (self._flush_cache or reuse_after_reset) and is_cuda_alike():
             get_device_module().empty_cache()
             torch._C._host_emptyCache()
-        _install_wait_stream_hook()
-        if self._stream is not None:
-            self._stream_ctx = get_device_module().stream(self._stream)
-            self._stream_ctx.__enter__()
-        self._capture_recorder_ctx = use_breakable_capture_recorder(self)
-        self._capture_recorder_ctx.__enter__()
-        self._stream_token = _current_stream_var.set(
-            self._stream or get_device_module().current_stream()
-        )
-        self._forked_token = _forked_streams_var.set(set())
-        self._begin_new_segment()
-        self.cuda_graph._last_pool = self._pool
+        # Python skips __exit__ if the first segment fails to start.
+        with ExitStack() as stack:
+            _install_wait_stream_hook()
+            stack.callback(_uninstall_wait_stream_hook)
+            if self._stream is not None:
+                stack.enter_context(get_device_module().stream(self._stream))
+            stack.enter_context(use_breakable_capture_recorder(self))
+            stream = self._stream or get_device_module().current_stream()
+            stack.callback(_current_stream_var.reset, _current_stream_var.set(stream))
+            stack.callback(_forked_streams_var.reset, _forked_streams_var.set(set()))
+            self._begin_new_segment()
+            self.cuda_graph._last_pool = self._pool
+            self._capture_stack = stack.pop_all()
         return self
 
     def __exit__(self, *args: object):
         try:
             self._end_current_segment(exc_info=args if args[0] is not None else None)
         finally:
-            _forked_streams_var.reset(self._forked_token)
-            _current_stream_var.reset(self._stream_token)
-            self._capture_recorder_ctx.__exit__(*args)
-            self._capture_recorder_ctx = None
-            if self._stream_ctx is not None:
-                self._stream_ctx.__exit__(*args)
-                self._stream_ctx = None
-            _uninstall_wait_stream_hook()
+            self._capture_stack.__exit__(*args)
         return False
 
     def end_current_segment(self) -> None:
