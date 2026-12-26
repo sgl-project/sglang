@@ -138,6 +138,29 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
                 self.assertEqual(len(self.server.flushes), flushes)
 
 
+class TestServerTrafficDuration(_BenchmarkRunTestCase):
+    def test_duration_is_recorded_before_server_info_fetch(self):
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        with (
+            patch(
+                "sglang.benchmark.server_traffic.time", wraps=time
+            ) as benchmark_clock,
+            patch("sglang.benchmark.server_traffic.get_server_info") as get_server_info,
+        ):
+
+            def read_server_info(_base_url):
+                self.assertEqual(len(self.server.arrivals), 1)
+                self.assertEqual(benchmark_clock.perf_counter.call_count, 2)
+                return {"internal_states": [{"avg_spec_accept_length": 3.0}]}
+
+            get_server_info.side_effect = read_server_info
+            result = self._run([row], backend="sglang-oai-chat")
+
+        get_server_info.assert_called_once()
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(result["accept_length"], 3.0)
+
+
 class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
     def test_ratio_adds_a_steady_state_report(self):
         rows = [
