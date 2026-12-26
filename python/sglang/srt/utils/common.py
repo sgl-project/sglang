@@ -399,12 +399,8 @@ def parse_connector_type(url: str) -> str:
     Parse the connector type from the URL of the format:
     <connector_type>://<path>
     """
-    pattern = r"(.+)://(.*)"
-    m = re.match(pattern, url)
-    if m is None:
-        return ""
-
-    return m.group(1)
+    scheme, separator, _ = url.partition("://")
+    return scheme if separator else ""
 
 
 def run_with_deadline(fn: Callable[[], Any], *, timeout_s: float, what: str) -> Any:
