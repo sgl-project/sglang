@@ -8,6 +8,7 @@ nobody would own that value, and which module supplied it would come down to
 the order of the imports below. Keep each field owned by one family module.
 """
 
+from sglang.srt.arg_groups.model_overrides import apertus_mm  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import bailing_moe_v3  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import beam  # noqa: F401
 from sglang.srt.arg_groups.model_overrides import clover_moe  # noqa: F401
