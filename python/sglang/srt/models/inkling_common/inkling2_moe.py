@@ -13,7 +13,6 @@ from sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120 import (
 )
 from sglang.kernels.ops.communication.inkling2_comm import (
     ROUTED_EXCHANGE_MIN_ROWS,
-    all_reduce,
     multicast_all_reduce,
     multicast_all_reduce_input,
     oneshot_all_reduce,
@@ -1640,7 +1639,4 @@ class Inkling2MoE(nn.Module):
             )
         if not combine and get_parallel().moe_tp_size == 1:
             return self.experts(x, weights, ids, combine=False)
-        out = self.experts(x, weights, ids)
-        if get_parallel().moe_tp_size > 1:
-            out = all_reduce(out, get_parallel().moe_tp_group)
-        return out
+        return self.experts(x, weights, ids)

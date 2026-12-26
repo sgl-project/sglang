@@ -3,7 +3,6 @@ and its fused decode routing."""
 
 import torch
 
-from sglang.kernels.ops.communication.inkling2_comm import all_reduce
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
@@ -46,10 +45,7 @@ def moe_forward(moe, x, combine):
     weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
     if not combine and get_parallel().moe_tp_size == 1:
         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
-    out = forward_experts(moe.experts, x, weights, ids, True, route, quantized)
-    if get_parallel().moe_tp_size > 1:
-        out = all_reduce(out, get_parallel().moe_tp_group)
-    return out
+    return forward_experts(moe.experts, x, weights, ids, True, route, quantized)
 
 
 def forward_experts(experts, x, weights, ids, combine, route=None, quantized=None):

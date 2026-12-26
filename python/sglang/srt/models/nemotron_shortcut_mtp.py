@@ -31,6 +31,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_text_config
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -75,9 +76,10 @@ class NemotronShortcutMTPLayer(nn.Module):
             prefix=add_prefix("eh_proj", prefix),
         )
         # The draft worker's KV pool holds this one attention layer as layer 0.
-        self.block = NemotronShortcutMoEAttentionLayer(
-            config, 0, quant_config, add_prefix("block", prefix), shortcut=shortcut
-        )
+        with layer_stack():
+            self.block = NemotronShortcutMoEAttentionLayer(
+                config, 0, quant_config, add_prefix("block", prefix), shortcut=shortcut
+            )
         self.final_layernorm = RMSNorm(hidden, eps=config.rms_norm_eps)
         self.slice_prefill = (
             is_mistral_large_5_text_config(config) and not self.block.moe.gather_tokens
