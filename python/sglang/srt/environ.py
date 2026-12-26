@@ -1435,6 +1435,9 @@ class Envs:
     # 288 GB MI355 in nightly-4-gpu-mi35x-minimax-m3). Worth setting only when the
     # scaled fraction is itself too small to hold the model weights.
     SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION = EnvBool(False)
+    # PD decode preallocation: when the head of the queue does not fit, keep admitting the
+    # requests behind it for up to this many passes before waiting on it (0: always wait).
+    SGLANG_DECODE_PREALLOC_HOL_PASSES = EnvInt(0)
     # Select the AITER MLA kernel for decode: "asm" (aiter.mla.mla_decode_fwd),
     # "gluon" (aiter mla_gluon where prefer_mla_gluon_decode holds, else ASM) or
     # "triton" (aiter.ops.triton.attention.mla.mla_decode_fwd, not sglang's

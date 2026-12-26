@@ -515,7 +515,10 @@ class TestDecodeStagingGateUnderLayerSplit(CustomTestCase):
             get_kv_transfer_buf_infos=Mock(return_value=([], [], [])),
             get_kv_class=lambda backend, kind: lambda *args: SimpleNamespace(),
             get_parallel=lambda: SimpleNamespace(
-                attn_tp_size=1, dp_rank=0, enable_dsa_cache_layer_split=layer_split
+                attn_tp_size=1,
+                attn_dcp_size=1,
+                dp_rank=0,
+                enable_dsa_cache_layer_split=layer_split,
             ),
             get_disagg=lambda: SimpleNamespace(
                 disaggregation_decode_host_receive_threshold=1,

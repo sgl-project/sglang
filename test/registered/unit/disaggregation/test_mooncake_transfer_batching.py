@@ -19,7 +19,10 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    dcp_replicated_index_k_pages,
+)
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -869,7 +872,11 @@ class TestDcpPackLifetime(CustomTestCase):
             enable_custom_mem_pool=True
         )
         manager.kv_args = SimpleNamespace(
-            page_size=1, kv_layer_ids=[], kv_data_ptrs=[1000, 2000], num_draft_entries=0
+            page_size=1,
+            kv_layer_ids=[],
+            kv_data_ptrs=[1000, 2000],
+            num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         source = np.array([11], dtype=np.uint8)
         observed = []
@@ -1112,6 +1119,63 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         self.assertEqual(manager.request_status[1], KVPoll.Failed)
         manager.maybe_send_extra.assert_not_called()
         manager.send_aux.assert_not_called()
+
+
+class TestReplicatedDcpDsaIndexKTransfer(CustomTestCase):
+    """A GLM-5.x DCP decode scores the whole index-K on every rank, so the
+    prefill sends every page to every rank instead of the rank's own tokens."""
+
+    PAGE = 64
+    DCP = 4
+
+    def _pages(self, *, src_page_offset, num_kv_tokens, src_pages, dst_pages):
+        return dcp_replicated_index_k_pages(
+            np.array(src_pages, dtype=np.int32),
+            np.array(dst_pages, dtype=np.int32),
+            src_page_offset=src_page_offset,
+            num_kv_tokens=num_kv_tokens,
+            physical_page_size=self.PAGE,
+            dcp_size=self.DCP,
+        )
+
+    def test_replicated_index_k_gets_every_page(self):
+        """Prefill page j lands on decode page dst[j // dcp] * dcp + j % dcp:
+        a decode virtual page spans dcp pages of the prefill's size."""
+        src, dst = self._pages(
+            src_page_offset=0,
+            num_kv_tokens=8 * self.PAGE,
+            src_pages=range(100, 108),
+            dst_pages=[10, 20],
+        )
+
+        np.testing.assert_array_equal(src, np.arange(100, 108))
+        np.testing.assert_array_equal(dst, [40, 41, 42, 43, 80, 81, 82, 83])
+
+    def test_a_chunk_starting_mid_page_keeps_its_offset(self):
+        """src_page_offset is the chunk's first page within the request, so a
+        chunk that starts inside a decode virtual page stays aligned to it."""
+        src, dst = self._pages(
+            src_page_offset=2,
+            num_kv_tokens=4 * self.PAGE,
+            src_pages=range(200, 204),
+            dst_pages=[10, 20],
+        )
+
+        np.testing.assert_array_equal(src, np.arange(200, 204))
+        np.testing.assert_array_equal(dst, [42, 43, 80, 81])
+
+    def test_a_partial_page_still_transfers_whole(self):
+        """AITER preshuffles keys inside a page, so a chunk shorter than a page
+        still moves the whole page."""
+        src, dst = self._pages(
+            src_page_offset=0,
+            num_kv_tokens=2,
+            src_pages=[100, 101],
+            dst_pages=[10],
+        )
+
+        np.testing.assert_array_equal(src, [100])
+        np.testing.assert_array_equal(dst, [40])
 
 
 if __name__ == "__main__":

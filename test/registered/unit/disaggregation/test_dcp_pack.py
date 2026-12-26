@@ -302,5 +302,60 @@ class TestTryDcpPack(CustomTestCase):
         self.assertEqual(copy_mock.call_args.args[3], [8, 12])
 
 
+class TestGatherStreamPriority(CustomTestCase):
+    """Only a PD DCP pack buffer gathers at high priority. Every other staging
+    buffer, including a TP-up SWA gather, keeps the default, where a gather
+    must not jump the next forward."""
+
+    def test_only_a_dcp_pack_buffer_on_cuda_takes_a_priority(self):
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            gather_stream_priority,
+        )
+
+        self.assertEqual(gather_stream_priority("cuda", True), -1)
+        self.assertIsNone(gather_stream_priority("cuda", False))
+        self.assertIsNone(gather_stream_priority("npu", True))
+
+    def test_a_subclass_with_its_own_constructor_still_reads_it(self):
+        """NPU's pack buffer does not call StagingBuffer.__init__, so the flag
+        has to be a class attribute or its first gather raises."""
+        from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+
+        class _Subclass(StagingBuffer):
+            def __init__(self):
+                pass
+
+        self.assertFalse(_Subclass().high_priority_gather)
+
+    def test_pack_buffers_are_built_with_it(self):
+        from sglang.srt.disaggregation.common import dcp
+
+        made = {}
+
+        def fake_allocate(register_fn, make_buffer, count, size_bytes, max_tokens):
+            made.update(make_buffer.keywords)
+            return []
+
+        with patch.object(dcp.pack, "allocate_registered_pack_buffers", fake_allocate):
+            dcp.pack.init_dcp_pack_buffers(
+                None,
+                SimpleNamespace(
+                    kv_item_lens=[16],
+                    page_size=1,
+                    num_draft_entries=0,
+                    gpu_id=0,
+                    state_types=[],
+                    state_item_lens=[],
+                    dsa_index_k_token_bytes=None,
+                ),
+                1,
+                2,
+                8,
+                device_type="cuda",
+            )
+
+        self.assertTrue(made["high_priority_gather"])
+
+
 if __name__ == "__main__":
     unittest.main()

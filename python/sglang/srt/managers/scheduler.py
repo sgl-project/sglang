@@ -39,6 +39,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -7603,6 +7604,22 @@ class Scheduler(
         if not self.enable_hierarchical_cache:
             return AttachHiCacheStorageReqOutput(
                 success=False, message="Hierarchical cache is not enabled."
+            )
+
+        # Startup rejects a storage backend under a deferred decode allocation
+        # because its prefetch runs ahead of the allocation; attaching one at
+        # runtime would let the next request hit L3 inside its promised prefix.
+        policy = get_disagg().disaggregation_decode_allocation_policy
+        if (
+            get_disagg().disaggregation_mode == "decode"
+            and policy in DEFERRED_DECODE_ALLOCATION_POLICIES
+        ):
+            return AttachHiCacheStorageReqOutput(
+                success=False,
+                message=(
+                    "Reject attach: a HiCache storage backend is not supported "
+                    f"with --disaggregation-decode-allocation-policy {policy}."
+                ),
             )
 
         if not self.is_fully_idle():

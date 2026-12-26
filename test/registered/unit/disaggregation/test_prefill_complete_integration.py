@@ -1920,9 +1920,20 @@ class TestAllocationIntegration(CustomTestCase):
             disaggregation_decode_enable_radix_cache=True,
         )
         _validate_deferred_decode_allocation(ServerArgs(**base))
+        # A deferred decode may hold L1 and L2; only a storage backend is
+        # rejected, because its prefetch runs ahead of the allocation.
+        _validate_deferred_decode_allocation(
+            ServerArgs(**{**base, "enable_hierarchical_cache": True})
+        )
         with self.assertRaises(ValueError):
             _validate_deferred_decode_allocation(
-                ServerArgs(**{**base, "enable_hierarchical_cache": True})
+                ServerArgs(
+                    **{
+                        **base,
+                        "enable_hierarchical_cache": True,
+                        "hicache_storage_backend": "mooncake",
+                    }
+                )
             )
 
 

@@ -42,6 +42,9 @@ class PeerLayout(msgspec.Struct, frozen=True):
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     needs_full_draft_kv: bool = True
+    # A GLM-5.x DCP decode keeps the whole DSA index-K on every rank; a decode
+    # that does not say otherwise token-shards it.
+    dsa_index_k_replicated: bool = False
 
 
 class Peer(msgspec.Struct, frozen=True, eq=False, weakref=True):

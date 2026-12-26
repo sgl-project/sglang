@@ -1264,6 +1264,12 @@ class CommonKVManager(BaseKVManager):
                 failure_reason=reason,
             )
 
+    def registration_unsupported_reason(self, version: WireVersion) -> Optional[str]:
+        """Why this decode cannot register over `version`; None when it can.
+        A backend overrides it when a layout it reports needs a version the
+        peer did not negotiate."""
+        return None
+
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
         return self.build_receiver_registration_message()
@@ -4065,6 +4071,21 @@ class CommonKVReceiver(BaseKVReceiver):
             return False
         if not self.bootstrap_infos:
             return True
+
+        reason = self.kv_mgr.registration_unsupported_reason(self.wire_version)
+        if reason is not None:
+            self.kv_mgr.record_failure(self.bootstrap_room, reason)
+            # The prefill is already waiting on this room and never hears from
+            # it otherwise, so it would sit in bootstrap until its timeout.
+            self.ensure_abort_notified()
+            # The version came from the cached /route answer. Drop it, or a
+            # prefill that upgrades at the same address without missing enough
+            # heartbeats is refused with the stale version for as long as the
+            # entry lives.
+            self.kv_mgr.prefill_info_table.pop(self.bootstrap_addr, None)
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            return False
 
         message = self.kv_mgr.build_registration_frames(version=self.wire_version)
         for bootstrap_info in self.bootstrap_infos:

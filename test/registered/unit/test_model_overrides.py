@@ -1993,6 +1993,49 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_dsa_dcp_pd_is_rocm_mooncake_decode_or_npu(self):
+        """A DCP prefill paired with a DCP decode of the same size skips the
+        DCP relayout, so a replicated index-K would be truncated to the
+        prefill's own pages. Only a decode takes the ROCm exception."""
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _dsa_dcp_overrides,
+        )
+
+        def check(*, is_hip=True, is_npu=False, **kw):
+            fields = dict(
+                dcp_size=4,
+                enable_hisparse=False,
+                enable_hierarchical_cache=False,
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="mooncake",
+                speculative_eagle_topk=1,
+                speculative_algorithm=None,
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+                dcp_replicate_q_proj=None,
+                dcp_comm_backend=None,
+            )
+            fields.update(kw)
+            with override_platform(is_hip=is_hip, is_npu=is_npu, is_cuda=False):
+                return _dsa_dcp_overrides(SimpleNamespace(**fields))
+
+        # ROCm with Mooncake: the decode is supported, the prefill is not.
+        self.assertEqual(
+            check(), {"dsa_prefill_backend": "triton", "dsa_decode_backend": "triton"}
+        )
+        for mode in ("prefill", "decode_prefill"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "only on NPU"):
+                    check(disaggregation_mode=mode)
+        with self.assertRaisesRegex(ValueError, "only on NPU"):
+            check(disaggregation_transfer_backend="nixl")
+        with self.assertRaisesRegex(ValueError, "only on NPU"):
+            check(is_hip=False)
+
+        # NPU keeps both roles, and aggregated serving is unaffected.
+        check(is_hip=False, is_npu=True, disaggregation_mode="prefill")
+        check(is_hip=False, disaggregation_mode="null")
+
     def test_deterministic_bf16_moe_runner_selection_and_guards(self):
         """Under --enable-deterministic-inference on SM100/103/107, unquantized
         BF16 MoE models resolve auto -> flashinfer_batch_invariant (and disable

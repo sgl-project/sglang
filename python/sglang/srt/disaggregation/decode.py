@@ -96,7 +96,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
+from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens, dsa_shards_index_k
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import (
     DecodePressure,
@@ -571,6 +571,8 @@ class DecodeRequest:
     # When a page move first saw this rank's receive fail (`time.monotonic()`);
     # the release timeout of a later hold starts there.
     receive_failed_at: Optional[float] = None
+    # Preallocation passes that refused this request while later ones were let past it.
+    prealloc_refusals: int = 0
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -606,6 +608,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
     Store the requests that are preallocating.
     """
+
+    # Read from the environment in __init__; the default leaves head-of-line
+    # passes off for a queue built without it.
+    prealloc_hol_passes: int = 0
 
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
@@ -761,6 +767,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         else:
             self.scheduler.kv_checksum_computer = None
 
+        # Read once: every refused admission asks, and it cannot change.
+        self.prealloc_hol_passes = envs.SGLANG_DECODE_PREALLOC_HOL_PASSES.get()
+
+    def _may_pass_refused_request(self, decode_req: DecodeRequest) -> bool:
+        """Whether later requests may still be preallocated past this one, which does not
+        fit: for its first SGLANG_DECODE_PREALLOC_HOL_PASSES refusals, after which admission
+        stops behind it again so freed KV accumulates for it. Counted in passes, not time,
+        so every TP rank decides alike."""
+        if self.prealloc_hol_passes <= 0:
+            return False
+        decode_req.prealloc_refusals += 1
+        return decode_req.prealloc_refusals <= self.prealloc_hol_passes
+
     def _storage(self):
         return kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
 
@@ -864,6 +883,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
+        )
+        # NPU decodes lay out a DCP index-K by their own page-interleaved rule.
+        kv_args.dsa_index_k_replicated = (
+            not _is_npu
+            and get_parallel().attn_dcp_size > 1
+            and StateType.DSA in (kv_args.state_types or [])
+            and not dsa_shards_index_k()
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
@@ -1651,6 +1677,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
                 if result is ReceiveStatus.NO_ROOM:
+                    # The head does not fit: later requests may still be
+                    # preallocated past it, for a bounded number of passes.
+                    if self._may_pass_refused_request(decode_req):
+                        continue
                     break
                 logger.error(result.reason)
                 prepare_abort(

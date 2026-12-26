@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.header import (
+    HEADER_SIZE,
     MsgType,
     TransportId,
     WireCodec,
@@ -500,6 +501,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.kv_args = SimpleNamespace(
                     state_types=[],
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     kv_layer_ids=[],
                     kv_item_lens=[],
                 )
@@ -531,6 +533,7 @@ class TestDisaggregationWire(unittest.TestCase):
             state_item_lens=[[576], [4]],
             state_layer_ids=[[], []],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
             kv_layer_ids=[],
             kv_item_lens=[],
             draft_kv_ring_paged=False,
@@ -589,6 +592,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     state_item_lens=[[256, 256], [4]],
                     state_layer_ids=[[], []],
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     kv_layer_ids=[],
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
@@ -671,6 +675,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_layer_ids=layer_ids,
                     page_size=64,
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     prefill_start_layer=start,
                     state_types=[],
                     aux_data_ptrs=[],
@@ -731,6 +736,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_layer_ids=[],
                     page_size=64,
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     prefill_start_layer=start,
                     hidden_kv_layers=len(k_lens),
                     hidden_full_kv_layers=None,
@@ -3360,6 +3366,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
                     kv_item_lens=[100, 100, 100],
                     kv_layer_ids=[],
                     num_draft_entries=1,
+                    dsa_index_k_replicated=False,
                 )
                 manager.is_mla_backend = True
                 manager.is_hybrid_mla_backend = False
@@ -3411,6 +3418,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
             kv_item_lens=[100, 100],
             kv_layer_ids=[],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
@@ -3482,7 +3490,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
     """The decode's registration carries its draft-entry count so a PP>1
     prefill stage without a draft runner can locate the device-only suffix."""
 
-    def _manager(self, num_draft_entries):
+    def _manager(self, num_draft_entries, dsa_index_k_replicated=False):
         manager = object.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(
             kv_data_ptrs=[0x1000, 0x2000],
@@ -3497,6 +3505,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=num_draft_entries,
             draft_rows_dcp_collapsed=False,
+            dsa_index_k_replicated=dsa_index_k_replicated,
         )
         manager.attn_tp_size = 1
         manager.dcp_size = 1
@@ -3515,6 +3524,12 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             state=manager.kv_args.state_data_ptrs,
             sessions=(),
         )
+        manager._peer_sessions = {}
+        manager.wire_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=MooncakeKVManager.supported_versions,
+            bodies=MooncakeKVManager.wire_bodies,
+        )
         return manager
 
     def test_registration_carries_draft_entry_count(self):
@@ -3525,6 +3540,69 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         self.assertEqual(info.layout.num_draft_entries, 2)
         kv_ptrs, _, _ = info.keys.unflatten(info.desc.bases)
         self.assertEqual(kv_ptrs, [0x1000, 0x2000])
+
+    def test_registration_carries_index_k_replicated(self):
+        """A GLM-5.x DCP decode keeps the whole index-K on every rank, so it
+        says so over tv2 and the prefill sends whole pages instead of owned
+        tokens."""
+        hv1_tv2 = WireVersion(header_ver=1, transport_ver=2)
+        replicating = self._manager(0, dsa_index_k_replicated=True)
+        sharding = self._manager(0)
+
+        info = replicating._parse_prefill_inbound(
+            replicating.build_registration_frames(version=hv1_tv2)
+        )
+        self.assertTrue(info.layout.dsa_index_k_replicated)
+        info = sharding._parse_prefill_inbound(
+            sharding.build_registration_frames(version=hv1_tv2)
+        )
+        self.assertFalse(info.layout.dsa_index_k_replicated)
+
+    def test_a_replicating_decode_refuses_a_version_without_the_field(self):
+        """tv1 and the legacy wire carry no replication bit, so a prefill that
+        speaks them token-shards anyway. That is a wrong answer nothing
+        reports, so the decode refuses to register instead of sending one."""
+        replicating = self._manager(0, dsa_index_k_replicated=True)
+        sharding = self._manager(0)
+
+        for version in (LEGACY_WIRE, WireVersion(header_ver=1, transport_ver=1)):
+            with self.subTest(version=version):
+                self.assertIn(
+                    "Transport Ver 2",
+                    replicating.registration_unsupported_reason(version),
+                )
+                # A decode that token-shards registers over them as before.
+                self.assertIsNone(sharding.registration_unsupported_reason(version))
+
+        self.assertIsNone(
+            replicating.registration_unsupported_reason(
+                WireVersion(header_ver=1, transport_ver=2)
+            )
+        )
+
+    def test_tv2_only_widens_mooncakes_own_export(self):
+        """What makes a rolling upgrade safe: tv2 shares every body with tv1
+        byte for byte, so only Mooncake's export carries the new bit, and only
+        when it is set."""
+        hv1_tv1 = WireVersion(header_ver=1, transport_ver=1)
+        hv1_tv2 = WireVersion(header_ver=1, transport_ver=2)
+
+        sharding = self._manager(0)
+        replicating = self._manager(0, dsa_index_k_replicated=True)
+        tv1 = sharding.build_registration_frames(version=hv1_tv1)
+        tv2 = sharding.build_registration_frames(version=hv1_tv2)
+        rep_tv2 = replicating.build_registration_frames(version=hv1_tv2)
+
+        # The shared REGISTER body is the same past the header, which only
+        # names the version: a peer that parses tv1 parses tv2's body too.
+        self.assertEqual(tv1[0][HEADER_SIZE:], tv2[0][HEADER_SIZE:])
+        self.assertEqual(tv1[0][HEADER_SIZE:], rep_tv2[0][HEADER_SIZE:])
+
+        # Only Mooncake's own export grows, by the one bit it adds.
+        self.assertEqual(tv2[1][:-1], tv1[1].replace(b"\x92", b"\x93", 1))
+        self.assertEqual(tv2[1][-1:], b"\xc2")
+        self.assertEqual(rep_tv2[1][:-1], tv2[1][:-1])
+        self.assertEqual(rep_tv2[1][-1:], b"\xc3")
 
 
 class TestMooncakePPStaging(unittest.TestCase):
@@ -3840,6 +3918,7 @@ class TestMooncakeWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
             engine_rank=1,
             kv_item_lens=[64, 64],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
             draft_rows_dcp_collapsed=False,
         )
         manager.attn_tp_size = 2
