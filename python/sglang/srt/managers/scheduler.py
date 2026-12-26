@@ -6168,7 +6168,9 @@ class Scheduler(
         self.sampling_params_pool.admit(new_batch.reqs)
 
         protect_prefill_windows(
-            can_run_list, prefill_aware=self.tp_worker.model_runner.prefill_aware_swa
+            can_run_list,
+            prefill_aware=self.tp_worker.model_runner.prefill_aware_swa,
+            use_prompt_len=_is_npu,
         )
 
         # Record prefill stats for logging after forward.

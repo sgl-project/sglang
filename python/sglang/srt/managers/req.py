@@ -875,6 +875,12 @@ class Req(ReqDllmMixin):
     def reprefill_action(self) -> RetractionAction:
         if self.eviction_request is not None:
             return RetractionAction.ABORT
+        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+
+        if ring_swa_requested():
+            # The ring keeps only the window, so a re-prefill would have to
+            # rebuild it; abort instead of resuming with stale KV.
+            return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
             return RetractionAction.KEEP_OUTPUT

@@ -4,12 +4,16 @@ from typing import List, Optional, Tuple
 
 import torch
 
+from sglang.srt.configs.model_config import is_unlimited_ocr_v2
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_ocr import BaseOCRForCausalLM
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
 
 
 class UnlimitedOCRForCausalLM(BaseOCRForCausalLM):
@@ -78,6 +82,11 @@ class UnlimitedOCRForCausalLM(BaseOCRForCausalLM):
 
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
         """Process multimodal data items into concatenated vision features."""
+        # Guard clause rather than a call-site fork: v2 overrides this method
+        # and calls super(), so the choice has to follow virtual dispatch.
+        if _is_npu and not is_unlimited_ocr_v2(self.config):
+            return self._process_image_input_per_page(mm_items)
+
         if len(mm_items) > 1 and (
             len({item.feature.shape for item in mm_items}) > 1
             or len({item.images_crop.shape for item in mm_items}) > 1
@@ -118,6 +127,52 @@ class UnlimitedOCRForCausalLM(BaseOCRForCausalLM):
             images_spatial_crop=images_spatial_crop,
             has_local_crops=has_local_crops,
         )
+        return torch.cat(vision_feature_lists, dim=0).type(target_dtype)
+
+    def _process_image_input_per_page(
+        self, mm_items: List[MultimodalDataItem]
+    ) -> torch.Tensor:
+        """Ascend: encode each item, and each bundled page, on its own.
+
+        Local crop counts vary with an image's aspect ratio, so stacking items
+        breaks multi-image batches; a processor item may also bundle several
+        pages that must stay distinct through the encoder.
+        """
+        target_dtype = self.vision_model.dtype
+        vision_feature_lists: List[torch.Tensor] = []
+        for item in mm_items:
+            pixel_values = item.feature.type(target_dtype).reshape(
+                -1, 1, *item.feature.shape[-3:]
+            )
+            images_crop = (
+                item.images_crop.type(target_dtype)
+                .to(device=pixel_values.device)
+                .reshape(-1, 1, *item.images_crop.shape[-4:])
+            )
+            images_spatial_crop = (
+                item.images_spatial_crop.type(torch.long)
+                .to(device=pixel_values.device)
+                .reshape(-1, 1, 2)
+            )
+
+            num_pages = pixel_values.shape[0]
+            assert images_crop.dim() == 6
+            assert images_spatial_crop.dim() == 3
+            assert images_crop.shape[0] == images_spatial_crop.shape[0] == num_pages
+            item_has_local_crops = self._collect_mm_flag([item], "has_local_crops")
+            if item_has_local_crops is not None:
+                if len(item_has_local_crops) == 1 and num_pages > 1:
+                    item_has_local_crops = item_has_local_crops * num_pages
+                assert len(item_has_local_crops) == num_pages
+            vision_feature_lists.extend(
+                self._pixel_values_to_embedding(
+                    pixel_values=pixel_values,
+                    images_crop=images_crop,
+                    images_spatial_crop=images_spatial_crop,
+                    has_local_crops=item_has_local_crops,
+                )
+            )
+
         return torch.cat(vision_feature_lists, dim=0).type(target_dtype)
 
 

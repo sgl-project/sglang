@@ -309,6 +309,7 @@
     "registered/unit/models/test_moss_vl_processor.py",
     "registered/unit/models/test_nemotron_parse.py",
     "registered/unit/models/test_nemotron_shortcut_model.py",
+    "registered/unit/models/test_unlimited_ocr_image_input.py",
     "registered/unit/models/test_unlimited_ocr_spatial_metadata.py"
   ],
   "diffusion": [
