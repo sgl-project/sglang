@@ -1409,6 +1409,99 @@ class FlashAttentionBackend(AttentionBackend):
                 )
         return metadata.page_table
 
+    def _init_fused_eager_draft_extend_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: FlashAttentionMetadata,
+        eager_max_k: int,
+    ) -> bool:
+        """Build eager DRAFT_EXTEND_V2 metadata in a single bounded Triton launch.
+
+        Reuses ``draft_extend_set_metadata`` so per-row gathers stop at device
+        ``seq_lens`` instead of copying full ``[bs, max_kv_len]`` page and SWA
+        tables when ``seq_lens_cpu`` is absent.
+        """
+        seqlens_in_batch = forward_batch.seq_lens
+        batch_size = forward_batch.batch_size
+        extend_seq_lens = forward_batch.extend_seq_lens
+        if (
+            not forward_batch.forward_mode.is_draft_extend_v2()
+            or batch_size <= 0
+            or not seqlens_in_batch.is_cuda
+            or extend_seq_lens is None
+            or is_cp_sharded_padded()
+            or forward_batch.encoder_lens is not None
+            or self.runner_ids.is_translating
+            or self._kv_shard_pool is not None
+            or self.is_prefill_aware_swa
+            or self._draft_kv_ring is not None
+            or self.page_size <= 0
+            or (self.page_size & (self.page_size - 1)) != 0
+        ):
+            return False
+
+        swa_mapping = self._in_graph_full_to_swa_index_mapping()
+        out_cache_loc = forward_batch.out_cache_loc
+        if self.use_sliding_window_kv_pool and (
+            swa_mapping is None
+            or not swa_mapping.is_contiguous()
+            or out_cache_loc is None
+            or out_cache_loc.ndim != 1
+            or not out_cache_loc.is_contiguous()
+            or out_cache_loc.shape[0] == 0
+            or out_cache_loc.shape[0] % batch_size != 0
+        ):
+            return False
+
+        device = seqlens_in_batch.device
+        max_seq_pages = (eager_max_k + self.page_size - 1) // self.page_size
+        metadata.max_seq_len_k = eager_max_k
+        metadata.max_seq_len_q = (
+            max(forward_batch.extend_seq_lens_cpu)
+            if forward_batch.extend_seq_lens_cpu is not None
+            else self.speculative_num_draft_tokens
+        )
+        metadata.cache_seqlens_int32 = torch.empty(
+            (batch_size,), dtype=torch.int32, device=device
+        )
+        metadata.cu_seqlens_k = torch.empty(
+            (batch_size + 1,), dtype=torch.int32, device=device
+        )
+        metadata.cu_seqlens_q = torch.empty(
+            (batch_size + 1,), dtype=torch.int32, device=device
+        )
+        metadata.page_table = torch.empty(
+            (batch_size, max_seq_pages), dtype=torch.int32, device=device
+        )
+        if swa_mapping is not None:
+            metadata.swa_page_table = torch.empty(
+                (batch_size, max_seq_pages), dtype=torch.int32, device=device
+            )
+            metadata.swa_out_cache_loc = torch.empty(
+                (out_cache_loc.shape[0],), dtype=swa_mapping.dtype, device=device
+            )
+
+        draft_extend_set_metadata(
+            cache_seqlens_int32=metadata.cache_seqlens_int32,
+            cu_seqlens_k=metadata.cu_seqlens_k,
+            cu_seqlens_q=metadata.cu_seqlens_q,
+            page_table=metadata.page_table,
+            req_to_token=self.req_to_token_pool.req_to_token,
+            req_pool_indices=forward_batch.req_pool_indices[:batch_size],
+            seq_lens=seqlens_in_batch[:batch_size],
+            extend_seq_lens=extend_seq_lens[:batch_size],
+            page_size=self.page_size,
+            full_to_swa_index_mapping=swa_mapping,
+            swa_page_table=(
+                metadata.swa_page_table if swa_mapping is not None else None
+            ),
+            out_cache_loc=out_cache_loc if swa_mapping is not None else None,
+            swa_out_cache_loc=(
+                metadata.swa_out_cache_loc if swa_mapping is not None else None
+            ),
+        )
+        return True
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         if self._use_mla_dcp():
@@ -1676,6 +1769,11 @@ class FlashAttentionBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
             include_draft_extend_v2=True
         ):
+            if self._init_fused_eager_draft_extend_metadata(
+                forward_batch, metadata, eager_max_k
+            ):
+                self.forward_metadata = metadata
+                return
             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
             metadata.max_seq_len_k = eager_max_k
             metadata.cu_seqlens_k = torch.nn.functional.pad(
