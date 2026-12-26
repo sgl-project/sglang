@@ -82,11 +82,16 @@ def panels_for(reqs, scrapes, origin, duration):
 
     bins = [(i, min(i + 2, duration)) for i in range(0, math.ceil(duration), 2)]
 
+    def window_index(elapsed):
+        if bins and 0 <= elapsed <= duration:
+            return min(int(elapsed // 2), len(bins) - 1)
+        return None
+
     def distribution(observations):
         buckets = [[] for _ in bins]
         for elapsed, value in observations:
-            if 0 <= elapsed < duration:
-                buckets[int(elapsed // 2)].append(value)
+            if (index := window_index(elapsed)) is not None:
+                buckets[index].append(value)
         groups = [
             ((a + b) / 2, sorted(values)) for (a, b), values in zip(bins, buckets)
         ]
@@ -137,6 +142,12 @@ def panels_for(reqs, scrapes, origin, duration):
     def one(name, points, **style):
         return {"name": name, "points": points, **style}
 
+    completions = [0] * len(bins)
+    for row in reqs:
+        if "completed_at" in row and not row.get("error"):
+            if (index := window_index(row["completed_at"] - origin)) is not None:
+                completions[index] += 1
+
     add(
         "QPS",
         "req/s",
@@ -145,16 +156,8 @@ def panels_for(reqs, scrapes, origin, duration):
             one(
                 "requests",
                 [
-                    [
-                        (a + b) / 2,
-                        sum(
-                            a <= r.get("completed_at", float("inf")) - origin < b
-                            and not r.get("error")
-                            for r in reqs
-                        )
-                        / (b - a),
-                    ]
-                    for a, b in bins
+                    [(a + b) / 2, count / (b - a)]
+                    for (a, b), count in zip(bins, completions)
                 ],
             )
         ],
