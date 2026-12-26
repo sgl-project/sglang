@@ -100,7 +100,6 @@ class C_SglangPrefillAdderHook(BaseHook):
                 req_infos = request_stats_manager.get_req_stats(req.rid)
                 if req_infos.queue_end == -1:
                     req_infos.before_adder_device_hit_len = req.prefix_len
-                    req_infos.final_host_hit_len = req.host_hit_length
 
             return original_add_one_req(self, req, *args, **kwargs)
 
@@ -744,6 +743,12 @@ class C_SchedulerHook(BaseHook):
                 for req in new_batch.reqs:
                     req_stats = request_stats_manager.get_req_stats(req.rid)
                     if req_stats.queue_end == -1:
+                        # ScheduleBatch has split the admitted prefix by source.
+                        # Keep the simulator's cumulative counts for calc_metrics.
+                        req_stats.final_storage_hit_len = req.cached_tokens_storage
+                        req_stats.final_host_hit_len = (
+                            req.cached_tokens_host + req.cached_tokens_storage
+                        )
                         req_stats.final_device_hit_len = req.cached_tokens
                         req_stats.queue_end = StateManager.get_global_clock()
                     else:
