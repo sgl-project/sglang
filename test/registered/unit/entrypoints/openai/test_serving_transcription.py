@@ -35,6 +35,10 @@ from sglang.srt.entrypoints.openai.realtime.session import RealtimeConnection
 from sglang.srt.entrypoints.openai.serving_transcription import (
     OpenAIServingTranscription,
 )
+from sglang.srt.entrypoints.openai.streaming_asr import (
+    StreamingASRState,
+    process_asr_chunk,
+)
 from sglang.srt.entrypoints.openai.transcription_adapters.qwen3_asr import (
     Qwen3ASRAdapter,
 )
@@ -464,6 +468,79 @@ class TestLongAudioChunkedStreaming(CustomTestCase):
         )
         self.assertEqual(_deltas_from_sse(frames), [" Hello", " world"])
         self.assertEqual(self._finish_reasons(frames), ["length"])
+
+
+class _PrefixContinuationModel:
+    """Perfect ASR mock: request ``i`` hears ``words[:heard[i]]``; like Qwen3-ASR,
+    a prompt ending in already-transcribed text yields only the words after it."""
+
+    def __init__(self, template: str, words: List[str], heard: List[int]):
+        self.template = template
+        self.words = words
+        self.heard = heard
+        self.prompts: List[str] = []
+
+    def generate_request(self, req, raw_request):
+        prefix = req.text[len(self.template) :].split()
+        assert self.words[: len(prefix)] == prefix, prefix
+        text = " ".join(self.words[len(prefix) : self.heard[len(self.prompts)]])
+        self.prompts.append(req.text)
+
+        async def gen():
+            yield {"text": text}
+
+        return gen()
+
+
+class TestChunkedStreamingPrefixContinuation(CustomTestCase):
+    """process_asr_chunk + StreamingASRState, shared by HTTP SSE and realtime."""
+
+    TEMPLATE = "<asr>"
+    # Consecutive continuations start with the same words, as repeated phrases do.
+    WORDS = ("now i want to return to the concept " * 3).split()
+    HEARD = [7, 13, 19, 24]
+
+    def _stream(self, final_from_inference: bool) -> List[str]:
+        tm = _PrefixContinuationModel(self.TEMPLATE, self.WORDS, self.HEARD)
+        adapter = Mock(prompt_template=self.TEMPLATE)
+        adapter.postprocess_text = lambda text: text
+        state = StreamingASRState(
+            chunk_size_sec=2.0, unfixed_chunk_num=2, unfixed_token_num=5
+        )
+
+        async def drive():
+            deltas = []
+            for i in range(len(self.HEARD)):
+                is_last = final_from_inference and i == len(self.HEARD) - 1
+                deltas.append(
+                    await process_asr_chunk(
+                        tokenizer_manager=tm,
+                        adapter=adapter,
+                        state=state,
+                        audio_data=b"",
+                        sampling_params={},
+                        is_last=is_last,
+                    )
+                )
+            if not final_from_inference:
+                # Realtime commit with no audio after the last chunk: no inference.
+                deltas.append(state.finalize())
+            return deltas
+
+        deltas = get_or_create_event_loop().run_until_complete(drive())
+        # Guard that the prefix-continuation path was actually exercised.
+        self.assertTrue(any(p != self.TEMPLATE for p in tm.prompts))
+        return " ".join(d for d in deltas if d).split()
+
+    def test_continuation_starting_like_previous_one_keeps_all_words(self):
+        """A continuation that begins with the same words as the previous chunk's
+        output must not lose those words from the streamed transcript."""
+        self.assertEqual(self._stream(final_from_inference=True), self.WORDS[:24])
+
+    def test_commit_without_new_audio_flushes_tail_once(self):
+        """A final flush without new inference emits only the held-back tail
+        of the last continuation, neither repeating nor dropping words."""
+        self.assertEqual(self._stream(final_from_inference=False), self.WORDS[:24])
 
 
 class TestRealtimeTranscriptionSessionUpdates(CustomTestCase):
