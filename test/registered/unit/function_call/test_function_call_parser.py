@@ -12,6 +12,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.cohere_command4_detector import CohereCommand4Detector
 from sglang.srt.function_call.core_types import StreamingParseResult
@@ -1299,6 +1300,38 @@ class TestBaseFormatDetector(unittest.TestCase):
             # The stream's last delta may be empty.
             results += self.detector.parse_streaming_segments("", self.tools)
         self.assertEqual([r.normal_text for r in results], ["<tool_call>{", ""])
+
+    def test_non_object_entry_keeps_the_valid_calls_beside_it(self):
+        """A non-object entry in a tool-call array used to raise AttributeError,
+        so every call in that array was lost, the well-formed ones included."""
+        for junk in ("junk", 1, None, [], True):
+            with self.subTest(junk=junk):
+                calls = self.detector.parse_base_json(
+                    [{"name": "get_weather", "arguments": {"city": "Paris"}}, junk],
+                    self.tools,
+                )
+                self.assertEqual(
+                    [(c.name, c.parameters) for c in calls],
+                    [("get_weather", '{"city": "Paris"}')],
+                )
+
+    def test_non_string_name_keeps_the_valid_calls_beside_it(self):
+        """A list or object name raised TypeError. With unknown tools forwarded,
+        any non-string name failed ToolCallItem validation."""
+        valid = {"name": "get_weather", "arguments": {"city": "Paris"}}
+        for forward_unknown in (False, True):
+            for name in (["x"], {"a": 1}, [], 5, True):
+                with (
+                    self.subTest(forward_unknown=forward_unknown, name=name),
+                    envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward_unknown),
+                ):
+                    calls = self.detector.parse_base_json(
+                        [valid, {"name": name}, valid], self.tools
+                    )
+                    self.assertEqual(
+                        [(c.name, c.parameters) for c in calls],
+                        [("get_weather", '{"city": "Paris"}')] * 2,
+                    )
 
 
 class TestLlama32Detector(unittest.TestCase):
