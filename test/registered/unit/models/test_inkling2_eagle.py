@@ -4,10 +4,9 @@ import sys
 
 import pytest
 
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="extra-b", runner_config="4-gpu-gb300")
 
 

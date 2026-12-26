@@ -29,18 +29,37 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _kv_entry(components, layer_mapping, *, page_size, rows_are_pages, packed):
+    return DevicePoolEntry(
+        name=PoolName.KV,
+        indices_from_pool=PoolName.KV,
+        device_pool=None,
+        components=components,
+        layer_mapping=layer_mapping,
+        page_size=page_size,
+        rows_are_pages=rows_are_pages,
+        packed=packed,
+    )
+
+
+def _mamba_device_group(kvcache, params):
+    return resolve_hybrid_device_pool_group(
+        kvcache=kvcache,
+        page_size=2,
+        params=params,
+        components={ComponentType.FULL, ComponentType.MAMBA},
+    )
+
+
 class TestDevicePoolEntry(CustomTestCase):
     def test_sparse_multi_component_layer_ranges(self):
         k0 = torch.zeros((8, 3), dtype=torch.uint8)
         k2 = torch.zeros((8, 5), dtype=torch.uint8)
         v0 = torch.zeros((8, 7), dtype=torch.uint8)
         v2 = torch.zeros((8, 11), dtype=torch.uint8)
-        pool = DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=[[k0, k2], [v0, v2]],
-            layer_mapping={0: 0, 2: 1},
+        pool = _kv_entry(
+            [[k0, k2], [v0, v2]],
+            {0: 0, 2: 1},
             page_size=2,
             rows_are_pages=False,
             packed=False,
@@ -94,15 +113,8 @@ class TestDevicePoolEntry(CustomTestCase):
     def test_layer_ranges_preserve_layout_and_row_order(self):
         buffers = [torch.zeros((6, width), dtype=torch.uint8) for width in (3, 5)]
         for packed in (True, False):
-            pool = DevicePoolEntry(
-                name=PoolName.KV,
-                indices_from_pool=PoolName.KV,
-                device_pool=None,
-                components=[buffers],
-                layer_mapping={0: (0, 1)},
-                page_size=1,
-                rows_are_pages=True,
-                packed=packed,
+            pool = _kv_entry(
+                [buffers], {0: (0, 1)}, page_size=1, rows_are_pages=True, packed=packed
             )
             for rows in ([4, 0, 4], []):
                 ptrs = [[buffer[row].data_ptr() for buffer in buffers] for row in rows]
@@ -135,12 +147,9 @@ class TestDevicePoolEntry(CustomTestCase):
             ),
         }
         for name, (components, layer_mapping, packed) in cases.items():
-            pool = DevicePoolEntry(
-                name=PoolName.KV,
-                indices_from_pool=PoolName.KV,
-                device_pool=None,
-                components=components,
-                layer_mapping=layer_mapping,
+            pool = _kv_entry(
+                components,
+                layer_mapping,
                 page_size=1,
                 rows_are_pages=True,
                 packed=packed,
@@ -165,14 +174,9 @@ class TestDevicePoolEntry(CustomTestCase):
                     )
 
     def test_grouped_ranges_reject_unpacked_buffer_count_mismatch(self):
-        pool = DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=[
-                [torch.zeros((4, width), dtype=torch.uint8) for width in (3, 4, 5)]
-            ],
-            layer_mapping={0: 0, 1: (1, 2)},
+        pool = _kv_entry(
+            [[torch.zeros((4, width), dtype=torch.uint8) for width in (3, 4, 5)]],
+            {0: 0, 1: (1, 2)},
             page_size=1,
             rows_are_pages=True,
             packed=False,
@@ -360,6 +364,42 @@ class TestDevicePoolGroup(CustomTestCase):
 
 
 class TestHybridDevicePoolAssembler(CustomTestCase):
+    def _register_mooncake_buffers(self, group):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+            MooncakeDirectLinker,
+        )
+
+        registrations = []
+        linker = SimpleNamespace(
+            pools=group.entry_map,
+            staging=None,
+            _register_buffer=lambda ptr, size: registrations.append((ptr, size)),
+        )
+        MooncakeDirectLinker.register_buffers(linker)
+        by_pointer = dict(registrations)
+        self.assertEqual(len(registrations), len(by_pointer))
+        return by_pointer
+
+    def test_mooncake_registers_dsa_indexer_and_packed_draft_spans(self):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_dsa_device_pool_group,
+        )
+
+        _, _, _, target, *_ = self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
+        _, _, _, draft, *_ = self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
+        spans = {}
+        for pool, kv_bytes, index_bytes in ((target, 18, 15), (draft, 12, 10)):
+            pool.post_capture_active = True
+            pool_spans = {
+                pool.kv_buffer[0].data_ptr(): kv_bytes,
+                pool.index_k_with_scale_buffer[0].data_ptr(): index_bytes,
+            }
+            owner = SimpleNamespace(get_final_buffer_spans=pool_spans.copy)
+            pool._post_capture_owners = [(owner, lambda tokens: tokens)]
+            spans.update(pool_spans)
+        group = _build_dsa_device_pool_group(target, 2, (draft,))
+        self.assertEqual(self._register_mooncake_buffers(group), spans)
+
     def test_mla_dedup_broadcasts_packed_draft_buffers_with_their_layer(self):
         """Dedup peers receive a packed MTP draft only through the broadcast of
         the transfer layer carrying it; that layer maps several buffers."""
@@ -605,12 +645,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             kvcache, params, target_full, draft_kv, target_mamba, draft_mamba = (
                 self._mamba_hybrid_fixture(dsa=True, draft_dsa=True)
             )
-            group = resolve_hybrid_device_pool_group(
-                kvcache=kvcache,
-                page_size=2,
-                params=params,
-                components={ComponentType.FULL, ComponentType.MAMBA},
-            )
+            group = _mamba_device_group(kvcache, params)
             self.assertEqual(
                 set(group.entry_map), {PoolName.KV, PoolName.MAMBA, PoolName.INDEXER}
             )
@@ -648,12 +683,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             mla_kv, mla_params, *_ = self._mamba_hybrid_fixture(
                 dsa=False, draft_dsa=False
             )
-            mla_group = resolve_hybrid_device_pool_group(
-                kvcache=mla_kv,
-                page_size=2,
-                params=mla_params,
-                components={ComponentType.FULL, ComponentType.MAMBA},
-            )
+            mla_group = _mamba_device_group(mla_kv, mla_params)
             self.assertEqual(set(mla_group.entry_map), {PoolName.KV, PoolName.MAMBA})
             self.assertEqual(
                 mla_group.entry_map[PoolName.KV].layer_mapping, {1: 0, 3: (1, 2)}
@@ -670,23 +700,13 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                 dsa=False, draft_dsa=True, draft_page_size=2
             )
             with self.assertRaisesRegex(ValueError, "MLA/DSA page layout"):
-                resolve_hybrid_device_pool_group(
-                    kvcache=kvcache,
-                    page_size=2,
-                    params=params,
-                    components={ComponentType.FULL, ComponentType.MAMBA},
-                )
+                _mamba_device_group(kvcache, params)
 
             kvcache_bad_page, params_bad_page, *_ = self._mamba_hybrid_fixture(
                 dsa=True, draft_dsa=True, draft_page_size=4
             )
             with self.assertRaisesRegex(ValueError, "MLA/DSA page layout"):
-                resolve_hybrid_device_pool_group(
-                    kvcache=kvcache_bad_page,
-                    page_size=2,
-                    params=params_bad_page,
-                    components={ComponentType.FULL, ComponentType.MAMBA},
-                )
+                _mamba_device_group(kvcache_bad_page, params_bad_page)
 
     def test_mamba_hybrid_rejects_replicated_dsa_indexer_under_dcp(self):
         from unittest.mock import patch
@@ -706,26 +726,253 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                 ),
                 self.assertRaisesRegex(ValueError, "sharded DSA index-K"),
             ):
-                resolve_hybrid_device_pool_group(
-                    kvcache=kvcache,
-                    page_size=2,
-                    params=params,
-                    components={ComponentType.FULL, ComponentType.MAMBA},
-                )
+                _mamba_device_group(kvcache, params)
 
             with patch(
                 "sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler.dsa_shards_index_k",
                 return_value=True,
             ):
+                group = _mamba_device_group(kvcache, params)
+            indexer = group.entry_map[PoolName.INDEXER]
+            self.assertTrue(indexer.dcp_sharded)
+            self.assertEqual(indexer.page_size, 1)
+
+    def test_mha_swa_direct_linker_pool_group(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        kvcache = SWAKVPool(
+            size=6,
+            size_swa=6,
+            page_size=2,
+            dtype=torch.uint8,
+            head_num=1,
+            head_dim=3,
+            swa_attention_layer_ids=[4, 6],
+            full_attention_layer_ids=[5],
+            device="cpu",
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        draft = MHATokenToKVPool(
+            size=6,
+            page_size=2,
+            dtype=torch.uint8,
+            head_num=1,
+            head_dim=7,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=(draft,)
+        )
+        group = resolve_hybrid_device_pool_group(
+            kvcache=kvcache,
+            page_size=2,
+            params=params,
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+        self.assertEqual(group.num_layers, 3)
+        self.assertEqual(
+            [group.entry_map[n].layer_mapping for n in (PoolName.KV, PoolName.SWA)],
+            [{1: (0, 1, 2, 3)}, {0: (0, 2), 2: (1, 3)}],
+        )
+        draft.follows_target_swa_ids = True
+        group = resolve_hybrid_device_pool_group(
+            kvcache=kvcache,
+            page_size=2,
+            params=params,
+            components={ComponentType.FULL, ComponentType.SWA},
+        )
+        self.assertEqual(
+            [group.entry_map[n].layer_mapping for n in (PoolName.KV, PoolName.SWA)],
+            [{1: (0, 1)}, {0: (0, 2), 2: (1, 3, 4, 5)}],
+        )
+        draft.post_capture_active = True
+        draft_spans = {
+            draft.k_buffer[0].data_ptr(): 28,
+            draft.v_buffer[0].data_ptr(): 28,
+        }
+        draft._post_capture_owner = SimpleNamespace(
+            get_final_buffer_spans=draft_spans.copy
+        )
+        for follows_swa in (False, True):
+            with self.subTest(follows_swa=follows_swa):
+                draft.follows_target_swa_ids = follows_swa
                 group = resolve_hybrid_device_pool_group(
                     kvcache=kvcache,
                     page_size=2,
                     params=params,
-                    components={ComponentType.FULL, ComponentType.MAMBA},
+                    components={ComponentType.FULL, ComponentType.SWA},
                 )
-            indexer = group.entry_map[PoolName.INDEXER]
-            self.assertTrue(indexer.dcp_sharded)
-            self.assertEqual(indexer.page_size, 1)
+                # Fused K/V views share storage, which Mooncake registers once.
+                target_storages = (
+                    buffer.untyped_storage()
+                    for pool in (kvcache.full_kv_pool, kvcache.swa_kv_pool)
+                    for buffer in (*pool.k_buffer, *pool.v_buffer)
+                )
+                expected = {
+                    storage.data_ptr(): storage.nbytes() for storage in target_storages
+                }
+                self.assertEqual(
+                    self._register_mooncake_buffers(group), expected | draft_spans
+                )
+        draft_spans.pop(draft.v_buffer[0].data_ptr())
+        with self.assertRaisesRegex(RuntimeError, "Missing post-capture buffer span"):
+            self._register_mooncake_buffers(group)
+
+    def test_dsa_compact_indexer_skips_zero_row_placeholders(self):
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+        def dsa_pool(layers, active_layers):
+            return DSATokenToKVPool(
+                size=64,
+                page_size=64,
+                dtype=torch.bfloat16,
+                kv_lora_rank=2,
+                qk_rope_head_dim=1,
+                layer_num=layers,
+                device="cpu",
+                enable_memory_saver=False,
+                index_head_dim=128,
+                index_buf_size=64,
+                kv_cache_dim=3,
+                skip_topk_layers=[
+                    layer not in active_layers for layer in range(layers)
+                ],
+            )
+
+        target = dsa_pool(4, active_layers={0, 2})
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=()
+        )
+        group = resolve_hybrid_device_pool_group(
+            kvcache=target,
+            page_size=64,
+            params=params,
+            components={ComponentType.FULL},
+        )
+        self.assertEqual(group.num_layers, 4)
+        self.assertTrue(group.rank_replicated)
+        self.assertEqual(
+            group.entry_map[PoolName.KV].layer_mapping, {0: 0, 1: 1, 2: 2, 3: 3}
+        )
+        indexer = group.entry_map[PoolName.INDEXER]
+        self.assertEqual(indexer.layer_mapping, {0: 0, 2: 1})
+        self.assertEqual(len(indexer.components[0]), 2)
+        self.assertIs(indexer.components[0][0], target.index_k_with_scale_buffer[0])
+        self.assertIs(indexer.components[0][1], target.index_k_with_scale_buffer[2])
+        # Sparse layer_mapping skips unmapped layers in range-meta queries (e.g. Mooncake).
+        self.assertIsNone(indexer.get_prepared_layers_range_meta([0], range(1, 2)))
+        ptrs, sizes, offsets = indexer.get_prepared_layers_range_meta([0], range(0, 3))
+        self.assertEqual(
+            ptrs,
+            [
+                [
+                    target.index_k_with_scale_buffer[0].data_ptr(),
+                    target.index_k_with_scale_buffer[2].data_ptr(),
+                ]
+            ],
+        )
+        self.assertEqual(len(sizes[0]), 2)
+        self.assertEqual(len(offsets[0]), 2)
+
+        draft1 = dsa_pool(1, active_layers={0})
+        group_draft = resolve_hybrid_device_pool_group(
+            kvcache=target,
+            page_size=64,
+            params=SimpleNamespace(
+                mtp_draft_device_pools=(draft1,), sidecar_draft_device_pools=()
+            ),
+            components={ComponentType.FULL},
+        )
+        indexer_draft = group_draft.entry_map[PoolName.INDEXER]
+        self.assertEqual(indexer_draft.layer_mapping, {0: (0, 2), 2: 1})
+        self.assertIs(
+            indexer_draft.components[0][2], draft1.index_k_with_scale_buffer[0]
+        )
+
+        # Draft depth 1 packs onto target layer 1, which has no index-K buffer.
+        draft2 = dsa_pool(2, active_layers={0, 1})
+        with self.assertRaisesRegex(ValueError, "must store index-K"):
+            resolve_hybrid_device_pool_group(
+                kvcache=target,
+                page_size=64,
+                params=SimpleNamespace(
+                    mtp_draft_device_pools=(draft2,), sidecar_draft_device_pools=()
+                ),
+                components={ComponentType.FULL},
+            )
+
+    def test_plain_mha_packs_k_then_v_per_page(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        class _SubMHAPool(MHATokenToKVPool):
+            pass
+
+        def mha_pool(cls=MHATokenToKVPool, page_size=2):
+            return cls(
+                size=6,
+                page_size=page_size,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=3,
+                v_head_dim=5,
+                layer_num=2,
+                device="cpu",
+                enable_memory_saver=False,
+                enable_alt_stream=False,
+            )
+
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=()
+        )
+
+        def resolve(kvcache, dcp_size=1):
+            from sglang.srt.runtime_context import get_context
+
+            with get_context().override_server_args(dcp_size=dcp_size):
+                return resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL},
+                )
+
+        kvcache = mha_pool()
+        group = resolve(kvcache)
+        self.assertEqual(group.num_layers, 2)
+        self.assertFalse(group.rank_replicated)
+        self.assertEqual(set(group.entry_map), {PoolName.KV})
+        kv = group.entry_map[PoolName.KV]
+        self.assertEqual(kv.layer_mapping, {0: (0, 2), 1: (1, 3)})
+        self.assertEqual(kv.prepare_locations(torch.tensor([2, 3])), [2])
+        # One page object: K of both layers (2 tokens x 6 B each), then V (x 10 B).
+        _, sizes, offsets = kv.get_prepared_layer_range_meta([2], 1)
+        self.assertEqual(sizes, [[12, 20]])
+        self.assertEqual(offsets, [[12, 44]])
+
+        with self.assertRaisesRegex(ValueError, "plain MHA"):
+            resolve(kvcache, dcp_size=2)
+        with self.assertRaisesRegex(ValueError, "plain MHA"):
+            resolve(mha_pool(page_size=4))
+        with self.assertRaisesRegex(ValueError, "plain MHA"):
+            resolve(mha_pool(cls=_SubMHAPool))
+        hnd_pool = mha_pool()
+        hnd_pool.use_hnd = True
+        hnd_pool.kv_cache_layout = "hnd"
+        with self.assertRaisesRegex(ValueError, "NHD layout"):
+            resolve(hnd_pool)
+        vec_pool = mha_pool()
+        vec_pool.kv_cache_layout = "vectorized_5d"
+        with self.assertRaisesRegex(ValueError, "NHD layout"):
+            resolve(vec_pool)
+        params.mtp_draft_device_pools = (object(),)
+        with self.assertRaisesRegex(ValueError, "plain MHA"):
+            resolve(kvcache)
 
 
 if __name__ == "__main__":

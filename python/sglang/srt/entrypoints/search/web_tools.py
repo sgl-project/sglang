@@ -125,6 +125,10 @@ class WebToolBudget(msgspec.Struct):
     total_used: int = 0
     search_used: int = 0
     fetch_used: int = 0
+    parallel_tool_calls: bool | None = True
+
+    def turn_limit(self, count: int) -> int:
+        return min(count, 1) if self.parallel_tool_calls is False else count
 
     def limit_error(
         self, config: WebToolConfig, kind: Literal["search", "fetch"]
@@ -274,7 +278,7 @@ def _validated_num_results(search_context_size: Any) -> int | None:
     return num_results
 
 
-def _check_external_web_access(external_web_access: Any) -> None:
+def check_external_web_access(external_web_access: Any) -> None:
     """A cached-only request is refused: the backend always reaches the live web."""
     if external_web_access is None:
         return
@@ -310,7 +314,7 @@ def extract_responses_web_tool_config(
         if tool.type not in RESPONSES_WEB_TOOL_TYPES:
             continue
         extra = tool.model_extra or {}
-        _check_external_web_access(extra.get("external_web_access"))
+        check_external_web_access(extra.get("external_web_access"))
         filters = extra.get("filters")
         domains = _filter_domains(filters, "allowed_domains")
         blocked = _filter_domains(filters, "blocked_domains")
@@ -664,11 +668,9 @@ def _format_search_output(query: str, results: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_fetch_output(url: str, page: dict[str, Any] | None) -> str:
-    if not page:
-        return f"No page contents returned for {url}."
+def _format_fetch_output(url: str, page: dict[str, Any]) -> str:
     final_url = page.get("final_url") or page.get("url") or url
-    text = _truncate(str(page.get("text") or ""), MAX_FETCH_CHARS)
+    text = page["text"]
     return f"Page: {page.get('title') or '(untitled)'}\nURL: {final_url}\n\n{text}"
 
 
@@ -781,11 +783,7 @@ async def _execute_fetch(
         return _failed_backend_call(call_id, "web_fetch", exc)
 
     results = list(data.get("results") or [])
-    if not results:
-        return WebToolExecution(
-            call_id=call_id, formatted_output=_format_fetch_output(url, None)
-        )
-    page = dict(results[0])
+    page = dict(results[0]) if results else {}
     redirect_error = _check_url_policy(
         str(page.get("final_url") or page.get("url") or url),
         allowed_domains,
@@ -803,13 +801,21 @@ async def _execute_fetch(
             # a status is the provider's own failure, not an unreachable page
             _status_error_code(page.get("status_code")) or "url_not_accessible",
         )
-    if page.get("text"):
-        page["text"] = _truncate(str(page["text"]), config.max_fetch_chars)
+    text = str(page.get("text") or "")
+    if not text.strip():
+        return _failed(
+            call_id, "web_fetch returned no page contents.", "url_not_accessible"
+        )
+    page["text"] = _truncate(text, config.max_fetch_chars)
     return WebToolExecution(
         call_id=call_id,
         formatted_output=_format_fetch_output(url, page),
         results=[page],
     )
+
+
+def refused_web_call(call_id: str) -> WebToolExecution:
+    return _failed(call_id, "The server did not run this web tool call.", "unavailable")
 
 
 async def execute_web_tool_calls(
@@ -836,10 +842,14 @@ async def execute_web_tool_calls(
 
     results: list[WebToolExecution | None] = [None] * len(calls)
     runnable: list[tuple[int, str, str, str]] = []
+    limit = budget.turn_limit(len(calls)) if budget is not None else len(calls)
     for position, (call_id, tool_name, raw_arguments) in enumerate(calls):
         kind = config.kind_for_name(tool_name)
         if kind is None:
             raise ValueError(f"Tool {tool_name!r} is not a built-in web tool")
+        if position >= limit:
+            results[position] = refused_web_call(call_id)
+            continue
         limit_error = budget.limit_error(config, kind) if budget is not None else None
         if limit_error is not None:
             results[position] = _failed(call_id, limit_error, "max_uses_exceeded")

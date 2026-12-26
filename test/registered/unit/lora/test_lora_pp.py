@@ -40,6 +40,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.scheduler_test_utils import FakeReq
 
@@ -119,6 +120,8 @@ class TestAllPPLoras(CustomTestCase):
                 sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
                 output_ids=[],
                 is_retracted=False,
+                session=None,
+                kv=SimpleNamespace(holds_kv=False),
                 time_stats=SimpleNamespace(wait_queue_entry_time=0.0),
             )
 
@@ -139,6 +142,10 @@ class TestAllPPLoras(CustomTestCase):
             chunked_req_waits=False,
             budget_state=lambda: AddReqResult.OTHER,
             memory_budget=SimpleNamespace(has_state_slots=False),
+        )
+        tree_cache = RadixCache.create_simulated()
+        tree_cache.token_to_kv_pool_allocator = SimpleNamespace(
+            state_slots=None, pools_share_memory=False
         )
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.__dict__.update(
@@ -170,8 +177,8 @@ class TestAllPPLoras(CustomTestCase):
             get_prefill_adder_class=lambda: lambda *args, **kwargs: adder,
             request_retirer=None,
             page_size=1,
-            tree_cache=SimpleNamespace(buffer_pipeline=None),
-            token_to_kv_pool_allocator=SimpleNamespace(state_slots=None),
+            tree_cache=tree_cache,
+            token_to_kv_pool_allocator=tree_cache.token_to_kv_pool_allocator,
             req_to_token_pool=SimpleNamespace(),
             new_token_ratio_tracker=SimpleNamespace(current=1),
             max_prefill_tokens=1,

@@ -347,6 +347,8 @@ struct ChatRequest {
     #[serde(default)]
     no_stop_trim: bool,
     #[serde(default)]
+    ignore_stop_in_reasoning: bool,
+    #[serde(default)]
     ignore_eos: bool,
     #[serde(default)]
     continue_final_message: bool,
@@ -516,6 +518,17 @@ pub fn lower_chat(
     }
     let mut request: ChatRequest =
         serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
+    // `map_deepseek_prefix_completion`: a final assistant message carrying
+    // `prefix: true` spells `continue_final_message`, which `render` and the
+    // engine both read, so the typed flag must agree.
+    if !request.continue_final_message
+        && let Some(last) = request.messages.last()
+    {
+        request.continue_final_message = last["prefix"] == Value::Bool(true)
+            && last["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
+    }
     validate(&request, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
@@ -563,6 +576,18 @@ pub fn lower_chat(
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
+    if request.ignore_stop_in_reasoning
+        && let (Some(config), Some(prev)) = (parser, previous_content.as_deref())
+    {
+        lowered.initial_reasoning_state = Some(
+            if config.continuation_in_reasoning(prev, thinking) {
+                "open"
+            } else {
+                "closed"
+            }
+            .to_owned(),
+        );
+    }
     lowered.custom_labels = labels;
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
@@ -1048,6 +1073,7 @@ fn generate_body(
         ebnf: request.ebnf.clone(),
         n: Some(request.n),
         no_stop_trim: Some(request.no_stop_trim),
+        ignore_stop_in_reasoning: request.ignore_stop_in_reasoning.then_some(true),
         ignore_eos: Some(request.ignore_eos),
         skip_special_tokens: Some(request.skip_special_tokens),
         logit_bias: request.logit_bias.clone().unwrap_or_default(),
@@ -1795,6 +1821,35 @@ mod tests {
         }
     }
 
+    /// The DeepSeek `prefix: true` spelling reaches the typed
+    /// `continue_final_message`, so beam's continuation refusal catches both
+    /// spellings and the reasoning parser sees the continued content.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("beam".into()),
+            ..OpenAiSettings::default()
+        };
+        let messages = |prefix: bool| {
+            let mut last = json!({"role": "assistant", "content": "Hel"});
+            if prefix {
+                last["prefix"] = json!(true);
+            }
+            json!([{"role": "user", "content": "hi"}, last])
+        };
+        for body in [
+            json!({"messages": messages(true)}),
+            json!({"messages": messages(false), "continue_final_message": true}),
+        ] {
+            assert_eq!(
+                lower(body.clone(), &settings).err(),
+                Some("continue_final_message"),
+                "{body}"
+            );
+        }
+        assert!(lower(json!({"messages": messages(false)}), &settings).is_ok());
+    }
+
     /// An `n` outside Python's `[1, OPENAI_MAX_N]` goes to the engine, whose
     /// request model refuses it.
     #[test]
@@ -2104,5 +2159,66 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
+    }
+
+    #[test]
+    fn continuation_keeps_grammar_gate_separate_from_initial_reasoning_state() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            ..Default::default()
+        };
+        let model = ChatModel::default();
+        // enable_thinking=false + literal <think> in continued prefix must NOT flip
+        // require_reasoning (grammar gate) to true, whether or not ignore_stop_in_reasoning is set.
+        for ignore_stop in [false, true] {
+            let body = json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "literal <think>"}
+                ],
+                "continue_final_message": true,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "regex": "[0-9]+",
+                "ignore_stop_in_reasoning": ignore_stop,
+            });
+            let (lowered, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(lowered.require_reasoning, Some(false));
+            assert_eq!(
+                lowered.initial_reasoning_state.as_deref(),
+                ignore_stop.then_some("open")
+            );
+        }
+        // enable_thinking=true + closed continuation keeps require_reasoning=true (grammar gate)
+        // and sets initial_reasoning_state="closed" when ignore_stop_in_reasoning=true.
+        let closed_body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<think>done</think>Answer:"}
+            ],
+            "continue_final_message": true,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "ignore_stop_in_reasoning": true,
+        });
+        let (lowered, _) = lower_chat(
+            &serde_json::to_vec(&closed_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &model,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(lowered.require_reasoning, Some(true));
+        assert_eq!(lowered.initial_reasoning_state.as_deref(), Some("closed"));
     }
 }

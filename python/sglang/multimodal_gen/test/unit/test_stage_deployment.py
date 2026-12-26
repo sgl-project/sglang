@@ -17,7 +17,7 @@ import zmq
 import zmq.asyncio
 
 import sglang.multimodal_gen.runtime.disaggregation.deployment.launch as deployment_launch
-import sglang.multimodal_gen.runtime.launch_server as launch_module
+import sglang.multimodal_gen.runtime.entrypoints.launch_server as launch_module
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.wan import WanT2V_1_3B_SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.deployment import client, transport

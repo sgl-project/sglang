@@ -5,7 +5,7 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
@@ -19,6 +19,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
+from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -29,7 +30,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
     merge_graph_time_usage,
@@ -440,14 +441,23 @@ def release_decode_cuda_graph(
         current_platform.synchronize()
 
 
-def release_graph_runners(*, runners: Iterable[Optional[BaseRunner]]) -> int:
+@runtime_checkable
+class _CleanableGraphRunner(Protocol):
+    def cleanup(self) -> None: ...
+
+
+def release_graph_runners(
+    *, runners: Iterable[Optional[BaseRunner | _CleanableGraphRunner]]
+) -> int:
     """Free the captured graphs of every graph runner in ``runners``, once each,
     and return how many were freed. Eager and CPU runners hold none; anything
     else is reported, not skipped silently."""
-    graph_runners: dict[int, BaseCudaGraphRunner] = {}
+    cleanups: dict[int, Callable[[], None]] = {}
     for runner in runners:
         if isinstance(runner, BaseCudaGraphRunner):
-            graph_runners[id(runner)] = runner
+            cleanups[id(runner)] = runner.backend.cleanup
+        elif isinstance(runner, _CleanableGraphRunner):
+            cleanups[id(runner)] = runner.cleanup
         elif runner is not None and not isinstance(
             runner, (BaseRunner, CPUGraphRunner)
         ):
@@ -455,13 +465,13 @@ def release_graph_runners(*, runners: Iterable[Optional[BaseRunner]]) -> int:
                 "Not releasing graphs held by %s: not a graph runner",
                 type(runner).__name__,
             )
-    if not graph_runners:
+    if not cleanups:
         return 0
     current_platform.synchronize()
-    for runner in graph_runners.values():
-        runner.backend.cleanup()
+    for cleanup in cleanups.values():
+        cleanup()
     current_platform.synchronize()
-    return len(graph_runners)
+    return len(cleanups)
 
 
 def drop_elastic_cuda_graph_state(
@@ -706,6 +716,14 @@ def capture_prefill_graph(
     # each row can contain at most context_length tokens. Their product is
     # therefore the largest aggregate-token bucket capture can represent.
     max_capture_tokens = max_capture_requests * context_length
+    prefill_attn_backend = model_runner.attn_backend.resolve(ForwardMode.EXTEND)
+    token_limit = prefill_attn_backend.prefill_cuda_graph_max_tokens
+    if token_limit is not None:
+        # The runner rounds each capture bucket up to the shard alignment.
+        alignment = get_cuda_graph_batch_size_alignment()
+        max_capture_tokens = min(
+            max_capture_tokens, token_limit - token_limit % alignment
+        )
     capture_num_tokens = sorted(
         num_tokens
         for num_tokens in prefill_config.bs

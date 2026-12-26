@@ -37,8 +37,10 @@ on:
         value: ${{ jobs.run.outputs.multimodal_gen_gpu }}
       multimodal_gen_server:
         value: ${{ jobs.run.outputs.multimodal_gen_server }}
-      diffusion_metrics_only:
-        value: ${{ jobs.run.outputs.diffusion_metrics_only }}
+      diffusion_srt_only:
+        value: ${{ jobs.run.outputs.diffusion_srt_only }}
+      diffusion_srt_smoke:
+        value: ${{ jobs.run.outputs.diffusion_srt_smoke }}
       diffusion_sm103:
         value: ${{ jobs.run.outputs.diffusion_sm103 }}
       processor:
@@ -86,7 +88,8 @@ jobs:
       multimodal_gen: ${{ steps.changes.outputs.multimodal_gen }}
       multimodal_gen_gpu: ${{ steps.changes.outputs.multimodal_gen_gpu }}
       multimodal_gen_server: ${{ steps.changes.outputs.multimodal_gen_server }}
-      diffusion_metrics_only: ${{ steps.changes.outputs.diffusion_metrics_only }}
+      diffusion_srt_only: ${{ steps.changes.outputs.diffusion_srt_only }}
+      diffusion_srt_smoke: ${{ steps.changes.outputs.diffusion_srt_smoke }}
       diffusion_sm103: ${{ steps.changes.outputs.diffusion_sm103 }}
       processor: ${{ steps.changes.outputs.processor }}
       server_args_docs: ${{ steps.changes.outputs.server_args_docs }}
@@ -247,7 +250,8 @@ jobs:
             echo "| multimodal_gen    | ${{ steps.changes.outputs.multimodal_gen }} |"
             echo "| multimodal_gen_gpu | ${{ steps.changes.outputs.multimodal_gen_gpu }} |"
             echo "| multimodal_gen_server | ${{ steps.changes.outputs.multimodal_gen_server }} |"
-            echo "| diffusion_metrics_only | ${{ steps.changes.outputs.diffusion_metrics_only }} |"
+            echo "| diffusion_srt_only | ${{ steps.changes.outputs.diffusion_srt_only }} |"
+            echo "| diffusion_srt_smoke | ${{ steps.changes.outputs.diffusion_srt_smoke }} |"
             echo "| server_args_docs  | ${{ steps.changes.outputs.server_args_docs }} |"
             echo "| vlm               | ${{ steps.changes.outputs.vlm }} |"
             echo "| cookbook_commands | ${{ steps.changes.outputs.cookbook_commands }} |"
