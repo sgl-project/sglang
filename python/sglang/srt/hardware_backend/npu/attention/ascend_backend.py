@@ -145,7 +145,7 @@ def _reshape_kv_for_fia_nz(
 class _AttentionPath(Enum):
     FIA = auto()
     QUANT_FLASH_ATTN = auto()
-    UNQUANTIZED_FLASH_ATTN = auto()
+    FLASH_ATTN = auto()
     FLASH_MLA = auto()
 
 
@@ -221,7 +221,7 @@ class ForwardMetadata:
     def uses_paged_flash_attn(self) -> bool:
         return self.attention_path in (
             _AttentionPath.QUANT_FLASH_ATTN,
-            _AttentionPath.UNQUANTIZED_FLASH_ATTN,
+            _AttentionPath.FLASH_ATTN,
         )
 
 
@@ -453,7 +453,7 @@ class AscendAttnBackend(AttentionBackend):
                 modelslim_cache_layout,
             )
         # Keep masks and non-causal DFlash draft attention on FIA.
-        self.use_unquantized_flash_attn = (
+        self.use_flash_attn = (
             envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
             and not self.use_mla
             and not self.use_quant_flash_attn
@@ -462,23 +462,23 @@ class AscendAttnBackend(AttentionBackend):
             and not model_runner.is_hybrid_swa
             and not model_runner.model_config.has_attention_sinks
         )
-        if self.use_unquantized_flash_attn:
+        if self.use_flash_attn:
             from sgl_kernel_npu.operators.attention import (
                 flash_attn,
                 flash_attn_metadata,
             )
 
-            self.unquantized_flash_attn = flash_attn
-            self.unquantized_flash_attn_metadata = flash_attn_metadata
-            self.unquantized_fa_num_heads = (
+            self.flash_attn = flash_attn
+            self.flash_attn_metadata = flash_attn_metadata
+            self.flash_attn_num_heads = (
                 model_runner.model_config.get_num_attention_heads(
                     get_parallel().attn_tp_size
                 )
             )
-            self.unquantized_fa_num_kv_heads = (
-                model_runner.model_config.get_num_kv_heads(get_parallel().attn_tp_size)
+            self.flash_attn_num_kv_heads = model_runner.model_config.get_num_kv_heads(
+                get_parallel().attn_tp_size
             )
-            self.unquantized_fa_head_dim = model_runner.model_config.head_dim
+            self.flash_attn_head_dim = model_runner.model_config.head_dim
         # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
         # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
@@ -661,7 +661,7 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 self.needs_cpu_seq_lens = False
         self.attn_cp_size = get_parallel().attn_cp_size
-        if self.use_unquantized_flash_attn and self.attn_cp_size <= 1:
+        if self.use_flash_attn and self.attn_cp_size <= 1:
             self.needs_cpu_seq_lens = False
 
         # head num padding
@@ -822,7 +822,7 @@ class AscendAttnBackend(AttentionBackend):
         metadata = self.graph_metadata[bs]
         if (
             self.needs_cpu_seq_lens
-            and metadata.attention_path is not _AttentionPath.UNQUANTIZED_FLASH_ATTN
+            and metadata.attention_path is not _AttentionPath.FLASH_ATTN
         ):
             seq_lens_cpu = (
                 forward_batch.seq_lens.cpu()
@@ -941,7 +941,7 @@ class AscendAttnBackend(AttentionBackend):
         # For CANN FlashAttn prefill, seqused_kv bounds accesses to the page table.
         # Use its full width to avoid reading a device scalar for a Python slice.
         use_full_flash_attn_block_table = (
-            metadata.attention_path is _AttentionPath.UNQUANTIZED_FLASH_ATTN
+            metadata.attention_path is _AttentionPath.FLASH_ATTN
             and forward_batch.forward_mode == ForwardMode.EXTEND
         )
         if (
@@ -1285,8 +1285,8 @@ class AscendAttnBackend(AttentionBackend):
     ) -> _AttentionPath:
         if self.use_quant_flash_attn:
             return _AttentionPath.QUANT_FLASH_ATTN
-        if self.use_unquantized_flash_attn and self.attn_cp_size <= 1:
-            return _AttentionPath.UNQUANTIZED_FLASH_ATTN
+        if self.use_flash_attn and self.attn_cp_size <= 1:
+            return _AttentionPath.FLASH_ATTN
         if self.use_flash_mla and (
             graph or forward_mode.is_target_verify() or forward_mode.is_idle()
         ):
@@ -1364,10 +1364,10 @@ class AscendAttnBackend(AttentionBackend):
                 **schedule_args,
             )
         else:
-            schedule = self.unquantized_flash_attn_metadata(
-                self.unquantized_fa_num_heads,
-                self.unquantized_fa_num_kv_heads,
-                self.unquantized_fa_head_dim,
+            schedule = self.flash_attn_metadata(
+                self.flash_attn_num_heads,
+                self.flash_attn_num_kv_heads,
+                self.flash_attn_head_dim,
                 win_left=-1,
                 win_right=-1,
                 **schedule_args,
@@ -1533,7 +1533,7 @@ class AscendAttnBackend(AttentionBackend):
         if (
             self.needs_cpu_seq_lens
             and not self.dense_mla_dcp_target
-            and metadata.attention_path is not _AttentionPath.UNQUANTIZED_FLASH_ATTN
+            and metadata.attention_path is not _AttentionPath.FLASH_ATTN
         ):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if metadata.attention_path is not _AttentionPath.FIA or self.use_paged_mtp:
@@ -2023,9 +2023,7 @@ class AscendAttnBackend(AttentionBackend):
                     **attn_args,
                 )
             else:
-                attn_output, _ = self.unquantized_flash_attn(
-                    query, key, value, **attn_args
-                )
+                attn_output, _ = self.flash_attn(query, key, value, **attn_args)
 
         attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if pad_to_num_tokens is not None and attn_output.shape[0] != pad_to_num_tokens:

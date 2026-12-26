@@ -1138,7 +1138,7 @@ class TestSelectAttentionPath(CustomTestCase):
     def test_context_parallelism_keeps_fia(self):
         backend = _bare(
             use_quant_flash_attn=False,
-            use_unquantized_flash_attn=True,
+            use_flash_attn=True,
             use_flash_mla=False,
             attn_cp_size=2,
         )
@@ -1152,7 +1152,7 @@ class TestSelectAttentionPath(CustomTestCase):
         backend.attn_cp_size = 1
         self.assertIs(
             backend._select_attention_path(ForwardMode.DECODE, graph=True),
-            ab._AttentionPath.UNQUANTIZED_FLASH_ATTN,
+            ab._AttentionPath.FLASH_ATTN,
         )
 
 
@@ -1160,10 +1160,10 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
     def _backend(self, **overrides):
         attrs = dict(
             device="cpu",
-            unquantized_fa_num_heads=4,
-            unquantized_fa_num_kv_heads=2,
-            unquantized_fa_head_dim=128,
-            unquantized_flash_attn_metadata=MagicMock(
+            flash_attn_num_heads=4,
+            flash_attn_num_kv_heads=2,
+            flash_attn_head_dim=128,
+            flash_attn_metadata=MagicMock(
                 return_value=torch.zeros(4, dtype=torch.int32)
             ),
             fa_num_heads=4,
@@ -1246,7 +1246,7 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
                     attention_path=(
                         ab._AttentionPath.QUANT_FLASH_ATTN
                         if quant
-                        else ab._AttentionPath.UNQUANTIZED_FLASH_ATTN
+                        else ab._AttentionPath.FLASH_ATTN
                     ),
                 )
                 seq_lens = torch.tensor([3, 4], dtype=torch.int32)
@@ -1270,11 +1270,9 @@ class TestPrepareFlashAttnMetadata(CustomTestCase):
                 self.assertIs(metadata.fa_metadata, buffers[2])
                 if quant:
                     self.assertEqual(backend.quant_flash_attn_metadata.call_count, 2)
-                    backend.unquantized_flash_attn_metadata.assert_not_called()
+                    backend.flash_attn_metadata.assert_not_called()
                 else:
-                    self.assertEqual(
-                        backend.unquantized_flash_attn_metadata.call_count, 2
-                    )
+                    self.assertEqual(backend.flash_attn_metadata.call_count, 2)
                     backend.quant_flash_attn_metadata.assert_not_called()
 
 
@@ -1311,28 +1309,20 @@ class TestForwardPagedFlashAttn(CustomTestCase):
                     attention_path=(
                         ab._AttentionPath.QUANT_FLASH_ATTN
                         if quant
-                        else ab._AttentionPath.UNQUANTIZED_FLASH_ATTN
+                        else ab._AttentionPath.FLASH_ATTN
                     ),
                 )
                 backend = _bare(
                     page_size=4,
                     forward_metadata=metadata,
-                    unquantized_flash_attn=MagicMock(side_effect=kernel_output),
+                    flash_attn=MagicMock(side_effect=kernel_output),
                     quant_flash_attn=MagicMock(side_effect=kernel_output),
                     token_to_kv_pool=SimpleNamespace(
                         get_kv_scale_buffer=lambda layer_id: (scale, scale)
                     ),
                 )
-                active = (
-                    backend.quant_flash_attn
-                    if quant
-                    else backend.unquantized_flash_attn
-                )
-                inactive = (
-                    backend.unquantized_flash_attn
-                    if quant
-                    else backend.quant_flash_attn
-                )
+                active = backend.quant_flash_attn if quant else backend.flash_attn
+                inactive = backend.flash_attn if quant else backend.quant_flash_attn
 
                 output = backend._forward_paged_flash_attn(
                     q, k, v, layer, attn_mask=None, mask_mode=0

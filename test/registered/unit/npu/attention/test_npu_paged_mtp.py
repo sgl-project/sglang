@@ -46,7 +46,7 @@ def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
     obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
-    obj.use_unquantized_flash_attn = False
+    obj.use_flash_attn = False
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()
     obj.use_flash_mla = obj.use_mla = False
