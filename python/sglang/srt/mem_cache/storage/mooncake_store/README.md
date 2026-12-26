@@ -834,3 +834,36 @@ python3 [path of test_mooncake_store.py]
 ```
 
 If all tests pass, the message "✅ All tests passed" will be printed at the end.
+
+## Optional windowed prefetch for MLA with a DSA index
+
+The native Mooncake HiCache backend can combine a batch of KV pages and
+its index pages into one read. It can keep several batches in flight per
+prefetch. Each controller creates its reader pool on the first eligible
+prefetch and reuses up to the configured window of threads across requests.
+Resetting the controller or detaching storage shuts down the pool. The
+default is the existing serial path.
+
+```bash
+export SGLANG_MOONCAKE_PREFETCH=parallel
+export SGLANG_MOONCAKE_PREFETCH_WINDOW=4
+```
+
+Choose a window of 2, 4 (default), or 8 batches. Each full batch contains
+128 pages and their indexes. Set `SGLANG_MOONCAKE_PREFETCH=priority` to
+verify the first batch before filling the window, or `off` to disable it.
+Set `SGLANG_MOONCAKE_PREFETCH_TRACE=1` for per-prefetch timing.
+
+The fast path requires a native RDMA client with no contributed global
+segment, page-first host pools, 64 tokens per page, one KV-derived indexer
+and 256 to 2048 pages. Other layouts, standalone storage, group semantics,
+unified keys and sharded DCP retain the regular path. If the client itself
+enables SSD offload, also set `SGLANG_MOONCAKE_PREFETCH_SSD=1`. A separate
+SSD storage worker can serve a regular client without that setting.
+Mooncake selects replicas independently of these prefetch controls.
+
+Reads in flight can consume additional bandwidth and temporary storage.
+The controller drains writers before publishing progress. A short read
+limits the usable prefix to complete KV and index pairs. A cancellation
+before the drain finishes can discard work. Check timeouts and tail latency
+with representative traffic before increasing the window.

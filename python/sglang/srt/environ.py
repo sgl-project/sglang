@@ -1103,6 +1103,13 @@ class Envs:
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_MOONCAKE_REUSE_TE = EnvBool(True)
+    # Native RDMA HiCache reads of MLA KV and its DSA index. "parallel" fills
+    # the window immediately. "priority" first verifies a single batch.
+    SGLANG_MOONCAKE_PREFETCH = EnvStr("off")
+    SGLANG_MOONCAKE_PREFETCH_WINDOW = EnvStr("4")  # Per prefetch, 2, 4 or 8
+    SGLANG_MOONCAKE_PREFETCH_TRACE = EnvBool(False)
+    # Also permit windowed reads if this client owns SSD offload.
+    SGLANG_MOONCAKE_PREFETCH_SSD = EnvBool(False)
     MOONCAKE_MASTER = EnvStr(None)
     MOONCAKE_CLIENT = EnvStr(None)
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")

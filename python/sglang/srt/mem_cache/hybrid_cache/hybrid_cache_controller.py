@@ -59,6 +59,7 @@ from sglang.srt.observability.trace import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.mem_cache.storage.mooncake_store.native_prefetch import ReaderPool
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 
@@ -364,6 +365,7 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
 
 
 class HybridCacheController(BaseHiCacheController):
+    _mooncake_readers: ReaderPool | None = None
     is_kv_sharded: bool = False
     # Logical-page KV sharding: pools on their own slots that are not page-interleaved
     # (the SWA window); every shard rank moves all their rows.
@@ -490,7 +492,14 @@ class HybridCacheController(BaseHiCacheController):
     def prefetch_io_aux_func(self) -> None:
         """Run the inherited transfer loop with hybrid caller attribution."""
         self._register_thread_trace_info("Prefetch")
-        super().prefetch_io_aux_func()
+        # Only this worker submits Mooncake reads. Reset and detach both
+        # join it before the host pools or the storage backend can be reused.
+        try:
+            super().prefetch_io_aux_func()
+        finally:
+            if self._mooncake_readers is not None:
+                self._mooncake_readers.close()
+                self._mooncake_readers = None
 
     def _prefetch_producers_alive(self) -> bool:
         thread = self.pp_prefetch_command_thread
@@ -2018,7 +2027,24 @@ class HybridCacheController(BaseHiCacheController):
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
         # KV pools and KV-derived pools first — determines actual completed page count
-        kv_completed_pages = super()._page_transfer(operation)
+        kv_completed_pages = None
+        if (
+            operation.pool_transfers
+            and getattr(self, "storage_backend_type", None) == "mooncake"
+        ):
+            from sglang.srt.mem_cache.storage.mooncake_store.native_prefetch import (
+                try_read,
+            )
+
+            kv_completed_pages = try_read(
+                self,
+                operation,
+                batch_pages=STORAGE_BATCH_SIZE,
+                ack_cls=PrefetchAck,
+                make_extra_info=self._storage_read_extra_info,
+            )
+        if kv_completed_pages is None:
+            kv_completed_pages = super()._page_transfer(operation)
 
         # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
         self._page_transfer_sidecar(operation, kv_completed_pages)

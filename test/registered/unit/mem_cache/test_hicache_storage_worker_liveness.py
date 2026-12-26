@@ -274,6 +274,30 @@ class TestStorageWorkersAcrossRanks(unittest.TestCase):
 
 
 class TestStorageWorkerLiveness(unittest.TestCase):
+    def test_mooncake_readers_stop_with_io_worker(self):
+        """Neither reset nor detach may leave readers using the old host buffers."""
+        from sglang.srt.mem_cache.storage.mooncake_store.native_prefetch import (
+            ReaderPool,
+        )
+
+        cc = _controller(HybridCacheController)
+        cc.enable_storage = True
+        cc.pp_prefetch_command_group = None
+        cc.pp_prefetch_decisions = {}
+        cc.write_queue, cc.load_queue = [], []
+        cc._start_storage_worker_threads()
+        self.addCleanup(cc._stop_storage_threads)
+
+        for stop in (cc.reset, cc.detach_storage_backend):
+            with self.subTest(stop=stop.__name__):
+                cc._mooncake_readers = ReaderPool()
+                self.addCleanup(cc._mooncake_readers.close)
+                pool = cc._mooncake_readers.get(2)
+                reader = pool.submit(threading.current_thread).result(timeout=3)
+                stop()
+                self.assertFalse(reader.is_alive())
+                self.assertIsNone(cc._mooncake_readers)
+
     def test_dead_worker_fails_the_rank_in_its_tick(self):
         """A started worker that exited makes this rank's next tick raise,
         naming it; live workers, a controller that started none, and a worker
