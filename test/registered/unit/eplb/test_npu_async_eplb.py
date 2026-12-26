@@ -37,6 +37,7 @@ class TestEplbControl(unittest.TestCase):
             for row in rows:
                 row.copy_(flags)
             rows[-1].copy_(peer)
+            return group.gather.return_value
 
         group.gather.side_effect = gather
         self.assertEqual(control.vote(3, 2, 7, True, False), (False, True))
@@ -49,6 +50,7 @@ class TestEplbControl(unittest.TestCase):
                 control.vote(3, 2, 7, True, False)
             peer[column] -= 1
             peer[column + 1] += 1
+        self.assertEqual(group.gather.return_value.wait.call_count, 5)
         self.assertEqual(group.broadcast.return_value.wait.call_count, 5)
 
 

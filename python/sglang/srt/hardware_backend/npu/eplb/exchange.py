@@ -149,9 +149,12 @@ class RotationBuffers(NamedTuple):
         limit = self.send.size(0)
         if len(comm_ranks) > world_size * limit:
             return False
-        changes = (source.numpy() != target.numpy()).reshape(world_size, -1)
-        if np.count_nonzero(changes, axis=1).max() > limit:
-            return False
+        # A rank stages each expert once, even if it fills several slots.
+        old = source.numpy().reshape(world_size, -1)
+        new = target.numpy().reshape(world_size, -1)
+        for before, after in zip(old, new, strict=True):
+            if len(set(after[before != after])) > limit:
+                return False
         sends = [0] * world_size
         for owners, peers in comm_ranks.values():
             per_owner = (len(peers) + len(owners) - 1) // len(owners)

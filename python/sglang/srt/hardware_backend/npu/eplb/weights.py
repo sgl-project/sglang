@@ -500,13 +500,12 @@ def _should_batch_writeback(
 ) -> bool:
     if buffers[0].device.type != "npu" or not hasattr(torch, "_foreach_copy_"):
         return False
-    # With six or more weight and quantization fields, even a short
-    # rotation can save multiple submissions on the forward stream.
-    short_batch = grouped_p2p and num_ranges > 0 and len(buffers) >= 6
-    if (num_ranges >= 8 or short_batch) and len({src for src, _ in rows}) == len(rows):
+    # Packed replicas can share a read-only source. Each live destination
+    # is distinct, so the forward stream can submit all copies together.
+    if grouped_p2p and num_ranges > 0 and len(buffers) >= 6:
         return True
-    # Many quantization fields amortize a batched submission even for a
-    # few ranges. Repeated sources are read-only; destinations are distinct.
+    if num_ranges >= 8 and len({src for src, _ in rows}) == len(rows):
+        return True
     if num_ranges < 2 or len(buffers) < 6:
         return False
     from sglang.srt.hardware_backend.npu.utils import is_ascend_950
