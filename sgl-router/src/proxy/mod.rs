@@ -410,6 +410,9 @@ impl Proxy {
         let bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => {
+                // `request_timeout` covers the body as well as the headers, so a
+                // worker that stalls mid-body is a timeout, not a dropped connection.
+                let timed_out = e.is_timeout();
                 // Walk the full source chain (`{:#}`) like the connect-error
                 // handler in `classify_reqwest_error_for` — a mid-body drop's
                 // real cause (incomplete message, connection reset) lives in the
@@ -419,10 +422,19 @@ impl Proxy {
                     upstream = %url,
                     status = %status,
                     error = %format_args!("{cause:#}"),
-                    "upstream dropped connection mid-body",
+                    "{}",
+                    if timed_out {
+                        "upstream timed out mid-body"
+                    } else {
+                        "upstream dropped connection mid-body"
+                    },
                 );
                 breaker.record_failure();
-                return Err(ApiError::UpstreamStatus { status });
+                return Err(if timed_out {
+                    ApiError::UpstreamTimeout { worker: worker_url }
+                } else {
+                    ApiError::UpstreamStatus { status }
+                });
             }
         };
         abort.disarm();
@@ -881,6 +893,35 @@ mod tests {
         assert!(error.to_string().contains("idle timeout"));
         assert_eq!(breaker.snapshot().state_code, 1);
         assert!(!breaker.would_allow());
+    }
+
+    /// A worker that sends headers and then stalls past `request_timeout` is a
+    /// timeout, the same as one that never sends headers: reqwest's deadline
+    /// covers the body too. It used to surface as a 502 body-incomplete error.
+    #[tokio::test]
+    async fn body_phase_timeout_is_an_upstream_timeout() {
+        let (url, _shutdown) = spawn_pending_stream_worker().await;
+        let proxy = Proxy::new(Duration::from_millis(200)).unwrap();
+        let breaker = CircuitBreaker::new();
+
+        let err = proxy
+            .forward_json_to(
+                &url,
+                WireProtocol::Http1,
+                ClosedConnection::Resend,
+                &breaker,
+                "/v1/chat/completions",
+                &HeaderMap::new(),
+                Bytes::from_static(b"{}"),
+                None,
+            )
+            .await
+            .expect_err("a body that never completes must not return a response");
+        assert!(
+            matches!(err, ApiError::UpstreamTimeout { .. }),
+            "expected upstream_timeout, got {err:?}",
+        );
+        assert_eq!(err.status_code(), StatusCode::GATEWAY_TIMEOUT);
     }
 
     /// A saturated engine's own queue-full 503s must not trip the router's
