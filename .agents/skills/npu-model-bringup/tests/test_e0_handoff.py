@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 BOOTSTRAP = Path(__file__).resolve().parents[1] / "scripts/e0/e0_bootstrap.py"
 E0 = runpy.run_path(str(BOOTSTRAP))
@@ -39,9 +40,21 @@ class HandoffTest(unittest.TestCase):
             host=self.host,
             container=self.actual,
             benchmark=dict(cli_ok=True),
-            repos={name: {"commit": "a" * 40} for name in (*E0["RUNTIME"], *E0["BENCH"])},
+            repos=self.repository_evidence(),
             kb={name: {"commit": "b" * 40} for name in E0["KNOWLEDGE"]},
         )
+
+    def repository_evidence(self):
+        cfg = {"repos": {"ops-transformer": {"ref": "master"}}}
+        with (
+            patch.dict(
+                E0["repos"].__globals__,
+                run=lambda *args: "yes",
+                remote=lambda *args, **kw: "a" * 40,
+            ),
+            patch("builtins.print"),
+        ):
+            return E0["repos"](cfg, self.actual, [], "check", self.root)
 
     def save(self, **overrides):
         config = dict(schema=E0["SCHEMA"], target=self.target, container=self.container)
@@ -73,9 +86,23 @@ class HandoffTest(unittest.TestCase):
         self.assertLess(len(proc.stdout), 1024)
         return json.loads(proc.stdout)
 
-    def test_bootstrap_receipt_round_trip(self):
-        from unittest.mock import patch
+    def test_handoff_requires_actual_aisbench_pins(self):
+        """AISBench configuration aliases cannot replace the checked-out repository pins."""
+        repos = self.evidence["repos"]
+        for name, alias in (
+            ("aisbench_benchmark", "benchmark"),
+            ("aisbench_auto_tools_prefix", "tools"),
+        ):
+            with self.subTest(name=name):
+                pin = repos[name]
+                self.assertEqual(pin["path"], "/work/aisbench/" + name)
+                with patch.dict(repos):
+                    repos[alias] = repos.pop(name)
+                    self.verify(self.save(), 1)
+                with patch.dict(pin, commit=""):
+                    self.verify(self.save(), 1)
 
+    def test_bootstrap_receipt_round_trip(self):
         config = dict(
             schema=E0["SCHEMA"],
             target=self.target,

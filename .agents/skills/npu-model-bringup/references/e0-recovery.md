@@ -1,6 +1,8 @@
 # E0 recovery only
 
-Use the matching row **after** a `blocked` receipt. Correct the input or environment and rerun the same `scripts/e0/e0_bootstrap.py` command from the original run directory. Never replace the full receipt with individual checks.
+For a failed **handoff** after a successful bootstrap, keep the original config, binding, receipt bytes and SHA256. Check the command, file paths and producer/verifier versions. Fix a verifier defect in a separate revision and replay the original receipt read-only. Never edit, rename fields or substitute a new digest to pass. Do not reinstall or provision again for a verifier failure.
+
+For bootstrap failures use the matching row **after** a `blocked` receipt. Correct the input or environment and rerun the same `scripts/e0/e0_bootstrap.py` command from the original run directory. Never replace the full receipt with individual checks.
 
 | Step | Failure | Recovery |
 | --- | --- | --- |

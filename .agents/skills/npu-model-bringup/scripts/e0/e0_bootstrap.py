@@ -493,18 +493,20 @@ def operator_revision(directory, container, path, url, action):
     return version, None
 
 
+def repository_sources(cfg):
+    bench = specs(BENCH, cfg.get("aisbench", {}))
+    return {
+        **specs(RUNTIME, cfg.get("repos", {})),
+        "aisbench_benchmark": bench["benchmark"],
+        "aisbench_auto_tools_prefix": bench["tools"],
+    }
+
+
 def repos(cfg, c, route, action, directory):
     root = c["work_root"]
     cid = c["id"]
-    sources = specs(RUNTIME, cfg.get("repos", {}))
-    sources.update(
-        {
-            "aisbench_" + ("benchmark" if k == "benchmark" else "auto_tools_prefix"): spec
-            for k, spec in specs(BENCH, cfg.get("aisbench", {})).items()
-        }
-    )
     result = {}
-    for name, spec in sources.items():
+    for name, spec in repository_sources(cfg).items():
         print(f"[E0] repos: {name}", file=sys.stderr, flush=True)
         parent = root + ("/repos" if name in RUNTIME else "/aisbench")
         path = parent + "/" + name
@@ -747,10 +749,16 @@ def handoff(config_path, digest):
     evidence = receipt["evidence"]
     host, actual = evidence["host"], evidence["container"]
     ids = host["device_ids"]
+    pins = evidence["repos"]
+    if (
+        not isinstance(pins, dict)
+        or pins.keys() != repository_sources(cfg).keys()
+        or not all(pin["commit"] for pin in pins.values())
+    ):
+        raise ValueError("Repository pins do not match the bootstrap receipt contract")
     if (
         evidence["local"]["doctor_ok"] is not True
         or evidence["benchmark"]["cli_ok"] is not True
-        or not all(evidence["repos"][name]["commit"] for name in (*RUNTIME, *BENCH))
         or not all(evidence["kb"][name]["commit"] for name in KNOWLEDGE)
         or host["alias"] != target["alias"]
         or host["machine_type"] != target["machine_type"]

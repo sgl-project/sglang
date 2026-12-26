@@ -40,7 +40,7 @@ First dispatch **one environment worker** with [E0 instructions](references/envi
 python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --handoff "$RECEIPT_SHA256" --json
 ```
 
-Require exit 0, `phase=all, status=ok`, matching authorized action, target, scope, container/image and weights. Verify the returned run path and `CONTEXT.md` digest when initialized. A plan, partial result or stale receipt cannot pass. On failure send only the failing step back to the owner after reconciliation. Stop for E0-only or inspection-only. Otherwise create [state and workload anchors](references/gates.md#state-file-templates) inside `$RUN` in the verified container.
+Require exit 0, `phase=all, status=ok`, matching authorized action, target, scope, container/image and weights. Verify the returned run path and `CONTEXT.md` digest when initialized. A plan, partial result or stale receipt cannot pass. On [handoff failure](references/e0-recovery.md) retain the original receipt and digest. Send only the failing check back to the owner. Never accept rewritten evidence. Stop for E0-only or inspection-only. Otherwise create [state and workload anchors](references/gates.md#state-file-templates) inside `$RUN` in the verified container.
 
 ### S1 CONTRACT
 
