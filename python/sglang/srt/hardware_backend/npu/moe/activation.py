@@ -10,8 +10,15 @@ from sglang.srt.distributed.communication_op import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
-if is_npu():
+_IS_NPU = is_npu()
+
+if _IS_NPU:
     from sgl_kernel_npu.operators import activation as npu_activation_ops
+
+    from sglang.srt.hardware_backend.npu.moe.clipped_swiglu_quant_triton import (
+        try_clipped_swiglu_quant_triton,
+        try_swiglustep_and_mul_triton,
+    )
 
 
 # =============================================================================
@@ -58,6 +65,12 @@ def _clipped_swiglu_quant(
     group_list_type: int = 1,
 ):
     """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
+    if _IS_NPU and hidden_states.device.type == "npu":
+        res = try_clipped_swiglu_quant_triton(
+            hidden_states, limit, group_list, group_list_type
+        )
+        if res is not None:
+            return res
     if group_list is not None:
         if group_list_type not in (0, 1):
             raise ValueError("group_list_type must be cumulative (0) or counts (1)")
@@ -296,6 +309,10 @@ class NPUSwigluStepAndMul(BaseActivation):
 
     @staticmethod
     def _swiglustep_and_mul(x: torch.Tensor, limit: float = 7.0) -> torch.Tensor:
+        if _IS_NPU and x.device.type == "npu" and x.ndim >= 1:
+            res = try_swiglustep_and_mul_triton(x, limit)
+            if res is not None:
+                return res
         gate, up = x.chunk(2, dim=-1)
         gate = F.silu(gate).clamp(max=limit)
         up = up.clamp(min=-limit, max=limit)
