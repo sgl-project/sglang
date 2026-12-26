@@ -67,5 +67,7 @@ python3 -m sglang.launch_server \
     --hicache-storage-backend hf3fs
 ```
 
+Without a `metadata_server_url`, each process keeps the page locations in its own memory. Data-parallel replicas of one server (`--dp-size`, `--attn-dp-size`) use separate files: replica `N` > 0 writes `<file_path_prefix>.dpN.<rank>.bin`. Separate servers cannot see each other, and would overwrite each other's pages: give each its own `file_path_prefix`, or use a metadata server.
+
 ### Multi-Node Deployment (Shared KV Cache)
 Follow the [deploy_sglang_3fs_multinode.md](deploy_sglang_3fs_multinode.md) guide to deploy SGLang with 3FS across multiple nodes for shared KV caching.
