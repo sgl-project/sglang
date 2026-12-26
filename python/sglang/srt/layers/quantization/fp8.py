@@ -1926,8 +1926,8 @@ def _rocm_deterministic_fp8_moe_on_triton() -> bool:
     )
 
 
-# True only while Fp8MoEMethod.create_weights builds experts that deterministic mode
-# runs on Triton (gfx950); other callers of create_fp8_moe_weight_, such as Quark's
+# True only while Fp8MoEMethod.create_weights builds block-FP8 experts for the Triton
+# runner; other callers of create_fp8_moe_weight_, such as Quark's
 # FP8 staging for MXFP4 requantization, keep AITER's layout.
 _rocm_triton_expert_layout = False
 
@@ -2138,7 +2138,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         tp_size = layer.moe_tp_size
         w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
         # Whether the experts are laid out (padded) for AITER's MoE runner; not when
-        # deterministic mode runs these block-FP8 experts on Triton (gfx950 only).
+        # the Triton runner serves these block-FP8 experts.
         is_aiter_moe = _use_aiter and not _rocm_triton_expert_layout
 
         w13_up_dim, w2_up_dim, weight_padded = get_moe_weight_sizes(
@@ -2486,7 +2486,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 block_n=self.weight_block_size[0],
             )
         # A failed create raises out of model loading, so no reset is needed then.
-        _rocm_triton_expert_layout = triton_layout
+        _rocm_triton_expert_layout = triton_layout or (
+            self.block_quant
+            and not (self.is_fp4_expert or self.use_mxfp8 or _use_hip_int4)
+            and self._resolve_moe_runner_backend().is_triton()
+        )
         Fp8MoEMethod.create_fp8_moe_weight_(
             layer=layer,
             num_experts=num_experts,
