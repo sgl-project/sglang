@@ -30,6 +30,17 @@ register_cpu_ci(est_time=357, stage="weekly", runner_config="cpu")
 # ==================== Non-E2E Tests ====================
 
 
+def _gsp_requests(*, num_groups, prompts_per_group):
+    return generate_gsp_requests(
+        num_groups=num_groups,
+        prompts_per_group=prompts_per_group,
+        system_prompt_len=100,
+        question_len=50,
+        output_len=25,
+        seed=42,
+    )
+
+
 class TestSimRequest(CustomTestCase):
     def test_basic(self):
         req = SimRequest(request_id="r1", input_len=100, output_len=50)
@@ -329,14 +340,7 @@ class TestDataSynthesis(CustomTestCase):
             self.assertEqual(a.input_len, b.input_len)
 
     def test_generate_gsp_basic(self):
-        requests = generate_gsp_requests(
-            num_groups=4,
-            prompts_per_group=3,
-            system_prompt_len=100,
-            question_len=50,
-            output_len=25,
-            seed=42,
-        )
+        requests = _gsp_requests(num_groups=4, prompts_per_group=3)
         self.assertEqual(len(requests), 12)
         for req in requests:
             self.assertIsNotNone(req.group_id)
@@ -345,14 +349,7 @@ class TestDataSynthesis(CustomTestCase):
             self.assertEqual(req.output_len, 25)
 
     def test_generate_gsp_group_assignment(self):
-        requests = generate_gsp_requests(
-            num_groups=3,
-            prompts_per_group=2,
-            system_prompt_len=100,
-            question_len=50,
-            output_len=25,
-            seed=42,
-        )
+        requests = _gsp_requests(num_groups=3, prompts_per_group=2)
         group_counts = {}
         for req in requests:
             group_counts[req.group_id] = group_counts.get(req.group_id, 0) + 1
@@ -377,14 +374,7 @@ class TestDataSynthesis(CustomTestCase):
             self.assertLessEqual(req.input_len - req.prefix_len, 50)
 
     def test_generate_gsp_shuffled(self):
-        requests = generate_gsp_requests(
-            num_groups=4,
-            prompts_per_group=10,
-            system_prompt_len=100,
-            question_len=50,
-            output_len=25,
-            seed=42,
-        )
+        requests = _gsp_requests(num_groups=4, prompts_per_group=10)
         group_ids = [req.group_id for req in requests]
         is_sorted = all(
             group_ids[i] <= group_ids[i + 1] for i in range(len(group_ids) - 1)
@@ -598,25 +588,30 @@ class TestCLI(CustomTestCase):
         self.assertEqual(result.returncode, 0, f"CLI failed: {result.stderr}")
         self.assertIn("step=", result.stdout)
 
-    def test_e2e_simple_no_queuing(self):
-        result = self._run_cli(
+    def _run_synthetic_cli(self, *, requests, input_len, output_len, gpus, max_tokens):
+        return self._run_cli(
             "--synthetic",
             "--synth-random-num-requests",
-            "4",
+            requests,
             "--synth-random-input-len",
-            "10",
+            input_len,
             "--synth-random-output-len",
-            "2",
+            output_len,
             "--synth-random-range-ratio",
             "1.0",
             "--synth-seed",
             "42",
             "--num-gpus-per-engine",
-            "2",
+            gpus,
             "--max-total-tokens",
-            "10000",
+            max_tokens,
             "--log-level",
             "2",
+        )
+
+    def test_e2e_simple_no_queuing(self):
+        result = self._run_synthetic_cli(
+            requests="4", input_len="10", output_len="2", gpus="2", max_tokens="10000"
         )
         self.assertEqual(result.returncode, 0, f"CLI failed: {result.stderr}")
         self.assertIn(
@@ -629,24 +624,8 @@ class TestCLI(CustomTestCase):
         self.assertIn("batch_size_balancedness_mean: 1.0000", result.stdout)
 
     def test_e2e_queuing_due_to_token_limit(self):
-        result = self._run_cli(
-            "--synthetic",
-            "--synth-random-num-requests",
-            "4",
-            "--synth-random-input-len",
-            "100",
-            "--synth-random-output-len",
-            "3",
-            "--synth-random-range-ratio",
-            "1.0",
-            "--synth-seed",
-            "42",
-            "--num-gpus-per-engine",
-            "1",
-            "--max-total-tokens",
-            "210",
-            "--log-level",
-            "2",
+        result = self._run_synthetic_cli(
+            requests="4", input_len="100", output_len="3", gpus="1", max_tokens="210"
         )
         self.assertEqual(result.returncode, 0, f"CLI failed: {result.stderr}")
         self._assert_output_contains(
@@ -661,24 +640,8 @@ step=5    | GPU0[R=0:- Q=0:-]""",
         )
 
     def test_e2e_retraction_due_to_token_growth(self):
-        result = self._run_cli(
-            "--synthetic",
-            "--synth-random-num-requests",
-            "2",
-            "--synth-random-input-len",
-            "50",
-            "--synth-random-output-len",
-            "10",
-            "--synth-random-range-ratio",
-            "1.0",
-            "--synth-seed",
-            "42",
-            "--num-gpus-per-engine",
-            "1",
-            "--max-total-tokens",
-            "110",
-            "--log-level",
-            "2",
+        result = self._run_synthetic_cli(
+            requests="2", input_len="50", output_len="10", gpus="1", max_tokens="110"
         )
         self.assertEqual(result.returncode, 0, f"CLI failed: {result.stderr}")
         self._assert_output_contains(

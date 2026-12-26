@@ -114,6 +114,7 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    supports_retained_recurrent_state: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 
@@ -266,6 +267,9 @@ class AttentionBackend(ABC):
     # Most requests one replay of that captured metadata can carry (None: no
     # bound). Fixed at init: the dp-attention replay vote checks it too.
     prefill_cuda_graph_max_batch_size: Optional[int] = None
+    # Maximum aggregate query tokens per prefill capture, including padding
+    # (None: no backend-specific limit).
+    prefill_cuda_graph_max_tokens: Optional[int] = None
 
     # Backends may keep MIXED prefill eager under DP attention when replaying
     # the EXTEND graph is a known serving-performance regression.
@@ -467,6 +471,14 @@ class AttentionBackend(ABC):
     ):
         """Run a forward for decode."""
         raise NotImplementedError()
+
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        """The fp8 dtype this backend casts ``layer``'s query to for this batch,
+        or None. A model may then hand attention a query already in that dtype
+        (e.g. written by the RoPE kernel) and skip the cast."""
+        return None
 
     def forward_extend(
         self,

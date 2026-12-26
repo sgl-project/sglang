@@ -5,11 +5,23 @@ import random
 
 import pytest
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.placement_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
     PlacementOption,
     optimize_placement,
 )
+
+
+def _placement(
+    group: str, option: str, resources: dict[str, int], *, savings: int, **kwargs
+) -> PlacementOption:
+    return PlacementOption(
+        group_key=group,
+        option_key=option,
+        resource_delta_bytes=resources,
+        estimated_latency_savings=savings,
+        **kwargs,
+    )
 
 
 def _option(
@@ -20,14 +32,11 @@ def _option(
     pinned: int = 0,
     savings: int = 0,
 ) -> PlacementOption:
-    return PlacementOption(
-        group_key=group,
-        option_key=option,
-        resource_delta_bytes={
-            "gpu:rank0:runtime": device,
-            "hostpin:node0": pinned,
-        },
-        estimated_latency_savings=savings,
+    return _placement(
+        group,
+        option,
+        {"gpu:rank0:runtime": device, "hostpin:node0": pinned},
+        savings=savings,
     )
 
 
@@ -175,30 +184,12 @@ def test_ties_prefer_lower_resource_cost_then_stable_key():
 def test_complete_state_selection_can_replace_current_placement():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="transformer",
-                option_key="transformer:resident",
-                resource_delta_bytes={"vram": 0},
-                estimated_latency_savings=100,
+            _placement("transformer", "transformer:resident", {"vram": 0}, savings=100),
+            _placement("transformer", "transformer:offload", {"vram": -40}, savings=0),
+            _placement(
+                "text_encoder", "text_encoder:resident", {"vram": 30}, savings=200
             ),
-            PlacementOption(
-                group_key="transformer",
-                option_key="transformer:offload",
-                resource_delta_bytes={"vram": -40},
-                estimated_latency_savings=0,
-            ),
-            PlacementOption(
-                group_key="text_encoder",
-                option_key="text_encoder:resident",
-                resource_delta_bytes={"vram": 30},
-                estimated_latency_savings=200,
-            ),
-            PlacementOption(
-                group_key="text_encoder",
-                option_key="text_encoder:offload",
-                resource_delta_bytes={"vram": 0},
-                estimated_latency_savings=0,
-            ),
+            _placement("text_encoder", "text_encoder:offload", {"vram": 0}, savings=0),
         ],
         resource_budget_bytes={"vram": 0},
         require_selection_from_every_group=True,
@@ -213,18 +204,18 @@ def test_complete_state_selection_can_replace_current_placement():
 def test_latency_equivalent_plan_prefers_lower_soft_memory_cost():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="transformer",
-                option_key="transformer-resident",
-                resource_delta_bytes={"gpu:rank0:runtime": 40},
-                estimated_latency_savings=1_000,
+            _placement(
+                "transformer",
+                "transformer-resident",
+                {"gpu:rank0:runtime": 40},
+                savings=1000,
                 preference_cost=(40, 0),
             ),
-            PlacementOption(
-                group_key="text_encoder",
-                option_key="text-encoder-resident",
-                resource_delta_bytes={"gpu:rank0:runtime": 10},
-                estimated_latency_savings=60,
+            _placement(
+                "text_encoder",
+                "text-encoder-resident",
+                {"gpu:rank0:runtime": 10},
+                savings=60,
                 preference_cost=(10, 0),
             ),
         ],
@@ -240,20 +231,8 @@ def test_latency_equivalent_plan_prefers_lower_soft_memory_cost():
 def test_latency_tolerance_is_global_not_per_option():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="a",
-                option_key="a-resident",
-                resource_delta_bytes={},
-                estimated_latency_savings=60,
-                preference_cost=(1,),
-            ),
-            PlacementOption(
-                group_key="b",
-                option_key="b-resident",
-                resource_delta_bytes={},
-                estimated_latency_savings=60,
-                preference_cost=(1,),
-            ),
+            _placement("a", "a-resident", {}, savings=60, preference_cost=(1,)),
+            _placement("b", "b-resident", {}, savings=60, preference_cost=(1,)),
         ],
         resource_budget_bytes={},
         estimated_latency_tolerance=100,
@@ -269,45 +248,29 @@ def test_latency_tolerance_is_global_not_per_option():
 def test_one_static_placement_satisfies_all_observed_phase_constraints():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="a",
-                option_key="a-resident",
-                resource_delta_bytes={
-                    "gpu:rank0:encode": 8,
-                    "gpu:rank0:denoise": 2,
-                    "hostpin:node0": 0,
-                },
-                estimated_latency_savings=9,
+            _placement(
+                "a",
+                "a-resident",
+                {"gpu:rank0:encode": 8, "gpu:rank0:denoise": 2, "hostpin:node0": 0},
+                savings=9,
             ),
-            PlacementOption(
-                group_key="a",
-                option_key="a-pinned",
-                resource_delta_bytes={
-                    "gpu:rank0:encode": 1,
-                    "gpu:rank0:denoise": 1,
-                    "hostpin:node0": 8,
-                },
-                estimated_latency_savings=5,
+            _placement(
+                "a",
+                "a-pinned",
+                {"gpu:rank0:encode": 1, "gpu:rank0:denoise": 1, "hostpin:node0": 8},
+                savings=5,
             ),
-            PlacementOption(
-                group_key="b",
-                option_key="b-resident",
-                resource_delta_bytes={
-                    "gpu:rank0:encode": 2,
-                    "gpu:rank0:denoise": 8,
-                    "hostpin:node0": 0,
-                },
-                estimated_latency_savings=10,
+            _placement(
+                "b",
+                "b-resident",
+                {"gpu:rank0:encode": 2, "gpu:rank0:denoise": 8, "hostpin:node0": 0},
+                savings=10,
             ),
-            PlacementOption(
-                group_key="b",
-                option_key="b-pinned",
-                resource_delta_bytes={
-                    "gpu:rank0:encode": 1,
-                    "gpu:rank0:denoise": 1,
-                    "hostpin:node0": 8,
-                },
-                estimated_latency_savings=4,
+            _placement(
+                "b",
+                "b-pinned",
+                {"gpu:rank0:encode": 1, "gpu:rank0:denoise": 1, "hostpin:node0": 8},
+                savings=4,
             ),
         ],
         resource_budget_bytes={
@@ -331,49 +294,49 @@ def test_one_static_placement_satisfies_all_observed_phase_constraints():
 def test_lifecycle_plan_jointly_constrains_load_transition_runtime_and_hostpin():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="dit-lifecycle",
-                option_key="dit-gpu-load-to-resident",
-                resource_delta_bytes={
+            _placement(
+                "dit-lifecycle",
+                "dit-gpu-load-to-resident",
+                {
                     "gpu:rank0:load": 8,
                     "gpu:rank0:transition": 8,
                     "gpu:rank0:runtime": 6,
                     "hostpin:node0": 0,
                 },
-                estimated_latency_savings=100,
+                savings=100,
             ),
-            PlacementOption(
-                group_key="dit-lifecycle",
-                option_key="dit-rank-local-load-to-layerwise",
-                resource_delta_bytes={
+            _placement(
+                "dit-lifecycle",
+                "dit-rank-local-load-to-layerwise",
+                {
                     "gpu:rank0:load": 4,
                     "gpu:rank0:transition": 3,
                     "gpu:rank0:runtime": 3,
                     "hostpin:node0": 8,
                 },
-                estimated_latency_savings=80,
+                savings=80,
             ),
-            PlacementOption(
-                group_key="encoder-lifecycle",
-                option_key="encoder-gpu-load-to-resident",
-                resource_delta_bytes={
+            _placement(
+                "encoder-lifecycle",
+                "encoder-gpu-load-to-resident",
+                {
                     "gpu:rank0:load": 2,
                     "gpu:rank0:transition": 4,
                     "gpu:rank0:runtime": 4,
                     "hostpin:node0": 0,
                 },
-                estimated_latency_savings=50,
+                savings=50,
             ),
-            PlacementOption(
-                group_key="encoder-lifecycle",
-                option_key="encoder-cpu-load-to-pinned",
-                resource_delta_bytes={
+            _placement(
+                "encoder-lifecycle",
+                "encoder-cpu-load-to-pinned",
+                {
                     "gpu:rank0:load": 0,
                     "gpu:rank0:transition": 1,
                     "gpu:rank0:runtime": 1,
                     "hostpin:node0": 4,
                 },
-                estimated_latency_savings=20,
+                savings=20,
             ),
         ],
         resource_budget_bytes={
@@ -401,11 +364,11 @@ def test_lifecycle_plan_jointly_constrains_load_transition_runtime_and_hostpin()
 def test_negative_headroom_forces_the_plan_to_release_a_resource():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="z-cold-encoder",
-                option_key="cold-encoder-pageable",
-                resource_delta_bytes={"hostpin:node0": -8},
-                estimated_latency_savings=-1,
+            _placement(
+                "z-cold-encoder",
+                "cold-encoder-pageable",
+                {"hostpin:node0": -8},
+                savings=-1,
             )
         ],
         resource_budget_bytes={"hostpin:node0": -4},
@@ -427,14 +390,7 @@ def test_negative_headroom_without_a_release_is_infeasible():
 def test_unknown_resource_is_rejected():
     with pytest.raises(ValueError, match="unknown resources"):
         optimize_placement(
-            [
-                PlacementOption(
-                    group_key="dit",
-                    option_key="resident",
-                    resource_delta_bytes={"gpu:rank0:denoise": 1},
-                    estimated_latency_savings=1,
-                )
-            ],
+            [_placement("dit", "resident", {"gpu:rank0:denoise": 1}, savings=1)],
             resource_budget_bytes={"gpu:rank0:load": 1},
         )
 
@@ -442,23 +398,17 @@ def test_unknown_resource_is_rejected():
 def test_signed_deltas_trade_pinned_host_for_device_memory():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="dit",
-                option_key="dit-resident",
-                resource_delta_bytes={
-                    "gpu:rank0:runtime": 8,
-                    "hostpin:node0": -8,
-                },
-                estimated_latency_savings=20,
+            _placement(
+                "dit",
+                "dit-resident",
+                {"gpu:rank0:runtime": 8, "hostpin:node0": -8},
+                savings=20,
             ),
-            PlacementOption(
-                group_key="encoder",
-                option_key="encoder-pinned",
-                resource_delta_bytes={
-                    "gpu:rank0:runtime": 0,
-                    "hostpin:node0": 8,
-                },
-                estimated_latency_savings=10,
+            _placement(
+                "encoder",
+                "encoder-pinned",
+                {"gpu:rank0:runtime": 0, "hostpin:node0": 8},
+                savings=10,
             ),
         ],
         resource_budget_bytes={
@@ -477,17 +427,14 @@ def test_signed_deltas_trade_pinned_host_for_device_memory():
 def test_joint_plan_can_accept_a_local_regression_to_reassign_hostpin():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="cold-encoder",
-                option_key="cold-encoder-pageable",
-                resource_delta_bytes={"hostpin:node0": -10},
-                estimated_latency_savings=-1,
+            _placement(
+                "cold-encoder",
+                "cold-encoder-pageable",
+                {"hostpin:node0": -10},
+                savings=-1,
             ),
-            PlacementOption(
-                group_key="a-hot-dit",
-                option_key="hot-dit-pinned",
-                resource_delta_bytes={"hostpin:node0": 10},
-                estimated_latency_savings=100,
+            _placement(
+                "a-hot-dit", "hot-dit-pinned", {"hostpin:node0": 10}, savings=100
             ),
         ],
         resource_budget_bytes={"hostpin:node0": 0},
@@ -522,25 +469,25 @@ def test_nonbinding_resource_is_removed_without_losing_full_accounting():
 def test_nonbinding_pin_prefixes_keep_only_globally_latency_eligible_states():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="dit",
-                option_key="dit-pin-none",
-                resource_delta_bytes={"gpu": 5, "hostpin": 0},
-                estimated_latency_savings=800,
+            _placement(
+                "dit",
+                "dit-pin-none",
+                {"gpu": 5, "hostpin": 0},
+                savings=800,
                 preference_cost=(5, 0),
             ),
-            PlacementOption(
-                group_key="dit",
-                option_key="dit-pin-most",
-                resource_delta_bytes={"gpu": 5, "hostpin": 80},
-                estimated_latency_savings=950,
+            _placement(
+                "dit",
+                "dit-pin-most",
+                {"gpu": 5, "hostpin": 80},
+                savings=950,
                 preference_cost=(5, 80),
             ),
-            PlacementOption(
-                group_key="dit",
-                option_key="dit-pin-all",
-                resource_delta_bytes={"gpu": 5, "hostpin": 100},
-                estimated_latency_savings=1_000,
+            _placement(
+                "dit",
+                "dit-pin-all",
+                {"gpu": 5, "hostpin": 100},
+                savings=1000,
                 preference_cost=(5, 100),
             ),
         ],
@@ -562,14 +509,12 @@ def test_branch_and_bound_matches_exhaustive_multiresource_search():
         for group_index in range(rng.randint(1, 5)):
             for option_index in range(rng.randint(1, 4)):
                 options.append(
-                    PlacementOption(
-                        group_key=f"group-{group_index}",
-                        option_key=f"group-{group_index}:option-{option_index}",
-                        resource_delta_bytes={
-                            name: rng.randint(-5, 8) for name in resource_names
-                        },
-                        estimated_latency_savings=rng.randint(-5, 20),
-                        preference_cost=tuple(rng.randint(-10, 10) for _ in range(5)),
+                    _placement(
+                        f"group-{group_index}",
+                        f"group-{group_index}:option-{option_index}",
+                        {name: rng.randint(-5, 8) for name in resource_names},
+                        savings=rng.randint(-5, 20),
+                        preference_cost=tuple((rng.randint(-10, 10) for _ in range(5))),
                     )
                 )
         budgets = {name: rng.randint(-2, 12) for name in resource_names}
@@ -611,29 +556,29 @@ def test_branch_and_bound_matches_exhaustive_multiresource_search():
 def test_one_selection_vector_obeys_load_runtime_and_hostpin_budgets():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="text_encoder",
-                option_key="text-encoder-resident",
-                resource_delta_bytes={"gpu:load": 8, "gpu:runtime": 2},
-                estimated_latency_savings=60,
+            _placement(
+                "text_encoder",
+                "text-encoder-resident",
+                {"gpu:load": 8, "gpu:runtime": 2},
+                savings=60,
             ),
-            PlacementOption(
-                group_key="text_encoder",
-                option_key="text-encoder-pinned",
-                resource_delta_bytes={"gpu:load": 1, "hostpin": 6},
-                estimated_latency_savings=50,
+            _placement(
+                "text_encoder",
+                "text-encoder-pinned",
+                {"gpu:load": 1, "hostpin": 6},
+                savings=50,
             ),
-            PlacementOption(
-                group_key="transformer",
-                option_key="transformer-resident",
-                resource_delta_bytes={"gpu:load": 2, "gpu:runtime": 8},
-                estimated_latency_savings=100,
+            _placement(
+                "transformer",
+                "transformer-resident",
+                {"gpu:load": 2, "gpu:runtime": 8},
+                savings=100,
             ),
-            PlacementOption(
-                group_key="transformer",
-                option_key="transformer-pinned",
-                resource_delta_bytes={"gpu:runtime": 1, "hostpin": 6},
-                estimated_latency_savings=20,
+            _placement(
+                "transformer",
+                "transformer-pinned",
+                {"gpu:runtime": 1, "hostpin": 6},
+                savings=20,
             ),
         ],
         resource_budget_bytes={
@@ -658,18 +603,18 @@ def test_one_selection_vector_obeys_load_runtime_and_hostpin_budgets():
 def test_lexicographic_preference_prunes_irrelevant_later_dimension():
     plan = optimize_placement(
         [
-            PlacementOption(
-                group_key="dit",
-                option_key="partial-pin",
-                resource_delta_bytes={"gpu": 1},
-                estimated_latency_savings=90,
+            _placement(
+                "dit",
+                "partial-pin",
+                {"gpu": 1},
+                savings=90,
                 preference_cost=(0, -90, 5),
             ),
-            PlacementOption(
-                group_key="dit",
-                option_key="full-pin",
-                resource_delta_bytes={"gpu": 1},
-                estimated_latency_savings=100,
+            _placement(
+                "dit",
+                "full-pin",
+                {"gpu": 1},
+                savings=100,
                 preference_cost=(0, -100, 10),
             ),
         ],
@@ -683,18 +628,8 @@ def test_lexicographic_preference_prunes_irrelevant_later_dimension():
 
 def test_identical_resource_columns_keep_only_the_strictest_budget():
     options = [
-        PlacementOption(
-            group_key="dit",
-            option_key="dit:small",
-            resource_delta_bytes={"phase-a": 4, "phase-b": 4},
-            estimated_latency_savings=4,
-        ),
-        PlacementOption(
-            group_key="dit",
-            option_key="dit:large",
-            resource_delta_bytes={"phase-a": 8, "phase-b": 8},
-            estimated_latency_savings=8,
-        ),
+        _placement("dit", "dit:small", {"phase-a": 4, "phase-b": 4}, savings=4),
+        _placement("dit", "dit:large", {"phase-a": 8, "phase-b": 8}, savings=8),
     ]
 
     plan = optimize_placement(
@@ -714,11 +649,11 @@ def test_nonbinding_preference_sweep_matches_exhaustive_search():
         for group_index in range(rng.randint(1, 5)):
             for option_index in range(rng.randint(1, 6)):
                 options.append(
-                    PlacementOption(
-                        group_key=f"group-{group_index}",
-                        option_key=f"group-{group_index}:option-{option_index}",
-                        resource_delta_bytes={},
-                        estimated_latency_savings=rng.randint(0, 50),
+                    _placement(
+                        f"group-{group_index}",
+                        f"group-{group_index}:option-{option_index}",
+                        {},
+                        savings=rng.randint(0, 50),
                         preference_cost=(
                             rng.randint(0, 20),
                             rng.randint(0, 20),

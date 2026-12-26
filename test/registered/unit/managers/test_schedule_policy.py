@@ -107,14 +107,16 @@ class TestPolicyOrder(_ServerArgsTestCase):
             self.assertCountEqual(map(id, order), map(id, queue))
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
-        for policy in ("fcfs", "lof", "lpm"):
+        for policy in ("fcfs", "lof", "lpm", "random", "routing-key"):
             for low_first in (False, True):
                 for n in (8, 200):
                     with self.subTest(policy=policy, low_first=low_first, n=n):
                         planner = _make_planner(
                             policy, priority=True, low_first=low_first
                         )
-                        order = planner.calc_priority(_mixed_queue(n))
+                        order = planner.calc_priority(
+                            _mixed_queue(n), running_reqs=_running()
+                        )
                         priorities = [r.priority for r in order]
                         self.assertEqual(
                             priorities, sorted(priorities, reverse=not low_first)
@@ -407,6 +409,75 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
 
 
+class TestDfsWeightWithPriority(_ServerArgsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.prefix_a = list(range(100, 164))
+        self.prefix_b = list(range(200, 264))
+        self.tree_cache = RadixCache.create_simulated()
+        for prefix in (self.prefix_a, self.prefix_b):
+            self.tree_cache.insert(
+                InsertParams(key=RadixKey(token_ids=array("q", prefix)))
+            )
+
+    def make_policy(self, *, enable_priority, low_values_first=False):
+        return _make_planner(
+            "dfs-weight",
+            tree_cache=self.tree_cache,
+            priority=enable_priority,
+            low_first=low_values_first,
+        )
+
+    def make_queue(self):
+        # Prefix A holds four requests and B one, so depth-first visits A first.
+        queue = [
+            _make_req("high_b", "", self.prefix_b + [1], priority=10),
+            _make_req("low_a0", "", self.prefix_a + [2], priority=0),
+            _make_req("high_a", "", self.prefix_a + [3], priority=10),
+            _make_req("low_a1", "", self.prefix_a + [4], priority=0),
+            _make_req("low_a2", "", self.prefix_a + [5], priority=0),
+        ]
+        for i, req in enumerate(queue):
+            req.time_stats.wait_queue_entry_time = float(i)
+        return queue
+
+    def sort(self, policy):
+        return [r.rid for r in policy.calc_priority(self.make_queue())]
+
+    def test_priority_outranks_subtree_weight(self):
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=False)),
+            ["low_a0", "high_a", "low_a1", "low_a2", "high_b"],
+        )
+        # Within a priority the depth-first order holds: high_a's subtree is heavier.
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True)),
+            ["high_a", "high_b", "low_a0", "low_a1", "low_a2"],
+        )
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True, low_values_first=True)),
+            ["low_a0", "low_a1", "low_a2", "high_a", "high_b"],
+        )
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        policy = self.make_policy(enable_priority=True)
+        queue = self.make_queue()
+        for req in queue:
+            req.prefix_len = 0
+        last_nodes = [req.last_node for req in queue]
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority(queue)
+
+        self.assertEqual(
+            [r.rid for r in order], ["high_b", "high_a", "low_a0", "low_a1", "low_a2"]
+        )
+        self.assertEqual([r.prefix_len for r in queue], [0] * len(queue))
+        self.assertEqual([r.last_node for r in queue], last_nodes)
+
+
 class TestShortestPrefillFirstWithPriority(CustomTestCase):
     def setUp(self):
         # calc_priority and the chunk reservation read the server config.
@@ -602,6 +673,22 @@ class TestLpmWithPriority(_ServerArgsTestCase):
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_host_hits_do_not_deprioritize_cold_requests(self):
+        """A host-only hit must not take the cold group's first slot."""
+        planner = _make_planner("lpm")
+        cache = planner.tree_cache
+        match = cache.match_prefix
+        hits = {"host": 64, "cold": 0, "boundary": 32}
+        queue = [
+            _make_req(rid, "", list(range(32)) + [i] * 40) for i, rid in enumerate(hits)
+        ]
+
+        def host_match(params):
+            return match(params)._replace(host_hit_length=hits[params.req.rid])
+
+        with patch.object(cache, "match_prefix", side_effect=host_match):
+            self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
+
     def test_differential_equivalence_against_simulated_radix_cache(self):
         rng = random.Random(2026)
         t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD

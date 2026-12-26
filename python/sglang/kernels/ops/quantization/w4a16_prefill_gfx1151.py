@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 GROUP = tl.constexpr(128)
 
@@ -123,7 +123,7 @@ def covered(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> bool:
     return (
         x.dim() == 2
         and x.shape[0] >= MIN_ROWS
-        and use_gfx115_kernels()
+        and is_gfx115_supported()
         # the weight operand is built as bf16
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
