@@ -1038,6 +1038,7 @@ def _static_state_entries(
         MiniMaxSparseKVPool,
     )
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
     entries: List[Tuple[Any, Region, Any]] = []
     types: List[Any] = []
@@ -1073,6 +1074,22 @@ def _static_state_entries(
                 view,
             )
         )
+
+    def add_window_dsa(full, draft):
+        # Unlike the window KV, the index is keyed by full-attention pages.
+        pools = [full]
+        if isinstance(draft, DSATokenToKVPool) and draft is not full:
+            pools.append(draft)
+
+        def register(kind, infos):
+            # Target entries always precede draft entries in a component.
+            ptrs, lens, items = zip(*infos, strict=True)
+            if any(ptrs):
+                add(kind, sum(ptrs, []), sum(lens, []), sum(items, []))
+
+        register(StateType.DSA, [p.get_state_buf_infos() for p in pools])
+        register(StateType.DSA_TAIL, [p.get_compress_tail_buf_infos() for p in pools])
+        register(StateType.REQUEST_ROW, [p.get_request_row_buf_infos() for p in pools])
 
     if registers_plain_block_scales(token_to_kv_pool):
         # Block scales travel with the quantized payload they describe
@@ -1139,6 +1156,24 @@ def _static_state_entries(
                 # with window state keeps a window pool of its own.
                 view=lambda: token_to_kv_pool.swa_kv_pool,
             )
+            if isinstance(token_to_kv_pool, SWAKVPool) and token_to_kv_pool.is_mla():
+                draft = draft_token_to_kv_pool
+                if isinstance(draft, SWAKVPool) and draft.is_mla():
+                    # The draft shares page indices, but owns its window tensors.
+                    window = draft.get_state_buf_infos()
+                    if (
+                        window[0]
+                        and draft.swa_kv_pool is not token_to_kv_pool.swa_kv_pool
+                    ):
+                        add(
+                            StateType.SWA,
+                            *window,
+                            view=lambda: draft_token_to_kv_pool.swa_kv_pool,
+                        )
+                    draft = draft.full_kv_pool
+                full = token_to_kv_pool.full_kv_pool
+                if isinstance(full, DSATokenToKVPool):
+                    add_window_dsa(full, draft)
             # MXFP8 KV: each sub-pool's block scales ride as their own component
             # so they inherit the index payload of the KV they describe.
             # Only a pool with a window sub-pool owns a full sub-pool here;

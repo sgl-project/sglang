@@ -7,9 +7,17 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
-from sglang.srt.disaggregation.utils import setup_state_kv_args
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+from sglang.srt.disaggregation.utils import (
+    get_dsa_tail_state_indices,
+    setup_state_kv_args,
+)
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -25,6 +33,7 @@ def _dsa_pool(tag, layers):
     pool.dsa_kv_cache_store_fp8 = False
     pool.kv_lora_rank, pool.qk_rope_head_dim = 512, 64
     pool.layer_num = layers
+    pool.get_request_row_buf_infos = lambda: ([], [], [])
     pool.index_kpool = 4
     pool.kpool_use_compress = True
     pool.index = [f"{tag}I{i}" for i in range(layers)]
@@ -40,6 +49,21 @@ def _dsa_pool(tag, layers):
         list(pool.tails),
         [640] * len(pool.tails),
         [64] * len(pool.tails),
+    )
+    return pool
+
+
+def _window_pool(full, tag, windows):
+    pool = object.__new__(SWAKVPool)
+    pool.full_kv_pool = full
+    pool.swa_kv_pool = object.__new__(MLATokenToKVPool)
+    pool.layer_num = full.layer_num + windows
+    pool.layers_mapping = {i: (i, False) for i in range(full.layer_num)}
+    pool.layers_mapping.update({full.layer_num + i: (i, True) for i in range(windows)})
+    pool.swa_kv_pool.get_contiguous_buf_infos = lambda: (
+        [f"{tag}W{i}" for i in range(windows)],
+        [1024] * windows,
+        [128] * windows,
     )
     return pool
 
@@ -79,6 +103,45 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             kv_args, storage, draft_token_to_kv_pool=draft, total_kv_layers=NUM_LAYERS
         )
         return kv_args
+
+    def test_window_preserves_full_index_and_scale_geometry(self):
+        """Even-sized lists need a DSA entry alongside the window."""
+        full = _dsa_pool("t", 4)
+        full.index_kpool = 1
+        full.kpool_use_compress = False
+        full.index_head_dim = 128
+        full.index_bytes_per_token = 132
+        full.tails = []
+        full.get_request_row_buf_infos = lambda: (["raw"], [256], [16])
+        self.target = _window_pool(full, "t", 6)
+        args = self._run(None)
+        self.assertEqual(
+            args.state_types, [StateType.SWA, StateType.DSA, StateType.REQUEST_ROW]
+        )
+        self.assertEqual(args.state_data_ptrs[2], ["raw"])
+        self.assertEqual(args.state_data_ptrs[1], full.index)
+        self.assertEqual(args.dsa_index_k_token_bytes, (128, 4))
+        self.assertEqual(args.dsa_kv_format, "raw_fp8:512:64")
+
+    def test_window_draft_and_compressed_index(self):
+        """The draft window and index must both reach the decode peer."""
+        full = _dsa_pool("t", 3)
+        self.target = _window_pool(full, "t", 5)
+        for count in (0, 1):
+            with self.subTest(draft_full=count):
+                draft_full = _dsa_pool("d", count)
+                args = self._run(_window_pool(draft_full, "d", 1))
+                self.assertEqual(
+                    args.state_types,
+                    [StateType.SWA, StateType.SWA, StateType.DSA, StateType.DSA_TAIL],
+                )
+                self.assertEqual(args.state_data_ptrs[1], ["dW0"])
+                self.assertEqual(args.state_data_ptrs[2], full.index + draft_full.index)
+                self.assertEqual(args.state_data_ptrs[3], full.tails + draft_full.tails)
+                self.assertEqual(
+                    get_dsa_tail_state_indices(self.target, 2, 7),
+                    get_dsa_tail_state_indices(full, 2, 7),
+                )
 
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
