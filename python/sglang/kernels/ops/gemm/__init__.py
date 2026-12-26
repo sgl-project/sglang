@@ -599,6 +599,12 @@ for _fn in ("hc_fused_mix", "hc_apply_inject"):
         f"gemm.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module="hc_fused_flydsl"
     )
 del _fn
+register_op(
+    "gemm.fp8_block32_sm90",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    target="sglang.kernels.ops.gemm.fp8_block32_sm90:fp8_block32_gemm",
+)
 for _op, _backend, _caps in (
     ("gemm.w8a8_block_fp8_matmul_triton", KernelBackend.TRITON, spec.CUDA_OR_HIP),
     (
