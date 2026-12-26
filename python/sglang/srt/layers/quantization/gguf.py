@@ -73,6 +73,57 @@ elif _is_musa:
 elif _is_npu:
     from gguf import dequantize as gguf_dequantize
 
+
+def _register_gguf_fake_ops() -> None:
+    """Register FakeTensor/Meta kernels for sgl_kernel GGUF ops when missing so torch.compile traces them."""
+    if not (_is_cuda or _is_musa):
+        return
+    sgl_ns = getattr(torch.ops, "sgl_kernel", None)
+    if sgl_ns is None:
+        return
+
+    def _missing_meta(op_name: str) -> bool:
+        op = getattr(sgl_ns, op_name, None)
+        if op is None:
+            return False
+        pkt = getattr(op, "default", op)
+        return not torch._C._dispatch_has_kernel_for_dispatch_key(pkt.name(), "Meta")
+
+    def _fake_ggml_dequantize(W, type, m, n, dtype=None):
+        return W.new_empty((m, n), dtype=torch.float16 if dtype is None else dtype)
+
+    def _fake_ggml_mul_mat(W, X, type, row):
+        return X.new_empty((X.shape[0], row))
+
+    def _fake_ggml_moe_a8(
+        X,
+        W,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        type,
+        row,
+        top_k,
+        tokens,
+    ):
+        return X.new_empty((tokens * top_k, row))
+
+    def _fake_ggml_moe_a8_vec(X, W, topk_ids, top_k, type, row, tokens):
+        return X.new_empty((tokens * top_k, row))
+
+    for op_name, fake_fn in (
+        ("ggml_dequantize", _fake_ggml_dequantize),
+        ("ggml_mul_mat_a8", _fake_ggml_mul_mat),
+        ("ggml_mul_mat_vec_a8", _fake_ggml_mul_mat),
+        ("ggml_moe_a8", _fake_ggml_moe_a8),
+        ("ggml_moe_a8_vec", _fake_ggml_moe_a8_vec),
+    ):
+        if _missing_meta(op_name):
+            torch.library.register_fake(f"sgl_kernel::{op_name}")(fake_fn)
+
+
+_register_gguf_fake_ops()
+
 logger = logging.getLogger(__name__)
 
 
