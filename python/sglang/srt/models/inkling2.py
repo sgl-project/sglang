@@ -9,6 +9,10 @@ from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
+from sglang.kernels.ops.layernorm.inkling2_loop_large import (
+    can_use_loop_large_sm120,
+    loop_large_ctrl_rmsnorm,
+)
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -189,6 +193,33 @@ class Inkling2DecoderLayer(nn.Module):
             return None, None
         norm_eps = self.attn_norm.eps if self.is_local else self.q_input_norm.eps
         attn_q = self._scaled_attn_res_query(state, "attn")
+        if messages is not None and self.controller_weights is not None:
+            loop_layer = self.layer_id - self.config.loop_core_layers.start
+            attn_weights = tuple(w[:3] for w in self.controller_weights)
+            attn_cross_q = messages.scaled_queries[loop_layer, :3]
+            if can_use_loop_large_sm120(
+                state.blocks,
+                state.partial,
+                messages.blocks,
+                attn_q,
+                attn_cross_q,
+                attn_weights,
+                norm_w,
+                self.config.loop_config["gate_rank"],
+                normalize_values=state.attn_res.normalize_values,
+            ):
+                out = loop_large_ctrl_rmsnorm(
+                    state.blocks,
+                    state.partial,
+                    None,
+                    attn_q,
+                    messages.blocks,
+                    attn_cross_q,
+                    attn_weights,
+                    norm_w,
+                    norm_eps=norm_eps,
+                )
+                return AttentionSources(*out.unbind(0)), None
         if messages is not None:
             if not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
                 state.blocks,
@@ -235,7 +266,7 @@ class Inkling2DecoderLayer(nn.Module):
             return out[0], None
         return AttentionSources(*out.unbind(0)), None
 
-    def _mlp_input_sm120(self, state, attention, messages, mlp_msg):
+    def _mlp_input_sm120(self, state, attention, messages, mlp_msg, rows=None):
         if not get_platform().is_sm120 or self.mlp_norm.pre_weight is not None:
             return None
         is_boundary = state.attn_res.is_block_boundary(self.layer_id)
@@ -243,11 +274,46 @@ class Inkling2DecoderLayer(nn.Module):
         mlp_partial = attention if is_boundary else state.partial
         mlp_addend = None if is_boundary else attention
         mlp_q = self._scaled_attn_res_query(state, "mlp")
+        prev_blocks = None if messages is None else messages.blocks
+        if rows is not None:
+            window = slice(rows[0], rows[0] + rows[1])
+            mlp_blocks = [b[window] for b in mlp_blocks]
+            mlp_partial = mlp_partial[window]
+            mlp_addend = None if mlp_addend is None else mlp_addend[window]
+            if prev_blocks is not None:
+                prev_blocks = [b[window] for b in prev_blocks]
+        if messages is not None and self.controller_weights is not None:
+            loop_layer = self.layer_id - self.config.loop_core_layers.start
+            mlp_weights = tuple(w[3:4] for w in self.controller_weights)
+            mlp_cross_q = messages.scaled_queries[loop_layer, 3:4]
+            if can_use_loop_large_sm120(
+                mlp_blocks,
+                mlp_partial,
+                prev_blocks,
+                mlp_q,
+                mlp_cross_q,
+                mlp_weights,
+                self.mlp_norm.weight,
+                self.config.loop_config["gate_rank"],
+                normalize_values=state.attn_res.normalize_values,
+                addend=mlp_addend,
+            ):
+                return loop_large_ctrl_rmsnorm(
+                    mlp_blocks,
+                    mlp_partial,
+                    mlp_addend,
+                    mlp_q,
+                    prev_blocks,
+                    mlp_cross_q,
+                    mlp_weights,
+                    self.mlp_norm.weight,
+                    norm_eps=self.mlp_norm.eps,
+                )[0]
         if messages is not None:
             if mlp_msg is None or not norm_ctrl_sm120.can_use_loop_ctrl_sm120(
                 mlp_blocks,
                 mlp_partial,
-                messages.blocks,
+                prev_blocks,
                 self.controller_weights,
                 self.mlp_norm.weight,
                 self.config.loop_config["gate_rank"],
@@ -255,12 +321,13 @@ class Inkling2DecoderLayer(nn.Module):
                 addend=mlp_addend,
             ):
                 return None
+            mlp_msg_rows = mlp_msg if rows is None else mlp_msg[window]
             return norm_ctrl_sm120.loop_pre_mlp_rmsnorm(
                 mlp_blocks,
                 mlp_partial,
                 mlp_addend,
                 mlp_q,
-                mlp_msg,
+                mlp_msg_rows,
                 self.controller_weights,
                 self.mlp_norm.weight,
                 norm_eps=self.mlp_norm.eps,
@@ -320,8 +387,8 @@ class Inkling2DecoderLayer(nn.Module):
         )
         if fused_norms:
             mlp_input = inkling2_hip.mlp_input(self, state, attention)
-        elif rows is None:
-            mlp_input = self._mlp_input_sm120(state, attention, messages, mlp_msg)
+        elif rows is None or get_platform().is_sm120:
+            mlp_input = self._mlp_input_sm120(state, attention, messages, mlp_msg, rows)
         else:
             mlp_input = None
         if mlp_input is None:

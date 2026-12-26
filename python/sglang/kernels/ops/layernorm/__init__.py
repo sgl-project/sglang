@@ -131,6 +131,13 @@ for _fn in (
 del _fn
 
 register_op(
+    "layernorm.inkling2_loop_large_ctrl_rmsnorm_sm120",
+    KernelBackend.JIT,
+    spec.CUDA_SM12X,
+    target="sglang.kernels.ops.layernorm.inkling2_loop_large:loop_large_ctrl_rmsnorm",
+)
+
+register_op(
     "layernorm.ergo_moe_out_norm_residual_norm",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
