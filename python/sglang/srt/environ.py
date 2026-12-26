@@ -2200,6 +2200,9 @@ class Envs:
     # Mamba state and cache
     # ===================================================================
     SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
+    # Inkling-2 on gfx950: commit verify conv windows in one launch of 16-byte copies.
+    # Other layouts and devices keep the multi-type scatter.
+    SGLANG_OPT_USE_INKLING2_ROWWISE_CONV_SCATTER = EnvBool(False)
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
     # Opt-in: on the unified radix tree, leave the matched-prefix mamba evictable
     # during decode (it is already COW'd to the request's own slot) and shrink the
