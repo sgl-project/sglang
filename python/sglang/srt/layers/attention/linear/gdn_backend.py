@@ -123,7 +123,6 @@ class GDNMISBatchTensors(msgspec.Struct, frozen=True):
 
     query_cache_indices: torch.Tensor
     item_ssm_indices: torch.Tensor
-    item_conv_indices: torch.Tensor
     query_has_initial_states: torch.Tensor
     item_has_initial_states: torch.Tensor
     empty_query_reset_indices: Optional[torch.Tensor] = None
@@ -164,9 +163,6 @@ def _build_gdn_mis_batch_tensors(
     return GDNMISBatchTensors(
         query_cache_indices=cache_indices[query_requests],
         item_ssm_indices=cache_indices[item_requests],
-        item_conv_indices=torch.arange(
-            item_requests.numel(), dtype=cache_indices.dtype, device=device
-        ),
         query_has_initial_states=torch.zeros(
             query_requests.numel(), dtype=torch.bool, device=device
         ),
@@ -2128,6 +2124,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             device=device,
             max_capture_tokens=max_capture_tokens,
         )
+
+    def release_mis_subgraphs(self) -> None:
+        if self._mis_subgraph_cache is not None:
+            self._mis_subgraph_cache.clear()
 
     def _forward_extend_mis(
         self,

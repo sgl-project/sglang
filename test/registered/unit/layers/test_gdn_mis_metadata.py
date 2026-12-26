@@ -45,7 +45,6 @@ class TestGDNMISMetadata(CustomTestCase):
                 ):
                     self.assertEqual(tensors.query_cache_indices.tolist(), query)
                     self.assertEqual(tensors.item_ssm_indices.tolist(), items)
-                    self.assertEqual(tensors.item_conv_indices.tolist(), list(range(4)))
                     self.assertEqual(tensors.query_has_initial_states.tolist(), [False])
                     self.assertEqual(
                         tensors.item_has_initial_states.tolist(), [True] * 4
@@ -408,6 +407,94 @@ class TestGDNMISMetadata(CustomTestCase):
                     self.assertAlmostEqual(runner.graph_time_usage["prefill"], 0.11)
                 else:
                     linear_backend.precapture_mis_subgraphs.assert_not_called()
+
+    def test_mis_subgraph_replay_zeroes_padding_tail_and_teardown(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from sglang.srt.layers.attention.linear.gdn_mis_subgraph import (
+            GDNMISSubgraphCache,
+            _PreparedSingleTile,
+        )
+
+        # Smallest bucket clears 512 + 1024 + 64 + 4 = 1604 rows; outer PCG can pad
+        # t_len to 1664. Simulate a prior larger batch leaving nonzero data in rows
+        # 1604..1663 and verify replay zeroes the padding tail instead of copying it.
+        bucket = (512, 4, 1024, 64)
+        zero_len = sum(bucket)
+        t_len = 1664
+        with patch("torch.cuda.graph_pool_handle", return_value=object()):
+            cache = GDNMISSubgraphCache(
+                buckets=(bucket,), max_staging_tokens=2048, max_graphs=8
+            )
+        cache.static_mixed_qkv = torch.zeros((2048, 8), dtype=torch.bfloat16)
+        cache.static_a = torch.zeros((2048, 2), dtype=torch.bfloat16)
+        cache.static_b = torch.zeros((2048, 2), dtype=torch.bfloat16)
+        cache.static_output = torch.full((1, 2048, 2, 4), 99.0, dtype=torch.bfloat16)
+        cache.is_precaptured = True
+
+        tbl = SimpleNamespace(
+            bucket=bucket,
+            q_tok_cap=512,
+            q_seq_cap=4,
+            item_tok_cap=1024,
+            item_seq_cap=64,
+        )
+        cache.tables[bucket] = tbl
+        cache.active_plan = _PreparedSingleTile(tbl=tbl, active_min_tokens=100)
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            conv_weights=torch.zeros((8, 4)),
+            bias=None,
+            A_log=torch.zeros((2,)),
+            dt_bias=torch.zeros((2,)),
+        )
+        conv_states = torch.zeros((2, 8, 3))
+        ssm_states = torch.zeros((2, 2, 4, 4))
+        key = cache._make_graph_key(
+            layer_id=0,
+            bucket=bucket,
+            conv_states=conv_states,
+            ssm_states=ssm_states,
+            conv_weights=layer.conv_weights,
+            bias=None,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+        )
+
+        def _fake_replay():
+            cache.static_output[:, :zero_len].fill_(1.0)
+
+        dummy_graph = MagicMock()
+        dummy_graph.replay.side_effect = _fake_replay
+        cache.graphs[key] = dummy_graph
+
+        output = torch.full((1, t_len, 2, 4), -5.0, dtype=torch.bfloat16)
+        self.assertTrue(
+            cache.replay_batch(
+                layer=layer,
+                mixed_qkv=torch.zeros((t_len, 8), dtype=torch.bfloat16),
+                a=torch.zeros((t_len, 2), dtype=torch.bfloat16),
+                b=torch.zeros((t_len, 2), dtype=torch.bfloat16),
+                output=output,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+            )
+        )
+        torch.testing.assert_close(
+            output[:, :zero_len], torch.ones((1, zero_len, 2, 4), dtype=torch.bfloat16)
+        )
+        torch.testing.assert_close(
+            output[:, zero_len:],
+            torch.zeros((1, t_len - zero_len, 2, 4), dtype=torch.bfloat16),
+        )
+
+        # Verify teardown clears graphs, tables, and static staging buffers.
+        cache.clear()
+        self.assertFalse(cache.is_precaptured)
+        self.assertEqual(len(cache.graphs), 0)
+        self.assertEqual(len(cache.tables), 0)
+        self.assertIsNone(cache.static_output)
 
 if __name__ == "__main__":
     unittest.main()

@@ -650,5 +650,12 @@ class GDNMISSubgraphCache:
         self.static_a[:t_len].copy_(a)
         self.static_b[:t_len].copy_(b)
         g.replay()
-        output.copy_(self.static_output[:, :t_len])
+        zero_len = tbl.q_tok_cap + tbl.item_tok_cap + tbl.item_seq_cap + tbl.q_seq_cap
+        copy_len = min(t_len, zero_len)
+        output[:, :copy_len].copy_(self.static_output[:, :copy_len])
+        if t_len > copy_len:
+            output[:, copy_len:].zero_()
         return True
+
+    def clear(self) -> None:
+        self._clear_capture_state()
