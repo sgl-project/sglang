@@ -315,6 +315,400 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                     self._send(mgr, **send_args)
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
+    def _make_tp_manager(
+        self,
+        *,
+        prefill_tp: int,
+        src_rank: int,
+        src_ptrs: list[int],
+        src_item_len: int,
+        dst_ptrs: list[int],
+        floor_src_ptr: int,
+        floor_dst_ptr: int,
+        head_num: int,
+        whole_heads: bool = False,
+        is_mla: bool = False,
+    ):
+        mgr = self._manager(paged=True)
+        mgr.agent = StagingFakeAgent()
+        mgr.is_mla_backend = is_mla
+        mgr.is_hybrid_mla_backend = not is_mla
+        mgr.attn_tp_size = prefill_tp
+        mgr.attn_tp_rank = src_rank
+        mgr.kv_args = SimpleNamespace(
+            engine_rank=src_rank,
+            gpu_id=0,
+            prefill_start_layer=0,
+            kv_data_ptrs=[],
+            draft_kv_ring_paged=True,
+            draft_kv_ring_head_num=head_num,
+            draft_kv_ring_whole_heads=whole_heads,
+            state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+            state_sub_pools=[None, None],
+            state_data_ptrs=[src_ptrs, [floor_src_ptr]],
+            state_item_lens=[[src_item_len] * len(src_ptrs), [4]],
+            state_layer_ids=[[], []],
+        )
+        attach_nixl_transport(
+            mgr,
+            mgr.agent,
+            state=mgr.kv_args.state_data_ptrs,
+            peers=("decode",),
+            peer_state=[dst_ptrs, [floor_dst_ptr]],
+            peer_gpu_id=1,
+        )
+        return mgr
+
+    @staticmethod
+    def _apply_recorded_copies(agent: StagingFakeAgent, memory: np.ndarray) -> int:
+        # get_xfer_descs_calls alternates (src_descs, dst_descs) per transfer_copies call.
+        n_calls = len(agent.get_xfer_descs_calls) // 2
+        for k in range(n_calls):
+            src_descs = agent.get_xfer_descs_calls[2 * k][0]
+            dst_descs = agent.get_xfer_descs_calls[2 * k + 1][0]
+            for (s_addr, s_len, _), (d_addr, d_len, _) in zip(
+                src_descs, dst_descs, strict=True
+            ):
+                assert s_len == d_len
+                memory[int(d_addr) : int(d_addr + d_len)] = memory[
+                    int(s_addr) : int(s_addr + s_len)
+                ]
+        return n_calls
+
+    def _run_heterogeneous_ring_merge(
+        self,
+        *,
+        prefill_tp: int,
+        decode_tp: int,
+        total_heads: int,
+        num_layers: int,
+        num_rows: int,
+        head_bytes: int,
+        src_rows: list[int],
+        dst_rows: list[int],
+        rank_order: list[int] | None = None,
+        is_mla: bool = False,
+        seed: int = 0,
+    ):
+        rng = np.random.default_rng(seed)
+        num_entries = 2 * num_layers
+        src_heads = total_heads // prefill_tp
+        dst_heads = total_heads // decode_tp
+        src_item_len = src_heads * head_bytes
+        dst_item_len = dst_heads * head_bytes
+
+        src_shape = (prefill_tp, num_entries, num_rows, src_heads, head_bytes)
+        dst_shape = (decode_tp, num_entries, num_rows, dst_heads, head_bytes)
+        floor_slots = 8
+        src_bytes = int(np.prod(src_shape))
+        dst_bytes = int(np.prod(dst_shape))
+        floor_src_bytes = prefill_tp * floor_slots * 4
+        floor_dst_bytes = decode_tp * floor_slots * 4
+
+        memory = rng.integers(
+            0,
+            256,
+            src_bytes + dst_bytes + floor_src_bytes + floor_dst_bytes,
+            dtype=np.uint8,
+        )
+        src_pools = memory[:src_bytes].reshape(src_shape)
+        dst_pools = memory[src_bytes : src_bytes + dst_bytes].reshape(dst_shape)
+        floor_src_base = src_bytes + dst_bytes
+        floor_dst_base = floor_src_base + floor_src_bytes
+        floor_src = (
+            memory[floor_src_base:floor_dst_base]
+            .view(np.int32)
+            .reshape(prefill_tp, floor_slots)
+        )
+        floor_dst = (
+            memory[floor_dst_base:].view(np.int32).reshape(decode_tp, floor_slots)
+        )
+
+        # Ground-truth KV window and window floor for this request.
+        window = rng.integers(
+            0,
+            256,
+            (num_entries, len(src_rows), total_heads, head_bytes),
+            dtype=np.uint8,
+        )
+        expected_dst = dst_pools.copy()
+        expected_floor = floor_dst.copy()
+        req_src_slot, req_dst_slot, floor_val = 2, 5, 12345 + seed
+
+        for r in range(prefill_tp):
+            h0, h1 = r * src_heads, (r + 1) * src_heads
+            src_pools[r][:, src_rows] = window[:, :, h0:h1, :]
+            floor_src[r, req_src_slot] = floor_val
+        for dr in range(decode_tp):
+            h0, h1 = dr * dst_heads, (dr + 1) * dst_heads
+            expected_dst[dr][:, dst_rows] = window[:, :, h0:h1, :]
+            expected_floor[dr, req_dst_slot] = floor_val
+
+        floor_writes_per_dst = [0] * decode_tp
+        for dr in range(decode_tp):
+            dst_ptrs = [
+                src_bytes + (dr * num_entries + e) * num_rows * dst_item_len
+                for e in range(num_entries)
+            ]
+            f_dst_ptr = floor_dst_base + dr * floor_slots * 4
+            if prefill_tp >= decode_tp:
+                group = prefill_tp // decode_tp
+                src_ranks = list(range(dr * group, (dr + 1) * group))
+            else:
+                src_ranks = [dr // (decode_tp // prefill_tp)]
+            if rank_order is not None:
+                src_ranks = [r for r in rank_order if r in src_ranks]
+            for sr in src_ranks:
+                src_ptrs = [
+                    (sr * num_entries + e) * num_rows * src_item_len
+                    for e in range(num_entries)
+                ]
+                f_src_ptr = floor_src_base + sr * floor_slots * 4
+                mgr = self._make_tp_manager(
+                    prefill_tp=prefill_tp,
+                    src_rank=sr,
+                    src_ptrs=src_ptrs,
+                    src_item_len=src_item_len,
+                    dst_ptrs=dst_ptrs,
+                    floor_src_ptr=f_src_ptr,
+                    floor_dst_ptr=f_dst_ptr,
+                    head_num=src_heads,
+                    is_mla=is_mla,
+                )
+                with get_context().override_server_args():
+                    list(
+                        mgr.maybe_send_extra(
+                            peer_name="decode",
+                            prefill_state_indices=[src_rows, [req_src_slot]],
+                            dst_state_data_ptrs=[dst_ptrs, [f_dst_ptr]],
+                            dst_state_indices=[dst_rows, [req_dst_slot]],
+                            decode_tp_size=decode_tp,
+                            decode_tp_rank=dr,
+                            dst_state_item_lens=[[dst_item_len] * num_entries, [4]],
+                        )
+                    )
+                n_calls = self._apply_recorded_copies(mgr.agent, memory)
+                # 1 transfer call for DRAFT_RING, plus 1 for REQUEST_ROW on the sole writer.
+                if n_calls == 2:
+                    floor_writes_per_dst[dr] += 1
+                else:
+                    self.assertEqual(n_calls, 1)
+
+        np.testing.assert_array_equal(dst_pools, expected_dst)
+        np.testing.assert_array_equal(floor_dst, expected_floor)
+        self.assertEqual(floor_writes_per_dst, [1] * decode_tp)
+
+    def test_tp4_to_tp1_merges_wrapped_ring_heads_and_writes_floor_once(self):
+        """GLM-5.3-Flash DFlash2: 4x2 source heads merge into 8 target heads across wrapped rows."""
+        for order in ([0, 1, 2, 3], [3, 1, 0, 2]):
+            with self.subTest(order=order):
+                self._run_heterogeneous_ring_merge(
+                    prefill_tp=4,
+                    decode_tp=1,
+                    total_heads=8,
+                    num_layers=5,
+                    num_rows=16,
+                    head_bytes=16,
+                    src_rows=[13, 14, 15, 1, 2],
+                    dst_rows=[4, 5, 6, 7, 8],
+                    rank_order=order,
+                    is_mla=True,
+                    seed=7,
+                )
+
+    def test_tp4_to_tp2_and_tp1_to_tp4_and_slot_reuse(self):
+        for prefill_tp, decode_tp in ((4, 2), (2, 1), (1, 4)):
+            with self.subTest(prefill_tp=prefill_tp, decode_tp=decode_tp):
+                self._run_heterogeneous_ring_merge(
+                    prefill_tp=prefill_tp,
+                    decode_tp=decode_tp,
+                    total_heads=8,
+                    num_layers=2,
+                    num_rows=12,
+                    head_bytes=8,
+                    src_rows=[9, 10, 1, 2],
+                    dst_rows=[3, 4, 5, 6],
+                    seed=prefill_tp * 10 + decode_tp,
+                )
+
+        # Slot reuse: second request overwrites same physical ring rows & floor cleanly.
+        self._run_heterogeneous_ring_merge(
+            prefill_tp=4,
+            decode_tp=1,
+            total_heads=8,
+            num_layers=2,
+            num_rows=16,
+            head_bytes=8,
+            src_rows=[5, 6, 1, 2],
+            dst_rows=[9, 10, 11, 12],
+            seed=101,
+        )
+        self._run_heterogeneous_ring_merge(
+            prefill_tp=4,
+            decode_tp=1,
+            total_heads=8,
+            num_layers=2,
+            num_rows=16,
+            head_bytes=8,
+            src_rows=[5, 6, 1, 2],
+            dst_rows=[9, 10, 11, 12],
+            seed=202,
+        )
+
+    def test_replicated_whole_heads_across_tp_writes_once(self):
+        # Single-KV-head draft replicated on every prefill rank sends whole rows once.
+        writes = 0
+        for sr in range(4):
+            mgr = self._make_tp_manager(
+                prefill_tp=4,
+                src_rank=sr,
+                src_ptrs=[0x10000, 0x20000],
+                src_item_len=16,
+                dst_ptrs=[0x40000, 0x50000],
+                floor_src_ptr=0x30000,
+                floor_dst_ptr=0x60000,
+                head_num=1,
+                whole_heads=True,
+            )
+            with get_context().override_server_args():
+                list(
+                    mgr.maybe_send_extra(
+                        peer_name="decode",
+                        prefill_state_indices=[[5, 6], [1]],
+                        dst_state_data_ptrs=[[0x40000, 0x50000], [0x60000]],
+                        dst_state_indices=[[9, 10], [2]],
+                        decode_tp_size=1,
+                        decode_tp_rank=0,
+                        dst_state_item_lens=[[16, 16], [4]],
+                    )
+                )
+            if mgr.agent.get_xfer_descs_calls:
+                writes += 1
+        self.assertEqual(writes, 1)
+
+    def test_heterogeneous_draft_ring_rejects_illegal_layouts_without_posting(self):
+        for overrides, pattern in (
+            ({"dst_lens": [[16, 16], [4]]}, "buffer layout mismatch"),
+            ({"dst_lens": [[64, 48], [4]]}, "buffer layout mismatch"),
+            ({"decode_tp": 3, "dst_lens": [[32, 32], [4]]}, "incompatible TP sizes"),
+            ({"dst_rows": [9]}, "State index length mismatch"),
+        ):
+            with self.subTest(overrides=overrides):
+                mgr = self._make_tp_manager(
+                    prefill_tp=4,
+                    src_rank=0,
+                    src_ptrs=[0x10000, 0x20000],
+                    src_item_len=16,
+                    dst_ptrs=[0x40000, 0x50000],
+                    floor_src_ptr=0x30000,
+                    floor_dst_ptr=0x60000,
+                    head_num=2,
+                )
+                decode_tp = overrides.get("decode_tp", 1)
+                dst_rows = overrides.get("dst_rows", [9, 10])
+                dst_lens = overrides.get("dst_lens", [[64, 64], [4]])
+                with (
+                    get_context().override_server_args(),
+                    self.assertRaisesRegex(RuntimeError, pattern),
+                ):
+                    list(
+                        mgr.maybe_send_extra(
+                            peer_name="decode",
+                            prefill_state_indices=[[5, 6], [1]],
+                            dst_state_data_ptrs=[[0x40000, 0x50000], [0x60000]],
+                            dst_state_indices=[dst_rows, [2]],
+                            decode_tp_size=decode_tp,
+                            decode_tp_rank=0,
+                            dst_state_item_lens=dst_lens,
+                        )
+                    )
+                self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+    def test_mla_with_sharded_draft_ring_waits_for_all_shards_and_handles_cancel(self):
+        from sglang.srt.disaggregation.common.conn import (
+            CommonKVManager,
+            PrefillServerInfo,
+        )
+
+        mgr = self._manager(paged=True)
+        mgr.is_mla_backend = True
+        mgr.is_hybrid_mla_backend = False
+        mgr.attn_tp_size = 1
+        mgr.attn_tp_rank = 0
+        mgr.pp_rank = 0
+        mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.kv_args = SimpleNamespace(
+            engine_rank=0,
+            draft_kv_ring_paged=True,
+            draft_kv_ring_head_num=8,
+            draft_kv_ring_whole_heads=False,
+            state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+        )
+        info = PrefillServerInfo(
+            attn_tp_size=4,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=64,
+            kv_cache_dtype="bfloat16",
+            follow_bootstrap_room=False,
+        )
+        mgr._resolve_rank_mapping(info)
+        self.assertEqual(info.required_prefill_response_num, 4)
+        self.assertEqual(info.target_tp_ranks, [0, 1, 2, 3])
+
+        # Verify decode does not mark Success until all 4 shards arrive (out-of-order)
+        # and ignores late shards after request cancellation.
+        mgr.request_status = {42: KVPoll.WaitingForInput, 43: KVPoll.WaitingForInput}
+        mgr.prefill_response_tracker = {42: set(), 43: set()}
+        mgr.required_prefill_response_num_table = {42: 4, 43: 4}
+        mgr.failure_records = {}
+        mgr._closed_rooms = None
+        mgr.enable_staging = False
+        mgr._staging_handler = None
+
+        for rank in (3, 1, 0):
+            CommonKVManager.apply_prefill_status(
+                mgr, bootstrap_room=42, status=KVPoll.Success, prefill_rank=rank
+            )
+            self.assertEqual(mgr.request_status[42], KVPoll.WaitingForInput)
+        CommonKVManager.apply_prefill_status(
+            mgr, bootstrap_room=42, status=KVPoll.Success, prefill_rank=2
+        )
+        self.assertEqual(mgr.request_status[42], KVPoll.Success)
+
+        # Cancelled room: partial shard arrives, then Failed/cancel, then late shards ignored.
+        CommonKVManager.apply_prefill_status(
+            mgr, bootstrap_room=43, status=KVPoll.Success, prefill_rank=0
+        )
+        mgr.request_status[43] = KVPoll.Failed
+        mgr.prefill_response_tracker.pop(43, None)
+        for rank in (1, 2, 3):
+            CommonKVManager.apply_prefill_status(
+                mgr, bootstrap_room=43, status=KVPoll.Success, prefill_rank=rank
+            )
+        self.assertEqual(mgr.request_status[43], KVPoll.Failed)
+
+        # Prepared state planning skips paged DRAFT_RING on heterogeneous TP instead of rejecting.
+        mgr.attn_tp_size = 4
+        mgr.state_tp_size = 4
+        with get_context().override_server_args():
+            self.assertFalse(
+                mgr._state_component_is_whole_slot(
+                    state_type=StateType.DRAFT_RING, decode_tp_size=1
+                )
+            )
+            self.assertFalse(
+                mgr._state_component_is_whole_slot(
+                    state_type=StateType.REQUEST_ROW, decode_tp_size=1
+                )
+            )
+            self.assertTrue(
+                mgr._state_component_is_whole_slot(
+                    state_type=StateType.DRAFT_RING, decode_tp_size=4
+                )
+            )
+
 
 def _transfer_info(room, agent, *, port=5555, kv_index=2, required=1):
     return TransferInfo(

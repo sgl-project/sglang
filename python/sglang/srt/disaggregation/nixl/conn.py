@@ -728,6 +728,48 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         except RuntimeError:
             return None
 
+    def _draft_ring_registered_tp(self, decode_tp_size: int) -> Tuple[int, int]:
+        registered_tp_size = self.attn_tp_size
+        engine_rank = getattr(self.kv_args, "engine_rank", None)
+        registered_tp_rank = (
+            engine_rank % registered_tp_size
+            if engine_rank is not None
+            else getattr(self, "attn_tp_rank", 0)
+        )
+        if registered_tp_size != decode_tp_size:
+            (registered_tp_size, registered_tp_rank), _ = self._registered_attn_tp_cp()
+        return registered_tp_size, registered_tp_rank
+
+    def _draft_ring_rows_replicated(
+        self, src_lens: List[int], dst_lens: List[int]
+    ) -> bool:
+        if not getattr(self.kv_args, "draft_kv_ring_whole_heads", False):
+            return False
+        return bool(src_lens) and list(src_lens) == list(dst_lens)
+
+    def _is_request_row_writer(
+        self,
+        *,
+        registered_tp_size: int,
+        registered_tp_rank: int,
+        decode_tp_size: int,
+        decode_tp_rank: int,
+    ) -> bool:
+        if registered_tp_size == decode_tp_size:
+            return True
+        if getattr(self, "kv_shard_state_peer_only", False) or (
+            "aux_writer_tp" in self.__dict__
+        ):
+            return self._is_aux_writer(
+                dst_tp_rank=decode_tp_rank,
+                dst_attn_tp_size=decode_tp_size,
+            )
+        dst_rank_in_group = decode_tp_rank % decode_tp_size
+        return (
+            dst_rank_in_group * registered_tp_size // decode_tp_size
+            == registered_tp_rank
+        )
+
     def _state_component_is_whole_slot(self, *, state_type, decode_tp_size) -> bool:
         # Mirrors the dispatch in maybe_send_extra; the other layouts slice per rank.
         if state_type == StateType.MAMBA:
@@ -738,6 +780,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return self.attn_tp_size == decode_tp_size
         if state_type == StateType.DSA:
             return True
+        if state_type == StateType.DRAFT_RING and getattr(
+            self.kv_args, "draft_kv_ring_paged", False
+        ):
+            registered_tp_size, _ = self._draft_ring_registered_tp(decode_tp_size)
+            return registered_tp_size == decode_tp_size
+        if state_type == StateType.REQUEST_ROW:
+            registered_tp_size, _ = self._draft_ring_registered_tp(decode_tp_size)
+            return registered_tp_size <= decode_tp_size
         return self.is_mla_backend or self.attn_tp_size == decode_tp_size
 
     def _build_prepared_state_plan(
@@ -1709,6 +1759,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if kv_handles is None:
                             if is_dcp_transfer:
                                 dcp_reqs.append((peer, req))
+                            elif (
+                                self.is_mla_backend
+                                and self._has_sharded_draft_ring()
+                                and self.attn_tp_size > decode_tp_size
+                                and not self._is_aux_writer(
+                                    dst_tp_rank=dst_info.decode_tp_rank,
+                                    dst_attn_tp_size=decode_tp_size,
+                                )
+                            ):
+                                kv_handles = []
                             elif (
                                 self.is_mla_backend
                                 or self.is_hybrid_mla_backend
@@ -3313,6 +3373,134 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             post_msg="Failed to post SWA state slice transfer",
         )
 
+    def _send_draft_ring_head_slice(
+        self,
+        *,
+        peer_name: str,
+        src_indices: List[int],
+        dst_indices: List[int],
+        src_lens: List[int],
+        dst_lens: List[int],
+        registered_tp_size: int,
+        registered_tp_rank: int,
+        decode_tp_size: int,
+        decode_tp_rank: int,
+        src_keys: Sequence[BufferKey],
+        dst_keys: Sequence[BufferKey],
+    ) -> List[Handle]:
+        """Transfer paged MHA DRAFT_RING rows across heterogeneous attention TP sizes.
+
+        Each physical ring row holds 1 token of ``[local_kv_heads, head_dim]`` bytes
+        per K/V buffer. When prefill and decode shard draft KV heads differently
+        (e.g. TP4 with 2 heads/rank into TP1/DPA4 with 8 heads/rank), each prefill
+        rank writes its head shard at the target KV head byte offset for every valid
+        physical ring row pair.
+        """
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_head_slice_params,
+        )
+
+        if len(src_indices) != len(dst_indices):
+            raise RuntimeError(
+                f"State index length mismatch for DRAFT_RING: "
+                f"prefill={len(src_indices)}, dst={len(dst_indices)}"
+            )
+        if (
+            len(src_keys) != len(dst_keys)
+            or len(src_keys) == 0
+            or len(src_keys) % 2 != 0
+            or len(src_lens) != len(src_keys)
+            or len(dst_lens) != len(dst_keys)
+        ):
+            raise RuntimeError("DRAFT_RING buffer layout mismatch")
+
+        src_heads = int(getattr(self.kv_args, "draft_kv_ring_head_num", 0) or 0)
+        if src_heads <= 0:
+            raise RuntimeError(
+                "A DFLASH MHA draft KV ring needs the same attention TP size "
+                f"when draft_kv_ring_head_num is unset: prefill={registered_tp_size}, "
+                f"decode={decode_tp_size}"
+            )
+        total_heads = src_heads * registered_tp_size
+        if decode_tp_size <= 0 or (
+            total_heads % decode_tp_size != 0 and decode_tp_size % total_heads != 0
+        ):
+            raise RuntimeError(
+                f"DRAFT_RING incompatible TP sizes: total_heads={total_heads}, "
+                f"prefill={registered_tp_size}, decode={decode_tp_size}"
+            )
+        dst_heads = max(1, total_heads // decode_tp_size)
+
+        head_bytes_per_entry: List[int] = []
+        for s_len, d_len in zip(src_lens, dst_lens):
+            head_bytes, rem = divmod(s_len, src_heads)
+            if rem != 0 or head_bytes <= 0 or d_len != dst_heads * head_bytes:
+                raise RuntimeError(
+                    f"DRAFT_RING buffer layout mismatch: {s_len} -> {d_len} B "
+                    f"does not map {src_heads} -> {dst_heads} heads "
+                    f"(prefill TP={registered_tp_size}, decode TP={decode_tp_size})"
+                )
+            head_bytes_per_entry.append(head_bytes)
+
+        src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
+            src_attn_tp_size=registered_tp_size,
+            dst_attn_tp_size=decode_tp_size,
+            src_tp_rank=registered_tp_rank,
+            dst_tp_rank=decode_tp_rank,
+            total_kv_heads=total_heads,
+        )
+        if (
+            num_heads <= 0
+            or src_head_start < 0
+            or dst_head_start < 0
+            or src_head_start + num_heads > src_heads
+            or dst_head_start + num_heads > dst_heads
+        ):
+            raise RuntimeError(
+                f"DRAFT_RING invalid head slice: src_start={src_head_start}, "
+                f"dst_start={dst_head_start}, num_heads={num_heads}, "
+                f"src_heads={src_heads}, dst_heads={dst_heads}"
+            )
+
+        src_rows, dst_rows = draft_kv_ring_row_pairs(src_indices, dst_indices)
+        if not src_rows:
+            return []
+
+        src_rows_u64 = np.asarray(src_rows, dtype=np.uint64)
+        dst_rows_u64 = np.asarray(dst_rows, dtype=np.uint64)
+        copies = []
+        for s_key, d_key, s_len, d_len, head_bytes in zip(
+            src_keys, dst_keys, src_lens, dst_lens, head_bytes_per_entry, strict=True
+        ):
+            copy_len = num_heads * head_bytes
+            ranges = np.empty((src_rows_u64.size, 3), dtype=np.uint64)
+            ranges[:, 0] = src_rows_u64 * np.uint64(s_len) + np.uint64(
+                src_head_start * head_bytes
+            )
+            ranges[:, 1] = dst_rows_u64 * np.uint64(d_len) + np.uint64(
+                dst_head_start * head_bytes
+            )
+            ranges[:, 2] = np.uint64(copy_len)
+            copies.append(Copy(src=s_key, dst=d_key, ranges=ranges))
+
+        logger.info_once(
+            "Using NIXL DRAFT_RING head-slice transfer: prefill TP=%d (%d heads) "
+            "-> decode TP=%d (%d heads), slice=[%d:+%d] -> [%d:+%d]",
+            registered_tp_size,
+            src_heads,
+            decode_tp_size,
+            dst_heads,
+            src_head_start,
+            num_heads,
+            dst_head_start,
+            num_heads,
+        )
+        return _require_posted(
+            self._transfer_copies(peer_name, copies),
+            create_msg="Failed to create DRAFT_RING head-slice transfer",
+            post_msg="Failed to post DRAFT_RING head-slice transfer",
+        )
+
     def maybe_send_extra(
         self,
         peer: NixlPeer,
@@ -3469,16 +3657,41 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if not src_ptrs or not dst_keys:
                     continue
                 if st == StateType.DRAFT_RING and self.kv_args.draft_kv_ring_paged:
-                    # Under CP-TP group sharing the registered TP is the CP size.
-                    registered_attn_tp_size = self.attn_tp_size
+                    registered_attn_tp_size, registered_attn_tp_rank = (
+                        self._draft_ring_registered_tp(decode_tp_size)
+                    )
                     if registered_attn_tp_size != decode_tp_size:
-                        (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
-                    if registered_attn_tp_size != decode_tp_size:
-                        raise RuntimeError(
-                            "A DFLASH MHA draft KV ring needs the same attention "
-                            f"TP size: prefill={registered_attn_tp_size}, "
-                            f"decode={decode_tp_size}"
-                        )
+                        if self._draft_ring_rows_replicated(src_lens, dst_lens):
+                            if len(src_indices) != len(dst_indices):
+                                raise RuntimeError(
+                                    f"State index length mismatch at component {i}: "
+                                    f"prefill={len(src_indices)}, dst={len(dst_indices)}"
+                                )
+                            if len(src_ptrs) != len(dst_ptrs):
+                                raise RuntimeError(f"{st} buffer layout mismatch")
+                            if not self._is_request_row_writer(
+                                registered_tp_size=registered_attn_tp_size,
+                                registered_tp_rank=registered_attn_tp_rank,
+                                decode_tp_size=decode_tp_size,
+                                decode_tp_rank=decode_tp_rank,
+                            ):
+                                continue
+                        else:
+                            h = self._send_draft_ring_head_slice(
+                                peer_name=peer_name,
+                                src_indices=src_indices,
+                                dst_indices=dst_indices,
+                                src_lens=src_lens,
+                                dst_lens=dst_lens,
+                                registered_tp_size=registered_attn_tp_size,
+                                registered_tp_rank=registered_attn_tp_rank,
+                                decode_tp_size=decode_tp_size,
+                                decode_tp_rank=decode_tp_rank,
+                                src_keys=src_keys,
+                                dst_keys=dst_keys,
+                            )
+                            yield from h
+                            continue
                 if len(src_indices) != len(dst_indices):
                     raise RuntimeError(
                         f"State index length mismatch at component {i}: "
@@ -3486,6 +3699,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 if len(src_ptrs) != len(dst_keys) or src_lens != dst_lens:
                     raise RuntimeError(f"{st} buffer layout mismatch")
+                if st == StateType.REQUEST_ROW:
+                    registered_attn_tp_size, registered_attn_tp_rank = (
+                        self._draft_ring_registered_tp(decode_tp_size)
+                    )
+                    if not self._is_request_row_writer(
+                        registered_tp_size=registered_attn_tp_size,
+                        registered_tp_rank=registered_attn_tp_rank,
+                        decode_tp_size=decode_tp_size,
+                        decode_tp_rank=decode_tp_rank,
+                    ):
+                        continue
                 if st == StateType.DRAFT_RING:
                     src_indices, dst_indices = draft_kv_ring_row_pairs(
                         src_indices, dst_indices

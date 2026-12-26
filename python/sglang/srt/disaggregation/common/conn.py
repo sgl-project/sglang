@@ -708,6 +708,15 @@ class CommonKVManager(BaseKVManager):
         # Decode always pulls from CP rank 0, alone or with the other CP ranks.
         return attn_tp if attn_cp_rank == 0 else None
 
+    def _has_sharded_draft_ring(self) -> bool:
+        """Whether this rank carries a head-sharded paged MHA draft KV ring."""
+        state_types = getattr(self.kv_args, "state_types", None) or ()
+        return (
+            StateType.DRAFT_RING in state_types
+            and bool(getattr(self.kv_args, "draft_kv_ring_paged", False))
+            and not bool(getattr(self.kv_args, "draft_kv_ring_whole_heads", False))
+        )
+
     def _is_aux_writer(self, *, dst_tp_rank: int, dst_attn_tp_size: int) -> bool:
         """Whether this prefill rank writes a request's aux row into the slot of
         decode TP rank ``dst_tp_rank``; the other ranks it pulls from send none."""
@@ -2414,7 +2423,7 @@ class CommonKVManager(BaseKVManager):
             # or the KVPoll will never be set correctly
             target_tp_rank = target_tp_ranks[0]
             required_dst_info_num = 1
-            if self.is_mla_backend:
+            if self.is_mla_backend and not self._has_sharded_draft_ring():
                 required_prefill_response_num = 1
             else:
                 required_prefill_response_num = info.attn_tp_size // self.attn_tp_size
@@ -3864,7 +3873,10 @@ class CommonKVReceiver(BaseKVReceiver):
                                 # shard, so every CP-paired connection must
                                 # transfer KV; none is dummy.
                                 bootstrap_info["is_dummy"] = False
-                            elif self.kv_mgr.is_mla_backend:
+                            elif (
+                                self.kv_mgr.is_mla_backend
+                                and not self.kv_mgr._has_sharded_draft_ring()
+                            ):
                                 # For MLA: target_tp_rank is the selected real rank, others are dummy ranks
                                 bootstrap_info["is_dummy"] = not bool(
                                     target_tp_rank == self.target_tp_rank
