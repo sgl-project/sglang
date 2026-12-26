@@ -7,8 +7,10 @@ import triton.language as tl
 from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
 from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
+    PipelinedPartialSum,
     load_partial_sum,
     split_partials,
+    wait_partials,
 )
 
 # Column tiles per row. One program per whole row padded to a power of two
@@ -130,17 +132,17 @@ def indexed_scale_shift_bf16_(
     return x
 
 
-def _indexed_gate_bf16(
+def _launch_indexed_gate_bf16(
     output: torch.Tensor,
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor | PartialSum,
+    other: torch.Tensor,
+    peer: torch.Tensor | None,
     indices: torch.Tensor,
-) -> torch.Tensor:
-    other, peer = split_partials(other)
+) -> None:
     rows, hidden_size = x.shape
     if rows == 0:
-        return output
+        return
     block_n, tiles = _row_tiles(hidden_size)
     _indexed_gate_bf16_kernel[(rows, tiles)](
         output,
@@ -159,6 +161,34 @@ def _indexed_gate_bf16(
         HAS_PEER=peer is not None,
         num_warps=4,
     )
+
+
+def _indexed_gate_bf16(
+    output: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor | PartialSum,
+    indices: torch.Tensor,
+) -> torch.Tensor:
+    rows = x.shape[0]
+    if rows == 0:
+        wait_partials(other)
+        return output
+    if isinstance(other, PipelinedPartialSum) and 0 < other.split_row < rows:
+        split = other.split_row
+        mine, peer = other.mine, other.theirs
+        other.wait_first()
+        _launch_indexed_gate_bf16(
+            output[:split], x[:split], gate, mine[:split], peer[:split], indices[:split]
+        )
+        other.wait_rest()
+        _launch_indexed_gate_bf16(
+            output[split:], x[split:], gate, mine[split:], peer[split:], indices[split:]
+        )
+        return output
+    wait_partials(other)
+    other_t, peer = split_partials(other)
+    _launch_indexed_gate_bf16(output, x, gate, other_t, peer, indices)
     return output
 
 

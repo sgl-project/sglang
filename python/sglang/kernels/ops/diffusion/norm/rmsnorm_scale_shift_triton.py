@@ -34,8 +34,10 @@ from sglang.kernels.numerics import round_bf16_to_fp32
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
+    PipelinedPartialSum,
     load_partial_sum,
     split_partials,
+    wait_partials,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -345,6 +347,42 @@ def can_use_indexed_gate_rmsnorm_scale_shift(
     )
 
 
+def _indexed_gate_rmsnorm_scale_shift_triton_out(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    peer: torch.Tensor | None,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    S, D = x.shape
+    with torch.get_device_module().device(x.device):
+        _indexed_gate_rmsnorm_scale_shift_kernel[(S,)](
+            out,
+            x,
+            other,
+            other if peer is None else peer,
+            gate,
+            weight,
+            scale,
+            shift,
+            indices,
+            gate.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            DIM=D,
+            EPS=eps,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(D),
+            HAS_PEER=peer is not None,
+            num_warps=8,
+        )
+    return out
+
+
 def indexed_gate_rmsnorm_scale_shift_(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -360,9 +398,41 @@ def indexed_gate_rmsnorm_scale_shift_(
     same roundings; ``x`` is updated in place and the normed rows returned.
     ``other`` may be a two-rank row-parallel layer's ``PartialSum``, which the
     kernel adds as it reads."""
-    other, peer = split_partials(other)
+    if isinstance(other, PipelinedPartialSum) and 0 < other.split_row < x.shape[0]:
+        split = other.split_row
+        mine, peer = other.mine, other.theirs
+        out = torch.empty_like(x)
+        other.wait_first()
+        _indexed_gate_rmsnorm_scale_shift_triton_out(
+            out[:split],
+            x[:split],
+            gate,
+            mine[:split],
+            peer[:split],
+            weight,
+            shift,
+            scale,
+            indices[:split],
+            eps,
+        )
+        other.wait_rest()
+        _indexed_gate_rmsnorm_scale_shift_triton_out(
+            out[split:],
+            x[split:],
+            gate,
+            mine[split:],
+            peer[split:],
+            weight,
+            shift,
+            scale,
+            indices[split:],
+            eps,
+        )
+        return out
+    wait_partials(other)
+    other_t, peer = split_partials(other)
     return _indexed_gate_rmsnorm_scale_shift_cuda(
-        x, gate, other, peer, weight, shift, scale, indices, eps
+        x, gate, other_t, peer, weight, shift, scale, indices, eps
     )
 
 

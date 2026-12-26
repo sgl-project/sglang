@@ -2695,13 +2695,21 @@ class MiniMaxH3DiTBlock(nn.Module):
         pre_msa_hidden: torch.Tensor | None = None,
         next_norm1: RMSNorm | nn.RMSNorm | None = None,
         next_msa_adaln: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        pending_mlp_gate: tuple[torch.Tensor, torch.Tensor | PartialSum] | None = None,
+        defer_mlp_gate: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | PartialSum]]
+    ):
         """x: [T, H]; adaln_input: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
 
         Each block computes AdaLN parameters once, then applies
         norm1 -> scale/shift -> attention -> gated residual, followed by
-        norm2 -> scale/shift -> MLP -> gated residual.
+        norm2 -> scale/shift -> MLP -> gated residual. When ``pending_mlp_gate``
+        carries the preceding block's deferred MLP gated residual, it fuses into
+        this block's ``norm1`` modulation in a single pass.
         """
         if adaln_params is None and block_adaln_params is not None:
             # Cache-DiT forwards the same kwargs to every wrapped block.
@@ -2717,36 +2725,65 @@ class MiniMaxH3DiTBlock(nn.Module):
         # a block-local buffer.
         residual = x
         h_prequant = None
-        if _accepts_mxfp8_input(self.attn.qkv_proj):
-            h = self.norm1(x)
-            if can_use_mxfp8_swizzled(h):
-                # the bf16 modulated rows stay in h for the VDN branch projections
-                h, h_fp8, h_scales = indexed_scale_shift_mxfp8_(
-                    h, shift_msa, scale_msa, combined_indices, keep_bf16=True
+        h = None
+        if pending_mlp_gate is not None:
+            prev_gate, prev_out = pending_mlp_gate
+            if self._fuses_gate_norm1(
+                residual, prev_gate, prev_out, shift_msa, scale_msa, combined_indices
+            ):
+                # preceding block's MLP gated residual + this block's norm1 in one pass
+                h = indexed_gate_rmsnorm_scale_shift_(
+                    residual,
+                    prev_gate,
+                    prev_out,
+                    self.norm1.weight,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    self.norm1.eps,
                 )
-                h_prequant = (h_fp8, h_scales)
             else:
-                h = _modulate_scale_shift(
-                    h,
+                residual = _modulate_gate(
+                    residual,
+                    prev_gate,
+                    prev_out,
+                    combined_indices,
+                    dtype=_BF16_DTYPE,
+                    allow_inplace=not self.preserve_input_for_cache_dit,
+                )
+                x = residual
+            pending_mlp_gate = prev_gate = prev_out = None
+        if h is None:
+            if _accepts_mxfp8_input(self.attn.qkv_proj):
+                h = self.norm1(x)
+                if can_use_mxfp8_swizzled(h):
+                    # the bf16 modulated rows stay in h for the VDN branch projections
+                    h, h_fp8, h_scales = indexed_scale_shift_mxfp8_(
+                        h, shift_msa, scale_msa, combined_indices, keep_bf16=True
+                    )
+                    h_prequant = (h_fp8, h_scales)
+                else:
+                    h = _modulate_scale_shift(
+                        h,
+                        shift_msa,
+                        scale_msa,
+                        combined_indices,
+                        dtype=_BF16_DTYPE,
+                        runs=combined_runs,
+                    )
+            elif pre_msa_hidden is not None:
+                h = pre_msa_hidden
+            else:
+                h = _modulate_rmsnorm_scale_shift(
+                    x,
+                    self.norm1,
                     shift_msa,
                     scale_msa,
                     combined_indices,
                     dtype=_BF16_DTYPE,
+                    fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
                     runs=combined_runs,
                 )
-        elif pre_msa_hidden is not None:
-            h = pre_msa_hidden
-        else:
-            h = _modulate_rmsnorm_scale_shift(
-                x,
-                self.norm1,
-                shift_msa,
-                scale_msa,
-                combined_indices,
-                dtype=_BF16_DTYPE,
-                fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
-                runs=combined_runs,
-            )
         peer = self._takes_peer_partials(x)
         h = self.attn(
             h,
@@ -2763,7 +2800,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         if peer:
             # two-rank TP: the gate kernels add both ranks' out_proj partial
             # sums as they load them instead of reading an all-reduced tensor
-            h = row_parallel_deferred(self.attn.out_proj, h, residual)
+            h = row_parallel_deferred(self.attn.out_proj, h, residual, pipelined=True)
         if self._fuses_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
         ):
@@ -2779,7 +2816,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 self.norm2.eps,
             )
             return self._mlp_gated_residual(
-                residual, gate_mlp, h, combined_indices, peer
+                residual, gate_mlp, h, combined_indices, peer, defer_gate=defer_mlp_gate
             )
         if not isinstance(h, PartialSum) and self._uses_npu_fused_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
@@ -2881,8 +2918,16 @@ class MiniMaxH3DiTBlock(nn.Module):
             # `residual` is block-local here (see above), so this stays
             # in-place even while Cache-DiT is attached.
             return self._mlp_gated_residual(
-                residual, gate_mlp, h, combined_indices, peer, **gate_run_kwargs
+                residual,
+                gate_mlp,
+                h,
+                combined_indices,
+                peer,
+                defer_gate=defer_mlp_gate,
+                **gate_run_kwargs,
             )
+        if defer_mlp_gate:
+            return residual, (gate_mlp, h)
         return _modulate_gate(
             residual,
             gate_mlp,
@@ -2913,15 +2958,57 @@ class MiniMaxH3DiTBlock(nn.Module):
         peer: bool,
         *,
         runs: tuple[tuple[int, int, int], ...] | None = None,
-    ) -> torch.Tensor:
+        defer_gate: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | PartialSum]]
+    ):
         """``residual`` updated in place with ``gate[indices] * mlp(h)``."""
         if peer:
-            out = row_parallel_deferred(self.mlp.fc2, self.mlp.fc2_input(h), residual)
+            out = row_parallel_deferred(
+                self.mlp.fc2, self.mlp.fc2_input(h), residual, pipelined=True
+            )
         else:
             out = self.mlp(h)
+        if defer_gate:
+            return residual, (gate, out)
         gate_run_kwargs = {"runs": runs} if runs is not None else {}
         return _modulate_gate(
             residual, gate, out, indices, dtype=_BF16_DTYPE, **gate_run_kwargs
+        )
+
+    def _fuses_gate_norm1(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        other: torch.Tensor | PartialSum,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> bool:
+        """Whether the preceding block's MLP gated residual (in place) and this
+        block's fused norm1 modulation run as one kernel."""
+        return (
+            not current_platform.is_npu()
+            and not self.preserve_input_for_cache_dit
+            and not _accepts_mxfp8_input(self.attn.qkv_proj)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and self.norm1.weight is not None
+            and self.norm1.eps is not None
+            and can_use_indexed_gate_rmsnorm_scale_shift(
+                x, gate, other, self.norm1.weight, shift, scale, indices
+            )
+        )
+
+    def _can_accept_deferred_gate_norm1(self) -> bool:
+        """Fast pre-check before the previous block defers its MLP gate."""
+        return (
+            not current_platform.is_npu()
+            and not self.preserve_input_for_cache_dit
+            and not _accepts_mxfp8_input(self.attn.qkv_proj)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and self.norm1.weight is not None
+            and self.norm1.eps is not None
         )
 
     def _fuses_gate_norm2(
@@ -4544,7 +4631,24 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     for b in self.blocks
                 )
             )
+            can_fuse_cross_block_cuda = (
+                not current_platform.is_npu()
+                and not torch.is_grad_enabled()
+                and hidden.is_cuda
+                and hidden.dtype == _BF16_DTYPE
+                and self.arch.adaln_curve_grid is None
+                and not envs.SGLANG_CACHE_DIT_ENABLED
+                and not hasattr(self, "_sglang_cache_dit_adapter")
+                and not is_layerwise_offloaded_module(self)
+                and all(
+                    type(b) is MiniMaxH3DiTBlock
+                    and not b._forward_hooks
+                    and not b._forward_pre_hooks
+                    for b in self.blocks
+                )
+            )
             pre_msa_hidden: torch.Tensor | None = None
+            pending_mlp_gate = None
             num_blocks = len(self.blocks)
             for block_idx, block in enumerate(self.blocks):
                 next_block = (
@@ -4564,6 +4668,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     if has_next and block_adaln_params is not None
                     else None
                 )
+                defer_next = (
+                    can_fuse_cross_block_cuda
+                    and block_idx + 1 < num_blocks
+                    and not block.preserve_input_for_cache_dit
+                    and self.blocks[block_idx + 1]._can_accept_deferred_gate_norm1()
+                )
+                cur_pending_mlp_gate = pending_mlp_gate
+                pending_mlp_gate = None
                 block_out = block(
                     hidden,
                     adaln_input=adaln_input,
@@ -4580,12 +4692,20 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     pre_msa_hidden=pre_msa_hidden,
                     next_norm1=next_norm1,
                     next_msa_adaln=next_msa_adaln,
+                    pending_mlp_gate=cur_pending_mlp_gate,
+                    defer_mlp_gate=defer_next,
                 )
-                if isinstance(block_out, tuple):
+                cur_pending_mlp_gate = None
+                if defer_next:
+                    hidden, pending_mlp_gate = block_out
+                    pre_msa_hidden = None
+                elif isinstance(block_out, tuple):
                     hidden, pre_msa_hidden = block_out
+                    pending_mlp_gate = None
                 else:
                     hidden = block_out
                     pre_msa_hidden = None
+                    pending_mlp_gate = None
             if spectrum_on:
                 self._h3_spectrum_record_targets(
                     hidden, audio_pos, infer_out_pos, row_start, row_stop

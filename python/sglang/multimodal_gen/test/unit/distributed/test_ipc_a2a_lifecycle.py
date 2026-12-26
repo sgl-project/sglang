@@ -473,6 +473,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}.torch.tensor", side_effect=lambda v, **_: torch.as_tensor(v)),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
+        patch(f"{_TP}._is_sm90_device", return_value=False),
         patch.object(
             pynvml, "nvmlInit", side_effect=nvml if init_err else None
         ) as nvml_init,
@@ -685,3 +686,176 @@ def test_tp_peer_partials_push_mode_chunks_and_orders_copy_stream():
                 ("write", "copy" if chunks else "main", "peer_flag", seq),
                 ("wait_flag", "main", "flag", seq),
             ]
+
+
+def test_tp_peer_partials_sm90_nvlink_push_mode_and_threshold(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1")
+    state, device_group, cpu_group = TpPeerPartials(), object(), object()
+    reduces = []
+
+    def all_reduce(tensor, op=None, group=None):
+        assert op == torch.distributed.ReduceOp.MIN
+        reduces.append((group, int(tensor.item())))
+
+    with (
+        patch(f"{_TP}.dist.get_world_size", return_value=2),
+        patch(f"{_TP}.dist.get_rank", return_value=0),
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce),
+        patch(f"{_TP}.torch.cuda.current_device", return_value=0),
+        patch(f"{_TP}._member_devices", return_value=[0, 1]),
+        patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
+        patch(f"{_TP}._StreamMemOps"),
+        patch(f"{_TP}.torch.tensor", side_effect=lambda v, **_: torch.as_tensor(v)),
+        patch("ctypes.CDLL"),
+        patch(f"{_TP}._peer_signal_delivered", return_value=True),
+        patch(f"{_TP}._is_sm90_device", return_value=True),
+        patch.object(pynvml, "nvmlInit"),
+        patch.object(pynvml, "nvmlShutdown"),
+        patch.object(pynvml, "nvmlDeviceGetHandleByIndex", side_effect=lambda i: i),
+        patch.object(
+            pynvml, "nvmlDeviceGetP2PStatus", return_value=pynvml.NVML_P2P_STATUS_OK
+        ),
+        patch(f"{_TP}.ipc_shareable_zeros", side_effect=torch.zeros),
+        patch(f"{_TP}._open_peer", side_effect=lambda t, g, r: torch.zeros_like(t)),
+        patch(f"{_TP}.torch.empty") as empty_mock,
+        patch(f"{_TP}.torch.cuda.synchronize"),
+        patch(f"{_TP}.torch.cuda.Stream") as stream_cls,
+        patch(f"{_TP}._NVLINK_PUSH_MIN_BYTES", 32),
+    ):
+        state.init(SimpleNamespace(device_group=device_group, cpu_group=cpu_group))
+        assert state.nvlink_push is True
+        assert state.flag.numel() == 3
+        assert state.has_consumed_flag is True
+        assert state.copy_stream is stream_cls.return_value
+        # Below threshold (8 bf16 = 16 B < 32 B): stays on pull without push alloc.
+        _, _, small_recv = state.next_slot(8, torch.bfloat16)
+        assert small_recv is None
+        # At/above threshold (16 bf16 = 32 B >= 32 B): reuses shared[0]/shared[1]
+        # with ZERO extra torch.empty allocations (mine stays None).
+        large_mine, large_theirs, large_recv = state.next_slot(16, torch.bfloat16)
+        shared, peer, cached_mine = state.buffers[torch.bfloat16]
+        assert cached_mine is None
+        assert empty_mock.call_count == 0
+        assert large_mine.data_ptr() == shared[0].data_ptr()
+        assert large_theirs.data_ptr() == shared[1].data_ptr()
+        assert large_recv is not None and large_recv.data_ptr() == peer[1].data_ptr()
+        # Consecutive PUSH -> PUSH and PUSH -> PULL transitions reuse the same slots.
+        large_mine2, large_theirs2, large_recv2 = state.next_slot(16, torch.bfloat16)
+        assert large_mine2.data_ptr() == shared[0].data_ptr()
+        assert large_theirs2.data_ptr() == shared[1].data_ptr()
+        assert large_recv2 is not None and large_recv2.data_ptr() == peer[1].data_ptr()
+        _, _, pull_again = state.next_slot(8, torch.bfloat16)
+        assert pull_again is None
+        assert empty_mock.call_count == 0
+
+    assert reduces == [(device_group, 1), (device_group, 2)]
+
+
+def test_tp_peer_partials_sm90_3stage_pipelined_ordering():
+    from sglang.kernels.ops.diffusion.common.partial_sum import PipelinedPartialSum
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+        _run_staged_partials,
+    )
+
+    dim = 4
+    nrows = 600
+    state, ops = TpPeerPartials(), []
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def record_event(self):
+            ops.append(("record", self.name))
+            return f"{self.name}_ev"
+
+        def wait_event(self, ev):
+            ops.append(("wait", self.name, ev))
+
+        def __enter__(self):
+            streams.append(self)
+
+        def __exit__(self, *_):
+            streams.pop()
+
+    class _LogCopy(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.copy_:
+                ops.append(("copy", streams[-1].name, args[0].shape[0]))
+            return func(*args, **(kwargs or {}))
+
+    def partial_into(rows, out):
+        ops.append(("partial", streams[-1].name, rows.shape[0]))
+        out[:] = rows
+
+    streams = [_Stream("main")]
+    state.nvlink_push = True
+    state.flag = torch.zeros(3, dtype=torch.int32)
+    state.peer_flag = torch.zeros(3, dtype=torch.int32)
+    state.copy_stream = _Stream("copy")
+
+    def _flag_label(flag, base):
+        offset = (flag.data_ptr() - base.data_ptr()) // flag.element_size()
+        return {0: "done", 1: "early", 2: "consumed"}[offset]
+
+    state.memops = SimpleNamespace(
+        write=lambda s, flag, seq: ops.append(
+            ("write", s.name, _flag_label(flag, state.peer_flag), seq)
+        ),
+        wait=lambda s, flag, seq: ops.append(
+            ("wait_flag", s.name, _flag_label(flag, state.flag), seq)
+        ),
+    )
+    recv = torch.zeros(2, nrows * dim, dtype=torch.bfloat16)
+    peer = torch.zeros_like(recv)
+    state.buffers[torch.bfloat16] = (recv, peer, None)
+    layer = SimpleNamespace(
+        tp_size=2,
+        reduce_results=True,
+        tp_group=None,
+        supports_partial_into=lambda _: True,
+        partial_into=partial_into,
+    )
+
+    with (
+        patch(f"{_TP}.TP_PEER_PARTIALS", state),
+        patch(f"{_TP}._NVLINK_PUSH_MIN_BYTES", 0),
+        patch.object(state, "ready", return_value=True),
+        patch(f"{_TP}.torch.cuda.current_stream", side_effect=lambda: streams[-1]),
+        patch(f"{_TP}.torch.cuda.stream", side_effect=lambda s: s),
+        _LogCopy(),
+    ):
+        x = torch.arange(nrows * dim, dtype=torch.bfloat16).view(nrows, dim)
+        res = _run_staged_partials(layer, x, x, pipelined=True)
+        assert isinstance(res, PipelinedPartialSum)
+        assert res.split_row == 384
+        # Unpacks cleanly as 2-tuple (mine, theirs)
+        m, t = res
+        assert m.shape == (nrows, dim) and t.shape == (nrows, dim)
+        assert ops == [
+            ("partial", "main", 192),
+            ("record", "main"),
+            ("wait", "copy", "main_ev"),
+            ("copy", "copy", 192),
+            ("partial", "main", 192),
+            ("record", "main"),
+            ("wait", "copy", "main_ev"),
+            ("copy", "copy", 192),
+            ("write", "copy", "early", 1),
+            ("partial", "main", 216),
+            ("record", "main"),
+            ("wait", "copy", "main_ev"),
+            ("copy", "copy", 216),
+            ("record", "copy"),
+            ("write", "copy", "done", 1),
+        ]
+        # Waiters are ordered and idempotent
+        ops.clear()
+        res.wait_first()
+        res.wait_first()
+        res.wait_rest()
+        res.wait_rest()
+        assert ops == [
+            ("wait_flag", "main", "early", 1),
+            ("wait_flag", "main", "done", 1),
+        ]
