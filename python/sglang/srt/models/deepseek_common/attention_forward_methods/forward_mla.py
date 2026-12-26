@@ -95,6 +95,10 @@ _H26_PRELAUNCH = os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0").strip() not in 
 ).strip() not in ("", "0")
 
 
+def _h89_kvn_defer() -> bool:
+    return os.environ.get("SGLANG_OPT_H89_KVN_DEFER", "0").strip() not in ("", "0")
+
+
 def _h26_streams():
     global _H26_STREAMS
     if _H26_STREAMS is None:
@@ -549,13 +553,21 @@ class DeepseekMLAForwardMixin:
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
             # overlap qk norm
+            h89_kvn_ev = None
             if self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
+                if _h89_kvn_defer():
+                    # SGLANG_OPT_H89_KVN_DEFER: do not join the kv norm into the main stream here: the
+                    # q chain (wq_b -> q path -> logits, or q_b) only needs q. Every k_nope consumer
+                    # below runs on alt_stream (stream-ordered after the norm), or waits on this event.
+                    h89_kvn_ev = torch.cuda.Event()
+                    h89_kvn_ev.record(self.alt_stream)
+                else:
+                    current_stream.wait_stream(self.alt_stream)
             else:
                 q = self.q_a_layernorm(q)
                 k_nope = self.kv_a_layernorm(k_nope)
@@ -623,6 +635,8 @@ class DeepseekMLAForwardMixin:
                     abs_s, kv_s = _h26_streams()
                     abs_s.wait_event(h26_fork)
                     kv_s.wait_event(h26_fork)
+                    if h89_kvn_ev is not None:
+                        kv_s.wait_event(h89_kvn_ev)
                     k_nope = k_nope.unsqueeze(1)
                     with torch.cuda.stream(kv_s):
                         k_pe_kv = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
@@ -653,6 +667,8 @@ class DeepseekMLAForwardMixin:
                             q_nope_out_alt = q_fp8
                     current_stream.wait_stream(abs_s)
                     current_stream.wait_stream(kv_s)
+                    if h89_kvn_ev is not None:
+                        current_stream.wait_stream(self.alt_stream)
                 elif self.dsa_decode_absorb_under_indexer:
                     # Captured after the indexer: replay follows the first-captured
                     # parent's stream; alt first would run the layer's rest on a new one.
@@ -715,6 +731,8 @@ class DeepseekMLAForwardMixin:
                         q = self.q_b_proj_forward(q)
                 current_stream.wait_stream(self.alt_stream)
             else:
+                if h89_kvn_ev is not None:
+                    torch.cuda.current_stream().wait_event(h89_kvn_ev)
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)
