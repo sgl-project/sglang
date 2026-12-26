@@ -20,6 +20,8 @@ The base itself is NOT a runnable test (no `test_*` methods until a subclass
 mixes in the kits), so unittest discovery picks it up as empty.
 """
 
+from typing import Optional
+
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -51,7 +53,7 @@ class DsaMtpServerBase(CustomTestCase):
     model: str = ""
     tp_size: int = 8
     attn_dp_size: int = 1
-    mem_fraction_static: float = 0.7
+    mem_fraction_static: Optional[float] = None
     extra_server_args = ()
 
     # EAGLE MTP config (fixed across DSA-MTP variants).
@@ -75,11 +77,11 @@ class DsaMtpServerBase(CustomTestCase):
             str(cls.speculative_eagle_topk),
             "--speculative-num-draft-tokens",
             str(cls.speculative_num_draft_tokens),
-            "--mem-frac",
-            str(cls.mem_fraction_static),
             "--model-loader-extra-config",
             '{"enable_multithread_load": true, "num_threads": 64}',
         ]
+        if cls.mem_fraction_static is not None:
+            args += ["--mem-frac", str(cls.mem_fraction_static)]
         args += list(cls.extra_server_args)
         return args
 

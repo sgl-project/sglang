@@ -20,10 +20,11 @@ class TestGLM52NVFP4TPMTP(
 ):
     model = "nvidia/GLM-5.2-NVFP4"
     tp_size = 4
-    mem_fraction_static = 0.8
     bs_1_speed_thres = 280
     gsm8k_accuracy_thres = 0.92
     extra_server_args = [
+        "--cuda-graph-backend-prefill",
+        "breakable",
         "--moe-runner-backend",
         "flashinfer_trtllm",
         "--quantization",

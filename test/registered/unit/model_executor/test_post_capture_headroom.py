@@ -47,6 +47,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
+            use_mla_backend=False,
             device="cuda",
             gpu_id=0,
             pre_model_load_memory=32,
@@ -159,6 +160,37 @@ class TestPostCaptureHeadroom(CustomTestCase):
             self._budget(transient_gb=1, indexer_logits_gb=2),
             self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB) - 2 * _GIB,
         )
+
+    def test_mla_kv_cast_reserve_scales_with_layer_count_and_dtype(self):
+        runner = SimpleNamespace(
+            use_mla_backend=True,
+            dtype=torch.bfloat16,
+            token_to_kv_pool=SimpleNamespace(
+                dtype=torch.float8_e4m3fn,
+                layer_num=61,
+            ),
+        )
+        budget = 63 * _GIB
+        # ratio = (2 / 1) / 61 = 2/61 => reserve = budget * (2/63) = 2 GiB
+        self.assertEqual(
+            kv_pool_runtime._mla_kv_cast_reserve_bytes(runner, budget),
+            2 * _GIB,
+        )
+        # Same dtype or non-MLA reserves nothing.
+        same_dtype = SimpleNamespace(
+            use_mla_backend=True,
+            dtype=torch.bfloat16,
+            token_to_kv_pool=SimpleNamespace(dtype=torch.bfloat16, layer_num=61),
+        )
+        self.assertEqual(
+            kv_pool_runtime._mla_kv_cast_reserve_bytes(same_dtype, budget), 0
+        )
+        non_mla = SimpleNamespace(
+            use_mla_backend=False,
+            dtype=torch.bfloat16,
+            token_to_kv_pool=SimpleNamespace(dtype=torch.float8_e4m3fn, layer_num=61),
+        )
+        self.assertEqual(kv_pool_runtime._mla_kv_cast_reserve_bytes(non_mla, budget), 0)
 
     def test_eager_decode_gap_keeps_activation_reserve(self):
         self.assertEqual(
