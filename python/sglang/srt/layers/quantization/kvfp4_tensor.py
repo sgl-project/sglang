@@ -67,12 +67,16 @@ class FP4MXBlock16KVQuantizeUtil:
         """
         b, m, n = tensor.shape
 
-        # Reshape to [B, M*N/16, 16] for block-wise quantization
-        reshaped = tensor.view(b, m * n // 16, 16)
+        # Reshape to [B, M*N/16, 16] and promote to FP32 so FP16 does not
+        # underflow the clamp floor to 0.0 (log2(0) -> -inf -> NaN) and
+        # low-precision dtypes keep exact exponent math.
+        reshaped = tensor.reshape(b, m * n // 16, 16).float()
 
-        # Compute scale factors per block
+        # Compute scale factors per block (clamped to finite E8M0 range [0, 254]).
         block_max = reshaped.abs().max(dim=-1, keepdim=True).values
-        scale_exp = torch.ceil(torch.log2(torch.clamp(block_max / E2M1_MAX, min=1e-10)))
+        scale_exp = torch.ceil(
+            torch.log2(torch.clamp(block_max / E2M1_MAX, min=1e-10))
+        ).clamp(-127, 127)
         scale_factors = (scale_exp + 127).squeeze(-1).to(torch.uint8)
 
         # Apply scaling
@@ -90,7 +94,7 @@ class FP4MXBlock16KVQuantizeUtil:
         fp4_vals = sign_bits + magnitude_bits.to(torch.uint8)
 
         # Pack two FP4 values into one uint8
-        fp4_reshaped = fp4_vals.view(b, m, n)
+        fp4_reshaped = fp4_vals.reshape(b, m, n)
         packed = (fp4_reshaped[..., 1::2] << 4) + fp4_reshaped[..., 0::2]
 
         return packed, scale_factors
