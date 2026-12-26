@@ -42,6 +42,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
+from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1042,6 +1043,16 @@ class HYV4Model(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: _stage_facts(config, idx),
         )
+        self.layer_visits = self.end_layer - self.start_layer
+        loop = configured_stack_loop()
+        self.expand_loop_input = loop is not None and loop.config.start == 0
+        if loop is not None:
+            extra = loop.config.k - 1 + (loop.config.cache_strategy != "last_iteration")
+            self.layer_visits += extra * sum(
+                end - start
+                for start, end in loop.windows()
+                if self.start_layer <= start and end <= self.end_layer
+            )
         if self.pp_group.is_last_rank:
             self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
             self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -1063,6 +1074,10 @@ class HYV4Model(nn.Module):
             hidden_states = (
                 self.embed_tokens(input_ids) if input_embeds is None else input_embeds
             )
+            if self.expand_loop_input:
+                hidden_states = self.layers[0].hc_attn_layer.prepare_input(
+                    hidden_states
+                )
             residual_batch.start(forward_batch)
             if input_embeds is not None and get_attn_tp_context().input_scattered:
                 # Embeddings handed in are complete on every rank, so the entry
@@ -1075,18 +1090,18 @@ class HYV4Model(nn.Module):
                 forward_batch, pp_proxy_tensors.tensors.get("topk_indices")
             )
         zero_allocator = BumpAllocator(
-            buffer_size=2 * (self.end_layer - self.start_layer),
+            buffer_size=2 * self.layer_visits,
             dtype=torch.float32,
             device=hidden_states.device,
         )
         with _ihc_forward_mode(forward_batch):
-            for layer in self.layers[self.start_layer : self.end_layer]:
-                hidden_states, topk_indices = layer(
+            for i in range(self.start_layer, self.end_layer):
+                hidden_states, topk_indices = self.layers[i](
                     positions,
                     hidden_states,
                     forward_batch,
                     zero_allocator,
-                    topk_share.topk_indices,
+                    prev_topk_indices=topk_share.topk_indices,
                 )
                 topk_share.update(topk_indices)
             if not self.pp_group.is_last_rank:

@@ -38,7 +38,7 @@ this module. ``"last_iteration"`` (default) skips the pass, so the cache keeps
 the last iteration's K/V.
 
 Window interface: a window starts from the complete residual stream (``R + P``
-summed by ``snapshot``) and every iteration starts from a written stream
+completed by ``materialize``) and every iteration starts from a written stream
 (``set_written``), so the rows a window reads and returns have one layout.
 """
 
@@ -147,7 +147,7 @@ def unsupported_with(
     return names
 
 
-def configured_stack_loop() -> Optional[TrainingFreeLoop]:
+def configured_stack_loop(*, cache_rows=None) -> Optional[TrainingFreeLoop]:
     """The loop the server's ``--training-free-loop`` applies to the served
     model's decoder stack, or None."""
 
@@ -158,6 +158,8 @@ def configured_stack_loop() -> Optional[TrainingFreeLoop]:
         return None
     architectures = process_model_config().hf_config.architectures or []
     contract = loopable_call_contract(architectures)
+    if cache_rows is not None:
+        contract = msgspec.structs.replace(contract, cache_rows=cache_rows)
     logger.info("training-free loop: %s", config)
     return TrainingFreeLoop(config=config, contract=contract)
 
@@ -220,25 +222,36 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 
         config = self.config
+
+        def evaluate(hidden):
+            value = run_pass(hidden, 0)
+            return residual_batch.materialize(value, forward_batch)
+
+        stream = residual_batch.stream_of(forward_batch)
+        if stream.pending is not None:
+            if stream.pending.update.is_plain_add:
+                state = residual_batch.complete_output(state, forward_batch)
+            else:
+                state = residual_batch.materialize(state, forward_batch)
         x0 = residual_batch.snapshot(state, forward_batch)
         # Iteration k=1 is the model's own pass on the stream as it arrives.
-        first = residual_batch.snapshot(run_pass(state, 0), forward_batch)
+        first = evaluate(state).clone()
 
         def pass_from(x: torch.Tensor) -> torch.Tensor:
             # The next add+norm updates the written residual in place, and the
             # caller still reads x.
-            return run_pass(residual_batch.set_written(x.clone(), forward_batch), 0)
+            return evaluate(residual_batch.set_written(x.clone(), forward_batch))
 
         x = anchored_euler(
             x0=x0,
             first=first,
-            g=lambda state: residual_batch.snapshot(pass_from(state), forward_batch),
+            g=pass_from,
             k=config.k,
             anchor_beta=config.anchor_beta,
         )
         if config.cache_strategy != "last_iteration":
             pass_from(x if config.cache_strategy == "last" else x0)
-        if self.hands_off_to_pp:
+        if self.hands_off_to_pp and not self.contract.written_pp:
             return _pp_handoff(x, forward_batch)
         # The next layer reads x as the complete residual stream.
         return residual_batch.set_written(x, forward_batch)

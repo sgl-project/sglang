@@ -68,6 +68,7 @@ Communication completion and residual update are distinct steps. The `residual.b
 | Helper | Effect |
 | --- | --- |
 | `complete_output(hidden_states, forward_batch)` | Finishes outstanding communication/finalize work and leaves the update pending |
+| `materialize(hidden_states, forward_batch)` | Consumes the outstanding sum or finalize once and applies the bound producer update, including any post-norm or convolution. A loop uses this at the window edges before interpolation. |
 | `fold(hidden_states, forward_batch)` | Completes a plain contribution and folds it into the residual, leaving a written stream |
 | `set_written(hidden_states, forward_batch)` | Replaces the stream with a written one whose residual is `hidden_states`. Use it after compute that produced the full residual itself. It discards any pending contribution, so call `fold()` first when one may be pending |
 | `take_output(hidden_states, forward_batch)` | Releases the stream at a terminal exit whose output is already written, such as Nemotron-H MTP after its internal fold and norm. It rejects a pending contribution |

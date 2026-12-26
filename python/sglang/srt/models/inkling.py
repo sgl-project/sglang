@@ -49,6 +49,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -625,6 +626,17 @@ class InklingDecoderLayer(nn.Module):
             return output.finish(hidden_states)
 
 
+def _loop_cache_rows(layer, forward_batch):
+    if layer.mlp_sconv is None:
+        return
+    convs = (layer.attn.k_sconv, layer.attn.v_sconv, layer.attn_sconv, layer.mlp_sconv)
+    metadata = layer.mlp_sconv._conv_state(forward_batch)
+    yield (
+        metadata.cache_indices,
+        tuple(conv._sconv_cache() for conv in convs if conv is not None),
+    )
+
+
 class InklingCausalLLM(nn.Module):
     def __init__(
         self,
@@ -668,6 +680,7 @@ class InklingCausalLLM(nn.Module):
             prefix=add_prefix("layers", prefix),
             final_read=self._final_read,
             stage_facts=partial(inkling_stages, config),
+            loop=configured_stack_loop(cache_rows=_loop_cache_rows),
         )
 
         # Custom-AR resources must exist BEFORE any CUDA-graph capture (with
@@ -814,7 +827,8 @@ class InklingCausalLLM(nn.Module):
         )
         completed = False
         try:
-            for layer in self.layers:
+            for i in range(len(self.layers)):
+                layer = self.layers[i]
                 hidden_states = layer(
                     hidden_states,
                     positions,

@@ -67,6 +67,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
+from sglang.srt.layers.utils.looped_layers import LayerCallSite
 from sglang.srt.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
@@ -838,6 +839,16 @@ ALL_DECODER_LAYER_TYPES: dict[str, type] = {
 }
 
 
+def _loop_cache_rows(layer, forward_batch):
+    if isinstance(layer, NemotronHMambaDecoderLayer):
+        backend = get_attn_backend().linear_attn_backend
+        cache = backend.state_layer_cache(layer.layer_id)
+        yield (
+            backend.forward_metadata.mamba_cache_indices,
+            (cache.conv[0], cache.temporal),
+        )
+
+
 class NemotronHModel(nn.Module):
     def __init__(
         self,
@@ -878,6 +889,7 @@ class NemotronHModel(nn.Module):
             get_layer,
             prefix=f"{prefix}.layers",
             stage_facts=partial(stage_facts, config.hybrid_override_pattern),
+            loop_cache_rows=_loop_cache_rows,
         )
         if self.pp_group.is_last_rank:
             self.norm_f = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
@@ -924,10 +936,11 @@ class NemotronHModel(nn.Module):
                 )
                 aux_hidden_states.append(snapshot)
             layer = self.layers[i]
-            if not isinstance(layer, Layers):
+            physical = layer.physical if isinstance(layer, LayerCallSite) else layer
+            if not isinstance(physical, Layers):
                 raise ValueError(f"Unknown layer type: {type(layer)}")
             with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = layer.forward(
+                hidden_states = layer(
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
                 )
@@ -1048,9 +1061,9 @@ class NemotronHForCausalLM(nn.Module):
 
         self.routed_experts_weights_of_layer = LazyValue(
             lambda: {
-                layer_id: self.model.layers[layer_id].mixer.get_moe_weights()
-                for layer_id in range(self.model.start_layer, self.model.end_layer)
-                if isinstance(self.model.layers[layer_id], NemotronHMoEDecoderLayer)
+                layer_id: layer.mixer.get_moe_weights()
+                for layer_id, layer in enumerate(self.model.layers)
+                if isinstance(layer, NemotronHMoEDecoderLayer)
             }
         )
 

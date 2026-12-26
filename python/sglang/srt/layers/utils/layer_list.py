@@ -141,6 +141,7 @@ def make_pp_layers(
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
     loop: BoundLoop | LoopWindowBuilder | None = None,
+    loop_cache_rows: Optional[Callable] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
@@ -150,7 +151,7 @@ def make_pp_layers(
     """
     from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
 
-    configured = configured_stack_loop()
+    configured = configured_stack_loop(cache_rows=loop_cache_rows)
     if configured is not None:
         if loop is not None:
             raise ValueError(

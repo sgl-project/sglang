@@ -138,7 +138,8 @@ class LayerCallContract(msgspec.Struct, frozen=True, kw_only=True):
     The forward calls ``self.layers[i](...)`` once per layer, in order, and
     passes ``hidden_states`` and ``forward_batch`` by those names or in the
     positions the layer's signature gives them. Its layers return only the
-    hidden states, and carry no state from one call to the next.
+    hidden states unless carry_arg names a keyword whose next value is the
+    second result. Each pass starts with the original carry.
 
     A window's first call site runs every layer of the window with its own
     arguments. ``per_layer_args`` names the arguments the forward may give each
@@ -147,10 +148,30 @@ class LayerCallContract(msgspec.Struct, frozen=True, kw_only=True):
     """
 
     per_layer_args: Tuple[str, ...] = ()
+    written_pp: bool = False
+    carry_arg: str | None = None
+    cache_rows: Callable | None = None
 
 
 # Architectures whose forward meets the contract, verified per model.
 _LOOPABLE_ARCHITECTURES: Dict[str, LayerCallContract] = {
+    "InklingForConditionalGeneration": LayerCallContract(),
+    "NemotronHForCausalLM": LayerCallContract(),
+    "HYV4ForCausalLM": LayerCallContract(
+        written_pp=True, carry_arg="prev_topk_indices"
+    ),
+    "BeamForCausalLM": LayerCallContract(
+        per_layer_args=("capture_previous",), written_pp=True
+    ),
+    "ErgoForCausalLM": LayerCallContract(per_layer_args=("capture",)),
+    "MuseGlimmerForCausalLM": LayerCallContract(),
+    "MuseGlimmerForConditionalGeneration": LayerCallContract(),
+    "MiMoV2ForCausalLM": LayerCallContract(
+        per_layer_args=("captured_last_layer_outputs",)
+    ),
+    "MiMoV2FlashForCausalLM": LayerCallContract(
+        per_layer_args=("captured_last_layer_outputs",)
+    ),
     "GptOssForCausalLM": LayerCallContract(per_layer_args=("capture_output",)),
     "LlamaForCausalLM": LayerCallContract(per_layer_args=("capture_output",)),
     "Qwen2ForCausalLM": LayerCallContract(per_layer_args=("capture_output",)),
@@ -286,6 +307,17 @@ def _window_signature(
     return _CallSignature(signatures.pop())
 
 
+def _save_rows(entries):
+    """Snapshot active recurrent slots before their first write in this forward."""
+    saved = []
+    for indices, tensors in entries:
+        # Graph padding has negative indices. Slot zero is the pool's sink.
+        rows = indices.clamp_min(0).long()
+        for cache in tensors:
+            saved.append((cache, rows, cache.index_select(0, rows)))
+    return saved
+
+
 class _LayerCallAdapter(msgspec.Struct, frozen=True):
     """Adapt the original decoder call signature to the per-step callback."""
 
@@ -307,14 +339,34 @@ class _LayerCallAdapter(msgspec.Struct, frozen=True):
             return stack.physical(index)(*args, **kwargs)
         self._check_layer_independent(arguments)
         hidden_states = arguments["hidden_states"]
+        carry_arg = self.contract.carry_arg
+        carry = arguments[carry_arg] if carry_arg else None
         if index != loop.offset:
             # The window ran whole at its first call site.
-            return hidden_states
+            return (hidden_states, carry) if carry_arg else hidden_states
+
+        saved = {}
 
         def run_layer(layer, step, state):
+            nonlocal carry
+            if self.contract.cache_rows is not None:
+                if step.layer_id not in saved:
+                    saved[step.layer_id] = _save_rows(
+                        self.contract.cache_rows(layer, forward_batch)
+                    )
+                else:
+                    for cache, rows, values in saved[step.layer_id]:
+                        cache.index_copy_(0, rows, values)
             call_args, call_kwargs = self.signature.with_hidden_states(
                 args, kwargs, state
             )
+            if carry_arg:
+                call_kwargs = {
+                    **call_kwargs,
+                    carry_arg: arguments[carry_arg] if step.layer_id == 0 else carry,
+                }
+                output, carry = layer(*call_args, **call_kwargs)
+                return output
             output = layer(*call_args, **call_kwargs)
             if isinstance(output, (tuple, list)):
                 raise NotImplementedError(
@@ -323,9 +375,10 @@ class _LayerCallAdapter(msgspec.Struct, frozen=True):
                 )
             return output
 
-        return loop.run(
+        result = loop.run(
             stack, hidden_states, forward_batch=forward_batch, run_layer=run_layer
         )
+        return (result, carry) if carry_arg else result
 
     def _check_layer_independent(self, arguments: Dict[str, Any]) -> None:
         given = [

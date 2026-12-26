@@ -17,6 +17,7 @@ from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
+from sglang.srt.layers.layer_boundary.residual.post_norm import PostNormAdd
 from sglang.srt.layers.layer_boundary.residual.stream import (
     DeclaredSum,
     OwedOutput,
@@ -809,18 +810,113 @@ class TestCallContract(CustomTestCase):
                     loopable_call_contract(architectures)
 
 
+class TestWindowState(CustomTestCase):
+    def test_recurrent_slots_and_pending_updates(self):
+        """Each evaluation sees the same past. Only the selected pass advances it."""
+
+        class Recurrent(nn.Module):
+            def forward(self, hidden_states, forward_batch):
+                stream = residual_batch.stream_of(forward_batch)
+                stream.write(hidden_states)
+                history = forward_batch.history
+                history[1].add_(hidden_states)
+                return stream.record(history[1], PostNormAdd(torch.square))
+
+        def cache_rows(layer, batch):
+            yield torch.tensor([1], dtype=torch.int32), (batch.history,)
+
+        for strategy in ("first", "last", "last_iteration"):
+            with self.subTest(strategy=strategy):
+                loop = TrainingFreeLoop(
+                    config=_config(start=0, end=1, k=3, cache_strategy=strategy),
+                    contract=LayerCallContract(cache_rows=cache_rows),
+                )
+                layers = _layer_list(
+                    [Recurrent()],
+                    loop=loop,
+                    num_hidden_layers=1,
+                    start_layer=0,
+                    end_layer=1,
+                )
+                batch = _batch(ForwardMode.DECODE)
+                batch.history = torch.tensor([9.0, 0.25, 8.0])
+                residual_batch.start(batch)
+                for _ in range(2):
+                    past = batch.history[1].clone()
+                    stream = residual_batch.stream_of(batch)
+                    stream.write(torch.tensor(0.1))
+                    branch = stream.record(torch.tensor(0.2), PostNormAdd(torch.square))
+                    result = layers[0](branch, batch)
+                    x0 = torch.tensor(0.14)
+                    x = x0
+                    for _ in range(3):
+                        last = x
+                        x = x + (past + x).square() / 3
+                    expected = 0.35 * (x0 + (past + x0).square()) + 0.65 * x
+                    source = {"first": x0, "last": expected, "last_iteration": last}[
+                        strategy
+                    ]
+                    torch.testing.assert_close(result, expected)
+                    torch.testing.assert_close(
+                        batch.history, torch.tensor([9.0, past + source, 8.0])
+                    )
+
+    def test_discrete_carry_restarts_at_each_pass(self):
+        class WithCarry(nn.Module):
+            def forward(self, hidden_states, forward_batch, *, prev_topk_indices):
+                return residual_batch.set_written(
+                    hidden_states + prev_topk_indices, forward_batch
+                ), prev_topk_indices + 1
+
+        loop = TrainingFreeLoop(
+            config=_config(start=0, end=2, k=4),
+            contract=loopable_call_contract(["HYV4ForCausalLM"]),
+        )
+        layers = _layer_list(
+            [WithCarry(), WithCarry()],
+            loop=loop,
+            num_hidden_layers=2,
+            start_layer=0,
+            end_layer=2,
+        )
+        batch = _batch()
+        residual_batch.start(batch)
+        x = torch.zeros(2, 3, 4)
+        carry = 2
+        for i in range(2):
+            x, carry = layers[i](x, batch, prev_topk_indices=carry)
+        self.assertEqual(carry, 4)
+        torch.testing.assert_close(x, torch.full_like(x, 5))
+
+
 class TestListedArchitectureLayers(CustomTestCase):
     def test_decoder_layers_take_the_contract_arguments(self):
         # A renamed argument would bypass the per-layer check or the binding.
         import inspect
 
+        from sglang.srt.models.beam import BeamDecoderLayer
+        from sglang.srt.models.ergo import ErgoBlock
         from sglang.srt.models.gpt_oss import GptOssDecoderLayer
+        from sglang.srt.models.hunyuan_v4 import HYV4DecoderLayer
+        from sglang.srt.models.inkling import InklingDecoderLayer
         from sglang.srt.models.llama import LlamaDecoderLayer
+        from sglang.srt.models.mimo_v2 import MiMoV2DecoderLayer
+        from sglang.srt.models.muse_glimmer import MuseGlimmerDecoderLayer
+        from sglang.srt.models.nemotron_h import Layers
         from sglang.srt.models.qwen2 import Qwen2DecoderLayer
         from sglang.srt.models.qwen3 import Qwen3DecoderLayer
         from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer
 
         for architecture, layer_cls in (
+            ("BeamForCausalLM", BeamDecoderLayer),
+            ("ErgoForCausalLM", ErgoBlock),
+            ("HYV4ForCausalLM", HYV4DecoderLayer),
+            ("InklingForConditionalGeneration", InklingDecoderLayer),
+            ("MiMoV2ForCausalLM", MiMoV2DecoderLayer),
+            ("MiMoV2FlashForCausalLM", MiMoV2DecoderLayer),
+            ("MuseGlimmerForCausalLM", MuseGlimmerDecoderLayer),
+            ("MuseGlimmerForConditionalGeneration", MuseGlimmerDecoderLayer),
+            *(("NemotronHForCausalLM", layer) for layer in Layers),
             ("GptOssForCausalLM", GptOssDecoderLayer),
             ("LlamaForCausalLM", LlamaDecoderLayer),
             ("Qwen2ForCausalLM", Qwen2DecoderLayer),
