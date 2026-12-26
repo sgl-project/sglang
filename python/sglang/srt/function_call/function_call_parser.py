@@ -275,6 +275,7 @@ class FunctionCallParser:
         if isinstance(detector, Glm47MoeDetector):
             detector.use_full_assistant_constraint = (
                 envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+                and (not tools or self.tool_strict_level < ToolStrictLevel.PARAMETER)
                 and not any(tool.function.strict for tool in tools)
             )
         if isinstance(tool_choice, dict):

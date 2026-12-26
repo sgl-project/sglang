@@ -12,6 +12,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.cohere_command4_detector import CohereCommand4Detector
 from sglang.srt.function_call.core_types import StreamingParseResult
@@ -3348,6 +3349,40 @@ class TestGlm47FullAssistantGrammar(unittest.TestCase):
     def _accepts(self, grammar, text):
         matcher = xgr.GrammarMatcher(grammar)
         return matcher.accept_string(text) and matcher.is_completed()
+
+    def test_parameter_strictness_requires_declared_arguments(self):
+        """Level 2 must reject a forced GLM47 call that omits a required argument."""
+        tool = function_tool(
+            name="weather",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        )
+        named = ToolChoice(function=ToolChoiceFuncName(name="weather"))
+        for level in (ToolStrictLevel.OFF, ToolStrictLevel.PARAMETER):
+            with envs.SGLANG_TOOL_STRICT_LEVEL.override(level.value):
+                parser = FunctionCallParser([tool], "glm47")
+            for choice in ("required", named):
+                with self.subTest(level=level, choice=choice):
+                    kind, value = parser.get_structure_constraint(choice)
+                    grammar = (
+                        self.compiler.compile_grammar(value)
+                        if kind == "full_assistant_ebnf"
+                        else self.compiler.compile_structural_tag(value)
+                    )
+                    self.assertEqual(
+                        self._accepts(grammar, "<tool_call>weather</tool_call>"),
+                        level == ToolStrictLevel.OFF,
+                    )
+                    self.assertTrue(
+                        self._accepts(
+                            grammar,
+                            "<tool_call>weather<arg_key>city</arg_key>"
+                            "<arg_value>London</arg_value></tool_call>",
+                        )
+                    )
 
     def test_tool_choice_and_parallel_calls(self):
         alpha = "<tool_call>alpha</tool_call>"
