@@ -1399,8 +1399,6 @@ class HYV4FlashAttention(HYV4Attention):
         alt_stream,
         rope_store: Optional[_MRopePositionStore] = None,
         external_indexer: Optional[nn.Module] = None,
-        *,
-        reduce_results: bool = True,
     ):
         self.is_window_layer = config.layer_types[layer_id] == SLIDING_ATTENTION
         layer_config = copy(config)
@@ -1425,8 +1423,6 @@ class HYV4FlashAttention(HYV4Attention):
                     neox_style=self.rotary_emb.is_neox_style,
                 ),
             )
-        # Standalone DFly attention also owns the sandwich norm.
-        self.o_proj.reduce_results = reduce_results
         if external_indexer is not None:
             self.indexer = external_indexer
         elif self.is_window_layer:
@@ -1484,15 +1480,7 @@ class HYV4FlashAttention(HYV4Attention):
             )
         finally:
             self._gate_input = None
-        if isinstance(out, tuple):
-            out = out[0]
-        if (
-            self.o_proj.reduce_results
-            and self.post_proj_norm is not None
-            and out.shape[0] > 0
-        ):
-            out = self.post_proj_norm(out)
-        return out
+        return out[0] if isinstance(out, tuple) else out
 
 
 class HYV4FlashDenseMLP(DeepseekV2MLP):
@@ -1731,7 +1719,6 @@ class HYV4FlashDecoderLayer(nn.Module):
             f"{prefix}.self_attn",
             alt_stream,
             rope_store=rope_store,
-            reduce_results=False,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)

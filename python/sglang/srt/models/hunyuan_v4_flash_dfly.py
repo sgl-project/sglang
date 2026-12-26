@@ -6,8 +6,15 @@ from torch import nn
 
 from sglang.srt.configs.hy_v4_dfly import DFLY_CHECKPOINT_PREFIX as CHECKPOINT_PREFIX
 from sglang.srt.configs.hy_v4_flash import HYV4FlashDFlyConfig, HYV4FlashTextConfig
-from sglang.srt.layers.layer_boundary import get_attn_tp_context
-from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.output import OutputTransform
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import UNFUSED_NORM_READOUT
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -60,6 +67,26 @@ class HYV4FlashDFlyLayer(DFlyDecoderLayer):
         )
         self._init_norms(config)
         self.mlp: Optional[DeepseekV2MLP] = None
+        # The draft rounds each residual addition before normalizing it.
+        out_norm = self.self_attn.out_norm
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (
+                declare_attn(
+                    read=UNFUSED_NORM_READOUT,
+                    output_transform=OutputTransform(out_norm)
+                    if out_norm is not None
+                    else None,
+                ),
+                self.input_layernorm,
+                {"qkv_latent_func": self.self_attn.prepare_qkv_latent},
+            ),
+            (
+                declare_ffn(
+                    read=UNFUSED_NORM_READOUT, dense_tp_size=get_parallel().tp_size
+                ),
+                self.post_attention_layernorm,
+            ),
+        )
 
     def materialize_mlp(self, width: int, device, dtype) -> None:
         if self.mlp is not None:
@@ -77,25 +104,19 @@ class HYV4FlashDFlyLayer(DFlyDecoderLayer):
                     intermediate_size=width,
                     hidden_act=self.hidden_act,
                     quant_config=self.quant_config,
-                    reduce_results=True,
+                    reduce_results=False,
+                    allow_fused_down=False,
                     prefix=f"{self.prefix}.mlp",
                 )
         finally:
             torch.set_default_dtype(previous)
 
-    def forward(self, positions, hidden, residual, forward_batch, zero_allocator):
-        if residual is not None:
-            hidden = hidden + residual
-        residual = hidden
-        x = self.input_layernorm(hidden)
-        context = get_attn_tp_context()
-        context.set_attn_inputs(
-            AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
-        )
-        x = self._attend(positions, x, forward_batch, zero_allocator)
-        hidden = x + residual
-        residual = hidden
-        return self.mlp(self.post_attention_layernorm(hidden)), residual
+    def forward(self, positions, hidden, forward_batch, zero_allocator):
+        hidden = self.attn_boundary.prepare(hidden, forward_batch)
+        hidden = self._attend(positions, hidden, forward_batch, zero_allocator)
+        hidden = self.attn_boundary.finish(hidden, forward_batch)
+        hidden = self.ffn_boundary.prepare(hidden, forward_batch)
+        return self.ffn_boundary.finish(self.mlp(hidden), forward_batch)
 
 
 class HYV4FlashDFlyFusion(HYV4DFlyFusion):
@@ -127,10 +148,11 @@ class HYV4FlashDFly(DFlyDraftModel):
     ):
         super().__init__()
         self.dfly_config = dfly_config
-        self.layers = nn.ModuleList(
-            HYV4FlashDFlyLayer(config, i, target_layer, quant_config)
-            for i, target_layer in enumerate(dfly_config.target_kv_layers)
-        )
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                HYV4FlashDFlyLayer(config, i, target_layer, quant_config)
+                for i, target_layer in enumerate(dfly_config.target_kv_layers)
+            )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mtp_fusion = HYV4FlashDFlyFusion(config)
         self.hidden_correction = HYV4FlashDFlyHiddenCorrection(config)
@@ -205,12 +227,12 @@ class HYV4FlashDFly(DFlyDraftModel):
     ) -> torch.Tensor:
         bs, width = block_ids.shape
         hidden, zero_allocator = self._embed_block(block_ids, target_hidden, width)
-        residual = None
+        residual_batch.start(forward_batch)
         for layer in self.layers:
-            hidden, residual = layer(
-                positions, hidden, residual, forward_batch, zero_allocator
-            )
-        hidden = self.norm(hidden + residual).view(bs, width, -1)
+            hidden = layer(positions, hidden, forward_batch, zero_allocator)
+        hidden = residual_batch.fold(hidden, forward_batch)
+        hidden = residual_batch.take_output(hidden, forward_batch)
+        hidden = self.norm(hidden).view(bs, width, -1)
         return self._greedy_drafts(hidden, block_ids[:, 0], self._greedy)
 
     def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
