@@ -546,6 +546,16 @@ def _local_prefill_cuda_graph_vote(
         and not backend_vote(local_batch)
     ):
         return False
+    # Keep the schedule-time vote identical to forward-time graph selection:
+    # ordinary batches (and DiffusionGemma FA4 full graphs) use None, pure
+    # block-causal dLLM prefill uses True, and all other dLLM phases are
+    # explicitly ineligible.
+    dllm_prefill = None
+    if (
+        local_batch.dllm_config is not None
+        and prefill_graph_runner.dllm_attention is None
+    ):
+        dllm_prefill = local_batch.is_dllm_prefill and mode == ForwardMode.EXTEND
     return prefill_graph_runner.can_replay_locally(
         batch_size=local_batch.batch_size(),
         num_tokens=num_tokens,
@@ -560,6 +570,7 @@ def _local_prefill_cuda_graph_vote(
             for mm_input in local_batch.multimodal_inputs or ()
         ),
         lora_ineligible=prefill_graph_runner.enable_lora,
+        dllm_prefill=dllm_prefill,
         is_mixed=mode == ForwardMode.MIXED,
         batch_max_context_len=(
             int(local_batch.seq_lens_cpu.max().item())

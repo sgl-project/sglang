@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from sglang.srt.dllm.blocks import DllmStep, OutputBlocks
+from sglang.srt.dllm.config import uses_multi_block_prefill
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
     AddReqResult,
@@ -22,10 +24,13 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.prefill_match import MatchScope
 
 
-def block_quota(config: DllmConfig, *, input_tokens: int) -> int:
+def block_quota(
+    config: DllmConfig, *, input_tokens: int, is_prefill: bool | None = None
+) -> int:
     if config.requires_separate_context_encoding:
         return input_tokens
-    return config.max_running_requests * config.block_size
+    block_width = config.prefill_block_size if is_prefill else config.block_size
+    return config.max_running_requests * block_width
 
 
 class DllmAdmission:
@@ -35,7 +40,12 @@ class DllmAdmission:
         self.adder = adder
         self.blocked_on_kv = False
         self._width = config.block_size
+        self._prefill_width = max(config.block_size, config.prefill_block_size)
         self._separate = config.requires_separate_context_encoding
+        self._multi_block = uses_multi_block_prefill(config)
+
+    def _prefill_align(self) -> int:
+        return math.lcm(self.adder.page_size, self._width)
 
     def _output_span(self, req: Req) -> int:
         remaining = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
@@ -46,15 +56,20 @@ class DllmAdmission:
     def _incoming_block(self, req: Req) -> BlockConstraint:
         # A host hit can move the prefix under the adder's temporary pin.
         # Synthetic masks cover output positions already priced in the span.
-        width, end = self._width, None
+        width, end, align = self._width, None, None
         if self._separate:
             if req.is_dllm_prefill():
                 width, end = None, req.dllm_block_offset
             else:
                 end = len(req.full_untruncated_fill_ids)
+        elif self._multi_block and req.is_dllm_prefill():
+            width = self._prefill_width
+            end = req.seqlen // self._width * self._width
+            align = self._width
         return BlockConstraint(
             width=width,
             end=end,
+            align=align,
             input_tokens=req.seqlen,
             output_tokens=self._output_span(req),
         )
@@ -88,9 +103,13 @@ class DllmAdmission:
         reuses_kv = reuses_block_kv(req)
         memory.prepare_block_for_pricing(req)
         step = req.next_dllm_step()
-        context = step.mode == ForwardMode.EXTEND
-        minimum = 1 if context else step.width
-        if self.adder.rem_block_tokens < minimum:
+        separate_context = self._separate and step.mode == ForwardMode.EXTEND
+        block_prefill = self._multi_block and step.is_prefill
+        align = self._prefill_align() if block_prefill else 1
+        minimum = 1 if separate_context else (align if block_prefill else step.width)
+        if self.adder.rem_block_tokens < minimum or (
+            block_prefill and self.adder.rem_input_tokens < minimum
+        ):
             return AddReqResult.NO_TOKEN
         limit = step.width if reuses_kv else self._fresh_limit(req, step)
         if limit <= 0:
@@ -102,10 +121,16 @@ class DllmAdmission:
         length = len(req.full_untruncated_fill_ids) - req.prefix_len
         if req.dllm_incomplete_ids:
             length = len(req.dllm_incomplete_ids)
-        elif context:
+        elif step.mode == ForwardMode.EXTEND:
             length = min(length, step.width)
         extend = min(length, limit)
-        if context and not self.adder.mm_patches_fit(
+        if block_prefill:
+            extend = extend // align * align
+            if extend <= 0:
+                if req.kv.holds_kv:
+                    self.blocked_on_kv = True
+                return AddReqResult.NO_TOKEN
+        if separate_context and not self.adder.mm_patches_fit(
             req, req.prefix_len, req.prefix_len + extend
         ):
             return AddReqResult.NO_TOKEN
@@ -126,8 +151,23 @@ class DllmAdmission:
     def _fresh_limit(self, req: Req, step: DllmStep) -> int:
         memory = self.adder.memory_budget
         remaining = self.adder.rem_block_tokens
-        if step.mode == ForwardMode.EXTEND:
+        if self._separate and step.mode == ForwardMode.EXTEND:
             return memory.max_extend_tokens(req, limit=remaining)
+        if self._multi_block and step.is_prefill:
+            align = self._prefill_align()
+            budget = min(remaining, self.adder.rem_input_tokens, step.width)
+            budget = budget // align * align
+            if budget < align:
+                return 0
+            if budget == align:
+                return align if memory.can_fit_block(req, width=align) else 0
+            max_mem = memory.max_extend_tokens(req, limit=budget)
+            extend = max(align, min(budget, max_mem) // align * align)
+            if memory.can_fit_block(req, width=extend):
+                return extend
+            if extend > align and memory.can_fit_block(req, width=align):
+                return align
+            return 0
         if remaining < step.width or not memory.can_fit_block(
             req, width=step.width, check_current=self._separate
         ):
@@ -136,6 +176,8 @@ class DllmAdmission:
 
     def _can_try_incoming(self, req: Req, step: DllmStep) -> bool:
         if self.adder.rem_block_tokens <= 0:
+            return False
+        if self._multi_block and step.is_prefill and self.adder.rem_input_tokens <= 0:
             return False
         # A mixed pass can still use retained KV. With per-request pricing,
         # a different prefix can change the cost of the next write.

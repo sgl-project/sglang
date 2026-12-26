@@ -286,6 +286,10 @@ class AttentionBackend(ABC):
     prefill_cuda_graph_default_max_seq_len: Optional[int] = None
     dllm_attention = None
 
+    def supports_dllm_prefill_cuda_graph(self) -> bool:
+        """Whether this backend supports Breakable prefill graphs for dLLM."""
+        return False
+
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int
     ) -> Optional[AttentionGraphVariants]:

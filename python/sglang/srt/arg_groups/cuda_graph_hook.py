@@ -332,6 +332,18 @@ def apply_deepep_adjustments(server_args: Any):
     if cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE:
         bs = cfg.cuda_graph_config.prefill.bs
         if bs is None:
+            if cfg.dllm_algorithm is not None:
+                from sglang.srt.dllm.config import (
+                    DllmConfig,
+                    uses_multi_block_prefill,
+                )
+
+                if uses_multi_block_prefill(DllmConfig.from_server_args(server_args)):
+                    # Multi-block dLLM installs its own aggregate-token buckets
+                    # at memory sizing, which runs only while `bs` is unset.
+                    # That generator already steps by a multiple of 8 under
+                    # DeepEP (memory_hook.dllm_prefill_graph_alignment).
+                    return
             # 2048 = documented prefill default; max_bs unresolved here.
             max_bs = cfg.cuda_graph_config.prefill.max_bs or 2048
             bs = generate_prefill_cuda_graph_batch_sizes(max_bs)

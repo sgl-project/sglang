@@ -192,13 +192,19 @@ class BlockConstraint(msgspec.Struct, frozen=True, kw_only=True):
     output_tokens: int
     width: Optional[int] = None
     end: Optional[int] = None
+    align: Optional[int] = None
 
-    def length(self, *, prefix_len: int, remaining: int) -> int:
+    def length(self, *, prefix_len: int, remaining: int, page_size: int = 1) -> int:
         if self.end is None:
             assert self.width is not None, "An indivisible block needs a width"
             return self.width if remaining >= self.width else 0
         length = min(remaining, self.end - prefix_len)
-        return length if self.width is None else min(length, self.width)
+        if self.width is not None:
+            length = min(length, self.width)
+        if self.align is not None:
+            step = math.lcm(page_size, self.align)
+            return length // step * step
+        return length
 
 
 class PrefillAdder:
@@ -1246,12 +1252,15 @@ class PrefillAdder:
         replay_len = prefill_replay_len(req, prefix_len)
         chunk_limit = self.rem_chunk_tokens
         if block is not None and block.end is not None:
-            # A bounded input can split even when ordinary chunking is off.
-            chunk_limit = (
-                self.rem_block_tokens
-                if chunk_limit is None
-                else min(chunk_limit, self.rem_block_tokens)
-            )
+            if block.align is not None:
+                chunk_limit = min(self.rem_block_tokens, self.rem_input_tokens)
+            else:
+                # A bounded input can split even when ordinary chunking is off.
+                chunk_limit = (
+                    self.rem_block_tokens
+                    if chunk_limit is None
+                    else min(chunk_limit, self.rem_block_tokens)
+                )
         if chunk_limit is not None and replay_len:
             # The replay rows share the chunk with the extend.
             chunk_limit -= replay_len
@@ -1278,7 +1287,11 @@ class PrefillAdder:
             chunk_limit=chunk_limit,
             # The cut below lands on this alignment: no admitted limit is
             # below it, so a request is never cut to an empty chunk.
-            chunk_align=truncation_align_size,
+            chunk_align=(
+                math.lcm(self.page_size, block.align)
+                if block is not None and block.align is not None
+                else truncation_align_size
+            ),
             host_hit_tokens=host_hit_length,
         )
         if not can_admit:
@@ -1286,7 +1299,8 @@ class PrefillAdder:
 
         # Without chunking, allow the first request even above the input cap.
         if (
-            not self.has_chunk_budget
+            (block is None or block.align is None)
+            and not self.has_chunk_budget
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
@@ -1305,15 +1319,21 @@ class PrefillAdder:
             assert truncation_align_size is None, (
                 "Block boundaries do not support an additional truncation alignment"
             )
-            remaining = self.rem_block_tokens
+            remaining = (
+                min(self.rem_block_tokens, self.rem_input_tokens)
+                if block.align is not None
+                else self.rem_block_tokens
+            )
             if block.end is not None and chunk_tokens_limit is not None:
                 remaining = min(remaining, chunk_tokens_limit)
-            extend_len = block.length(prefix_len=prefix_len, remaining=remaining)
+            extend_len = block.length(
+                prefix_len=prefix_len, remaining=remaining, page_size=self.page_size
+            )
             if extend_len <= 0:
                 return AddReqResult.OTHER
-            if block.end is None and not self.memory_budget.can_fit_block(
-                req, width=extend_len
-            ):
+            if (
+                block.end is None or block.align is not None
+            ) and not self.memory_budget.can_fit_block(req, width=extend_len):
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:

@@ -61,6 +61,7 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
             return_logprob=False,
             extend_prefix_lens_cpu=None,
             input_ids=list(range(4)),
+            dllm_config=None,
             bidir_blocks=None,
         )
 

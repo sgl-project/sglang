@@ -2521,23 +2521,52 @@ def _dllm_overlap_disable(view: Any) -> dict:
 def _dllm_page_size(view: Any) -> dict:
     if view.dllm_algorithm is None:
         return {}
-    from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
 
-    config = DllmConfig.from_server_args(view)
-    if not view.disable_radix_cache and view.page_size % config.block_size != 0:
-        logger.warning(
-            f"Setting page size to {config.block_size} for diffusion LLM inference"
+    dllm_config = DllmConfig.from_server_args(view)
+    block_size = dllm_config.block_size
+
+    if not view.disable_radix_cache and view.page_size % block_size != 0:
+        # The radix cache matches prefixes a page at a time, so a page size that
+        # does not divide the block size cannot express a dLLM block boundary.
+        logger.warning(f"Setting page size to {block_size} for diffusion LLM inference")
+        return {"page_size": block_size}
+
+    page_size = min(view.page_size, block_size)
+
+    # Multi-block prefill aligns chunks to lcm(page_size, block_size), so a
+    # non-divisor page_size under --disable-radix-cache leaves prompts from
+    # block_size to lcm - 1 tokens unschedulable and strands intermediate
+    # prefill graph buckets.
+    alignment = math.lcm(page_size, block_size)
+    if alignment != block_size and uses_multi_block_prefill(dllm_config):
+        chunked = view.chunked_prefill_size
+        divisors = [
+            d
+            for d in range(1, block_size + 1)
+            if block_size % d == 0
+            and (chunked is None or chunked <= 0 or chunked % d == 0)
+        ]
+        divisors_text = ", ".join(str(d) for d in divisors)
+        raise ValueError(
+            f"dLLM multi-block prefill needs a page size that divides the "
+            f"block size: page_size={view.page_size} against "
+            f"block_size={block_size} aligns prefill chunks to {alignment}, "
+            f"which leaves prompts of {block_size} to {alignment - 1} tokens "
+            f"unschedulable. Pick a valid divisor ({divisors_text}), drop "
+            "--disable-radix-cache so the page size is coerced, or omit "
+            "--dllm-prefill-block-size."
         )
-        return {"page_size": config.block_size}
-    if view.page_size > config.block_size:
-        # The page size must not exceed the DLLM block size.
-        logger.warning(
-            "WARNING: "
-            f"The page size {view.page_size} should not be larger than dllm block size {config.block_size}."
-            f"Page size now falls back to {config.block_size}"
-        )
-        return {"page_size": config.block_size}
-    return {}
+
+    if page_size == view.page_size:
+        return {}
+    # The page size must not exceed the DLLM block size.
+    logger.warning(
+        "WARNING: "
+        f"The page size {view.page_size} should not be larger than dllm block size {block_size}."
+        f"Page size now falls back to {block_size}"
+    )
+    return {"page_size": page_size}
 
 
 def validate_declarations(

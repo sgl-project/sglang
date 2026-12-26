@@ -95,6 +95,7 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
@@ -698,6 +699,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
     rids: Optional[List[str]] = None
+    # Diffusion LLM config and scheduler-selected pure-prefill phase.
+    dllm_config: Optional[DllmConfig] = None
+    is_dllm_prefill: bool = False
     # A one-request batch's committed KV length, which can lag one verify: a host-side
     # lower bound attention graph variants select on; None for several requests
     attention_kv_len_lower_bound: Optional[int] = None
@@ -1227,6 +1231,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            dllm_config=batch.dllm_config,
+            is_dllm_prefill=batch.is_dllm_prefill,
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
@@ -1302,8 +1308,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 model_runner.lora_manager.reset_lora_batch()
             return ret
 
-        # A dLLM denoise pass rewrites a fixed-size block in place. Context
-        # encoding uses the ordinary EXTEND position path below.
+        # A dLLM denoise pass rewrites a fixed-size block in place. Pure dLLM
+        # prefill (including separate context encoding) is a regular EXTEND
+        # batch and uses the dynamic position path below, so positions match
+        # its possibly multi-block extend length.
         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
             block_size = batch.dllm_config.block_size
             positions_dtype = torch.int64 if is_hip() or _is_npu else torch.int32

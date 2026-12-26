@@ -126,6 +126,9 @@ class HybridAttnBackend(AttentionBackend):
     def dllm_attention(self):
         return self.prefill_backend.dllm_attention
 
+    def supports_dllm_prefill_cuda_graph(self) -> bool:
+        return self.prefill_backend.supports_dllm_prefill_cuda_graph()
+
     @property
     def supports_prefill_cuda_graph_max_context_size(self) -> bool:
         return self.prefill_backend.supports_prefill_cuda_graph_max_context_size

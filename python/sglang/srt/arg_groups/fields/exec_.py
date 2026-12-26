@@ -1412,6 +1412,10 @@ class ExecDllm(msgspec.Struct):
             action=argparse.BooleanOptionalAction,
         ),
     ] = True
+    dllm_prefill_block_size: A[
+        Optional[int],
+        "Maximum tokens a dLLM request may pure-prefill per scheduling round. Defaults to the model decode block_size to keep single-block decode CUDA graph execution. Pass a larger multiple of block_size to opt into multi-block pure prefill. Overrides prefill_block_size in --dllm-algorithm-config.",
+    ] = None
 
 
 class ExecDeterministic(msgspec.Struct):

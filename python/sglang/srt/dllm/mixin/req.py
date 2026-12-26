@@ -110,6 +110,9 @@ class ReqDllmMixin:
         return token_ids
 
     def _init_fill_ids_for_dllm(self: Req):
+        # A pure prefill round can extend more than one dLLM decode block.
+        # Keep the decode position base in sync with the actual amount of KV
+        # committed by the preceding round rather than assuming one block.
         if self.dllm_incomplete_ids:
             prefix_len = self.prefix_len
             assert len(self.dllm_incomplete_ids) == self.dllm_config.block_size
@@ -136,15 +139,16 @@ class ReqDllmMixin:
             self.dllm_block_offset = (
                 0
                 if not self.dllm_initialized
-                else self.dllm_block_offset + self.dllm_config.block_size
+                else (
+                    self.extend_end
+                    if self.extend_end is not None
+                    else self.dllm_block_offset
+                )
             )
             self.full_untruncated_fill_ids = (
                 self.origin_input_ids
                 + self.output_ids
-                + array(
-                    "q",
-                    [self.dllm_config.mask_id] * self.dllm_config.block_size,
-                )
+                + array("q", [self.dllm_config.mask_id] * self.dllm_config.block_size)
             )
 
     def _update_block_offset_for_dllm(self):

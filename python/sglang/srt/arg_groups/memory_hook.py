@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 from typing import Any, Optional, Sequence
 
 from sglang.srt.arg_groups.arg_utils import with_fallback
@@ -31,6 +32,11 @@ from sglang.srt.utils.device import get_device_memory_capacity
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
+
+# DeepEP a2a can hang capturing a breakable prefill bucket that is not a
+# multiple of this (see cuda_graph_hook.apply_deepep_adjustments, which rounds
+# the generic schedule up to it).
+_DEEPEP_PREFILL_BUCKET_MULTIPLE = 8
 
 
 def finalize_prefill_token_budget(server_args: Any) -> None:
@@ -88,6 +94,178 @@ def handle_offload_compatibility(server_args: Any) -> None:
         )
 
 
+def dllm_prefill_graph_alignment(
+    server_args: Any, *, dllm_config: Any = None
+) -> Optional[int]:
+    """Bucket granularity for opt-in multi-block pure dLLM prefill graphs.
+
+    Returns ``block_size`` (or ``lcm(block_size, 8)`` under DeepEP) when
+    multi-block pure dLLM prefill uses Breakable CUDA graphs, and ``None``
+    otherwise so default single-block launches keep the baseline schedule.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.dllm_algorithm is None:
+        return None
+    if cfg.cuda_graph_config.prefill.backend != Backend.BREAKABLE:
+        return None
+
+    from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
+
+    if dllm_config is None:
+        dllm_config = DllmConfig.from_server_args(server_args)
+    if not uses_multi_block_prefill(dllm_config):
+        return None
+    if resolved_view(server_args).moe_a2a_backend == "deepep":
+        return math.lcm(dllm_config.block_size, _DEEPEP_PREFILL_BUCKET_MULTIPLE)
+    return dllm_config.block_size
+
+
+def _bound_dllm_prefill_buckets(
+    *,
+    alignment: int,
+    prefill_block_size: int,
+    max_tokens: int,
+    max_buckets: int,
+    generic_buckets: Sequence[int],
+) -> list[int]:
+    if max_tokens < alignment:
+        return []
+    if max_tokens // alignment <= max_buckets:
+        return list(range(alignment, max_tokens + 1, alignment))
+
+    # Keep full-chunk totals and alignment-snapped generic buckets within the
+    # baseline capture count so graph memory stays bounded on small blocks.
+    chunk_step = math.lcm(alignment, prefill_block_size)
+    anchors: set[int] = {alignment, max_tokens}
+    if max_tokens // chunk_step <= max_buckets:
+        anchors.update(range(chunk_step, max_tokens + 1, chunk_step))
+    snapped = {
+        size // alignment * alignment
+        for size in generic_buckets
+        if alignment <= size <= max_tokens
+    }
+    merged = sorted(anchors | snapped)
+    if len(merged) <= max_buckets:
+        return merged
+
+    ordered_anchors = sorted(anchors)
+    if len(ordered_anchors) >= max_buckets:
+        if max_buckets == 1:
+            return [max_tokens]
+        last = len(ordered_anchors) - 1
+        indices = {round(i * last / (max_buckets - 1)) for i in range(max_buckets)}
+        return [ordered_anchors[i] for i in sorted(indices)]
+
+    extras = [value for value in merged if value not in anchors]
+    remaining = max_buckets - len(ordered_anchors)
+    if remaining == 1:
+        picked = [extras[len(extras) // 2]]
+    else:
+        last = len(extras) - 1
+        indices = {round(i * last / (remaining - 1)) for i in range(remaining)}
+        picked = [extras[i] for i in sorted(indices)]
+    return sorted(ordered_anchors + picked)
+
+
+def generate_dllm_prefill_cuda_graph_batch_sizes(
+    server_args: Any, max_bs: int
+) -> Optional[list[int]]:
+    """Generate aligned aggregate-token buckets for multi-block dLLM prefill.
+
+    Bidirectional block attention requires exact bucket matches in
+    ``PrefillCudaGraphRunner``. Returns ``None`` for default single-block runs
+    and caps multi-block capture counts to the baseline prefill bucket budget.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.dllm_algorithm is None:
+        return None
+    if cfg.cuda_graph_config.prefill.backend != Backend.BREAKABLE:
+        return None
+
+    from sglang.srt.arg_groups.cuda_graph_hook import (
+        generate_prefill_cuda_graph_batch_sizes,
+    )
+    from sglang.srt.dllm.config import DllmConfig
+
+    dllm_config = DllmConfig.from_server_args(server_args)
+    alignment = dllm_prefill_graph_alignment(server_args, dllm_config=dllm_config)
+    if alignment is None:
+        return None
+
+    max_tokens = dllm_config.prefill_block_size * dllm_config.max_running_requests
+    if cfg.max_prefill_tokens is not None:
+        max_tokens = min(max_tokens, cfg.max_prefill_tokens)
+    max_tokens = min(max_tokens, max_bs)
+    max_tokens = max_tokens // alignment * alignment
+    generic_buckets = generate_prefill_cuda_graph_batch_sizes(max_bs)
+    max_buckets = max(1, len(generic_buckets))
+    exact_count = max_tokens // alignment if max_tokens > 0 else 0
+    capture_bs = _bound_dllm_prefill_buckets(
+        alignment=alignment,
+        prefill_block_size=dllm_config.prefill_block_size,
+        max_tokens=max_tokens,
+        max_buckets=max_buckets,
+        generic_buckets=generic_buckets,
+    )
+    if not capture_bs:
+        logger.warning(
+            "No dLLM prefill CUDA graph bucket fits alignment=%d within "
+            "the prefill budget. Pure dLLM prefill will run eager.",
+            alignment,
+        )
+    elif len(capture_bs) < exact_count:
+        logger.info(
+            "Bounded dLLM prefill CUDA graph buckets to %d of %d aligned "
+            "totals: alignment=%d, max_tokens=%d. Totals between buckets "
+            "run eager.",
+            len(capture_bs),
+            exact_count,
+            alignment,
+            max_tokens,
+        )
+    elif alignment != dllm_config.block_size:
+        logger.info(
+            "Configured %d dLLM prefill CUDA graph buckets: alignment=%d, "
+            "coarsened from the %d-token block for DeepEP, max_tokens=%d. "
+            "Prefill totals that miss a bucket run eager.",
+            len(capture_bs),
+            alignment,
+            dllm_config.block_size,
+            max_tokens,
+        )
+    else:
+        logger.info(
+            "Configured %d exact dLLM prefill CUDA graph buckets: "
+            "alignment=%d, max_tokens=%d",
+            len(capture_bs),
+            alignment,
+            max_tokens,
+        )
+    return capture_bs
+
+
+def generate_effective_prefill_cuda_graph_batch_sizes(
+    server_args: Any, max_bs: int
+) -> list[int]:
+    """Use dLLM prefill buckets when multi-block prefill is active, else generic."""
+    from sglang.srt.arg_groups.cuda_graph_hook import (
+        generate_prefill_cuda_graph_batch_sizes,
+    )
+
+    dllm_capture_bs = generate_dllm_prefill_cuda_graph_batch_sizes(server_args, max_bs)
+    if dllm_capture_bs is not None:
+        return dllm_capture_bs
+    capture_bs = generate_prefill_cuda_graph_batch_sizes(max_bs)
+    cfg = resolving_view(server_args)
+    if (
+        cfg.dllm_algorithm is not None
+        and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+        and resolved_view(server_args).moe_a2a_backend == "deepep"
+    ):
+        return sorted({((b + 7) // 8) * 8 for b in capture_bs})
+    return capture_bs
+
+
 def handle_gpu_memory_settings(server_args: Any):
     """
     Configure GPU memory-dependent settings including
@@ -117,7 +295,6 @@ def handle_gpu_memory_settings(server_args: Any):
     from sglang.srt.arg_groups.cuda_graph_hook import (
         generate_cpu_graph_batch_sizes,
         generate_decode_cuda_graph_batch_sizes,
-        generate_prefill_cuda_graph_batch_sizes,
     )
 
     cfg = resolving_view(server_args)
@@ -241,8 +418,10 @@ def handle_gpu_memory_settings(server_args: Any):
             )
 
     if prefill_cuda_graph_config.bs is None:
-        prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
-            prefill_cuda_graph_config.max_bs
+        prefill_cuda_graph_config.bs = (
+            generate_effective_prefill_cuda_graph_batch_sizes(
+                server_args, prefill_cuda_graph_config.max_bs
+            )
         )
 
     if cuda_graph_config != cfg.cuda_graph_config:

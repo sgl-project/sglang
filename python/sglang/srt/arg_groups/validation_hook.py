@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.choices import (
     removed_choice_message,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
@@ -651,6 +652,10 @@ def check_server_args(server_args: Any):
     # Check two batch overlap backend requirement.
     check_two_batch_overlap(server_args)
 
+    check_dllm_speculative_decoding(server_args)
+
+    check_dllm_deterministic_inference(server_args)
+
     # Check communications compression
     if cfg.enable_quant_communications and cfg.tp_size == 1:
         raise ValueError("Communications quantization is only used with tp_size != 1")
@@ -1149,6 +1154,44 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
 
 
+def check_dllm_speculative_decoding(server_args: Any):
+    """dLLM runs its own denoising loop, so a draft/verify path has no meaning.
+
+    It also keeps `max_running_requests` still after memory sizing: the
+    speculative handlers fill it with 48 at a later slot, which would push
+    prefill totals past the dLLM graph buckets already sized and reserved for.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.dllm_algorithm is not None and cfg.speculative_algorithm is not None:
+        raise ValueError(
+            "--speculative-algorithm is not supported with diffusion LLM "
+            "inference (--dllm-algorithm): dLLM decodes a masked block per "
+            "step rather than verifying draft tokens."
+        )
+
+
+def check_dllm_deterministic_inference(server_args: Any):
+    """Reject FlashInfer deterministic prefill with dLLM block truncation.
+
+    FlashInfer deterministic mode sets a split-tile truncation alignment that
+    conflicts with dLLM block-aligned prefill boundaries.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.dllm_algorithm is None or not cfg.enable_deterministic_inference:
+        return
+    prefill_backend, _ = attention_backends_of(cfg)
+    if prefill_backend == "flashinfer":
+        raise ValueError(
+            "--enable-deterministic-inference with the FlashInfer prefill "
+            "attention backend is not supported with diffusion LLM inference "
+            "(--dllm-algorithm): dLLM aligns prefill truncation to the "
+            "denoising block size, which conflicts with FlashInfer's "
+            "deterministic split-tile alignment. Use --attention-backend triton "
+            "with --cuda-graph-backend-decode disabled, or disable deterministic "
+            "inference."
+        )
+
+
 def default_unset_prefill_decode_interval(server_args: Any):
     """Leave Qwen3-VL Hopper free to pick 22; everyone else stays disabled."""
     from sglang.srt.arg_groups.overrides import declare_resolution
@@ -1267,6 +1310,11 @@ def check_two_batch_overlap(server_args: Any):
     # the other ubatch's compute), which requires DP attention. Enabling it
     # there needs no extra opt-in env flag.
     cfg = resolving_view(server_args)
+    if cfg.enable_two_batch_overlap and cfg.dllm_algorithm is not None:
+        raise ValueError(
+            "--enable-two-batch-overlap is not supported with diffusion LLM "
+            "inference (--dllm-algorithm)."
+        )
 
     if (
         cfg.enable_two_batch_overlap

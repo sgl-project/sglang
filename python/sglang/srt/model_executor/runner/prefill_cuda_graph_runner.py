@@ -184,6 +184,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
 )
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_flags,
     get_forward,
@@ -197,6 +198,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     is_cuda,
     is_gfx95_supported,
+    is_hip,
     is_npu,
 )
 from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
@@ -474,6 +476,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # Full graphs of a model with an engram hasher: its staged history rows.
     _engram_history: Optional[torch.Tensor] = None
     dllm_attention = None
+    _require_exact_dllm_dp_bucket = False
 
     @property
     def captured_mha_companion(self) -> bool:
@@ -490,6 +493,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
         super().__init__(model_runner)
         self.dllm_attention = model_runner.attn_backend.dllm_attention
+        self._require_exact_dllm_dp_bucket = (
+            self._requires_exact_dllm_dp_bucket(
+                self.dllm_attention, model_runner.server_args
+            )
+            if self.dllm_attention is None
+            and get_exec().dllm.dllm_algorithm is not None
+            else False
+        )
         self._backend_can_run_prefill_cuda_graph = (
             self.dllm_attention.can_run_prefill_cuda_graph
             if self.dllm_attention is not None
@@ -1649,17 +1660,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         capture_hidden_mode,
         return_logprob: bool,
         lora_ineligible: bool = False,
+        dllm_prefill: Optional[bool] = None,
         is_mixed: bool = False,
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
         has_bidir_blocks: bool = False,
     ) -> bool:
-        """Rank-local replay eligibility: the single source of truth for
-        ``can_run_graph`` (ForwardBatch, forward time) and the dp mlp-sync
-        vote (ScheduleBatch, schedule time) — all dp ranks must reach the
-        same replay-vs-eager decision or their collectives mismatch. Pass
-        ``capture_hidden_mode=None`` when unknown at the call site (it is
-        rank-uniform; forward-time-only checking cannot split the group).
+        """Rank-local replay eligibility shared by forward-time and DP vote.
+
+        ``dllm_prefill`` is tri-state: ``None`` for ordinary prefill, ``False``
+        for a dLLM batch that cannot use the ordinary EXTEND graph, and ``True``
+        for a scheduler-declared pure dLLM prefill eligible for the stricter
+        exact-bucket FlashInfer/Breakable/CUDA capability gates below.
         """
         if getattr(
             self, "enable_cp_bcg_capture", False
@@ -1686,6 +1698,31 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # schedule-time vote derives this from enable_lora alone.
         if lora_ineligible:
             return False
+        if dllm_prefill is False:
+            return False
+        if dllm_prefill is True:
+            # LLaDA chunks use bidirectional attention. Until padded-tail KV
+            # semantics have parity coverage, require an exact capture bucket.
+            cg_config = (
+                get_exec().graph.cuda_graph_config
+                if get_context().is_config_namespace_published("exec")
+                else None
+            )
+            configured_bs = cg_config.prefill.bs if cg_config is not None else None
+            if (
+                num_tokens is None
+                or num_tokens not in self.capture_num_tokens
+                or (configured_bs is not None and num_tokens not in configured_bs)
+            ):
+                return False
+            if self.prefill_backend_name != Backend.BREAKABLE:
+                return False
+            device_type = torch.device(self.device).type
+            if device_type != "cuda" or is_hip() or is_npu():
+                return False
+            if not self.model_runner.attn_backend.supports_dllm_prefill_cuda_graph():
+                return False
+
         if is_mixed and getattr(self, "prefer_eager_mixed_prefill", False):
             return False
         if input_embeds is not None:
@@ -1743,7 +1780,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return True
 
+    @staticmethod
+    def _requires_exact_dllm_dp_bucket(dllm_attention: Any, server_args: Any) -> bool:
+        if dllm_attention is not None or server_args.dllm_algorithm is None:
+            return False
+        from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
+
+        dllm_config = DllmConfig.from_server_args(server_args)
+        return dllm_config is not None and uses_multi_block_prefill(dllm_config)
+
     def can_replay_dp_padding(self, logical_counts, bucket_tokens) -> bool:
+        # Block-causal dLLM prefill graphs require every non-idle rank visible
+        # here to match bucket_tokens until padded-tail KV has parity coverage.
+        if self._require_exact_dllm_dp_bucket and any(
+            count and count != bucket_tokens for count in logical_counts
+        ):
+            return False
         route_matches = self._backend_prefill_graph_replay_matches_eager
         # Request-count checks already passed the local votes. Recheck every
         # rank's reduction route against the shared bucket before DP padding.
@@ -1785,6 +1837,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return forward_batch
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # Pure dLLM prefill may reuse the ordinary EXTEND graph only under the
+        # strict capability gates in can_replay_locally; decode and other dLLM
+        # phases stay on their dedicated eager/decoder paths.
+        dllm_prefill = None
+        if forward_batch.dllm_config is not None and self.dllm_attention is None:
+            if (
+                not forward_batch.is_dllm_prefill
+                or forward_batch.forward_mode != ForwardMode.EXTEND
+            ):
+                return False
+            dllm_prefill = True
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -1820,6 +1883,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             return_logprob=forward_batch.return_logprob,
+            dllm_prefill=dllm_prefill,
             contains_mm_inputs=forward_batch.contains_mm_inputs(),
             lora_ineligible=self.enable_lora
             and not (
@@ -2549,6 +2613,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             global_forward_mode=pcg_global_forward_mode,
             lora_ids=forward_batch.lora_ids,
             rids=forward_batch.rids,
+            dllm_config=forward_batch.dllm_config,
+            is_dllm_prefill=forward_batch.is_dllm_prefill,
             sampling_info=forward_batch.sampling_info,
             mm_inputs=forward_batch.mm_inputs,
             # Multimodal preparation consumes mm_inputs but retains embeddings for

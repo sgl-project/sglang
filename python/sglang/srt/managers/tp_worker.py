@@ -677,6 +677,21 @@ class TpModelWorker(BaseTpWorker):
                 self.dllm_algorithm, self.model_runner, forward_batch, batch
             )
 
+        # Pure block-causal prefill only populates KV cache and may span more
+        # than one decode block, so it bypasses the fixed-block denoising loop.
+        if (
+            forward_batch.is_dllm_prefill
+            and not self.dllm_algorithm.requires_separate_context_encoding
+        ):
+            out = self.model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            return GenerationBatchResult(
+                logits_output=out.logits_output,
+                can_run_cuda_graph=out.can_run_graph,
+                expert_distribution_metrics=out.expert_distribution_metrics,
+                routed_experts_output=out.routed_experts_output,
+                indexer_topk_output=out.indexer_topk_output,
+            )
+
         algo_states = None
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]

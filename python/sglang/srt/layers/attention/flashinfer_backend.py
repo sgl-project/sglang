@@ -29,7 +29,8 @@ from sglang.kernels.ops.attention.utils import (
 )
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
+from sglang.srt.dllm.prefill_mask import build_dllm_prefill_blockwise_mask
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -616,6 +617,12 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
             )
 
+        # Pure multi-block dLLM prefill plans a ragged custom mask on FA2
+        # wrappers so FA3 on SM90 and shared ragged _custom_mask_buf stay clean.
+        self.prefill_wrappers_ragged_custom_mask = (
+            self._build_dllm_prefill_custom_mask_wrappers(skip_prefill)
+        )
+
         # Create indices updater
         self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
         if (
@@ -911,6 +918,35 @@ class FlashInferAttnBackend(AttentionBackend):
             token_pos_in_items_len=token_pos_in_items_len & 0xFFFFFFFF,
             max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=True),
         )
+
+    def supports_dllm_prefill_cuda_graph(self) -> bool:
+        return True
+
+    def _build_dllm_prefill_custom_mask_wrappers(
+        self, skip_prefill: bool
+    ) -> Optional[List[BatchPrefillWithRaggedKVCacheWrapper]]:
+        if (
+            skip_prefill
+            or self.dllm_config is None
+            or not uses_multi_block_prefill(self.dllm_config)
+        ):
+            return None
+        return [
+            BatchPrefillWithRaggedKVCacheWrapper(
+                self.workspace_buffer, "NHD", backend="fa2"
+            )
+            for _ in range(self.num_wrappers)
+        ]
+
+    def _select_prefill_ragged_wrappers(
+        self, custom_mask: Optional[torch.Tensor]
+    ) -> List[BatchPrefillWithRaggedKVCacheWrapper]:
+        # A ragged custom mask is only ever built for pure block-causal dLLM
+        # prefill, which is exactly when the dedicated FA2 wrapper list exists.
+        if custom_mask is None:
+            return self.prefill_wrappers_ragged
+        assert self.prefill_wrappers_ragged_custom_mask is not None
+        return self.prefill_wrappers_ragged_custom_mask
 
     def init_forward_metadata_out_graph(
         self,
@@ -1245,6 +1281,51 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
                 extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
 
+            self_attention_custom_mask = None
+            if (
+                forward_batch.is_dllm_prefill
+                and forward_batch.dllm_config is not None
+                and not forward_batch.dllm_config.requires_separate_context_encoding
+            ):
+                prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
+                extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+                if prefix_lens_cpu is None:
+                    prefix_lens_cpu = prefix_lens.detach().cpu().tolist()
+                if extend_lens_cpu is None:
+                    extend_lens_cpu = (
+                        forward_batch.extend_seq_lens.detach().cpu().tolist()
+                    )
+                self_attention_custom_mask = build_dllm_prefill_blockwise_mask(
+                    prefix_lens_cpu,
+                    extend_lens_cpu,
+                    forward_batch.dllm_config.block_size,
+                    forward_batch.input_ids.device,
+                    include_prefix=not use_ragged,
+                )
+                if self_attention_custom_mask is not None:
+                    expected_mask_numel = sum(
+                        extend_len
+                        * (extend_len if use_ragged else prefix_len + extend_len)
+                        for prefix_len, extend_len in zip(
+                            prefix_lens_cpu, extend_lens_cpu
+                        )
+                    )
+                    assert self_attention_custom_mask.numel() == expected_mask_numel, (
+                        "Unexpected dLLM prefill custom-mask size: "
+                        f"{self_attention_custom_mask.numel()} != "
+                        f"{expected_mask_numel}"
+                    )
+                    if self.dispatch_reason is not None:
+                        raise NotImplementedError(
+                            "Multi-block dLLM prefill custom masks currently "
+                            "require FlashInfer's single-wrapper full-attention path"
+                        )
+                    if self.enable_mis:
+                        raise NotImplementedError(
+                            "Multi-block dLLM prefill custom masks cannot be "
+                            "combined with multi-item scoring"
+                        )
+
             # Process multi-item scoring in attention backend instead of ForwardBatch
             multi_item_params = MultiItemScoringParams()
             if self.enable_mis:
@@ -1268,9 +1349,13 @@ class FlashInferAttnBackend(AttentionBackend):
                 fixed_split_size=self.prefill_split_tile_size,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=forward_batch.cross_attention_custom_mask,
+                self_attention_custom_mask=self_attention_custom_mask,
                 extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
                 custom_kv_indices=self.dq_page_table,
                 plan=forward_batch.iteration_ids,
+            )
+            ragged_wrappers = self._select_prefill_ragged_wrappers(
+                self_attention_custom_mask if use_ragged else None
             )
             self.forward_metadata = PrefillMetadata(
                 self.prefill_wrappers_paged,
@@ -1278,6 +1363,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 extend_no_prefix,
                 multi_item_params,
                 swa_out_cache_loc=swa_out_cache_loc,
+                ragged_wrappers=ragged_wrappers,
             )
 
     def init_cuda_graph_state(
@@ -2185,6 +2271,9 @@ class FlashInferIndicesUpdaterPrefill:
             if ragged_wrappers is None
             else ragged_wrappers
         )
+        self.prefill_wrappers_ragged_custom_mask = (
+            attn_backend.prefill_wrappers_ragged_custom_mask
+        )
 
         # Dispatch the update function
         if self.attn_backend.dispatch_reason == WrapperDispatch.SLIDING_WINDOW:
@@ -2209,6 +2298,7 @@ class FlashInferIndicesUpdaterPrefill:
         fixed_split_size: Optional[int] = None,
         multi_item_params: Optional[MultiItemScoringParams] = None,
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
+        self_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
@@ -2231,6 +2321,7 @@ class FlashInferIndicesUpdaterPrefill:
         fixed_split_size: Optional[int] = None,
         multi_item_params: Optional[MultiItemScoringParams] = None,
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
+        self_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
@@ -2248,8 +2339,13 @@ class FlashInferIndicesUpdaterPrefill:
             paged_kernel_lens = seq_lens
             paged_kernel_lens_sum = seq_lens_sum
 
+        wrapper_ragged = (
+            self.prefill_wrappers_ragged_custom_mask[0]
+            if use_ragged and self_attention_custom_mask is not None
+            else self.prefill_wrappers_ragged[0]
+        )
         self.call_begin_forward(
-            self.prefill_wrappers_ragged[0],
+            wrapper_ragged,
             prefill_wrappers[0],
             req_pool_indices,
             paged_kernel_lens,
@@ -2263,6 +2359,7 @@ class FlashInferIndicesUpdaterPrefill:
             spec_info,
             fixed_split_size=fixed_split_size,
             multi_item_params=multi_item_params,
+            self_attention_custom_mask=self_attention_custom_mask,
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
             plan=plan,
@@ -2282,6 +2379,7 @@ class FlashInferIndicesUpdaterPrefill:
         fixed_split_size: Optional[int] = None,
         multi_item_params: Optional[MultiItemScoringParams] = None,
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
+        self_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
@@ -2378,6 +2476,7 @@ class FlashInferIndicesUpdaterPrefill:
                 fixed_split_size=fixed_split_size,
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
+                self_attention_custom_mask=self_attention_custom_mask,
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
             )
@@ -2437,6 +2536,7 @@ class FlashInferIndicesUpdaterPrefill:
         fixed_split_size: Optional[int] = None,
         multi_item_params: Optional[MultiItemScoringParams] = None,
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
+        self_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         *,
@@ -2476,6 +2576,9 @@ class FlashInferIndicesUpdaterPrefill:
                 cross_attention_custom_mask=(
                     cross_attention_custom_mask if wrapper_id == 1 else None
                 ),
+                self_attention_custom_mask=(
+                    self_attention_custom_mask if wrapper_id == 0 else None
+                ),
                 plan=plan,
             )
 
@@ -2497,6 +2600,7 @@ class FlashInferIndicesUpdaterPrefill:
         fixed_split_size: Optional[int] = None,
         multi_item_params: Optional[MultiItemScoringParams] = None,
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
+        self_attention_custom_mask: Optional[torch.Tensor] = None,
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         window: Optional[WindowRead] = None,
@@ -2547,7 +2651,11 @@ class FlashInferIndicesUpdaterPrefill:
             qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
 
-            custom_mask = cross_attention_custom_mask
+            custom_mask = (
+                self_attention_custom_mask
+                if not use_ragged and self_attention_custom_mask is not None
+                else cross_attention_custom_mask
+            )
         else:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
@@ -2576,6 +2684,7 @@ class FlashInferIndicesUpdaterPrefill:
                 # window.window_left is the paged pass's: -1 on this prefix read,
                 # which its custom mask keeps to the window.
                 window_left=window.window if window is not None else -1,
+                custom_mask=self_attention_custom_mask,
             )
 
         if use_sliding_window_kv_pool and not use_swa_source:

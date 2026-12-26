@@ -408,6 +408,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                 batch_size=lambda: batch_size,
                 reqs=[],
                 has_bidir_reqs=False,
+                dllm_config=None,
+                is_dllm_prefill=False,
             )
             return dp_attn._local_prefill_cuda_graph_vote(
                 local_batch=batch,
@@ -458,6 +460,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             multimodal_inputs=None,
             reqs=[SimpleNamespace(beam_group=None), SimpleNamespace(beam_group=None)],
             decode_to_extend_prefix_lens=Mock(return_value=[4, 6]),
+            dllm_config=None,
+            is_dllm_prefill=False,
         )
 
         def vote(companion):
@@ -502,6 +506,149 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertTrue(vote(companion=False))
         batch.decode_to_extend_prefix_lens.assert_not_called()
         self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
+
+    def test_dllm_decode_batch_is_ineligible_for_conversion(self):
+        seen_dllm_prefill = []
+        runner = Mock(spec=dp_attn.PrefillCudaGraphRunner)
+        runner.enable_lora = False
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner._backend_vote_prefill_cuda_graph = None
+        runner.captured_mha_companion = False
+        runner.dllm_attention = None
+        runner.can_replay_locally.side_effect = lambda **kw: (
+            seen_dllm_prefill.append(kw["dllm_prefill"]) or False
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 2,
+            return_logprob=False,
+            has_grammar=False,
+            multimodal_inputs=None,
+            reqs=[SimpleNamespace(beam_group=None), SimpleNamespace(beam_group=None)],
+            dllm_config=object(),
+            is_dllm_prefill=True,
+        )
+        with (
+            patch.object(
+                dp_attn,
+                "get_moe_a2a_backend",
+                return_value=Mock(is_none=lambda: True),
+            ),
+            patch.object(dp_attn, "uses_ssm_state", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_memory",
+                return_value=SimpleNamespace(enable_hisparse=False),
+            ),
+            patch.object(
+                dp_attn,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    overlap=SimpleNamespace(enable_two_batch_overlap=False)
+                ),
+            ),
+            patch.object(dp_attn, "get_cp_strategy", return_value=None),
+        ):
+            voted = dp_attn._local_prefill_cuda_graph_vote(
+                local_batch=batch,
+                num_tokens=2,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                model_config=object(),
+            )
+        self.assertFalse(voted)
+        self.assertEqual(seen_dllm_prefill, [False])
+
+        # Non-prefill EXTEND dLLM batch also votes False on dllm_prefill.
+        seen_dllm_prefill.clear()
+        extend_non_prefill = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: 2,
+            input_embeds=None,
+            replace_embeds=None,
+            prefix_lens=None,
+            return_logprob=False,
+            multimodal_inputs=None,
+            has_bidir_reqs=False,
+            dllm_config=object(),
+            is_dllm_prefill=False,
+        )
+        voted_extend = dp_attn._local_prefill_cuda_graph_vote(
+            local_batch=extend_non_prefill,
+            num_tokens=2,
+            prefill_graph_runner=runner,
+            coordinated_prefill=True,
+            breakable_prefill=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            model_config=object(),
+        )
+        self.assertFalse(voted_extend)
+        self.assertEqual(seen_dllm_prefill, [False])
+
+        # Multi-block dLLM DP padding requires every non-idle rank visible here
+        # to match bucket_tokens so padded active tails do not replay.
+        runner_cls = dp_attn.PrefillCudaGraphRunner
+        multi_cfg = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=128,
+            requires_separate_context_encoding=False,
+        )
+        single_cfg = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=32,
+            requires_separate_context_encoding=False,
+        )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=multi_cfg,
+        ):
+            self.assertTrue(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    None, SimpleNamespace(dllm_algorithm="LowConfidence")
+                )
+            )
+            self.assertFalse(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    object(), SimpleNamespace(dllm_algorithm="Gemma4Renoise")
+                )
+            )
+            self.assertFalse(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    None, SimpleNamespace(dllm_algorithm=None)
+                )
+            )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=single_cfg,
+        ):
+            self.assertFalse(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    None, SimpleNamespace(dllm_algorithm="LowConfidence")
+                )
+            )
+
+        exact_runner = SimpleNamespace(
+            _require_exact_dllm_dp_bucket=True,
+            _backend_prefill_graph_replay_matches_eager=None,
+        )
+        for counts, bucket, expected in (
+            ([64, 128], 128, False),
+            ([0, 128], 128, True),
+            ([0], 32, True),
+            ([128, 128], 128, True),
+        ):
+            self.assertIs(
+                runner_cls.can_replay_dp_padding(exact_runner, counts, bucket),
+                expected,
+            )
+        ar_runner = SimpleNamespace(
+            _require_exact_dllm_dp_bucket=False,
+            _backend_prefill_graph_replay_matches_eager=None,
+        )
+        self.assertTrue(runner_cls.can_replay_dp_padding(ar_runner, [64, 128], 128))
 
 
 class TestDPShutdownVote(CustomTestCase):
