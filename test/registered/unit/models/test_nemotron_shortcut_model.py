@@ -45,7 +45,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import (  # noqa: E402
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.layers.quantization.mistral5_mx import (  # noqa: E402
-    Mxfp4W4A8CuteDslMoEMethod,
+    Mistral5Mxfp4MoEMethod,
 )
 from sglang.srt.models.mistral_large_5 import gdp_fused_weights  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
@@ -618,7 +618,7 @@ class TestMistralLarge5Contracts(CustomTestCase):
         )
 
     def test_mistral5_routing_scale_and_w4a8_topk_fusion(self):
-        """Router bias selects in logit or score space while weights sum to 3.16 and W4A8 fuses TopK scale."""
+        """Router bias selects in logit or score space while weights sum to 3.16."""
         logits = torch.tensor([[4.0, 0.0, 3.5]])
         for space, expected in (("logit", [0, 2]), ("score", [0, 1])):
             weights, ids = route_mistral5(
@@ -634,10 +634,17 @@ class TestMistralLarge5Contracts(CustomTestCase):
             scores = logits.gather(1, ids.long()).sigmoid()
             torch.testing.assert_close(weights, scores / scores.sum() * 3.16)
             self.assertAlmostEqual(weights.sum().item(), 3.16, places=5)
-        backend = MoeRunnerBackend.FLASHINFER_CUTEDSL
-        with published_topology(), get_flags().moe.override(runner_backend=backend):
-            method = Mxfp4W4A8CuteDslMoEMethod("experts")
-        self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
+
+    def test_mxfp4_runners_scale_before_the_expert_sum(self):
+        """Both MXFP4 runners sum routes without a second output scale."""
+        for backend in (MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeRunnerBackend.MARLIN):
+            with (
+                self.subTest(backend=backend),
+                published_topology(),
+                get_flags().moe.override(runner_backend=backend),
+            ):
+                method = Mistral5Mxfp4MoEMethod("experts")
+                self.assertTrue(_fuses_routed_scaling_factor_in_topk(method, backend))
 
 
 if __name__ == "__main__":
