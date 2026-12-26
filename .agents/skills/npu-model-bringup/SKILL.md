@@ -52,9 +52,9 @@ Read only the relevant section of [gates.md](references/gates.md) for state, fai
 3. **Evidence**: keep raw logs, scripts, counters, hashes and comparisons under `trials/<id>/`. Never lower workload, precision or thresholds to pass. Record authorized changes as a new comparison group.
 4. **Single writer**: PM owns `STATE.md`, `CONTEXT.md`, `ENDSTATE.md`, `BOTTLENECKS.md`, `reports/gates.md`; workers own assigned subdirs and return concise summaries + paths (never dump huge logs/traces into context).
 5. **Check target before acting**: verify hostname/IP/timezone, container, image ID, mounts, repo commit/clean tree, NPU occupancy; do not assume prior session state.
-6. **No invented flags**: use `--help` / `--schema` for unfamiliar commands. Prefer `--json` on every `mindie` call.
+6. **Tool boundary**: E0 installs and verifies MindIE-Agent on the coordinator. After setup use it **only for knowledge lookup**. Use the approved SSH route and native Docker for all target operations, including retries. Check unfamiliar flags with `--help`.
 7. **Ask the user only for**: missing required inputs, threshold waivers, destructive/out-of-scope permissions, budget stop choices. Otherwise proceed autonomously.
-8. **Knowledge**: in S1, on adaptation failures and before S4/S5 changes, query MindIE KB and search both coordinator checkouts (`cannbot-knowledge`, `sglang-kb`). Record `KB_ROOT`, paths and commits in `CONTEXT.md`; log each query, conditions, pinned refs, hits/misses and applicability in `KNOWLEDGE_LOG.md`. Record `knowledge_gap` for absent, stale or inapplicable results. If MindIE lacks corpora or consent, document it and use local evidence.
+8. **Knowledge**: in S1, on failures and before S4/S5 changes, query MindIE KB and both coordinator checkouts (`cannbot-knowledge`, `sglang-kb`). Use the absolute CLI path in `E0_RESULT.json` → `evidence.local.cli` for `kb query` and `kb explain` (one pinned ref at a time). Record versions in `CONTEXT.md` and query, conditions, pinned refs, hits, errors and gaps in `KNOWLEDGE_LOG.md`. Continue with local evidence on misses, outages or denied consent.
 
 ## Stage state machine
 
@@ -64,7 +64,7 @@ Routine model/loader/quantization/kernel/startup errors are expected adaptation 
 ### E0 ENVIRONMENT BOOTSTRAP (mandatory first step)
 
 1. Set `$SKILL` to this skill directory. Fill a private `e0.json` from `assets/config/e0.example.json` in a fresh coordinator run directory. Use the given SSH alias and set `target.npu_mode` from the authorized scope. Codex is auto-detected; outside Codex set `mindie.client` to the actual integration ID (e.g. `cc`), never the machine name. For **new** containers set `container.image` and the authorized `container.privileged=true`, never invent a name. For an **existing** approved container use `container.name` instead of both fields. Use `target.machine_type=A3` or `A5` and a dedicated container-local work root. Never copy a previous platform’s device count, image or paths. No secrets.
-2. Execute **once**: `python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json`. Environment installation with no NPU work uses `static-only` plus `--apply`; omit `--apply` only for inspection without setup. The script owns installation, host registration, **native Docker only** for provisioning, checks, repo transfer, AISBench and KB setup. Never use a MindIE provisioning command, including on retry. Keep the same config and `E0_CONTAINER.json` binding across retries.
+2. Execute **once**: `python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json`. Environment installation with no NPU work uses `static-only` plus `--apply`; omit `--apply` only for inspection without setup. It verifies the local knowledge client, checks host inventory via SSH and `npu-smi`, provisions with native Docker, and prepares repos, AISBench and KBs. Keep the same config and `E0_CONTAINER.json` binding across retries.
 3. Only `phase=all, status=ok` passes. On `blocked`, look up `blockers[].step` in [E0 recovery](references/e0-recovery.md), correct that item and rerun with the same binding. A plan or partial receipt is not a pass.
 4. Reuse the receipt instead of repeating inventory. For a new run, initialize `$RUN=<work_root>/<run_id>` and the state files above; link `E0_RESULT.json` and its SHA256 in `CONTEXT.md`. Record the resolved SGLang and kernel package paths under the intended service environment and flag any difference from the pinned checkouts. For inspection only, do not write to the target.
 5. For `stop_after=E0` or an environment-only request, report and stop. Otherwise continue directly to S1 within the authorized scope.
@@ -93,10 +93,10 @@ Check the pinned source and cookbook; query the KBs by architecture, quantizatio
    - Save `serve/mix/serve.sh` under `scripts/<full-model-name>/`. Choose backend, memory, topology and environment for the actual model, precision, device and installed runtime. Verify partitioning and capacity. Only use `--trust-remote-code` for reviewed, authorized code.
    - Save the two C32/N64 cases under `bench/`. Set `--npu_num` from the physical card count and D warmup `--dp` from the number of independent prefix caches, not from TP. Keep `--disable-radix-cache` for P and remove it in the D copy. Save other workloads separately. See [examples](assets/README.md#adapt-the-scripts).
 
-2. Review each command and run `bash -n`. These are real commands: never execute them in static-only mode. For authorized direct runs, sync the trial copies, compare hashes, check model/KV memory fit, device and port availability, then start the service in the verified container via a managed job. Record job ID, PID, process group, port, argv and log. Match `tools/config.py` to the service and verify `/health` and `/server_info` before benchmarking.
+2. Review each command and run `bash -n`. These are real commands: never execute them in static-only mode. For authorized direct runs, sync the trial copies, compare hashes, check model/KV memory fit, device and port availability, then start the foreground service script via SSH and `docker exec` against the verified ID. Save trial ID, PID, process group, port, argv, logs and exit status inside the container. Match `tools/config.py` to the service and verify `/health` and `/server_info` before benchmarking.
    - **First launch is minimal**: start without optional graph capture, speculation, overlap or fused kernels. Keep any implementation required for correctness. Verify `/health`, `/server_info` and a simple text request before adding features one at a time. Record deferred features in `STATE.md`/`reports/gates.md`.
 3. Execute G1–G4 per `references/gates.md`; create one `trials/<trial-id>/` per attempt with `meta.json` + raw evidence. Update `reports/gates.md` and `STATE.md`.
-4. Failure loop: on service/startup/G1–G4 failure, do not stop at the first error; collect logs/exit codes, triage with `mindie dbg decode-code/triage/exception/sanitize` + KB error signatures, delegate a focused adaptation/fix worker to patch model/loader/quant/kernel/config, and rerun from the earliest failing gate or minimal service start. For serving incident symptoms or multi-rank hangs, you may reuse `@sglang-prod-incident-triage` / `@debug-distributed-hang` if helpful; not required if direct triage is sufficient. Keep all attempts in trials. Escalate to `blocked` only for true external blockers defined above or after documented adaptation attempts/budget are exhausted.
+4. On failure use the [triage matrix](references/gates.md#failure-triage-matrix), per-rank logs, KBs and source to identify the earliest failing path. Patch and rerun that check or minimal service. Keep all attempts. A disconnected SSH session is an unknown job state: reconcile by container ID, PID and logs before retrying.
 5. Record an unprofiled baseline with the measurement contract below. Proceed to S4 once correctness checks pass or the documented G2 exception applies. A latency miss is an optimization input, not a reason to skip tuning.
 
 ### Measurement contract (S3–S5)
@@ -133,7 +133,7 @@ Follow the [tuning guide](references/performance-tuning.md) in order, not as a l
 
 ### S6 DELIVER
 
-Drain and stop this run's service and verify no leftover owned jobs, ports or processes. Deliver `reports/final-report.md`: exact commands, versions, scripts/patches and SHA256, correctness gates, paired phase metrics, latency verdicts, selected configuration(s), rejected changes, outstanding gaps and rollback instructions. Explicitly distinguish incomplete or unmet targets. Sync actual scripts to the approved scripts directory. Distill reusable evidence locally via `mindie kb distill`, lint and redact. Never commit, push or publish without authorization.
+Drain and stop this run's service and verify no leftover owned jobs, ports or processes. Deliver `reports/final-report.md`: exact commands, versions, scripts/patches and SHA256, correctness gates, paired phase metrics, latency verdicts, selected configuration(s), rejected changes, outstanding gaps and rollback instructions. Explicitly distinguish incomplete or unmet targets. Sync actual scripts to the approved scripts directory. Record reusable findings, applicability and redacted evidence in the local report. Never commit, push or publish without authorization.
 
 ## Worker brief contract
 
@@ -143,16 +143,13 @@ Every delegated worker gets: objective, target alias/container, weights path, re
 
 | Need | Use |
 | --- | --- |
-| E0 installation, registration, native Docker and inventory | `scripts/e0/e0_bootstrap.py` |
-| Remote files / patch / search / exec | MCP `remote_Read/Write/Edit/ApplyPatch/Glob/Grep/Ls/Bash/Task` (or `mindie remote ...`) |
-| Knowledge | MCP `kb_query`/`kb_explain`; `mindie kb ...`; **Codex-local** cloned `cannbot-knowledge` and `sglang-kb` read-only reference (`KB_ROOT`; search repo paths/`wiki/index.md`) |
-| S1 evidence | Target `scripts/s1/collect.py` → `summary.json`. [PR and Git history](references/model-contract.md#related-prs) via `scripts/lookup_prs.py` (`--local-only` skips GitHub). |
-| Operator/kernel capability lookup | `references/operator-catalog.md`; search `cannbot-knowledge` `apis/sgl_kernel_npu/` + `knowledge/ops/**`, `sgl-kernel-npu` docs/wrappers/csrc, `sglang` ops, installed runtime in target, `mindie profiler inspect-op*` / `mindie kernel` |
-| Before device work | `npu-smi info`, `docker inspect`, `ss -ltnp` |
-| Profile / debug | `mindie profiler analyze`, `mindie dbg decode-code/triage/exception/sanitize` |
-| Kernel orders/build/verify | `mindie kernel scaffold/init/build/verify/overlay` |
-| Experiment ledger | `mindie exp` record / compare / factor-contrast; verify trial artifacts |
-| KB distill / governance | `mindie kb distill/lint/redact` |
+| E0 setup | `scripts/e0/e0_bootstrap.py` on the coordinator |
+| Remote execution and file transfer | Strict SSH, `docker inspect`, `docker exec -i` by ID. Stream scripts over stdin, not nested quoted commands; verify paths and SHA256. |
+| Knowledge | MindIE KB query/explain, local `git grep` in both KBs, [PR and Git history](references/model-contract.md#related-prs) |
+| S1 evidence | Target `scripts/s1/collect.py` → `summary.json`, static contract draft and progress |
+| Devices and service | `npu-smi info`, `docker top`, `ss -ltnp`, SGLang logs and metrics |
+| Operators and profiling | [Operator catalog](references/operator-catalog.md), installed CANN APIs, repository builds/tests, `msprof` or `torch_npu.profiler` |
+| Experiments | Per-trial files, official AISBench results and `reports/gates.md` |
 
 ## Optional repo skills (use on demand)
 

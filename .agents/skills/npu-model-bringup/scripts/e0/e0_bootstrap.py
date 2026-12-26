@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -57,7 +56,6 @@ def validate(cfg):
     if m.get("client") not in ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode"):
         raise ValueError("Use the client ID (codex or cc), not a hostname")
     for section, key in (
-        (t, "auto_add"),
         (c, "privileged"),
         (m, "auto_install"),
         (cfg.get("aisbench", {}), "install"),
@@ -134,6 +132,8 @@ def ssh_route(t, scratch):
         "StrictHostKeyChecking=yes",
         "-o",
         "ConnectTimeout=15",
+        "-o",
+        "ForwardAgent=no",
     ]
     original = Path(t.get("ssh_config", Path.home() / ".ssh/config")).expanduser().resolve()
     if t.get("ssh_config") and not original.is_file():
@@ -153,7 +153,6 @@ def ssh_route(t, scratch):
             encoding="utf8",
         )
         config.chmod(0o600)
-        os.environ["MINDIE_SSH_CONFIG"] = str(config)
         args += ["-F", str(config)]
     for key, flag in [("identity_file", "-i"), ("port", "-p"), ("user", "-l")]:
         if t.get(key):
@@ -197,59 +196,91 @@ def local(options, action, scratch):
     )
 
 
-def inventory(t, probe, observed):
-    matches = [h for h in probe["snapshot"]["hosts"] if h["alias"] == t["alias"]]
-    if not probe["ok"] or len(matches) != 1 or not matches[0]["reachable"]:
-        raise ValueError("No unique reachable host in probe")
-    h = matches[0]
-    hw = h["hardware"]
-    devices = h["devices"]
-    platform = t["machine_type"]
+def inventory(t, observed):
+    listing = observed["listing"]
+    cards = re.search(r"Total Count\s*:\s*(\d+)", listing)
+    card_ids = [int(x) for x in re.findall(r"NPU ID\s*:\s*(\d+)", listing)]
+    nodes = observed["nodes"]
     if (
-        hw["machine_type"] != platform
-        or not observed["products"]
-        or not all(x.startswith(PRODUCTS[platform]) for x in observed["products"])
-    ):
-        raise ValueError("Host product and requested platform differ")
-    ids = sorted(d["phy_id"] for d in devices)
-    if (
-        not ids
-        or len(set(ids)) != len(ids)
-        or len(ids) != hw["die_count"]
-        or hw["npu_count"] != observed["physical_cards"]
+        not cards
+        or not nodes
+        or len(card_ids) != int(cards[1])
+        or len(set(card_ids)) != len(card_ids)
+        or len(nodes) != len(set(nodes))
     ):
         raise ValueError("Host device or physical card count mismatch")
-    if any(d.get("health") != "OK" for d in devices):
-        raise ValueError("Unhealthy or unknown device; do not reset or allocate")
+
+    info = observed["info"]
+    header = re.search(r"\bProcess id\b", info, re.I)
+    if not header:
+        raise ValueError("Missing NPU process inventory; do not allocate")
+    health = info[: header.start()]
+    platform = t["machine_type"]
+    products = set()
+    mapping = {}
+    rows = health.splitlines()
+    for i, row in enumerate(rows):
+        match = re.match(r"\|\s*(\d+)\s+(Ascend\w+)\s*\|\s*([^|]+)\|", row.strip())
+        if not match:
+            continue
+        card, product, status = match.groups()
+        card = int(card)
+        if not product.startswith(PRODUCTS[platform]):
+            raise ValueError("Host product and requested platform differ")
+        if status.strip() != "OK":
+            raise ValueError(f"Unhealthy or unknown device on card {card}; do not allocate")
+        products.add(product)
+        # Dual-chip cards expose Chip and Phy-ID on the second line of each health row.
+        detail = (
+            re.match(r"\|\s*(\d+)\s+(\d+)\s*\|", rows[i + 1].strip()) if i + 1 < len(rows) else None
+        )
+        if detail:
+            chip, device = map(int, detail.groups())
+        elif len(nodes) == len(card_ids):
+            chip, device = 0, card
+        else:
+            raise ValueError("Missing chip / physical device mapping")
+        if (card, chip) in mapping:
+            raise ValueError("Duplicate NPU chip mapping")
+        mapping[card, chip] = device
+    if {card for card, _ in mapping} != set(card_ids) or sorted(mapping.values()) != sorted(nodes):
+        raise ValueError("NPU health rows differ from physical cards or device nodes")
+
+    busy, idle = set(), set()
+    for line in info[header.end() :].splitlines():
+        empty = re.search(r"No running processes found in NPU\s+(\d+)", line, re.I)
+        if empty:
+            idle.add(int(empty[1]))
+            continue
+        row = re.match(r"\|\s*(\d+)(?:\s+(\d+))?\s*\|\s*(\d+)\s*\|", line.strip())
+        if row:
+            card = int(row[1])
+            if card not in card_ids:
+                raise ValueError("Unknown NPU card in process inventory")
+            if row[2] is None:
+                busy.update(device for (c, _), device in mapping.items() if c == card)
+            elif (card, int(row[2])) in mapping:
+                busy.add(mapping[card, int(row[2])])
+            else:
+                raise ValueError("Unknown NPU chip in process inventory")
+    occupied = {card for (card, _), device in mapping.items() if device in busy}
+    if idle & occupied or idle | occupied != set(card_ids):
+        raise ValueError("Incomplete or conflicting NPU process inventory; do not allocate")
     return dict(
-        **observed,
+        python=observed["python"],
+        tz=observed["tz"],
+        products=sorted(products),
+        physical_cards=len(card_ids),
         alias=t["alias"],
         machine_type=platform,
-        device_ids=ids,
-        busy=[d["phy_id"] for d in devices if d.get("processes")],
+        device_ids=sorted(nodes),
+        busy=sorted(busy),
         npu_mode=t["npu_mode"],
     )
 
 
-def host(t, cli, route, action, scratch):
-    probe = run(
-        "bash",
-        TASKS / "setup_host.sh",
-        cli,
-        t["alias"],
-        t["machine_type"],
-        action if t.get("auto_add", True) else "check",
-        scratch,
-        str(t.get("probe_timeout", 60)),
-        *(str(t.get(k) or "") for k in ("host", "port", "user", "identity_file")),
-        *route,
-    )
-    doctor = scratch / "remote-doctor.json"
-    if doctor.is_file() and not json.loads(doctor.read_bytes())["ok"]:
-        raise ValueError("remote-doctor failed")
-    data = inventory(t, json.loads(probe), json.loads((scratch / "remote.json").read_bytes()))
-    data["remote_doctor"] = "ok" if doctor.is_file() else "targeted_probe_only"
-    return data
+def host(t, route):
+    return inventory(t, json.loads(remote(route, "setup_host.sh")))
 
 
 def check_mounts(info, c):
@@ -368,7 +399,7 @@ def container(cfg, h, route, action, state):
         and d["PathOnHost"] == d["PathInContainer"]
     )
     if ids != h["device_ids"] or len(ids) != cfg["target"].get("expected_npu_count", len(ids)):
-        raise ValueError(f"Device mismatch: probe={h['device_ids']}, mapped={ids}")
+        raise ValueError(f"Device mismatch: host={h['device_ids']}, mapped={ids}")
     if "privileged" in c and hc["Privileged"] != c["privileged"]:
         raise ValueError("Privilege mismatch")
     if not info["State"]["Running"]:
@@ -669,14 +700,7 @@ def prepare(cfg, action, result, directory, scratch):
         if step == "local":
             e[step] = local(m, action, scratch)
         elif step == "host":
-            cli = (
-                e["local"]["cli"]
-                if "local" in e
-                else m.get("bin")
-                or shutil.which("mindie")
-                or str(Path.home() / ".local/share/mindie-agent/bin/mindie")
-            )
-            e[step] = host(t, cli, route, action if t.get("auto_add", True) else "check", scratch)
+            e[step] = host(t, route)
         elif step == "container":
             e[step] = container(cfg, e["host"], route, action, directory / "E0_CONTAINER.json")
             if not e[step]["runtime_verified"]:

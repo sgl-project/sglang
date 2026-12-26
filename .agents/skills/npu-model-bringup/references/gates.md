@@ -8,7 +8,7 @@ Link the full `E0_RESULT.json` and its SHA256 in `CONTEXT.md` instead of copying
 
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
 - current client integration status (healthy or CLI fallback declared)
-- target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), `mindie probe` result (or degraded reason + evidence)
+- target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), native `npu-smi` health and occupancy, physical card count and matching logical device nodes
 - container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, execution scope, busy device IDs and port check before compute
 - any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
 
@@ -33,7 +33,7 @@ Use the formal AISBench total only. Keep the original reports, per-request detai
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
 - Store raw evidence under `trials/<trial-id>/`; never overwrite an earlier attempt. Re-runs create a new trial id.
 - Lock G2 thresholds and workload descriptor in `ENDSTATE.md` **before** running G2. Do not edit them after seeing results; any waiver needs explicit user confirmation recorded in `STATE.md` `waivers`.
-- Check the job's own `payload.state`, `payload.exit_code`, gate and cleanup receipts. A successful `remote job wait` only confirms that the wait returned. If `drained_clean` is false, reconcile the owned service, device and port before retrying. Never stop another job.
+- Check the actual command exit status, logs, gate results and cleanup. SSH disconnects and detached launches do not prove completion. Reconcile container ID, process group, device occupancy and port before retrying. Never stop another job.
 - Percentages/ratios must cite the exact workload (prompt/output lens, concurrency, prefix reuse, sampling) and its digest. Never compare across workloads. Freeze and verify actual inputs; a seed is not a digest. Exclude any arm with runtime compilation inside the formal window.
 
 ## G1 Loader / Config
@@ -97,15 +97,13 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, probe scr
 
 | Symptom | First checks | Tools |
 | --- | --- | --- |
-| CANN/RTS error code (e.g. EI0006/EZ9999) | error code meaning, matching KB error signature | `mindie dbg decode-code`, `kb_query` |
-| Hang / HCCL timeout | per-rank logs, last collective, host/container health | `mindie dbg triage`, `mindie dbg exception`, `diag` |
-| Model load / missing keys | config/arch mapping, quant description, weight index | G1 checks, `remote_Read/Grep` |
-| NaN / precision divergence | layer-by-layer or slice compare, capsule compare | `mindie dbg precision`, `compare-traces`, `capsule` |
-| Graph capture failure | capture restrictions, graph vs eager logs | `mindie dbg aclgraph`, `dbg triage` |
-| OOM | per-die HBM, KV/weights budget, mem fraction | `mindie probe`, allocation logs |
-| Server won't become ready | startup log tail, port, env | `remote_Bash`, `ss -ltnp` |
-
-For a specific unresolved environment or weight issue only, `mindie check env` and `mindie check checkpoint` are optional diagnostics, never prerequisites. The v0.2.0 environment rules are not SGLang-specific; a checkpoint report cannot replace G1.
+| CANN/RTS error | First failing operation, installed version and error signature | Rank logs, CANN diagnostics and KBs |
+| Hang / HCCL timeout | Last collective per rank, device health, process group | Rank logs, `docker top`, `npu-smi info` |
+| Model load / missing keys | Exact unresolved projection and shard | G1, collector evidence, loader source |
+| NaN / precision divergence | First divergent layer or slice | G2 reference and saved tensor comparisons |
+| Graph capture failure | Unsupported op, graph buckets, stream joins | Eager control, capture and replay logs |
+| OOM | Per-device HBM, KV pool and workspace | `npu-smi info`, allocation logs |
+| Server not ready | Startup errors, PID, port | `docker top`, `ss -ltnp`, health endpoint |
 
 Always append the triage record (hypothesis → fix → rerun gate) to the trial evidence; do not overwrite previous attempts.
 
@@ -159,7 +157,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - import_paths: sglang=<path> sgl_kernel_npu=<path> checkout_drift=<none or evidence>
 - weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
 - npu_devices: host=<N> visible=<M> selected_topology=<all authorized logical devices; subset only on explicit request>
-- probe: <ok|degraded: reason>
+- host_inventory: <SSH verification, health, busy IDs, evidence>
 - npu_access_mode: <direct | static-only>
 - scripts: <path> sha256=<...>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)

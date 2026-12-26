@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ASSETS = SCRIPTS.parent / "assets"
@@ -239,6 +240,21 @@ class WorkflowTest(unittest.TestCase):
                 provision()
             obj[key] = original
 
+    def inventory_sample(self, product, cards, dies):
+        listing = f"Total Count : {cards}\n"
+        rows = []
+        for card in range(cards):
+            listing += f"NPU ID : {card}\nChip Count : {dies // cards}\n"
+            for chip in range(dies // cards):
+                rows.append(f"| {card} {product} | OK | 40 |")
+                if dies != cards:
+                    rows.append(f"| {chip} {card * (dies // cards) + chip} | 0000:11:00.0 |")
+        rows.append("| NPU | Process id | Process name |")
+        rows.extend(f"| No running processes found in NPU {i} |" for i in range(cards))
+        return dict(
+            python="3.9", tz="+0000", nodes=list(range(dies)), listing=listing, info="\n".join(rows)
+        )
+
     def test_a3_and_a5_inventory_and_image(self):
         mod = runpy.run_path(str(BOOTSTRAP))
         for machine, product, cards, dies in [
@@ -246,19 +262,21 @@ class WorkflowTest(unittest.TestCase):
             ("A5", "Ascend950DT", 8, 8),
         ]:
             t = dict(alias="test", machine_type=machine, npu_mode="static-only")
-            hw = dict(machine_type=machine, npu_count=cards, die_count=dies)
-            devices = [dict(phy_id=i, health="OK") for i in range(dies)]
-            h = dict(alias="test", hardware=hw, devices=devices, reachable=True)
-            probe = dict(ok=True, snapshot=dict(hosts=[h]))
-            result = mod["inventory"](t, probe, dict(products=[product], physical_cards=cards))
-            self.assertEqual(len(result["device_ids"]), dies)
+            observed = self.inventory_sample(product, cards, dies)
+            result = mod["inventory"](t, observed)
+            self.assertEqual(result["device_ids"], list(range(dies)))
+            self.assertEqual(result["busy"], [])
             self.assertEqual(result["physical_cards"], cards)
             self.assertEqual(result["npu_mode"], "static-only")
+            for wrong in (
+                observed["info"].replace(product, "Ascend999"),
+                observed["info"].replace("OK", "Alarm", 1),
+                observed["info"].replace("No running processes found in NPU 1", "unavailable"),
+            ):
+                with self.assertRaises(ValueError):
+                    mod["inventory"](t, dict(observed, info=wrong))
             with self.assertRaises(ValueError):
-                mod["inventory"](t, probe, dict(products=["wrong"], physical_cards=cards))
-            devices[0]["health"] = "Alarm"
-            with self.assertRaises(ValueError):
-                mod["inventory"](t, probe, dict(products=[product], physical_cards=cards))
+                mod["inventory"](t, dict(observed, nodes=[0]))
             cfg = dict(
                 schema="npu-bringup-e0/v1",
                 target=t,
@@ -282,7 +300,7 @@ class WorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approval"):
                 mod["validate"](cfg)
 
-    def test_direct_host_check_only_registers_probes_and_diagnoses(self):
+    def test_direct_host_uses_only_ssh_and_native_inventory(self):
         mod = runpy.run_path(str(BOOTSTRAP))
         target = dict(alias="test", machine_type="A5", host="test", user="tester", port=22)
         cfg = dict(
@@ -299,29 +317,54 @@ class WorkflowTest(unittest.TestCase):
                 mod["validate"](cfg)
         target["npu_mode"] = "direct"
         mod["validate"](cfg)
-        cli = self.root / "mindie"
-        cli.write_text(
-            """#!/usr/bin/env bash
-set -eu
-case $1 in
-    host) printf '%s\\n' '{"machines":[{"alias":"test","ssh_host":"test","ssh_port":22,"ssh_user":"tester"}]}' ;;
-    doctor) printf '%s\\n' '{"ok":true}' ;;
-    probe) printf '%s\\n' '{"ok":true,"snapshot":{"hosts":[{"alias":"test","reachable":true,"hardware":{"machine_type":"A5","npu_count":1,"die_count":1},"devices":[{"phy_id":0,"health":"OK","processes":[1]}]}]}}' ;;
-    *) exit 97 ;;
-esac
-"""
+        observed = self.inventory_sample("Ascend950DT", 1, 1)
+        observed["info"] = observed["info"].replace(
+            "No running processes found in NPU 0", "0 | 123 | worker"
         )
-        cli.chmod(0o755)
         fake_ssh = self.root / "ssh"
         fake_ssh.write_text(
-            "#!/bin/bash\n[[ $1 == 'python3 -I -' ]] || exit 2\n"
-            'printf \'%s\\n\' \'{"products":["Ascend950DT"],"physical_cards":1}\'\n'
+            "#!/bin/bash\n[[ $1 == 'bash -s --' ]] || exit 2\n"
+            "script=$(cat)\n[[ $script == *npu-smi* && $script != *mindie* ]] || exit 3\n"
+            f"printf '%s\\n' '{json.dumps(observed)}'\n"
         )
         fake_ssh.chmod(0o755)
-        result = mod["host"](target, cli, [fake_ssh], "check", self.root)
+        result = mod["host"](target, [fake_ssh])
         self.assertEqual(result["busy"], [0])
-        self.assertEqual(result["remote_doctor"], "ok")
+        self.assertNotIn("remote_doctor", result)
         self.assertEqual(result["npu_mode"], "direct")
+
+    def test_dual_chip_busy_mapping_and_incomplete_rows(self):
+        inventory = runpy.run_path(str(BOOTSTRAP))["inventory"]
+        target = dict(alias="test", machine_type="A3", npu_mode="direct")
+        observed = self.inventory_sample("Ascend910", 2, 4)
+        busy = observed["info"].replace("No running processes found in NPU 1", "1 1 | 100 | worker")
+        self.assertEqual(inventory(target, dict(observed, info=busy))["busy"], [3])
+        for info in [
+            busy + "\n| 0 0 | 999 | worker |",
+            busy.replace("1 3 | 0000", "1 2 | 0000"),
+            busy.split("Process id")[0],
+        ]:
+            with self.assertRaises(ValueError):
+                inventory(target, dict(observed, info=info))
+
+    def test_local_install_and_kb_cli_do_not_require_a_host(self):
+        mod = runpy.run_path(str(BOOTSTRAP))
+        cli = self.root / "mindie"
+        cli.write_text("""#!/bin/bash
+case $1 in
+  doctor) printf '%s\\n' '{"hosts":[{"host_id":"codex","status":"healthy"}],"checks":[{"name":"privacy","details":"tier=local-only"}],"ok":true}' ;;
+  --version) printf '%s\\n' 'mindie-agent test' ;;
+  *) exit 97 ;;
+esac
+""")
+        cli.chmod(0o755)
+        ssh = self.root / "ssh"
+        ssh.write_text("#!/bin/sh\nexit 97\n")
+        ssh.chmod(0o755)
+        with patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"):
+            result = mod["local"](dict(client="codex", bin=str(cli)), "check", self.root)
+        self.assertEqual(result["cli"], str(cli))
+        self.assertTrue(result["doctor_ok"])
 
     def test_image_hal_order(self):
         """Only override a shadowed driver; preserve the remaining image search path."""

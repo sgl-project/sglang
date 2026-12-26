@@ -36,9 +36,7 @@ For tuning, prefer official CANN and model-vendor fused implementations first. C
   - installed wheel/package version and files (`import sgl_kernel_npu`; inspect exported names/`__all__`/`inspect.signature`; locate `.so`/compiled libs)
   - available torch/torch_npu/custom ops (list registries/`torch.ops` namespaces where applicable)
   - record image ID, installed wheel version, and whether the op is present/loadable in **this** image (source main may be newer than installed wheel)
-- **MindIE-Agent kernel/profiler primitives** (if available):
-  - `mindie profiler inspect-op` / `inspect-op-abi` (ABI/signature inspection), `mindie kernel scaffold/init --motif ... /tile-solve/build/jit/verify/overlay`
-  - `mindie profiler bench` for operator benchmarks; `mindie guide show <topic>` for kernel workflow guides
+- **Build and validation**: use the pinned operator repository’s build instructions, native tests and CANN or PyTorch profiler traces. Keep the fallback and compare actual dispatch.
 - **CANN operator library `ops-transformer`** (cloned; search as a repo):
   - `attention/`, `moe/`, `mc2/`, `gmm/`, `mhc/`, `ffn/`, `mamba/`, `engram/`, `posembedding/`, `experimental/` — operator implementations (attention/MoE/MC2/MoE-matmul/quantized ops)
   - `docs/` (zh/en develop/install/debug guides, operator lists, ABI/layout notes), `tests/`, `examples/`
@@ -56,7 +54,7 @@ For each required operation:
 | Runtime availability | present in target image/wheel version? import/dispatch result, ABI match |
 | Constraints | layout (ND/NZ/BNSD…), dtype, alignment, shape bounds, SKU limits, scale/compensation semantics |
 | Verification status | `verified_on_device` / `source_only` / `installed_unverified` / `missing` |
-| Gap / action | use existing / adapt wrapper / rebuild kernel / new kernel order (use MindIE kernel scaffold/build/verify where applicable) |
+| Gap / action | use existing / adapt wrapper / rebuild kernel / new kernel with repository-native build and tests |
 | Provenance | file:line or artifact path + confidence |
 
 Also record a short operator/kernel search log: terms searched, repos/commits, commands, and key hits so the next run can reproduce the search.
@@ -72,6 +70,6 @@ Also record a short operator/kernel search log: terms searched, repos/commits, c
 ## Exit checklist
 
 - [ ] Required operations list derived from `MODEL_CONTRACT.md`
-- [ ] KB, `sgl-kernel-npu`, `sglang`, installed runtime, and MindIE-Agent kernel/profiler sources searched with recorded commands/commits
+- [ ] KBs, `sgl-kernel-npu`, `sglang`, installed runtime and applicable vendor operators checked with recorded commands/commits
 - [ ] `OPERATOR_CATALOG.md` filled with candidates, availability, constraints, gaps/actions, provenance
 - [ ] Every `missing`/`unsupported` entry has either a kernel work order or a documented blocker
