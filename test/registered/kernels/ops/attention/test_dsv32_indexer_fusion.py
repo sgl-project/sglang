@@ -14,9 +14,11 @@ contiguous inputs (the no-copy path).
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 import torch
-
 from sglang.kernels.ops.attention.dsa.indexer_k import (
     fused_k_indexer_norm_rope,
     fused_k_indexer_norm_rope_store,
@@ -451,7 +453,62 @@ def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
     assert torch.equal(out_cache, ref_cache)
 
 
-if __name__ == "__main__":
-    import sys
+# ----------------------------------------------------------------------------
+# Out-of-range out_cache_loc must fail loudly instead of writing past the
+# cache. The guard traps on-device, which poisons the CUDA context, so each
+# case runs in a subprocess: a valid store first (also warms the JIT), then
+# the out-of-range store, which must not exit cleanly.
+# ----------------------------------------------------------------------------
+_OOB_CHILD = """
+import sys
 
+import torch
+
+from sglang.kernels.ops.attention.dsa.indexer_k import (
+    fused_k_indexer_norm_rope_store,
+)
+
+page_size, num_pages = 1, 2
+num_slots = page_size * num_pages
+bad_loc = int(sys.argv[1])
+torch.manual_seed(0)
+key = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+cache = torch.zeros(num_pages, 132 * page_size, device="cuda", dtype=torch.uint8)
+weight = torch.randn(128, device="cuda", dtype=torch.float32)
+bias = torch.randn(128, device="cuda", dtype=torch.float32)
+cos_sin_cache = torch.randn(16, 64, device="cuda", dtype=torch.float32)
+positions = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+
+valid = torch.tensor([0, num_slots - 1], device="cuda", dtype=torch.int64)
+fused_k_indexer_norm_rope_store(
+    key, cache, valid, weight, bias, 1e-6, cos_sin_cache, positions, page_size
+)
+torch.cuda.synchronize()
+print("READY", flush=True)
+
+loc = torch.tensor([0, bad_loc], device="cuda", dtype=torch.int64)
+fused_k_indexer_norm_rope_store(
+    key, cache, loc, weight, bias, 1e-6, cos_sin_cache, positions, page_size
+)
+torch.cuda.synchronize()
+print("NO-ERROR", flush=True)
+"""
+
+
+@pytest.mark.parametrize("bad_loc", [-1, 2])  # num_slots == 2 in the child
+def test_k_store_out_of_range_loc_fails(bad_loc):
+    _skip_if_unavailable()
+    proc = subprocess.run(
+        [sys.executable, "-c", _OOB_CHILD, str(bad_loc)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=600,
+    )
+    assert "READY" in proc.stdout, proc.stdout + proc.stderr
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "NO-ERROR" not in proc.stdout
+
+
+if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
