@@ -28,7 +28,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import is_deepseek_dsa
-from sglang.srt.distributed.utils import divide
+from sglang.srt.distributed.utils import divide, get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
@@ -159,6 +159,7 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_device,
     get_exec,
     get_forward,
     get_lora,
@@ -224,6 +225,10 @@ _KDA_FP8_UNSUPPORTED_LOAD_FORMATS = (
 )
 
 
+def _use_kda_npu_backend() -> bool:
+    return get_device().device == "npu" and is_npu()
+
+
 def _kda_fp8_modules() -> frozenset:
     modules = frozenset(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get())
     if not modules:
@@ -238,7 +243,7 @@ def _kda_fp8_modules() -> frozenset:
             "SGLANG_OPT_GLM53_KDA_PTPC_MODULES must select qkv_proj, f_a_proj "
             "and g_a_proj together"
         )
-    if is_npu():
+    if _use_kda_npu_backend():
         _resolve_kda_npu_quant_config()
     else:
         # Measured on H200 and H20; the GPU test covers H100, H200 and H20.
@@ -317,7 +322,7 @@ def _resolve_kda_npu_quant_config() -> QuantizationConfig:
 
 
 def _resolve_kda_online_quant_config() -> QuantizationConfig:
-    if is_npu():
+    if _use_kda_npu_backend():
         return _resolve_kda_npu_quant_config()
     return _KdaFp8Config(is_checkpoint_fp8_serialized=False)
 
@@ -354,10 +359,11 @@ class _KdaNpuW8A8Int8Config(QuantizationConfig):
 
 
 class _KdaNpuW8A8Int8LinearMethod(LinearMethodBase):
-    """Online W8A8 INT8 dynamic quantization for a BF16 KDA projection on Ascend NPU arch22 (A2/A3)."""
+    """Online W8A8 INT8 dynamic quantization for a BF16/FP16 KDA projection on Ascend NPU arch22 (A2/A3)."""
 
     # FRACTAL_NZ requires n % 32 == 0 for int8 weights (_is_nz_aligned).
     _NPU_INT8_NZ_N_ALIGN = 32
+    _QUANT_ROW_CHUNK = 1024
 
     def __init__(self, quant_config: Optional[QuantizationConfig] = None) -> None:
         from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
@@ -384,6 +390,13 @@ class _KdaNpuW8A8Int8LinearMethod(LinearMethodBase):
             create_unquantized_linear_weight,
         )
 
+        supported_dtypes = _KdaNpuW8A8Int8Config.get_supported_act_dtypes()
+        if params_dtype not in supported_dtypes:
+            raise ValueError(
+                "SGLANG_OPT_GLM53_KDA_PTPC_MODULES online W8A8 INT8 quantization on "
+                f"Ascend NPU supports only {supported_dtypes}, got {params_dtype}"
+            )
+
         self._quantized = False
         self._unpadded_out_dim = sum(output_partition_sizes)
         self._pad = -self._unpadded_out_dim % self._NPU_INT8_NZ_N_ALIGN
@@ -400,27 +413,40 @@ class _KdaNpuW8A8Int8LinearMethod(LinearMethodBase):
             return
         w = layer.weight.data
         orig_dtype = w.dtype
-        self._unpadded_out_dim = w.shape[0]
-        self._pad = -self._unpadded_out_dim % self._NPU_INT8_NZ_N_ALIGN
+        out_dim, in_dim = w.shape
+        self._unpadded_out_dim = out_dim
+        self._pad = -out_dim % self._NPU_INT8_NZ_N_ALIGN
+        padded_out_dim = out_dim + self._pad
+        scale_dtype = torch.float32 if orig_dtype == torch.float16 else orig_dtype
 
-        w_f32 = w.float()
-        scale = w_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
-        q_weight = torch.clamp(torch.round(w_f32 / scale), -128, 127).to(torch.int8)
-        del w, w_f32
+        # Quantize in bounded row chunks to avoid materializing full-matrix FP32 temporaries.
+        q_weight = torch.empty(
+            (padded_out_dim, in_dim), dtype=torch.int8, device=w.device
+        )
+        scale = torch.empty((padded_out_dim,), dtype=scale_dtype, device=w.device)
+        for start in range(0, out_dim, self._QUANT_ROW_CHUNK):
+            end = min(start + self._QUANT_ROW_CHUNK, out_dim)
+            chunk_f32 = w[start:end].float()
+            chunk_scale = (
+                chunk_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+            )
+            q_weight[start:end] = torch.clamp(
+                torch.round(chunk_f32 / chunk_scale), -128, 127
+            ).to(torch.int8)
+            scale[start:end] = chunk_scale.squeeze(-1).to(scale_dtype)
+            del chunk_f32, chunk_scale
+        del w
 
         if self._pad:
-            q_weight = F.pad(q_weight, (0, 0, 0, self._pad))
-            scale = F.pad(scale, (0, 0, 0, self._pad), value=1.0)
+            q_weight[out_dim:].zero_()
+            scale[out_dim:].fill_(1.0)
 
-        scale_dtype = torch.float32 if orig_dtype == torch.float16 else orig_dtype
         layer.weight = nn.Parameter(q_weight, requires_grad=False)
-        layer.weight_scale = nn.Parameter(
-            scale.squeeze(-1).to(scale_dtype), requires_grad=False
-        )
+        layer.weight_scale = nn.Parameter(scale, requires_grad=False)
         del q_weight, scale
 
         self._npu_method.process_weights_after_loading(layer)
-        if is_npu() and hasattr(torch, "npu"):
+        if is_npu():
             torch.npu.empty_cache()
 
         layer._derived_weight_cache_error = (
@@ -2659,11 +2685,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         in params_dict
                     ):
                         param = params_dict[fused_name]
-                        output_dim = getattr(param, "output_dim", 0)
-                        if loaded_weight.shape[output_dim] % 3 != 0:
+                        output_dim = param.output_dim
+                        proj = param.weight_loader.__self__
+                        _, tp_size = get_group_rank_size(proj.tp_group)
+                        expected_qkv_out = (
+                            sum(proj.output_partition_sizes[:3]) * tp_size
+                        )
+                        expected_shape = (
+                            (expected_qkv_out, proj.input_size)
+                            if output_dim == 0
+                            else (proj.input_size, expected_qkv_out)
+                        )
+                        if tuple(loaded_weight.shape) != expected_shape:
                             raise ValueError(
-                                f"Packed QKV weight {name!r} has output size "
-                                f"{loaded_weight.shape[output_dim]}, expected a multiple of 3 "
+                                f"Packed QKV weight {name!r} has shape "
+                                f"{tuple(loaded_weight.shape)}, expected {expected_shape} "
                                 "for equal Q/K/V splits"
                             )
                         for shard_id, qkv_shard in enumerate(
