@@ -91,6 +91,32 @@ endif()
 
 option(ENABLE_BELOW_SM90 "Enable gencode below SM90" ${DEFAULT_ENABLE_BELOW_SM90})
 
+# Explicit architecture list for source builds, e.g. -DSGL_KERNEL_CUDA_ARCHS=80 or
+# -DSGL_KERNEL_CUDA_ARCHS="89;90a". When set, it replaces every -gencode flag chosen
+# below, so a build for one GPU generation compiles only that generation. Empty keeps
+# the default set.
+set(SGL_KERNEL_CUDA_ARCHS "" CACHE STRING
+    "CUDA architectures to build for (e.g. \"80\" or \"89;90a\"); empty keeps the default set")
+
+function(sgl_kernel_apply_cuda_archs flags_var)
+    if (NOT SGL_KERNEL_CUDA_ARCHS)
+        return()
+    endif()
+    string(REPLACE "," ";" archs "${SGL_KERNEL_CUDA_ARCHS}")
+    set(flags ${${flags_var}})
+    list(FILTER flags EXCLUDE REGEX "^-gencode=")
+    foreach(arch IN LISTS archs)
+        string(STRIP "${arch}" arch)
+        if (NOT arch MATCHES "^[0-9]+[af]?$")
+            message(FATAL_ERROR
+                "SGL_KERNEL_CUDA_ARCHS: invalid architecture '${arch}' (expected e.g. 80, 89, 90a, 100f)")
+        endif()
+        list(APPEND flags "-gencode=arch=compute_${arch},code=sm_${arch}")
+    endforeach()
+    set(${flags_var} ${flags} PARENT_SCOPE)
+    message(STATUS "SGL_KERNEL_CUDA_ARCHS: ${flags_var} builds for ${archs}")
+endfunction()
+
 # sm_90a gencode for the common ops; off by default on aarch64.
 set(DEFAULT_SGL_KERNEL_ENABLE_SM90A OFF)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
@@ -235,6 +261,8 @@ if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.8" OR SGL_KERNEL_ENABLE_FP4)
         "-DENABLE_NVFP4=1"
     )
 endif()
+
+sgl_kernel_apply_cuda_archs(SGL_KERNEL_CUDA_FLAGS)
 
 # All source files
 # NOTE: Please sort the filenames alphabetically
@@ -384,6 +412,7 @@ list(APPEND INFLLM_FLASH_CUDA_FLAGS "-gencode=arch=compute_90,code=sm_90")
 if ("${CUDA_VERSION}" VERSION_GREATER_EQUAL "12.8" OR SGL_KERNEL_ENABLE_SM100A)
     list(APPEND INFLLM_FLASH_CUDA_FLAGS "-gencode=arch=compute_120a,code=sm_120a")
 endif()
+sgl_kernel_apply_cuda_archs(INFLLM_FLASH_CUDA_FLAGS)
 
 set(INFLLM_FLASH_SOURCES
     "csrc/infllm_v2/flash_extension.cc"
