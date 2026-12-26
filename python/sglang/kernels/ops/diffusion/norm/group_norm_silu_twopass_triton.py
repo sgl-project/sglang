@@ -426,6 +426,8 @@ def group_norm_silu_rows(
     num_groups: int,
     eps: float,
     apply_silu: bool = True,
+    *,
+    precomputed_stats: tuple[torch.Tensor, torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
     """Fused GroupNorm(+SiLU) over (N, L, C) rows (C = channels, innermost).
 
@@ -433,7 +435,15 @@ def group_norm_silu_rows(
     """
     if not can_use_group_norm_silu_rows(x3, weight, bias, num_groups):
         raise ValueError("unsupported input for group_norm_silu_rows")
-    return _gn_silu_rows(x3, weight, bias, num_groups, eps, apply_silu)
+    return _gn_silu_rows(
+        x3,
+        weight,
+        bias,
+        num_groups,
+        eps,
+        apply_silu,
+        precomputed_stats=precomputed_stats,
+    )
 
 
 def can_use_conv_bias_epilogue_gn_stats(
