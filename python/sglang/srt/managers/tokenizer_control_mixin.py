@@ -59,6 +59,9 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqOutput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    LiveUpdateReqInput,
+    LiveUpdateReqOutput,
+    LiveUpdateWorkerReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -113,6 +116,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     is_control_broadcast_local,
+    live_update_enabled_of,
 )
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -228,8 +232,16 @@ class TokenizerControlMixin:
     FanOutCommunicator, as opposed to data-plane inference requests multiplexed by rid.
     """
 
+    live_update_manager: Any | None = None
+    live_update_admission: Any | None = None
+    live_update_startup_error = ""
+
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
+        if live_update_enabled_of(getattr(self, "server_args", None)):
+            dispatch_pairs.append(
+                (LiveUpdateWorkerReqOutput, self._receive_live_update)
+            )
         self._control_communicator_by_type = {}
         for spec in _COMMUNICATOR_SPECS:
             name, resp_type = spec[0], spec[1]
@@ -1140,6 +1152,52 @@ class TokenizerControlMixin:
             new_role=obj.new_role,
             safe_to_restore=safe_to_restore,
         )
+
+    def _receive_live_update(self, reply):
+        if transport := getattr(self, "live_update_transport", None):
+            transport.receive(reply)
+
+    def get_live_update_status(self: TokenizerManager) -> dict[str, Any]:
+        from sglang.srt.live_update.manager import LiveUpdateStatus
+
+        if self.live_update_manager is not None:
+            return msgspec_to_builtins(self.live_update_manager.status())
+        return msgspec_to_builtins(
+            LiveUpdateStatus(
+                tree_digest="",
+                enabled=True,
+                ready=False,
+                last_error=self.live_update_startup_error,
+            )
+        )
+
+    async def live_update(
+        self: TokenizerManager,
+        obj: LiveUpdateReqInput,
+        request: fastapi.Request | None = None,
+    ) -> LiveUpdateReqOutput:
+        if not live_update_enabled_of(get_exec().features):
+            return LiveUpdateReqOutput(
+                error_code="disabled", message="--enable-live-update is required"
+            )
+        self.auto_create_handle_loop()
+        from sglang.srt.live_update.manager import Phase, format_live_update_reply
+
+        if self.live_update_manager is None:
+            return LiveUpdateReqOutput(
+                success=obj.phase == "status",
+                status=self.get_live_update_status(),
+                error_code="" if obj.phase == "status" else "not_ready",
+            )
+
+        async def execute():
+            payload = {
+                name: getattr(obj, name) for name in LiveUpdateReqInput.__annotations__
+            }
+            reply = await asyncio.to_thread(self.live_update_manager.execute, **payload)
+            return format_live_update_reply(reply)
+
+        return await self.live_update_admission.execute(Phase(obj.phase), execute)
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()
