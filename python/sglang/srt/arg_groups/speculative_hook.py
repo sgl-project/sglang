@@ -1422,6 +1422,8 @@ def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
     ):
         return
     cfg = resolving_view(server_args)
+    if not switch.is_set() and (cfg.dcp_size > 1 or attn_dp_enabled_of(cfg)):
+        return
     # PD peers resolve the ring on their own flags, so a pair must ask for it on both.
     if not switch.is_set() and cfg.disaggregation_mode != "null":
         logger.info(
@@ -1437,6 +1439,7 @@ def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
         else _draft_kv_ring_unsupported_reason(
             cfg,
             draft_backend=draft_backend,
+            ml4_dspark=True,
             load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
                 _load_draft_hf_config(cfg)
             ),
@@ -1466,6 +1469,7 @@ def _draft_kv_ring_unsupported_reason(
     *,
     draft_backend: Optional[str],
     load_draft_hf_config: Callable[[], Any],
+    ml4_dspark: bool = False,
 ) -> Optional[str]:
     from sglang.srt.speculative.dflash_draft_ring import (
         draft_kv_ring_unsupported_reason,
@@ -1474,6 +1478,7 @@ def _draft_kv_ring_unsupported_reason(
     return draft_kv_ring_unsupported_reason(
         load_draft_hf_config,
         draft_backend=draft_backend,
+        ml4_dspark=ml4_dspark,
         page_size=cfg.page_size,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,

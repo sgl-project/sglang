@@ -25,8 +25,12 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
 )
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    CommitInjectCtx,
+    DsparkVerifyEpilogue,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -268,6 +272,8 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
         ml4 = _ml4_config()
         for switch, overrides in (
             (None, {}),
+            (True, {"dcp_size": 2}),
+            (True, {"attn_dp_size": 2}),
             (True, {"disaggregation_mode": "decode"}),
         ):
             with self.subTest(switch=switch), _switch(switch):
@@ -281,7 +287,9 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
         with _switch(False):
             self.assertEqual(self._resolve(ml4), (False, None))
         for overrides, error in (
-            ({"dcp_size": 2}, "context-parallel"),
+            ({"dcp_size": 2}, None),
+            ({"dcp_size": 2, "disaggregation_mode": "decode"}, "context-parallel"),
+            ({"attn_dp_size": 2, "disaggregation_mode": "decode"}, "DP attention"),
             ({"page_size": 256}, "splits 256-token pages"),
             ({"sm100": False}, "SM100"),
             ({"attn_dp_size": 2}, None),
@@ -294,6 +302,27 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                 if error:
                     with _switch(True), self.assertRaisesRegex(ValueError, error):
                         self._resolve(ml4, **overrides)
+
+    def test_dcp_commits_the_ring_after_acceptance(self):
+        block, bs = 4, 2
+        ring = _paged_ring(block=block)
+        injector = SimpleNamespace(draft_kv_ring=ring)
+        for dcp in (1, 4):
+            with self.subTest(dcp=dcp), published_topology(tp_size=4, dcp_size=dcp):
+                epilogue = DsparkVerifyEpilogue(
+                    max_bs=bs,
+                    verify_num_draft_tokens=block,
+                    device="cpu",
+                    tp_sync=None,
+                    commit_ctx=CommitInjectCtx(
+                        draft_model=None,
+                        block_pos_offsets=torch.arange(block),
+                        resolve_pool=lambda: ring.pool,
+                        resolve_req_to_token=lambda: None,
+                        kv_injector=injector,
+                    ),
+                )
+                self.assertEqual(epilogue.folds_static_commit, dcp == 1)
 
     def test_other_dspark_drafts_keep_a_full_pool(self):
         other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])

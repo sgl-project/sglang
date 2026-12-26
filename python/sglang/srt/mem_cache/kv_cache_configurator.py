@@ -818,6 +818,12 @@ class KVCacheConfigurator:
 
     @property
     def pool_page_size(self) -> int:
+        if (
+            self.is_draft_worker
+            and get_spec().speculative_dflash_draft_kv_ring
+            and not self.use_mla_backend
+        ):
+            return get_schedule().page_size
         return get_schedule().page_size * self.loc_space_scale
 
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:

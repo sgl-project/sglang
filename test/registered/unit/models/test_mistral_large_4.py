@@ -145,6 +145,22 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         self.assertEqual(attn.q_proj.weight.data_ptr(), merged.data_ptr())
         torch.testing.assert_close(merged[: attn.q_size], new_q)
 
+    def test_post_load_refreshes_draft_copies_in_place(self):
+        """P2P refits bypass load_weights and captured graphs keep the original buffers."""
+        model = _ml4_dspark_draft().bfloat16()
+        model._build_stacked_kv_a_weight()
+        stacked = model._stacked_kv_a_weight
+        split, _, _ = model.markov_head._get_split_joint_weights()
+        for i, layer in enumerate(model.layers):
+            layer.self_attn.kv_a_proj_with_mqa.weight.data.fill_(i + 1)
+        model.markov_head.joint_proj.weight.data.fill_(3)
+        with patch.object(model, "_build_fp8_weight_copies") as pack:
+            model.post_load_weights()
+        pack.assert_called_once()
+        for i, chunk in enumerate(stacked.chunk(2)):
+            self.assertTrue(torch.all(chunk == i + 1))
+        self.assertTrue(torch.all(split == 3))
+
     def test_direct_update_on_a_pruned_draft_repacks_the_context_projections(self):
         from sglang.srt.model_executor.model_runner_components import weight_updater
 

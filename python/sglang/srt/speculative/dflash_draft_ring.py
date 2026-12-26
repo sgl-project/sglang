@@ -69,6 +69,7 @@ def draft_kv_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: Optional[str],
+    ml4_dspark: bool = False,
     page_size: Optional[int] = None,
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "mooncake",
@@ -99,6 +100,7 @@ def draft_kv_ring_unsupported_reason(
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
+            ml4_dspark=ml4_dspark,
             page_size=page_size,
             disaggregation_mode=disaggregation_mode,
             dcp_size=dcp_size,
@@ -137,6 +139,7 @@ def _mha_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: str,
+    ml4_dspark: bool,
     page_size: Optional[int],
     disaggregation_mode: str,
     dcp_size: int,
@@ -150,8 +153,9 @@ def _mha_ring_unsupported_reason(
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
     if draft_backend == "trtllm_mha" and page_size is not None and page_size > 128:
         return f"trtllm_mha splits {page_size}-token pages into 64-token kernel pages"
-    if dcp_size > 1:
-        return "an MHA draft's ring has no context-parallel layout"
+    allow_parallel_ring = ml4_dspark and disaggregation_mode == "null"
+    if dcp_size > 1 and not allow_parallel_ring:
+        return "an MHA draft's ring has no supported context-parallel layout"
     # Under CP-TP group sharing the draft runs plain TP over the CP group
     # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
     # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
@@ -162,8 +166,8 @@ def _mha_ring_unsupported_reason(
             "an MHA draft's ring has no context-parallel layout outside a "
             "CP-TP group-sharing PD prefill"
         )
-    if enable_dp_attention:
-        return "an MHA draft's ring is not supported with DP attention"
+    if enable_dp_attention and not allow_parallel_ring:
+        return "an MHA draft's ring is not supported with DP attention in this configuration"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps its own compact draft table"
 
@@ -450,15 +454,16 @@ def build_draft_kv_ring(
     )
 
     parallel = get_parallel()
+    is_paged = draft_kv_ring_is_paged(draft_hf_config)
     ring = DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
-        dcp_size=parallel.attn_dcp_size,
+        dcp_size=1 if is_paged else parallel.attn_dcp_size,
         req_to_token_rows=req_to_token_rows,
         device=device,
         window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
-        dcp_rank=parallel.attn_dcp_rank,
+        dcp_rank=0 if is_paged else parallel.attn_dcp_rank,
         pool=pool,
-        page_size=pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None,
+        page_size=pool.page_size if is_paged else None,
     )
     ring.warm_block_locs(req_to_token_rows, block_size)
     if parallel.tp_rank == 0:
