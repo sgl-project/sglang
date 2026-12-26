@@ -61,6 +61,12 @@ from sglang.srt.utils import cpu_has_amx_support, is_cpu
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
+# Sentence Transformers 5.4.0 moved Dense, and newly saved checkpoints use its new path.
+_ST_DENSE_MODULE_TYPES = (
+    "sentence_transformers.models.Dense",
+    "sentence_transformers.base.modules.dense.Dense",
+)
+
 
 # Aligned with HF's implementation, using sliding window inclusive with the last token
 # SGLang assumes exclusive
@@ -878,7 +884,7 @@ class EmbeddingGemmaModel(Gemma3ForCausalLM):
 
             layers = []
             for spec in module_specs:
-                if spec.get("type") != "sentence_transformers.models.Dense":
+                if spec.get("type") not in _ST_DENSE_MODULE_TYPES:
                     continue
                 dense_config_path = _resolve_local_or_cached_file(
                     model_path, f"{spec['path']}/config.json"
@@ -951,7 +957,7 @@ class EmbeddingGemmaModel(Gemma3ForCausalLM):
             dense_specs = [
                 spec
                 for spec in module_specs
-                if spec.get("type") == "sentence_transformers.models.Dense"
+                if spec.get("type") in _ST_DENSE_MODULE_TYPES
             ]
             from safetensors.torch import load_file
 
