@@ -230,6 +230,8 @@ def _quark_layer(monkeypatch, config, checkpoint, gfx95):
             name, torch.nn.Parameter(tensor.clone(), requires_grad=False)
         )
     layer.moe_runner_config = config
+    # create_weights sets it; the A8W4 preshuffle sets it to True.
+    layer.w13_gu_interleaved = False
     scheme.process_weights_after_loading(layer)
     return layer, scheme, scheme.apply_weights, spy
 

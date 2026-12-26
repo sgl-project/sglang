@@ -1,7 +1,6 @@
 ---
 title: GLM-5.3-Flash
 description: "Deploy GLM-5.3-Flash with SGLang using recipes for H100, H200, B200, B300, GB200, GB300, MI300X, MI325X, MI355X, and TPU7x, with MTP and multimodal serving, plus Ascend A3 and 950PR/DT series NPU recipes."
-tag: NEW
 modalities: [text]
 capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 ---
@@ -22,7 +21,7 @@ docker pull lmsysorg/sglang:latest
 
 For the listed NVIDIA hardware, the deployment panel can render a complete `docker run` command. See [Install SGLang with Docker](/docs/get-started/install#method-3-using-docker) for host setup.
 
-For MI355X, follow the [AMD GPU installation guide](/docs/hardware-platforms/amd_gpu) and run the generated **Python** command on four GPUs. Select FP8 or [MXFP4](https://huggingface.co/OneNexus/GLM-5.3-Flash-MXFP4); SGLang downloads the model and tokenizer automatically.
+For MI355X, follow the [AMD GPU installation guide](/docs/hardware-platforms/amd_gpu) and run the generated **Python** command on four GPUs. Select FP8 or [MXFP4](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4); SGLang downloads the model and tokenizer automatically.
 
 For MI300X and MI325X, use the `lmsysorg/sglang:v0.5.22-rocm10-mi30x` image and the launch commands in [MI300X and MI325X deployment measured with SemiAnalysis InferenceX](#mi300x-and-mi325x-deployment-measured-with-semianalysis-inferencex). The deployment panel does not list these GPUs.
 
@@ -91,14 +90,14 @@ Replace network placeholders such as `<network-interface>`, `<prefill-head-ip>`,
 
 The cookbook opens on **B300**. Choose your hardware, then choose the operating point that matches your workload:
 
-- **Low Latency** starts with MTP 5/1/6 speculative decoding and tensor parallelism to shorten interactive responses.
+- **Low Latency** starts with MTP 5/1/6 speculative decoding (3/1/4 on MI355X at concurrency 1–8) and tensor parallelism to shorten interactive responses.
 - **High Throughput** starts with speculative decoding off, which avoids draft-and-verify overhead under sustained batches.
 
-Every listed GPU platform exposes both strategies; TPU7x has a Low Latency recipe only. A **Verified** badge means that exact hardware and command were tested. **Final Verification In Progress** means the recipe runs and is queued for measurement on the final weights. **Not Verified** means the command is a supported starting point that still needs workload validation. A choice is disabled only when the underlying runtime combination is known to be unsupported.
+Every listed GPU platform exposes both strategies. TPU7x has a Low Latency recipe only. A **Verified** badge means that exact hardware and command were tested. **Verifying** means the recipe runs and is queued for measurement on the final weights. **Not Verified** means the command is a supported starting point that still needs workload validation. A choice is disabled only when the underlying runtime combination is known to be unsupported.
 
-The recommended selection is only a starting point. The same panel also lets you override the KV/DSA pairing, multimodal feature transport, Breakable Cuda Graph, and HiCache tiers. The MI355X commands are marked **Not Verified** because the selector defaults to HiCache off, whereas the measured AgentX configuration adds the host tier described in [Extend the cache hierarchy](#extend-the-cache-hierarchy). Do not treat the CUDA benchmark rows as MI355X measurements.
+The recommended selection is only a starting point. The same panel also lets you override the KV/DSA pairing, multimodal feature transport, Breakable CUDA Graph, and HiCache tiers. The MI355X commands are marked **Not Verified**. On MI355X Low Latency, the **Concurrency** row selects the AgentX recipe for that load: MTP depth, ReplaySSM, monokernel, HiCache, and batch limits. The same commands are written out in [MI355X deployment measured with SemiAnalysis InferenceX](#mi355x-deployment-measured-with-semianalysis-inferencex). Do not treat the CUDA benchmark rows as MI355X measurements.
 
-**Breakable Cuda Graph** defaults to **Off**. On NVIDIA, select **On** to add `--cuda-graph-backend-prefill breakable` to the generated command. This requires a build that includes [PR #38522](https://github.com/sgl-project/sglang/pull/38522); the option is disabled on MI355X.
+**Breakable CUDA Graph** defaults to **Off**, except for MI355X Low Latency, where it defaults to **On**. Select **On** to add `--cuda-graph-backend-prefill breakable` to the generated command. This requires a build that includes [PR #38522](https://github.com/sgl-project/sglang/pull/38522). On MI355X, the measured AgentX recipe also caps prefill graphs with `--cuda-graph-max-bs-prefill 2560`.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/zai-org/glm-5.3-flash.jsx";
@@ -107,12 +106,12 @@ import { benchmarks } from "/src/snippets/configs/zai-org/glm-5.3-flash-benchmar
 <Deployment config={config} benchmarks={benchmarks} agenticLink="agentic-long-context-deployment" />
 
 <Note>
-GLM-5.3-Flash defaults to `--mamba-full-memory-ratio 0.25` with `--mamba-radix-cache-strategy extra_buffer_lazy`: a small KDA state pool and a large KV pool, so multi-turn agent sessions stay resident between turns. High Throughput commands on GPUs where that small state pool would cap running requests below the benchmarked concurrency (GB300 FP8, GB200, H200, H100) pin `--mamba-full-memory-ratio 0.9`, because many short concurrent requests need more KDA states than KV. Neither is a workload-tuned split: too low starves the KDA state pool and clamps `max_running_requests`, too high shrinks the KV pool. Use the repo-local [`compute-mamba-ratio`](https://github.com/sgl-project/sglang/blob/main/.claude/skills/compute-mamba-ratio/SKILL.md) skill to compute the balanced ratio — or the `--max-mamba-cache-size` pin to use instead — from your average request length and the two pool sizes printed in one boot log. See [Size both memory pools](#size-both-memory-pools) for what each pool caps.
+GLM-5.3-Flash defaults to `--mamba-full-memory-ratio 0.25` with `--mamba-radix-cache-strategy extra_buffer_lazy`: a small KDA state pool and a large KV pool, so multi-turn agent sessions stay resident between turns. High Throughput commands on GPUs where that small state pool would cap running requests below the benchmarked concurrency (GB300 FP8, GB200, H200, H100) pin `--mamba-full-memory-ratio 0.9`, because many short concurrent requests need more KDA states than KV. Neither is a workload-tuned split: too low starves the KDA state pool and clamps `max_running_requests`, too high shrinks the KV pool. Use the repo-local [`hybrid-cache-tuning`](https://github.com/sgl-project/sglang/blob/main/.agents/skills/hybrid-cache-tuning/SKILL.md) skill to compute the balanced ratio — or the `--max-mamba-cache-size` pin to use instead — from your average request length and the two pool sizes printed in one boot log. See [Size both memory pools](#size-both-memory-pools) for what each pool caps.
 </Note>
 
 ## Playground
 
-Use the Playground for lower-level tuning such as attention parallelism, MoE communication, PD disaggregation, speculative decoding, and reasoning or tool parsers. It inherits every selection from the deployment panel and shows only the command-line diff. The MoE backend defaults to `flashinfer_trtllm` on B300, B200, GB300 and GB200, to DeepGemm on Hopper, and to AITER on MI355X.
+Use the Playground for lower-level tuning such as attention parallelism, MoE communication, PD disaggregation, speculative decoding, and reasoning or tool parsers. It inherits every selection from the deployment panel and shows only the command-line diff. The MoE backend defaults to `flashinfer_trtllm` on B300, B200, GB300 and GB200, to DeepGEMM on Hopper, and to AITER on MI355X.
 
 import { Playground } from "/src/snippets/_playground.jsx";
 
@@ -156,7 +155,7 @@ SGLANG_OPT_FUSED_KDA_VERIFY=1 \
 SGLANG_DSA_FUSE_TOPK=0 \
 SGLANG_OPT_USE_TOPK_V2=0 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 4 \
@@ -206,7 +205,7 @@ SGLANG_OPT_FUSE_MHC_POST_PRE=0 \
 SGLANG_DSA_FUSE_TOPK=0 \
 SGLANG_OPT_USE_TOPK_V2=0 \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-5.3-Flash \
   --trust-remote-code \
   --tp-size 4 \
@@ -245,6 +244,140 @@ python -m sglang.launch_server \
 </Tab>
 </Tabs>
 
+### MI355X deployment measured with SemiAnalysis InferenceX
+
+TP4·EP1 AgentX recipes for the Quark MXFP4 checkpoint [`amd/GLM-5.3-Flash-Quark-MXFP4`](https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4) and the FP8 checkpoint [`zai-org/GLM-5.3-Flash`](https://huggingface.co/zai-org/GLM-5.3-Flash). Measured on MI355X with the InferenceX AgentX harness against the committed GLM-5.3-Flash golden AL curve (MTP3 = 3.00, MTP5 = 3.60).
+
+- **Container image.** Use an MI35x image built after sglang pins sgl-amd-mono at or after [`25986ab63703`](https://github.com/sgl-project/sgl-amd-mono/commit/25986ab63703), which includes [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186) and [#268](https://github.com/sgl-project/sgl-amd-mono/pull/268). With an older pin, `--enable-amd-monokernel` accepts only the MXFP4 checkpoint with a BF16 KV cache and no ReplaySSM, so the concurrency 1–8 and 16–32 commands below stop at startup with a `ValueError`. The image also needs sglang [#44417](https://github.com/sgl-project/sglang/pull/44417), [#49036](https://github.com/sgl-project/sglang/pull/49036), and [#51126](https://github.com/sgl-project/sglang/pull/51126), all in the images from `20261206` on.
+- **All-reduce.** Set `ROCM_QUICK_REDUCE_QUANTIZATION=NONE` and `AITER_QUICK_REDUCE_QUANTIZATION=NONE`. The ROCm image defaults to INT8; InferenceX forbids integer-quantized all-reduce on GLM-5.3-Flash.
+- **Parallelism.** Prefer TP4·EP1 over TP4·EP4 for AgentX interactivity on this model.
+- **KV and KDA.** Keep `--kv-cache-dtype fp8_e4m3` and `--mamba-ssm-dtype bfloat16` at every concurrency. BF16 KDA state needs [#49036](https://github.com/sgl-project/sglang/pull/49036). Keep `--mamba-radix-cache-strategy extra_buffer` so agent turns can reuse KDA state. `--mamba-full-memory-ratio 0.9` until concurrency 64, then `0.5` with HiCache.
+- **Hybrid cache checkpoints.** Pin `--hybrid-cache-checkpoints-level 3`. Level 2 (the post-#49886 default) checkpoints only at forks and request ends; on this lane it dropped the prefix hit rate and re-prefilled more tokens.
+- **DSA.** Use TileLang for both DSA prefill and decode. Triton DSA needs sglang [#41615](https://github.com/sgl-project/sglang/pull/41615), which is not merged yet.
+- **Monokernel (concurrency 1–8).** `--enable-amd-monokernel` with MTP 3/1/4 and FP8 KV. Keep ReplaySSM off. [#268](https://github.com/sgl-project/sgl-amd-mono/pull/268) serves both the MXFP4 and the block-FP8 checkpoints on this path.
+- **ReplaySSM (concurrency 16–64).** `--enable-linear-replayssm-spec` with MTP 5/1/6. At concurrency 16–32 also set `--enable-amd-monokernel`: with ReplaySSM it runs the wide launch from [#186](https://github.com/sgl-project/sgl-amd-mono/pull/186), which covers verify steps of 3 to 32 requests at TP4. Leave the monokernel off above concurrency 32: the wide launch stops at 32 requests, and concurrency 64 uses HiCache, which the monokernel does not support.
+- **Prefill CUDA graphs.** `--cuda-graph-backend-prefill breakable` with `--cuda-graph-max-bs-prefill 2560`.
+- **HiCache.** At concurrency 64 only: `--hicache-size 216`, `--hicache-write-policy write_back`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first` (about 864 GB host for the TP4 server). Keep HiCache off at lower concurrency.
+- **Batch limits.** Set `--max-running-requests` and `--cuda-graph-max-bs-decode` to `2 × concurrency`, except concurrency 64 uses `80`.
+
+```bash MXFP4 or FP8 TP4·EP1, monokernel, concurrency 1–8 (MTP 3/1/4)
+ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
+AITER_QUICK_REDUCE_QUANTIZATION=NONE \
+SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+sglang serve \
+  --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 1 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --moe-runner-backend aiter \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-full-memory-ratio 0.9 \
+  --hybrid-cache-checkpoints-level 3 \
+  --chunked-prefill-size 16384 \
+  --mem-fraction-static 0.85 \
+  --max-running-requests 8 \
+  --cuda-graph-max-bs-decode 8 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2560 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --enable-amd-monokernel \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm45 \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+At concurrency 4 keep `max-running-requests` / `cuda-graph-max-bs-decode` at 8. At concurrency 8 raise both to 16. For FP8, set `--model-path zai-org/GLM-5.3-Flash`.
+
+```bash MXFP4 or FP8 TP4·EP1, monokernel + ReplaySSM, concurrency 16–32 (MTP 5/1/6)
+ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
+AITER_QUICK_REDUCE_QUANTIZATION=NONE \
+SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+sglang serve \
+  --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 1 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --moe-runner-backend aiter \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-full-memory-ratio 0.9 \
+  --hybrid-cache-checkpoints-level 3 \
+  --chunked-prefill-size 16384 \
+  --mem-fraction-static 0.85 \
+  --max-running-requests 32 \
+  --cuda-graph-max-bs-decode 32 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2560 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --enable-linear-replayssm-spec \
+  --enable-amd-monokernel \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm45 \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+For FP8, set `--model-path zai-org/GLM-5.3-Flash`. At concurrency 24 raise `max-running-requests` / `cuda-graph-max-bs-decode` to 48, and at concurrency 32 to 64. For concurrency 40 and 48, remove `--enable-amd-monokernel` and set both limits to 80 and 96.
+
+```bash MXFP4 or FP8 TP4·EP1, HiCache, concurrency 64 (MTP 5/1/6)
+ROCM_QUICK_REDUCE_QUANTIZATION=NONE \
+AITER_QUICK_REDUCE_QUANTIZATION=NONE \
+SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04 \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+sglang serve \
+  --model-path amd/GLM-5.3-Flash-Quark-MXFP4 \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 1 \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --moe-runner-backend aiter \
+  --mamba-ssm-dtype bfloat16 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mamba-full-memory-ratio 0.5 \
+  --hybrid-cache-checkpoints-level 3 \
+  --chunked-prefill-size 16384 \
+  --mem-fraction-static 0.85 \
+  --max-running-requests 80 \
+  --cuda-graph-max-bs-decode 80 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2560 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --enable-linear-replayssm-spec \
+  --enable-hierarchical-cache \
+  --hicache-size 216 \
+  --hicache-write-policy write_back \
+  --hicache-io-backend kernel \
+  --hicache-mem-layout page_first \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm45 \
+  --watchdog-timeout 1800 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
 ## 1. Model introduction
 
 GLM-5.3-Flash is a natively multimodal Mixture-of-Experts model built around a hybrid attention architecture — 320B total parameters with 18B active. Its 45 text layers combine MLA attention, DSA sparse attention, and KDA linear attention, and a 24-layer vision encoder handles image and video input. The checkpoint uses 288 routed experts with 8 active experts per token and includes a native MTP draft layer for speculative decoding. See the [GLM-5.3-Flash blog](https://z.ai/blog/glm-5.3-flash) and the [GLM-5 technical report](https://arxiv.org/abs/2602.15763) for training details.
@@ -267,7 +400,7 @@ GLM-5.3-Flash is a natively multimodal Mixture-of-Experts model built around a h
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Precision</td>
-      <td style={{padding: "9px 12px"}}>FP8 weights (<a href="https://huggingface.co/zai-org/GLM-5.3-Flash"><code>zai-org/GLM-5.3-Flash</code></a>); MXFP4 on MI355X (<a href="https://huggingface.co/OneNexus/GLM-5.3-Flash-MXFP4"><code>OneNexus/GLM-5.3-Flash-MXFP4</code></a>); NVFP4 on Blackwell from <a href="https://huggingface.co/RadixArk/GLM-5.3-Flash-NVFP4"><code>RadixArk/GLM-5.3-Flash-NVFP4</code></a> and <a href="https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4"><code>nvidia/GLM-5.3-Flash-NVFP4</code></a>; FP8 KV cache by default on Blackwell and MI355X, BF16 KV cache on H100 and H200</td>
+      <td style={{padding: "9px 12px"}}>FP8 weights (<a href="https://huggingface.co/zai-org/GLM-5.3-Flash"><code>zai-org/GLM-5.3-Flash</code></a>); MXFP4 on MI355X (<a href="https://huggingface.co/amd/GLM-5.3-Flash-Quark-MXFP4"><code>amd/GLM-5.3-Flash-Quark-MXFP4</code></a>); NVFP4 on Blackwell from <a href="https://huggingface.co/RadixArk/GLM-5.3-Flash-NVFP4"><code>RadixArk/GLM-5.3-Flash-NVFP4</code></a> and <a href="https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4"><code>nvidia/GLM-5.3-Flash-NVFP4</code></a>; FP8 KV cache by default on Blackwell and MI355X, BF16 KV cache on H100 and H200</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Context</td>
@@ -290,15 +423,15 @@ The deployment recipes inherit the checkpoint's 1,048,576-token context limit an
 
 ### Choose a strategy
 
-Start with **Low Latency** for chat and agent workloads. It drafts from the checkpoint's MTP head at a fixed depth (5 steps, top-k 1, 6 draft tokens) with natural acceptance. Measure **High Throughput** for heavily batched traffic where disabling speculative decoding can be more efficient. SGLang serves MTP through `--speculative-algorithm EAGLE` (upstream folds the older NEXTN spelling into EAGLE), so generated commands use that flag value.
+Start with **Low Latency** for chat and agent workloads. It drafts from the checkpoint's MTP head at a fixed depth (5 steps, top-k 1, 6 draft tokens; on MI355X at concurrency 1–8, 3 steps and 4 draft tokens) with natural acceptance. Measure **High Throughput** for heavily batched traffic where disabling speculative decoding can be more efficient. SGLang serves MTP through `--speculative-algorithm EAGLE` (upstream folds the older NEXTN spelling into EAGLE), so generated commands use that flag value.
 
-Strategy labels describe the workload goal, not a hardware restriction. Both strategies stay available when you switch hardware; only the verification badge changes. On MI355X, the measured AgentX frontier used Low Latency (EAGLE 5/1/6); High Throughput is an unmeasured speculation-off starting point.
+Strategy labels describe the workload goal, not a hardware restriction. Both strategies stay available when you switch hardware; only the verification badge changes. On MI355X, the measured AgentX recipes use EAGLE 3/1/4 at concurrency 1–8 and 5/1/6 at concurrency 16–64, which the **Concurrency** row switches between; High Throughput is an unmeasured speculation-off starting point.
 
 ### Change the speculative algorithm
 
 The **Speculative** card in the Playground changes the algorithm without leaving the selected strategy:
 
-- **EAGLE / MTP 5-1-6** is exactly what Low Latency serves, so a Low Latency base starts on this chip. Pick it from a High Throughput base to keep that recipe's other settings and add the MTP head.
+- **EAGLE / MTP 5-1-6** is exactly what Low Latency serves, so a Low Latency base starts on this chip, except on MI355X at concurrency 1–8, which serves 3-1-4. Pick it from a High Throughput base to keep that recipe's other settings and add the MTP head.
 - **Off (greedy)** strips the whole `--speculative-*` family, which is what High Throughput already starts from.
 - **DFlash2** swaps the in-checkpoint MTP head for the trained block-diffusion draft in [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2). The draft proposes a whole block per step and the target verifies it in one forward pass, so output quality stays the target's. Its block size comes from the draft checkpoint, and the draft runs on `fa4` rather than the target's DSA backends. The hidden-state capture it needs ([PR #36708](https://github.com/sgl-project/sglang/pull/36708)) shipped with the GLM-5.3-Flash support in v0.5.20, so the image pinned above is enough. The draft repository is access-gated: request access on its model page, then download it alongside the target before serving. This combination is not yet measured on the cookbook hardware, so treat it as a starting point.
 
@@ -342,7 +475,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 \
 SGLANG_SIMULATE_ACC_LEN=3.5 \
 SGLANG_SIMULATE_ACC_METHOD=match-expected \
 SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token \
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --served-model-name zai-org/GLM-5.3-Flash \
   --tp-size 4 \
@@ -417,7 +550,7 @@ sglang serve --model-path zai-org/GLM-5.3-Flash \
 
 Keep **HiCache** off when GPU memory is sufficient. Select **L1 + L2** to spill reusable cache entries into host memory. Select **+ L3** only after configuring Mooncake on every serving node; the generated command exposes the required configuration path. These options remain selectable but are marked **Not Verified** until the resulting command is validated on the chosen hardware.
 
-For agentic MXFP4 serving on MI355X, select **Low Latency** with **L1 + L2**. The host tier uses `--hicache-size 180` (about 190 GB of host memory per rank once the KDA state and DSA indexer pools are included, 750 GB per node) and requires a build that includes [PR #42178](https://github.com/sgl-project/sglang/pull/42178). With less free host memory, keep HiCache off; the server does not start when the host tier does not fit.
+For agentic serving on MI355X, keep HiCache off through concurrency 32 and enable **L1 + L2** at concurrency 64 with `--hicache-size 216`, `--hicache-write-policy write_back`, `--hicache-io-backend kernel`, and `--hicache-mem-layout page_first` (about 864 GB of host memory for the TP4 server). See [MI355X deployment measured with SemiAnalysis InferenceX](#mi355x-deployment-measured-with-semianalysis-inferencex). With less free host memory, keep HiCache off; the server does not start when the host tier does not fit.
 
 ### Multimodal memory
 

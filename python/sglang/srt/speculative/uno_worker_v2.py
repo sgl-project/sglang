@@ -196,6 +196,9 @@ class UnoWorkerV2(BaseSpecWorker):
 
         return None
 
+    def cuda_graph_runners(self) -> list:
+        return [self._uno_draft_cuda_graph_runner]
+
     @property
     def draft_worker(self):
         # Both passes use the target runner and its KV pool.

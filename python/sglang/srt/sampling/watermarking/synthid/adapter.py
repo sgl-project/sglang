@@ -190,6 +190,20 @@ class SynthIDEngine:
         self.watermark = watermark
         self.allow_fused_sample = allow_fused_sample
 
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
+        return {
+            name: getattr(self.watermark.config, name) for name in SYNTHID_CONFIG_FIELDS
+        }
+
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        state = self.watermark.state
+        slots = async_h2d(
+            [req.kv.req_pool_idx for req in reqs],
+            dtype=torch.int64,
+            device=state.context.device,
+        )
+        state.seed(slots, [req.output_ids for req in reqs])
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SynthIDSample]:
         rows = forward_batch.sampling_info.watermark
         if rows is None:

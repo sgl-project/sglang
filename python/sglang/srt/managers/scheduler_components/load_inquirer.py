@@ -57,12 +57,16 @@ class SchedulerLoadInquirer:
     get_chunked_req: Callable
     get_request_lists: Callable
     get_disagg_decode_prealloc_queue: Callable
+    get_disagg_prefill_bootstrap_queue: Callable
     get_spec_total_num_accept_tokens: Callable
     get_spec_total_num_forward_ct: Callable
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
     get_total_prefill_steps: Callable[[], int] | None = None
+    get_total_prefill_attention_pairs: Callable[[], int] | None = None
+    # The gang's decode moments; None except on attention-DP rank 0.
+    get_decode_moment_gang_totals: Callable[[], list[float] | None] | None = None
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -218,7 +222,7 @@ class SchedulerLoadInquirer:
             )
 
         mode_str = "null"
-        prefill_bootstrap = prefill_inflight = 0
+        prefill_bootstrap = prefill_inflight = prefill_bootstrap_reserved = 0
         decode_prealloc = decode_transfer = decode_retracted = 0
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
@@ -230,6 +234,9 @@ class SchedulerLoadInquirer:
                 lists[ListKind.PD_ROOM_WAITERS]
             )
             prefill_inflight = len(lists[ListKind.PD_SENDING])
+            prefill_bootstrap_reserved = (
+                self.get_disagg_prefill_bootstrap_queue().num_reserved_reqs
+            )
         elif mode == DisaggregationMode.DECODE:
             mode_str = "decode"
             decode_prealloc = len(lists[ListKind.PD_PREALLOC])
@@ -260,6 +267,7 @@ class SchedulerLoadInquirer:
             kv_transfer_latency_ms=stats.kv_transfer_latency_ms,
             decode_host_pool_blocked=decode_host_pool_blocked,
             decode_host_staged_landed_reqs=decode_host_staged_landed,
+            prefill_bootstrap_reserved_reqs=prefill_bootstrap_reserved,
         )
 
         queues = QueueMetrics(
@@ -272,6 +280,12 @@ class SchedulerLoadInquirer:
 
         totals = self.get_decode_moment_totals()
         decode_moments = list(totals) if totals[0] > 0 else None
+        gang = (
+            self.get_decode_moment_gang_totals()
+            if self.get_decode_moment_gang_totals is not None
+            else None
+        )
+        decode_moments_gang = list(gang) if gang is not None and gang[0] > 0 else None
         received = (
             self.get_received() if self.get_received is not None else _NOTHING_RECEIVED
         )
@@ -324,6 +338,9 @@ class SchedulerLoadInquirer:
             disaggregation=disaggregation,
             queues=queues,
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
+            total_prefill_attention_pairs=self.get_total_prefill_attention_pairs()
+            if self.get_total_prefill_attention_pairs
+            else 0,
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
             total_received_reqs=received.reqs,
             total_received_tokens=received.tokens,
@@ -344,4 +361,5 @@ class SchedulerLoadInquirer:
             total_prefetch_busy_us=pf.total_prefetch_busy_us,
             total_prefetch_reqs=pf.total_prefetch_reqs,
             decode_moments=decode_moments,
+            decode_moments_gang=decode_moments_gang,
         )

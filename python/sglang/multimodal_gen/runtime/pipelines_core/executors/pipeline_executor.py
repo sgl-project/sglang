@@ -31,6 +31,13 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cance
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.profiler import (
+    SGLDiffusionProfiler,
+    maybe_record_function,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
@@ -43,11 +50,6 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_unrecoverable_device_error,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.profiler import (
-    SGLDiffusionProfiler,
-    maybe_record_function,
-)
 
 if TYPE_CHECKING:
     # Only for type checkers; avoids runtime circular import
