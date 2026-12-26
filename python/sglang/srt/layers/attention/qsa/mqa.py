@@ -618,7 +618,7 @@ _PREFILL_KEY_SPLIT_LEVELS = (1, 2, 4, 8, 16, 32, 64)
 
 def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> int:
     """Enough key splits for about two CTAs per SM, never more than the tiles."""
-    wanted = -(-2 * _num_sms(device.index or 0) // max(row_blocks, 1))
+    wanted = -(-2 * _num_sms(_device_index(device)) // max(row_blocks, 1))
     max_useful = max(1, -(-width // block_n))
     for level in _PREFILL_KEY_SPLIT_LEVELS:
         if level >= wanted or level >= max_useful:
@@ -717,18 +717,69 @@ def tilelang_qsa_mqa_prefill_relative(
 # a grid of about four waves (at least one CTA per row).
 _DECODE_CTAS_PER_ROW_LEVELS = (1, 16, 256)
 
+# Grouped 4-row verify CTAs per request group and validated compute capabilities.
+# Few discrete levels bound TileLang JIT specializations while covering c=1 through high batch.
+_GROUPED_DECODE_ROWS_PER_REQUEST = 4
+_GROUPED_DECODE_CTAS_PER_ROW_LEVELS = (16, 32, 128, 256)
+_GROUPED_DECODE_CAPABILITIES = frozenset(
+    {
+        (8, 9),
+        (9, 0),
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+        (12, 1),
+    }
+)
+
+
+def _device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if device.type == "cuda" else 0
+
 
 @functools.lru_cache(maxsize=None)
 def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.lru_cache(maxsize=None)
+def _device_capability(device_index: int) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
+# Ada/Hopper/Blackwell GPUs with validated bf16/fp8 TileLang MMA support.
+def _supports_grouped_decode_arch(capability: tuple[int, int]) -> bool:
+    return capability in _GROUPED_DECODE_CAPABILITIES
+
+
 def _decode_ctas_per_row(rows: int, device: torch.device) -> int:
-    wanted = -(-4 * _num_sms(device.index or 0) // max(rows, 1))
+    wanted = -(-4 * _num_sms(_device_index(device)) // max(rows, 1))
     for level in _DECODE_CTAS_PER_ROW_LEVELS:
         if level >= wanted:
             return level
     return _DECODE_CTAS_PER_ROW_LEVELS[-1]
+
+
+# Split each 4-row request group so total CTAs target ~12 waves per SM.
+def _grouped_decode_ctas_per_row(rows: int, device: torch.device) -> int:
+    num_requests = max(rows // _GROUPED_DECODE_ROWS_PER_REQUEST, 1)
+    wanted = -(-12 * _num_sms(_device_index(device)) // num_requests)
+    for level in _GROUPED_DECODE_CTAS_PER_ROW_LEVELS:
+        if level >= wanted:
+            return level
+    return _GROUPED_DECODE_CTAS_PER_ROW_LEVELS[-1]
+
+
+# Measured faster with 256 threads on SM120/SM121 bf16; preserve 128 elsewhere.
+def _grouped_decode_threads(
+    scoring_dtype: torch.dtype, capability: tuple[int, int]
+) -> int:
+    if scoring_dtype == torch.bfloat16 and capability in {(12, 0), (12, 1)}:
+        return 256
+    return 128
 
 
 def tilelang_qsa_mqa_decode(
@@ -784,24 +835,36 @@ def tilelang_qsa_mqa_decode(
     ):
         return logits[:, :max_model_len]
     query_heads, head_dim = q.shape[1:]
-    use_grouped = (
-        rows_per_request == 4
-        and q.shape[0] <= 380
-        and q.shape[0] % 4 == 0
+    can_use_grouped_common = (
+        rows_per_request == _GROUPED_DECODE_ROWS_PER_REQUEST
+        and q.shape[0] >= _GROUPED_DECODE_ROWS_PER_REQUEST
+        and q.shape[0] % _GROUPED_DECODE_ROWS_PER_REQUEST == 0
         and (query_heads if num_query_heads is None else num_query_heads) == 4
         and head_dim == 128
         and page_size == 16
         and q.is_cuda
-        and (
-            (is_gfx95 and query_heads <= 16)
-            or (
-                not is_hip()
-                and query_heads <= 8
-                and q.shape[0] >= 64
-                and torch.cuda.get_device_capability(q.device) == (10, 7)
-            )
-        )
     )
+    use_gfx95_grouped = (
+        can_use_grouped_common
+        and is_gfx95
+        and q.shape[0] <= 380
+        and query_heads <= 16
+    )
+    can_use_cuda_grouped = (
+        can_use_grouped_common
+        and not use_gfx95_grouped
+        and is_cuda()
+        and not is_hip()
+        and not is_sail()
+        and query_heads <= 8
+    )
+    capability = (
+        _device_capability(_device_index(q.device)) if can_use_cuda_grouped else None
+    )
+    use_cuda_grouped = capability is not None and _supports_grouped_decode_arch(
+        capability
+    )
+    use_grouped = use_gfx95_grouped or use_cuda_grouped
     # Zero-padding preserves the weight-free head sum on every path.
     kernel_heads = _qsa_decode_padded_heads(query_heads, grouped=use_grouped)
     scoring_dtype = _scoring_dtype(q, k_cache)
@@ -815,17 +878,26 @@ def tilelang_qsa_mqa_decode(
             dim=1,
         )
     if use_grouped:
-        # MI355X: four wavefronts and one key group per CTA. SM107 keeps
-        # its fixed grid of 32 CTAs per request.
+        # MI355X: four wavefronts and one key group per CTA.
+        # NVIDIA Ada/Hopper/Blackwell: wave-scaled CTAs per request group and
+        # arch/dtype-tuned thread count.
         kernel = _tilelang_qsa_mqa_decode_grouped_kernel(
             heads=kernel_heads,
             head_dim=head_dim,
             page_size=page_size,
-            ctas_per_row=32,
+            ctas_per_row=(
+                32
+                if use_gfx95_grouped
+                else _grouped_decode_ctas_per_row(q.shape[0], q.device)
+            ),
             min_scored_len=min_scored_len,
-            threads=256 if is_gfx95 else 128,
+            threads=(
+                256
+                if use_gfx95_grouped
+                else _grouped_decode_threads(scoring_dtype, capability)
+            ),
             dtype=_TILELANG_DTYPES[scoring_dtype],
-            page_table_grid=is_gfx95,
+            page_table_grid=use_gfx95_grouped,
         )
     else:
         kernel = _tilelang_qsa_mqa_decode_kernel(

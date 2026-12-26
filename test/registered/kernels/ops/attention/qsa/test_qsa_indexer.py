@@ -546,6 +546,264 @@ def test_tilelang_mqa_decode_skips_rows_that_fit_topk():
         torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
 
 
+def _require_grouped_decode_support() -> torch.device:
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        _device_capability,
+        _device_index,
+        _supports_grouped_decode_arch,
+    )
+    from sglang.srt.utils.device import is_cuda, is_hip
+
+    device = torch.device("cuda")
+    if (
+        not HAS_TILELANG
+        or not is_cuda()
+        or is_hip()
+        or not _supports_grouped_decode_arch(_device_capability(_device_index(device)))
+    ):
+        pytest.skip("TileLang grouped QSA decode unsupported on this device")
+    return device
+
+
+def _grouped_decode_test_inputs(
+    rows, max_pages, page_size, dtype, device, pattern="mixed"
+):
+    """Build grouped-verify test inputs with shared per-request page tables and
+    non-decreasing 4-row request lengths across skipped, straddling, and padded rows."""
+    q = torch.randn(rows, NUM_Q_HEADS, HEAD_DIM, device=device).to(dtype)
+    num_cache_pages = max(1024, max_pages)
+    cache = torch.randn(
+        num_cache_pages, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16
+    ).to(dtype)
+    reqs = rows // 4
+    base_pt = torch.stack(
+        [
+            torch.randint(
+                0, num_cache_pages, (max_pages,), device=device, dtype=torch.int32
+            )
+            for _ in range(reqs)
+        ]
+    )
+    page_table = base_pt.repeat_interleave(4, dim=0).contiguous()
+
+    max_len = max_pages * page_size
+    if pattern == "straddle":
+        # Explicitly cover rows straddling min_scored_len=512, all-skipped,
+        # long multi-step context, and a DP zero-padded dummy request.
+        req_patterns = [
+            [511, 512, 512, 513],
+            [512, 513, 513, 513],
+            [510, 511, 511, 512],
+            [max_len - 3, max_len - 2, max_len - 1, max_len],
+            [0, 0, 0, 0],
+        ]
+    else:
+        req_patterns = [
+            [510, 511, 511, 512],
+            [511, 512, 512, 513],
+            [512, 513, 513, 513],
+            [
+                min(1021, max_len),
+                min(1022, max_len),
+                min(1023, max_len),
+                min(1024, max_len),
+            ],
+            [max_len - 3, max_len - 2, max_len - 1, max_len],
+            [0, 0, 0, 0],
+        ]
+    lens_list = []
+    for req_idx in range(reqs):
+        lens_list.extend(req_patterns[req_idx % len(req_patterns)])
+    lens = torch.tensor(lens_list, dtype=torch.int32, device=device)
+    return q, cache, page_table, lens
+
+
+def _assert_grouped_matches_ungrouped(
+    dtype, rows: int, prepadded_q: bool, device: torch.device
+) -> None:
+    from sglang.kernels.ops.attention.fast_topk import fast_topk
+    from sglang.srt.layers.attention.qsa.mqa import tilelang_qsa_mqa_decode
+
+    torch.manual_seed(
+        rows + (100 if dtype == torch.float8_e4m3fn else 0) + (10 if prepadded_q else 0)
+    )
+    max_pages, page_size, block_topk = 160, 16, 512
+    max_model_len = max_pages * page_size
+    q, cache, page_table, lens = _grouped_decode_test_inputs(
+        rows, max_pages, page_size, dtype, device
+    )
+    if prepadded_q:
+        q_in = torch.cat([q, q.new_zeros(rows, NUM_Q_HEADS, HEAD_DIM)], dim=1)
+        n_q_heads = NUM_Q_HEADS
+    else:
+        q_in = q
+        n_q_heads = None
+
+    ungrouped = tilelang_qsa_mqa_decode(
+        q_in,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        rows_per_request=1,
+        num_query_heads=n_q_heads,
+    )
+    grouped_full = tilelang_qsa_mqa_decode(
+        q_in,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        rows_per_request=4,
+        num_query_heads=n_q_heads,
+    )
+    for row in range(rows):
+        length = int(lens[row])
+        assert torch.equal(grouped_full[row, :length], ungrouped[row, :length]), (
+            f"row={row} len={length}"
+        )
+
+    # Verify min_scored_len=block_topk skip + NaN-poisoned allocator + fast_topk.
+    poison_ug = torch.full((rows, max_model_len), float("nan"), device=device)
+    del poison_ug
+    ungrouped_skip = tilelang_qsa_mqa_decode(
+        q_in,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=1,
+        num_query_heads=n_q_heads,
+    )
+    poison_gr = torch.full((rows, max_model_len), float("nan"), device=device)
+    del poison_gr
+    grouped_skip = tilelang_qsa_mqa_decode(
+        q_in,
+        cache,
+        page_table,
+        lens,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=4,
+        num_query_heads=n_q_heads,
+    )
+    sel_ug = fast_topk(ungrouped_skip, lens, topk=block_topk)
+    sel_gr = fast_topk(grouped_skip, lens, topk=block_topk)
+    for row in range(rows):
+        length = int(lens[row])
+        if length <= block_topk:
+            assert torch.equal(sel_gr[row], sel_ug[row])
+        else:
+            assert torch.equal(grouped_skip[row, :length], ungrouped_skip[row, :length])
+    for a, b in zip(
+        _selected_score_multisets(ungrouped, sel_ug),
+        _selected_score_multisets(ungrouped, sel_gr),
+    ):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("rows", [4, 16, 64, 128, 260, 512])
+def test_tilelang_mqa_decode_grouped_matches_ungrouped(dtype, rows):
+    """Grouped 4-row verify decode must be bit-identical to ungrouped decode on
+    every scored column across low-to-high concurrency, all CTA split levels,
+    pre-padded 8-head Q tensors, and mixed <=512 / straddling / zero-padded rows."""
+    device = _require_grouped_decode_support()
+    _assert_grouped_matches_ungrouped(dtype, rows, prepadded_q=False, device=device)
+    if rows == 16:
+        _assert_grouped_matches_ungrouped(dtype, rows, prepadded_q=True, device=device)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_tilelang_mqa_decode_grouped_long_context_and_straddle_boundary(dtype):
+    """Verify multi-step CTA striding (17,408 compressed blocks = 272 tiles > 256 CTAs)
+    and a single c=1 request straddling min_scored_len=512 ([511, 512, 512, 513])."""
+    from sglang.kernels.ops.attention.fast_topk import fast_topk
+    from sglang.srt.layers.attention.qsa.mqa import tilelang_qsa_mqa_decode
+
+    device = _require_grouped_decode_support()
+    torch.manual_seed(17)
+    max_pages, page_size, block_topk = 512, 16, 512
+    max_model_len = max_pages * page_size
+
+    # Case 1: c=1 (rows=4) straddling 512 within one request.
+    q1, cache1, pt1, lens1 = _grouped_decode_test_inputs(
+        4, max_pages, page_size, dtype, device, pattern="straddle"
+    )
+    poison = torch.full((4, max_model_len), float("nan"), device=device)
+    del poison
+    out1 = tilelang_qsa_mqa_decode(
+        q1,
+        cache1,
+        pt1,
+        lens1,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=4,
+    )
+    ref1 = tilelang_qsa_mqa_decode(
+        q1,
+        cache1,
+        pt1,
+        lens1,
+        max_model_len,
+        min_scored_len=block_topk,
+        rows_per_request=1,
+    )
+    assert torch.equal(out1[3, :513], ref1[3, :513])
+    sel_out1 = fast_topk(out1, lens1, topk=block_topk)
+    sel_ref1 = fast_topk(ref1, lens1, topk=block_topk)
+    assert torch.equal(sel_out1[:3], sel_ref1[:3])
+    assert torch.equal(
+        _selected_score_multisets(ref1[3:4], sel_out1[3:4])[0],
+        _selected_score_multisets(ref1[3:4], sel_ref1[3:4])[0],
+    )
+
+    # Case 2: 17,408-block long context (272 64-block tiles > 256 max CTAs)
+    # across skipped, straddling, multi-step long, and zero-padded rows.
+    rows = 20
+    max_pages_long = 1088
+    max_model_len_long = max_pages_long * page_size
+    q2, cache2, pt2, lens2 = _grouped_decode_test_inputs(
+        rows, max_pages_long, page_size, dtype, device, pattern="straddle"
+    )
+    poison2 = torch.full((rows, max_model_len_long), float("nan"), device=device)
+    del poison2
+    out2 = tilelang_qsa_mqa_decode(
+        q2,
+        cache2,
+        pt2,
+        lens2,
+        max_model_len_long,
+        min_scored_len=block_topk,
+        rows_per_request=4,
+    )
+    ref2 = tilelang_qsa_mqa_decode(
+        q2,
+        cache2,
+        pt2,
+        lens2,
+        max_model_len_long,
+        min_scored_len=block_topk,
+        rows_per_request=1,
+    )
+    sel_out2 = fast_topk(out2, lens2, topk=block_topk)
+    sel_ref2 = fast_topk(ref2, lens2, topk=block_topk)
+    for row in range(rows):
+        length = int(lens2[row])
+        if length <= block_topk:
+            assert torch.equal(sel_out2[row], sel_ref2[row])
+        else:
+            assert torch.equal(out2[row, :length], ref2[row, :length])
+    for a, b in zip(
+        _selected_score_multisets(ref2, sel_ref2),
+        _selected_score_multisets(ref2, sel_out2),
+    ):
+        assert torch.equal(a, b)
+
+
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_expand_block_indices_int_inputs(dtype):
     device = torch.device("cuda")
