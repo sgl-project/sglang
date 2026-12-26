@@ -333,7 +333,19 @@ def _init_cpu_threads_env(
         # don't collide.
         _set_shm_master_env(dist_init_method)
 
-        torch.ops.sgl_kernel.initialize(parallel.tp_size, parallel.tp_rank)
+        # Scope the default TP shm segment per PP stage so distinct PP stages
+        # with identical tp_rank don't collide on the same /dev/shm buffer.
+        orig_master_port = os.environ.get("MASTER_PORT")
+        if parallel.pp_size > 1:
+            os.environ["MASTER_PORT"] = f"{orig_master_port or ''}_pp{parallel.pp_rank}"
+        try:
+            torch.ops.sgl_kernel.initialize(parallel.tp_size, parallel.tp_rank)
+        finally:
+            if parallel.pp_size > 1:
+                if orig_master_port is None:
+                    os.environ.pop("MASTER_PORT", None)
+                else:
+                    os.environ["MASTER_PORT"] = orig_master_port
 
     else:
         logger.warning(
