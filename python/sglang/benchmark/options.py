@@ -184,21 +184,23 @@ class LoraArgs(OptionGroup):
             "It must be greater than 1."
         )
 
-    def sample_lora_names(self) -> Iterator[str]:
-        """One --lora-name entry per request, picked per
-        --lora-request-distribution; each pick draws from the seeded global
-        `random` or `numpy.random` state when it is taken."""
+    def sample_lora_names(self, *, seed: int) -> Iterator[str]:
+        """Sample adapters independently of dataset preparation and request timing."""
         names = self.lora_name
         if self.lora_request_distribution == "uniform":
+            # Avoid replaying dataset sampling seeded with the same integer.
+            rng = random.Random(f"lora-uniform:{seed}")
             while True:
-                yield random.choice(names)
+                yield rng.choice(names)
         elif self.lora_request_distribution == "distinct":
             yield from itertools.cycle(names)
         elif self.lora_request_distribution == "skewed":
+            # Separate LoRA draws from get_request's globally seeded NumPy stream.
+            rng = np.random.default_rng([seed, 1])
             weights = np.array([self.lora_zipf_alpha**-i for i in range(len(names))])
             probs = weights / np.sum(weights)
             while True:
-                yield np.random.choice(names, p=probs)
+                yield rng.choice(names, p=probs)
         else:
             raise ValueError(
                 "Unexpected lora_request_distribution: "
