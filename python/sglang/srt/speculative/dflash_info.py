@@ -47,6 +47,9 @@ class DFlashVerifyInput(SpecInput):
     # Seed for ForwardBatch.ragged_verify_layout (handed over in
     # prepare_for_verify); set at construction, never reassigned after.
     ragged_verify_layout: Optional[RaggedVerifyLayout] = None
+    # [bs], set with a layout padded to a graph tier: the verify tokens each row
+    # reads from its request. The rest of the row reads the padding sink.
+    ragged_read_lens: Optional[torch.Tensor] = None
     # Committed/live lengths before the verify caller temporarily expands
     # batch.seq_lens_cpu to the target-attention KV lengths.
     live_seq_lens_cpu: Optional[torch.Tensor] = None
@@ -182,7 +185,13 @@ class DFlashVerifyInput(SpecInput):
             kv_indices_extra = layout.total_verify_tokens
 
         cum_kv_seq_len = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
-        paged_kernel_lens = paged_kernel_lens + verify_lens
+        prefix_lens = paged_kernel_lens
+        paged_kernel_lens = prefix_lens + verify_lens
+        read_lens = (
+            paged_kernel_lens
+            if self.ragged_read_lens is None
+            else prefix_lens + self.ragged_read_lens
+        )
         cum_kv_seq_len[1:] = torch.cumsum(paged_kernel_lens, dim=0)
 
         if kv_indices_buf is not None:
@@ -197,10 +206,15 @@ class DFlashVerifyInput(SpecInput):
                 dtype=torch.int32,
                 device=device,
             )
+            if self.ragged_read_lens is not None:
+                # The gather leaves the tier's added tokens, which end the last
+                # row or fill the padding rows (one cached token each). Point
+                # that tail at the padding sink, id 0.
+                kv_indices[-(kv_indices_extra + bs) :] = 0
         runner_ids.pack_read_stream(
             plan,
             req_pool_indices=req_pool_indices,
-            seq_lens=paged_kernel_lens,
+            seq_lens=read_lens,
             indptr=cum_kv_seq_len,
             out=kv_indices,
             kv_start_idx=None if window is None else window.start,
