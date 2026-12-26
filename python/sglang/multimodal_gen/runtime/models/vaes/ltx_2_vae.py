@@ -33,27 +33,57 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     can_install_spatial_shard_parallel_decode,
     should_run_spatial_shard_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 if current_platform.is_cuda():
     try:
         from sglang.kernels.ops.diffusion import (
+            bias_unpatchify_ndhwc_to_ncdhw,
             can_use_conv_bias_epilogue,
+            can_use_pad3d_ndhwc,
             can_use_pixel_norm_silu,
+            can_use_pixel_norm_silu_pad3d_ndhwc,
+            can_use_upsample3d_residual_ndhwc,
             conv_bias_epilogue,
+            pad3d_ndhwc_replicate_reflect,
             pixel_norm_silu,
+            pixel_norm_silu_pad3d_ndhwc,
+            upsample3d_residual_ndhwc,
         )
     except ImportError:  # pragma: no cover
         conv_bias_epilogue = None
         can_use_conv_bias_epilogue = None
         pixel_norm_silu = None
         can_use_pixel_norm_silu = None
+        bias_unpatchify_ndhwc_to_ncdhw = None
+        pad3d_ndhwc_replicate_reflect = None
+        can_use_pad3d_ndhwc = None
+        pixel_norm_silu_pad3d_ndhwc = None
+        can_use_pixel_norm_silu_pad3d_ndhwc = None
+        upsample3d_residual_ndhwc = None
+        can_use_upsample3d_residual_ndhwc = None
 else:
     conv_bias_epilogue = None
     can_use_conv_bias_epilogue = None
     pixel_norm_silu = None
     can_use_pixel_norm_silu = None
+    pad3d_ndhwc_replicate_reflect = None
+    can_use_pad3d_ndhwc = None
+    pixel_norm_silu_pad3d_ndhwc = None
+    can_use_pixel_norm_silu_pad3d_ndhwc = None
+    upsample3d_residual_ndhwc = None
+    can_use_upsample3d_residual_ndhwc = None
+
+
+def _lossless_gate_enabled(module: nn.Module) -> bool:
+    gate = getattr(module, "_vae_fast_path_gate", None)
+    return bool(gate is not None and gate.enabled)
+
 
 logger = init_logger(__name__)
 
@@ -274,11 +304,78 @@ class LTX2VideoCausalConv3d(nn.Module):
             conv_cache[cache_key] = padded[:, :, -left:].detach().clone()
         return padded
 
+    def _norm_silu_pad3d_lossless(
+        self,
+        hidden_states: torch.Tensor,
+        norm: nn.Module,
+        causal: bool,
+        conv_cache: Optional[dict],
+        cache_key: Optional[str],
+    ) -> Optional[tuple[torch.Tensor, bool]]:
+        """Single-pass NDHWC PerChannelRMSNorm + SiLU + temporal-replicate +
+        spatial-reflect pad (lossless tier). Returns ``(padded, spatially_padded)``."""
+        if (
+            pixel_norm_silu_pad3d_ndhwc is None
+            or not _lossless_gate_enabled(self)
+            or type(norm) is not PerChannelRMSNorm
+            or norm.channel_dim != 1
+            or type(self.conv) is not nn.Conv3d
+            or not hidden_states.is_cuda
+        ):
+            return None
+        conv = self.conv
+        out_dtype = _norm_chain_conv_dtype(hidden_states)
+        if out_dtype is None:
+            if hidden_states.dtype in (torch.bfloat16, torch.float16) and (
+                conv.weight.dtype == hidden_states.dtype
+            ):
+                out_dtype = hidden_states.dtype
+            else:
+                return None
+
+        time_kernel_size = self.kernel_size[0]
+        if causal:
+            left, right = time_kernel_size - 1, 0
+        else:
+            left = right = (time_kernel_size - 1) // 2
+
+        spatial_reflect = conv.padding_mode == "reflect"
+        pad_h = conv.padding[1] if spatial_reflect else 0
+        pad_w = conv.padding[2] if spatial_reflect else 0
+        if not can_use_pixel_norm_silu_pad3d_ndhwc(
+            hidden_states, norm.eps, out_dtype, left, right, pad_h, pad_w
+        ):
+            return None
+
+        use_cache = (
+            causal and conv_cache is not None and cache_key is not None and left > 0
+        )
+        prev = conv_cache.get(cache_key) if use_cache else None
+        padded = pixel_norm_silu_pad3d_ndhwc(
+            hidden_states,
+            norm.eps,
+            out_dtype,
+            left,
+            right,
+            pad_h,
+            pad_w,
+            left_pad=prev,
+        )
+        if use_cache:
+            h_end = padded.shape[3] - pad_h if pad_h else padded.shape[3]
+            w_end = padded.shape[4] - pad_w if pad_w else padded.shape[4]
+            conv_cache[cache_key] = (
+                padded[:, :, -left:, pad_h:h_end, pad_w:w_end].detach().clone()
+            )
+        return padded, spatial_reflect
+
     def _conv_bias_residual(
         self,
         hidden_states: torch.Tensor,
         use_channels_last_pad: bool,
         residual: Optional[torch.Tensor],
+        *,
+        already_spatially_padded: bool = False,
     ) -> torch.Tensor:
         """``conv(hidden_states) [+ residual]`` on the temporally padded input.
 
@@ -292,23 +389,30 @@ class LTX2VideoCausalConv3d(nn.Module):
             return out if residual is None else out + residual
 
         reflect = (
-            use_channels_last_pad
+            not already_spatially_padded
+            and use_channels_last_pad
             and hidden_states.is_cuda
             and conv.padding_mode == "reflect"
         )
         if reflect:
-            # reflection_pad3d converts NCDHW inputs to contiguous storage, even
-            # when cuDNN will immediately convert them back to channels-last.
-            # In NDHWC order, reflect H/W and leave C unpadded to keep that layout.
             _, height_pad, width_pad = conv.padding
-            hidden_states = F.pad(
-                hidden_states.permute(0, 2, 3, 4, 1),
-                (0, 0, width_pad, width_pad, height_pad, height_pad),
-                mode="reflect",
-            ).permute(0, 4, 1, 2, 3)
+            if pad3d_ndhwc_replicate_reflect is not None and can_use_pad3d_ndhwc(
+                hidden_states, 0, 0, height_pad, width_pad
+            ):
+                hidden_states = pad3d_ndhwc_replicate_reflect(
+                    hidden_states, 0, 0, height_pad, width_pad
+                )
+            else:
+                hidden_states = F.pad(
+                    hidden_states.permute(0, 2, 3, 4, 1),
+                    (0, 0, width_pad, width_pad, height_pad, height_pad),
+                    mode="reflect",
+                ).permute(0, 4, 1, 2, 3)
+
+        zero_pad = reflect or already_spatially_padded
 
         def run(bias: Optional[torch.Tensor]) -> torch.Tensor:
-            if reflect:
+            if zero_pad:
                 return F.conv3d(
                     hidden_states,
                     conv.weight,
@@ -363,6 +467,17 @@ class LTX2VideoCausalConv3d(nn.Module):
 
         if norm is not None:
             if use_channels_last_pad and type(self.conv) is nn.Conv3d:
+                fused = self._norm_silu_pad3d_lossless(
+                    hidden_states, norm, causal, conv_cache, cache_key
+                )
+                if fused is not None:
+                    padded, spatially_padded = fused
+                    return self._conv_bias_residual(
+                        padded,
+                        use_channels_last_pad,
+                        residual,
+                        already_spatially_padded=spatially_padded,
+                    )
                 padded = self._norm_silu_temporal_pad(
                     hidden_states, norm, causal, conv_cache, cache_key
                 )
@@ -371,6 +486,39 @@ class LTX2VideoCausalConv3d(nn.Module):
                         padded, use_channels_last_pad, residual
                     )
             hidden_states = F.silu(norm(hidden_states))
+
+        if (
+            use_channels_last_pad
+            and pad3d_ndhwc_replicate_reflect is not None
+            and type(self.conv) is nn.Conv3d
+            and self.conv.padding_mode == "reflect"
+        ):
+            left = time_kernel_size - 1 if causal else (time_kernel_size - 1) // 2
+            right = 0 if causal else (time_kernel_size - 1) // 2
+            _, pad_h, pad_w = self.conv.padding
+            if can_use_pad3d_ndhwc(hidden_states, left, right, pad_h, pad_w):
+                use_cache = (
+                    causal
+                    and conv_cache is not None
+                    and cache_key is not None
+                    and left > 0
+                )
+                prev = conv_cache.get(cache_key) if use_cache else None
+                padded = pad3d_ndhwc_replicate_reflect(
+                    hidden_states, left, right, pad_h, pad_w, left_pad=prev
+                )
+                if use_cache:
+                    h_end = padded.shape[3] - pad_h if pad_h else padded.shape[3]
+                    w_end = padded.shape[4] - pad_w if pad_w else padded.shape[4]
+                    conv_cache[cache_key] = (
+                        padded[:, :, -left:, pad_h:h_end, pad_w:w_end].detach().clone()
+                    )
+                return self._conv_bias_residual(
+                    padded,
+                    use_channels_last_pad,
+                    residual,
+                    already_spatially_padded=True,
+                )
 
         if causal:
             left, right = time_kernel_size - 1, 0
@@ -740,6 +888,21 @@ class LTXVideoUpsampler3d(nn.Module):
             else:
                 conv_cache[f"{cache_key}.trim_applied"] = True
 
+        conv_out = self.conv(
+            hidden_states, causal=causal, conv_cache=conv_cache, cache_key=cache_key
+        )
+        res_in = hidden_states if self.residual else None
+        if (
+            upsample3d_residual_ndhwc is not None
+            and _lossless_gate_enabled(self)
+            and can_use_upsample3d_residual_ndhwc(
+                conv_out, res_in, self.stride, self.upscale_factor, trim_start
+            )
+        ):
+            return upsample3d_residual_ndhwc(
+                conv_out, res_in, self.stride, self.upscale_factor, trim_start
+            )
+
         if self.residual:
             residual = hidden_states.reshape(
                 batch_size,
@@ -763,10 +926,7 @@ class LTXVideoUpsampler3d(nn.Module):
             residual = residual.repeat(1, repeats, 1, 1, 1)
             residual = residual[:, :, trim_start:]
 
-        hidden_states = self.conv(
-            hidden_states, causal=causal, conv_cache=conv_cache, cache_key=cache_key
-        )
-        hidden_states = hidden_states.reshape(
+        hidden_states = conv_out.reshape(
             batch_size,
             -1,
             self.stride[0],
@@ -1569,6 +1729,71 @@ class LTX2VideoDecoder3d(nn.Module):
             shift, scale = temb.unbind(dim=1)
             hidden_states = hidden_states * (1 + scale) + shift
 
+        p = self.patch_size
+        p_t = self.patch_size_t
+
+        # On SM90+, cuDNN falls back from Hopper SM90 WGMMA to SM80 implicit
+        # GEMM when Conv3d out_channels is not a multiple of 64 (e.g. LTX-2
+        # conv_out has 48 = 3*4*4 channels). Padding conv_out weight to 64
+        # channels unlocks SM90 WGMMA (~3.3x faster conv_out) and fuses the
+        # bias add + unpatchify directly into the final NCDHW video buffer.
+        conv_out_mod = self.conv_out.conv
+        can_pad_conv_out = (
+            norm_in_conv
+            and bias_unpatchify_ndhwc_to_ncdhw is not None
+            and _lossless_gate_enabled(self)
+            and type(conv_out_mod) is nn.Conv3d
+            and hidden_states.is_cuda
+            and hidden_states.dim() == 5
+            and torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
+            and conv_out_mod.out_channels % 64 != 0
+            and conv_out_mod.out_channels % (p_t * p * p) == 0
+            and conv_out_mod.padding_mode == "reflect"
+            and self.conv_out._weight_is_channels_last_3d()
+            and not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and hidden_states.requires_grad)
+        )
+        if can_pad_conv_out:
+            fused = self.conv_out._norm_silu_pad3d_lossless(
+                hidden_states, self.norm_out, causal, conv_cache, _ck("conv_out")
+            )
+            if fused is not None:
+                padded, spatially_padded = fused
+                if spatially_padded:
+                    w = conv_out_mod.weight
+                    c_out_orig = w.shape[0]
+                    c_out_pad = ((c_out_orig + 63) // 64) * 64
+                    w_sig = (w.data_ptr(), w._version, w.dtype, w.device, c_out_pad)
+                    cached = getattr(self, "_conv_out_padded_weight_cache", None)
+                    if cached is None or cached[0] != w_sig:
+                        w_pad = torch.empty(
+                            (c_out_pad, *w.shape[1:]),
+                            dtype=w.dtype,
+                            device=w.device,
+                            memory_format=torch.channels_last_3d,
+                        )
+                        w_pad[c_out_orig:].zero_()
+                        w_pad[:c_out_orig].copy_(w)
+                        self._conv_out_padded_weight_cache = (w_sig, w_pad)
+                    else:
+                        w_pad = cached[1]
+                    raw_out = F.conv3d(
+                        padded,
+                        w_pad,
+                        None,
+                        conv_out_mod.stride,
+                        0,
+                        conv_out_mod.dilation,
+                        conv_out_mod.groups,
+                    )
+                    return bias_unpatchify_ndhwc_to_ncdhw(
+                        raw_out,
+                        conv_out_mod.bias,
+                        out_channels=c_out_orig // (p_t * p * p),
+                        patch_size_t=p_t,
+                        patch_size=p,
+                    )
+
         if not norm_in_conv:
             hidden_states = self.conv_act(hidden_states)
         hidden_states = self.conv_out(
@@ -1578,9 +1803,6 @@ class LTX2VideoDecoder3d(nn.Module):
             cache_key=_ck("conv_out"),
             norm=self.norm_out if norm_in_conv else None,
         )
-
-        p = self.patch_size
-        p_t = self.patch_size_t
 
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
         hidden_states = hidden_states.reshape(
@@ -1939,6 +2161,20 @@ class AutoencoderKLLTX2Video(ParallelTiledVAE):
         if can_install_spatial_shard_parallel_decode(self.config):
             _enable_ltx_decoder_spatial_parallel(self.decoder)
             self._spatial_parallel_decode_enabled = True
+
+        self._fast_path_gate = VaeFastPathGate()
+        register_vae_fast_path_gate(self, self._fast_path_gate)
+        for mod in self.decoder.modules():
+            if isinstance(
+                mod,
+                (
+                    LTX2VideoCausalConv3d,
+                    LTXVideoUpsampler3d,
+                    LTX2VideoDecoder3d,
+                    LTX23VideoDecoder3d,
+                ),
+            ):
+                mod._vae_fast_path_gate = self._fast_path_gate
 
         # When decoding a batch of video latents at a time, one can save memory by slicing across the batch dimension
         # to perform decoding of a single video latent at a time.
