@@ -260,7 +260,7 @@ def _assert_quantized_moe_close(got, ref, nvfp4: bool):
 def test_marlin_dequant_exact(nvfp4, shape):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
         pytest.skip("needs SM80+")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
 
     torch.manual_seed(0 if nvfp4 else 1)
     raw, scales, ref = _make_raw_weights(nvfp4, *shape, device="cuda")
@@ -275,8 +275,8 @@ def test_marlin_dequant_exact(nvfp4, shape):
 def test_fake_quantize_sm90_bit_exact(nvfp4, width):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as experts_sm90
 
     torch.manual_seed(4)
     x = torch.randn((65, width), dtype=torch.bfloat16, device="cuda") * 2.0
@@ -297,7 +297,7 @@ def test_fake_quantize_sm90_bit_exact(nvfp4, width):
 def test_decode_route_sm90_exact(n, mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
 
     torch.manual_seed(5)
     num_global, num_local, start = 128, 32, 32
@@ -358,8 +358,8 @@ def test_decode_route_sm90_exact(n, mode):
 def test_decode_compact_parity_and_cuda_graph(nvfp4, routing_mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
-    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
+    from sglang.kernels.ops.moe import inkling2_fake_quant as experts_sm90
     from sglang.kernels.ops.moe.inkling_moe import compute_grouped_gemm_metadata
 
     torch.manual_seed(6)
@@ -491,7 +491,7 @@ def test_prefill_route_gather_compact_cuda_graph(nvfp4, routing_mode):
         or not hasattr(torch, "_grouped_mm")
     ):
         pytest.skip("needs SM90 with torch._grouped_mm")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
 
     torch.manual_seed(7)
     tokens, top_k, num_global, num_local, start = 128, 8, 32, 8, 8
@@ -583,7 +583,7 @@ def test_prefill_route_gather_compact_cuda_graph(nvfp4, routing_mode):
 def test_prefill_route_gather_reference_parity(num_local, start, routing_mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
 
     torch.manual_seed(9)
     tokens, top_k, num_global, hidden = 192, 8, 128, 256
@@ -713,7 +713,7 @@ def test_inkling2_experts_sm90_mini_parity(monkeypatch, precision):
         or not hasattr(torch, "_grouped_mm")
     ):
         pytest.skip("needs SM90 with torch._grouped_mm")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
     from sglang.srt.models.inkling_common import inkling2_moe as moe
 
     experts = _build_mini_ep4_experts(monkeypatch, precision)
@@ -825,7 +825,7 @@ def test_inkling2_experts_sm90_mini_parity(monkeypatch, precision):
 def test_sm90_gates_exclude_inkling2_small_shapes(monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
 
     w = torch.empty((1, 1), dtype=torch.int32, device="cuda")
     s = torch.empty((1, 1), dtype=torch.bfloat16, device="cuda")
@@ -881,7 +881,7 @@ def test_decode_and_grouped_single_gemm_ulp_parity(monkeypatch, precision):
         or not hasattr(torch, "_grouped_mm")
     ):
         pytest.skip("needs SM90 with torch._grouped_mm")
-    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.gemm import inkling2_marlin as marlin_sm90
     from sglang.kernels.ops.moe.inkling2_route import route_metadata
     from sglang.kernels.ops.moe.inkling_moe import compute_grouped_gemm_metadata
 

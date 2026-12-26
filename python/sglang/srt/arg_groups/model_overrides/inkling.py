@@ -11,10 +11,33 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.models.inkling_common.inkling2_arch import prefer_triton_fallbacks
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_pre_hopper(cfg: Any, platform: Any) -> None:
+    pre_hopper = prefer_triton_fallbacks(platform)
+    if envs.SGLANG_USE_INKLING2_BF16_EXPERTS.get() and not pre_hopper:
+        raise ValueError(
+            "SGLANG_USE_INKLING2_BF16_EXPERTS only applies to pre-Hopper NVIDIA "
+            "GPUs; this device keeps its quantized experts. Unset it."
+        )
+    if pre_hopper and platform.device_sm < 80:
+        raise ValueError(
+            "Inkling2 supports pre-Hopper GPUs from SM80 (A100) up; Marlin builds an "
+            f"empty expert kernel below SM80. Got sm{platform.device_sm}."
+        )
+    if pre_hopper and (cfg.tp_size > 1 or cfg.ep_size > 1):
+        raise ValueError(
+            "Inkling2 on pre-Hopper GPUs runs on a single GPU only: its tensor and "
+            "expert parallel collectives use NVLink multicast, which needs SM90 or "
+            f"newer. Got tp_size={cfg.tp_size}, ep_size={cfg.ep_size}; serve with "
+            "--tp-size 1 --ep-size 1."
+        )
 
 
 def _mega_moe_fits(text_config: Any) -> bool:
@@ -56,6 +79,7 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     inkling2 = any(arch in INKLING2_ARCHS for arch in hf_config.architectures)
     if inkling2:
+        _validate_pre_hopper(cfg=cfg, platform=get_platform())
         # Fails before any scheduler launches; models/inkling2.py keeps the same check.
         if attn_dp_enabled_of(cfg) and not cfg.encoder_only:
             raise ValueError(

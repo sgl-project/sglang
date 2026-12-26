@@ -1,12 +1,13 @@
-"""Activation fake quantization for the Hopper expert path: NVFP4 and MXFP8 values
-(NVFP4 without the per-row outer scale) are exact in BF16, so a BF16 MMA against the
-dequantized weights forms the block-scaled MMA's products exactly."""
+"""Activation fake quantization for the Marlin and ROCm expert paths.
+
+NVFP4 and MXFP8 values (NVFP4 without the per-row outer scale) are exact in BF16;
+a BF16 MMA on the dequantized weights forms the block-scaled MMA's products exactly."""
 
 import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.moe.inkling2_moe import _mxfp8_block
+from sglang.kernels.ops.moe.inkling2_moe import _e4m3_round, _mxfp8_scaled
 
 ROW_LOOP_MIN_ROWS = 1024
 
@@ -121,8 +122,8 @@ def _nvfp4_values(x, amax):
     block_max = tl.max(tl.abs(x), 1)
     scale6 = tl.minimum(block_max * (encoder_scale * (1.0 / 6.0)), 448.0)
     scale4 = tl.minimum(block_max * (encoder_scale * 0.25), 448.0)
-    scale6 = scale6.to(tl.float8e4nv).to(tl.float32)
-    scale4 = scale4.to(tl.float8e4nv).to(tl.float32)
+    scale6 = _e4m3_round(scale6)
+    scale4 = _e4m3_round(scale4)
     inverse6 = tl.minimum(tl.div_rn(1.0, scale6 * decoder_scale), 3.4028234663852886e38)
     inverse4 = tl.minimum(tl.div_rn(1.0, scale4 * decoder_scale), 3.4028234663852886e38)
     rounded6 = _e2m1_round(x * inverse6[:, None])
@@ -171,8 +172,8 @@ def _fake_quantize_mxfp8_chunk(
 ):
     cols = chunk * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(X + row * XS + cols, cols < K, other=0).to(tl.float32)
-    values, exponent = _mxfp8_block(tl.reshape(x, (BLOCK // 32, 32)))
-    y = values.to(tl.float32) * _ue8m0(exponent)[:, None]
+    values, exponent = _mxfp8_scaled(tl.reshape(x, (BLOCK // 32, 32)))
+    y = _e4m3_round(values) * _ue8m0(exponent)[:, None]
     tl.store(Y + row * K + cols, tl.reshape(y, (BLOCK,)).to(tl.bfloat16), cols < K)
 
 
