@@ -10,6 +10,7 @@ from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
+    make_rejection_noise,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
@@ -63,6 +64,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
+from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 logger = logging.getLogger(__name__)
 
@@ -359,6 +361,8 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            candidates=verify_ids_2d,
+            draft_block=draft_block,
         )
 
     def begin_simulated_step(self) -> None:
@@ -1278,6 +1282,8 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    candidates: Optional[torch.Tensor] = None,
+    draft_block: Optional[DraftBlockResult] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
@@ -1296,6 +1302,8 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                candidates=candidates,
+                draft_block=draft_block,
             )
         elif target_logits is not None:
             # The accept's bonus is the real-length row's; take the simulated row's argmax.
@@ -1355,10 +1363,18 @@ def sample_simulated_bonus(
     bs: int,
     verify_num_draft_tokens: int,
     seed: int,
+    candidates: Optional[torch.Tensor] = None,
+    draft_block: Optional[DraftBlockResult] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
-    distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
+    distribution the sampling accept uses: temperature, then top-k / top-p / min-p.
+    Unfiltered with sampled draft logits, the stop row after c forced drafts draws
+    from max(p - c/(c+1) q, 0) instead (blockwise_rejection.py)."""
     if sampling_info.facts.truncates:
+        print_warning_once(
+            "Simulated acceptance: a greedy / top-k / top-p / min-p request in the batch "
+            "makes the whole batch draw the simulated bonus from the target distribution"
+        )
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1368,7 +1384,28 @@ def sample_simulated_bonus(
             bs=bs,
         ).view(bs, -1)
         bonus = torch.multinomial(probs, num_samples=1)
+    elif (
+        candidates is not None
+        and draft_block is not None
+        and not draft_block.greedy_draft
+        and draft_block.corrected_logits is not None
+        and draft_block.vocab_shard is None
+    ):
+        print_info_once("Simulated acceptance: residual stop token on")
+        _, bonus, _ = BlockwiseRejection.execute(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_logits=draft_block.corrected_logits,
+            target_temperatures=sampling_info.temperatures,
+            draft_temperatures=draft_block.temperatures,
+            noise=make_rejection_noise(seed, target_logits.device),
+            forced_len=correct_len,
+        )
     else:
+        print_warning_once(
+            "Simulated acceptance: no draft step logits here; "
+            "the simulated bonus stays a plain target draw"
+        )
         bonus = simulated_bonus_sample_graph(
             target_logits=target_logits,
             correct_len=correct_len.contiguous(),
