@@ -761,9 +761,11 @@ PY
 
 # -----------------------
 # Build Mooncake
-ENV PATH=$PATH:/usr/local/go/bin
-
+# Go only builds Mooncake's etcd wrapper, so it is removed with the source tree.
+# The trees must go in this RUN: a later one would leave them in this layer.
+# A container that runs sshd creates its host keys first: ssh-keygen -A.
 RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
+     export PATH="$PATH:/usr/local/go/bin" && \
      apt update && apt install -y zip unzip wget && \
      apt install -y gcc make libtool autoconf  librdmacm-dev rdmacm-utils infiniband-diags ibverbs-utils perftest ethtool  libibverbs-dev rdma-core && \
      apt install -y openssh-server openmpi-bin openmpi-common libopenmpi-dev && \
@@ -779,7 +781,12 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
      mkdir -p build && \
      cd build && \
      cmake .. -DUSE_HIP=ON -DUSE_ETCD=ON -DENABLE_MULTI_PROTOCOL=ON -DWITH_STORE=ON -DBUILD_UNIT_TESTS=OFF && \
-     make -j "$(nproc)" && make install; \
+     make -j "$(nproc)" && make install && \
+     ldconfig && \
+     cd / && rm -rf /sgl-workspace/Mooncake /usr/local/go /root/go /root/.cache/go-build && \
+     rm -f /etc/ssh/ssh_host_* && \
+     sed -i '\|/usr/local/go/bin|d' /root/.bashrc && \
+     python3 -c "import mooncake.engine, mooncake.store"; \
     fi
 
 # -----------------------
@@ -866,7 +873,8 @@ RUN cd sglang \
          export SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION}" && python -m pip --no-cache-dir install $CONS -e "python[${srt_extras}]"; \
        else \
          export SETUPTOOLS_SCM_PRETEND_VERSION="${SETUPTOOLS_SCM_PRETEND_VERSION}" && python -m pip --no-cache-dir install $CONS -e "python[${all_extras}]"; \
-       fi
+       fi \
+    && rm -rf /root/.cargo/registry /root/.cargo/git
 
 RUN python -m pip cache purge
 
@@ -1017,7 +1025,7 @@ RUN /bin/bash -lc 'set -euo pipefail; \
         libibverbs-dev rdma-core \
         openssh-server openmpi-bin openmpi-common libopenmpi-dev \
         libgrpc++-dev protobuf-compiler-grpc \
-    && rm -rf /var/lib/apt/lists/*; \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*; \
   fi; \
   \
   # NIC backend deps — mori auto-detects NIC at runtime (MORI_DEVICE_NIC env var override).
@@ -1168,6 +1176,8 @@ RUN /bin/bash -lc 'set -euo pipefail; \
       --config-settings=setup-args="-Denable_plugins=UCX,POSIX"; \
   SITE=$(python3 -c "import sysconfig; print(sysconfig.get_paths()[\"purelib\"])"); \
   ln -sfn nixl_rocm "$SITE/nixl"; \
+  cd / && rm -rf /sgl-workspace/ucx /sgl-workspace/taskflow /sgl-workspace/nixl; \
+  python3 -c "from nixl._api import nixl_agent"; \
   echo "export LD_LIBRARY_PATH=/opt/ucx/lib:\${LD_LIBRARY_PATH}" >> /etc/bash.bashrc'
 
 # -----------------------
