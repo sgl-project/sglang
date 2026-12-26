@@ -366,7 +366,8 @@ def _make_sparse_pool(main_dtype, index_dtype, slots, k_heads, head_dim):
     + [(torch.bfloat16, torch.float8_e4m3fn)],
 )
 @pytest.mark.parametrize("scales", [(None, None), (1.0, 1.0), (0.37, 1.7)])
-@pytest.mark.parametrize("num_tokens", [1, 77])
+# 200 tokens take the tiled kernel on gfx942 too.
+@pytest.mark.parametrize("num_tokens", [1, 77, 200])
 @torch.inference_mode()
 def test_sparse_cache_fusion_matches_unfused_pool_store(
     main_dtype, index_dtype, scales, num_tokens
