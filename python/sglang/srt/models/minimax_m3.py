@@ -193,9 +193,15 @@ if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope_pos_cache_half_npu
 
     from sglang.srt.hardware_backend.npu.utils import (
+        is_npu_arch35,
         process_shared_expert,
         wait_share_stream,
     )
+
+    try:
+        from sgl_kernel_npu.operators.norm import split_qk_gemma_rmsnorm_rope_pos_cache
+    except ImportError:
+        split_qk_gemma_rmsnorm_rope_pos_cache = None
 
 _aiter = None
 _has_aiter_fused_qknorm = False
@@ -1314,6 +1320,21 @@ class MiniMaxM3Attention(nn.Module):
             and self.index_k_norm.variance_epsilon == self.q_norm.variance_epsilon
         )
 
+        self._use_npu_index_qk_norm_rope = (
+            _is_npu
+            and split_qk_gemma_rmsnorm_rope_pos_cache is not None
+            and self.is_sparse_attention_layer
+            and self.disable_index_value
+            and self.use_gemma_norm
+            and self.qk_norm_type == "per_head"
+            and self.num_idx_heads == 1
+            and self.idx_head_dim == 128
+            and self.rotary_dim == 64
+            and self.index_rotary_emb.is_neox_style
+            and self.index_q_norm.variance_epsilon == self.index_k_norm.variance_epsilon
+            and is_npu_arch35()
+        )
+
     def _can_use_rocm_qk_norm_rope(
         self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor
     ) -> bool:
@@ -1784,8 +1805,36 @@ class MiniMaxM3Attention(nn.Module):
             idx_qkv, _ = self.index_qkv_proj(hidden_states)
             # Index attention disables the V head on all M3 sparse layers, so
             # index_qkv_proj emits a 2-way [q|k] tensor.
-            idx_q, idx_k, idx_v = self._split_index_qkv(idx_qkv)
-            idx_q, idx_k = self._index_qk_norm_rope(positions, idx_q, idx_k)
+            if (
+                self._use_npu_index_qk_norm_rope
+                and forward_batch.forward_mode.is_target_verify()
+                and idx_qkv.ndim == 2
+                and idx_qkv.shape[1] == 256
+                and idx_qkv.shape[0] in (8, 64, 256, 512)
+                and idx_qkv.dtype == torch.bfloat16
+                and idx_qkv.is_contiguous()
+                and positions.shape == (idx_qkv.shape[0],)
+                and positions.is_contiguous()
+                and positions.dtype in (torch.int32, torch.int64)
+                and self.index_rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+                and self.index_rotary_emb.cos_sin_cache.ndim == 2
+                and self.index_rotary_emb.cos_sin_cache.shape[1] == 64
+                and self.index_rotary_emb.cos_sin_cache.is_contiguous()
+                and self.index_q_norm.gemma_weight.dtype == idx_qkv.dtype
+                and self.index_k_norm.gemma_weight.dtype == idx_qkv.dtype
+            ):
+                idx_q, idx_k = split_qk_gemma_rmsnorm_rope_pos_cache(
+                    idx_qkv,
+                    positions,
+                    self.index_rotary_emb.cos_sin_cache,
+                    self.index_q_norm.gemma_weight,
+                    self.index_k_norm.gemma_weight,
+                    self.index_q_norm.variance_epsilon,
+                )
+                idx_v = None
+            else:
+                idx_q, idx_k, idx_v = self._split_index_qkv(idx_qkv)
+                idx_q, idx_k = self._index_qk_norm_rope(positions, idx_q, idx_k)
             inner_state = (q, k, v, idx_q, idx_k, idx_v, forward_batch)
         else:
             inner_state = (q, k, v, forward_batch)
