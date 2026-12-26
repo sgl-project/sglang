@@ -590,6 +590,85 @@ class TestPrepareServerArgs(CustomTestCase):
         self.assertTrue(joined._radix_eviction_policy_explicitly_set)
         self.assertTrue(configured._radix_eviction_policy_explicitly_set)
 
+    def test_joined_and_separated_config_syntax_and_validation(self):
+        """`--config=FILE` and `--config FILE` must load identical YAML options,
+        preserve CLI-over-config precedence, and reject duplicate or empty flags."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config_a = str(Path(tmp) / "profile=prod.yaml")
+            config_b = str(Path(tmp) / "override.yaml")
+            Path(config_a).write_text(
+                "model-path: dummy\n"
+                "host: 0.0.0.0\n"
+                "port: 31234\n"
+                "tp-size: 2\n"
+                "radix-eviction-policy: lru\n"
+            )
+            Path(config_b).write_text("model-path: dummy-b\n")
+
+            separated = prepare_server_args(["--config", config_a])
+            joined = prepare_server_args([f"--config={config_a}"])
+            self.assertEqual(
+                (joined.model_path, joined.host, joined.port, joined.tp_size),
+                ("dummy", "0.0.0.0", 31234, 2),
+            )
+            self.assertTrue(joined._radix_eviction_policy_explicitly_set)
+            self.assertEqual(
+                msgspec.structs.asdict(joined), msgspec.structs.asdict(separated)
+            )
+            self.assertEqual(joined._launch_command, separated._launch_command)
+
+            overridden = prepare_server_args(
+                ["--port", "39000", f"--config={config_a}", "--tp-size=4"]
+            )
+            self.assertEqual(
+                (
+                    overridden.model_path,
+                    overridden.host,
+                    overridden.port,
+                    overridden.tp_size,
+                ),
+                ("dummy", "0.0.0.0", 39000, 4),
+            )
+            self.assertTrue(
+                all(
+                    arg != "--config" and not arg.startswith("--config=")
+                    for arg in overridden._launch_command
+                )
+            )
+
+            parser = server_args_module.argparse.ArgumentParser()
+            ServerArgs.add_cli_args(parser)
+            merger = ConfigArgumentMerger(parser)
+            passthrough = ["--model-path", "dummy", "--config-extra", "value"]
+            self.assertEqual(merger.merge_config_with_args(passthrough), passthrough)
+
+            for duplicate_argv in (
+                ["--config", config_a, "--config", config_b],
+                [f"--config={config_a}", f"--config={config_b}"],
+                ["--config", config_a, f"--config={config_b}"],
+                [f"--config={config_a}", "--config", config_b],
+            ):
+                with (
+                    self.subTest(duplicate_argv=duplicate_argv),
+                    self.assertRaisesRegex(
+                        ValueError, "Multiple config files specified"
+                    ),
+                ):
+                    prepare_server_args(duplicate_argv)
+
+            for missing_argv in (
+                ["--config"],
+                ["--config", ""],
+                ["--config="],
+            ):
+                with (
+                    self.subTest(missing_argv=missing_argv),
+                    self.assertRaisesRegex(
+                        ValueError, "No config file specified after --config flag!"
+                    ),
+                ):
+                    prepare_server_args(missing_argv)
+
     def test_elastic_ep_backend_none_leaves_elastic_ep_off(self):
         """`--elastic-ep-backend none` is the documented off choice: it must
         resolve to None, which is what every reader tests, on the command line
