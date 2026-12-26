@@ -268,6 +268,7 @@ and run the enabled file on its intended runner. Check the reported cases and
 skips even when the process exits successfully.
 
 ```bash
+python3 scripts/lint/check_test_anti_patterns.py "$f"
 python3 - "$f" <<'PYTHON'
 import sys
 from sglang.test.ci.ci_register import collect_tests

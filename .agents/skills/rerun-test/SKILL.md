@@ -15,9 +15,15 @@ Base CI covers only the core default paths, and its workload may not exercise a 
 
 Prefer the narrowest spec that covers the change: `file.py::TestClass` or `file.py::TestClass.test_method`.
 
+**Avoid duplicating `base-a-test-cpu`:** when running `/run-cpu-ci` (which runs the full `base-a-test-cpu` suite) or `/tag-and-rerun-ci` alongside `/rerun-test`, omit `base-a-test-cpu` files from `/rerun-test` and keep `/rerun-test` for GPU, E2E, and non-`base-a-test-cpu` tests (unless you specifically need fast single-file CPU feedback or repeated dispatch).
+
 ## Post
 
 Put every spec in one comment, for example `/rerun-test registered/hicache/test_hicache_storage_file_backend.py registered/lora/test_lora_update.py`. The handler replies with the run links and marks the reply when the runs finish.
+
+- **Companion CPU suite:** pair `/rerun-test` with `/run-cpu-ci` (while the PR is still iterating) or `/tag-and-rerun-ci` (when ready for full Base CI) as its own comment so regressions in unrelated CPU unit tests are caught too.
+- **Retriggering:** edit your previous `/rerun-test` or `/run-cpu-ci` comment instead of posting a new one (the handler fires on comment edits and parses the first line). Always post `/tag-and-rerun-ci` as a new comment, because edited comments do not grant commit approval. Skip retriggering after comment-, docstring-, or whitespace-only pushes.
+- **Maintenance base check:** if the PR branch is behind the repo's required maintenance base commit (`MAINTENANCE_ISSUE_NUMBER` in `scripts/ci/utils/slash_command_handler.py`), merge `main` first so `check-changes` does not reject the run.
 
 ## Limits
 
