@@ -135,7 +135,10 @@ available through **Precompute**.
 
 `quality=lossless` is the default. It enables shared DiT and VAE QK-norm/RoPE
 fusion, uses cuDNN SDPA in the VAE with a backend fallback, and batches existing
-overlapping VAE decode tiles, with at most 128 samples per tile batch.
+overlapping VAE decode tiles. The usual limit is 128 samples per tile batch.
+On a single SM103 GPU, a 4096 × 4096 image with the default tile settings
+runs all 441 tiles in one pass. This uses about 3 GiB more temporary memory
+during decode. Memory mode keeps the smaller batches.
 With multiple GPUs, complete tiles run across the decode group before assembly;
 tile geometry and overlap stay unchanged. Select **Local tiles** in the picker
 or pass `--vae-config.use-parallel-tiling false` to run all tiles on each GPU.
@@ -637,6 +640,12 @@ was also verified at `4.35 GiB / NPU` on four NPUs (`TP4`) and `5.69 GiB / NPU`
 on two NPUs (`TP2`).
 
 ### PNG encoding at 4K
+
+For uncompressed PNGs with 16 to 64 MiB of raw pixels, the first encode
+records the stored block sizes used by zlib. Repeated requests with the same
+scanline buffer size can pack rows and compute checksums on up to eight
+threads while preserving the original PNG bytes. Only the latest layout is
+retained.
 
 Select **No compression** under Request options, or send `output_compression=0`,
 to trade response size for less PNG encoding and decoding work. The default

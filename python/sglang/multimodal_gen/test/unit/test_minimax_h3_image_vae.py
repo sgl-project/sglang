@@ -534,3 +534,28 @@ def test_npu_image_vae_conv2d_equiv_and_tile_tasks(tiny_image, monkeypatch):
                 x_gn.shape[0],
             )
         torch.testing.assert_close(y_gn_fast, y_gn_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 image VAE tile batching",
+)
+def test_single_rank_4k_tile_batch(tiny_image, monkeypatch):
+    calls = []
+
+    def decode(batch):
+        calls.append(batch.shape[0])
+        return batch * 2
+
+    monkeypatch.setattr(tiny_image, "decode", decode)
+    values = torch.arange(441, device="cuda", dtype=torch.float32)
+    tiles = list(values[:, None, None, None, None].expand(-1, 24, 1, 16, 16).split(1))
+    indices = list(range(len(tiles)))
+    with use_vae_fast_path(tiny_image, True):
+        outputs = tiny_image._run_tile_tasks(tiles, indices, decode)
+        assert calls == [441]
+        calls.clear()
+        tiny_image.decoder_tile_batch = 1
+        expected = tiny_image._run_tile_tasks(tiles, indices, decode)
+        assert calls == [128, 128, 128, 57]
+    torch.testing.assert_close(torch.cat(outputs), torch.cat(expected), atol=0, rtol=0)
