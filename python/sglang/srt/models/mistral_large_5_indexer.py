@@ -85,6 +85,9 @@ class MistralLarge5Indexer(nn.Module):
         from sglang.kernels.ops.attention.dsa.sparse_mqa_indexer import (
             quantize_sparse_mqa_queries,
         )
+        from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
+            can_use_ml5_throwaway_primsts,
+        )
 
         num_tokens = hidden_states.shape[0]
         if (
@@ -105,8 +108,11 @@ class MistralLarge5Indexer(nn.Module):
             q, _ = self.wq_b(self.q_input_norm(hidden_states))
             weights = kw[:, self.head_dim : self.head_dim + self.n_heads]
             q = q.view(num_tokens, self.n_heads, self.head_dim)
+            q_heads = (
+                self.n_heads if can_use_ml5_throwaway_primsts() else self.padded_heads
+            )
             q_fp8, weights = quantize_sparse_mqa_queries(
-                q, weights, self.padded_heads, self.weights_scale
+                q, weights, q_heads, self.weights_scale
             )
         return {
             "mqa_index_q": q_fp8,
