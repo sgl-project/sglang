@@ -7,7 +7,10 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
+    topk_ids_logical_to_physical_and_record,
 )
+from sglang.srt.hardware_backend.npu.moe.eplb import map_and_record
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -139,6 +142,53 @@ def fused_topk_npu(
     )
 
 
+def _map_and_record_routes(
+    topk_ids: torch.Tensor,
+    info: "ExpertLocationDispatchInfo | None",
+    layer_id: int | None,
+    num_token_non_padded: torch.Tensor | None,
+) -> torch.Tensor:
+    """Count routed slots before adding shared experts. Dispatch keeps padded IDs."""
+    recorder = get_global_expert_distribution_recorder()
+    if (
+        info is not None
+        and info.ep_dispatch_algorithm == "static"
+        and topk_ids.device.type == "npu"
+        and topk_ids.numel() > 0
+        and get_exec().moe.eplb_async_rebalance
+    ):
+        counts = recorder.get_current_pass_count_buffer()
+        if counts is not None:
+            # Each counter tile scans all IDs. On Ascend 950 the shared
+            # histogram wins once there are two 256-ID blocks of work.
+            num_ids = topk_ids.numel()
+            dispatch = info.partial_logical_to_rank_dispatch_physical_map
+            fits_tiles = (
+                dispatch is not None and counts.numel() <= 512 and num_ids <= 32768
+            )
+            if fits_tiles and (num_ids < 512 or not is_ascend_950()):
+                return map_and_record(topk_ids, dispatch, counts, num_token_non_padded)
+            if fits_tiles or num_ids >= 1024:
+                return topk_ids_logical_to_physical_and_record(
+                    topk_ids, info, counts, num_token_non_padded
+                )
+
+    log2phy_prob = solve_lplb_prob(topk_ids, info, layer_id)
+    routed_ids = topk_ids_logical_to_physical(topk_ids, info, log2phy_prob)
+    recorder_ids = routed_ids
+    # Recording may start after graph capture. Mask only for configured recorders.
+    if (
+        num_token_non_padded is not None
+        and get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
+        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+        recorder_ids = routed_ids.masked_fill(
+            (rows >= num_token_non_padded)[:, None], -1
+        )
+    recorder.on_select_experts(topk_ids=recorder_ids)
+    return routed_ids
+
+
 def _finalize_topk_npu(
     *,
     topk_ids,
@@ -172,9 +222,8 @@ def _finalize_topk_npu(
 
     # 2) EPLB remaps routed experts only (shared ids live outside its table).
     # LPLB's solver also takes routed ids, without the shared columns.
-    log2phy_prob = solve_lplb_prob(topk_ids, expert_location_dispatch_info, layer_id)
-    routed_ids = topk_ids_logical_to_physical(
-        topk_ids, expert_location_dispatch_info, log2phy_prob
+    routed_ids = _map_and_record_routes(
+        topk_ids, expert_location_dispatch_info, layer_id, num_token_non_padded
     )
 
     # 3) Append shared columns according to the shared-slot layout.
@@ -218,16 +267,4 @@ def _finalize_topk_npu(
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-    recorder_ids = routed_ids
-    if (
-        num_token_non_padded is not None
-        # Check the configured mode because recording can start after capture.
-        # The graph must already mask padded expert IDs with -1 for the recorder.
-        and get_exec().moe.expert_distribution_recorder_mode is not None
-    ):
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
-        )
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)

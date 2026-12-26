@@ -164,6 +164,8 @@ class TestExpertLocationUpdater(CustomTestCase):
                 with self.subTest(dtype=tensor.dtype, layout=layout):
                     before = tensor.contiguous().view(torch.uint8).clone()
                     view = expert_location_updater._p2p_tensor_view(tensor)
+                    if tensor.dtype == torch.uint8:
+                        self.assertIs(view, tensor)
                     self.assertEqual(view.element_size(), tensor.element_size())
                     self.assertEqual(view.shape, tensor.shape)
                     self.assertEqual(view.stride(), tensor.stride())

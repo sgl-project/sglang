@@ -87,6 +87,112 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
             )
         )
 
+    def _eplb_info(self, tp_size):
+        return dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=tp_size,
+            cp_size=1,
+            num_tokens=0,
+            num_tokens_for_logprob=0,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=True,
+            local_forward_mode=ForwardMode.IDLE.value,
+        )
+
+    def test_eplb_votes_include_nonleading_tp_ranks_and_keep_departure_last(self):
+        info = self._eplb_info(tp_size=2)
+        original = info._get_local_tensor("cpu")
+        info.eplb_vote = (3, 2, 7, 1, 0)
+        local = info._get_local_tensor("cpu")
+        self.assertEqual(local.numel(), original.numel() + 5)
+        self.assertEqual(local[-1], original[-1])
+        self.assertEqual(info._get_fallback_tensor("cpu").shape, local.shape)
+        rows = local.repeat(4, 1)
+        # Only leaders contribute scheduler metadata. All ranks contribute
+        # full-GC and EPLB votes, including the last nonleader.
+        rows[2, [0, 2, 3, 7, 10]] = torch.tensor([5, 0, 1, 64, 42])
+        rows[3, [0, 7, 9, 14, 15, 16]] = torch.tensor([6, 128, 1, 1, 1, 27])
+        rows[3, -3:-1] = torch.tensor([0, 1])
+        with (
+            dp_attn.get_parallel().override(
+                tp_group=SimpleNamespace(
+                    active_ranks_cpu=torch.ones(4, dtype=torch.int64)
+                )
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+        ):
+            info.all_gather(device="cpu", group=object())
+        self.assertEqual(info.eplb_votes, [[3, 2, 7, 1, 0]] * 3 + [[3, 2, 7, 0, 1]])
+        self.assertIsNone(info.eplb_reduced_from)
+        self.assertTrue(info.any_full_gc_vote)
+        self.assertTrue(info.any_profiler_decode_hold)
+        self.assertEqual(info.global_extension_words.tolist(), [[0, 0], [0, 27]])
+        self.assertEqual(info.global_rank_num_tokens.tolist(), [[0, 0], [5, 6]])
+        self.assertEqual(info.global_num_tokens, [0, 5])
+        self.assertEqual(info.global_attention_pairs, [0, 42])
+        self.assertFalse(info.can_run_decode_cuda_graph)
+        self.assertTrue(info.is_extend_in_batch)
+        self.assertEqual(info.prefill_cuda_graph_max_prefix_len, 64)
+        self.assertFalse(info.any_health_check)
+        self.assertTrue(torch.equal(info.tp0_info_cpu, rows[::2]))
+
+    def test_single_rank_dp_groups_share_flag_reductions(self):
+        info = self._eplb_info(tp_size=1)
+        rows = info._get_local_tensor("cpu").repeat(2, 1)
+        rows[:, -1] = 0
+        rows[1, [14, -1]] = 1
+        active = torch.ones(2, dtype=torch.int32)
+        with (
+            dp_attn.get_parallel().override(
+                tp_group=SimpleNamespace(active_ranks_cpu=active)
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+            patch("sglang.srt.elastic_ep.elastic_ep.departure_observe") as observe,
+        ):
+            info.all_gather(device="cpu", group=object())
+            self.assertTrue(info.any_full_gc_vote)
+            observe.assert_called_with(False)
+            active[1] = 0
+            info.all_gather(device="cpu", group=object())
+            self.assertFalse(info.any_full_gc_vote)
+            observe.assert_called_with(True)
+
+    def test_missing_or_masked_rank_cannot_cast_an_idle_eplb_vote(self):
+        info = self._eplb_info(tp_size=1)
+        info.num_tokens = 5
+        info.eplb_vote = (0, 0, -1, 0, 0)
+        for masked in (False, True):
+            active = torch.tensor([1, int(not masked)])
+
+            def exchange(output, local, group):
+                # Either leave the second slot unwritten or mask a real vote.
+                rows = output.view(2, -1)
+                rows[0].copy_(local)
+                if masked:
+                    rows[1].copy_(local)
+
+            with (
+                self.subTest(masked=masked),
+                dp_attn.get_parallel().override(
+                    tp_group=SimpleNamespace(active_ranks_cpu=active)
+                ),
+                patch.object(dp_attn, "exchange_sync_rows", side_effect=exchange),
+            ):
+                info.all_gather(device="cpu", group=object())
+                self.assertEqual(info.eplb_votes, [list(info.eplb_vote), [0] * 5])
+                self.assertEqual(info.global_num_tokens, [5, 0])
+
     def test_skip_all_gather_policy(self):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):
             self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=1))
@@ -869,6 +975,12 @@ def _exchange_worker(rank, world, port, out_q):
                     ),
                     drain_state=(rank + round_idx) % 8,
                     last_step_id=10 * rank + round_idx,
+                    # Alternate the original row and a pending EPLB vote.
+                    eplb_vote=(
+                        (round_idx, 2, 7, int(rank != sub - 1), 0)
+                        if round_idx % 2
+                        else ()
+                    ),
                 )
                 local = info._get_local_tensor(device="cpu")
                 reference = torch.zeros(sub * local.numel(), dtype=torch.int64)
@@ -900,6 +1012,8 @@ def _exchange_worker(rank, world, port, out_q):
                         info.any_shutting_down,
                         info.tp0_info_cpu[:, 12].tolist(),
                         info.tp0_info_cpu[:, 13].tolist(),
+                        info.eplb_votes,
+                        info.eplb_reduced_from,
                     )
                 )
     finally:
@@ -945,9 +1059,9 @@ class TestSyncRowExchangeGloo(CustomTestCase):
         for sub in _EXCHANGE_WORLDS:
             for round_idx in range(_EXCHANGE_ROUNDS):
                 for rank in range(sub):
-                    same, tokens, pairs, graph, stop, drain, step_ids = results[
-                        (sub, round_idx, rank)
-                    ]
+                    same, tokens, pairs, graph, stop, drain, step_ids, votes, voters = (
+                        results[(sub, round_idx, rank)]
+                    )
                     self.assertTrue(
                         same, f"world {sub} round {round_idx} rank {rank} differs"
                     )
@@ -961,6 +1075,13 @@ class TestSyncRowExchangeGloo(CustomTestCase):
                     self.assertFalse(graph)
                     # One rank's ShutdownReq reaches every rank in the same step.
                     self.assertEqual(stop, round_idx == _EXCHANGE_ROUNDS - 1)
+                    expected = (
+                        [[round_idx, 2, 7, ready, 0] for ready in (0, 1)]
+                        if round_idx % 2
+                        else None
+                    )
+                    self.assertEqual(votes, expected)
+                    self.assertEqual(voters, sub if round_idx % 2 else None)
                     # Every rank's drain state, one row per DP rank.
                     self.assertEqual(drain, [(r + round_idx) % 8 for r in range(sub)])
                     # Every rank's last step id, likewise.

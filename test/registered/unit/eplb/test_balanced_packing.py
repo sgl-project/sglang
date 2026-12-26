@@ -81,6 +81,13 @@ class TestBalancedPacking(CustomTestCase):
             torch.rand(7, 24, generator=gen),
             torch.randint(0, 4, (5, 32), generator=gen).float(),  # many ties
             torch.zeros(3, 16),
+            torch.empty(9, 0),
+            # Exercise both sides of the heap / batched crossover. Zeros
+            # fill the lowest available pack before moving to the next.
+            torch.zeros(8, 32),
+            torch.zeros(9, 32),
+            torch.randint(0, 4, (9, 64), generator=gen),
+            torch.rand(1, 912, generator=gen, dtype=torch.float64),
             torch.randint(0, 10_000, (4, 48), generator=gen),  # int64 token counts
             torch.rand(40, 416, generator=gen) * 1000,  # 40 layers x 416 experts
         ]

@@ -8,7 +8,8 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu import eplb
+from sglang.srt.hardware_backend.npu.eplb import transport
+from sglang.srt.hardware_backend.npu.eplb import weights as eplb_weights
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -20,28 +21,30 @@ class TestRankMaySendExperts(CustomTestCase):
         old = [10, 12, 2, 3]
         new = [12, 12, 2, 3]
         # Local slots hold expert 12, and slot 0 changed 10 -> 12.
-        self.assertTrue(eplb._rank_may_send_experts(old, new, slice(0, 2)))
+        self.assertTrue(eplb_weights._rank_may_send_experts(old, new, slice(0, 2)))
 
     def test_false_when_nothing_changed(self):
         placement = [0, 1, 2, 3]
-        self.assertFalse(eplb._rank_may_send_experts(placement, placement, slice(0, 2)))
+        self.assertFalse(
+            eplb_weights._rank_may_send_experts(placement, placement, slice(0, 2))
+        )
 
     def test_false_when_local_experts_are_not_requested(self):
         old = [10, 11, 12, 13]
         new = [10, 14, 12, 13]
         # Slot 1 changed to 14, which this rank does not hold.
-        self.assertFalse(eplb._rank_may_send_experts(old, new, slice(0, 2)))
+        self.assertFalse(eplb_weights._rank_may_send_experts(old, new, slice(0, 2)))
 
 
 class TestExpertStorageLayout(CustomTestCase):
     def test_expert_byte_shape(self):
-        layout = eplb._ExpertStorageLayout(
+        layout = eplb_weights._ExpertStorageLayout(
             shape=(4, 6),
             dtype=torch.float32,
             device=torch.device("cpu"),
             total_experts=4,
             storage_bytes=96,
-            npu_format=eplb._FORMAT_ND,
+            npu_format=eplb_weights._FORMAT_ND,
             needs_storage_alias=False,
         )
         self.assertEqual(layout.expert_byte_shape, (4, 24))
@@ -55,33 +58,33 @@ class TestValidateMigrationTopology(CustomTestCase):
 
     def test_valid_topology_passes(self):
         with (
-            patch.object(eplb.dist, "get_world_size", return_value=4),
+            patch.object(transport.dist, "get_world_size", return_value=4),
             patch(
                 "sglang.srt.runtime_context.get_parallel", return_value=self._parallel()
             ),
         ):
-            eplb._validate_migration_topology(4)
+            transport._validate_migration_topology(4)
 
     def test_pipeline_parallel_is_rejected(self):
         with (
-            patch.object(eplb.dist, "get_world_size", return_value=4),
+            patch.object(transport.dist, "get_world_size", return_value=4),
             patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=self._parallel(pp_size=2),
             ),
         ):
             with self.assertRaisesRegex(ValueError, "PP=1"):
-                eplb._validate_migration_topology(4)
+                transport._validate_migration_topology(4)
 
     def test_size_mismatch_is_rejected(self):
         with (
-            patch.object(eplb.dist, "get_world_size", return_value=8),
+            patch.object(transport.dist, "get_world_size", return_value=8),
             patch(
                 "sglang.srt.runtime_context.get_parallel", return_value=self._parallel()
             ),
         ):
             with self.assertRaisesRegex(ValueError, "WORLD size"):
-                eplb._validate_migration_topology(4)
+                transport._validate_migration_topology(4)
 
 
 class TestSelectExpertWeightUpdates(CustomTestCase):
@@ -101,7 +104,9 @@ class TestSelectExpertWeightUpdates(CustomTestCase):
             "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
             return_value=None,
         ):
-            changed, plan = eplb._select_expert_weight_updates(old, new, [0], rank=0)
+            changed, plan = eplb_weights._select_expert_weight_updates(
+                old, new, [0], rank=0
+            )
         self.assertEqual(changed, [])
         self.assertEqual(plan, [])
 
@@ -112,7 +117,9 @@ class TestSelectExpertWeightUpdates(CustomTestCase):
             "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
             return_value=None,
         ):
-            changed, plan = eplb._select_expert_weight_updates(old, new, [0], rank=0)
+            changed, plan = eplb_weights._select_expert_weight_updates(
+                old, new, [0], rank=0
+            )
         self.assertEqual(changed, [0])
         self.assertEqual(plan, [(0, [0, 1, 2, 3], [1, 0, 2, 3])])
 
@@ -124,7 +131,9 @@ class TestSelectExpertWeightUpdates(CustomTestCase):
             "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
             return_value=None,
         ):
-            changed, plan = eplb._select_expert_weight_updates(old, new, [0], rank=0)
+            changed, plan = eplb_weights._select_expert_weight_updates(
+                old, new, [0], rank=0
+            )
         self.assertEqual(changed, [0])
         self.assertEqual(plan, [(0, [0, 1, 2, 3], [0, 1, 2, 1])])
 
@@ -136,7 +145,9 @@ class TestSelectExpertWeightUpdates(CustomTestCase):
             "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
             return_value=None,
         ):
-            changed, plan = eplb._select_expert_weight_updates(old, new, [0], rank=0)
+            changed, plan = eplb_weights._select_expert_weight_updates(
+                old, new, [0], rank=0
+            )
         self.assertEqual(changed, [0])
         self.assertEqual(plan, [])
 
@@ -147,7 +158,9 @@ class TestSelectExpertWeightUpdates(CustomTestCase):
             "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
             return_value=MagicMock(),
         ):
-            changed, plan = eplb._select_expert_weight_updates(old, new, [0], rank=0)
+            changed, plan = eplb_weights._select_expert_weight_updates(
+                old, new, [0], rank=0
+            )
         self.assertEqual(changed, [0])
         self.assertEqual(plan, [(0, [0, 1, 2, 3], [0, 1, 2, 3])])
 
@@ -155,30 +168,45 @@ class TestSelectExpertWeightUpdates(CustomTestCase):
 class TestValidateMigrationWeights(CustomTestCase):
     def test_empty_weights_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "no expert weights"):
-            eplb._validate_migration_weights({0: []}, [0], rank=0)
+            eplb_weights._validate_migration_weights(
+                {0: []}, [0], rank=0, compute_format_digest=False
+            )
 
     def test_weight_count_mismatch_is_rejected(self):
         weights = {0: [torch.zeros(1)], 1: [torch.zeros(1), torch.zeros(1)]}
-        with patch.object(eplb, "_expert_storage_layout", return_value=MagicMock()):
+        with patch.object(
+            eplb_weights, "_inspect_expert_storage", return_value=(MagicMock(), None)
+        ):
             with self.assertRaisesRegex(ValueError, "expected 1 weight tensors"):
-                eplb._validate_migration_weights(weights, [0, 1], rank=0)
+                eplb_weights._validate_migration_weights(
+                    weights, [0, 1], rank=0, compute_format_digest=False
+                )
 
     def test_layout_mismatch_is_rejected(self):
         layout_a = MagicMock(name="layout_a")
         layout_b = MagicMock(name="layout_b")
         weights = {0: [torch.zeros(1)], 1: [torch.zeros(1)]}
         with patch.object(
-            eplb, "_expert_storage_layout", side_effect=[layout_a, layout_b]
+            eplb_weights,
+            "_inspect_expert_storage",
+            side_effect=[(layout_a, None), (layout_b, None)],
         ):
             with self.assertRaisesRegex(ValueError, "does not match layer"):
-                eplb._validate_migration_weights(weights, [0, 1], rank=0)
+                eplb_weights._validate_migration_weights(
+                    weights, [0, 1], rank=0, compute_format_digest=False
+                )
 
     def test_consistent_weights_return_layouts(self):
         layout = MagicMock()
         weights = {0: [torch.zeros(1)], 1: [torch.zeros(1)]}
-        with patch.object(eplb, "_expert_storage_layout", return_value=layout):
-            layouts = eplb._validate_migration_weights(weights, [0, 1], rank=0)
+        with patch.object(
+            eplb_weights, "_inspect_expert_storage", return_value=(layout, None)
+        ):
+            layouts, digest = eplb_weights._validate_migration_weights(
+                weights, [0, 1], rank=0, compute_format_digest=False
+            )
         self.assertEqual(layouts, [layout])
+        self.assertIsNone(digest)
 
 
 class TestMigrateExpertWeights(CustomTestCase):
@@ -194,20 +222,24 @@ class TestMigrateExpertWeights(CustomTestCase):
             update_layer_fn=MagicMock(),
         )
         kwargs.update(overrides)
-        return eplb.migrate_expert_weights(**kwargs)
+        return eplb_weights.migrate_expert_weights(**kwargs)
 
     def test_no_changed_layer_returns_early(self):
-        with patch.object(eplb, "_select_expert_weight_updates", return_value=([], [])):
+        with patch.object(
+            eplb_weights, "_select_expert_weight_updates", return_value=([], [])
+        ):
             self.assertEqual(self._call(), {})
 
     def test_idle_rank_skips_buffer_allocation(self):
         adapter = MagicMock()
         with (
-            patch.object(eplb, "_select_expert_weight_updates", return_value=([0], [])),
-            patch.object(eplb, "get_eplb_group", return_value=MagicMock()),
-            patch.object(eplb.dist, "get_world_size", return_value=1),
-            patch.object(eplb, "_validate_migration_topology"),
-            patch.object(eplb, "_ExpertWeightAdapter", return_value=adapter),
+            patch.object(
+                eplb_weights, "_select_expert_weight_updates", return_value=([0], [])
+            ),
+            patch("sglang.srt.eplb.expert_location.get_eplb_group"),
+            patch.object(eplb_weights.dist, "get_world_size", return_value=1),
+            patch.object(eplb_weights, "_validate_migration_topology"),
+            patch.object(eplb_weights, "_ExpertWeightAdapter", return_value=adapter),
         ):
             self.assertEqual(self._call(), {})
         adapter.create_temp_buffers.assert_not_called()
@@ -223,16 +255,16 @@ class TestMigrateExpertWeights(CustomTestCase):
         weights = {0: [torch.zeros(2, 2)]}
         with (
             patch.object(
-                eplb,
+                eplb_weights,
                 "_select_expert_weight_updates",
                 return_value=([0], [(0, [0, 1], [1, 0])]),
             ),
-            patch.object(eplb, "get_eplb_group", return_value=MagicMock()),
-            patch.object(eplb.dist, "get_world_size", return_value=2),
-            patch.object(eplb, "_validate_migration_topology"),
-            patch.object(eplb, "_ExpertWeightAdapter", return_value=adapter),
+            patch("sglang.srt.eplb.expert_location.get_eplb_group"),
+            patch.object(eplb_weights.dist, "get_world_size", return_value=2),
+            patch.object(eplb_weights, "_validate_migration_topology"),
+            patch.object(eplb_weights, "_ExpertWeightAdapter", return_value=adapter),
         ):
-            missing = eplb.migrate_expert_weights(
+            missing = eplb_weights.migrate_expert_weights(
                 weights_by_layer=weights,
                 old_metadata=SimpleNamespace(num_local_physical_experts=2),
                 new_metadata=SimpleNamespace(num_local_physical_experts=2),
@@ -250,101 +282,109 @@ class TestMigrateExpertWeights(CustomTestCase):
         self.assertTrue(kwargs["log_metrics"])
 
 
-class TestValidatedFullStorageTensor(CustomTestCase):
-    def setUp(self):
-        # The helper imports torch_npu before inspecting the tensor, so every
-        # path (including the validation errors) needs a stub on CPU CI.
-        patcher = patch.dict(sys.modules, {"torch_npu": MagicMock()})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
+class TestRoutedExpertView(CustomTestCase):
     def test_empty_tensor_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "full expert tensor"):
-            eplb._validated_full_storage_tensor(torch.empty(0))
+            eplb_weights._validate_routed_expert_view(torch.empty(0))
 
     def test_zero_dim_tensor_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "full expert tensor"):
-            eplb._validated_full_storage_tensor(torch.tensor(1.0))
+            eplb_weights._validate_routed_expert_view(torch.tensor(1.0))
 
     def test_storage_offset_is_rejected(self):
         base = torch.arange(8.0)
         with self.assertRaisesRegex(ValueError, "full expert tensor"):
-            eplb._validated_full_storage_tensor(base[1:])
+            eplb_weights._validate_routed_expert_view(base[1:])
 
     def test_non_dense_inner_axis_is_rejected(self):
         weight = torch.randn(4, 4)[:, ::2]
         with self.assertRaisesRegex(ValueError, "dense storage"):
-            eplb._validated_full_storage_tensor(weight)
+            eplb_weights._validate_routed_expert_view(weight)
 
     def test_non_contiguous_expert_axis_is_rejected(self):
         # Dense inner axis (stride 1) but the expert axis skips elements.
         weight = torch.as_strided(torch.randn(16), (4, 2), (3, 1))
         with self.assertRaisesRegex(ValueError, "outermost, contiguous expert axis"):
-            eplb._validated_full_storage_tensor(weight)
+            eplb_weights._validate_routed_expert_view(weight)
 
     def test_valid_tensor_is_read_from_storage(self):
-        fake = MagicMock()
-        sentinel = object()
-        fake._C._tensor_construct_from_storage.return_value = sentinel
         weight = torch.randn(4, 4)
-        with patch.dict(sys.modules, {"torch_npu": fake}):
-            self.assertIs(eplb._validated_full_storage_tensor(weight), sentinel)
+        backing = weight.view(-1)
+        fake = MagicMock()
+        fake._C._tensor_construct_from_storage.return_value = backing
+        fake.get_storage_size.return_value = backing.numel()
+        with (
+            patch.dict(sys.modules, {"torch_npu": fake}),
+            patch.object(
+                torch.ops.npu,
+                "get_npu_format",
+                create=True,
+                return_value=eplb_weights._FORMAT_ND,
+            ),
+        ):
+            layout, actual = eplb_weights._inspect_expert_storage(weight)
+        self.assertIs(actual, backing)
+        self.assertEqual(layout.expert_byte_shape, (4, 16))
 
 
 class TestValidateNzExpertBlocks(CustomTestCase):
     def test_non_3d_is_rejected(self):
         weight = torch.randn(4, 4)
         with self.assertRaisesRegex(ValueError, "3D batched"):
-            eplb._validate_nz_expert_blocks(weight, weight, 16)
+            eplb_weights._validate_nz_expert_blocks(weight, weight, 16)
 
     def test_stride_mismatch_is_rejected(self):
         weight = torch.randn(4, 2, 3)
         # Same expert stride but a smaller allocation: numel != shape[0] * stride(0).
         full = torch.randn(4, 2, 3)[:, :, ::2]
         with self.assertRaisesRegex(ValueError, "original NZ expert blocks"):
-            eplb._validate_nz_expert_blocks(weight, full, weight.numel())
+            eplb_weights._validate_nz_expert_blocks(weight, full, weight.numel())
 
     def test_valid_nz_blocks_return_expert_count(self):
         full = torch.randn(4, 2, 3)
         weight = full
-        self.assertEqual(eplb._validate_nz_expert_blocks(weight, full, full.numel()), 4)
+        self.assertEqual(
+            eplb_weights._validate_nz_expert_blocks(weight, full, full.numel()), 4
+        )
 
     def test_non_divisible_storage_is_rejected(self):
         full = torch.randn(4, 2, 3)
         with self.assertRaisesRegex(ValueError, "equal physical NZ expert blocks"):
-            eplb._validate_nz_expert_blocks(full, full, full.numel() - 1)
+            eplb_weights._validate_nz_expert_blocks(full, full, full.numel() - 1)
 
 
 class TestExpertStorageView(CustomTestCase):
     def test_direct_byte_view_when_no_alias_needed(self):
         weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
-        layout = eplb._ExpertStorageLayout(
+        layout = eplb_weights._ExpertStorageLayout(
             shape=(2, 4),
             dtype=torch.float32,
             device=weight.device,
             total_experts=2,
             storage_bytes=32,
-            npu_format=eplb._FORMAT_ND,
+            npu_format=eplb_weights._FORMAT_ND,
             needs_storage_alias=False,
         )
-        view = eplb._expert_storage_view(weight, layout)
+        view = eplb_weights._expert_storage_view(weight, layout)
         self.assertEqual(view.shape, (2, 16))
         self.assertEqual(view.dtype, torch.uint8)
 
 
 class TestExpertWeightAdapter(CustomTestCase):
     def test_temp_buffers_follow_layout_byte_shape(self):
-        layout = eplb._ExpertStorageLayout(
+        layout = eplb_weights._ExpertStorageLayout(
             shape=(4, 6),
             dtype=torch.float32,
             device=torch.device("cpu"),
             total_experts=4,
             storage_bytes=96,
-            npu_format=eplb._FORMAT_ND,
+            npu_format=eplb_weights._FORMAT_ND,
             needs_storage_alias=False,
         )
-        with patch.object(eplb, "_validate_migration_weights", return_value=[layout]):
-            adapter = eplb._ExpertWeightAdapter({0: []}, [0], rank=0)
+        with patch.object(
+            eplb_weights, "_validate_migration_weights", return_value=([layout], None)
+        ):
+            adapter = eplb_weights._ExpertWeightAdapter({0: []}, [0], rank=0)
             buffers = adapter.create_temp_buffers()
         self.assertEqual(len(buffers), 1)
         self.assertEqual(buffers[0].shape, (4, 24))
@@ -354,12 +394,16 @@ class TestExpertWeightAdapter(CustomTestCase):
         layout = MagicMock()
         weight = MagicMock()
         with (
-            patch.object(eplb, "_validate_migration_weights", return_value=[layout]),
             patch.object(
-                eplb, "_expert_storage_view", return_value="view"
+                eplb_weights,
+                "_validate_migration_weights",
+                return_value=([layout], None),
+            ),
+            patch.object(
+                eplb_weights, "_expert_storage_view", return_value="view"
             ) as make_view,
         ):
-            adapter = eplb._ExpertWeightAdapter({0: [weight]}, [0], rank=0)
+            adapter = eplb_weights._ExpertWeightAdapter({0: [weight]}, [0], rank=0)
             views = adapter.make_weight_views([weight])
         self.assertEqual(views, ["view"])
         make_view.assert_called_once_with(weight, layout)

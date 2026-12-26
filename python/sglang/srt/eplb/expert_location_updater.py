@@ -13,7 +13,7 @@
 # ==============================================================================
 import logging
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import einops
 import torch
@@ -261,6 +261,10 @@ _P2P_DTYPES = {
 
 
 def _p2p_tensor_view(tensor: torch.Tensor) -> torch.Tensor:
+    # The NPU adapter already exposes bytes. Avoid a second view per field
+    # for every sent and received expert.
+    if tensor.dtype == torch.uint8:
+        return tensor
     # P2P moves bit patterns, not values. Use equally sized NCCL-supported
     # dtypes; NCCL has no 16-bit integer type, so two-byte tensors use FP16.
     return tensor.view(_P2P_DTYPES[tensor.element_size()])
@@ -279,7 +283,19 @@ def update_expert_weights_single_layer(
     debug: bool = False,
     log_metrics: bool = False,
     group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    comm_ranks: Optional[Dict[int, Tuple[List[int], List[int]]]] = None,
+    stage_transfers: Optional[
+        Callable[[List[Tuple[int, List[P2POp]]], List[Tuple[int, int]]], None]
+    ] = None,
 ):
+    """Move expert weights using the shared source and destination selection.
+
+    A backend can supply the ordered source ranks and remote destination ranks
+    for experts that need remote copies. If it supplies `stage_transfers`, it
+    owns submission and writeback, receiving the P2P operations and local
+    (buffer, weight) row pairs.
+    """
     assert all(
         tensor.shape[0] == num_local_physical_experts
         for tensor in routed_experts_weights
@@ -326,6 +342,20 @@ def update_expert_weights_single_layer(
         (rank + 1) * num_local_physical_experts,
     )
 
+    # A bounded asynchronous receiver indexes scratch by changed slot, while
+    # sends and installs still address the original full weight tensors.
+    compact_rows = None
+    if (
+        stage_transfers is not None
+        and temp_buffers[0].size(0) < num_local_physical_experts
+    ):
+        compact_rows = {}
+        for slot in range(*local_expert_location_range):
+            if old_physical_to_logical_map[slot] != new_physical_to_logical_map[slot]:
+                compact_rows[slot] = len(compact_rows)
+        if len(compact_rows) > temp_buffers[0].size(0):
+            raise ValueError("EPLB plan exceeds per-rank staging capacity")
+
     # Destination slot per p2p recv entry, so dropping a recv drops its copy too.
     recv_dst_by_info_index: Dict[int, int] = {}
 
@@ -338,8 +368,17 @@ def update_expert_weights_single_layer(
         _handle_recv(buffer2weight_copy_infos, p2p_op_infos)
         _create_isend_ops(p2p_op_infos)
         _filter_p2p_ops(p2p_op_infos, buffer2weight_copy_infos)
-        _execute_p2p_ops(p2p_op_infos)
-        _execute_buffer2weight_copies(buffer2weight_copy_infos)
+        if stage_transfers is None:
+            _execute_p2p_ops(p2p_op_infos)
+            _execute_buffer2weight_copies(buffer2weight_copy_infos)
+        else:
+            stage_transfers(
+                p2p_op_infos,
+                [
+                    (_get_staging_row(src), _get_local_expert_location(dst))
+                    for src, dst in buffer2weight_copy_infos
+                ],
+            )
 
         if log_metrics:
             _log_p2p_op_metrics(
@@ -376,7 +415,7 @@ def update_expert_weights_single_layer(
         for src_expert_location in range(*local_expert_location_range):
             if old_physical_to_logical_map[src_expert_location] == logical_expert_id:
                 for i in range(num_tensors):
-                    _get_tensor(temp_buffers, i, dst_expert_location).copy_(
+                    temp_buffers[i][_get_staging_row(dst_expert_location)].copy_(
                         _get_tensor(routed_experts_weights, i, src_expert_location)
                     )
                 buffer2weight_copy_infos.append(
@@ -458,7 +497,7 @@ def update_expert_weights_single_layer(
                     P2POp(
                         op=torch.distributed.irecv,
                         tensor=_p2p_tensor_view(
-                            _get_tensor(temp_buffers, i, dst_expert_location)
+                            temp_buffers[i][_get_staging_row(dst_expert_location)]
                         ),
                         peer=src_rank,
                         group=group,
@@ -474,6 +513,8 @@ def update_expert_weights_single_layer(
         for src_expert_location in range(*local_expert_location_range):
             logical_expert_id = old_physical_to_logical_map[src_expert_location]
 
+            if comm_ranks is not None and logical_expert_id not in comm_ranks:
+                continue
             if logical_expert_id in handled_logical_expert_ids:
                 continue
             handled_logical_expert_ids.add(logical_expert_id)
@@ -521,26 +562,29 @@ def update_expert_weights_single_layer(
         )
 
     def _compute_comm_info(logical_expert_id: int):
-        all_src_ranks = _deduplicate_ordered(
-            [
-                x // num_local_physical_experts
-                for x in range(num_physical_experts)
-                if old_physical_to_logical_map[x] == logical_expert_id
-            ]
-        )
+        if comm_ranks is None:
+            all_src_ranks = _deduplicate_ordered(
+                [
+                    x // num_local_physical_experts
+                    for x in range(num_physical_experts)
+                    if old_physical_to_logical_map[x] == logical_expert_id
+                ]
+            )
+            need_comm_dst_ranks = _deduplicate_ordered(
+                [
+                    x // num_local_physical_experts
+                    for x in range(num_physical_experts)
+                    if new_physical_to_logical_map[x] == logical_expert_id
+                    and x // num_local_physical_experts not in all_src_ranks
+                ]
+            )
+        else:
+            all_src_ranks, need_comm_dst_ranks = comm_ranks[logical_expert_id]
         all_src_nodes = [x // num_gpu_per_node for x in all_src_ranks]
         self_node_src_ranks = [
             x for x in all_src_ranks if x // num_gpu_per_node == self_node_id
         ]
 
-        need_comm_dst_ranks = _deduplicate_ordered(
-            [
-                x // num_local_physical_experts
-                for x in range(num_physical_experts)
-                if new_physical_to_logical_map[x] == logical_expert_id
-                and x // num_local_physical_experts not in all_src_ranks
-            ]
-        )
         need_comm_self_node_dst_ranks = (
             [x for x in need_comm_dst_ranks if x // num_gpu_per_node == self_node_id]
             if len(self_node_src_ranks) > 0
@@ -633,6 +677,13 @@ def update_expert_weights_single_layer(
 
     def _get_tensor(tensors, tensor_index: int, expert_location: int) -> torch.Tensor:
         return tensors[tensor_index][_get_local_expert_location(expert_location)]
+
+    def _get_staging_row(slot: int) -> int:
+        return (
+            compact_rows[slot]
+            if compact_rows is not None
+            else _get_local_expert_location(slot)
+        )
 
     def _get_local_expert_location(expert_location: int) -> int:
         assert (

@@ -925,6 +925,12 @@ class ModelRunner:
             )
 
     def initialize(self):
+        self._use_npu_async_eplb = (
+            self.device == "npu"
+            and not self.is_draft_worker
+            and get_exec().moe.enable_eplb
+            and get_exec().moe.eplb_async_rebalance
+        )
         self.init_memory_saver_adapter()
         self.maybe_init_remote_instance_transfer_engine()
         self.maybe_init_expert_location_metadata()
@@ -989,6 +995,8 @@ class ModelRunner:
             ),
         )
         allocate_mega_moe_buffers(self.model)
+        if self._use_npu_async_eplb:
+            self.eplb_manager.init_after_model_load(self.startup_weight_load)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1021,11 +1029,13 @@ class ModelRunner:
                 "Initial expert_location_metadata:\n%s",
                 format_expert_location_layout(get_global_expert_location_metadata()),
             )
+        create_recorder = ExpertDistributionRecorder.init_new
+        if self._use_npu_async_eplb:
+            from sglang.srt.hardware_backend.npu.eplb.manager import AsyncEplbRecorder
+
+            create_recorder = AsyncEplbRecorder
         set_global_expert_distribution_recorder(
-            ExpertDistributionRecorder.init_new(
-                get_global_expert_location_metadata(),
-                rank=expert_rank,
-            )
+            create_recorder(get_global_expert_location_metadata(), rank=expert_rank)
         )
 
     def maybe_init_lplb_solvers(self):
@@ -1033,8 +1043,13 @@ class ModelRunner:
             init_lplb_solvers(model_config=self.model_config)
 
     def maybe_init_eplb_manager(self):
+        manager_cls = EPLBManager
+        if self._use_npu_async_eplb:
+            from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
+
+            manager_cls = NpuAsyncEPLBManager
         self.eplb_manager = (
-            EPLBManager(
+            manager_cls(
                 model_config=self.model_config,
                 get_model=lambda: self.model,
                 get_expert_location_updater=lambda: self.expert_location_updater,
@@ -2342,6 +2357,10 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+        if _is_npu and self._use_npu_async_eplb:
+            self.eplb_manager.on_forward_pass_start(
+                is_extend_in_batch=forward_batch.is_extend_in_batch
+            )
 
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.

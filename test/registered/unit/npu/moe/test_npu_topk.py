@@ -1,6 +1,5 @@
 """Unit tests for sglang.srt.hardware_backend.npu.moe.topk."""
 
-import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -15,22 +14,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
-# sgl_kernel_npu has no CPU wheel; the ops used by this module are mocked below.
-_sgl_kernel_npu = types.ModuleType("sgl_kernel_npu")
-_sgl_kernel_npu_operators = types.ModuleType("sgl_kernel_npu.operators")
-_moe_ops = types.ModuleType("sgl_kernel_npu.operators.moe")
-setattr(_moe_ops, "moe_gating_top_k", MagicMock())
-_norm_ops = types.ModuleType("sgl_kernel_npu.operators.norm")
-setattr(_norm_ops, "l1_norm", MagicMock())
-maybe_stub_modules(
-    "sgl_kernel_npu",
-    modules={
-        "sgl_kernel_npu": _sgl_kernel_npu,
-        "sgl_kernel_npu.operators": _sgl_kernel_npu_operators,
-        "sgl_kernel_npu.operators.moe": _moe_ops,
-        "sgl_kernel_npu.operators.norm": _norm_ops,
-    },
-)
+maybe_stub_modules("sgl_kernel_npu")
 
 from sglang.srt.hardware_backend.npu.moe import topk as npu_topk  # noqa: E402
 

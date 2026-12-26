@@ -187,6 +187,11 @@ class MLPSyncBatchInfo:
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
 
+    # Extra fields only for fixed-world async EPLB, before departure_pending.
+    eplb_vote: tuple[int, ...] = ()
+    eplb_votes: Optional[list[list[int]]] = field(default=None, init=False)
+    eplb_reduced_from: Optional[int] = field(default=None, init=False)
+
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
@@ -227,6 +232,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                *self.eplb_vote,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -254,6 +260,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                *([0] * len(self.eplb_vote)),
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -288,16 +295,22 @@ class MLPSyncBatchInfo:
 
         sync_start = time.perf_counter()
         local_info_tensor = self._get_local_tensor(device=device)
-        fallback_tensor = self._get_fallback_tensor(device=device)
         info_width = local_info_tensor.numel()
-        # Inactive max_world_size slots must decode as IDLE. repeat() (not
-        # expand().contiguous()) so the buffer never aliases fallback_tensor:
-        # at world size 1 the expanded view is already contiguous, contiguous()
-        # is a no-op, and the masked fallback writes below would then read and
-        # write the same storage.
-        global_info_tensor = fallback_tensor.repeat(
-            self.num_dp_ranks, self.tp_size * self.cp_size, 1
-        )
+        ranks_per_dp = self.tp_size * self.cp_size
+        if self.eplb_vote and not use_all_reduce:
+            # Async EPLB has fixed membership. A zero vote cannot agree even
+            # at epoch zero (idle layer = -1), so a missing row fails closed.
+            global_info_tensor = local_info_tensor.new_zeros(
+                (self.num_dp_ranks, ranks_per_dp, info_width)
+            )
+            fallback_tensor = None
+        else:
+            fallback_tensor = self._get_fallback_tensor(device=device)
+            # Inactive elastic slots decode as IDLE. repeat() keeps the output
+            # separate from the fallback even at world size one.
+            global_info_tensor = fallback_tensor.repeat(
+                self.num_dp_ranks, ranks_per_dp, 1
+            )
 
         if use_all_reduce:
             # Admission can expose different WORLD sizes; use fixed global slots.
@@ -322,57 +335,73 @@ class MLPSyncBatchInfo:
                 group=group,
             )
 
-        tp_info = global_info_tensor.view(
-            self.num_dp_ranks * self.tp_size * self.cp_size, info_width
-        )
-        num_ranks_in_tp_info = tp_info.shape[0]
         if device == "cpu":
             tp_active_ranks = get_parallel().tp_group.active_ranks_cpu
         else:
             tp_active_ranks = get_parallel().tp_group.active_ranks
-        if tp_active_ranks.shape[0] < num_ranks_in_tp_info:
-            tp_active_ranks = torch.ones(
-                num_ranks_in_tp_info,
-                dtype=tp_active_ranks.dtype,
-                device=tp_active_ranks.device,
-            )
-        tp_info[tp_active_ranks[:num_ranks_in_tp_info] == 0] = fallback_tensor
+        num_ranks = self.num_dp_ranks * ranks_per_dp
+        # Avoid an empty masked write on the CPU. Never read a device mask
+        # back here: the metadata copy below is the only stream sync.
+        if tp_active_ranks.shape[0] >= num_ranks and (
+            device != "cpu" or not tp_active_ranks.numpy().all()
+        ):
+            if fallback_tensor is None:
+                fallback_tensor = self._get_fallback_tensor(device=device)
+            tp_info = global_info_tensor.view(num_ranks, info_width)
+            tp_info[tp_active_ranks[:num_ranks] == 0] = fallback_tensor
 
         # One D2H for every field: each `.item()` / `.tolist()` on a device
         # tensor is its own stream sync. Copy the whole tensor, not the
         # `[:, 0, :]` slice -- that slice is non-contiguous once
         # attn_tp * attn_cp > 1, adding a gather kernel inside the wait.
         global_info_cpu = global_info_tensor.cpu()
-        tp0_info_cpu = global_info_cpu[:, 0, :]
-        self.tp0_info_cpu = tp0_info_cpu
-        # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
-        departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
-        self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
-        self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
+        self.tp0_info_cpu = global_info_cpu[:, 0, :]
+        # Share the CPU storage. Reduce all TP-leader columns in two passes
+        # instead of dispatching a tensor op for every scheduler flag.
+        info = global_info_cpu.numpy()
+        leaders = info[:, 0, :]
+        minima = leaders.min(axis=0)
+        maxima = leaders.max(axis=0)
+        # The last column is a boolean. A retired row has already been cleared.
+        departure_observe(not maxima[-1])
+        self.global_num_tokens = leaders[:, 0].tolist()
+        self.global_num_tokens_for_logprob = leaders[:, 1].tolist()
         if use_all_reduce:
             # Retiree slots can carry all-reduce garbage across a mask flip.
             self.global_num_tokens, self.global_num_tokens_for_logprob = (
                 [t if 0 <= t <= 1 << 30 else 0 for t in col]
                 for col in (self.global_num_tokens, self.global_num_tokens_for_logprob)
             )
-        self.can_run_decode_cuda_graph = bool(tp0_info_cpu[:, 2].min())
-        self.is_extend_in_batch = bool(tp0_info_cpu[:, 3].max())
-        self.can_run_prefill_cuda_graph = bool(tp0_info_cpu[:, 6].min())
-        self.prefill_cuda_graph_max_prefix_len = int(tp0_info_cpu[:, 7].max())
-        self.can_run_draft_cuda_graph = bool(tp0_info_cpu[:, 8].min())
-        self.any_health_check = bool(tp0_info_cpu[:, 9].max())
-        self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
-        self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
-        # Every rank's vote, not only each DP group's leading rank's.
-        self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
-        self.any_profiler_decode_hold = bool(global_info_cpu[..., 15].max())
+        self.can_run_decode_cuda_graph = bool(minima[2])
+        self.is_extend_in_batch = bool(maxima[3])
+        self.can_run_prefill_cuda_graph = bool(minima[6])
+        self.prefill_cuda_graph_max_prefix_len = int(maxima[7])
+        self.can_run_draft_cuda_graph = bool(minima[8])
+        self.any_health_check = bool(maxima[9])
+        self.global_attention_pairs = leaders[:, 10].tolist()
+        self.any_shutting_down = bool(maxima[11])
+        # Reuse the leader reduction when it already covers every rank.
+        self.any_full_gc_vote = bool(
+            maxima[14] if ranks_per_dp == 1 else info[..., 14].max()
+        )
+        self.any_profiler_decode_hold = bool(
+            maxima[15] if ranks_per_dp == 1 else info[..., 15].max()
+        )
         self.global_extension_words = global_info_cpu[..., 16]
         self.global_rank_num_tokens = global_info_cpu[..., 0]
+        if self.eplb_vote:
+            # The last column is reserved for departure_pending.
+            first = info_width - 1 - len(self.eplb_vote)
+            if ranks_per_dp == 1:
+                # The leader reductions cover every voter. Min and max preserve
+                # boundary agreement, unanimous readiness and any failure.
+                self.eplb_votes = [minima[first:-1].tolist(), maxima[first:-1].tolist()]
+                self.eplb_reduced_from = num_ranks
+            else:
+                self.eplb_votes = info.reshape(-1, info_width)[:, first:-1].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
-            self.dp_cooperation_info = DPCooperationInfo.create(
-                tp0_info_cpu[:, 5].tolist()
-            )
+            self.dp_cooperation_info = DPCooperationInfo.create(leaders[:, 5].tolist())
 
 
 # Rank modes whose gathered num_tokens is a request count (decode) or 0.
@@ -875,7 +904,19 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    # Only the regular TP gather covers exactly the fixed EPLB group.
+    eplb = None
+    manager = getattr(model_runner, "eplb_manager", None)
+    if (
+        manager is not None
+        and not use_world_group
+        and not skip_all_gather
+        and num_dp_ranks > 1
+        and get_exec().moe.eplb_async_rebalance
+    ):
+        eplb = manager.dp_sync
     mlp_sync_info = MLPSyncBatchInfo(
+        eplb_vote=eplb.dp_vote() if eplb is not None else (),
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
         cp_size=parallel.attn_cp_size,
@@ -913,6 +954,11 @@ def prepare_mlp_sync_batch_raw(
             use_all_reduce=use_world_group,
         )
 
+    if eplb is not None:
+        assert mlp_sync_info.eplb_votes is not None
+        eplb.observe_dp_votes(
+            mlp_sync_info.eplb_votes, reduced_from=mlp_sync_info.eplb_reduced_from
+        )
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
     if shutdown_vote is not None and metadata_ready:
         shutdown_vote.any = mlp_sync_info.any_shutting_down

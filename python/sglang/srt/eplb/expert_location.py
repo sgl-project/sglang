@@ -116,7 +116,7 @@ class ExpertLocationMetadata:
 
     def __post_init__(self):
         num_layers_0, num_physical_experts_0 = self.physical_to_logical_map.shape
-        num_layers_1, num_logical_experts_0, num_physical_experts_1 = (
+        num_layers_1, num_logical_experts_0, replica_capacity = (
             self.logical_to_all_physical_map.shape
         )
         num_layers_2, num_logical_experts_1 = (
@@ -124,10 +124,12 @@ class ExpertLocationMetadata:
         )
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
-        assert num_physical_experts_1 >= num_physical_experts_0, (
-            f"fan-out {num_physical_experts_1} narrower than the live width "
-            f"{num_physical_experts_0}"
-        )
+        # Fixed async placements keep at least one slot for every other expert.
+        if replica_capacity < num_physical_experts_0:
+            assert get_exec().moe.eplb_async_rebalance
+            assert (
+                replica_capacity >= num_physical_experts_0 - num_logical_experts_0 + 1
+            )
 
     # -------------------------------- construction ------------------------------------
 
@@ -308,10 +310,21 @@ class ExpertLocationMetadata:
         if physical_capacity is None:
             physical_capacity = num_physical_experts
 
+        # Fixed async EP can give one expert at most all redundant slots plus
+        # its original slot. Keep the graph address stable across rebalances
+        # and preserve any holes already present in a loaded inverse map.
+        replica_capacity = physical_capacity
+        if (
+            get_exec().moe.eplb_async_rebalance
+            and physical_capacity == num_physical_experts
+        ):
+            redundant = num_physical_experts - logical_to_all_physical_map.size(1)
+            replica_capacity = max(redundant + 1, logical_to_all_physical_map.size(-1))
+
         # Pad the fan-out, not physical_to_logical_map: a -1 there faults the gather.
         logical_to_all_physical_map_padded = F.pad(
             logical_to_all_physical_map,
-            (0, physical_capacity - logical_to_all_physical_map.shape[-1]),
+            (0, replica_capacity - logical_to_all_physical_map.shape[-1]),
             value=-1,
         )
 
@@ -745,15 +758,33 @@ def compute_logical_to_rank_dispatch_physical_map(
     logical_to_all_physical_map: torch.Tensor,
     ep_size: int,
     num_physical_experts: int,
-    ep_rank: int,
+    ep_rank: int | None,
     seed: int = 42,
 ):
+    """Return one rank's static picks, or the full table when ep_rank is None."""
+    # Most experts have just one slot, shared by all ranks. Only rows with
+    # a valid slot after column zero need compaction and a locality search.
+    # This includes a lone replica that follows a hole in a narrowed table.
+    mapping = logical_to_all_physical_map.cpu()
+    first = mapping[..., 0]
+    if ep_rank is None:
+        first = first.unsqueeze(-1).expand(*first.shape, ep_size)
+    result = first.clone(memory_format=torch.contiguous_format)
+    rows = (mapping[..., 1:] != -1).any(dim=-1).nonzero(as_tuple=True)
+    if rows[0].numel():
+        picks = _dispatch_replica_rows(
+            mapping[rows], ep_size, num_physical_experts, seed
+        )
+        if ep_rank is not None:
+            picks = picks[:, ep_rank]
+        result[rows] = picks.to(result.dtype)
+    assert torch.all(result != -1)
+    return result.to(logical_to_all_physical_map.device)
 
-    r = random.Random(seed)
 
-    device = logical_to_all_physical_map.device
-    logical_to_all_physical_map = logical_to_all_physical_map.cpu()
-
+def _dispatch_replica_rows(
+    mapping: torch.Tensor, ep_size: int, num_physical_experts: int, seed: int
+) -> torch.Tensor:
     num_local_gpu_physical_experts = num_physical_experts // ep_size
     prefer_same_node = _prefer_same_node_experts()
     num_gpus_per_node = (
@@ -764,10 +795,8 @@ def compute_logical_to_rank_dispatch_physical_map(
         if num_gpus_per_node is not None
         else None
     )
-    dtype = logical_to_all_physical_map.dtype
 
-    candidates, num_valid = _compact_candidates(logical_to_all_physical_map)
-    # [layer, logical expert, rank]; -1 where no same-GPU / narrowing same-node replica exists.
+    candidates, num_valid = _compact_candidates(mapping)
     result = _nearest_expert_dispatch(
         candidates,
         num_valid,
@@ -777,24 +806,22 @@ def compute_logical_to_rank_dispatch_physical_map(
         num_local_node_physical_experts=num_local_node_physical_experts,
     )
 
-    # Row-major order keeps the (layer, expert) order of the draws from ``r``.
-    unresolved = (result == -1).any(dim=-1).nonzero()
-    if unresolved.numel() > 0:
-        layer_ids, expert_ids = unresolved[:, 0], unresolved[:, 1]
-        rows = result[layer_ids, expert_ids].tolist()
-        cand_rows = candidates[layer_ids, expert_ids].tolist()
-        counts = num_valid[layer_ids, expert_ids].tolist()
-        for row, cand_row, count in zip(rows, cand_rows, counts, strict=True):
-            remaining_ranks = [rank for rank, val in enumerate(row) if val == -1]
-            choices = _fair_choices(cand_row[:count], k=len(remaining_ranks), r=r)
-            for rank, choice in zip(remaining_ranks, choices, strict=True):
-                row[rank] = choice
-        result[layer_ids, expert_ids] = torch.tensor(
-            rows, dtype=result.dtype, device=result.device
+    # Keep the seeded draw order (layer, expert), then fill ranks in order.
+    missing = result == -1
+    unresolved = missing.any(dim=-1).nonzero(as_tuple=True)
+    if unresolved[0].numel():
+        rows = candidates[unresolved].tolist()
+        counts = num_valid[unresolved].tolist()
+        remaining = missing[unresolved].sum(dim=-1).tolist()
+        r = random.Random(seed)
+        choices = []
+        for row, count, k in zip(rows, counts, remaining, strict=True):
+            choices.extend(_fair_choices(row[:count], k=k, r=r))
+        result.masked_scatter_(
+            missing, torch.tensor(choices, dtype=result.dtype, device=result.device)
         )
 
-    assert torch.all(result != -1)
-    return result[:, :, ep_rank].contiguous().to(dtype=dtype, device=device)
+    return result
 
 
 def _compact_candidates(
@@ -868,7 +895,12 @@ def _nearest_expert_dispatch(
     _, result = _first_match(
         candidates, valid, candidates // num_local_gpu_physical_experts, ranks
     )
-    if num_gpus_per_node is not None and num_local_node_physical_experts is not None:
+    # On a single node, node locality cannot narrow the candidate set.
+    if (
+        num_gpus_per_node is not None
+        and num_gpus_per_node < ep_size
+        and num_local_node_physical_experts is not None
+    ):
         node_count, node_pick = _first_match(
             candidates,
             valid,
@@ -936,7 +968,9 @@ def _find_nearest_expert(
 
 def _fair_choices(arr: List, k: int, r: random.Random) -> List:
     quotient, remainder = divmod(k, len(arr))
-    ans = arr * quotient + r.sample(arr, k=remainder)
+    ans = arr * quotient
+    if remainder:
+        ans.extend(r.sample(arr, k=remainder))
     r.shuffle(ans)
     return ans
 

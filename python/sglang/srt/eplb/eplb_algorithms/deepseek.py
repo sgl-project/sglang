@@ -1,4 +1,5 @@
 # This file is copied from https://github.com/deepseek-ai/EPLB/blob/main/eplb.py since that one is not a pypi package
+import heapq
 from typing import Tuple
 
 import numpy as np
@@ -24,7 +25,7 @@ def balanced_packing(
     assert num_groups % num_packs == 0
     groups_per_pack = num_groups // num_packs
 
-    if groups_per_pack == 1:
+    if groups_per_pack <= 1:
         pack_index = torch.arange(
             weight.size(-1), dtype=torch.int64, device=weight.device
         ).expand(weight.shape)
@@ -41,35 +42,62 @@ def balanced_packing(
 def _greedy_packing(
     order: np.ndarray, weight: np.ndarray, num_packs: int, groups_per_pack: int
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Greedy packing for all layers at once.
-
-    Per layer, items are taken in ``order`` (heaviest first) and each goes to
-    the lightest pack that still has room, lowest pack index on ties. Pack
-    weights accumulate in float64 in the same order as the per-layer Python
-    loop this replaces, so the result is identical; stepping all layers
-    together keeps the Python loop at ``num_groups`` iterations instead of
-    ``num_layers * num_groups * num_packs``.
-
-    Parameters:
-        order: [X, n], item ids of each layer sorted by descending weight
-        weight: [X, n], float64 weight of each item
-    """
+    """Assign in sorted order, breaking equal float64 loads by lowest pack id."""
     num_layers, num_groups = order.shape
+    if num_layers <= 8:
+        # For a few layers a heap costs less than launching NumPy operations
+        # per item. Keep only packs with room, keyed by (load, pack id).
+        return _pack_few_layers(order, weight, num_packs, groups_per_pack)
+
+    # Process all layers together. Keep a contiguous row per greedy step
+    # and scatter the results back to original item ids only once.
     layers = np.arange(num_layers)
-    pack_weights = np.zeros((num_layers, num_packs), dtype=np.float64)
-    pack_items = np.zeros((num_layers, num_packs), dtype=np.int64)
-    pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
-    rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
-    for k in range(num_groups):
-        group = order[:, k]
-        has_room = pack_items < groups_per_pack
-        # argmin returns the first minimum, matching min() over ascending ids.
-        pack = np.where(has_room, pack_weights, np.inf).argmin(axis=1)
-        assert has_room[layers, pack].all()
-        pack_index[layers, group] = pack
-        rank_in_pack[layers, group] = pack_items[layers, pack]
-        pack_weights[layers, pack] += weight[layers, group]
-        pack_items[layers, pack] += 1
+    sorted_weights = weight[layers, order.T]
+    packs = np.empty((num_groups, num_layers), dtype=np.int64)
+    slots = np.empty_like(packs)
+    loads = np.zeros((num_layers, num_packs), dtype=np.float64)
+    flat_loads = loads.ravel()
+    counts = np.zeros(loads.size, dtype=np.int64)
+    offsets = layers * num_packs
+
+    # A full pack must never win argmin again. Index by the slot just
+    # assigned so only the last slot adds infinity to the pack load.
+    slot_penalty = np.zeros(groups_per_pack, dtype=np.float64)
+    slot_penalty[-1] = np.inf
+    for values, pack, slot in zip(sorted_weights, packs, slots, strict=True):
+        loads.argmin(axis=1, out=pack)
+        selected = offsets + pack
+        used = counts[selected]
+        slot[:] = used
+        counts[selected] = used + 1
+        flat_loads[selected] += values + slot_penalty[used]
+
+    pack_index = np.empty_like(order)
+    rank_in_pack = np.empty_like(order)
+    pack_index[layers, order.T] = packs
+    rank_in_pack[layers, order.T] = slots
+    return pack_index, rank_in_pack
+
+
+def _pack_few_layers(order, weight, num_packs, groups_per_pack):
+    pack_index = np.empty_like(order)
+    rank_in_pack = np.empty_like(order)
+    for layer, (groups, values) in enumerate(
+        zip(order.tolist(), weight.tolist(), strict=True)
+    ):
+        heap = [(0.0, pack, 0) for pack in range(num_packs)]
+        packs = [0] * len(groups)
+        slots = [0] * len(groups)
+        for group in groups:
+            load, pack, slot = heap[0]
+            packs[group] = pack
+            slots[group] = slot
+            if slot + 1 == groups_per_pack:
+                heapq.heappop(heap)
+            else:
+                heapq.heapreplace(heap, (load + values[group], pack, slot + 1))
+        pack_index[layer] = packs
+        rank_in_pack[layer] = slots
     return pack_index, rank_in_pack
 
 
@@ -95,13 +123,39 @@ def replicate_experts(
     phy2log = torch.arange(num_phy, dtype=torch.int64, device=device).repeat(n, 1)
     rank = torch.zeros(n, num_phy, dtype=torch.int64, device=device)
     logcnt = torch.ones(n, num_log, dtype=torch.int64, device=device)
-    arangen = torch.arange(n, dtype=torch.int64, device=device)
-    for i in range(num_log, num_phy):
-        redundant_indices = (weight / logcnt).max(dim=-1).indices
-        phy2log[:, i] = redundant_indices
-        rank[:, i] = logcnt[arangen, redundant_indices]
-        logcnt[arangen, redundant_indices] += 1
+    if not num_redundant:
+        return phy2log, rank, logcnt
+
+    if device.type == "cpu" and weight.dtype == torch.float32:
+        _assign_replicas(
+            weight.detach().numpy(), phy2log.numpy(), rank.numpy(), logcnt.numpy()
+        )
+    else:
+        layers = torch.arange(n, dtype=torch.int64, device=device)
+        for i in range(num_log, num_phy):
+            expert = (weight / logcnt).max(dim=1).indices
+            phy2log[:, i] = expert
+            rank[:, i] = logcnt[layers, expert]
+            logcnt[layers, expert] += 1
     return phy2log, rank, logcnt
+
+
+def _assign_replicas(
+    weight: np.ndarray, phy2log: np.ndarray, rank: np.ndarray, logcnt: np.ndarray
+) -> None:
+    """Update only the winning expert's load in each layer of the CPU solver."""
+    layers = np.arange(len(weight))
+    loads = weight.copy()
+    for slot in range(weight.shape[1], phy2log.shape[1]):
+        # As in torch.max, ties go to the first logical expert.
+        expert = loads.argmax(axis=1)
+        phy2log[:, slot] = expert
+        count = logcnt[layers, expert]
+        rank[:, slot] = count
+        count += 1
+        logcnt[layers, expert] = count
+        # Recompute from the original total to avoid accumulating rounding error.
+        loads[layers, expert] = weight[layers, expert] / count.astype(weight.dtype)
 
 
 def rebalance_experts_hierarchical(

@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
+from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
 from sglang.srt.hardware_backend.npu.moe.topk import fused_topk_npu
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.topk import TopK, fused_topk_torch_native
@@ -47,7 +48,7 @@ class TestNPURoutingInputs(CustomTestCase):
     def setUp(self):
         super().setUp()
         config = get_context().override_server_args(
-            ep_dispatch_algorithm="static", enable_eplb=True
+            ep_dispatch_algorithm="static", enable_eplb=True, eplb_async_rebalance=True
         )
         config.install()
         self.addCleanup(config.restore)
@@ -79,6 +80,88 @@ class TestNPURoutingInputs(CustomTestCase):
                 custom_routing_function=fused_topk_torch_native,
                 **kwargs,
             )
+
+    def test_static_recording_preserves_padding_and_accumulates_once(self):
+        _, info = self._router().routing_inputs()
+        dispatch = self.metadata.logical_to_rank_dispatch_physical_map[0].npu()
+        info.partial_logical_to_rank_dispatch_physical_map = dispatch
+        ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32).repeat(769, 1).npu()
+        counts = torch.ones(4, dtype=torch.int32, device="npu")
+        valid = torch.tensor(1501, dtype=torch.int32, device="npu")
+        with patch.object(
+            npu_topk, "get_global_expert_distribution_recorder"
+        ) as get_recorder:
+            recorder = get_recorder.return_value
+            recorder.get_current_pass_count_buffer.return_value = counts
+            routed = npu_topk._map_and_record_routes(ids, info, 0, valid)
+            recorder.on_select_experts.assert_not_called()
+        expected = dispatch.cpu()[ids.cpu()].int()
+        torch.testing.assert_close(routed.cpu(), expected)
+        histogram = torch.bincount(expected[:1501].flatten().long(), minlength=4)
+        torch.testing.assert_close(counts.cpu(), 1 + histogram.int())
+
+    def test_decode_counts_follow_live_dispatch_on_graph_replay(self):
+        for logical, physical, top_k, tokens in [
+            (19, 23, 8, 32),
+            (384, 384, 6, 32),
+            (384, 400, 6, 32),
+            (384, 400, 8, 64),
+            (384, 400, 6, 129),
+        ]:
+            with self.subTest(
+                logical=logical, physical=physical, top_k=top_k, tokens=tokens
+            ):
+                self._check_decode_replay(logical, physical, top_k, tokens)
+
+    def _check_decode_replay(self, logical, physical, top_k, tokens):
+        _, info = self._router().routing_inputs()
+        dispatch = torch.arange(logical, dtype=torch.int64, device="npu")
+        info.partial_logical_to_rank_dispatch_physical_map = dispatch
+        # Exercise both ends of the table even when a decode batch is small.
+        ids = (torch.arange(tokens * top_k, dtype=torch.int32) - 1) % logical
+        ids = ids.view(tokens, top_k).npu()
+        counts = torch.zeros(physical, dtype=torch.int32, device="npu")
+        valid = torch.tensor([tokens], dtype=torch.int32, device="npu")
+        with patch.object(
+            npu_topk, "get_global_expert_distribution_recorder"
+        ) as get_recorder:
+            recorder = get_recorder.return_value
+            recorder.get_current_pass_count_buffer.return_value = counts
+            npu_topk._map_and_record_routes(ids, info, 0, valid)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                routed = npu_topk._map_and_record_routes(ids, info, 0, valid)
+            recorder.on_select_experts.assert_not_called()
+
+        counts.fill_(1)
+        expected_counts = torch.ones_like(counts, device="cpu")
+        for shift, rows in [(0, tokens), (physical - 1, 13), (1, 0)]:
+            mapping = (torch.arange(logical) + shift) % physical
+            dispatch.copy_(mapping)
+            valid.fill_(rows)
+            graph.replay()
+            expected = mapping[ids.cpu()].int()
+            expected_counts += torch.bincount(
+                expected[:rows].flatten().long(), minlength=counts.numel()
+            ).int()
+            torch.testing.assert_close(routed.cpu(), expected)
+            torch.testing.assert_close(counts.cpu(), expected_counts)
+
+    def test_static_counts_without_padding_mask(self):
+        _, info = self._router().routing_inputs()
+        dispatch = self.metadata.logical_to_rank_dispatch_physical_map[0].npu()
+        info.partial_logical_to_rank_dispatch_physical_map = dispatch
+        ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32).npu()
+        counts = torch.zeros(4, dtype=torch.int32, device="npu")
+        with patch.object(
+            npu_topk, "get_global_expert_distribution_recorder"
+        ) as get_recorder:
+            get_recorder.return_value.get_current_pass_count_buffer.return_value = (
+                counts
+            )
+            routed = npu_topk._map_and_record_routes(ids, info, 0, None)
+        torch.testing.assert_close(routed.cpu(), dispatch.cpu()[ids.cpu()].int())
+        torch.testing.assert_close(counts.cpu(), torch.ones(4, dtype=torch.int32))
 
     def test_npu_routes_keep_valid_ids_and_zero_only_padded_contributions(self):
         """NPU padding must stay inert without inventing invalid or duplicate routes."""
