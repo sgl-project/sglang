@@ -437,6 +437,9 @@ from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
+from sglang.srt.multimodal.transport.paired_shm_cache import (
+    clear_mm_shm_receiver_cache,
+)
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
@@ -7842,6 +7845,7 @@ class Scheduler(
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
+            clear_mm_shm_receiver_cache()
 
             if empty_cache:
                 current_platform.empty_cache()
