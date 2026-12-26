@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import itertools
 import logging
@@ -107,6 +108,7 @@ def kill_process_tree(
     include_parent: bool = True,
     skip_pid: int = None,
     wait_timeout: Optional[float] = 60,
+    exit_code: int = 1,
 ):
     """Kill the process and all its child processes.
 
@@ -115,8 +117,10 @@ def kill_process_tree(
     returning without waiting leaves the GPU context, the pinned host memory
     and the ports held for seconds; pass `None` only where blocking is
     unacceptable, such as a `__del__`. The `parent_pid == os.getpid()` branch
-    calls `sys.exit(0)` and cannot wait for itself -- use
-    `include_parent=False` if child reap must finish first.
+    terminates the current process via SIGKILL (falling back to
+    `os._exit(exit_code)` if SIGKILL is ignored, e.g. as PID 1 in a container)
+    and cannot wait for itself -- use `include_parent=False` if child reap must
+    finish first.
     """
     logger.info(
         f"kill_process_tree called: parent_pid={parent_pid}, "
@@ -147,7 +151,14 @@ def kill_process_tree(
         try:
             if parent_pid == os.getpid():
                 itself.kill()
-                sys.exit(0)
+                # PID 1 on Linux ignores SIGKILL sent to itself; fall back to
+                # os._exit(exit_code) so the process exits non-zero immediately
+                # even from signal handlers or background threads.
+                for stream in (sys.stdout, sys.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(Exception):
+                            stream.flush()
+                os._exit(exit_code)
 
             itself.kill()
 
