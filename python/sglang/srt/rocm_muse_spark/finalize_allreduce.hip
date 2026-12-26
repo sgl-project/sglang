@@ -3,9 +3,10 @@
 // One 256-thread block per token row r of an M-row batch (M a multiple of NR, hidden 4096, top-8):
 //   1. finalize: the per-expert input-scale RMSNorm and route-weighted sum of the row's local-expert slots, with the
 //      thread mapping, reduction order and rounding points of the FlyDSL muse_moe_finalize_vector_flydsl (sglang.kernels.ops.moe.muse_moe_finalize);
-//   2. the row's partial goes to its owner rank r / (M / NR), which sums the NR partials in the order of aiter's
-//      cross_device_reduce_2stage (owner first, then owner+1, ...; FP32, one BF16 rounding) and pushes the sum to
-//      the other ranks; every rank writes the row to `out`.
+//   2. the row's partial goes to its owner rank r / (M / NR), which sums the NR partials in rank order 0..NR-1 as
+//      aiter's cross_device_reduce_2stage does (its sum order is independent of the reduce-scatter owner; FP32, one
+//      BF16 rounding) and pushes the sum to the other ranks; every rank writes the row to `out`. The order, and so
+//      the sum, does not depend on M or on which rank owns the row.
 //      One-shot calls (`oneshot`, small batches) instead push the row's partial to every rank, and each rank sums
 //      the NR partials in rank order 0..NR-1 as aiter's cross_device_reduce_1stage does (FP32, one BF16 rounding).
 // So the result is bitwise the FlyDSL finalize followed by the aiter two-stage (one-stage) all-reduce, except that a
@@ -213,18 +214,18 @@ extern "C" __global__ void __launch_bounds__(256) muse_finalize_allreduce(Args a
             outrow[tid + i * 256] = t;
         }
     } else {
-        // ---- owner: sum the NR partials (owner first), push the sum to the other ranks ----
+        // ---- owner: sum the NR partials in rank order, push the sum to the other ranks ----
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int p = tid + i * 256;
             float acc[8];
-            add_pack(mine[i], acc, true);
 #pragma unroll
-            for (int k = 1; k < NR; ++k) {
-                const int src = (a.rank + k) % NR;
-                uint4 t;
-                do { t = bld_x4(my, s1_off(a, slot, src, r) + p * 16); } while (has_sentinel(t));
-                add_pack(t, acc, false);
+            for (int src = 0; src < NR; ++src) {
+                uint4 t = mine[i];
+                if (src != a.rank) {
+                    do { t = bld_x4(my, s1_off(a, slot, src, r) + p * 16); } while (has_sentinel(t));
+                }
+                add_pack(t, acc, src == 0);
             }
             const uint4 sum = pack_acc(acc);
 #pragma unroll
