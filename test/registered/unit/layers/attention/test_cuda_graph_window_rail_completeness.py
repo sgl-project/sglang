@@ -240,5 +240,70 @@ class TestDraftStepWriteColumns(CustomTestCase):
         self._check(bs=3, topk=1, num_steps=3, window_cols=5)
 
 
+class TestTritonDecodeWindowBoundary(CustomTestCase):
+    def test_decode_window_rail_retains_window_plus_one_keys(self):
+        from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+
+        window, seq_len = 63, 100
+        req_to_token = torch.arange(seq_len, dtype=torch.int64).unsqueeze(0)
+        swa = IdSpaceKind.SLIDING_WINDOW.value
+
+        class _MockRunnerIds:
+            window_storage = swa
+            is_translating = False
+
+            def pack_read_stream(
+                self, plan, *, req_pool_indices, seq_lens, out, kv_start_idx, **_
+            ):
+                n, start = int(seq_lens[0].item()), int(kv_start_idx[0].item())
+                out[:n] = req_to_token[
+                    int(req_pool_indices[0].item()), start : start + n
+                ]
+                return True
+
+            def space(self, kind):
+                return None
+
+        backend = object.__new__(TritonAttnBackend)
+        backend.device = "cpu"
+        backend.runner_ids = _MockRunnerIds()
+        backend.token_to_kv_pool = None
+        backend.window_lengths = {swa: window}
+        backend.window_kv_indptr = {swa: torch.zeros(2, dtype=torch.int32)}
+        backend.cuda_graph_window_kv_indices = {
+            swa: torch.zeros(window + 1, dtype=torch.int64)
+        }
+        req_idx = torch.zeros(1, dtype=torch.int32)
+
+        decode_rail = backend._window_rails(
+            None,
+            1,
+            torch.tensor([seq_len], dtype=torch.int32),
+            req_idx,
+            with_offsets=False,
+            graph=True,
+            include_current=True,
+        )[swa]
+        self.assertEqual(int(decode_rail.kv_indptr[1].item()), window + 1)
+        torch.testing.assert_close(
+            decode_rail.kv_indices[: window + 1],
+            torch.arange(seq_len - 1 - window, seq_len, dtype=torch.int64),
+        )
+
+        extend_rail = backend._window_rails(
+            None,
+            1,
+            torch.tensor([seq_len - 1], dtype=torch.int32),
+            req_idx,
+            with_offsets=False,
+            include_current=False,
+        )[swa]
+        self.assertEqual(int(extend_rail.kv_indptr[1].item()), window)
+        torch.testing.assert_close(
+            extend_rail.kv_indices[:window],
+            torch.arange(seq_len - 1 - window, seq_len - 1, dtype=torch.int64),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
