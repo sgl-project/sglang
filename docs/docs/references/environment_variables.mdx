@@ -387,6 +387,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL` | Interval (seconds) for cleaning up stale bootstrap entries. | `120` |
 | `SGLANG_DISAGGREGATION_NIXL_BACKEND` | NIXL transport backend for disaggregation. | `UCX` |
 | `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` | JSON parameters passed to the NIXL backend. | `{}` |
+| `SGLANG_DISAGGREGATION_NIXL_POLL_INTERVAL_US` | Delay in microseconds between polls of healthy, pending NIXL writes. Increasing it can reduce CPU load and delay detection of completed transfers. Zero keeps the existing scheduler yield. | `0` |
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
 

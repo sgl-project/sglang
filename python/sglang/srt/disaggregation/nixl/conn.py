@@ -1003,6 +1003,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         not prove the write into the decode's pages is over.
         """
         deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
+        poll_interval = (
+            max(0, envs.SGLANG_DISAGGREGATION_NIXL_POLL_INTERVAL_US.get()) / 1e6
+        )
         while True:
             all_settled = True
             for handle in handles:
@@ -1015,7 +1018,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             if all_settled:
                 return True, failure_seen
             if deadline is None:
-                time.sleep(0)
+                time.sleep(poll_interval)
                 continue
             # This room is already lost, so trade its notification for the
             # worker's other rooms: back off, and give up waiting for the
