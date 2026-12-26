@@ -26,7 +26,7 @@ The performance workload uses decimal K: 128,000 input tokens = 115,200 shared-p
 
 Validate actual request lengths, successful completions, zero errors, and 90% measured cache hits. A cold-cache diagnostic had only 64.2% cache hits and is excluded from the valid comparison. The 14 valid runs have 128,000 input tokens, 1,000 output tokens, and 115,200 cached tokens per request.
 
-The primary selection below requires **every measured request to have TPOT <= 50 ms**. A separate comparison reports the highest observed throughput under **mean TPOT <= 50 ms**; that weaker criterion does not imply that all requests satisfy the limit. TPOT excludes the first token and is distinct from individual inter-token latency. The threshold is an upper bound, not a requirement to reach exactly 50 ms.
+The primary selection below requires **every measured request to have TPOT ≤ 50 ms**. A separate comparison reports the highest observed throughput under **mean TPOT ≤ 50 ms**; that weaker criterion does not imply that all requests satisfy the limit. TPOT excludes the first token and is distinct from individual inter-token latency. The threshold is an upper bound, not a requirement to reach exactly 50 ms.
 
 Each configuration was measured once with 4C requests at concurrency C. The search is limited to the recorded concurrency grid; it does not establish a global optimum or uncertainty bounds.
 
@@ -36,7 +36,7 @@ Run one model server at a time. Save the launch commands below as scripts. In a 
 
 ### Qwen3.8-27B
 
-The selected configuration enables MTP at concurrency 4: 16/16 requests satisfy TPOT <= 50 ms, mean TPOT 21.76 ms, P99 TPOT 33.97 ms, output throughput 141.60 token/s, and 90.00% cache hits.
+The selected configuration enables MTP at concurrency 4: 16/16 requests satisfy TPOT ≤ 50 ms, mean TPOT 21.76 ms, P99 TPOT 33.97 ms, output throughput 141.60 token/s, and 90.00% cache hits.
 
 #### Complete tuned launch command
 
@@ -184,7 +184,7 @@ Cache hit rate:                          90.0%
 
 ### Qwen3.8-27B-w8a8
 
-The selected configuration enables MTP at concurrency 8: 32/32 requests satisfy TPOT <= 50 ms, mean TPOT 30.07 ms, P99 TPOT 48.23 ms, output throughput 215.59 token/s, and 90.00% cache hits.
+The selected configuration enables MTP at concurrency 8: 32/32 requests satisfy TPOT ≤ 50 ms, mean TPOT 30.07 ms, P99 TPOT 48.23 ms, output throughput 215.59 token/s, and 90.00% cache hits.
 
 #### Complete tuned launch command
 
@@ -362,7 +362,7 @@ The tuned scores differ by one example (0.5 percentage points). This small, fixe
 
 ### Best observed performance under each TPOT criterion
 
-| Criterion | Model / mode | Concurrency | Output token/s | Mean TPOT ms | P99 TPOT ms | Requests <= 50 ms |
+| Criterion | Model / mode | Concurrency | Output token/s | Mean TPOT ms | P99 TPOT ms | Requests ≤ 50 ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Every measured request | BF16 MTP | 4 | 141.60 | 21.76 | 33.97 | 100% |
 | Every measured request | W8A8 MTP | 8 | 215.59 | 30.07 | 48.23 | 100% |
@@ -446,7 +446,7 @@ print(json.dumps({'phase':'shared_prefix_warmup','model':model,'measured_request
 
 Throughput is **output** tokens per second, not input-plus-output throughput. Every valid row has exact 128,000/1,000 input/output lengths and zero errors. The excluded diagnostic is shown to explain the cache-protocol correction.
 
-| Run tag | C | Completed | Cache % | Mean TPOT ms | P99 TPOT ms | Output token/s | Requests <= 50 ms | Use |
+| Run tag | C | Completed | Cache % | Mean TPOT ms | P99 TPOT ms | Output token/s | Requests ≤ 50 ms | Use |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | bf16_base90_c1 | 1 | 4 | 90.00 | 22.03 | 22.04 | 40.70 | 100.00% | Every request passes |
 | bf16_base90_c2 | 2 | 8 | 90.00 | 26.08 | 27.16 | 66.58 | 100.00% | Every request passes |
