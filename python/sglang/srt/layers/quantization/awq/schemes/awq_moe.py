@@ -46,12 +46,18 @@ class AWQMoEScheme(AWQMoESchemeBase):
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
-        extra_weight_attrs.update(
-            {
-                "is_transposed": True,
-                "quant_method": FusedMoeWeightScaleSupported.GROUP.value,
-            }
-        )
+        if self.quant_config.group_size == -1:
+            # Each output channel has a single scale and zero point across K.
+            num_groups_w13 = num_groups_w2 = 1
+            strategy = FusedMoeWeightScaleSupported.CHANNEL.value
+        else:
+            num_groups_w13 = hidden_size // self.quant_config.group_size
+            num_groups_w2 = (
+                intermediate_size_per_partition // self.quant_config.group_size
+            )
+            strategy = FusedMoeWeightScaleSupported.GROUP.value
+
+        extra_weight_attrs.update({"is_transposed": True, "quant_method": strategy})
 
         w13_qweight = torch.nn.Parameter(
             torch.empty(
@@ -76,9 +82,6 @@ class AWQMoEScheme(AWQMoESchemeBase):
         )
         layer.register_parameter("w2_qweight", w2_qweight)
         set_weight_attrs(w2_qweight, extra_weight_attrs)
-
-        num_groups_w13 = hidden_size // self.quant_config.group_size
-        num_groups_w2 = intermediate_size_per_partition // self.quant_config.group_size
 
         w13_scales = torch.nn.Parameter(
             torch.empty(
