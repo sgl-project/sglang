@@ -189,7 +189,9 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if self._staged_guard_event is not None:
             self._staged_guard_event.synchronize()
             self._staged_guard_event = None
-        self.free_pages, _ = torch.sort(self.get_all_free_pages())
+        self._wait_armed_backup_fences()
+        all_pages = self.get_all_free_pages()
+        self.free_pages = torch.sort(all_pages)[0] if self.need_sort else all_pages
         self.staged_pages = []
         self.num_staged_pages = 0
 
@@ -410,7 +412,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
-        if self.need_sort:
+        backup_in_flight = self._note_backup_reuse_on_free()
+        if self.need_sort or backup_in_flight:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)
             if self._reuse_guard_event is not None:
@@ -434,6 +437,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self._debug_check_no_duplicate_pages()
 
     def clear(self):
+        self._preserve_backup_events_on_clear()
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
         self.free_pages = torch.arange(
             1, self.num_pages + 1, dtype=torch.int64, device=self.device

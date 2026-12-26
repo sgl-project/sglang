@@ -94,6 +94,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         self.release_pages = None
         # None: free right away. A list: hold frees until free_group_end().
         self.free_group: list[torch.Tensor] | None = None
+        # In-flight D2H backup events recorded by HiCacheController.start_writing().
+        # Kept as (finish_event, write_fence_stream, forward_on_fence_stream).
+        self._active_backup_events: list[tuple[Any, Any, bool]] = []
+        self._armed_backup_events: list[tuple[Any, Any, bool]] = []
 
     @property
     def size_full(self):
@@ -372,10 +376,91 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         """Take ownership before a caller can mutate a deferred tensor view."""
         return free_index.clone()
 
+    def record_backup_event(
+        self,
+        event: Any,
+        write_fence_stream: Any = None,
+        forward_on_fence_stream: bool = False,
+    ) -> None:
+        """Track an in-flight D2H backup completion event so rows freed before
+        it completes are not overwritten by later allocations."""
+        active = getattr(self, "_active_backup_events", None)
+        if active is None:
+            active = []
+            self._active_backup_events = active
+        self._active_backup_events = [entry for entry in active if not entry[0].query()]
+        self._active_backup_events.append(
+            (event, write_fence_stream, forward_on_fence_stream)
+        )
+
+    def clear_backup_event(self, event: Any) -> None:
+        """Drop a backup event already fenced on the reuse streams by caller."""
+        if getattr(self, "_active_backup_events", None):
+            self._active_backup_events = [
+                entry for entry in self._active_backup_events if entry[0] is not event
+            ]
+        if getattr(self, "_armed_backup_events", None):
+            self._armed_backup_events = [
+                entry for entry in self._armed_backup_events if entry[0] is not event
+            ]
+
+    def _note_backup_reuse_on_free(self) -> bool:
+        """Arm any still-in-flight backup events when pages return to the
+        allocator; returns True while at least one backup is still in flight."""
+        active = getattr(self, "_active_backup_events", None)
+        if not active:
+            return False
+        armed = getattr(self, "_armed_backup_events", None)
+        if armed is None:
+            armed = []
+            self._armed_backup_events = armed
+        still_active = []
+        armed_ids = {id(ev) for ev, _, _ in armed}
+        for entry in active:
+            ev = entry[0]
+            if ev.query():
+                continue
+            still_active.append(entry)
+            if id(ev) not in armed_ids:
+                armed.append(entry)
+                armed_ids.add(id(ev))
+        self._active_backup_events = still_active
+        return bool(still_active)
+
+    def _wait_armed_backup_fences(self) -> None:
+        """Order streams that will write newly reused pages behind any armed
+        D2H backup events without blocking the host."""
+        armed = getattr(self, "_armed_backup_events", None)
+        if not armed:
+            return
+        self._armed_backup_events = []
+        current_stream = None
+        for ev, fence_stream, forward_on_fence_stream in armed:
+            if ev.query():
+                continue
+            if fence_stream is not None:
+                fence_stream.wait_event(ev)
+            if (fence_stream is None or not forward_on_fence_stream) and torch.device(
+                self.device
+            ).type != "cpu":
+                if current_stream is None:
+                    from sglang.srt.utils import get_device_module
+
+                    current_stream = get_device_module().current_stream()
+                if current_stream is not fence_stream:
+                    current_stream.wait_event(ev)
+
+    def _preserve_backup_events_on_clear(self) -> None:
+        """Order reuse before clear() exposes all rows as immediately allocatable."""
+        self._note_backup_reuse_on_free()
+        self._wait_armed_backup_fences()
+
     def merge_and_sort_free(self):
         if len(self.release_pages) > 0:
+            self._wait_armed_backup_fences()
             self.free_pages = torch.cat((self.free_pages, self.release_pages))
-            self.free_pages, _ = torch.sort(self.free_pages)
+            if self.need_sort:
+                self.free_pages, _ = torch.sort(self.free_pages)
             self.release_pages = torch.empty(
                 (0,), dtype=self.release_pages.dtype, device=self.device
             )

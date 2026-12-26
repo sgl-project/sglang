@@ -771,6 +771,28 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 alloc.num_pages = int(sz) // self.page_size
         self.clear()
 
+    def _backup_fence_allocators(self):
+        if getattr(self, "_swa_req_ring", False) or (
+            self.swa_attn_allocator is self.full_attn_allocator
+        ):
+            return (self.full_attn_allocator,)
+        return (self.full_attn_allocator, self.swa_attn_allocator)
+
+    def record_backup_event(
+        self,
+        event,
+        write_fence_stream=None,
+        forward_on_fence_stream: bool = False,
+    ) -> None:
+        for allocator in self._backup_fence_allocators():
+            allocator.record_backup_event(
+                event, write_fence_stream, forward_on_fence_stream
+            )
+
+    def clear_backup_event(self, event) -> None:
+        for allocator in self._backup_fence_allocators():
+            allocator.clear_backup_event(event)
+
     def clear(self):
         self.swa_attn_allocator.clear()
         self.full_attn_allocator.clear()

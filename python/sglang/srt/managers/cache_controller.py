@@ -1144,6 +1144,13 @@ class HiCacheController:
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
 
+        for ack in self.ack_write_queue:
+            if ack.finish_event is not None:
+                ack.finish_event.synchronize()
+        for ack in self.ack_load_queue:
+            if ack.finish_event is not None:
+                ack.finish_event.synchronize()
+
         self.write_queue.clear()
         self.load_queue.clear()
         self.ack_write_queue.clear()
@@ -1208,6 +1215,14 @@ class HiCacheController:
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
                 completion.finish_event, transfers, writes=False
+            )
+
+        allocator = getattr(self, "mem_pool_device_allocator", None)
+        if allocator is not None and hasattr(allocator, "record_backup_event"):
+            allocator.record_backup_event(
+                completion.finish_event,
+                getattr(self, "write_fence_stream", None),
+                getattr(self, "forward_on_fence_stream", False),
             )
 
         self.ack_write_queue.append(

@@ -623,6 +623,9 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        for ack in getattr(self, "_fenced_write_acks", ()):
+            if ack.finish_event is not None:
+                ack.finish_event.synchronize()
         # Parked slots go back now: a reap after the pool clear would free them twice.
         self._reap_parked_mamba_slots()
         self.tree_core.reset()
@@ -5423,6 +5426,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for ack in cc.ack_write_queue:
             for stream in streams:
                 stream.wait_event(ack.finish_event)
+            if hasattr(self.token_to_kv_pool_allocator, "clear_backup_event"):
+                self.token_to_kv_pool_allocator.clear_backup_event(ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(ack_id)

@@ -40,6 +40,7 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.clear()
 
     def clear(self):
+        self._preserve_backup_events_on_clear()
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
         self.free_pages = torch.arange(
             1, self.size + 1, dtype=torch.int64, device=self.device
@@ -52,7 +53,9 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return len(self.free_pages) + len(self.release_pages)
 
     def alloc(self, need_size: int):
-        if self.need_sort and need_size > len(self.free_pages):
+        if (self.need_sort or len(self.release_pages) > 0) and need_size > len(
+            self.free_pages
+        ):
             self.merge_and_sort_free()
 
         if need_size > len(self.free_pages):
@@ -67,7 +70,8 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         if self.free_group is None:
-            if self.need_sort:
+            backup_in_flight = self._note_backup_reuse_on_free()
+            if self.need_sort or backup_in_flight:
                 self.release_pages = torch.cat((self.release_pages, free_index))
             else:
                 self.free_pages = torch.cat((self.free_pages, free_index))

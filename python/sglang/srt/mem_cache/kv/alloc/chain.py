@@ -1677,6 +1677,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         then bind the windows to the owner's new virtual pages; None exactly when
         no reachable layout serves the demand. With ``window_tail_pages`` (naming
         every window), each window binds only the last that many new pages."""
+        self._wait_armed_backup_fences()
         owner = self.full_attn_allocator
         demands = {owner.sub_pool_name: num_owner_pages}
         for window in self._windows:
@@ -2365,6 +2366,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             if self.free_group is not None:
                 self.free_group.append(self._copy_for_free_group(free_index))
                 return
+            self._note_backup_reuse_on_free()
             # Order is not load-bearing: each band's v2p IS the mapping. Only a
             # window needs the tombstone filter; the owner's ids are all bound.
             v = free_index.detach().to(torch.int64)
@@ -2387,6 +2389,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         v = free_index.detach().to(torch.int64)
         live = v[window.ids.virtual_to_physical[v // self.page_size] > 0]
         if live.numel():
+            self._note_backup_reuse_on_free()
             window.free(live, _pages=live if self.page_size == 1 else None)
             window.clear_inverse_history()
 
@@ -2431,6 +2434,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         if len(self._windows) > 1:
             self.free(free_index)
         else:
+            self._note_backup_reuse_on_free()
             self.full_attn_allocator.free(free_index.detach().to(torch.int64))
             self.full_attn_allocator.clear_inverse_history()
 
@@ -2533,6 +2537,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         """Release fully bound segments and segments with no remaining windows."""
         pieces = (*both, *full_only)
         reps = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+        self._note_backup_reuse_on_free()
         if both:
             window_reps = both[0] if len(both) == 1 else torch.cat(tuple(both))
             for window in self._windows:
@@ -2543,6 +2548,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         self._clear_inverse_history()
 
     def clear(self) -> None:
+        self._preserve_backup_events_on_clear()
         if self.forward_steps is not None:
             # A retraction copy may still read pages the clear frees.
             self.forward_steps.wait_copies()
