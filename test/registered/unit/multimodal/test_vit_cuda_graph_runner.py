@@ -45,6 +45,35 @@ def test_non_dp_vit_graph_capture_uses_tp_communication_capture():
     assert entered == [True]
 
 
+def test_qwen25_graph_key_matches_frame_and_window_boundaries():
+    from sglang.srt.models.qwen2_5_vl import (
+        Qwen2_5_VisionRotaryEmbedding,
+        Qwen2_5_VisionTransformer,
+    )
+
+    class Tower(Qwen2_5_VisionTransformer):
+        device = torch.device("cpu")
+        dtype = torch.float32
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.patch_embed = torch.nn.Identity()
+            self.rotary_pos_emb = Qwen2_5_VisionRotaryEmbedding(4)
+            self.spatial_merge_size = self.patch_size = 2
+            self.spatial_merge_unit = 4
+            self.window_size = 8
+            self.enable_cg = True
+            self.cuda_graph_runner = SimpleNamespace(run=lambda **kwargs: kwargs)
+
+    x = torch.arange(40, dtype=torch.float32).view(-1, 1)
+    args = Tower()(x, torch.tensor([[1, 4, 6], [2, 2, 4]]))
+    full, window = args["attention_layout_key"]
+    assert full == tuple(args["cu_seqlens"].tolist()) == (0, 0, 24, 32, 40)
+    assert window == tuple(args["cu_window_seqlens"].tolist()) == (0, 16, 24, 32, 40)
+    blocks = args["x"].view(-1, 4)[args["output_indices"]]
+    assert torch.equal(blocks.view_as(x), x)
+
+
 def test_vit_graph_keeps_rotary_workspace_address_after_growth():
     runner = _runner(use_data_parallel=True)
     runner.vit.device = torch.device("cpu")

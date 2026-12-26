@@ -28,6 +28,10 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.activations import ACT2FN
 
+from sglang.media_input.vision_grid import (
+    merge_block_positions,
+    vision_interpolation_grid,
+)
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.vision import (
@@ -77,9 +81,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
-from sglang.srt.models.utils import (
-    merge_block_positions,
-)
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
     run_dp_sharded_vision_model_on_items,
@@ -825,67 +826,13 @@ class Qwen3VLMoeVisionModel(nn.Module):
         return num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
 
     def fast_pos_embed_interpolate_vectorized(self, grid_thw):
-        """Vectorized fast_pos_embed_interpolate_from_list (no per-image loop).
-
-        Same result as the loop version; the cost no longer scales with the number
-        of images.
-        """
         num_grid_per_side = self.num_grid_per_side
-        m = self.spatial_merge_size
         dtype = self.dtype
         device = self.device
 
-        grid_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
-        ts = [int(g[0]) for g in grid_list]
-        hs = [int(g[1]) for g in grid_list]
-        ws = [int(g[2]) for g in grid_list]
-        num_images = len(grid_list)
-
-        hw_list = [h * w for h, w in zip(hs, ws)]  # base tokens / frame / image
-        thw_list = [t * s for t, s in zip(ts, hw_list)]  # output tokens / image
-        total_hw = sum(hw_list)
-        total_out = sum(thw_list)
-
-        def _exclusive_prefix(sizes):
-            out, acc = [], 0
-            for s in sizes:
-                out.append(acc)
-                acc += s
-            return torch.tensor(out, device=device, dtype=torch.long)
-
-        hw_off = _exclusive_prefix(hw_list)  # image offset in the base layout
-        thw_off = _exclusive_prefix(thw_list)  # image offset in the output layout
-        image_arange = torch.arange(num_images, device=device)
-
-        # --- 1. per base-token image id + local (row, col) (single frame) ---
-        base_image_id = torch.repeat_interleave(
-            image_arange, torch.tensor(hw_list, device=device)
+        h_idxs, w_idxs, frame_indices = vision_interpolation_grid(
+            grid_thw, self.spatial_merge_size, num_grid_per_side, device
         )
-        base_local = torch.arange(total_hw, device=device) - hw_off[base_image_id]
-        w_of = torch.tensor(ws, device=device)[base_image_id]
-        row = base_local // w_of
-        col = base_local % w_of
-
-        # per-size linspace LUT (one entry per unique h/w), so images of the same
-        # size share coords without the per-image loop
-        uniq_h, inv_h = torch.unique(
-            torch.tensor(hs, device=device), return_inverse=True
-        )
-        uniq_w, inv_w = torch.unique(
-            torch.tensor(ws, device=device), return_inverse=True
-        )
-        h_luts = [
-            torch.linspace(0, num_grid_per_side - 1, int(h), device=device)
-            for h in uniq_h.tolist()
-        ]
-        w_luts = [
-            torch.linspace(0, num_grid_per_side - 1, int(w), device=device)
-            for w in uniq_w.tolist()
-        ]
-        h_lut_off = _exclusive_prefix([len(x) for x in h_luts])
-        w_lut_off = _exclusive_prefix([len(x) for x in w_luts])
-        h_idxs = torch.cat(h_luts)[h_lut_off[inv_h[base_image_id]] + row]
-        w_idxs = torch.cat(w_luts)[w_lut_off[inv_w[base_image_id]] + col]
 
         h_floor = h_idxs.to(torch.long)
         w_floor = w_idxs.to(torch.long)
@@ -913,30 +860,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
         weights = torch.stack([w00, w01, w10, w11], dim=0).to(dtype=dtype)
         embeds = self.pos_embed(indices) * weights[:, :, None]
         base_embeds = embeds.sum(dim=0)  # [total_hw, C]
-
-        # --- 2. temporal repeat (gather) ---
-        out_image_id = torch.repeat_interleave(
-            image_arange, torch.tensor(thw_list, device=device)
-        )
-        pos_in_image = torch.arange(total_out, device=device) - thw_off[out_image_id]
-        hw_of_out = torch.tensor(hw_list, device=device)[out_image_id]
-        frame_idx = pos_in_image // hw_of_out
-        local_idx = pos_in_image % hw_of_out
-        patch = base_embeds[hw_off[out_image_id] + local_idx]  # [total_out, C]
-
-        # --- 3. spatial-merge reorder (scatter) ---
-        all_w = torch.tensor(ws, device=device)[out_image_id]
-        rows = local_idx // all_w
-        cols = local_idx % all_w
-        out_within = (
-            frame_idx * hw_of_out
-            + ((rows // m) * (all_w // m) + (cols // m)) * m * m
-            + (rows % m) * m
-            + (cols % m)
-        )
-        merged = torch.empty_like(patch)
-        merged[out_within + thw_off[out_image_id]] = patch
-        return merged
+        return base_embeds if frame_indices is None else base_embeds[frame_indices]
 
     def bucket_flashinfer_max_seqlen(self, real_max_seqlen: int) -> int:
         if real_max_seqlen <= 0:

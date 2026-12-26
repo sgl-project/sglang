@@ -8,6 +8,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from sglang.media_input.vision_grid import (
+    compute_cu_seqlens_from_grid_numpy,
+    vision_position_ids,
+    vision_window_index,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
     PackedSequenceMetadata,
     qwen_vl_vision_attention,
@@ -21,11 +26,6 @@ from sglang.srt.models.qwen2_5_vl import (
 )
 from sglang.srt.models.qwen2_5_vl import (
     Qwen2_5_VLMLP,
-)
-from sglang.srt.models.utils import (
-    compute_cu_seqlens_from_grid_numpy,
-    vision_position_ids,
-    vision_window_index,
 )
 
 
