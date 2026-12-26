@@ -236,6 +236,8 @@ class DFlashAttention(nn.Module):
         rms_norm_eps = float(getattr(config, "rms_norm_eps", 1e-6))
 
         self.qkv_proj = self._build_qkv_proj(attention_bias, quant_config, prefix)
+        if not attention_bias and isinstance(self.qkv_proj, QKVParallelLinear):
+            self.qkv_proj.context_kv_width = 2 * self.kv_size
         self.o_proj = RowParallelLinear(
             self.total_num_heads * head_dim,
             hidden_size,
@@ -556,9 +558,15 @@ class DFlashAttention(nn.Module):
         This is used by DFlash to materialize ctx tokens into the draft KV cache:
         we only need K/V for the cached tokens; Q is never consumed.
         """
-        # Fast path for unquantized weights: slice the fused QKV weight and run one GEMM.
-        can_slice_qkv_weight, _ = can_dflash_slice_qkv_weight(self.qkv_proj)
-        if can_slice_qkv_weight:
+        if (
+            isinstance(self.qkv_proj, QKVParallelLinear)
+            and self.qkv_proj.context_kv_proj is not None
+        ):
+            kv = self.qkv_proj.quant_method.apply(
+                self.qkv_proj.context_kv_proj, hidden_states
+            )
+            k, v = kv.split(self.kv_size, dim=-1)
+        elif can_dflash_slice_qkv_weight(self.qkv_proj)[0]:
             kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
             weight = self.qkv_proj.weight[kv_slice]
             bias = (

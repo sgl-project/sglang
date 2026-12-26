@@ -1178,6 +1178,8 @@ class QKVParallelLinear(ColumnParallelLinear):
             use_presharded_weights=self.use_presharded_weights,
             skip_block_quant_check=skip_block_quant_check,
         )
+        self.context_kv_width: int = 0
+        self.context_kv_proj: Optional[torch.nn.Module] = None
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):
         shard_offset_mapping = {
