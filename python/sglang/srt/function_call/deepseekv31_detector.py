@@ -46,10 +46,6 @@ class DeepSeekV31Detector(BaseFormatDetector):
         super().__init__()
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
-        self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
-        self.func_detail_regex = (
-            r"<｜tool▁call▁begin｜>(.*)<｜tool▁sep｜>(.*)<｜tool▁call▁end｜>"
-        )
         self._last_arguments = ""
         self.current_tool_id = -1
 
@@ -69,23 +65,65 @@ class DeepSeekV31Detector(BaseFormatDetector):
         normal_text = text[:idx].strip() if idx != -1 else text
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=normal_text, calls=[])
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
         calls = []
         try:
-            for match_result in match_result_list:
-                # Get function name
-                func_detail = re.search(self.func_detail_regex, match_result, re.DOTALL)
-                func_name = func_detail.group(1)
-                func_args = func_detail.group(2)
-                func_args = json.loads(func_args)
-                # construct match_result for parse_base_json
+            # A string argument may quote the end marker, so the JSON decoder,
+            # not the first end-marker match, decides where the arguments end.
+            decoder = json.JSONDecoder()
+            call_begin, sep_token = "<｜tool▁call▁begin｜>", "<｜tool▁sep｜>"
+            pos = text.find(call_begin)
+            while pos != -1:
+                sep = text.find(sep_token, pos + len(call_begin))
+                if sep == -1:
+                    break
+                func_name = text[pos + len(call_begin) : sep].strip()
+                args_start = sep + len(sep_token)
+                while args_start < len(text) and text[args_start].isspace():
+                    args_start += 1
+                try:
+                    func_args, args_end = decoder.raw_decode(text, args_start)
+                except json.JSONDecodeError:
+                    # Generation can stop mid-arguments of a later call; keep
+                    # the calls already parsed instead of dropping everything.
+                    if calls:
+                        break
+                    raise
                 match_result = {"name": func_name, "parameters": func_args}
                 calls.extend(self.parse_base_json(match_result, tools))
+                pos = text.find(call_begin, args_end)
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
+
+    @staticmethod
+    def _split_args_at_call_end(args_text: str) -> tuple[str, int]:
+        """Split at the first end marker that sits outside a JSON string.
+
+        Returns (arguments, index just past the marker), or (arguments, -1)
+        when no complete marker is outside a string; a trailing partial
+        marker is held back so it never leaks into streamed arguments.
+        """
+        end_token = "<｜tool▁call▁end｜>"
+        in_string = escaped = False
+        for i, char in enumerate(args_text):
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif args_text.startswith(end_token, i):
+                return args_text[:i], i + len(end_token)
+        if not in_string:
+            for k in range(min(len(end_token) - 1, len(args_text)), 0, -1):
+                if args_text.endswith(end_token[:k]):
+                    return args_text[:-k], -1
+        return args_text, -1
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
@@ -112,14 +150,18 @@ class DeepSeekV31Detector(BaseFormatDetector):
         try:
             # Non-greedy, so a buffer holding several calls matches the first one.
             partial_match = re.search(
-                pattern=r"<｜tool▁call▁begin｜>(.*?)<｜tool▁sep｜>(.*?)(<｜tool▁call▁end｜>|$)",
+                pattern=r"<｜tool▁call▁begin｜>(.*?)<｜tool▁sep｜>",
                 string=current_text,
                 flags=re.DOTALL,
             )
             if partial_match:
                 func_name = partial_match.group(1).strip()
-                func_args_raw = partial_match.group(2).strip()
-                is_tool_end = partial_match.group(3)
+                args_text = current_text[partial_match.end() :]
+                # An argument may quote the end marker; only a marker outside
+                # a JSON string ends the call.
+                safe_args, call_end = self._split_args_at_call_end(args_text)
+                func_args_raw = safe_args.strip()
+                is_tool_end = call_end != -1
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -180,7 +222,11 @@ class DeepSeekV31Detector(BaseFormatDetector):
                         # Find the end of the current tool call and remove only that part from buffer
                         if is_tool_end:
                             # Remove the completed tool call from buffer, keep any remaining content
-                            self._buffer = current_text[partial_match.end(3) :]
+                            self._buffer = args_text[call_end:]
+                        elif len(safe_args) != len(args_text):
+                            # A partial end marker is still streaming in; wait for
+                            # it so its remainder doesn't leak into normal text.
+                            return StreamingParseResult(normal_text="", calls=calls)
                         else:
                             self._buffer = ""
 

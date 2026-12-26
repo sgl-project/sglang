@@ -1565,6 +1565,77 @@ class TestDeepSeekV3Detector(unittest.TestCase):
         )
 
 
+class TestDeepSeekV31EndMarkerInArguments(CustomTestCase):
+    """A string argument quoting <｜tool▁call▁end｜> must not end the call:
+    one-shot parsing keeps the call, and streaming sends each call's arguments
+    once and intact, without truncation or per-chunk resends."""
+
+    def setUp(self):
+        self.tools = _city_tools()
+        self.expected = [
+            ("get_weather", {"city": "see <｜tool▁call▁end｜> here"}),
+            ("get_tourist_attractions", {"city": "Tokyo"}),
+        ]
+        # Structural markers arrive whole (single special tokens); argument
+        # text arrives per character, as ordinary tokens would.
+        self.chunks = ["<｜tool▁calls▁begin｜>"]
+        for name, args in self.expected:
+            self.chunks += [f"<｜tool▁call▁begin｜>{name}<｜tool▁sep｜>"]
+            self.chunks += list(json.dumps(args, ensure_ascii=False))
+            self.chunks += ["<｜tool▁call▁end｜>"]
+        self.chunks += ["<｜tool▁calls▁end｜>"]
+
+    def test_one_shot_keeps_calls_quoting_the_end_marker(self):
+        result = DeepSeekV31Detector().detect_and_parse(
+            "".join(self.chunks), self.tools
+        )
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in result.calls], self.expected
+        )
+
+    def test_one_shot_keeps_completed_call_when_a_later_call_is_truncated(self):
+        # Generation can stop mid-arguments of a later call; the completed
+        # first call must survive instead of the whole text becoming content.
+        marker = "<｜tool▁call▁end｜>"
+        name, args = self.expected[0]
+        raw = json.dumps(args, ensure_ascii=False)
+        before, _ = raw.split(marker)
+        header = f"<｜tool▁call▁begin｜>{name}<｜tool▁sep｜>"
+        text = (
+            "<｜tool▁calls▁begin｜>"
+            + header
+            + raw
+            + marker
+            + header
+            + before
+            + marker
+        )
+        result = DeepSeekV31Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in result.calls],
+            [self.expected[0]],
+        )
+
+    def test_streaming_sends_arguments_once_and_intact(self):
+        detector = DeepSeekV31Detector()
+        names, streamed = [], {}
+        for chunk in self.chunks:
+            for call in detector.parse_streaming_increment(chunk, self.tools).calls:
+                if call.name:
+                    names.append(call.name)
+                streamed[call.tool_index] = streamed.get(call.tool_index, "") + (
+                    call.parameters or ""
+                )
+        self.assertEqual(names, [name for name, _ in self.expected])
+        self.assertEqual(
+            [json.loads(streamed[i]) for i in sorted(streamed)],
+            [args for _, args in self.expected],
+        )
+        self.assertEqual(streamed[0].count('{"city"'), 1)
+
+
 def _check_structural_tags(case, named_tool, *, check_dsml=False):
     def check(thinking_mode, **kwargs):
         tag = case.detector.get_structural_tag(
