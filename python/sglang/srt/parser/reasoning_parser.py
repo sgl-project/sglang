@@ -281,9 +281,17 @@ class BaseReasoningFormatDetector:
         ):
             return StreamingParseResult()
 
-        # Strip `<think>` token if present
-        if not self.stripped_think_start and think_start_text in current_text:
-            current_text = current_text.replace(think_start_text, "", 1)
+        # Strip a leading `<think>` token; a marker further into the text is
+        # literal reasoning content, as detect_and_parse keeps it. Once
+        # reasoning payload has been emitted, a chunk-initial marker is
+        # literal too: the real opener only opens the stream.
+        if (
+            not self.stripped_think_start
+            and current_text.startswith(think_start_text)
+            and not self._streamed_reasoning_tail
+            and not self._accumulated_reasoning
+        ):
+            current_text = current_text[len(think_start_text) :]
             # Write back, or stream_reasoning=False carries the token into finish().
             self._buffer = current_text
             self.stripped_think_start = True

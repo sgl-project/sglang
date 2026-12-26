@@ -1238,9 +1238,25 @@ class TestStreamingChunkSizeInvariance(CustomTestCase):
             ("thinking", f"{tool_call}</think>answer"),
         )
 
+    def test_literal_think_marker_in_forced_reasoning_is_kept(self):
+        """A forced-reasoning model discussing the tag keeps every character:
+        streaming must not delete a literal `<think>` that detect_and_parse keeps."""
+        self._assert_invariant(
+            DeepSeekR1Detector,
+            "The user asked about <think> tags.",
+            ("The user asked about <think> tags.", ""),
+        )
+        self._assert_invariant(
+            lambda: DeepSeekR1Detector(stream_reasoning=False),
+            "The user asked about <think> tags.",
+            ("The user asked about <think> tags.", ""),
+        )
+
     def test_text_before_think_token_is_chunk_dependent(self):
         """Accepted divergence, inherited from main: text before `<think>` lands
-        in reasoning or content depending on where the chunk boundary falls."""
+        in reasoning or content depending on where the chunk boundary falls.
+        Whole-chunk streaming keeps the text verbatim as content; only the
+        token-by-token path still treats the mid-text marker as an opener."""
         text = "lead<think>r</think>tail"
         variants = {
             self._feed(Qwen3Detector(), text, chunk_size)
@@ -1249,9 +1265,9 @@ class TestStreamingChunkSizeInvariance(CustomTestCase):
 
         self.assertEqual(
             variants,
-            {("r", "leadtail"), ("", text), ("leadr", "tail")},
+            {("r", "leadtail"), ("", text)},
         )
-        # And the non-streaming path produces yet a fourth split.
+        # And the non-streaming path produces yet another split.
         one_shot = Qwen3Detector().detect_and_parse(text)
         self.assertEqual(
             (one_shot.reasoning_text, one_shot.normal_text), ("lead<think>r", "tail")
