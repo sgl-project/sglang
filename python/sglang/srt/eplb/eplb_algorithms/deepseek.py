@@ -123,13 +123,39 @@ def replicate_experts(
     phy2log = torch.arange(num_phy, dtype=torch.int64, device=device).repeat(n, 1)
     rank = torch.zeros(n, num_phy, dtype=torch.int64, device=device)
     logcnt = torch.ones(n, num_log, dtype=torch.int64, device=device)
-    arangen = torch.arange(n, dtype=torch.int64, device=device)
-    for i in range(num_log, num_phy):
-        redundant_indices = (weight / logcnt).max(dim=-1).indices
-        phy2log[:, i] = redundant_indices
-        rank[:, i] = logcnt[arangen, redundant_indices]
-        logcnt[arangen, redundant_indices] += 1
+    if not num_redundant:
+        return phy2log, rank, logcnt
+
+    if device.type == "cpu" and weight.dtype == torch.float32:
+        _assign_replicas(
+            weight.detach().numpy(), phy2log.numpy(), rank.numpy(), logcnt.numpy()
+        )
+    else:
+        layers = torch.arange(n, dtype=torch.int64, device=device)
+        for i in range(num_log, num_phy):
+            expert = (weight / logcnt).max(dim=1).indices
+            phy2log[:, i] = expert
+            rank[:, i] = logcnt[layers, expert]
+            logcnt[layers, expert] += 1
     return phy2log, rank, logcnt
+
+
+def _assign_replicas(
+    weight: np.ndarray, phy2log: np.ndarray, rank: np.ndarray, logcnt: np.ndarray
+) -> None:
+    """Update only the winning expert's load in each layer of the CPU solver."""
+    layers = np.arange(len(weight))
+    loads = weight.copy()
+    for slot in range(weight.shape[1], phy2log.shape[1]):
+        # As in torch.max, ties go to the first logical expert.
+        expert = loads.argmax(axis=1)
+        phy2log[:, slot] = expert
+        count = logcnt[layers, expert]
+        rank[:, slot] = count
+        count += 1
+        logcnt[layers, expert] = count
+        # Recompute from the original total to avoid accumulating rounding error.
+        loads[layers, expert] = weight[layers, expert] / count.astype(weight.dtype)
 
 
 def rebalance_experts_hierarchical(
