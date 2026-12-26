@@ -21,6 +21,25 @@ export const config = {
       ],
     },
     {
+      id: "version",
+      title: "Design checkpoint",
+      scope: "base",
+      default: "0.1",
+      showWhen: (s) => s.mode !== "layer",
+      description:
+        "Applies to Design generation and editing. Decomposition always uses Design-Layer 0.2.",
+      options: [
+        { id: "0.1", label: "Design 0.1" },
+        {
+          id: "0.2",
+          label: "Design 0.2",
+          soft: true,
+          softReason:
+            "Design 0.2 is validated on H20; the documented H200 recipe is unverified for it.",
+        },
+      ],
+    },
+    {
       id: "placement",
       title: "Placement",
       scope: "serve",
@@ -151,17 +170,20 @@ export const config = {
           : resource.autoTopology(s);
       const errors = resource.validateTopology(s, topology);
       const world = Number(s.nodes) * Number(s.gpus_per_node);
+      const designVersion = s.version === "0.2" ? "0.2" : "0.1";
+      const verifiedCheckpoint = s.mode === "layer" || designVersion === "0.1";
       const verifiedServe =
-        (s.hw === "h200" &&
+        verifiedCheckpoint &&
+        ((s.hw === "h200" &&
           world === 1 &&
           s.placement === "resident" &&
           s.attention === "platform") ||
-        (s.hw === "arc_b" &&
-          world === 2 &&
-          topology.tp_size === 2 &&
-          s.mode === "text" &&
-          s.placement === "resident" &&
-          s.attention === "platform");
+          (s.hw === "arc_b" &&
+            world === 2 &&
+            topology.tp_size === 2 &&
+            s.mode === "text" &&
+            s.placement === "resident" &&
+            s.attention === "platform"));
       const verifiedRequest =
         verifiedServe &&
         (s.hw === "arc_b"
@@ -170,7 +192,7 @@ export const config = {
       const model =
         s.mode === "layer"
           ? "inclusionAI/Ming-Image-0.2-Design-Layer"
-          : "inclusionAI/Ming-Image-0.1-Design";
+          : `inclusionAI/Ming-Image-${designVersion}-Design`;
       const flags = [`--model-path ${model}`];
       if (world > 1)
         flags.push(

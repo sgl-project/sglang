@@ -16,7 +16,7 @@ import { config } from '/src/snippets/configs/inclusionAI/ming-image.jsx';
 
 Use a nightly Docker image containing this integration, or install from source, following the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation). Run the commands below inside that environment.
 
-Choose **Design** for generation or editing and **Design-Layer** (0.2 or 0.1)
+Choose **Design** (0.2 or 0.1) for generation or editing and **Design-Layer** (0.2 or 0.1)
 for decomposition. The checkpoints require separate servers. Start with one H200 on Linux/CUDA;
 the picker marks unverified hardware and feature combinations explicitly.
 
@@ -30,9 +30,12 @@ internal composite frame is omitted from the response. Save all entries in
 
 ## 2. Model capabilities
 
-[Ming-Image Design](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design)
-generates images from text and edits a single reference image. It targets design
-assets, layouts, and transparent RGBA output. Use the prompt prefix
+[Ming-Image Design 0.2](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design)
+and [Design 0.1](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design)
+generate images from text and edit a single reference image. They target design
+assets, layouts, and transparent RGBA output. Version 0.2 keeps the 0.1
+architecture, checkpoint layout, and sampling defaults, and improves complex
+composition, lighting, and text rendering. Use the prompt prefix
 `RGBA, 4-channel, transparent background` to request transparency; RGBA output
 alone does not guarantee a transparent background.
 
@@ -62,7 +65,13 @@ The original checkpoint directory layout is accepted without conversion.
 
 ## 3. Offline generation
 
-```bash Design
+```bash Design 0.2
+sglang generate --model-path inclusionAI/Ming-Image-0.2-Design \
+  --prompt "A minimalist exhibition poster with a red geometric sculpture" \
+  --height 1024 --width 1024 --save-output
+```
+
+```bash Design 0.1
 sglang generate --model-path inclusionAI/Ming-Image-0.1-Design \
   --prompt "A minimalist exhibition poster with a red geometric sculpture" \
   --height 1024 --width 1024 --save-output
@@ -86,8 +95,8 @@ returned PNGs. Multiple reference images are not supported.
 
 Ming checkpoints have no `model_index.json`, so a local checkpoint is recognized
 by its directory name. Keep the repo name in the path (for example
-`Ming-Image-0.2-Design-Layer`), or point a symlink with that name at a renamed
-directory:
+`Ming-Image-0.2-Design` or `Ming-Image-0.2-Design-Layer`), or point a symlink
+with that name at a renamed directory:
 
 ```bash
 ln -s /models/layer-v2 /models/Ming-Image-0.2-Design-Layer
@@ -137,6 +146,9 @@ The validated runtime scope is:
 - One B300: Design text-to-image at 1024 by 1024, 12 steps, BF16 lossless,
   including eager norm fusion, existing BCG replay with changed seeds, and
   fallback for uncaptured prompt shapes.
+- One H20: Design 0.2 generation and editing at 512 through HTTP, including
+  repeated requests with fixed inputs, and 1024 by 1024 generation compared
+  against the official `infer.py` with the same prompt, seed, and steps.
 
 These are functional checks, not quality-equivalence claims for lossy
 optimizations. Other GPU families and quantized checkpoints remain unverified.
