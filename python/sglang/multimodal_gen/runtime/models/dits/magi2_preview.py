@@ -51,6 +51,13 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     Magi2MultiHeadMoE,
     resolve_pipeline_groups,
 )
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_attn_head_gate,
+    fused_mhc_mix_input,
+    fused_mhc_norm_project,
+    fused_mhc_post_sinkhorn_4x4,
+    fused_qkv_qk_norm_partial_rope,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 MAGI2_PREVIEW_FORWARD_KWARGS = frozenset(
@@ -212,11 +219,23 @@ class Magi2PreviewBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        flat = streams.reshape(streams.shape[0], -1)
-        # fp32 out: project() upcasts anyway, so bf16 here would round twice.
-        normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
+        proj = fused_mhc_norm_project(
+            streams,
+            self.mhc_norm.weight,
+            self.mhc_attn.phi_fused,
+            modality_ids,
+            num_modality=self.mhc_norm.num_modality,
+            num_stream=self.num_stream,
+            eps=self.mhc_norm.eps,
+        )
+        if proj is not None:
+            h_pre, h_post, h_res = proj
+        else:
+            flat = streams.reshape(streams.shape[0], -1)
+            # fp32 out: project() upcasts anyway, so bf16 here would round twice.
+            normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
+            h_pre, h_post, h_res = self.mhc_attn.project(normed)
 
-        h_pre, h_post, h_res = self.mhc_attn.project(normed)
         attn_out = self.attention(
             self.mhc_attn.mix_input(streams, h_pre),
             rope=rope,
@@ -226,9 +245,21 @@ class Magi2PreviewBlock(nn.Module):
         )
         streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
 
-        flat = streams.reshape(streams.shape[0], -1)
-        normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
-        h_pre, h_post, h_res = self.mhc_mlp.project(normed)
+        proj = fused_mhc_norm_project(
+            streams,
+            self.mhc_norm.weight,
+            self.mhc_mlp.phi_fused,
+            modality_ids,
+            num_modality=self.mhc_norm.num_modality,
+            num_stream=self.num_stream,
+            eps=self.mhc_norm.eps,
+        )
+        if proj is not None:
+            h_pre, h_post, h_res = proj
+        else:
+            flat = streams.reshape(streams.shape[0], -1)
+            normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
+            h_pre, h_post, h_res = self.mhc_mlp.project(normed)
         mlp_out = self.mlp(
             self.mhc_mlp.mix_input(streams, h_pre), modality_ids=modality_ids
         )
@@ -350,22 +381,39 @@ class Magi2PreviewAttention(nn.Module):
         gate = self.linear_g(normed, modality_ids)
 
         tokens = qkv.shape[0]
-        qkv = qkv.view(tokens, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+        fused_qk = fused_qkv_qk_norm_partial_rope(
+            qkv,
+            rope,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            modality_ids if self.q_norm.num_modality > 1 else None,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_heads,
+            head_dim=self.head_dim,
+            num_modality=self.q_norm.num_modality,
+            q_eps=self.q_norm.eps,
+            k_eps=self.k_norm.eps,
+        )
+        qkv_v = qkv.view(tokens, 3, self.num_heads, self.head_dim)
+        v = qkv_v[:, 2]
+        if fused_qk is not None:
+            q, k = fused_qk
+        else:
+            q, k = qkv_v[:, 0], qkv_v[:, 1]
+            # fp32 through the rope; the reference converts only at the attention boundary.
+            q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
+            k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
 
-        # fp32 through the rope; the reference converts only at the attention boundary.
-        q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
-        k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
+            sin, cos = rope.tensor_split(2, -1)
+            q = apply_partial_rope(q, cos, sin)
+            k = apply_partial_rope(k, cos, sin)
 
-        sin, cos = rope.tensor_split(2, -1)
-        q = apply_partial_rope(q, cos, sin)
-        k = apply_partial_rope(k, cos, sin)
-
-        # FlashAttention requires q, k and v to share a dtype.
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+            # FlashAttention requires q, k and v to share a dtype.
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
         out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
-        out = out * torch.sigmoid(gate).unsqueeze(-1)
+        gated = fused_attn_head_gate(out, gate)
+        out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
 
@@ -515,6 +563,11 @@ class Magi2MHC(nn.Module):
         return h_pre, h_post, h_res.view(-1, n, n)
 
     def mix_input(self, streams: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
+        fused = fused_mhc_mix_input(
+            streams, h_pre, self.alpha_pre, self.bias_pre, self.matmul_scale
+        )
+        if fused is not None:
+            return fused
         gate = torch.sigmoid(self.alpha_pre * self.matmul_scale * h_pre + self.bias_pre)
         # Left in torch: inductor fuses this into its consumer, where a custom op
         # is opaque and cannot be fused (measured 5s/clip slower as a kernel).
@@ -527,16 +580,30 @@ class Magi2MHC(nn.Module):
         h_post: torch.Tensor,
         h_res: torch.Tensor,
     ) -> torch.Tensor:
-        # Scaled by 2 so the gate spans (0, 2) and can amplify, not just damp.
-        post = 2.0 * torch.sigmoid(
-            self.alpha_post * self.matmul_scale * h_post + self.bias_post
-        )
-        # Left in torch: a fused kernel measured 0.2% end to end, inside the noise.
-        res = sinkhorn_knopp(
-            self.alpha_res * self.matmul_scale * h_res.float() + self.bias_res,
+        fused = fused_mhc_post_sinkhorn_4x4(
+            h_post,
+            h_res,
+            self.alpha_post,
+            self.bias_post,
+            self.alpha_res,
+            self.bias_res,
+            scale=self.matmul_scale,
             num_iters=self.sinkhorn_iters,
             eps=self.eps,
         )
+        if fused is not None:
+            post, res = fused
+        else:
+            # Scaled by 2 so the gate spans (0, 2) and can amplify, not just damp.
+            post = 2.0 * torch.sigmoid(
+                self.alpha_post * self.matmul_scale * h_post + self.bias_post
+            )
+            # Left in torch when compiling: inductor fuses this graph directly.
+            res = sinkhorn_knopp(
+                self.alpha_res * self.matmul_scale * h_res.float() + self.bias_res,
+                num_iters=self.sinkhorn_iters,
+                eps=self.eps,
+            )
         if streams.is_cuda:
             return mhc_mix_output(streams, block_out, post, res)
 
