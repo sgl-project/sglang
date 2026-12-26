@@ -1,4 +1,5 @@
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -86,22 +87,49 @@ def test_engram_gather_peer_decodes_packed_mxfp4() -> None:
         _assert_bits_equal(out, expected)
 
 
-@pytest.mark.parametrize("rows_per_program", [2, 8, 16])
+@pytest.mark.parametrize(
+    "capability,dim,mxfp4,expected",
+    [
+        ((10, 0), 128, False, (1, 2)),
+        ((10, 0), 256, False, (1, 2)),
+        ((10, 0), 512, False, (1, 4)),
+        ((10, 0), 256, True, (1, 4)),
+        ((10, 3), 256, False, (16, 4)),
+        ((10, 7), 256, True, (16, 4)),
+        ((9, 0), 256, False, (1, 4)),
+        (None, 256, False, (1, 4)),
+    ],
+)
+def test_gather_config(monkeypatch, capability, dim, mxfp4, expected):
+    cuda = SimpleNamespace(capability=capability) if capability else None
+    monkeypatch.setattr(
+        engram_gather_module, "current_arch", lambda: SimpleNamespace(cuda=cuda)
+    )
+    assert engram_gather_module._gather_config(dim, mxfp4) == expected
+
+
+@pytest.mark.parametrize(
+    "rows_per_program,num_warps", [(1, 2), (2, 4), (8, 4), (16, 4)]
+)
 @pytest.mark.parametrize("mxfp4", [False, True])
 @pytest.mark.parametrize("sort_ids", [False, True])
 def test_engram_gather_rows_per_program_bit_exact(
-    monkeypatch: pytest.MonkeyPatch, rows_per_program: int, mxfp4: bool, sort_ids: bool
+    monkeypatch: pytest.MonkeyPatch,
+    rows_per_program: int,
+    num_warps: int,
+    mxfp4: bool,
+    sort_ids: bool,
 ) -> None:
-    """Several rows per program give the one-row kernel's bits, ids outside the
+    """Different launch configurations give the one-row kernel's bits, ids outside the
     shard and a ragged last program included."""
     packed, exps = _packed_table(rows=1024)
     table = packed if mxfp4 else unpack_mxfp4_rows(packed)
     row_lo, row_hi = 3000, 3000 + table.shape[0]
     gen = torch.Generator(device="cuda").manual_seed(1)
 
-    def gather(rows: int, ids: torch.Tensor) -> torch.Tensor:
+    def gather(rows: int, ids: torch.Tensor, warps: int = 4) -> torch.Tensor:
         monkeypatch.setattr(
-            engram_gather_module, "_gather_rows_per_program", lambda: rows
+            engram_gather_module, "_gather_config", lambda *_: (rows, warps)
         )
         out = torch.full(
             (ids.numel(), _DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
@@ -125,7 +153,7 @@ def test_engram_gather_rows_per_program_bit_exact(
         ids = torch.randint(
             0, 4 * table.shape[0], (n,), device="cuda", generator=gen
         ) + (row_lo - table.shape[0])
-        _assert_bits_equal(gather(rows_per_program, ids), gather(1, ids))
+        _assert_bits_equal(gather(rows_per_program, ids, num_warps), gather(1, ids))
 
 
 if __name__ == "__main__":
