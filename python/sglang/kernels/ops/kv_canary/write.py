@@ -251,8 +251,11 @@ def launch_canary_write_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_write_module()
-    module.canary_write_step_cuda(
+    if canary_buf.device.type == "xpu":
+        from sgl_kernel import kv_canary_write as launch
+    else:
+        launch = _jit_canary_write_module().canary_write_step_cuda
+    launch(
         canary_buf,
         plan.write_offsets,
         plan.write_seed_slot_indices,
