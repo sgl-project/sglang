@@ -2393,6 +2393,59 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
 
+class TestRocmDefaultAttnBackendWindows(CustomTestCase):
+    """The ROCm default MHA backend can decode the model's sliding-window layers."""
+
+    MIXED = ["sliding_attention", "full_attention"]
+
+    def _default(self, architecture, layer_types, is_generation=True):
+        model_config = SimpleNamespace(
+            is_generation=is_generation,
+            hf_config=SimpleNamespace(architectures=[architecture]),
+            hf_text_config=SimpleNamespace(
+                sliding_window=4096,
+                num_hidden_layers=len(layer_types),
+                layer_types=layer_types,
+            ),
+        )
+        server_args = SimpleNamespace(
+            speculative_algorithm=None, speculative_eagle_topk=None
+        )
+        with override_platform(
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=False,
+            is_hip=True,
+        ):
+            return base_module.get_default_attn_backend(
+                server_args, use_mla_backend=False, model_config=model_config
+            )
+
+    def test_windows_from_layer_types_default_to_triton(self):
+        for architecture in (
+            "Gemma2ForCausalLM",
+            "Gemma3ForConditionalGeneration",
+            "Cohere2ForCausalLM",
+            "AfmoeForCausalLM",
+        ):
+            with self.subTest(architecture=architecture):
+                self.assertEqual(self._default(architecture, self.MIXED), "triton")
+
+    def test_other_models_keep_aiter(self):
+        cases = {
+            "no windowed layer": ("LlamaForCausalLM", ["full_attention"] * 2),
+            "window KV pool": ("GptOssForCausalLM", self.MIXED),
+            "embedding model": ("Gemma3TextModel", self.MIXED, False),
+        }
+        for label, args in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self._default(*args), "aiter")
+
+    def test_unified_attention_keeps_aiter(self):
+        with envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(True):
+            self.assertEqual(self._default("Gemma2ForCausalLM", self.MIXED), "aiter")
+
+
 class TestStep5Overrides(CustomTestCase):
     def _overrides(self, **options):
         from sglang.srt.arg_groups.model_overrides.step5 import _step5_overrides

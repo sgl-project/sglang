@@ -407,6 +407,20 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+def aiter_decode_serves_windows(model_config) -> bool:
+    """Whether aiter serves the model's windows. Embedding models never decode."""
+    from sglang.srt.configs.model_config import is_layer_types_hybrid_swa_model
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.get()
+        or not model_config.is_generation
+        or not is_layer_types_hybrid_swa_model(
+            model_config.hf_config.architectures, model_config.hf_text_config
+        )
+    )
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -419,6 +433,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
            Note: trtllm_mha does not support SM120, which will fall back to flashinfer.
         1.3 In other cases, we will use flashinfer if available and its FA2 prefill
             handles the model's head dims, otherwise use triton.
+        1.4 On ROCm we will use aiter, or triton if aiter's decode can't serve the
+            model's sliding windows.
     2. Models with MLA Architecture and using FA3
         2.1 We will use FA3 backend on hopper.
         2.2 We will use Flashinfer backend on blackwell.
@@ -459,7 +475,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         ):
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
-            return "aiter"
+            return "aiter" if aiter_decode_serves_windows(model_config) else "triton"
         elif is_mps():
             return "torch_native"
         else:
