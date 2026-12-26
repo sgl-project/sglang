@@ -15,12 +15,13 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     post_process_sample,
     save_materialized_output,
 )
-from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
 from sglang.multimodal_gen.runtime.postprocess import png_encoder
 from sglang.multimodal_gen.runtime.postprocess.png_encoder import (
     encode_png_parallel,
     png_encoder_executor,
 )
+from sglang.multimodal_gen.runtime.postprocess.video import encoder as video_encoder
+from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 
 
 def _rgb_frame() -> np.ndarray:
@@ -234,8 +235,8 @@ def test_video_with_audio_uses_single_pass_encoder(tmp_path, monkeypatch):
         raise AssertionError("the two-pass mux path should not run")
 
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
-    monkeypatch.setattr(output_utils, "scipy_wavfile", FakeWavFile)
-    monkeypatch.setattr(output_utils, "_maybe_mux_audio_into_mp4", fail_legacy_mux)
+    monkeypatch.setattr(video_encoder, "scipy_wavfile", FakeWavFile)
+    monkeypatch.setattr(video_encoder, "_maybe_mux_audio_into_mp4", fail_legacy_mux)
 
     materialized = MaterializedOutput(
         sample=None,
@@ -273,10 +274,10 @@ def test_x264_preset_reaches_every_video_save_path(tmp_path, monkeypatch):
         encoder = "single-pass" if "audio_path" in kwargs else "ffmpeg"
         presets.append((encoder, kwargs["x264_preset"]))
 
-    monkeypatch.setattr(output_utils, "_try_save_cuda_videos_direct", parallel_save)
-    monkeypatch.setattr(output_utils, "_try_save_cuda_video_direct", direct_save)
+    monkeypatch.setattr(video_encoder, "_try_save_cuda_videos_direct", parallel_save)
+    monkeypatch.setattr(video_encoder, "_try_save_cuda_video_direct", direct_save)
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
-    monkeypatch.setattr(output_utils, "scipy_wavfile", FakeWavFile)
+    monkeypatch.setattr(video_encoder, "scipy_wavfile", FakeWavFile)
 
     output_utils.save_outputs(
         [torch.zeros((3, 1, 2, 3)), torch.zeros((3, 1, 2, 3))],
@@ -324,9 +325,9 @@ def test_video_audio_single_pass_failure_falls_back(tmp_path, monkeypatch):
             raise RuntimeError("unsupported audio input")
 
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
-    monkeypatch.setattr(output_utils, "scipy_wavfile", FakeWavFile)
+    monkeypatch.setattr(video_encoder, "scipy_wavfile", FakeWavFile)
     monkeypatch.setattr(
-        output_utils,
+        video_encoder,
         "_maybe_mux_audio_into_mp4",
         lambda **kwargs: mux_calls.append(kwargs),
     )
@@ -375,7 +376,7 @@ def test_video_direct_save_short_circuits_materialization(tmp_path, monkeypatch)
     direct_calls = []
 
     monkeypatch.setattr(
-        output_utils,
+        video_encoder,
         "_try_save_cuda_video_direct",
         lambda **kwargs: direct_calls.append(kwargs) or True,
     )
@@ -400,7 +401,7 @@ def test_video_direct_save_short_circuits_materialization(tmp_path, monkeypatch)
 
 
 def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
-    from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
         supports_nvenc,
     )
 
@@ -408,7 +409,7 @@ def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
         torch.device("cuda", torch.cuda.current_device())
     ):
         pytest.skip("requires H.264 NVENC")
-    if output_utils.scipy_wavfile is None:
+    if video_encoder.scipy_wavfile is None:
         pytest.skip("requires scipy to mux audio")
     av = pytest.importorskip("av")
 
@@ -440,7 +441,7 @@ def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
 def test_nvenc_unavailable_preserves_cuda_audio_encoder(tmp_path, monkeypatch):
     from unittest import mock
 
-    from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
         NvencVideoEncoder,
     )
 
@@ -452,9 +453,9 @@ def test_nvenc_unavailable_preserves_cuda_audio_encoder(tmp_path, monkeypatch):
     writer = mock.Mock()
     open_cpu = mock.Mock(return_value=writer)
     monkeypatch.setattr(NvencVideoEncoder, "open", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(output_utils.CudaVideoEncoder, "open", open_cpu)
+    monkeypatch.setattr(video_encoder.CudaVideoEncoder, "open", open_cpu)
     monkeypatch.setenv("SGLANG_USE_NVENC", "1")
-    saved = output_utils._try_save_cuda_video_direct(
+    saved = video_encoder._try_save_cuda_video_direct(
         save_file_path=str(tmp_path / "fallback.mp4"),
         sample=(frames, audio),
         fps=24,
@@ -480,9 +481,9 @@ def test_multiple_videos_use_parallel_direct_save_with_serial_fallback(
 
     serial_calls = []
 
-    monkeypatch.setattr(output_utils, "_try_save_cuda_videos_direct", parallel_save)
+    monkeypatch.setattr(video_encoder, "_try_save_cuda_videos_direct", parallel_save)
     monkeypatch.setattr(
-        output_utils,
+        video_encoder,
         "_try_save_cuda_video_direct",
         lambda **kwargs: serial_calls.append(kwargs) or True,
     )

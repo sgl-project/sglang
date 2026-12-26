@@ -129,6 +129,15 @@ def candidate_request_length_bound(
     return longest + pending_verify_tokens
 
 
+class ShardVerify(msgspec.Struct, frozen=True):
+    """SGLANG_INKLING2_DSPARK_SHARDED_VERIFY: the target's LogitsProcessor, which leaves a target verify's logits on
+    this rank's vocab shard (defer_verify_gather, set before graph capture), and the row alignment hint for the
+    sharded accept on that shard (sharded_accept_hip._target_row)."""
+
+    processor: object
+    row_align: int
+
+
 class TargetVerifyExecutor:
     _rejection_noise = None
     _split_accept_group = None
@@ -149,6 +158,7 @@ class TargetVerifyExecutor:
         rejection_noise: Optional[RejectionNoise] = None,
         sim_step_raw: Optional[torch.Tensor] = None,
         split_accept_group=None,
+        shard_verify: Optional[ShardVerify] = None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -166,6 +176,8 @@ class TargetVerifyExecutor:
         self._rejection_noise = rejection_noise
         # DP-TP group the dense top-p accept splits its rows over; None never splits.
         self._split_accept_group = split_accept_group
+        # None keeps the gathered verify logits.
+        self.shard_verify = shard_verify
         self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
@@ -294,6 +306,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        target_on_shard: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -301,6 +314,9 @@ class TargetVerifyExecutor:
         the target-verify cuda graph (DsparkVerifyEpilogue); read its buffers.
         Eager path: run them here. Both apply the SGLANG_SIMULATE_ACC_LEN
         override drawn by begin_simulated_step.
+
+        target_on_shard: target_logits are this rank's vocab shard (the worker
+        checked that the sharded sampling accept is the only reader).
         """
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
@@ -317,6 +333,9 @@ class TargetVerifyExecutor:
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
             split_group=self._split_accept_group,
+            target_shard_align=(
+                self.shard_verify.row_align if target_on_shard else None
+            ),
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -525,6 +544,7 @@ class TargetVerifyExecutor:
                 commit_lens=commit_lens,
                 bs=bs,
                 iteration_ids=verify_window.iteration_ids,
+                draft_ring_locs=getattr(verify_window, "draft_ring_locs", None),
             )
             return
         hidden = logits_output.hidden_states
@@ -541,7 +561,12 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        cache_loc = getattr(verify_window, "draft_ring_locs", None)
+        # Ring rows are addressed by position; the plan's window ids are pool slots.
+        inject_iteration_ids = None
+        if cache_loc is None:
+            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+            inject_iteration_ids = verify_window.iteration_ids
         extra = {}
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
@@ -557,7 +582,7 @@ class TargetVerifyExecutor:
             positions=verify_window.positions_2d.reshape(-1),
             commit_lens=commit_lens,
             state_slot=state_slot,
-            iteration_ids=verify_window.iteration_ids,
+            iteration_ids=inject_iteration_ids,
             batch=batch,
             **extra,
         )
@@ -657,6 +682,8 @@ class TargetVerifyExecutor:
             strided_logits = strided_logits[: bs * stride]
             hidden_strided = hidden_strided[: bs * stride]
         else:
+            # The scatter fills padding rows in whole-vocab columns.
+            self.gather_deferred_shard(logits_output)
             compact_logits = logits_output.next_token_logits
             compact_hidden = logits_output.hidden_states
             if compact_hidden is None:
@@ -682,6 +709,69 @@ class TargetVerifyExecutor:
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided
+
+    def target_logits_on_shard(self, *, batch, draft_block, logits_output) -> bool:
+        """SGLANG_INKLING2_DSPARK_SHARDED_VERIFY: whether this verify's target logits stay on the vocab shard.
+        True when the forward deferred the gather and nothing in this step reads the whole vocab: no greedy row
+        (AcceptGreedy), no logits-editing stage (verify.adjust), no logprobs (verify.commit), no sampling mask, no
+        simulated acceptance (its bonus reads the logits), and the sharded sampling accept. Otherwise the gather runs
+        here. Every input is the same on every TP rank, so the ranks agree on the gather (a collective)."""
+        if self.shard_verify is None:
+            return False
+        logits = logits_output.next_token_logits
+        layout = logits_output.next_token_logits_layout
+        if logits is None or layout is None or layout.kind != "vocab":
+            return False
+        info = batch.sampling_info
+        facts = info.facts
+        shard = draft_block.vocab_shard
+        on_shard = (
+            not facts.any_greedy
+            and not facts.edits_logits
+            and not batch.return_logprob
+            and info.sampling_mask_batch_indices is None
+            and self._simulated_num_correct_drafts is None
+            and _accepts_on_shards(draft_block, facts, self._block_verification)
+            and layout.vocab.start == shard.start
+            and logits.shape[-1] == shard.width
+            and logits.dtype == torch.float32
+        )
+        if not on_shard:
+            self.gather_deferred_shard(logits_output)
+            return False
+        if layout.vocab.valid < logits.shape[-1]:
+            # The columns past the vocab (only the last rank has any): masked as in the gathered logits.
+            logits[:, layout.vocab.valid :] = float("-inf")
+        return True
+
+    def gather_deferred_shard(self, logits_output) -> None:
+        """Finish the all-gather the target forward deferred (no-op without one). Every TP rank calls this
+        for the same verify: the deferral depends only on the forward mode and the logits' shape."""
+        if self.shard_verify is None:
+            return
+        layout = logits_output.next_token_logits_layout
+        if (
+            layout is not None
+            and layout.kind == "vocab"
+            and logits_output.next_token_logits is not None
+        ):
+            processor = self.shard_verify.processor
+            processor.materialize_deferred_logits(
+                logits_output,
+                out=self._graph_logits_rows(
+                    processor, logits_output.next_token_logits.shape[0]
+                ),
+            )
+
+    def _graph_logits_rows(self, processor, rows: int) -> Optional[torch.Tensor]:
+        """The graph's shared logits buffer for the fallback gather's whole-vocab logits. A deferred verify leaves it
+        unwritten, it exists with or without the knob, and every other reader of it has finished by the next forward,
+        as for the stock verify graph's output. None (a fresh tensor) where the runner has no such buffer or it is
+        shorter than the verify's rows (an eager step past the largest captured batch)."""
+        shared = getattr(self.target_worker.model_runner, "graph_shared_output", None)
+        if shared is None:
+            return None
+        return shared.logits_buffer_if_present(processor.vocab_size, rows=rows)
 
     def _verify_backend_self_adds_seq_lens(self) -> bool:
         if self._verify_backend_self_adds_seq_lens_cache is None:
@@ -897,9 +987,15 @@ class DsparkVerifyEpilogue:
                     stride=self.stride,
                     valid=gated_commit_lens > 0,
                 )
-        cache_loc = forward_batch.out_cache_loc
+        draft_kv_ring = getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
+        if draft_kv_ring is not None:
+            cache_loc = draft_kv_ring.block_locs(
+                forward_batch.req_pool_indices, forward_batch.positions, self.stride
+            )
+        else:
+            cache_loc = forward_batch.out_cache_loc
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if getattr(self.commit_ctx.kv_injector, "swa_ring_size", None) is not None:
             state_slot = (
                 forward_batch.req_pool_indices.view(-1, 1)
                 .expand(bs, self.stride)
@@ -1014,7 +1110,13 @@ class DsparkVerifyEpilogue:
     def folds_static_commit(self) -> bool:
         if self._folds_static_commit_cache is None:
             self._folds_static_commit_cache = (
-                self.folds_commit or self._draft_folds_static_commit
+                self.folds_commit
+                or self._draft_folds_static_commit
+                or (
+                    self.commit_ctx is not None
+                    and getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
+                    is not None
+                )
             )
         return self._folds_static_commit_cache
 
@@ -1366,7 +1468,15 @@ def accept_draft_tokens(
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     split_group=None,
+    target_shard_align: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """target_shard_align: None, target_logits hold the whole vocab; else they are this rank's vocab shard
+    (column 0 = draft_block.vocab_shard.start), which only the sharded sampling accept reads, with this row
+    alignment hint (sharded_accept_hip._target_row)."""
+    if target_shard_align is not None:
+        assert not sampling_info.facts.any_greedy and _accepts_on_shards(
+            draft_block, sampling_info.facts, block_verification
+        ), "a vocab-shard verify needs the sharded sampling accept"
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     if sampling_info.facts.all_greedy:
@@ -1391,6 +1501,8 @@ def accept_draft_tokens(
             key=draft_block.noise.key,
             offset=draft_block.noise.offset,
             verify_lens=cutoff_verify_lens,
+            target_col_offset=None if target_shard_align is None else 0,
+            target_row_align=1 if target_shard_align is None else target_shard_align,
         )
     elif _blockwise_rejection_applies(
         facts=sampling_info.facts,
@@ -1443,3 +1555,18 @@ def accept_draft_tokens(
         sampling_trim=sampling_trim,
     )
     return selected.correct_len, selected.bonus, selected.cap_trim_lens
+
+
+def _shard_row_align(*, start: int, width: int, vocab: int) -> Optional[int]:
+    """The sharded accept's row alignment hint for a vocab shard at column ``start`` (row stride ``width``) that
+    gives its target loads the alignment the gathered logits (row stride ``vocab``, column ``start``) get from
+    Triton's integer specialization (multiples of 16): the same vectorization, so the same reduction order and
+    bitwise the same accept. None when no hint matches."""
+    gathered_aligned = start % 16 == 0 and vocab % 16 == 0
+    if width % 16 == 0:
+        # The shard's stride specializes as aligned with no hint.
+        return 1 if gathered_aligned else None
+    if not gathered_aligned:
+        return 1
+    # 16-byte alignment is all the gathered rows get (128-bit vectors of fp32).
+    return 8 if width % 8 == 0 else 4 if width % 4 == 0 else None

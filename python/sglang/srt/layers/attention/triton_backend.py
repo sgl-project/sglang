@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -12,9 +13,6 @@ import triton
 from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.kernels.ops.attention.metadata_hip import (
     get_num_kv_splits_by_length_triton,
-)
-from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
-    mla_kv_pack_quantize_fp8,
 )
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
@@ -37,6 +35,9 @@ from sglang.srt.layers.dcp import (
     cp_lse_ag_out_rs_mha,
     create_triton_kv_indices_for_dcp_triton,
     get_dcp_lens,
+)
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4MXBlock16KVCacheMethod,
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -62,15 +63,16 @@ from sglang.srt.utils import (
     get_device_core_count,
     is_cuda,
     is_gfx95_supported,
+    is_gfx115_supported,
     is_gfx942_supported,
     is_hip,
     is_xpu,
     next_power_of_2,
-    use_gfx115_kernels,
 )
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+logger = logging.getLogger(__name__)
 _is_gfx942 = is_gfx942_supported()
 _is_xpu = is_xpu()
 
@@ -78,6 +80,7 @@ if _is_cuda:
     from sgl_kernel.utils import is_arch_support_pdl
 if _is_hip:
     from sglang.srt.layers.attention import triton_backend_hip as _hip
+    from sglang.srt.layers.attention import triton_draft_hip as _draft_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
@@ -210,9 +213,23 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
+    gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
+    page_size: int = 1
+    use_mla: bool = False
+    _fp4_block16_kv_enabled: bool = False
+    _fp4_block16_kv_pool: Optional[object] = None
+    _fp4_block16_view_specs: Mapping[int, Tuple[torch.dtype, bool, int]] = (
+        MappingProxyType({})
+    )
+    _fp4_block16_fallback_logged: bool = False
+    decode_attention_fp4_block16_fwd: Optional[Callable[..., None]] = None
+    gather_dequant_fp4_block16_kv: Optional[
+        Callable[..., Tuple[torch.Tensor, torch.Tensor]]
+    ] = None
 
     def __init__(
         self,
@@ -238,12 +255,22 @@ class TritonAttnBackend(AttentionBackend):
             extend_attention_fwd,
             extend_attention_fwd_unified,
         )
+        from sglang.kernels.ops.attention.fp4_block16_attention import (
+            decode_attention_fp4_block16_fwd,
+            gather_dequant_fp4_block16_kv,
+        )
         from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
         from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
 
         super().__init__()
 
         self.decode_attention_fwd = torch.compiler.disable(decode_attention_fwd)
+        self.decode_attention_fp4_block16_fwd = torch.compiler.disable(
+            decode_attention_fp4_block16_fwd
+        )
+        self.gather_dequant_fp4_block16_kv = torch.compiler.disable(
+            gather_dequant_fp4_block16_kv
+        )
         # Work-Centric (Lean) Attention activation. None => auto-gate from host-side
         # seqlen metadata in forward_decode; True/False => explicit override.
         self.enable_lean_attention = get_exec().kernel.enable_lean_attention
@@ -319,7 +346,7 @@ class TritonAttnBackend(AttentionBackend):
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
-            use_gfx115_kernels()
+            is_gfx115_supported()
             and self.page_size == 1
             and not self.runner_ids.is_translating
         )
@@ -502,6 +529,8 @@ class TritonAttnBackend(AttentionBackend):
 
         if self._builds_rails_per_window(model_runner, kv_indptr_buf):
             self.max_window_sub_pools = sys.maxsize
+
+        self._refresh_fp4_block16_kv_cache()
 
     def _window_lengths(self, model_runner: ModelRunner) -> Dict[str, int]:
         """Every window rail, by the sub-pool its layers read, with its window; a
@@ -722,6 +751,21 @@ class TritonAttnBackend(AttentionBackend):
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        ring_rails = (
+            _draft_hip.ring_window_rails(
+                self,
+                req_pool_indices,
+                lens,
+                bs,
+                with_offsets=with_offsets,
+                graph=graph,
+                aligned=aligned,
+            )
+            if _is_hip
+            else None
+        )
+        if ring_rails is not None:
+            return ring_rails
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -1143,8 +1187,12 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
-        ROCm's DCP window verify admits the ring on this backend."""
+        """Read the draft's window keys from its per-request KV ring, on ROCm only;
+        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
+        if _is_hip and not self.use_mla:
+            self.gqa_draft_kv_ring_hip = ring
+            self.verify_reads_window_kv_only = True
+            return
         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
         self.mla_dcp_window_verify.draft_kv_ring = ring
 
@@ -1702,6 +1750,10 @@ class TritonAttnBackend(AttentionBackend):
         v: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pack a materialized dense prefix directly into unit-scale FP8 K/V."""
+        from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
+            mla_kv_pack_quantize_fp8,
+        )
+
         return mla_kv_pack_quantize_fp8(
             k_nope,
             k_pe,
@@ -1991,9 +2043,25 @@ class TritonAttnBackend(AttentionBackend):
             window_locs = self._window_write_locs()
             if window_locs is not None and sub_pool in window_locs:
                 cache_loc = window_locs[sub_pool]
-            k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
-            k = k_buffer[cache_loc]
-            v = v_buffer[cache_loc]
+            raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
+            if (
+                raw_fp4 is not None
+                and forward_batch.forward_mode.is_extend()
+                and cache_loc.numel() < raw_fp4[0].shape[0]
+            ):
+                k_fp4, v_fp4, k_scale, v_scale, out_dtype = raw_fp4
+                k, v = self.gather_dequant_fp4_block16_kv(
+                    k_fp4,
+                    k_scale,
+                    v_fp4,
+                    v_scale,
+                    cache_loc,
+                    out_dtype=out_dtype,
+                )
+            else:
+                k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
+                k = k_buffer[cache_loc]
+                v = v_buffer[cache_loc]
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:
@@ -2300,17 +2368,30 @@ class TritonAttnBackend(AttentionBackend):
             )
             return (o, lse) if return_lse else o
 
+        (
+            k_buffer,
+            v_buffer,
+            extend_kv_indices,
+            extend_page_size,
+            extend_identity_kv_indices,
+        ) = self._read_extend_kv_for_indices(
+            layer.layer_id,
+            kv_indices,
+            forward_batch.forward_mode,
+            kv_indptr=kv_indptr,
+            allow_identity_indices=self.dllm_attention is None,
+        )
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k.contiguous() if self.dllm_attention is None else k,
             v.contiguous() if self.dllm_attention is None else v,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             self.forward_metadata.qo_indptr,
             kv_indptr,
-            kv_indices,
+            extend_kv_indices,
             custom_mask,
             causal,
             mask_indptr,
@@ -2323,14 +2404,164 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_kv_offsets=window_kv_offsets,
             xai_temperature_len=layer.xai_temperature_len,
-            page_size=self.page_size,
+            page_size=extend_page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             bf16_dot=self.draft_bf16_dot,
+            **({"identity_kv_indices": True} if extend_identity_kv_indices else {}),
             **({"lse_extend": lse} if lse is not None else {}),
         )
         return (o, lse) if return_lse else o
+
+    @staticmethod
+    def _extract_fp4_block16_view_spec(
+        view: object,
+    ) -> Optional[Tuple[torch.dtype, bool, int]]:
+        if not getattr(view, "is_quantized_kv_cache", False):
+            return None
+        quant_method = getattr(view, "quant_method", None)
+        if (
+            not isinstance(quant_method, FP4MXBlock16KVCacheMethod)
+            or not quant_method.needs_plain_kv_dequant_read()
+            or not hasattr(view, "get_raw_kv_buffer")
+        ):
+            return None
+        out_dtype = quant_method.plain_attention_kv_dtype() or torch.bfloat16
+        has_transfer_counter = hasattr(view, "layer_transfer_counter")
+        start_layer = getattr(view, "start_layer", 0)
+        return out_dtype, has_transfer_counter, start_layer
+
+    @staticmethod
+    def _is_flat_fp4_block16_layout(
+        k_fp4: torch.Tensor,
+        v_fp4: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+    ) -> bool:
+        if (
+            not (
+                k_fp4.is_cuda and v_fp4.is_cuda and k_scale.is_cuda and v_scale.is_cuda
+            )
+            or k_fp4.ndim != 3
+            or v_fp4.ndim != 3
+            or k_fp4.shape[0] != v_fp4.shape[0]
+            or k_fp4.shape[1] != v_fp4.shape[1]
+            or k_fp4.stride(2) != 1
+            or v_fp4.stride(2) != 1
+        ):
+            return False
+        pool_size, head_num, half_dk = k_fp4.shape
+        half_dv = v_fp4.shape[2]
+        if half_dk % 8 != 0 or half_dv % 8 != 0:
+            return False
+        for scale, half_d in ((k_scale, half_dk), (v_scale, half_dv)):
+            groups = half_d // 8
+            if scale.ndim == 3:
+                if scale.shape != (pool_size, head_num, groups) or scale.stride(2) != 1:
+                    return False
+            elif scale.ndim == 2:
+                if (
+                    scale.shape != (pool_size, head_num * groups)
+                    or scale.stride(1) != 1
+                ):
+                    return False
+            else:
+                return False
+        return True
+
+    def _refresh_fp4_block16_kv_cache(self) -> None:
+        pool = self.token_to_kv_pool
+        self._fp4_block16_kv_pool = pool
+        self._fp4_block16_fallback_logged = False
+        if pool is None or self.use_mla:
+            self._fp4_block16_kv_enabled = False
+            self._fp4_block16_view_specs = MappingProxyType({})
+            return
+        router = getattr(pool, "layer_router", None)
+        views = getattr(router, "_views", None)
+        candidate_views = (
+            tuple(views.values()) if isinstance(views, Mapping) else (pool,)
+        )
+        specs: Dict[int, Tuple[torch.dtype, bool, int]] = {}
+        for view in candidate_views:
+            spec = self._extract_fp4_block16_view_spec(view)
+            if spec is not None:
+                specs[id(view)] = spec
+        self._fp4_block16_view_specs = specs
+        self._fp4_block16_kv_enabled = bool(specs)
+
+    def _get_fp4_block16_raw_kv(self, layer_id: int):
+        """Return raw packed FP4-MX block-16 KV buffers when plain reads would
+        otherwise dequantize the entire KV pool.
+
+        Gated on the actual flat 3D CUDA token-row layout (works for both
+        ``page_size == 1`` and ``page_size > 1`` because ``FP4MXBlock16KVCacheMethod``
+        stores flat token rows and ``pack_read_stream`` emits flat token IDs).
+        """
+        if self.token_to_kv_pool is not self._fp4_block16_kv_pool:
+            self._refresh_fp4_block16_kv_cache()
+        if not self._fp4_block16_kv_enabled:
+            return None
+        kv_layer = self.kv_layers.read(layer_id)
+        view = kv_layer.view
+        spec = self._fp4_block16_view_specs.get(id(view))
+        if spec is None:
+            return None
+        out_dtype, has_transfer_counter, start_layer = spec
+        if has_transfer_counter:
+            counter = view.layer_transfer_counter
+            if counter is not None:
+                counter.wait_until(kv_layer.view_layer_id - start_layer)
+        k_fp4, v_fp4, k_scale, v_scale = view.get_raw_kv_buffer(kv_layer.view_layer_id)
+        if not self._is_flat_fp4_block16_layout(k_fp4, v_fp4, k_scale, v_scale):
+            if not self._fp4_block16_fallback_logged:
+                self._fp4_block16_fallback_logged = True
+                logger.warning(
+                    "Falling back to full-pool FP4-MX KV dequantization due to "
+                    "unsupported raw KV layout (k_fp4=%s, v_fp4=%s, "
+                    "k_scale=%s, v_scale=%s).",
+                    tuple(k_fp4.shape),
+                    tuple(v_fp4.shape),
+                    tuple(k_scale.shape),
+                    tuple(v_scale.shape),
+                )
+            return None
+        return k_fp4, v_fp4, k_scale, v_scale, out_dtype
+
+    def _read_extend_kv_for_indices(
+        self,
+        layer_id: int,
+        kv_indices: torch.Tensor,
+        forward_mode: ForwardMode,
+        *,
+        kv_indptr: Optional[torch.Tensor] = None,
+        allow_identity_indices: bool = False,
+    ):
+        raw_fp4 = self._get_fp4_block16_raw_kv(layer_id)
+        if (
+            raw_fp4 is not None
+            and forward_mode.is_extend()
+            and kv_indices.numel() < raw_fp4[0].shape[0]
+        ):
+            k_fp4, v_fp4, k_scale, v_scale, out_dtype = raw_fp4
+            compact_k, compact_v = self.gather_dequant_fp4_block16_kv(
+                k_fp4,
+                k_scale,
+                v_fp4,
+                v_scale,
+                kv_indices,
+                kv_indptr=kv_indptr,
+                out_dtype=out_dtype,
+            )
+            if allow_identity_indices:
+                return compact_k, compact_v, kv_indices, 1, True
+            compact_indices = torch.arange(
+                kv_indices.numel(), dtype=kv_indices.dtype, device=kv_indices.device
+            )
+            return compact_k, compact_v, compact_indices, 1, False
+        kv_layer = self.kv_layers.read(layer_id)
+        return kv_layer.key(), kv_layer.value(), kv_indices, self.page_size, False
 
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
@@ -2472,7 +2703,9 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.float32,
         )
 
-        # Select the replicated K/V heads matching this rank's Q shard.
+        # Select the replicated K/V heads matching this rank's Q shard into
+        # separate locals so `k`/`v` keep the full `layer.tp_k_head_num` head
+        # count for `empty_k`/`empty_v` in the prefix attention pass below.
         if k.numel() > 0:
             if layer.tp_k_head_num > 1:
                 kv_head_start = (
@@ -2482,14 +2715,17 @@ class TritonAttnBackend(AttentionBackend):
                     (group.rank_in_group + 1) * layer.tp_k_head_num // group.world_size,
                     kv_head_start + 1,
                 )
-                k = k[:, kv_head_start:kv_head_end]
-                v = v[:, kv_head_start:kv_head_end]
+                k_local = k[:, kv_head_start:kv_head_end]
+                v_local = v[:, kv_head_start:kv_head_end]
+            else:
+                k_local = k
+                v_local = v
 
             empty_kv_indptr = torch.zeros_like(kv_indptr)
             self.extend_attention_fwd(
                 q_local,
-                k.contiguous(),
-                v.contiguous(),
+                k_local.contiguous(),
+                v_local.contiguous(),
                 current_out,
                 k_buffer,
                 v_buffer,
@@ -2692,11 +2928,20 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors = _hip.unified_window_aux(aux_tensors, sliding_window_size)
 
         # Call unified kernel
+        k_buffer, v_buffer, unified_kv_indices, unified_page_size, _ = (
+            self._read_extend_kv_for_indices(
+                layer.layer_id,
+                unified_kv_indices,
+                forward_batch.forward_mode,
+                kv_indptr=unified_kv_indptr,
+                allow_identity_indices=False,
+            )
+        )
         self.extend_attention_fwd_unified(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_buffer,
+            v_buffer,
             k_descale,
             v_descale,
             self.forward_metadata.qo_indptr,
@@ -2713,7 +2958,7 @@ class TritonAttnBackend(AttentionBackend):
             sinks=sinks,
             window_start_pos=window_start_pos,
             xai_temperature_len=layer.xai_temperature_len,
-            page_size=self.page_size,
+            page_size=unified_page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             lse=lse,
@@ -2846,20 +3091,13 @@ class TritonAttnBackend(AttentionBackend):
         # would never activate on the default path. There we key the bake on capture-time-known
         # signals (batch, head-tiles, is_mla) via lean_capture_policy -- Lean's fixed persistent
         # grid still adapts to raggedness on-device at replay. In eager decode, real seq_lens
-        # are known, so lean_decode_seqlen_gate uses them. Deterministic inference requires
-        # the batch-invariant standard path; the SGLANG_DISABLE_LEAN_ATTENTION kill-switch
-        # also forces that path. Otherwise, an explicit True/False override is respected.
-        from sglang.srt.environ import envs
+        # are known, so lean_decode_seqlen_gate uses them. Deterministic inference
+        # always requires the batch-invariant standard path.
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_is_capture_mode,
         )
 
-        if (
-            self.enable_deterministic
-            or envs.SGLANG_DISABLE_LEAN_ATTENTION.get()
-            or return_lse
-            or gate_sink is not None
-        ):
+        if self.enable_deterministic or return_lse or gate_sink is not None:
             enable_lean = False
         else:
             enable_lean = self.enable_lean_attention
@@ -2952,6 +3190,38 @@ class TritonAttnBackend(AttentionBackend):
                 max_kv_splits = _hip.decode_split_bound(self, q.shape[0])
             attn_logits = attn_logits[:, :, :max_kv_splits]
             attn_lse = attn_lse[:, :, :max_kv_splits]
+        raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
+        if raw_fp4 is not None and not self.use_mla:
+            k_fp4, v_fp4, k_scale_buf, v_scale_buf, out_dtype = raw_fp4
+            self.decode_attention_fp4_block16_fwd(
+                q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                k_fp4,
+                k_scale_buf,
+                v_fp4,
+                v_scale_buf,
+                o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                kv_indptr,
+                kv_indices,
+                attn_logits,
+                attn_lse,
+                num_kv_splits,
+                max_kv_splits,
+                layer.scaling,
+                k_descale,
+                v_descale,
+                kv_dtype=out_dtype,
+                logit_cap=logits_soft_cap,
+                sinks=sinks,
+                xai_temperature_len=layer.xai_temperature_len,
+                use_pdl=self.use_pdl,
+                score_mod=score_mod,
+                aux_tensors=aux_tensors,
+                stop_at_request_splits=self.enable_deterministic,
+                lse_out=lse,
+                gate_sink=gate_sink,
+            )
+            return (o, lse) if return_lse else o
+
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             self.kv_layers.read(layer.layer_id).key(),
