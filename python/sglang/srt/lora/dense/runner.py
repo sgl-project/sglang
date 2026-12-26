@@ -79,6 +79,7 @@ class DenseLoraRunner:
     def reset_routes(self) -> None:
         """Start a forward without dropping bound metadata or workspace storage."""
         self._raw_route: RouteView | None = None
+        self._single_adapter: tuple[int, int, float] | None = None
         self.workspace.routes.clear()
 
     def begin_batch(
@@ -91,10 +92,12 @@ class DenseLoraRunner:
         phase: Phase,
         graph_mode: bool,
         is_prefill_graph: bool = False,
+        single_adapter: tuple[int, int, float] | None = None,
     ) -> None:
         """Bind the token-to-adapter metadata for this batch."""
         self.phase = phase
         self.bind_token_slots(token_slots, num_tokens)
+        self._single_adapter = None if graph_mode else single_adapter
         self.lora_ranks = lora_ranks
         self.scalings = scalings
         # Target verify uses prefill plans inside a decode graph.
@@ -414,6 +417,60 @@ class DenseLoraRunner:
         """
         self.set_num_tokens(x.shape[0])
         stack = len(offsets) - 1 if a_blocks is None else a_blocks
+
+        single = self._single_adapter
+        if (
+            single is not None
+            and x.is_cuda
+            and x.dim() == 2
+            and x.shape[0] > 0
+            and a_fn is None
+            and not a_windowed
+            and bridge_slices == 0
+            and lora_ranks is None
+            and scalings is None
+            and delta_dtype is None
+            and stack == 1
+            and len(offsets) == 2
+            and offsets[0] == 0
+            and x.dtype == a.dtype == b.dtype
+        ):
+            slot, rank, scaling = single
+            if (
+                0 <= slot < a.shape[0]
+                and slot < b.shape[0]
+                and rank > 0
+                and a.shape[1] >= rank
+                and b.shape[2] >= rank
+                and b.shape[1] >= offsets[1]
+            ):
+                base = base_fn()
+                if (
+                    base.dim() == 2
+                    and base.shape[0] == x.shape[0]
+                    and base.shape[1] >= offsets[1]
+                    and base.dtype == x.dtype
+                ):
+                    # Uniform eager batch: dense cuBLAS GEMMs skip routing & grouped indirection.
+                    bridge_tensor = torch.mm(x, a[slot, :rank].t())
+                    base[:, : offsets[1]].addmm_(
+                        bridge_tensor,
+                        b[slot, : offsets[1], :rank].t(),
+                        beta=1.0,
+                        alpha=scaling,
+                    )
+                    return all_reduce(base) if all_reduce is not None else base
+                bridge = self.run_a(
+                    x,
+                    a,
+                    stack=stack,
+                    plan=plan,
+                    windowed=a_windowed,
+                )
+                self.run_b(
+                    bridge, b, base, offsets=offsets, plan=plan, add_inplace=True
+                )
+                return all_reduce(base) if all_reduce is not None else base
 
         def run_a(consumer=None) -> Bridge:
             if a_fn is not None:
