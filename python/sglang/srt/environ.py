@@ -959,6 +959,9 @@ class Envs:
     # Override the distributed init method used by torch.distributed.init_process_group.
     # Set to "env://" to use an externally-created TCPStore via MASTER_ADDR/MASTER_PORT.
     SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE = EnvStr(None)
+    # Before WORLD, init one single-rank NCCL communicator per CUDA rank so NCCL's
+    # once-per-process setup runs before the rendezvous (bootstrap._init_nccl_process_state).
+    SGLANG_NCCL_EARLY_PROCESS_INIT = EnvBool(True)
     SGLANG_IS_FIRST_RANK_ON_NODE = EnvBool(True)
     SGLANG_SYNC_TOKEN_IDS_ACROSS_TP = EnvBool(False)
     SGLANG_ENABLE_COLOCATED_BATCH_GEN = EnvBool(False)
