@@ -971,6 +971,8 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         )
         ret_topk_p_list = []
         ret_topk_index_list = []
+        ret_topk_p_table = None
+        ret_topk_index_table = None
         ret_draft_probs_list = []
         ret_draft_probs = None
         next_token_ids_backup = batch_result.next_token_ids.clone()
@@ -1018,10 +1020,34 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                         ret_topk_p_list.append(ret_topk_p)
                         ret_topk_index_list.append(ret_topk_index)
                     else:
-                        # Per-step graphs share the global graph pool; snapshot
-                        # before the next step's replay can reuse the buffer.
-                        ret_topk_p_list.append(ret_topk_p.clone())
-                        ret_topk_index_list.append(ret_topk_index.clone())
+                        # Per-step graphs share the global graph pool; allocate one
+                        # independent [bs, num_steps * width] table per round and write
+                        # each step directly in place (drops per-step clone + tail cat).
+                        p_width = ret_topk_p.shape[1]
+                        i_width = ret_topk_index.shape[1]
+                        if ret_topk_p_table is None:
+                            ret_topk_p_table = torch.empty(
+                                (
+                                    ret_topk_p.shape[0],
+                                    self.speculative_num_steps * p_width,
+                                ),
+                                dtype=ret_topk_p.dtype,
+                                device=ret_topk_p.device,
+                            )
+                            ret_topk_index_table = torch.empty(
+                                (
+                                    ret_topk_index.shape[0],
+                                    self.speculative_num_steps * i_width,
+                                ),
+                                dtype=ret_topk_index.dtype,
+                                device=ret_topk_index.device,
+                            )
+                        ret_topk_p_table[
+                            :, step * p_width : (step + 1) * p_width
+                        ].copy_(ret_topk_p)
+                        ret_topk_index_table[
+                            :, step * i_width : (step + 1) * i_width
+                        ].copy_(ret_topk_index)
                     # Advance the draft chain by rotating the shared input_ids window
                     # in place; step N+1's graph then reads the rotated values. The
                     # single-CG runner rotates in-graph, so skip the worker-side rotate.
@@ -1125,13 +1151,19 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         batch_result.next_token_ids = next_token_ids_backup
         # Construct the return values
         next_draft_input = batch_result.next_draft_input
+        if ret_topk_p_table is not None:
+            next_topk_p = ret_topk_p_table
+            next_topk_index = ret_topk_index_table
+        else:
+            next_topk_p = torch.cat(ret_topk_p_list, dim=1)
+            next_topk_index = torch.cat(ret_topk_index_list, dim=1)
         (
             next_draft_input.topk_p,
             next_draft_input.topk_index,
             next_draft_input.hidden_states,
         ) = (
-            torch.cat(ret_topk_p_list, dim=1),
-            torch.cat(ret_topk_index_list, dim=1),
+            next_topk_p,
+            next_topk_index,
             None,
         )
         # Under rejection sampling, carry the per-chain-step draft distributions
