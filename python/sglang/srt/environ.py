@@ -1099,6 +1099,16 @@ class Envs:
     SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S = EnvFloat(600.0)
 
     # ===================================================================
+    # Live code update (#55337)
+    # ===================================================================
+    SGLANG_LIVE_UPDATE_PKG_ROOT = EnvStr(None)
+    SGLANG_LIVE_UPDATE_GEN = EnvInt(0)
+    SGLANG_LIVE_UPDATE_WEIGHT_GEN = EnvStr("")
+    SGLANG_LIVE_UPDATE_RECORD_DIR = EnvStr(None)
+    SGLANG_LIVE_UPDATE_MIN_FREE_MIB = EnvInt(0)
+    SGLANG_LIVE_UPDATE_CAPTURE_MIB = EnvInt(0)
+
+    # ===================================================================
     # Mooncake store
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
@@ -2223,6 +2233,8 @@ class Envs:
     # ===================================================================
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
+    # Keep template copies of captured graphs so a live update can patch them (live_update/cuda_graph).
+    SGLANG_LIVE_UPDATE_CUDA_GRAPH = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.

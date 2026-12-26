@@ -181,6 +181,12 @@ def load_jit(
 
     # Generated once and threaded through: the cache key is taken over this
     # exact text, and this exact text is what gets compiled.
+    if _LOAD_HOOK is None and envs.SGLANG_LIVE_UPDATE_RECORD_DIR.get():
+        from sglang.srt.live_update.cuda_jit_adapter import (
+            install_cuda_jit_provenance_hook,
+        )
+
+        install_cuda_jit_provenance_hook()
     build_file = ninja.generate(spec)
 
     build_key = cache.compute_build_key(spec, build_file=build_file)
@@ -193,8 +199,9 @@ def load_jit(
 
     prebuilt = _find_prebuilt(spec=spec, scope=scope)
     if prebuilt is not None:
+        mod = None
         try:
-            return _load(prebuilt)
+            mod = _load(prebuilt)
         except Exception as e:
             # Also the benign case where a concurrent GC unlinked the leaf
             # between the lookup and the load.
@@ -203,6 +210,8 @@ def load_jit(
                 spec.module_name,
                 e,
             )
+        if mod is not None:
+            return _LOAD_HOOK(spec, build_key, prebuilt, mod) if _LOAD_HOOK else mod
 
     # Before the lock: with the flag set no process ever publishes a build,
     # so waiting on the lock cannot turn this miss into a hit.
@@ -221,8 +230,9 @@ def load_jit(
         # cache hits instead of N identical compiles.
         prebuilt = _find_prebuilt(spec=spec, scope=scope)
         if prebuilt is not None:
+            mod = None
             try:
-                return _load(prebuilt)
+                mod = _load(prebuilt)
             except Exception as e:
                 logger.warning(
                     "Cached JIT module %s failed to load; rebuilding. Got error: %s",
@@ -235,6 +245,8 @@ def load_jit(
                 # one -- leaving every later process to fail twice and rebuild
                 # for nothing. We hold the lock, so drop it now.
                 shutil.rmtree(prebuilt.parent, ignore_errors=True)
+            if mod is not None:
+                return _LOAD_HOOK(spec, build_key, prebuilt, mod) if _LOAD_HOOK else mod
 
         # Build into a private staging directory, then publish it by renaming.
         # Building in place would let another process observe a leaf that exists
@@ -249,15 +261,26 @@ def load_jit(
             # Loaded before publishing, so a broken artifact never becomes a
             # leaf that later runs have to discover and discard.
             module = _load(library)
-            cache.commit_build(
+            published = cache.commit_build(
                 spec,
                 scope=scope,
                 staging=staging,
                 dependencies=ninja.scan_dependencies(staging),
             )
-            return module
+            return (
+                _LOAD_HOOK(spec, build_key, published, module) if _LOAD_HOOK else module
+            )
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+
+_LOAD_HOOK = None
+
+
+def set_load_hook(hook) -> None:
+    """Install (or clear with ``None``) an opt-in callback invoked after loading a JIT module."""
+    global _LOAD_HOOK
+    _LOAD_HOOK = hook
 
 
 def _find_prebuilt(*, spec: BuildSpec, scope: pathlib.Path) -> pathlib.Path | None:
@@ -293,6 +316,17 @@ def _build_lock(scope: pathlib.Path):
         yield
     finally:
         os.close(handle)  # releases the lock
+
+
+def unload_jit(module: Module) -> None:
+    """Drop the global reference that keeps a module from ``load_jit`` loaded for the life of the process.
+
+    The library is unloaded with its last reference, so the caller must drop its own, functions taken from the
+    module included, and no captured CUDA graph may still launch its kernels.
+    """
+    from tvm_ffi import _ffi_api
+
+    _ffi_api.ModuleGlobalsRemove(module)
 
 
 def _load(library: pathlib.Path) -> Module:

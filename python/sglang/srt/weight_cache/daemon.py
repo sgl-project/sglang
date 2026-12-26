@@ -60,6 +60,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_spec,
+    live_update_enabled_of,
     publish,
     spawn_world_rank,
 )
@@ -856,7 +857,15 @@ def run_weight_cache_daemon(
         dist_init_method=dist_init_method,
     )
 
+    live_enabled = live_update_enabled_of(resolving_view(server_args))
+    if live_enabled:
+        from sglang.srt.live_update import recorder
+
+        recorder.bind_process(recorder.ProcessRole.WEIGHT_DAEMON, tp_rank)
+        recorder.record_weight_peer(os.getpid())
     daemon.load()
+    if live_enabled:
+        recorder.finish_warmup()
     if dist.get_world_size() > 1:
         # Every rank is past loading: free what only loading used, before an
         # engine on this GPU sizes its KV cache, and publish once all have.

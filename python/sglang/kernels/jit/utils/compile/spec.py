@@ -89,6 +89,19 @@ class BuildSpec(msgspec.Struct, frozen=True):
                 for path in self.sources
             ]
 
+        emit_anchor = False
+        if not self.cuda_units:
+            try:
+                from sglang.srt.environ import envs
+
+                emit_anchor = bool(envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get())
+            except Exception:
+                import os
+
+                emit_anchor = os.environ.get(
+                    "SGLANG_LIVE_UPDATE_CUDA_GRAPH", ""
+                ).strip().lower() in ("1", "true", "yes")
+
         units: List[TranslationUnit] = []
         for name, is_cuda, files, wrappers in (
             ("main.cpp", False, self.cpp_files, self.cpp_wrappers),
@@ -100,7 +113,11 @@ class BuildSpec(msgspec.Struct, frozen=True):
                 TranslationUnit(
                     filename=name,
                     is_cuda=is_cuda,
-                    source=_wrapper_source(files, wrappers),
+                    source=_wrapper_source(
+                        files,
+                        wrappers,
+                        emit_module_anchor=bool(is_cuda and emit_anchor),
+                    ),
                 )
             )
         units += [
@@ -129,15 +146,38 @@ _FFI_INCLUDES = (
 
 
 def _wrapper_source(
-    files: Tuple[str, ...], wrappers: Tuple[Tuple[str, str], ...]
+    files: Tuple[str, ...],
+    wrappers: Tuple[Tuple[str, str], ...],
+    *,
+    emit_module_anchor: bool = False,
 ) -> str:
     lines = list(_FFI_INCLUDES)
+    if emit_module_anchor:
+        lines += [
+            "#include <cstdint>",
+            "#include <cuda_runtime_api.h>",
+        ]
     lines += [f'#include "{path}"' for path in files]
     lines.append("namespace sglang {")
     lines += [
         f"TVM_FFI_DLL_EXPORT_TYPED_FUNC({export_name}, ({kernel_name}));"
         for export_name, kernel_name in wrappers
     ]
+    if emit_module_anchor:
+        lines += [
+            "namespace _lu_anchor {",
+            "__global__ void _lu_module_anchor_kernel() {}",
+            "inline int64_t _lu_query_module_function() {",
+            "  cudaFunction_t fn = nullptr;",
+            "  cudaError_t err = cudaGetFuncBySymbol(",
+            "      &fn, reinterpret_cast<const void*>(&_lu_module_anchor_kernel));",
+            "  if (err != cudaSuccess) return 0;",
+            "  return reinterpret_cast<int64_t>(fn);",
+            "}",
+            "}  // namespace _lu_anchor",
+            "TVM_FFI_DLL_EXPORT_TYPED_FUNC("
+            "_lu_query_module_function, (_lu_anchor::_lu_query_module_function));",
+        ]
     lines.append("}  // namespace sglang")
     return "\n".join(lines) + "\n"
 

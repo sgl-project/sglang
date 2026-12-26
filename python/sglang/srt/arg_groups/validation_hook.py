@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import sys
 from typing import Any, Collection, Dict, List, Optional
 
 from sglang.srt.arg_groups.arg_utils import (
@@ -40,6 +42,7 @@ from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     describe_kv_events_publisher,
     get_platform,
+    live_update_enabled_of,
     num_dp_ranks_of,
 )
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
@@ -325,6 +328,74 @@ def validate_training_free_loop(server_args: Any) -> None:
         raise ValueError(
             "--training-free-loop is not supported with " + ", ".join(unsupported)
         )
+
+
+def validate_live_update(server_args: Any) -> None:
+    """Refuse --enable-live-update on configurations outside its first-version scope."""
+    cfg = resolving_view(server_args)
+    if not live_update_enabled_of(cfg):
+        return
+
+    platform = get_platform()
+    errors = []
+    if sys.version_info < (3, 12):
+        errors.append("Python < 3.12")
+    if not cfg.admin_api_key:
+        errors.append("missing --admin-api-key")
+    if (
+        not platform.is_cuda
+        or platform.is_hip
+        or not re.fullmatch(r"cuda(?::\d+)?", cfg.device or "cuda")
+    ):
+        errors.append("non-NVIDIA CUDA device")
+    if envs.SGLANG_RUST_SERVER.get():
+        errors.append("SGLANG_RUST_SERVER")
+    if cfg.weight_cache_mode == "client":
+        errors.append("--weight-cache-mode client")
+    if (
+        cfg.cuda_graph_persistence is not None
+        or cfg.cuda_graph_persistence_config is not None
+    ):
+        errors.append("persistent CUDA graph archives")
+    if cfg.disaggregation_mode != "null" or attn_dp_enabled_of(cfg):
+        errors.append("disaggregation or attention DP")
+    if cfg.startup_weight_load_mode == "overlap":
+        errors.append("overlapping weight load")
+    if "unlimited_ocr_v2" in (
+        cfg.attention_backend,
+        cfg.prefill_attention_backend,
+        cfg.decode_attention_backend,
+    ):
+        errors.append("Unlimited-OCR v2")
+    single = (
+        "nnodes",
+        "pp_size",
+        "dp_size",
+        "dcp_size",
+        "tokenizer_worker_num",
+        "detokenizer_worker_num",
+    )
+    excluded = (
+        "encoder_only",
+        "skip_tokenizer_init",
+        "speculative_algorithm",
+        "enable_lora",
+        "lora_paths",
+        "enable_hierarchical_cache",
+        "enable_unified_memory",
+        "enable_eplb",
+        "elastic_ep_backend",
+        "enable_megakernel",
+        "enable_amd_monokernel",
+        "enable_torch_compile",
+        "use_ray",
+        "grpc_mode",
+        "enable_pd_role_switch",
+    )
+    errors.extend("--" + k.replace("_", "-") for k in single if getattr(cfg, k) > 1)
+    errors.extend("--" + k.replace("_", "-") for k in excluded if getattr(cfg, k))
+    if errors:
+        raise ValueError("--enable-live-update does not support " + ", ".join(errors))
 
 
 def check_pipeline_parallel_compat(cfg: Any) -> None:
