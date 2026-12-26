@@ -374,7 +374,7 @@ sgl-eval run ruler2 \\
     if (["mi355x", "mi350x"].includes(raw.match.hw) && raw.match.quant === "mxfp4") {
       return {
         ...raw,
-        env: ["SGLANG_USE_AITER=1", "SGLANG_SET_CPU_AFFINITY=0"],
+        env: ["SGLANG_USE_AITER=1", "SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST=1"],
         flags: [
           "--model-path {{MODEL_NAME}}",
           "--dsa-prefill-backend triton",
@@ -384,14 +384,13 @@ sgl-eval run ruler2 \\
           "--tp-size 4",
           "--reasoning-parser glm45",
           "--tool-call-parser glm47",
-          "--max-running-requests 16",
-          "--disable-prefill-cuda-graph",
-          "--cuda-graph-max-bs-decode 16",
-          "--chunked-prefill-size 16384",
-          "--watchdog-timeout 900",
           "--kv-cache-dtype fp8_e4m3",
           "--mem-fraction-static 0.85",
           "--context-length 131072",
+          "--speculative-algorithm EAGLE",
+          "--speculative-num-steps 3",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-draft-tokens 4",
         ],
       };
     }

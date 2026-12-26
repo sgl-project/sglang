@@ -111,7 +111,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
       <td><a href="https://huggingface.co/OneNexus/GLM-5.4-MXFP4"><code>OneNexus/GLM-5.4-MXFP4</code></a></td>
       <td>MXFP4 (W4A4)</td>
       <td className="text-right">~413 GiB</td>
-      <td>Quark checkpoint for AMD Instinct MI350X: MXFP4 W4A4 routed experts in layers 3–77, BF16 elsewhere. Runs on four GPUs with <code>TP4</code>; the recipe does not use MTP.</td>
+      <td>Quark checkpoint for AMD Instinct MI350X: MXFP4 W4A4 routed experts in layers 3–77, BF16 elsewhere. Runs on four GPUs with <code>TP4</code> and MTP <code>3/1/4</code>, using the built-in MTP layer.</td>
     </tr>
     <tr>
       <td><a href="https://huggingface.co/RadixArk/GLM-5.4-INT8"><code>RadixArk/GLM-5.4-INT8</code></a></td>
@@ -217,7 +217,7 @@ SGLang's `glm_loop` configuration hooks automatically resolve model-specific set
       <td><strong>AMD Instinct MI350X and MI355X</strong></td>
       <td>Single Node (8 GPUs; 4 for MXFP4)</td>
       <td>Supported in the selector (Not Verified)</td>
-      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>. On MI350X, <code>OneNexus/GLM-5.4-MXFP4</code> runs <code>TP4</code> with FP8 KV (131,072 tokens) and no MTP.</td>
+      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>. On MI350X, <code>OneNexus/GLM-5.4-MXFP4</code> runs <code>TP4</code> with FP8 KV (131,072 tokens) and MTP <code>3/1/4</code>.</td>
     </tr>
   </tbody>
 </table>
