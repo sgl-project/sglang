@@ -588,6 +588,68 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertFalse(voted_extend)
         self.assertEqual(seen_dllm_prefill, [False])
 
+        # Multi-block dLLM DP padding requires every non-idle rank visible here
+        # to match bucket_tokens so padded active tails do not replay.
+        runner_cls = dp_attn.PrefillCudaGraphRunner
+        multi_cfg = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=128,
+            requires_separate_context_encoding=False,
+        )
+        single_cfg = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=32,
+            requires_separate_context_encoding=False,
+        )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=multi_cfg,
+        ):
+            self.assertTrue(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    None, SimpleNamespace(dllm_algorithm="LowConfidence")
+                )
+            )
+            self.assertFalse(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    object(), SimpleNamespace(dllm_algorithm="Gemma4Renoise")
+                )
+            )
+            self.assertFalse(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    None, SimpleNamespace(dllm_algorithm=None)
+                )
+            )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=single_cfg,
+        ):
+            self.assertFalse(
+                runner_cls._requires_exact_dllm_dp_bucket(
+                    None, SimpleNamespace(dllm_algorithm="LowConfidence")
+                )
+            )
+
+        exact_runner = SimpleNamespace(
+            _require_exact_dllm_dp_bucket=True,
+            _backend_prefill_graph_replay_matches_eager=None,
+        )
+        for counts, bucket, expected in (
+            ([64, 128], 128, False),
+            ([0, 128], 128, True),
+            ([0], 32, True),
+            ([128, 128], 128, True),
+        ):
+            self.assertIs(
+                runner_cls.can_replay_dp_padding(exact_runner, counts, bucket),
+                expected,
+            )
+        ar_runner = SimpleNamespace(
+            _require_exact_dllm_dp_bucket=False,
+            _backend_prefill_graph_replay_matches_eager=None,
+        )
+        self.assertTrue(runner_cls.can_replay_dp_padding(ar_runner, [64, 128], 128))
+
 
 class TestDPShutdownVote(CustomTestCase):
     """A ShutdownReq honored on one attention-DP rank reaches every rank

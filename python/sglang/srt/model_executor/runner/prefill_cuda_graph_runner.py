@@ -184,6 +184,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
 )
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_flags,
     get_forward,
@@ -475,6 +476,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # Full graphs of a model with an engram hasher: its staged history rows.
     _engram_history: Optional[torch.Tensor] = None
     dllm_attention = None
+    _require_exact_dllm_dp_bucket = False
 
     @property
     def captured_mha_companion(self) -> bool:
@@ -491,6 +493,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
         super().__init__(model_runner)
         self.dllm_attention = model_runner.attn_backend.dllm_attention
+        self._require_exact_dllm_dp_bucket = (
+            self._requires_exact_dllm_dp_bucket(
+                self.dllm_attention, model_runner.server_args
+            )
+            if self.dllm_attention is None
+            and get_exec().dllm.dllm_algorithm is not None
+            else False
+        )
         self._backend_can_run_prefill_cuda_graph = (
             self.dllm_attention.can_run_prefill_cuda_graph
             if self.dllm_attention is not None
@@ -1693,7 +1703,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if dllm_prefill is True:
             # LLaDA chunks use bidirectional attention. Until padded-tail KV
             # semantics have parity coverage, require an exact capture bucket.
-            if num_tokens is None or num_tokens not in self.capture_num_tokens:
+            cg_config = (
+                get_exec().graph.cuda_graph_config
+                if get_context().is_config_namespace_published("exec")
+                else None
+            )
+            configured_bs = cg_config.prefill.bs if cg_config is not None else None
+            if (
+                num_tokens is None
+                or num_tokens not in self.capture_num_tokens
+                or (configured_bs is not None and num_tokens not in configured_bs)
+            ):
                 return False
             if self.prefill_backend_name != Backend.BREAKABLE:
                 return False
@@ -1760,7 +1780,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return True
 
+    @staticmethod
+    def _requires_exact_dllm_dp_bucket(dllm_attention: Any, server_args: Any) -> bool:
+        if dllm_attention is not None or server_args.dllm_algorithm is None:
+            return False
+        from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
+
+        dllm_config = DllmConfig.from_server_args(server_args)
+        return dllm_config is not None and uses_multi_block_prefill(dllm_config)
+
     def can_replay_dp_padding(self, logical_counts, bucket_tokens) -> bool:
+        # Block-causal dLLM prefill graphs require every non-idle rank visible
+        # here to match bucket_tokens until padded-tail KV has parity coverage.
+        if self._require_exact_dllm_dp_bucket and any(
+            count and count != bucket_tokens for count in logical_counts
+        ):
+            return False
         route_matches = self._backend_prefill_graph_replay_matches_eager
         # Request-count checks already passed the local votes. Recheck every
         # rank's reduction route against the shared bucket before DP padding.

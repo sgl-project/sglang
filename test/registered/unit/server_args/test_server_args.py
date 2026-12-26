@@ -1594,23 +1594,52 @@ class TestPrepareServerArgs(CustomTestCase):
             self.assertEqual(dllm_prefill_graph_alignment(args), 32)
 
     def test_deepep_leaves_unset_dllm_prefill_buckets_for_memory_sizing(self):
-        # Fabricating generic buckets here would make memory_hook's `bs is None`
-        # guard false, so the exact dLLM schedule would never be installed.
+        # Multi-block dLLM defers DeepEP bucket generation to memory sizing,
+        # while default single-block keeps the baseline 2048 DeepEP schedule.
         from sglang.srt.arg_groups.cuda_graph_hook import apply_deepep_adjustments
 
-        config = CudaGraphConfig(
-            prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=512)
+        multi_cfg = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=128,
+            requires_separate_context_encoding=False,
         )
-        args = SimpleNamespace(
+        multi_args = SimpleNamespace(
             dllm_algorithm="LowConfidence",
-            cuda_graph_config=config,
+            cuda_graph_config=CudaGraphConfig(
+                prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=512)
+            ),
             moe_a2a_backend="deepep",
             _resolved_overrides=[],
         )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=multi_cfg,
+        ):
+            apply_deepep_adjustments(multi_args)
+        self.assertIsNone(resolving_view(multi_args).cuda_graph_config.prefill.bs)
 
-        apply_deepep_adjustments(args)
-
-        self.assertIsNone(resolving_view(args).cuda_graph_config.prefill.bs)
+        single_cfg = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=32,
+            requires_separate_context_encoding=False,
+        )
+        single_args = SimpleNamespace(
+            dllm_algorithm="LowConfidence",
+            cuda_graph_config=CudaGraphConfig(
+                prefill=PhaseConfig(backend=Backend.BREAKABLE)
+            ),
+            moe_a2a_backend="deepep",
+            _resolved_overrides=[],
+        )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=single_cfg,
+        ):
+            apply_deepep_adjustments(single_args)
+        resolved_prefill = resolving_view(single_args).cuda_graph_config.prefill
+        self.assertEqual(resolved_prefill.max_bs, 2048)
+        self.assertTrue(resolved_prefill.bs)
+        self.assertTrue(all(b % 8 == 0 for b in resolved_prefill.bs))
 
     def test_dllm_prefill_bucket_grid_is_the_block_size(self):
         # The alignment does not read the page size at all, because

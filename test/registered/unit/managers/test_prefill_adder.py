@@ -2757,6 +2757,69 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
         self.assertTrue(capped_outcome.admitted)
         self.assertEqual(capped_req.extend_end, 64)
 
+        # Unaligned separate-context requests (Gemma4Renoise) keep the unchunked
+        # input cap so a later request waits whole when remaining budget is short.
+        sep_cfg = DllmConfig(
+            algorithm="Gemma4Renoise",
+            algorithm_config={},
+            block_size=256,
+            mask_id=-1,
+            max_running_requests=128,
+            requires_separate_context_encoding=True,
+            prefill_block_size=256,
+        )
+        self.assertEqual(
+            block_quota(sep_cfg, input_tokens=16384, is_prefill=False), 16384
+        )
+        sep_cache = RadixCache.create_simulated(page_size=1)
+        sep_alloc = MagicMock()
+        sep_alloc.page_size = 1
+        sep_alloc.available_size.return_value = 40000
+        sep_alloc.request_slot_reserve.return_value = 0
+        sep_alloc.sub_pool_roles.return_value = (None, (), None)
+        sep_alloc.create_prefill_budget.side_effect = lambda tc, **kwargs: (
+            PrefillBudget(sep_alloc, tc, **kwargs)
+        )
+        sep_cache.token_to_kv_pool_allocator = sep_alloc
+        sep_adder = PrefillAdder(
+            page_size=1,
+            tree_cache=sep_cache,
+            token_to_kv_pool_allocator=sep_alloc,
+            running_batch=ScheduleBatch(reqs=[]),
+            new_token_ratio=0.7,
+            rem_input_tokens=16384,
+            rem_chunk_tokens=None,
+            num_mixed_decode_tokens=0,
+            block_tokens=block_quota(sep_cfg, input_tokens=16384, is_prefill=True),
+        )
+        sep_admission = DllmAdmission(sep_cfg, sep_adder)
+        sep_first = Req(
+            rid="sep-1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 10000),
+            sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+            vocab_size=32,
+            dllm_config=sep_cfg,
+        )
+        sep_second = Req(
+            rid="sep-2",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 8000),
+            sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+            vocab_size=32,
+            dllm_config=sep_cfg,
+        )
+        for sep_req in (sep_first, sep_second):
+            sep_req.init_next_round_input(sep_cache)
+        self.assertTrue(
+            sep_admission.add_incoming(sep_first, truncation_align_size=None).admitted
+        )
+        self.assertEqual(sep_first.extend_end, 10000)
+        self.assertFalse(
+            sep_admission.add_incoming(sep_second, truncation_align_size=None).admitted
+        )
+        self.assertEqual(len(sep_adder.can_run_list), 1)
+
     def test_dllm_large_prefill_advances_decode_position_offset(self):
         from array import array
 
@@ -2986,6 +3049,27 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
                 PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
             )
             forward_batch.input_ids = [1] * 32
+
+            from sglang.srt.model_executor.cuda_graph_config import (
+                CudaGraphConfig,
+                PhaseConfig,
+            )
+
+            with get_context().override_server_args(
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(backend="breakable", bs=[24, 88, 128])
+                )
+            ):
+                runner.capture_num_tokens = [32, 96, 128]
+                self.assertFalse(
+                    PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
+                )
+                forward_batch.input_ids = [1] * 128
+                self.assertTrue(
+                    PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
+                )
+                forward_batch.input_ids = [1] * 32
+                runner.capture_num_tokens = [32, 128]
 
             mock_is_hip.return_value = True
             self.assertFalse(

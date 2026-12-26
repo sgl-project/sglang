@@ -1299,7 +1299,7 @@ class PrefillAdder:
 
         # Without chunking, allow the first request even above the input cap.
         if (
-            block is None
+            (block is None or block.align is None)
             and not self.has_chunk_budget
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens

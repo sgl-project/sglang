@@ -28,8 +28,6 @@ def block_quota(
     config: DllmConfig, *, input_tokens: int, is_prefill: bool | None = None
 ) -> int:
     if config.requires_separate_context_encoding:
-        if is_prefill is False:
-            return config.max_running_requests * config.block_size
         return input_tokens
     block_width = config.prefill_block_size if is_prefill else config.block_size
     return config.max_running_requests * block_width
