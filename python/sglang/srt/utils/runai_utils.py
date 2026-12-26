@@ -3,8 +3,10 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/runai_utils.py
 
 import hashlib
+import json
 import logging
 import os
+import struct
 from pathlib import Path
 
 from sglang.srt.environ import envs
@@ -12,6 +14,7 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SCHEMES = ["s3://", "gs://", "az://"]
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 # Design Pattern: Single Metadata Download Before Process Launch
 
@@ -48,6 +51,28 @@ def list_safetensors(path: str = "") -> list[str]:
 def is_runai_obj_uri(model_or_path: str | Path) -> bool:
     # Cast to str to handle pathlib.Path inputs which lack string methods (like .lower)
     return str(model_or_path).lower().startswith(tuple(SUPPORTED_SCHEMES))
+
+
+def read_safetensors_header(path: str) -> dict:
+    """Read and parse only the JSON header of a safetensors file via RunAI FileStreamer."""
+    from runai_model_streamer import FileChunks, FileStreamer
+
+    with FileStreamer() as fs:
+
+        def _read(offset: int, size: int) -> bytes:
+            fs.stream_files([FileChunks.contiguous(0, path, offset, [size])])
+            data = b"".join(buf.numpy().tobytes() for _, _, buf in fs.get_chunks())
+            if len(data) < size:
+                raise ValueError(
+                    f"Truncated safetensors read in {path}: "
+                    f"expected {size} bytes at offset {offset}, got {len(data)}"
+                )
+            return data
+
+        (header_len,) = struct.unpack("<Q", _read(0, 8))
+        if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(f"Invalid safetensors header size {header_len} in {path}")
+        return json.loads(_read(8, header_len))
 
 
 class ObjectStorageModel:

@@ -186,6 +186,7 @@ from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
     configure_aux_hidden_state_capture,
+    configure_dspark_aux_stream,
     get_attention_backend,
     resolve_attention_backend_strs,
 )
@@ -977,6 +978,13 @@ class ModelRunner:
         )
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        # Select the target's stream before install_megakernel reads it.
+        configure_dspark_aux_stream(
+            model=self.model,
+            dflash_use_aux_hidden_state=self.spec_aux_config.dflash_use_aux_hidden_state,
+            is_dspark=self.spec_aux_config.is_dspark,
+            draft_hf_config=self.spec_aux_config.draft_hf_config,
+        )
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,

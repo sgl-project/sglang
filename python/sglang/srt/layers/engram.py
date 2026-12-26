@@ -2004,7 +2004,10 @@ class EngramEmbedding(nn.Module):
         n = indices.shape[0]
         if padding.is_max_len():
             # Every rank holds n padded rows, so the counts survive a graph capture.
-            full = get_global_dp_buffer_len() == self.tp_size * n
+            # global_dp_buffer_len can be None when MLP/attn TP gather is disabled
+            # (e.g. DeepEP + --enable-dp-lm-head).
+            global_len = get_global_dp_buffer_len()
+            full = global_len is None or global_len == self.tp_size * n
             return [n] * self.tp_size if full else None
         if torch.cuda.is_current_stream_capturing():
             return None
@@ -2022,6 +2025,15 @@ class EngramEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Look up every DP rank's indices in the global DP buffer and reduce them."""
         rows = get_global_dp_buffer_len()
+        if rows is None:
+            padding = forward_batch.dp_padding_mode
+            if padding is not None and padding.is_max_len():
+                rows = get_parallel().attn_dp_size * indices.shape[0]
+            else:
+                raise RuntimeError(
+                    "Engram DP global-buffer lookup requires global_dp_buffer_len "
+                    "when dp_padding_mode is not MAX_LEN."
+                )
         ids_global = torch.empty(
             (rows, *indices.shape[1:]), dtype=indices.dtype, device=indices.device
         )
