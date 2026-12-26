@@ -3,6 +3,16 @@
 import platform as _platform
 import sys as _sys
 
+from sglang.srt.environ import envs as _envs
+
+if (
+    _envs.SGLANG_LIVE_UPDATE_PKG_ROOT.get()
+    and _envs.SGLANG_LIVE_UPDATE_RECORD_DIR.get()
+):
+    from sglang.srt.live_update.bootstrap import arm_from_copy as _arm_from_copy
+
+    _arm_from_copy()
+
 from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as _is_hip
 
 # sglang.srt.environ must run before anything imports torch or FlashInfer:

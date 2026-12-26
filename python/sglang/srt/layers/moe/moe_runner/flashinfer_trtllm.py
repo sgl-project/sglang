@@ -41,6 +41,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_fused_func,
 )
 from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import run_cuda_mxfp4_moe
+from sglang.srt.layers.moe.utils import RoutingMethodType
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import (
     get_context,
@@ -1055,6 +1056,11 @@ class FlashInferTrtllmFp8MoeQuantInfo(MoeQuantInfo):
     activation_type: int | None = None
 
 
+def _use_bf16_routing_logits(routing_method: int) -> bool:
+    # DeepSeekV3 applies a correction bias before top-k. Keep close scores distinct.
+    return routing_method != RoutingMethodType.DeepSeekV3
+
+
 def _run_fp8_per_tensor_scale_moe(
     hidden_states: torch.Tensor,
     topk_output,
@@ -1063,7 +1069,6 @@ def _run_fp8_per_tensor_scale_moe(
     use_routed_topk: bool,
 ) -> torch.Tensor:
     from sglang.srt.layers.moe.topk import TopKOutputChecker
-    from sglang.srt.layers.moe.utils import RoutingMethodType
 
     assert quant_info.w13_input_scale is not None
     assert quant_info.output1_scales_scalar is not None
@@ -1120,10 +1125,8 @@ def _run_fp8_per_tensor_scale_moe(
     else:
         assert TopKOutputChecker.format_is_bypassed(topk_output)
         config = topk_output.topk_config
-        # DeepSeekV3 routing picks experts from sigmoid(logits) + bias; keep the
-        # gate's FP32 logits so close scores aren't rounded together in BF16.
         routing_logits = topk_output.router_logits
-        if quant_info.routing_method_type != RoutingMethodType.DeepSeekV3:
+        if _use_bf16_routing_logits(quant_info.routing_method_type):
             routing_logits = routing_logits.to(torch.bfloat16)
         result = trtllm_fp8_per_tensor_scale_moe_wrapper(
             routing_logits=routing_logits,

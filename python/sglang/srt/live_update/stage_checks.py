@@ -8,9 +8,10 @@ separate registration here.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Iterator, Mapping, Optional, Sequence
 
+from sglang.srt.live_update.bindings import bind
 from sglang.srt.live_update.plan import STAGE_LEVEL, Level
 from sglang.srt.live_update.recorder import (
     FORWARD_MARKER,
@@ -51,6 +52,7 @@ _OVERLAP_BOUNDARIES = (
 # Independent expectations for the boundaries checked below. Iterating just
 # STAGE_MARKERS would miss a deleted marker or one assigned to the wrong stage.
 _REQUIRED_MARKERS = {
+    **STAGE_MARKERS,
     **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
@@ -104,8 +106,7 @@ def _iter_immediate_calls(
             if node.generators:
                 stack.append(node.generators[0].iter)
             continue
-        for child in reversed(list(ast.iter_child_nodes(node))):
-            stack.append(child)
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _call_receiver_and_name(func: ast.expr) -> tuple[str, str]:
@@ -181,8 +182,7 @@ def _check_init_model_worker(
     saw = tuple(top_stages)
     if len(saw) == len(INIT_MODEL_WORKER_CALLS) and saw != INIT_MODEL_WORKER_CALLS:
         errors.append(
-            "Scheduler.init_model_worker stage order changed: "
-            f"expected {INIT_MODEL_WORKER_CALLS}, saw {saw}"
+            f"Scheduler.init_model_worker stage order changed: expected {INIT_MODEL_WORKER_CALLS}, saw {saw}"
         )
 
     # Both overlap hooks are conditional. Ignore unrelated calls and don't
@@ -200,8 +200,21 @@ def _check_init_model_worker(
     return errors
 
 
+def _decorator_errors(defs, rel_path, pattern, stage):
+    expected = f"record_stage(Stage.{stage.name})"
+    for name, fn in defs.items():
+        if name == pattern or (pattern.startswith("*.") and name.endswith(pattern[1:])):
+            decorators = [
+                ast.unparse(d)
+                for d in fn.decorator_list
+                if isinstance(d, ast.Call) and ast.unparse(d.func) == "record_stage"
+            ]
+            if decorators != [expected]:
+                yield f"{rel_path}::{name} requires @{expected}"
+
+
 def check_stage_markers(
-    sglang_root: Optional[Path] = None,
+    sglang_root: Path | None = None,
     markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
     extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
 ) -> tuple[str, ...]:
@@ -233,12 +246,25 @@ def check_stage_markers(
             continue
         if fp not in parsed:
             tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
-            parsed[fp] = _collect_qualnames(tree)
+            try:
+                parsed[fp] = bind(tree, rel_path)
+            except ImportError as exc:
+                errors.append(str(exc))
+                # Report call-order drift even if another marker was removed.
+                parsed[fp] = _collect_qualnames(tree)
         if not _matches_sync_qualname(parsed[fp], pattern):
             errors.append(
                 f"Synchronous marker callable not found: {rel_path}::{pattern}"
             )
+        if stage := markers.get((rel_path, pattern)):
+            errors.extend(_decorator_errors(parsed[fp], rel_path, pattern, stage))
 
+    errors.extend(_check_calls(root, parsed, check_worker))
+    return tuple(errors)
+
+
+def _check_calls(root, parsed, check_worker):
+    errors = []
     lmu_fp = root / LOAD_MODEL_UTILS
     if lmu_fp in parsed:
         lm_fn = parsed[lmu_fp].get("load_model_with_memory_saver")
@@ -264,4 +290,4 @@ def check_stage_markers(
                 _check_init_model_worker(init_mw, require_overlap=check_worker)
             )
 
-    return tuple(errors)
+    return errors

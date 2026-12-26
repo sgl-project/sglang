@@ -70,6 +70,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
+    get_graph_memory_saver_tag,
     sync_graph_pool_reader_events,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
@@ -145,6 +146,7 @@ class SchedulerWeightUpdaterManager:
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
+    _released_graph_tags: tuple[str, ...] = ()
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
@@ -153,6 +155,9 @@ class SchedulerWeightUpdaterManager:
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
+        if adapter := getattr(self.scheduler, "live_update_adapter", None):
+            # A partial or in-memory write has no confirmed restart source.
+            adapter.weights_replayable = False
         # Edge-trigger weight_load_duration_seconds at the end of each
         # update_weights_from_* call. Engine is paused during the update so
         # the periodic log_stats path can't carry this.
@@ -222,6 +227,8 @@ class SchedulerWeightUpdaterManager:
                 )
             if not success:
                 logger.error(message)
+            elif adapter := getattr(self.scheduler, "live_update_adapter", None):
+                adapter.weights_replayable = True
             return UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
             )
@@ -610,7 +617,17 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             sync_graph_pool_reader_events()
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            active_tag = get_graph_memory_saver_tag()
+            phys_tags = (
+                (GPU_MEMORY_TYPE_CUDA_GRAPH,)
+                if active_tag == GPU_MEMORY_TYPE_CUDA_GRAPH
+                else (active_tag, GPU_MEMORY_TYPE_CUDA_GRAPH)
+            )
+            if active_tag != GPU_MEMORY_TYPE_CUDA_GRAPH:
+                torch.get_device_module().synchronize()
+            for ptag in phys_tags:
+                self.memory_saver_adapter.pause(ptag)
+            self._released_graph_tags = phys_tags
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
@@ -629,7 +646,10 @@ class SchedulerWeightUpdaterManager:
         tags = self.offload_tags.intersection(tags)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            phys_tags = self._released_graph_tags or (GPU_MEMORY_TYPE_CUDA_GRAPH,)
+            for ptag in reversed(phys_tags):
+                self.memory_saver_adapter.resume(ptag)
+            self._released_graph_tags = ()
             self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:

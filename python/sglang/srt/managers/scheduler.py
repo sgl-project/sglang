@@ -52,11 +52,13 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_resources,
     get_schedule,
     get_serving,
     get_spec,
     install_model_execution_configs,
     is_scheduler_io_rank,
+    live_update_enabled_of,
     publish,
     spawn_world_rank,
 )
@@ -581,6 +583,11 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+
+def _prefill_slot_limit(available: int, running: int) -> int:
+    """Choose how many of the already available slots to use."""
+    return available
 
 
 class Scheduler(
@@ -1459,6 +1466,12 @@ class Scheduler(
             # before graph capture and KV sizing account for its memory.
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
+        if (
+            live_update_enabled_of(get_exec().features)
+            and get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        ):
+            get_resources().graph_tms_slot = 0
         self.init_all_attention_backends()
         self.init_all_cuda_graphs()
 
@@ -2448,6 +2461,13 @@ class Scheduler(
             ]
         )
 
+        self.live_update_adapter = None
+        if live_update_enabled_of(get_exec().features):
+            from sglang.srt.live_update.worker import init_rank
+
+            self.live_update_adapter = init_rank(self, get_parallel().tp_rank)
+            self._request_dispatcher += self.live_update_adapter.dispatcher
+
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.
 
@@ -2461,6 +2481,13 @@ class Scheduler(
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
         }
+
+        if getattr(self, "live_update_adapter", None) is not None:
+            result_dict["live_weight_source"] = (
+                self.model_config.model_path,
+                get_model().load_format,
+                get_serving().weight_version,
+            )
 
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
@@ -2592,6 +2619,10 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
+            gate = getattr(self, "live_update_adapter", None)
+            if gate is not None and gate.closed:
+                gate.wait_for_release()
+                continue
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2636,6 +2667,10 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
+            gate = getattr(self, "live_update_adapter", None)
+            if gate is not None and gate.closed:
+                gate.wait_for_release()
+                continue
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2784,9 +2819,11 @@ class Scheduler(
             for req in list(released):
                 self._add_request_to_queue(req)
         local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause or live update.
+        adapter = getattr(self, "live_update_adapter", None)
         if (
             not self.pause_state.holds_inputs()
+            and not (adapter is not None and adapter.closed)
             and get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
@@ -2798,10 +2835,14 @@ class Scheduler(
             received_reqs, stop_at_pause=stop_at_pause
         )
 
+        if adapter is not None:
+            recv_reqs = adapter.filter_requests(recv_reqs)
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
         self.process_input_requests(recv_reqs)
+        if adapter is not None:
+            adapter.after_ingest()
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -3456,6 +3497,7 @@ class Scheduler(
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         self.load_inquirer = SchedulerLoadInquirer(
+            live_update_enabled=getattr(self, "live_update_adapter", None) is not None,
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
             get_max_running_requests=self.get_max_running_requests,
@@ -5526,7 +5568,13 @@ class Scheduler(
             # A beam candidate owns beam_width rows once decoding.
             res = min(res, row_budget // beam_width)
 
-        return res
+        if getattr(self, "live_update_adapter", None) is None:
+            return res
+        # Preserve zero/negative budgets and progress. A policy can only
+        # reduce a positive budget after the scheduler accounts for beam rows.
+        if res <= 1 or type(res) is not int or type(running_bs) is not int:
+            return res
+        return min(res, max(1, _prefill_slot_limit(res, running_bs)))
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -8520,6 +8568,8 @@ def dispatch_event_loop(scheduler: Scheduler):
             scheduler,
             _dispatch_event_loop_once,
         )
+    if (adapter := getattr(scheduler, "live_update_adapter", None)) is not None:
+        return adapter.run_loop(_dispatch_event_loop_once)
     return _dispatch_event_loop_once(scheduler)
 
 
