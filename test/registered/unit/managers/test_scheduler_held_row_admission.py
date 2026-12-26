@@ -22,6 +22,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
@@ -78,6 +79,7 @@ class _Adder(PrefillAdder):
         self.new_chunked_req = None
         self.remaining_mm_patches = None
         self.rem_chunk_tokens = 0
+        self.cuts = PrefillCuts(page_size=1)
         self.chunked_req_waits = False
 
     def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):

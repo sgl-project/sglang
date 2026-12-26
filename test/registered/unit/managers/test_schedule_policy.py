@@ -326,6 +326,27 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         planner.ranker.sort(queue, set(), processed_tokens=3000)
         self.assertEqual(queue, [old_long, new_short])
 
+    def test_reservations_leave_a_dcp_checkpoint_or_the_final_tail(self):
+        """A short waiter can strand a continuation below its checkpoint grid."""
+        for remaining, budget, sizes, expected in (
+            (1024, 256, [224], 256),
+            (1024, 256, [96, 104], 160),
+            (1024, 256, [96, 96], 64),
+            (1024, 48, [40], 8),
+            (43, 80, [32], 48),
+            (43, 79, [32], 79),
+        ):
+            with self.subTest(remaining=remaining, budget=budget, sizes=sizes):
+                limit = self.planner.next_chunk_tokens(
+                    self.make_req("continuation", remaining, cached=64),
+                    [self.make_req(str(i), n) for i, n in enumerate(sizes)],
+                    budget,
+                    page_size=8,
+                    mamba_chunk_grid=64,
+                    processed_tokens=0,
+                )
+                self.assertEqual(limit, expected)
+
     def test_chunk_limit_reserves_whole_pages_only_for_requests_ranked_ahead(self):
         page = 256
         continuation = self.make_req("continuation", 16384)

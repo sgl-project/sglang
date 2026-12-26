@@ -520,6 +520,7 @@ class SchedulePlanner:
         page_size: int,
         *,
         processed_tokens: int,
+        mamba_chunk_grid: int = 1,
     ) -> int:
         """The most tokens the chunked request may take this pass out of
         ``budget``; 0 skips it."""
@@ -531,6 +532,11 @@ class SchedulePlanner:
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
         )
+        # A sub-grid cut can cost DCP every later checkpoint. Protect one
+        # interval when it fits, or just the page-rounded final tail.
+        minimum = page_size
+        if page_size < mamba_chunk_grid <= budget:
+            minimum = ceil_div(min(remaining, mamba_chunk_grid), page_size) * page_size
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
@@ -542,7 +548,7 @@ class SchedulePlanner:
             charge += prefill_replay_len(req, cached)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
+                or reserved + charge > budget - minimum
             ):
                 break
             reserved += charge
