@@ -8,12 +8,18 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 import torch
 from transformers import ProcessorMixin
+from transformers.image_processing_utils import BatchFeature
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DEFERRED_IMAGE_PREPROCESS_KEY,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    plan_deferred_exact_gpu_images,
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
@@ -26,6 +32,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -517,6 +524,7 @@ def _passthrough_video_metadata(video, video_config):
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
+    supports_deferred_image_preprocess = True
     smart_rgb_conversion = True
     generates_input_ids_from_raw_prompt = True
     video_preprocessing_device = "cpu"
@@ -636,6 +644,154 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         result["input_ids"] = torch.tensor([input_ids], dtype=torch.long)
         result["attention_mask"] = torch.ones_like(result["input_ids"])
         return result
+
+    def _try_process_deferred_images(
+        self,
+        base_output,
+        mm_tokens: MultimodalSpecialTokens,
+        processor=None,
+        **kwargs,
+    ):
+        """Stage eligible GLM-V images for deferred ``mm.resize_rgb`` on the vision rank."""
+        if (
+            not self.supports_deferred_image_preprocess
+            or not base_output.images
+            or base_output.videos
+            or base_output.audios
+            or any(isinstance(item, dict) for item in base_output.images)
+        ):
+            return None
+
+        resolved_processor, _ = self._resolve_processor(processor)
+        processor_device = self._processor_call_device(
+            resolved_processor, has_videos=False
+        )
+        image_kwargs = dict(self.image_config or {})
+        planned = plan_deferred_exact_gpu_images(
+            resolved_processor.image_processor,
+            base_output.images,
+            image_kwargs,
+            mm_feature_transport=self._feature_transport.mm_feature_transport,
+            processor_device=processor_device,
+            transport_dtype=self._pixel_values_dtype,
+            packed_uint8=False,
+        )
+        if not any(staged is not None for staged in planned):
+            return None
+
+        eager_indices = [idx for idx, staged in enumerate(planned) if staged is None]
+        eager_features: list[torch.Tensor] = []
+        eager_grids: list[torch.Tensor] = []
+        if eager_indices:
+            eager_images = [base_output.images[idx] for idx in eager_indices]
+
+            def _run_eager(dev: Optional[str]):
+                call_kwargs = dict(image_kwargs)
+                if dev is not None:
+                    call_kwargs["device"] = dev
+                with self._temporary_fast_processor_cuda_pool(dev):
+                    out = resolved_processor.image_processor(
+                        images=eager_images, return_tensors="pt", **call_kwargs
+                    )
+                    self._move_processor_output_to_cpu(out)
+                return out
+
+            eager_result = retry_on_cpu_after_gpu_oom(
+                lambda: _run_eager(processor_device),
+                lambda: _run_eager("cpu"),
+                device=processor_device if self.retry_on_cpu_after_gpu_oom else None,
+                what=f"GLM-V image preprocessing of {len(eager_images)} image(s)",
+            )
+            grid_tensor = torch.as_tensor(
+                eager_result["image_grid_thw"], dtype=torch.long
+            )
+            lengths = grid_tensor.prod(dim=1).tolist()
+            eager_features = [
+                part.contiguous()
+                for part in eager_result["pixel_values"].split(lengths)
+            ]
+            eager_grids = [row for row in grid_tensor]
+
+        features: list[Optional[torch.Tensor]] = [None] * len(base_output.images)
+        grids: list[Optional[torch.Tensor]] = [None] * len(base_output.images)
+        specs: list[Optional[object]] = [None] * len(base_output.images)
+        for idx, staged in enumerate(planned):
+            if staged is not None:
+                features[idx], grids[idx], specs[idx] = staged
+        for idx, feature, grid in zip(eager_indices, eager_features, eager_grids):
+            features[idx] = feature
+            grids[idx] = grid
+
+        image_grid_thw = torch.stack([g for g in grids if g is not None], dim=0)
+        merge_length = resolved_processor.image_processor.merge_size**2
+        counts = (image_grid_thw.prod(-1) // merge_length).tolist()
+
+        prompt_ids_future: Optional[Future] = kwargs.get("prompt_ids_future")
+        if prompt_ids_future is not None:
+            base_ids = prompt_ids_future.result()
+        elif envs.SGLANG_MM_AVOID_RETOKENIZE.get() and isinstance(
+            base_output.input_ids, list
+        ):
+            base_ids = base_output.input_ids
+        elif isinstance(base_output.input_text, str):
+            base_ids = self._encode_image_prompt(base_output.input_text)
+        else:
+            return None
+
+        try:
+            input_ids_list = self._expand_input_ids(
+                original_ids=base_ids,
+                counts=counts,
+                placeholder_token_id=mm_tokens.image_token_id,
+            )
+        except ValueError:
+            return None
+
+        input_ids = torch.tensor(input_ids_list, dtype=torch.long)
+        offsets = self.get_mm_item_offsets(input_ids, mm_tokens, Modality.IMAGE)
+        if len(offsets) != len(base_output.images):
+            return None
+
+        mm_items = []
+        for feature, grid, spec, offset in zip(features, grids, specs, offsets):
+            model_specific_data = {"image_grid_thw": grid.unsqueeze(0)}
+            if spec is not None:
+                model_specific_data[DEFERRED_IMAGE_PREPROCESS_KEY] = spec
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=feature,
+                    offsets=[offset],
+                    model_specific_data=model_specific_data,
+                )
+            )
+
+        mm_items = self._finalize_mm_items(mm_items, images=base_output.images)
+        ret = BatchFeature(
+            data={
+                "image_grid_thw": image_grid_thw,
+                "attention_mask": torch.ones(
+                    (1, len(input_ids_list)), dtype=torch.long
+                ),
+            }
+        )
+        return mm_items, input_ids, ret
+
+    def process_and_combine_mm_data(
+        self,
+        base_output,
+        mm_tokens: MultimodalSpecialTokens,
+        processor=None,
+        **kwargs,
+    ):
+        deferred = self._try_process_deferred_images(
+            base_output, mm_tokens, processor=processor, **kwargs
+        )
+        if deferred is not None:
+            return deferred
+        return super().process_and_combine_mm_data(
+            base_output, mm_tokens, processor=processor, **kwargs
+        )
 
     def compute_mrope_positions(self, input_ids, mm_items):
         if not _glm4v_uses_mrope(self.hf_config):

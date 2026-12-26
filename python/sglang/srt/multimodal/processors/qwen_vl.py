@@ -37,8 +37,13 @@ from sglang.srt.multimodal.cache.identity import (
     should_skip_mm_content_hash,
     should_use_batch_only_media_identity,
 )
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DEFERRED_IMAGE_PREPROCESS_KEY,
+    DeferredTorchvisionResizeSpec,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     ExactGpuQwen2VLImageProcessor,
+    plan_deferred_exact_gpu_images,
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.media_artifacts.base import (
@@ -306,6 +311,7 @@ def _is_uint8_rgb_media(media: Any) -> bool:
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
     supports_packed_image_artifacts = True
+    supports_deferred_image_preprocess = True
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
@@ -1028,9 +1034,98 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         entries: list[MediaArtifactInput],
         image_kwargs: dict[str, Any],
         processor_device: Optional[str],
-    ) -> tuple[list[torch.Tensor], torch.Tensor, list[Optional[dict[str, Any]]]]:
-        """Run image preprocessing and losslessly pack single-frame uint8 patches when enabled."""
+    ) -> tuple[
+        list[torch.Tensor],
+        torch.Tensor,
+        list[Optional[dict[str, Any]]],
+        list[Optional[DeferredTorchvisionResizeSpec]],
+    ]:
+        """Run image preprocessing, deferring exact GPU resize or packing uint8 patches."""
         plan = self._resolve_packed_image_plan(processor, entries, image_kwargs)
+        deferred_planned: list[
+            Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]
+        ] = [None] * len(entries)
+        if self.supports_deferred_image_preprocess:
+            deferred_planned = plan_deferred_exact_gpu_images(
+                processor.image_processor,
+                [entry.media for entry in entries],
+                image_kwargs,
+                mm_feature_transport=self._feature_transport.mm_feature_transport,
+                processor_device=processor_device,
+                transport_dtype=self._pixel_values_dtype,
+                packed_uint8=plan is not None,
+            )
+
+        eager_indices = [
+            idx for idx, staged in enumerate(deferred_planned) if staged is None
+        ]
+        if not eager_indices:
+            features = [staged[0] for staged in deferred_planned if staged is not None]
+            grids = torch.stack(
+                [staged[1] for staged in deferred_planned if staged is not None], dim=0
+            )
+            deferred_specs: list[Optional[DeferredTorchvisionResizeSpec]] = [
+                staged[2] for staged in deferred_planned if staged is not None
+            ]
+            return features, grids, [None] * len(entries), deferred_specs
+
+        eager_entries = [entries[idx] for idx in eager_indices]
+        eager_plan = (
+            plan
+            if len(eager_entries) == len(entries)
+            else self._resolve_packed_image_plan(processor, eager_entries, image_kwargs)
+        )
+        eager_features, eager_grids, eager_packed_specs = (
+            self._preprocess_eager_image_features(
+                processor,
+                eager_entries,
+                image_kwargs,
+                processor_device,
+                eager_plan,
+            )
+        )
+
+        if len(eager_indices) == len(entries):
+            return (
+                eager_features,
+                eager_grids,
+                eager_packed_specs,
+                [None] * len(entries),
+            )
+
+        merged_features: list[Optional[torch.Tensor]] = [None] * len(entries)
+        merged_grids: list[Optional[torch.Tensor]] = [None] * len(entries)
+        merged_packed_specs: list[Optional[dict[str, Any]]] = [None] * len(entries)
+        merged_deferred_specs: list[Optional[DeferredTorchvisionResizeSpec]] = [
+            None
+        ] * len(entries)
+        for idx, staged in enumerate(deferred_planned):
+            if staged is not None:
+                merged_features[idx], merged_grids[idx], merged_deferred_specs[idx] = (
+                    staged
+                )
+        for idx, feature, grid, packed_spec in zip(
+            eager_indices, eager_features, eager_grids, eager_packed_specs
+        ):
+            merged_features[idx] = feature
+            merged_grids[idx] = grid
+            merged_packed_specs[idx] = packed_spec
+        return (
+            [f for f in merged_features if f is not None],
+            torch.stack([g for g in merged_grids if g is not None], dim=0),
+            merged_packed_specs,
+            merged_deferred_specs,
+        )
+
+    def _preprocess_eager_image_features(
+        self,
+        processor,
+        entries: list[MediaArtifactInput],
+        image_kwargs: dict[str, Any],
+        processor_device: Optional[str],
+        plan: Optional[_PackedImagePlan],
+    ) -> tuple[list[torch.Tensor], torch.Tensor, list[Optional[dict[str, Any]]]]:
+        """Run eager image preprocessing and losslessly pack single-frame uint8 patches when enabled."""
         if plan is not None and plan.direct_uint8:
             direct_kwargs = {
                 **image_kwargs,
@@ -1098,8 +1193,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
 
-        features, image_grid_thw, packed_specs = self._preprocess_image_features(
-            processor, entries, image_kwargs, processor_device
+        features, image_grid_thw, packed_specs, deferred_specs = (
+            self._preprocess_image_features(
+                processor, entries, image_kwargs, processor_device
+            )
         )
 
         preprocess_cache_enabled = self.mm_preprocess_cache.enabled
@@ -1112,8 +1209,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             feature_hashes: list[int] = [0] * len(entries)
             missing_indices: list[int] = []
             missing_items = []
-            for idx, (entry, feature, grid) in enumerate(
-                zip(entries, features, image_grid_thw)
+            for idx, (entry, feature, grid, deferred_spec) in enumerate(
+                zip(entries, features, image_grid_thw, deferred_specs)
             ):
                 if entry.uncached_identity is not None:
                     feature_hashes[idx] = int.from_bytes(entry.uncached_identity, "big")
@@ -1122,6 +1219,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     missing_items.append(
                         {
                             "feature": (feature, grid),
+                            "metadata": deferred_spec,
                             "namespace": entry.artifact_key,
                         }
                     )
@@ -1146,37 +1244,44 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 [
                     {
                         "feature": (feature, grid),
+                        "metadata": deferred_spec,
                         "namespace": entry.artifact_key,
                     }
-                    for entry, feature, grid in zip(entries, features, image_grid_thw)
+                    for entry, feature, grid, deferred_spec in zip(
+                        entries, features, image_grid_thw, deferred_specs
+                    )
                 ],
                 preprocess_cache_enabled=preprocess_cache_enabled,
             )
 
-        artifacts = [
-            QwenVLImagePreprocessArtifact(
-                content_digest=entry.content_digest,
-                artifact_key=entry.artifact_key,
-                feature_hash=feature_hash,
-                feature=feature,
-                model_specific_data=(
-                    {
-                        "image_grid_thw": grid.unsqueeze(0),
-                        PACKED_PIXEL_PATCHES_KEY: packed_spec,
-                    }
-                    if packed_spec is not None
-                    else {"image_grid_thw": grid.unsqueeze(0)}
-                ),
-                cache_feature=(
-                    copy_to_host(feature)
-                    if entry.retain and feature.device.type == "cuda"
-                    else None
-                ),
+        artifacts = []
+        for entry, feature, grid, feature_hash, packed_spec, deferred_spec in zip(
+            entries,
+            features,
+            image_grid_thw,
+            feature_hashes,
+            packed_specs,
+            deferred_specs,
+        ):
+            model_specific_data: dict[str, Any] = {"image_grid_thw": grid.unsqueeze(0)}
+            if deferred_spec is not None:
+                model_specific_data[DEFERRED_IMAGE_PREPROCESS_KEY] = deferred_spec
+            elif packed_spec is not None:
+                model_specific_data[PACKED_PIXEL_PATCHES_KEY] = packed_spec
+            artifacts.append(
+                QwenVLImagePreprocessArtifact(
+                    content_digest=entry.content_digest,
+                    artifact_key=entry.artifact_key,
+                    feature_hash=feature_hash,
+                    feature=feature,
+                    model_specific_data=model_specific_data,
+                    cache_feature=(
+                        copy_to_host(feature)
+                        if entry.retain and feature.device.type == "cuda"
+                        else None
+                    ),
+                )
             )
-            for entry, feature, grid, feature_hash, packed_spec in zip(
-                entries, features, image_grid_thw, feature_hashes, packed_specs
-            )
-        ]
         return artifacts
 
     def compose_image_artifacts(

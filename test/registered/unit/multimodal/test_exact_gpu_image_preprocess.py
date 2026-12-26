@@ -19,13 +19,20 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
 
+from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DEFERRED_IMAGE_PREPROCESS_KEY,
+)
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     ExactGpuGlm4vImageProcessor,
     ExactGpuGlm5NextImageProcessor,
     ExactGpuGlm46VImageProcessor,
     ExactGpuQwen2VLImageProcessor,
+    plan_deferred_exact_gpu_images,
     with_exact_gpu_image_preprocess,
 )
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -209,6 +216,136 @@ class TestExactGpuImagePreprocess(CustomTestCase):
                 custom = SimpleNamespace(image_processor=custom_class(**config))
                 self.assertIs(with_exact_gpu_image_preprocess(custom), custom)
                 self.assertIs(type(custom.image_processor), custom_class)
+
+    def test_deferred_cuda_materialization_equals_eager_and_hf_cpu_bitwise(self):
+        """Deferred uint8 staging + vision-rank mm.resize_rgb matches eager exact GPU bit-for-bit."""
+        images = _images()
+        # Add LA, palette (P), and CUDA CHW uint8 tensor inputs to exercise every staging path.
+        images["la"] = Image.fromarray(
+            np.dstack(
+                [
+                    _natural_image(301, 457)[..., 0],
+                    _natural_image(301, 457)[..., 1],
+                ]
+            ),
+            mode="LA",
+        )
+        images["palette"] = Image.fromarray(_natural_image(257, 389)).quantize(64)
+        images["cuda_chw"] = (
+            torch.from_numpy(_natural_image(333, 517))
+            .permute(2, 0, 1)
+            .contiguous()
+            .cuda()
+        )
+        device = torch.device("cuda")
+
+        for name in _CONFIGS:
+            exact = _exact_image_processor(name)
+            for resample in (Image.Resampling.BICUBIC, Image.Resampling.BILINEAR):
+                for dtype in (torch.float32, torch.bfloat16):
+                    options = dict(return_tensors="pt", resample=resample)
+                    batch = list(images.values())
+                    planned = plan_deferred_exact_gpu_images(
+                        exact,
+                        batch,
+                        {"resample": resample},
+                        mm_feature_transport="cpu",
+                        processor_device="cuda:0",
+                        transport_dtype=dtype,
+                        packed_uint8=False,
+                    )
+                    # Every test image except possibly heavily downscaled 4K should defer;
+                    # test both deferred items and mixed deferred+eager batches.
+                    items = []
+                    expected_parts = []
+                    for label, image, staged in zip(images, batch, planned):
+                        eager = exact([image], device="cuda", **options)
+                        eager_pv = eager["pixel_values"].to(dtype)
+                        expected_parts.append(eager_pv.cpu())
+                        if staged is not None:
+                            raw_cpu, grid, spec = staged
+                            self.assertEqual(raw_cpu.device.type, "cpu")
+                            self.assertEqual(raw_cpu.dtype, torch.uint8)
+                            self.assertTrue(
+                                torch.equal(
+                                    grid.unsqueeze(0), eager["image_grid_thw"].cpu()
+                                )
+                            )
+                            items.append(
+                                MultimodalDataItem(
+                                    modality=Modality.IMAGE,
+                                    feature=raw_cpu,
+                                    model_specific_data={
+                                        "image_grid_thw": grid.unsqueeze(0),
+                                        DEFERRED_IMAGE_PREPROCESS_KEY: spec,
+                                    },
+                                )
+                            )
+                        else:
+                            items.append(
+                                MultimodalDataItem(
+                                    modality=Modality.IMAGE,
+                                    feature=eager_pv.cpu(),
+                                    model_specific_data={
+                                        "image_grid_thw": eager["image_grid_thw"].cpu()
+                                    },
+                                )
+                            )
+                    self.assertTrue(
+                        any(
+                            DEFERRED_IMAGE_PREPROCESS_KEY in it.model_specific_data
+                            for it in items
+                        ),
+                        f"Expected deferred items for {name}/{resample}/{dtype}",
+                    )
+                    with self.subTest(config=name, resample=resample, dtype=dtype):
+                        actual = materialize_pixel_features(
+                            items, device=device, dtype=dtype
+                        )
+                        expected = torch.cat(expected_parts, dim=0)
+                        self.assertTrue(
+                            torch.equal(actual.cpu(), expected),
+                            f"Bitwise mismatch for {name}/{resample}/{dtype}",
+                        )
+
+        # Also check do_rescale=False, do_normalize=False (lut=None, uint8 kernel output).
+        exact_qwen = _exact_image_processor("qwen3.6")
+        sample = images["1080p"]
+        eager_raw = exact_qwen(
+            [sample],
+            device="cuda",
+            return_tensors="pt",
+            do_rescale=False,
+            do_normalize=False,
+        )
+        (staged,) = plan_deferred_exact_gpu_images(
+            exact_qwen,
+            [sample],
+            {"do_rescale": False, "do_normalize": False},
+            mm_feature_transport="cpu",
+            processor_device="cuda:0",
+            transport_dtype=torch.bfloat16,
+            packed_uint8=False,
+        )
+        self.assertIsNotNone(staged)
+        raw_cpu, grid, spec = staged
+        self.assertIsNone(spec.lut_bytes)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=raw_cpu,
+            model_specific_data={
+                "image_grid_thw": grid.unsqueeze(0),
+                DEFERRED_IMAGE_PREPROCESS_KEY: spec,
+            },
+        )
+        actual_raw = materialize_pixel_features(
+            [item], device=device, dtype=torch.bfloat16
+        )
+        self.assertTrue(
+            torch.equal(
+                actual_raw.cpu(), eager_raw["pixel_values"].to(torch.bfloat16).cpu()
+            )
+        )
 
 
 if __name__ == "__main__":

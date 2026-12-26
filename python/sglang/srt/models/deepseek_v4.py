@@ -227,11 +227,13 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
-    GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
     image_token_types,
-    materialize_image_gpu,
     unpack_patches,
+)
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    has_deferred_image_preprocess,
+    materialize_deferred_image_feature,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -5345,14 +5347,16 @@ class DeepseekV4ForCausalLM(
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature, device=device)
-            plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            if plan is not None:
-                patches = materialize_image_gpu(pixels, plan).to(dtype)
-            elif item.model_specific_data.get(PACKED_PATCHES_KEY):
-                patches = unpack_patches(pixels, dtype)
+            if has_deferred_image_preprocess(item):
+                patches = materialize_deferred_image_feature(
+                    item, device=device, dtype=dtype
+                )
             else:
-                patches = pixels.to(dtype)
+                pixels = torch.as_tensor(item.feature, device=device)
+                if item.model_specific_data.get(PACKED_PATCHES_KEY):
+                    patches = unpack_patches(pixels, dtype)
+                else:
+                    patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
             r = self.config.vision_downsample_ratio
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)

@@ -7,7 +7,9 @@ from typing import ClassVar
 import numpy as np
 import torch
 
-from sglang.srt.multimodal.kimi_k3_image_processing import KimiK3DeferredPreprocessing
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DEFERRED_IMAGE_PREPROCESS_WIRE_TYPES,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import (
     CudaVmmPackedTensorTransportProxy,
@@ -95,7 +97,9 @@ class LocalEncoder(MediaEncoder):
 
 class LocalDecoder(MediaDecoder):
     def __init__(self):
-        super().__init__((KimiK3DeferredPreprocessing, _CudaVmmPackedTensorLayout))
+        super().__init__(
+            (*DEFERRED_IMAGE_PREPROCESS_WIRE_TYPES, _CudaVmmPackedTensorLayout)
+        )
 
     def unpack_special(self, tag, args):
         if tag == "shm":
@@ -205,7 +209,7 @@ class RingDecoder(MediaDecoder):
                 MultimodalProcessorOutput,
                 Modality,
                 MultimodalInputFormat,
-                KimiK3DeferredPreprocessing,
+                *DEFERRED_IMAGE_PREPROCESS_WIRE_TYPES,
             )
         )
         self.buffers = buffers

@@ -80,6 +80,10 @@ from sglang.srt.models.qwen3 import Qwen3Model
 from sglang.srt.models.utils import (
     merge_block_positions,
 )
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DEFERRED_IMAGE_PREPROCESS_KEY,
+    has_deferred_image_preprocess,
+)
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
     run_dp_sharded_vision_model_on_items,
@@ -89,6 +93,7 @@ from sglang.srt.multimodal.packed_pixels import (
     PACKED_PIXEL_PATCHES_KEY,
     has_packed_pixel_patches,
     materialize_pixel_features,
+    materialized_pixel_row_count,
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
@@ -1651,14 +1656,22 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                     item.feature = borrowed
                     model_specific_data[RETAINED_CUDA_IPC_FEATURE_PROXY_KEY] = proxy
                     borrowed_items.append(
-                        (item, proxy, feature_offset, borrowed.shape[0])
+                        (
+                            item,
+                            proxy,
+                            feature_offset,
+                            materialized_pixel_row_count(item, borrowed),
+                        )
                     )
                 elif RETAINED_CUDA_IPC_FEATURE_PROXY_KEY not in model_specific_data:
                     item.reconstruct(device_index)
             features.append(item.feature)
-            feature_offset += item.feature.shape[0]
+            feature_offset += materialized_pixel_row_count(item, item.feature)
         try:
-            if any(has_packed_pixel_patches(item) for item in selected_items):
+            if any(
+                has_packed_pixel_patches(item) or has_deferred_image_preprocess(item)
+                for item in selected_items
+            ):
                 materialized = materialize_pixel_features(
                     selected_items,
                     features=features,
@@ -1691,8 +1704,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             packed_ready.record(source_stream)
             for item, proxy, offset, length in borrowed_items:
                 item.feature = materialized.narrow(0, offset, length)
-                # Replaced with the unpacked slice; drop packed metadata for re-prefill.
+                # Replaced with the materialized slice; drop packed/deferred metadata for re-prefill.
                 item.model_specific_data.pop(PACKED_PIXEL_PATCHES_KEY, None)
+                item.model_specific_data.pop(DEFERRED_IMAGE_PREPROCESS_KEY, None)
                 item.model_specific_data[CUDA_IPC_FEATURE_COPY_EVENT_KEY] = packed_ready
                 try:
                     proxy.release_borrowed_on_current_stream()

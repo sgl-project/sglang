@@ -62,7 +62,11 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4 import Glm4Model
-from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.mm_utils import (
+    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
+)
+from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
 from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
@@ -661,20 +665,27 @@ class Glm4vForConditionalGeneration(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
-        # in GLM-V, last dim is the same
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
-        )
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
-        assert pixel_values.dim() == 2, pixel_values.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
-                self.visual, pixel_values, image_grid_thw.tolist(), rope_type="rope_3d"
+            return run_dp_sharded_vision_model_on_items(
+                items,
+                self.visual,
+                image_grid_thw.tolist(),
+                rope_type="rope_3d",
+                load_local_pixel_values=lambda indices: materialize_pixel_features(
+                    [items[idx] for idx in indices],
+                    device=self.visual.device,
+                    dtype=self.visual.dtype,
+                ),
+                pixel_values_device=self.visual.device,
+                pixel_values_dtype=self.visual.dtype,
             )
-        else:
-            image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw)
-        return image_embeds
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
+        )
+        assert pixel_values.dim() == 2, pixel_values.dim()
+        return self.visual(pixel_values, grid_thw=image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)

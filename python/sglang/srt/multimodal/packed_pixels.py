@@ -25,6 +25,11 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    deferred_output_shape,
+    get_deferred_torchvision_spec,
+    materialize_deferred_torchvision_into,
+)
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.transport.host_copy import (
     MIN_STAGED_H2D_BYTES,
@@ -471,6 +476,14 @@ def unpack_pixel_patches(
     return out
 
 
+def materialized_pixel_row_count(item: Any, feature: torch.Tensor) -> int:
+    """Return the materialized leading patch-row count for plain, packed, or deferred items."""
+    deferred_spec = get_deferred_torchvision_spec(item)
+    if deferred_spec is not None:
+        return deferred_spec.num_patches
+    return int(feature.shape[0])
+
+
 def materialize_pixel_features(
     items: Sequence[Any],
     *,
@@ -478,7 +491,7 @@ def materialize_pixel_features(
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Materialize a batch of pixel features (packed, unpacked, or mixed) into one buffer."""
+    """Materialize a batch of pixel features (deferred, packed, unpacked, or mixed) into one buffer."""
     if not items:
         raise ValueError("items must contain at least one element")
     resolved_features = (
@@ -489,20 +502,29 @@ def materialize_pixel_features(
             f"features length {len(resolved_features)} does not match items length {len(items)}"
         )
 
-    specs = [get_packed_pixel_spec(item) for item in items]
-    if not any(spec is not None for spec in specs):
+    deferred_specs = [get_deferred_torchvision_spec(item) for item in items]
+    packed_specs = [get_packed_pixel_spec(item) for item in items]
+    if not any(spec is not None for spec in deferred_specs) and not any(
+        spec is not None for spec in packed_specs
+    ):
         return materialize_multimodal_features(
             resolved_features, device=device, dtype=dtype
         )
 
     trailing_shape: Optional[tuple[int, ...]] = None
+    row_counts: list[int] = []
     total_tokens = 0
-    for feature, spec in zip(resolved_features, specs):
+    for feature, deferred_spec, packed_spec in zip(
+        resolved_features, deferred_specs, packed_specs
+    ):
         if not isinstance(feature, torch.Tensor):
             raise TypeError(f"expected torch.Tensor, got {type(feature)}")
-        if spec is not None:
-            rows, width = unpacked_pixel_shape(feature, spec)
+        if deferred_spec is not None:
+            rows, width = deferred_output_shape(deferred_spec)
             item_trailing: tuple[int, ...] = (width,)
+        elif packed_spec is not None:
+            rows, width = unpacked_pixel_shape(feature, packed_spec)
+            item_trailing = (width,)
         else:
             if feature.ndim == 0:
                 raise ValueError(
@@ -517,6 +539,7 @@ def materialize_pixel_features(
                 "multimodal feature tensors must have matching trailing shapes: "
                 f"expected {trailing_shape}, got {(rows, *item_trailing)}"
             )
+        row_counts.append(rows)
         total_tokens += rows
 
     output = torch.empty(
@@ -525,11 +548,14 @@ def materialize_pixel_features(
         dtype=dtype,
     )
     offset = 0
-    for feature, spec in zip(resolved_features, specs):
-        length = int(feature.shape[0])
+    for feature, deferred_spec, packed_spec, length in zip(
+        resolved_features, deferred_specs, packed_specs, row_counts
+    ):
         dst = output[offset : offset + length]
-        if spec is not None:
-            unpack_pixel_patches_into(feature, spec, out=dst)
+        if deferred_spec is not None:
+            materialize_deferred_torchvision_into(feature, deferred_spec, out=dst)
+        elif packed_spec is not None:
+            unpack_pixel_patches_into(feature, packed_spec, out=dst)
         elif feature.nbytes < MIN_STAGED_H2D_BYTES:
             dst.copy_(feature, non_blocking=True)
         else:

@@ -147,11 +147,10 @@ from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
 )
 from sglang.srt.models.transformers import maybe_prefix
+from sglang.srt.multimodal.deferred_image_preprocess import get_deferred_image_spec
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.kimi_k3_image_processing import (
-    DEFERRED_PREPROCESSING_KEY,
-    composite_transparent_bg,
-    k3_source_hwc,
+    materialize_kimi_k3_deferred_group,
 )
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
@@ -169,7 +168,7 @@ from sglang.srt.runtime_context import (
     should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
@@ -5021,7 +5020,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 (
                     None
                     if item.model_specific_data.get(LOCAL_PREPROCESSED_KEY, False)
-                    else item.model_specific_data.get(DEFERRED_PREPROCESSING_KEY)
+                    else get_deferred_image_spec(item)
                 )
                 for item in selected_items
             ]
@@ -5039,66 +5038,21 @@ class KimiK3ForConditionalGeneration(nn.Module):
                     else:
                         deferred_by_backend.setdefault(config.backend, []).append(index)
 
-                for backend, indices in deferred_by_backend.items():
+                for indices in deferred_by_backend.values():
                     group_items = [selected_items[index] for index in indices]
                     group_configs = [deferred[index] for index in indices]
                     # Map backend-group positions through the rank-local shard to global grid rows.
                     global_indices = [image_indices[index] for index in indices]
-                    first_config = group_configs[0]
-                    if backend == "gpu":
-                        features = [item.feature for item in group_items]
-                        resize_configs = [
-                            config.resize_config for config in group_configs
-                        ]
-                        if is_cuda():
-                            from sglang.srt.multimodal.processors.kimi_k25 import (
-                                _gpu_preprocess_images,
-                            )
-
-                            pixel_values, produced_grids = _gpu_preprocess_images(
-                                features,
-                                resize_configs,
-                                image_mean=first_config.image_mean,
-                                image_std=first_config.image_std,
-                                patch_size=self.vision_tower.patch_size,
-                                device=device,
-                                to_hwc=k3_source_hwc,
-                                composite=lambda rgba: composite_transparent_bg(
-                                    rgba, first_config.transparent_bg_config
-                                ),
-                            )
-                        else:
-                            # mm.resize_rgb runs on NVIDIA CUDA only.
-                            from sglang.srt.multimodal.kimi_float_image_preprocess import (
-                                preprocess_k3_images,
-                            )
-
-                            pixel_values, produced_grids = preprocess_k3_images(
-                                features,
-                                resize_configs,
-                                image_mean=first_config.image_mean,
-                                image_std=first_config.image_std,
-                                patch_size=self.vision_tower.patch_size,
-                                transparent_bg_config=first_config.transparent_bg_config,
-                                device=device,
-                            )
-                        expected_grids = grid_thws_host[global_indices]
-                        if not torch.equal(produced_grids.cpu(), expected_grids):
-                            raise ValueError(
-                                "Kimi-K3 deferred GPU preprocessing produced wrong grids"
-                            )
-                    elif backend == "cpu":
-                        from sglang.srt.multimodal.kimi_k3_image_processing import (
-                            materialize_kimi_k3_cpu_features,
-                        )
-
-                        pixel_values = materialize_kimi_k3_cpu_features(
-                            group_items, self._encoder_image_processor
-                        )
-                    else:
-                        raise ValueError(
-                            f"Unsupported Kimi-K3 deferred preprocessing backend: {backend}"
-                        )
+                    pixel_values = materialize_kimi_k3_deferred_group(
+                        group_items,
+                        group_configs,
+                        expected_grids=grid_thws_host[global_indices],
+                        patch_size=self.vision_tower.patch_size,
+                        device=device,
+                        encoder_image_processor=getattr(
+                            self, "_encoder_image_processor", None
+                        ),
+                    )
 
                     patch_counts = [
                         int(grid_thws_host[index].prod().item())

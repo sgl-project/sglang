@@ -31,6 +31,9 @@ from sglang.srt.models.kimi_k3 import (
 )
 from sglang.srt.multimodal import kimi_float_image_preprocess
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash, snapshot_media
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    should_defer_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
@@ -623,8 +626,13 @@ class KimiK3ImageProcessor(
         images = unwrap_kimi_images(images or [])
         if (
             not images
-            or self._feature_transport.mm_feature_transport != "cpu"
-            or not is_cuda()
+            or not should_defer_gpu_image_preprocess(
+                raw_bytes=1,
+                processed_bytes=1,
+                mm_feature_transport=self._feature_transport.mm_feature_transport,
+                use_cuda_kernel=True,
+                is_cuda_available=is_cuda(),
+            )
             or not all(
                 isinstance(image, Image.Image)
                 or (isinstance(image, torch.Tensor) and image.dtype == torch.uint8)
@@ -664,7 +672,13 @@ class KimiK3ImageProcessor(
             padded_height = resize_config["new_height"] + resize_config["pad_height"]
             processed_bytes += 3 * padded_width * padded_height * torch.float32.itemsize
 
-        return raw_bytes <= processed_bytes
+        return should_defer_gpu_image_preprocess(
+            raw_bytes=raw_bytes,
+            processed_bytes=processed_bytes,
+            mm_feature_transport=self._feature_transport.mm_feature_transport,
+            use_cuda_kernel=True,
+            is_cuda_available=is_cuda(),
+        )
 
     def _build_deferred_output(self, base_output):
         images = unwrap_kimi_images(base_output.images)

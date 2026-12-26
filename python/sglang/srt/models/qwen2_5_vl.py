@@ -80,8 +80,17 @@ from sglang.srt.models.utils import (
     vision_position_ids,
     vision_window_index,
 )
-from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
-from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    has_deferred_image_preprocess,
+)
+from sglang.srt.multimodal.mm_utils import (
+    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
+)
+from sglang.srt.multimodal.packed_pixels import (
+    has_packed_pixel_patches,
+    materialize_pixel_features,
+)
 from sglang.srt.multimodal.vision_geometry_cache import (
     BoundedVisionGeometryCache,
     tensor_version_token,
@@ -778,38 +787,53 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
-        # in qwen-vl, last dim is the same
-        pixel_values = materialize_pixel_features(
-            items, device=self.visual.device, dtype=self.visual.dtype
-        )
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
+        assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
         expected_dim = getattr(self.visual, "embed_dim", -1)
-
         if expected_dim == -1:
             vision_conf = self.config.vision_config
             expected_dim = getattr(
                 vision_conf, "embed_dim", getattr(vision_conf, "hidden_size", -1)
             )
-
         raw_patch_dim = 1176
 
-        if pixel_values.dim() == 2:
-            current_dim = pixel_values.shape[-1]
-            if current_dim == expected_dim:
-                return pixel_values
-            if current_dim != raw_patch_dim:
-                return pixel_values
-
-        assert pixel_values.dim() == 2, pixel_values.dim()
-        assert image_grid_thw.dim() == 2, image_grid_thw.dim()
-        if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
-                self.visual, pixel_values, image_grid_thw.tolist(), rope_type="rope_3d"
+        # Precomputed embeddings passed as plain features skip the vision tower.
+        if all(
+            not has_deferred_image_preprocess(item)
+            and not has_packed_pixel_patches(item)
+            and isinstance(item.feature, torch.Tensor)
+            and item.feature.dim() == 2
+            and (
+                item.feature.shape[-1] == expected_dim
+                or item.feature.shape[-1] != raw_patch_dim
             )
-        else:
-            image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw)
-        return image_embeds
+            for item in items
+        ):
+            return materialize_pixel_features(
+                items, device=self.visual.device, dtype=self.visual.dtype
+            )
+
+        if self.use_data_parallel:
+            return run_dp_sharded_vision_model_on_items(
+                items,
+                self.visual,
+                image_grid_thw.tolist(),
+                rope_type="rope_3d",
+                load_local_pixel_values=lambda indices: materialize_pixel_features(
+                    [items[idx] for idx in indices],
+                    device=self.visual.device,
+                    dtype=self.visual.dtype,
+                ),
+                pixel_values_device=self.visual.device,
+                pixel_values_dtype=self.visual.dtype,
+            )
+
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
+        )
+        assert pixel_values.dim() == 2, pixel_values.dim()
+        return self.visual(pixel_values, grid_thw=image_grid_thw)
 
     _lora_pattern = re.compile(
         r"^model\.layers\.(\d+)\.(?:self_attn|mlp)\.(?:qkv_proj|o_proj|down_proj|gate_up_proj)$"

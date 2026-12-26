@@ -18,15 +18,18 @@ import copy
 import logging
 import math
 from functools import lru_cache
-from typing import Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 import msgspec
+import numpy as np
 import torch
+from PIL import Image
 from torchvision.transforms.v2.functional import InterpolationMode
 from torchvision.transforms.v2.functional._geometry import (
     _do_native_uint8_resize_on_cpu,
 )
 from transformers.image_processing_utils import BatchFeature
+from transformers.image_transforms import convert_to_rgb
 from transformers.image_utils import (
     ChannelDimension,
     PILImageResampling,
@@ -40,6 +43,12 @@ from transformers.models.qwen2_vl import image_processing_qwen2_vl as qwen2_vl
 from transformers.utils import TensorType
 
 from sglang.kernels import get_kernel
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    DeferredTorchvisionResizeSpec,
+    encode_lut_bytes,
+    should_defer_gpu_image_preprocess,
+)
+from sglang.srt.multimodal.transport.host_copy import copy_to_host
 
 logger = logging.getLogger(__name__)
 
@@ -569,6 +578,357 @@ _EXACT_CLASSES = {
     glm46v.Glm46VImageProcessor: ExactGpuGlm46VImageProcessor,
     glm5_next.Glm5NextImageProcessor: ExactGpuGlm5NextImageProcessor,
 }
+
+_EXACT_GPU_CONFIGS: dict[
+    type,
+    tuple[
+        Callable[[Any], tuple],
+        Callable[[int, int, dict], _Canvas],
+        bool,
+    ],
+] = {
+    ExactGpuQwen2VLImageProcessor: (
+        lambda ip: (
+            _common_config_signature(ip),
+            _size_signature(ip.size),
+            ip.__dict__.get("min_pixels"),
+            ip.__dict__.get("max_pixels"),
+        ),
+        _qwen2_vl_canvas,
+        True,
+    ),
+    ExactGpuGlm4vImageProcessor: (
+        lambda ip: (_common_config_signature(ip), _size_signature(ip.size)),
+        _GLM4V_CANVAS,
+        True,
+    ),
+    ExactGpuGlm46VImageProcessor: (
+        lambda ip: (_common_config_signature(ip), _size_signature(ip.size)),
+        _GLM46V_CANVAS,
+        True,
+    ),
+    ExactGpuGlm5NextImageProcessor: (
+        lambda ip: (
+            _common_config_signature(ip),
+            ip.patch_expand_factor,
+            ip.min_image_tokens,
+            ip.max_image_tokens,
+        ),
+        _glm5_next_canvas,
+        False,
+    ),
+}
+_DEFERRED_IGNORED_KWARGS = frozenset({"device", "return_tensors"})
+_HWC_DATA_FORMATS = (ChannelDimension.LAST, "channels_last")
+
+
+def is_exact_gpu_image_processor(image_processor) -> bool:
+    """Return whether ``image_processor`` is one of the exact ``mm.resize_rgb`` classes."""
+    return type(image_processor) in _EXACT_GPU_CONFIGS
+
+
+def _resolve_exact_deferred_state(
+    image_processor,
+    image_kwargs: dict[str, Any],
+) -> Optional[
+    tuple[
+        dict,
+        Optional[torch.Tensor],
+        Optional[bytes],
+        str,
+        Callable[[int, int, dict], _Canvas],
+    ]
+]:
+    """Resolve and validate HF kwargs, LUT, and filter once per image batch."""
+    entry = _EXACT_GPU_CONFIGS.get(type(image_processor))
+    if entry is None:
+        return None
+    sig_fn, canvas_of, reads_size = entry
+
+    effective_kwargs = {
+        key: value
+        for key, value in (image_kwargs or {}).items()
+        if key not in _DEFERRED_IGNORED_KWARGS
+    }
+    if not effective_kwargs:
+        resolved, lut = _cached_fast_preprocess_state(
+            image_processor, config_signature=sig_fn(image_processor)
+        )
+    else:
+        valid_names = set(image_processor._valid_kwargs_names)
+        if not (effective_kwargs.keys() <= valid_names):
+            return None
+        merged = {
+            name: _instance_kwarg_default(image_processor, name)
+            for name in image_processor._valid_kwargs_names
+        }
+        merged.update(effective_kwargs)
+        try:
+            resolved = image_processor._standardize_kwargs(**merged)
+            image_processor._validate_preprocess_kwargs(**resolved)
+        except Exception:
+            return None
+        lut = _normalization_table(image_processor, resolved)
+
+    resample_filter = _filter_for(resolved.get("resample"))
+    if resample_filter is None:
+        return None
+    if resample_filter == "bilinear" and not _NATIVE_UINT8_BILINEAR:
+        return None
+    if not resolved.get("do_resize"):
+        return None
+    if resolved.get("do_pad") or resolved.get("do_center_crop"):
+        return None
+    if resolved.get("data_format") not in _CHW_DATA_FORMATS:
+        return None
+    size = resolved.get("size")
+    if reads_size and (size is None or not size.shortest_edge or not size.longest_edge):
+        return None
+
+    patch_size = resolved.get("patch_size")
+    merge_size = resolved.get("merge_size")
+    temporal_patch_size = resolved.get("temporal_patch_size")
+    if (
+        isinstance(patch_size, bool)
+        or not isinstance(patch_size, int)
+        or patch_size <= 0
+        or isinstance(merge_size, bool)
+        or not isinstance(merge_size, int)
+        or merge_size <= 0
+        or isinstance(temporal_patch_size, bool)
+        or not isinstance(temporal_patch_size, int)
+        or temporal_patch_size <= 0
+    ):
+        return None
+
+    lut_bytes = encode_lut_bytes(lut)
+    return resolved, lut, lut_bytes, resample_filter, canvas_of
+
+
+def _infer_3d_rgb_geometry(
+    shape: tuple[int, ...],
+    input_data_format: Any,
+    *,
+    prefer_hwc: bool,
+) -> Optional[tuple[int, int, Literal["hwc", "chw"]]]:
+    if input_data_format in _CHW_DATA_FORMATS and input_data_format is not None:
+        return (int(shape[1]), int(shape[2]), "chw") if shape[0] == 3 else None
+    if input_data_format in _HWC_DATA_FORMATS:
+        return (int(shape[0]), int(shape[1]), "hwc") if shape[2] == 3 else None
+    if prefer_hwc:
+        if shape[2] == 3 and shape[0] != 3:
+            return int(shape[0]), int(shape[1]), "hwc"
+        if shape[0] == 3 and shape[2] != 3:
+            return int(shape[1]), int(shape[2]), "chw"
+    else:
+        if shape[0] == 3 and shape[2] != 3:
+            return int(shape[1]), int(shape[2]), "chw"
+        if shape[2] == 3 and shape[0] != 3:
+            return int(shape[0]), int(shape[1]), "hwc"
+    return None
+
+
+def _inspect_raw_image_geometry(
+    media: Any,
+    *,
+    do_convert_rgb: bool,
+    input_data_format: Any,
+) -> Optional[tuple[int, int, Literal["hwc", "chw"]]]:
+    """Return ``(height, width, layout)`` without copying pixels, or None if ineligible."""
+    if isinstance(media, Image.Image):
+        if media.width <= 0 or media.height <= 0:
+            return None
+        if not do_convert_rgb and media.mode != "RGB":
+            return None
+        return media.height, media.width, "hwc"
+
+    if isinstance(media, torch.Tensor):
+        if (
+            media.dtype != torch.uint8
+            or media.ndim != 3
+            or media.numel() == 0
+            or media.numel() > _MAX_INDEX
+        ):
+            return None
+        return _infer_3d_rgb_geometry(
+            tuple(media.shape), input_data_format, prefer_hwc=False
+        )
+
+    if isinstance(media, np.ndarray):
+        if (
+            media.dtype != np.uint8
+            or media.ndim != 3
+            or media.size == 0
+            or media.size > _MAX_INDEX
+        ):
+            return None
+        return _infer_3d_rgb_geometry(
+            tuple(media.shape), input_data_format, prefer_hwc=True
+        )
+
+    return None
+
+
+def _stage_raw_uint8_rgb(
+    media: Any,
+    *,
+    do_convert_rgb: bool,
+    layout: Literal["hwc", "chw"],
+) -> Optional[torch.Tensor]:
+    """Stage ``media`` as a contiguous CPU ``uint8`` RGB tensor in ``layout``."""
+    if isinstance(media, Image.Image):
+        if media.mode != "RGB":
+            if not do_convert_rgb:
+                return None
+            media = convert_to_rgb(media)
+            if not isinstance(media, Image.Image) or media.mode != "RGB":
+                return None
+        array = np.array(media, dtype=np.uint8, copy=True)
+        if array.ndim != 3 or array.shape[2] != 3 or array.size > _MAX_INDEX:
+            return None
+        return torch.from_numpy(array)
+
+    if isinstance(media, torch.Tensor):
+        if media.device.type != "cpu":
+            staged = copy_to_host(media)
+        else:
+            staged = media.detach()
+        staged = staged.contiguous()
+        if layout == "chw" and staged.shape[0] != 3:
+            return None
+        if layout == "hwc" and staged.shape[2] != 3:
+            return None
+        return staged
+
+    if isinstance(media, np.ndarray):
+        array = np.ascontiguousarray(media, dtype=np.uint8).copy()
+        return torch.from_numpy(array)
+
+    return None
+
+
+def plan_deferred_exact_gpu_images(
+    image_processor,
+    images: list[Any],
+    image_kwargs: dict[str, Any],
+    *,
+    mm_feature_transport: str,
+    processor_device: Optional[str],
+    transport_dtype: Optional[torch.dtype],
+    packed_uint8: bool = False,
+) -> list[Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]]:
+    """Stage eligible images for deferred ``mm.resize_rgb`` execution on the vision rank.
+
+    Returns a list aligned with ``images``. Each element is either
+    ``(staged_uint8_cpu_tensor, grid_thw_1d, spec)`` when deferral is valid and
+    ``raw_bytes <= processed_bytes``, or ``None`` when that image should stay on
+    the eager preprocessing path.
+    """
+    none_result: list[
+        Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]
+    ] = [None] * len(images)
+    if (
+        not images
+        or processor_device is None
+        or not should_defer_gpu_image_preprocess(
+            raw_bytes=1,
+            processed_bytes=1,
+            mm_feature_transport=mm_feature_transport,
+            processor_device=processor_device,
+            use_cuda_kernel=True,
+        )
+    ):
+        return none_result
+
+    state = _resolve_exact_deferred_state(image_processor, image_kwargs)
+    if state is None:
+        return none_result
+    resolved, lut, lut_bytes, resample_filter, canvas_of = state
+
+    patch_size = int(resolved["patch_size"])
+    merge_size = int(resolved["merge_size"])
+    temporal_patch_size = int(resolved["temporal_patch_size"])
+    do_convert_rgb = bool(resolved.get("do_convert_rgb", True))
+    input_data_format = resolved.get("input_data_format")
+    block_factor = patch_size * merge_size
+    unpacked_elem_bytes = (
+        1 if lut is None else (transport_dtype or torch.float32).itemsize
+    )
+
+    planned: list[
+        Optional[tuple[torch.Tensor, torch.Tensor, DeferredTorchvisionResizeSpec]]
+    ] = [None] * len(images)
+    for index, media in enumerate(images):
+        geom = _inspect_raw_image_geometry(
+            media,
+            do_convert_rgb=do_convert_rgb,
+            input_data_format=input_data_format,
+        )
+        if geom is None:
+            continue
+        src_h, src_w, layout = geom
+        raw_bytes = src_h * src_w * 3
+        if raw_bytes > _MAX_INDEX:
+            continue
+        try:
+            canvas = canvas_of(src_h, src_w, resolved)
+        except Exception:
+            continue
+        canvas_h = canvas.height + canvas.pad_bottom
+        canvas_w = canvas.width + canvas.pad_right
+        if (
+            canvas.height <= 0
+            or canvas.width <= 0
+            or canvas.pad_bottom < 0
+            or canvas.pad_right < 0
+            or canvas_h % block_factor != 0
+            or canvas_w % block_factor != 0
+        ):
+            continue
+        if canvas_h * canvas_w * 3 * temporal_patch_size > _MAX_INDEX:
+            continue
+
+        if packed_uint8:
+            # #61137 transports single-frame uint8 patches when packing applies.
+            processed_bytes = canvas_h * canvas_w * 3
+        else:
+            processed_bytes = (
+                canvas_h * canvas_w * 3 * temporal_patch_size * unpacked_elem_bytes
+            )
+
+        if not should_defer_gpu_image_preprocess(
+            raw_bytes=raw_bytes,
+            processed_bytes=processed_bytes,
+            mm_feature_transport=mm_feature_transport,
+            processor_device=processor_device,
+            use_cuda_kernel=True,
+        ):
+            continue
+
+        staged = _stage_raw_uint8_rgb(
+            media,
+            do_convert_rgb=do_convert_rgb,
+            layout=layout,
+        )
+        if staged is None:
+            continue
+
+        spec = DeferredTorchvisionResizeSpec(
+            height=canvas.height,
+            width=canvas.width,
+            resample_filter=resample_filter,
+            patch_size=patch_size,
+            merge_size=merge_size,
+            temporal_patch_size=temporal_patch_size,
+            pad_bottom=canvas.pad_bottom,
+            pad_right=canvas.pad_right,
+            lut_bytes=lut_bytes,
+            layout=layout,
+        )
+        grid = torch.tensor(spec.grid_thw, dtype=torch.long)
+        planned[index] = (staged, grid, spec)
+
+    return planned
 
 
 def with_exact_gpu_image_preprocess(processor):

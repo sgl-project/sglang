@@ -446,6 +446,7 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
             model_impl="sglang",
             mm_process_config={},
             mm_feature_transport="cpu",
+            mm_preprocessing_device="cpu",
             mm_preprocess_cache_size_mb=cache_mb,
             mm_preprocess_cache_admission=admission,
             image_processor_backend=backend,
