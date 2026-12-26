@@ -119,7 +119,7 @@ def __getattr__(name: str):
     return getattr(importlib.import_module(module), name)
 
 
-_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu"}
+_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "audio"}
 
 
 async def get_request(
@@ -307,6 +307,7 @@ async def benchmark(
         lora_name=lora_name,
         image_data=test_request.image_data,
         extra_request_body=extra_request_body,
+        audio_data=test_request.audio_data,
         args=args,
     )
 
@@ -426,6 +427,7 @@ async def benchmark(
             lora_name=lora_name,
             image_data=request.image_data,
             extra_request_body=merged_extra_body,
+            audio_data=request.audio_data,
             timestamp=request.timestamp,
             routing_key=request.routing_key,
             args=args,
@@ -524,6 +526,7 @@ async def benchmark(
         "total_input_tokens": metrics.total_input,
         "total_input_text_tokens": metrics.total_input_text,
         "total_input_vision_tokens": metrics.total_input_vision,
+        "total_input_audio_tokens": metrics.total_input_audio,
         "total_output_tokens": metrics.total_output,
         "total_output_tokens_retokenized": metrics.total_output_retokenized,
         "request_throughput": metrics.request_throughput,
@@ -579,6 +582,12 @@ async def benchmark(
                 f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_"
                 f"{args.random_output_len}_{args.image_count}imgs_"
                 f"{args.image_resolution}.jsonl"
+            )
+        elif args.dataset_name == "audio":
+            output_file_name = (
+                f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_"
+                f"{args.random_output_len}_{args.audio_count}clips_"
+                f"{args.audio_duration}s.jsonl"
             )
         elif args.dataset_name.startswith("random"):
             output_file_name = f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_{args.random_output_len}.jsonl"
@@ -656,6 +665,8 @@ def print_traffic_result(
     ]
     if args.dataset_name in ["image", "mmmu"]:
         rows.append(("Total input vision tokens:", metrics.total_input_vision, ""))
+    if args.dataset_name == "audio":
+        rows.append(("Total input audio tokens:", metrics.total_input_audio, ""))
     if generates:
         rows.append(("Total generated tokens:", metrics.total_output, ""))
         rows.append(
@@ -838,10 +849,10 @@ def run_benchmark(
         print(f"{args.dataset_name} dataset is unsupported for embeddings benchmark")
         sys.exit(1)
 
-    if args.dataset_name in ["image", "mmmu"]:
+    if args.dataset_name in ["image", "mmmu", "audio"]:
         args.apply_chat_template = True
         assert not args.tokenize_prompt, (
-            "`--tokenize-prompt` not compatible with image dataset"
+            "`--tokenize-prompt` not compatible with image or audio dataset"
         )
 
     args.validate_lora()
