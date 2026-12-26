@@ -915,6 +915,8 @@ class HiCacheNixl(HiCacheStorage):
             # checks existence; left behind, a torn file would count as a hit.
             if not success and direction == "WRITE":
                 self.file_manager.remove_files(file_paths)
+            if success and direction == "READ" and self._l3_cleaner is not None:
+                self._l3_cleaner.touch(file_paths)
         else:  # mem_type == "OBJ"
             success = self._xfer_pre_registered(host_buffers, key_strs, direction)
 

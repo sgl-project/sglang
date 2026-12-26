@@ -54,7 +54,7 @@ Owns the `(agent, mem_type, file_manager)` triple and exposes `host(...)` and `s
 The current implementation performs per-transfer registration for file / object targets and explicitly closes FILE descriptors after registration / transfer setup to avoid descriptor leaks.
 
 ### L3 Cleaner (`nixl_cleaner.py`)
-For FILE-backed plugins, TP rank 0 starts a best-effort background cleaner that scans the bucketed storage directories and deletes the oldest logical cache-key groups when disk usage exceeds the configured high watermark. Deleted files are handled by the cache layer as ordinary storage misses and can be recomputed.
+For FILE-backed plugins, TP rank 0 starts a best-effort background cleaner that scans the bucketed storage directories and deletes the least recently used logical cache-key groups when disk usage exceeds the configured high watermark. Recency is the file modification time, which rank 0 refreshes after each successful L3 read; hits served from L1 or L2 do not refresh it. Deleted files are handled by the cache layer as ordinary storage misses and can be recomputed.
 
 Set the top-level `l3_cleaner_enabled` config key to `false` when an external cleaner is responsible for L3 cache eviction.
 
