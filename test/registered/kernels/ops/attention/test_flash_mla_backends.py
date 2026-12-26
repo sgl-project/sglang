@@ -51,6 +51,7 @@ from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
     flash_mla_sparse_decode_triton,
 )
 from sglang.srt.runtime_context import get_resources
+from sglang.srt.utils import is_sm120_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -60,7 +61,7 @@ register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-small")
 # Per-token byte layout
 _BYTES_PER_TOKEN = _NOPE_ROPE_STRIDE + _SCALE_STRIDE  # 576 + 8 = 584
 
-_IS_SM120 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)
+_IS_SM120 = is_sm120_supported()
 
 
 def _build_kvcache(
@@ -419,7 +420,10 @@ class TestEntryPointDispatch(_SM120TestCase):
         """FlashInfer SM120 sparse MLA decode matches Triton reference."""
         import importlib
 
-        if importlib.util.find_spec("flashinfer.sparse_mla_sm120") is None:
+        if (
+            importlib.util.find_spec("flashinfer.mla._sparse_mla_sm120") is None
+            and importlib.util.find_spec("flashinfer.sparse_mla_sm120") is None
+        ):
             self.skipTest("FlashInfer SM120 sparse MLA not available")
 
         decode = self._make_decode()
@@ -433,7 +437,7 @@ class TestEntryPointDispatch(_SM120TestCase):
         extra_cache, _ = _build_kvcache(
             num_pages, page_size, device=self.device, seed=23
         )
-        for num_heads in (8, 16):
+        for num_heads in (4, 8, 16):
             with self.subTest(heads=num_heads):
                 if not flashinfer_dsv4_decode_supports_num_heads(num_heads, 1):
                     self.skipTest(
@@ -506,6 +510,140 @@ class TestEntryPointDispatch(_SM120TestCase):
                                 atol=5e-2,
                                 rtol=5e-2,
                             )
+
+    def test_flashinfer_native_pbs256_matches_split_pbs64(self):
+        """Native PBS=256 addressing matches forced PBS=64 page-split across
+        sub-page/cross-page boundaries, decode/prefill crossover, and dual cache.
+        """
+        import importlib
+
+        if importlib.util.find_spec("flashinfer") is None:
+            self.skipTest("FlashInfer not available")
+        if not fmod._flashinfer_dsv4_supports_page_block_size(_PBS_SRC):
+            self.skipTest("Installed FlashInfer does not advertise runtime PBS=256")
+
+        from sglang.srt.runtime_context import reset_context
+
+        reset_context()
+        self.addCleanup(reset_context)
+
+        num_pages, page_size, topk = 3, _PBS_SRC, 128
+        # Build SGLang's 576-padded production page stride (149,760 B, 16B-aligned)
+        base_kv, _ = _build_kvcache(num_pages, page_size, device=self.device, seed=31)
+        padded_page_bytes = ((page_size * _BYTES_PER_TOKEN + 575) // 576) * 576
+        raw_padded = torch.zeros(
+            (num_pages, padded_page_bytes), dtype=torch.uint8, device=self.device
+        )
+        raw_padded[:, : page_size * _BYTES_PER_TOKEN].copy_(
+            base_kv.view(torch.uint8).reshape(num_pages, page_size * _BYTES_PER_TOKEN)
+        )
+        k_cache = raw_padded.view(torch.float8_e4m3fn).as_strided(
+            (num_pages, page_size, 1, _BYTES_PER_TOKEN),
+            (padded_page_bytes, _BYTES_PER_TOKEN, _BYTES_PER_TOKEN, 1),
+        )
+        extra_cache, _ = _build_kvcache(num_pages, 64, device=self.device, seed=37)
+
+        boundary_slots = torch.tensor(
+            [0, 1, 63, 64, 65, 127, 128, 255, 256, 257, 511, 512, 767, -1],
+            dtype=torch.int32,
+            device=self.device,
+        )
+
+        for num_heads in (4, 8, 16):
+            for num_tokens in (1, 6, 64, 65):
+                for dual_cache in (False, True):
+                    with self.subTest(
+                        heads=num_heads, tokens=num_tokens, dual_cache=dual_cache
+                    ):
+                        q, indices = _build_q_indices(
+                            num_tokens,
+                            num_heads,
+                            topk,
+                            num_pages,
+                            page_size,
+                            device=self.device,
+                            seed=41 + num_heads + num_tokens,
+                        )
+                        # Inject cross-page and sub-page boundary slots + invalid -1
+                        indices[:, 0, : boundary_slots.numel()] = boundary_slots
+                        topk_length = torch.full(
+                            (num_tokens,),
+                            topk - 3,
+                            dtype=torch.int32,
+                            device=self.device,
+                        )
+                        _, extra_indices = _build_q_indices(
+                            num_tokens,
+                            num_heads,
+                            64,
+                            num_pages,
+                            64,
+                            device=self.device,
+                            seed=53 + num_tokens,
+                        )
+                        extra_topk_len = torch.full(
+                            (num_tokens,), 60, dtype=torch.int32, device=self.device
+                        )
+                        sink = torch.linspace(
+                            -0.75,
+                            0.75,
+                            num_heads,
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                        common = dict(
+                            q=q,
+                            k_cache=k_cache,
+                            indices=indices,
+                            topk_length=topk_length,
+                            attn_sink=sink,
+                            head_dim_v=_D,
+                            softmax_scale=_D**-0.5,
+                            extra_k_cache=extra_cache if dual_cache else None,
+                            extra_indices_in_kvcache=(
+                                extra_indices if dual_cache else None
+                            ),
+                            extra_topk_length=(extra_topk_len if dual_cache else None),
+                        )
+
+                        with (
+                            mock.patch.object(
+                                fmod, "_sm120_default_backend", "flashinfer"
+                            ),
+                            mock.patch.object(
+                                fmod,
+                                "_split_kv_pages_to_64",
+                                wraps=fmod._split_kv_pages_to_64,
+                            ) as spy_split,
+                        ):
+                            out_native, _ = flash_mla_with_kvcache_sm120(**common)
+                            self.assertEqual(spy_split.call_count, 0)
+
+                            with mock.patch.object(
+                                fmod,
+                                "_flashinfer_dsv4_supports_page_block_size",
+                                return_value=False,
+                            ):
+                                out_split, _ = flash_mla_with_kvcache_sm120(**common)
+                            self.assertEqual(spy_split.call_count, 1)
+
+                        self.assertEqual(
+                            out_native.shape, (num_tokens, 1, num_heads, _D)
+                        )
+                        torch.testing.assert_close(
+                            out_native, out_split, atol=1e-3, rtol=1e-3
+                        )
+
+        # Verify grow-only Split-K scratch stays bounded to high-water B=64 and clears on reset_context()
+        dev = k_cache.device
+        stream_id = torch.cuda.current_stream(dev).cuda_stream
+        out_key = f"flash_mla_sm120_mid_out:{dev}:{stream_id}"
+        mid_buf = get_resources().buffers.get(out_key)
+        self.assertIsNotNone(mid_buf)
+        # B=64, scratch_h=16, num_splits=3 (128 main + 64 extra), head_dim_v=512 -> 1,572,864 bf16 elements
+        self.assertEqual(mid_buf.numel(), 64 * 16 * 3 * _D)
+        reset_context()
+        self.assertNotIn(out_key, get_resources().buffers)
 
 
 class TestTouchedPageSplit(_SM120TestCase):

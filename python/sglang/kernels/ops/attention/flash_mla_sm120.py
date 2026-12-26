@@ -16,7 +16,7 @@ separate region at the end of each page.
 import logging
 import math
 from functools import lru_cache
-from typing import FrozenSet, Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 import triton
@@ -212,6 +212,131 @@ _sm120_default_backend = envs.SGLANG_SM120_FLASHMLA_BACKEND.get()
 
 
 SM120_DECODE_MAX_TOKENS = 64
+_SM120_PREFILL_MIN_HEADS = 8
+
+
+@lru_cache(maxsize=1)
+def _flashinfer_dsv4_decode_config() -> Optional[Any]:
+    """Query FlashInfer's public SM120 sparse-MLA capability table once."""
+    try:
+        from flashinfer.mla import supported_sparse_mla_sm120_configs
+    except (AttributeError, ImportError):
+        return None
+    try:
+        return supported_sparse_mla_sm120_configs().get("dsv4")
+    except Exception:
+        return None
+
+
+def flashinfer_dsv4_decode_supports_num_heads(num_heads: int, num_tokens: int) -> bool:
+    """Return whether FlashInfer supports this DSV4 decode head count.
+
+    Uses FlashInfer's public ``supported_sparse_mla_sm120_configs()`` envelope
+    so runtime-head instantiations (such as ``num_heads == 4`` at ``TP=16``) are
+    recognized without iterating private dispatch objects. Falls back to ``False``
+    (keeping the padded 64-head path) on older FlashInfer builds.
+    """
+    if num_tokens <= 0 or num_heads <= 0:
+        return False
+    cfg = _flashinfer_dsv4_decode_config()
+    if cfg is None:
+        return False
+    return bool(
+        cfg.supports_decode(
+            num_heads=int(num_heads),
+            topk=int(cfg.min_topk),
+            num_tokens=int(num_tokens),
+        )
+    )
+
+
+def _flashinfer_dsv4_supports_page_block_size(page_block_size: int) -> bool:
+    """Return whether the installed FlashInfer accepts ``page_block_size`` natively."""
+    if page_block_size == _PBS_DST:
+        return True
+    cfg = _flashinfer_dsv4_decode_config()
+    if cfg is None or page_block_size <= 0:
+        return False
+    if getattr(cfg, "page_block_size_is_runtime", False):
+        return True
+    page_sizes = getattr(cfg, "page_block_sizes", frozenset()) or frozenset(
+        {getattr(cfg, "page_block_size", _PBS_DST)}
+    )
+    return page_block_size in page_sizes
+
+
+def _prepare_flashinfer_kv_cache(
+    k_cache: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    """Return a FlashInfer-ready byte view of ``k_cache``, bypassing the
+    ``pbs=256 -> pbs=64`` split when FlashInfer supports runtime footer page
+    sizes and the cache origin/page stride are 16-byte aligned.
+    """
+    kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
+    src_pbs = k_cache.shape[1] if k_cache.ndim >= 3 else _PBS_SRC
+    can_use_native_pbs = src_pbs == _PBS_DST or (
+        _flashinfer_dsv4_supports_page_block_size(src_pbs)
+        and kv_u8.ndim in (3, 4)
+        and (kv_u8.data_ptr() % 16 == 0)
+        and (kv_u8.stride(0) % 16 == 0)
+    )
+    if can_use_native_pbs:
+        return kv_u8
+    return _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
+
+
+def _resolve_decode_scratch_heads(sm120_mod: Any, num_heads: int) -> int:
+    fn = getattr(sm120_mod, "_decode_scratch_heads", None)
+    if callable(fn):
+        return int(fn(int(num_heads)))
+    return 8 if num_heads == 8 else ((int(num_heads) + 15) // 16) * 16
+
+
+def _get_decode_splitk_scratch(
+    *,
+    num_tokens: int,
+    scratch_heads: int,
+    num_splits: int,
+    head_dim_v: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return contiguous Split-K ``(mid_out, mid_lse)`` scratch buffers.
+
+    Reuses a per-(device, stream) grow-only buffer in ``get_resources().buffers``
+    during eager execution so memory stays bounded to the high-water shape and
+    is released on ``reset_context()``. CUDA graph capture allocates dedicated
+    tensors to preserve graph buffer isolation.
+    """
+    out_shape = (num_tokens, scratch_heads, num_splits, head_dim_v)
+    lse_shape = (num_tokens, scratch_heads, num_splits)
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty(out_shape, dtype=torch.bfloat16, device=device),
+            torch.empty(lse_shape, dtype=torch.float32, device=device),
+        )
+
+    from sglang.srt.runtime_context import get_resources
+
+    buffers = get_resources().buffers
+    stream_id = torch.cuda.current_stream(device).cuda_stream
+    out_elems = num_tokens * scratch_heads * num_splits * head_dim_v
+    lse_elems = num_tokens * scratch_heads * num_splits
+    out_key = f"flash_mla_sm120_mid_out:{device}:{stream_id}"
+    lse_key = f"flash_mla_sm120_mid_lse:{device}:{stream_id}"
+
+    out_buf = buffers.get(out_key)
+    if out_buf is None or out_buf.numel() < out_elems:
+        with torch.inference_mode(False):
+            out_buf = torch.empty(out_elems, dtype=torch.bfloat16, device=device)
+        buffers[out_key] = out_buf
+
+    lse_buf = buffers.get(lse_key)
+    if lse_buf is None or lse_buf.numel() < lse_elems:
+        with torch.inference_mode(False):
+            lse_buf = torch.empty(lse_elems, dtype=torch.float32, device=device)
+        buffers[lse_key] = lse_buf
+
+    return out_buf[:out_elems].view(out_shape), lse_buf[:lse_elems].view(lse_shape)
 
 
 def _flash_mla_sm120_prefill(
@@ -229,16 +354,20 @@ def _flash_mla_sm120_prefill(
     from flashinfer.mla._sparse_mla_sm120 import _sparse_mla_sm120_paged_attention
 
     q2 = q.squeeze(1) if q.ndim == 4 else q
-    num_tokens, num_heads, _ = q2.shape
+    num_tokens, num_heads, head_dim_qk = q2.shape
     dev = q2.device
-    kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
-    src_pbs = k_cache.shape[1] if k_cache.ndim >= 3 else _PBS_SRC
+    q_run = q2
+    sink_run = attn_sink
+    if 0 < num_heads < _SM120_PREFILL_MIN_HEADS:
+        q_run = q2.new_zeros((num_tokens, _SM120_PREFILL_MIN_HEADS, head_dim_qk))
+        q_run[:, :num_heads, :].copy_(q2)
+        if attn_sink is not None:
+            sink_run = attn_sink.new_zeros((_SM120_PREFILL_MIN_HEADS,))
+            sink_run[:num_heads].copy_(attn_sink[:num_heads])
+    run_heads = q_run.shape[1]
+
     idx = indices.squeeze(1) if indices.dim() == 3 else indices
-    kv_64 = (
-        _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
-        if src_pbs != _PBS_DST
-        else kv_u8
-    )
+    kv_in = _prepare_flashinfer_kv_cache(k_cache, idx)
     extra_kv_u8 = (
         extra_k_cache.view(torch.uint8)
         if extra_k_cache is not None and extra_k_cache.dtype != torch.uint8
@@ -249,52 +378,26 @@ def _flash_mla_sm120_prefill(
         if extra_indices is not None and extra_indices.dim() == 3
         else extra_indices
     )
-    output = q2.new_empty((num_tokens, num_heads, head_dim_v), dtype=torch.bfloat16)
-    out_lse = torch.empty((num_tokens, num_heads), dtype=torch.float32, device=dev)
+    output = q_run.new_empty((num_tokens, run_heads, head_dim_v), dtype=torch.bfloat16)
+    out_lse = torch.empty((num_tokens, run_heads), dtype=torch.float32, device=dev)
     _sparse_mla_sm120_paged_attention(
-        q2,
-        kv_64,
+        q_run,
+        kv_in,
         idx,
         output,
         out_lse,
         softmax_scale,
         topk_length=topk_length,
-        attn_sink=attn_sink,
+        attn_sink=sink_run,
         extra_kv_cache=extra_kv_u8,
         extra_indices=extra_idx,
         extra_topk_length=extra_topk_length,
         mid_out=None,
         mid_lse=None,
     )
+    if run_heads != num_heads:
+        output = output[:, :num_heads, :].contiguous()
     return (output.unsqueeze(1), None)
-
-
-@lru_cache(maxsize=1)
-def _flashinfer_dsv4_decode_capabilities() -> Tuple[int, FrozenSet[int]]:
-    """Read the installed FlashInfer DSV4 decode capabilities once."""
-    try:
-        from flashinfer.mla._sparse_mla_sm120 import (
-            _DECODE_DSV4_DISPATCH,
-            _DECODE_MAX_TOKENS,
-        )
-    except (AttributeError, ImportError):
-        return 0, frozenset()
-
-    return int(_DECODE_MAX_TOKENS), frozenset(
-        heads for heads, _ in _DECODE_DSV4_DISPATCH
-    )
-
-
-def flashinfer_dsv4_decode_supports_num_heads(num_heads: int, num_tokens: int) -> bool:
-    """Return whether FlashInfer supports this DSV4 decode head count.
-
-    Keep this capability check fail-closed because SGLang can be used with a
-    locally installed FlashInfer even though the release dependency is pinned.
-    The padded 64-head decode path remains the safe fallback for older builds.
-    Prefill head selection is handled separately by the caller.
-    """
-    decode_max_tokens, supported_heads = _flashinfer_dsv4_decode_capabilities()
-    return num_tokens <= decode_max_tokens and num_heads in supported_heads
 
 
 def flash_mla_with_kvcache_sm120(**kwargs):
@@ -572,33 +675,21 @@ def _flash_mla_flashinfer(
     """FlashInfer SM120 sparse MLA via the paged-attention dispatcher.
 
     SGLang SWA pool uses page_size=256 (footer format: 256*576 bytes data + 256*8 bytes scale).
-    FlashInfer decode_dsv4 fast path requires page_block_size=64 (footer: 64*576 + 64*8).
-    We split 256-token pages into 4 virtual 64-token pages.
-    Token indices are invariant under page-split (identity mapping).
+    When FlashInfer supports runtime footer page sizes (``page_block_size_is_runtime``),
+    16-byte-aligned 256-token pages are passed directly without layout conversion.
+    Older builds requiring ``page_block_size=64`` fall back to splitting referenced
+    256-token pages into 4 virtual 64-token pages (preserving token addressing).
     """
-    from flashinfer.mla._sparse_mla_sm120 import (
-        _DECODE_MAX_TOKENS as _FI_DECODE_MAX_TOKENS,
-    )
-    from flashinfer.mla._sparse_mla_sm120 import (
-        _sparse_mla_sm120_paged_attention,
-    )
+    import flashinfer.mla._sparse_mla_sm120 as sm120_mod
 
-    B, _, H, D = q.shape  # (batch, 1, num_heads, head_dim)
+    _FI_DECODE_MAX_TOKENS = sm120_mod._DECODE_MAX_TOKENS
+    _sparse_mla_sm120_paged_attention = sm120_mod._sparse_mla_sm120_paged_attention
+
+    B, _, H, _ = q.shape  # (batch, 1, num_heads, head_dim)
     dev = q.device
 
-    # Indices: no remapping needed (page-split preserves token addressing).
     idx = indices.squeeze(1) if indices.dim() == 3 else indices
-
-    # --- Page-split: convert pbs=N kv_cache to pbs=64 view ---
-    # Only the SWA pages actually referenced by `idx` are copied (the rest of
-    # the persistent dst buffer is left untouched and never read).
-    kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
-    src_pbs = k_cache.shape[1] if k_cache.ndim >= 3 else _PBS_SRC
-    kv_64 = (
-        _split_kv_pages_to_64(kv_u8, src_pbs, touched_indices=idx)
-        if src_pbs != _PBS_DST
-        else kv_u8
-    )
+    kv_in = _prepare_flashinfer_kv_cache(k_cache, idx)
 
     extra_kv_u8 = (
         extra_k_cache.view(torch.uint8)
@@ -624,17 +715,21 @@ def _flash_mla_flashinfer(
         num_splits = (topk + _BI - 1) // _BI + (
             (extra_topk + _BI - 1) // _BI if extra_topk > 0 else 0
         )
-        mid_out = torch.empty(
-            B, H, num_splits, head_dim_v, dtype=torch.bfloat16, device=dev
+        scratch_h = _resolve_decode_scratch_heads(sm120_mod, H)
+        mid_out, mid_lse = _get_decode_splitk_scratch(
+            num_tokens=B,
+            scratch_heads=scratch_h,
+            num_splits=num_splits,
+            head_dim_v=head_dim_v,
+            device=dev,
         )
-        mid_lse = torch.empty(B, H, num_splits, dtype=torch.float32, device=dev)
     else:
         mid_out = None
         mid_lse = None
 
     _sparse_mla_sm120_paged_attention(
         q.squeeze(1) if q.ndim == 4 else q,
-        kv_64,
+        kv_in,
         idx,
         output,
         out_lse,
