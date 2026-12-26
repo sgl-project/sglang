@@ -25,6 +25,11 @@ if TYPE_CHECKING:
     )
 
 _VEC = 8
+# Row range of the wide C=1 launch below: the target-verify rows of a TP8
+# decode (up to 64 requests x 8 draft tokens). Measured on GB300 only.
+_WIDE_MIN_TOKENS = 96
+_WIDE_MAX_TOKENS = 512
+_WIDE_THREADS = 1024
 
 
 @cache_once
@@ -57,6 +62,22 @@ def _jit_module(
     )
 
 
+def all_gather_norm_residual_launch_config(
+    hidden_size: int, num_tokens: int
+) -> tuple[int, int, bool]:
+    """(cluster size, threads, prefetch); ``norm_residual_launch_config`` except the
+    SM103 wide-row window, whose FP32 reduction tree differs from the narrower CTA."""
+    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    if (
+        config[0] == 1
+        and _WIDE_MIN_TOKENS <= num_tokens <= _WIDE_MAX_TOKENS
+        and hidden_size % (_WIDE_THREADS * _VEC) == 0
+        and current_arch().is_sm(10, 3)
+    ):
+        return 1, _WIDE_THREADS, True
+    return config
+
+
 def all_gather_norm_residual_supported(
     comm: Optional[WorkspaceLease], num_tokens: int, hidden_size: int
 ) -> bool:
@@ -73,7 +94,9 @@ def all_gather_norm_residual_supported(
     if not current_arch().is_sm_at_least(9):
         return False
     try:
-        norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+        all_gather_norm_residual_launch_config(
+            hidden_size=hidden_size, num_tokens=num_tokens
+        )
     except RuntimeError:
         return False
     return True
@@ -94,7 +117,9 @@ def all_gather_norm_residual(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 normalized output and FP32 residual for the gathered branch."""
     num_tokens, hidden_size = stream.shape
-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
+    config = all_gather_norm_residual_launch_config(
+        hidden_size=hidden_size, num_tokens=num_tokens
+    )
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
     )
