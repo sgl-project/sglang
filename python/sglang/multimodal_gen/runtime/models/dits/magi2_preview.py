@@ -381,7 +381,8 @@ def _mhc_mix_output_kernel(
     NUM_STREAM: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    # int64: token * NUM_STREAM * hidden passes INT32_MAX on a long video sequence.
+    token = tl.program_id(0).to(tl.int64)
     offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     mask_c = offs_c < hidden
     offs_n = tl.arange(0, NUM_STREAM)
