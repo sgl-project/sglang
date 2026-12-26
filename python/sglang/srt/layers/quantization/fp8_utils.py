@@ -3369,10 +3369,18 @@ def _triton_scaled_mm_deterministic(
     qinput_2d = qinput.view(-1, qinput.shape[-1])
     if not qinput_2d.is_contiguous():
         qinput_2d = qinput_2d.contiguous()
-    # Keep K reduction and N tiling fixed so prefill, decode, and cache hits
-    # agree across arbitrary batch sizes and orderings. Only the row tile varies.
     m = qinput_2d.shape[0]
     block_m = 16 if m <= 16 else 32 if m < 128 else 128
+    swap_ab = False
+    if block_m < 64 and get_platform().is_sm90:
+        # A 16/32-row dot can fall back to FP16 MMA. Compute (B.T @ A.T).T
+        # so the 64-column tile supplies the rows required by FP8 WGMMA.
+        # Cap the small-M path at two row tiles to limit repeated weight loads.
+        swap_ab = (
+            m <= 64 and qinput.dtype == torch.float8_e4m3fn and weight.stride(0) == 1
+        )
+        if not swap_ab:
+            block_m = 128
     return triton_scaled_mm(
         qinput_2d,
         weight,
@@ -3386,6 +3394,7 @@ def _triton_scaled_mm_deterministic(
         use_heuristic=False,
         num_warps=4,
         num_stages=3,
+        swap_ab=swap_ab,
     )
 
 
