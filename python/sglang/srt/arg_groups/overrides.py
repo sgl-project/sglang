@@ -739,11 +739,16 @@ def _check_dsa_backend_constraints(
 _TRTLLM_GEN_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
 
 
-def _reject_unsupported_sink_fp8_kv(
+def _sink_fp8_kv_backend(
     view: Any, *, model_arch: str, capability: tuple[int, int]
-) -> None:
+) -> str:
+    hopper = (
+        capability == (9, 0)
+        and model_arch == "HYV4FlashForConditionalGeneration"
+        and not get_platform().is_hip
+    )
     unsupported = []
-    if capability not in _TRTLLM_GEN_CAPABILITIES:
+    if not hopper and capability not in _TRTLLM_GEN_CAPABILITIES:
         unsupported.append("SM{}{}".format(*capability))
     if (getattr(view, "dcp_size", 1) or 1) > 1:
         unsupported.append(f"dcp_size={view.dcp_size!r}")
@@ -752,26 +757,30 @@ def _reject_unsupported_sink_fp8_kv(
     if unsupported:
         raise ValueError(
             f"--kv-cache-dtype fp8_e4m3 for {model_arch} with learnable attention "
-            "sinks is supported only on SM100, SM103 and SM107, where the TRT-LLM-gen "
-            "sparse MLA kernel reads the FP8 cache, and without decode or prefill "
-            "context parallelism. Got " + ", ".join(unsupported) + "."
+            "sinks requires SM100, SM103 or SM107 (TRT-LLM), or SM90 with "
+            "Hy4-Flash (FlashMLA), without decode or prefill context parallelism. "
+            "Got " + ", ".join(unsupported) + "."
         )
+    return "flashmla_kv" if hopper else "trtllm"
 
 
 def _learnable_sink_dsa_backends(
     view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
 ) -> dict:
     fp8_kv = kv_cache_dtype == "fp8_e4m3"
+    dcp = (getattr(view, "dcp_size", 1) or 1) > 1
     if fp8_kv:
-        _reject_unsupported_sink_fp8_kv(
+        backend = _sink_fp8_kv_backend(
             view, model_arch=model_arch, capability=capability
         )
-    dcp = (getattr(view, "dcp_size", 1) or 1) > 1
-    # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
-    # only sink backend that reads FP8 KV; flashmla_sparse decode reads it as bf16.
-    trtllm_only = dcp or fp8_kv
-    backend = "trtllm" if trtllm_only else "flashmla_sparse"
-    allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
+        allowed = (backend,)
+    elif dcp:
+        # Only TRT-LLM returns the LSE used by the DCP sink merge.
+        backend = "trtllm"
+        allowed = (backend,)
+    else:
+        backend = "flashmla_sparse"
+        allowed = ("flashmla_sparse", "trtllm")
     if dcp:
         condition = " under --dcp-size > 1"
     elif fp8_kv:
