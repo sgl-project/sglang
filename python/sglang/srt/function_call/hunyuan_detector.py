@@ -310,6 +310,9 @@ class HunyuanDetector(BaseFormatDetector):
         tc_end = _close(tool_call)
         ak_end = _close(arg_key)
         av_end = _close(arg_value)
+        # Matches only the call name (and optional separator); the argument
+        # body is delimited by _find_call_end so a closing tag inside an open
+        # <arg_value> is treated as value text, not as the end of the call.
         self.tool_call_regex = re.compile(
             re.escape(tool_call)
             + r"(.*?)"
@@ -319,9 +322,7 @@ class HunyuanDetector(BaseFormatDetector):
             + re.escape(arg_key)
             + r"|"
             + re.escape(tc_end)
-            + r"))"
-            + r"(.*?)"
-            + re.escape(tc_end),
+            + r"))",
             re.DOTALL,
         )
         self.func_args_regex = re.compile(
@@ -509,6 +510,28 @@ class HunyuanDetector(BaseFormatDetector):
     # Non-streaming
     # ------------------------------------------------------------------
 
+    def _find_call_end(self, text: str, start: int = 0) -> int:
+        """Index of the closing tool_call tag that lies outside any open
+        <arg_value>, or -1 while the call is still open. A closing tag inside
+        an open value is literal content (e.g. the model writing about tool
+        calls), so skip past the value's own closing tag and keep looking."""
+        pos = start
+        while True:
+            end = text.find(self.tool_call_end_token, pos)
+            if end == -1:
+                return -1
+            av_start = text.rfind(self.arg_value_start_token, start, end)
+            if av_start == -1:
+                return end
+            av_end = text.find(
+                self.arg_value_end_token, av_start + len(self.arg_value_start_token)
+            )
+            if av_end == -1:
+                return -1
+            if av_end < end:
+                return end
+            pos = av_end + len(self.arg_value_end_token)
+
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text or self.tool_call_start_token in text
 
@@ -543,8 +566,12 @@ class HunyuanDetector(BaseFormatDetector):
                 match = self.tool_call_regex.match(text, marker.start())
                 if match is None:
                     break  # Do not expose an incomplete call as text.
-                cursor = match.end()
-                function_name, function_args = match.groups()
+                end_idx = self._find_call_end(text, match.end())
+                if end_idx == -1:
+                    break  # Do not expose an incomplete call as text.
+                cursor = end_idx + len(self.tool_call_end_token)
+                function_name = match.group(1)
+                function_args = text[match.end() : end_idx]
                 function_name = function_name.strip()
                 if function_name not in tool_indices and not forward_unknown:
                     logger.warning(
@@ -649,7 +676,7 @@ class HunyuanDetector(BaseFormatDetector):
                     tool_name not in self._tool_indices
                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
                 ):
-                    end = self._buffer.find(self.tool_call_end_token, boundary_pos)
+                    end = self._find_call_end(self._buffer, boundary_pos)
                     if end == -1:
                         break
                     logger.warning(
@@ -684,10 +711,10 @@ class HunyuanDetector(BaseFormatDetector):
 
     def _stream_args(self, tools: List[Tool]) -> List[ToolCallItem]:
         """Emit argument-JSON deltas for the currently-open tool call."""
-        is_complete = self.tool_call_end_token in self._buffer
+        end_idx = self._find_call_end(self._buffer)
+        is_complete = end_idx != -1
 
         if is_complete:
-            end_idx = self._buffer.find(self.tool_call_end_token)
             args_text = self._buffer[:end_idx]
         else:
             args_text = self._buffer
@@ -778,7 +805,6 @@ class HunyuanDetector(BaseFormatDetector):
                 "arguments": dict(self._completed_args),
             }
 
-            end_idx = self._buffer.find(self.tool_call_end_token)
             self._buffer = self._buffer[end_idx + len(self.tool_call_end_token) :]
             self._reset_streaming_tool_state()
         else:

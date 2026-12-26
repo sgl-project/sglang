@@ -139,6 +139,24 @@ class TestHunyuanDetectorDetectAndParse(CustomTestCase):
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 0)
 
+    def test_closing_tag_inside_open_arg_value_is_value_text(self):
+        """Ending the call at the first closing tool_call tag, even inside an
+        open arg_value, drops the argument; the tag must stay value text."""
+        embedded = self.detector.tool_call_end_token
+        text = (
+            "<tool_calls><tool_call>get_weather<tool_sep>"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "<arg_key>date</arg_key>"
+            f"<arg_value>docs about {embedded} tags</arg_value>"
+            "</tool_call></tool_calls>"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"city": "Beijing", "date": f"docs about {embedded} tags"},
+        )
+
 
 class TestHunyuanDetectorArgDeserialization(CustomTestCase):
     """Test type-aware argument deserialization."""
@@ -320,6 +338,29 @@ class TestHunyuanDetectorStreaming(CustomTestCase):
         collected = _collect_streamed_tool_calls(all_calls)
         args = json.loads(collected[0]["parameters"])
         self.assertEqual(args["city"], "San Francisco")
+
+    def test_streaming_closing_tag_inside_open_arg_value_is_value_text(self):
+        """Char-by-char streaming must keep a closing tool_call tag inside an
+        open arg_value as value text instead of completing the call early."""
+        detector = self._new_detector()
+        embedded = detector.tool_call_end_token
+        full = (
+            "<tool_calls><tool_call>get_weather<tool_sep>"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>"
+            "<arg_key>date</arg_key>"
+            f"<arg_value>docs about {embedded} tags</arg_value>"
+            + embedded
+            + "</tool_calls>"
+        )
+        all_calls = []
+        for ch in full:
+            all_calls.extend(detector.parse_streaming_increment(ch, self.tools).calls)
+
+        collected = _collect_streamed_tool_calls(all_calls)
+        self.assertEqual(
+            json.loads(collected[0]["parameters"]),
+            {"city": "Beijing", "date": f"docs about {embedded} tags"},
+        )
 
 
 _S = ":opensource"
