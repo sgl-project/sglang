@@ -52,9 +52,9 @@ def _get_yes_no_token_ids(tokenizer) -> tuple[int, int]:
     return 9693, 2152
 
 
-def _is_qwen3_reranker_template(chat_template: str) -> bool:
+def _is_qwen3_reranker_template(chat_template: Optional[str]) -> bool:
     """Detect if the chat template is for Qwen3 text-only reranker."""
-    if not chat_template:
+    if not isinstance(chat_template, str) or not chat_template:
         return False
     t = chat_template.lower()
     return ('answer can only be "yes" or "no"' in t) or (
@@ -62,13 +62,13 @@ def _is_qwen3_reranker_template(chat_template: str) -> bool:
     )
 
 
-def _is_qwen3_vl_reranker_template(chat_template: str) -> bool:
+def _is_qwen3_vl_reranker_template(chat_template: Optional[str]) -> bool:
     """Detect if the chat template is for Qwen3-VL multimodal reranker.
 
     VL reranker templates use `query` and `document` as jinja variables
     and include vision token placeholders for image/video support.
     """
-    if not chat_template:
+    if not isinstance(chat_template, str) or not chat_template:
         return False
     t = chat_template.lower()
     # Check for reranker phrase (yes/no judgment)
@@ -389,7 +389,7 @@ class OpenAIServingRerank(OpenAIServingBase):
         rerank_ret = await self._handle_rerank_paths(
             request=request,
             raw_request=raw_request,
-            chat_template=chat_template,
+            chat_template=chat_template if isinstance(chat_template, str) else None,
             model_path=model_path,
         )
         if rerank_ret is not None:
@@ -406,13 +406,12 @@ class OpenAIServingRerank(OpenAIServingBase):
             ret = await self.tokenizer_manager.generate_request(
                 adapted_request, raw_request
             ).__anext__()
+            if not isinstance(ret, list):
+                ret = [ret]
+            responses = self._build_rerank_response(ret, request)
         except ValueError as e:
             return self.create_error_response(str(e))
 
-        if not isinstance(ret, list):
-            ret = [ret]
-
-        responses = self._build_rerank_response(ret, request)
         return responses
 
     async def _handle_rerank_paths(
@@ -670,13 +669,21 @@ class OpenAIServingRerank(OpenAIServingBase):
                 score_val = item.get("embedding")
                 # Some rerank/reward models return scalar score as embedding[0].
                 if isinstance(score_val, list):
-                    if len(score_val) == 0 or not isinstance(
-                        score_val[0], (int, float)
+                    if (
+                        len(score_val) == 0
+                        or isinstance(score_val[0], bool)
+                        or not isinstance(score_val[0], (int, float))
                     ):
                         raise ValueError(
                             f"Invalid embedding score for rerank at index {idx}: {score_val!r}"
                         )
                     score_val = float(score_val[0])
+                elif isinstance(score_val, bool) or not isinstance(
+                    score_val, (int, float)
+                ):
+                    raise ValueError(
+                        f"Missing or invalid embedding score for rerank at index {idx}: {score_val!r}"
+                    )
                 responses.append(
                     RerankResponse(
                         score=float(score_val),
