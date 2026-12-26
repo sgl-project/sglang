@@ -36,7 +36,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import eagle_sample
-from sglang.srt.utils.log_utils import print_warning_once
+from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 if TYPE_CHECKING:
     from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
@@ -67,12 +67,17 @@ def pool_presize_bytes(
     tokens_per_request: int,
     vocab: int,
     num_buffers: int,
-    free_bytes: int,
+    reserved: int,
+    free_bytes: Callable[[], int],
 ) -> int:
-    """num_buffers fp32 [requests * tokens, vocab] buffers plus a margin; 0 (the pool
-    grows per key) without _PRESIZE_SPARE to spare."""
+    """num_buffers fp32 [requests * tokens, vocab] buffers plus a margin; 0 when the
+    largest segment reserved holds them, or (the pool grows per key) without
+    _PRESIZE_SPARE to spare."""
     nbytes = num_buffers * max_requests * tokens_per_request * vocab * 4
     nbytes += _PRESIZE_MARGIN
+    if nbytes <= reserved:
+        return 0
+    free_bytes = free_bytes()
     if free_bytes < nbytes + _PRESIZE_SPARE:
         logger.warning(
             "The post-verify graph pool is not presized: %.2f GiB free for %.2f GiB",
@@ -123,8 +128,9 @@ class EaglePostVerifyGraphs:
             commit=self._commit,
             sim_rng=simulated_acc_len_rng,
         )
-        # A private pool never returns segments: the first dense sampled capture takes and
-        # frees the largest key's scratch, so later keys split that segment.
+        # A private pool never returns segments: a capture that needs more than the
+        # largest segment reserved takes and frees its largest-batch scratch, so later
+        # keys split that segment.
         self._graphs.presize = self._pool_presize_bytes
 
     def run(
@@ -184,24 +190,40 @@ class EaglePostVerifyGraphs:
         worker calls it once the draft extend is enqueued."""
         self._graphs.join()
 
-    def _pool_presize_bytes(self, slot: SimpleNamespace) -> int:
-        if allocator_keeps_presize_unsplit():
-            logger.info("The post-verify graph pool is not presized: allocator config")
+    def _pool_presize_bytes(self, slot: SimpleNamespace, reserved: int) -> int:
+        if slot.facts.all_greedy or slot.sampled_vocab == 0:
             return 0
-        torch.cuda.empty_cache()  # so the free reading counts cached blocks
+        # Dense: target_probs and draft_probs. Compact on SM10x: the clusters branch of
+        # flashinfer.top_k(sorted=True), one int32 [rows, 4 * vocab] overflow buffer.
+        if slot.max_top_k is None:
+            num_buffers = 2
+        elif torch.cuda.get_device_capability(slot.device)[0] == 10:
+            num_buffers = 4
+        else:
+            num_buffers = 0  # radix top-k
+        # a sharded body that sampled the vocabulary keeps the fp32 logits it gathered
+        if slot.logits_layout is not None and slot.logits_layout.kind == "vocab":
+            num_buffers += 1
+        if num_buffers == 0:
+            return 0
+        if allocator_keeps_presize_unsplit():
+            print_info_once(
+                "The post-verify graph pool is not presized: allocator config"
+            )
+            return 0
+
+        def free_bytes() -> int:
+            torch.cuda.empty_cache()  # so the free reading counts cached blocks
+            return torch.cuda.mem_get_info()[0]
+
         graph_sizes = self._target_worker.model_runner.decode_cuda_graph_capture_bs
         return pool_presize_bytes(
             max_requests=max([slot.num_requests, *graph_sizes]),
             tokens_per_request=slot.tokens_per_request,
             vocab=slot.sampled_vocab,
-            # target_probs and draft_probs; a sharded body that sampled the vocabulary
-            # also keeps the fp32 logits it gathered into the pool
-            num_buffers=(
-                3
-                if slot.logits_layout is not None and slot.logits_layout.kind == "vocab"
-                else 2
-            ),
-            free_bytes=torch.cuda.mem_get_info()[0],
+            num_buffers=num_buffers,
+            reserved=reserved,
+            free_bytes=free_bytes,
         )
 
     def _key(
@@ -422,8 +444,10 @@ class _PostVerifyGraphs:
         self._states: dict[tuple, SimpleNamespace] = {}
         self._max_states = _MAX_POST_VERIFY_STATES
         self._pool = None
-        # slot -> bytes the first sampled key's capture takes and frees
+        # (slot, largest segment reserved) -> bytes of a new segment its capture takes
+        # and frees, 0 when that segment holds the key's buffers
         self.presize: Optional[Callable] = None
+        self._reserved = 0
         self._side_stream = self._main_done = self._commit_done = None
         self._commit_pending = False
         # The host runs up to ~2 rounds ahead; a pinned slot is rewritten only after
@@ -569,15 +593,13 @@ class _PostVerifyGraphs:
         # the eager warm-ups allocated the slot's static outputs
         assert slot.outputs is not None, "post-verify capture before a warm-up"
         presize = 0
+        # past main's bound the pool grows per key anyway
         if (
             self.presize is not None
-            and not slot.facts.all_greedy
-            and slot.max_top_k is None
-            and slot.sampled_vocab > 0
+            and self._max_states > _MAX_UNPRESIZED_POST_VERIFY_STATES
         ):
-            # once, at the first dense sampled key: greedy, compact top-k and
-            # shard-local bodies need no vocab-wide sampling scratch
-            presize, self.presize = self.presize(slot), None
+            presize = self.presize(slot, self._reserved)
+            self._reserved = max(self._reserved, presize)
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(

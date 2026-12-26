@@ -206,23 +206,29 @@ class TestPostVerifyGraphs(CustomTestCase):
 
     def test_the_pool_is_presized_for_the_largest_batch_when_memory_allows(self):
         """Two fp32 sampling buffers of the largest batch plus the margin, and only with
-        that much plus the spare free: otherwise 0 and the pool grows per key as on main."""
+        that much plus the spare free: otherwise 0 and the pool grows per key as on main.
+        A reserved segment that holds them already takes no free reading."""
         graphs = _worker(switch=True)._post_verify_graphs._graphs
         self.assertIsNotNone(graphs.presize)
         shape = dict(
             max_requests=128, tokens_per_request=4, vocab=248320, num_buffers=2
         )
         nbytes = eagle_post_verify_graphs.pool_presize_bytes(
-            **shape, free_bytes=1 << 40
+            **shape, reserved=0, free_bytes=lambda: 1 << 40
         )
         self.assertEqual(
             nbytes, 2 * 128 * 4 * 248320 * 4 + eagle_post_verify_graphs._PRESIZE_MARGIN
         )
         enough = nbytes + eagle_post_verify_graphs._PRESIZE_SPARE
-        for free_bytes, want in ((enough, nbytes), (enough - 1, 0)):
+        for reserved, free_bytes, want in (
+            (0, enough, nbytes),
+            (nbytes - 1, enough, nbytes),
+            (0, enough - 1, 0),
+            (nbytes, None, 0),
+        ):
             self.assertEqual(
                 eagle_post_verify_graphs.pool_presize_bytes(
-                    **shape, free_bytes=free_bytes
+                    **shape, reserved=reserved, free_bytes=lambda: free_bytes
                 ),
                 want,
             )
@@ -231,6 +237,15 @@ class TestPostVerifyGraphs(CustomTestCase):
         """Expandable segments already keep the pool small, and under max_split_size_mb
         the presized block would never be split: both keep main's pool. Unset presizes."""
         graphs = _worker(switch=True)._post_verify_graphs
+        graphs._target_worker.model_runner.decode_cuda_graph_capture_bs = [1, 8]
+        slot = SimpleNamespace(
+            facts=SamplingFacts(all_greedy=False),
+            num_requests=2,
+            tokens_per_request=TOKENS,
+            sampled_vocab=VOCAB,
+            max_top_k=None,
+            logits_layout=None,
+        )
         unset = {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
         for conf in (
             {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
@@ -241,19 +256,20 @@ class TestPostVerifyGraphs(CustomTestCase):
                 patch.dict(os.environ, {**unset, **conf}),
                 patch.object(torch.cuda, "mem_get_info") as mem_get_info,
             ):
-                self.assertEqual(graphs._pool_presize_bytes(SimpleNamespace()), 0)
+                self.assertEqual(graphs._pool_presize_bytes(slot, 0), 0)
             mem_get_info.assert_not_called()
         with (
             patch.dict(os.environ, unset),
             patch.object(torch.cuda, "empty_cache", side_effect=StopIteration),
         ):
             with self.assertRaises(StopIteration):  # went on to size the presize
-                graphs._pool_presize_bytes(SimpleNamespace())
+                graphs._pool_presize_bytes(slot, 0)
 
     def test_a_sharded_key_presizes_for_the_vocabulary_its_body_samples(self):
         """A sharded body that gathers samples over the full vocabulary and keeps the
         gathered fp32 logits in the pool: three full-vocabulary buffers, not shard ones.
-        A dense body reads its logits outside the pool (two); a shard-local one reports 0."""
+        A dense body reads its logits outside the pool (two); a shard-local one reports 0.
+        Compact top-k takes four on SM10x (the clusters top-k), none elsewhere."""
         from sglang.srt.layers.logits_layout import LogitsLayout
         from sglang.srt.speculative.sharded_verify import VocabShard
 
@@ -324,16 +340,28 @@ class TestPostVerifyGraphs(CustomTestCase):
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "mem_get_info", return_value=(1 << 40, 1 << 40)),
         ):
-            for logits_layout, num_buffers in ((sharded, 3), (None, 2)):
+            for logits_layout, max_top_k, major, num_buffers in (
+                (sharded, None, 9, 3),
+                (None, None, 9, 2),
+                (None, TOP_K, 10, 4),
+                (sharded, TOP_K, 10, 5),
+                (sharded, TOP_K, 9, 1),
+                (None, TOP_K, 9, 0),
+            ):
                 slot.logits_layout, slot.sampled_vocab = logits_layout, sampled_vocab
-                self.assertEqual(
-                    graphs._pool_presize_bytes(slot),
-                    num_buffers * buffer + eagle_post_verify_graphs._PRESIZE_MARGIN,
-                )
+                slot.max_top_k = max_top_k
+                want = num_buffers * buffer + eagle_post_verify_graphs._PRESIZE_MARGIN
+                with patch.object(
+                    torch.cuda, "get_device_capability", return_value=(major, 0)
+                ):
+                    self.assertEqual(
+                        graphs._pool_presize_bytes(slot, 0), want if num_buffers else 0
+                    )
 
-    def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
-        """Greedy, compact top-k and shard-local keys need no vocab-wide scratch: the
-        first dense sampled key presizes, once, before its body."""
+    def test_pool_presize_is_a_high_water_mark_inside_each_capture(self):
+        """Each capture asks for its key's largest-batch scratch against the largest
+        segment reserved, before its body, and reserves only past it; once the bound is
+        main's, the pool grows per key anyway and no capture asks."""
         events = []
         graphs = eagle_post_verify_graphs._PostVerifyGraphs(
             body=lambda slot: (
@@ -342,7 +370,11 @@ class TestPostVerifyGraphs(CustomTestCase):
             commit=lambda slot, outputs: None,
             sim_rng=torch.Generator(),
         )
-        graphs.presize = lambda slot: events.append(("size", slot.num_requests)) or 4096
+        need = {2: 0, 3: 8192, 5: 4096, 4: 16384, 9: 16384, 6: 1 << 20}
+        graphs.presize = lambda slot, reserved: (
+            events.append(("size", slot.num_requests, reserved))
+            or (need[slot.num_requests] if need[slot.num_requests] > reserved else 0)
+        )
         native_empty = torch.empty
 
         def empty(*args, **kwargs):
@@ -368,42 +400,41 @@ class TestPostVerifyGraphs(CustomTestCase):
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
         ):
-            for bs, greedy, max_top_k, sampled_vocab in (
-                (2, True, None, VOCAB),
-                (3, False, TOP_K, VOCAB),
-                (5, False, None, 0),
-                (4, False, None, VOCAB),
-                (9, False, None, VOCAB),
-            ):
+            for bs in (2, 3, 5, 4, 9, 6):
+                if bs == 6:
+                    graphs._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
                 graphs._capture(
                     SimpleNamespace(
-                        num_requests=bs,
-                        facts=SamplingFacts(all_greedy=greedy),
-                        max_top_k=max_top_k,
-                        sampled_vocab=sampled_vocab,
-                        device="cpu",
-                        outputs=(torch.zeros(1),),
+                        num_requests=bs, device="cpu", outputs=(torch.zeros(1),)
                     )
                 )
         self.assertEqual(
             events,
             [
+                ("size", 2, 0),
                 ("capture",),
                 ("body", 2),
                 ("capture",),
+                ("size", 3, 0),
                 ("capture",),
+                ("presize", 8192),
                 ("body", 3),
                 ("capture",),
+                ("size", 5, 8192),
                 ("capture",),
                 ("body", 5),
                 ("capture",),
-                ("size", 4),
+                ("size", 4, 8192),
                 ("capture",),
-                ("presize", 4096),
+                ("presize", 16384),
                 ("body", 4),
                 ("capture",),
+                ("size", 9, 16384),
                 ("capture",),
                 ("body", 9),
+                ("capture",),
+                ("capture",),
+                ("body", 6),
                 ("capture",),
             ],
         )
