@@ -1118,6 +1118,9 @@ def extend_attention_fwd(
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
     )
+    if score_mod is not None and Lq == Lv == 128 and current_arch().is_sm(8, 0):
+        # ptxas 13.4 spills heavily on SM80 with 128 query rows and score_mod (#61826).
+        BLOCK_M, num_warps = 32, 4
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
