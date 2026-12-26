@@ -494,6 +494,13 @@ class TestStep5Detector(CustomTestCase):
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "Use <think> here.")
 
+    def test_leading_whitespace_after_closed_prefix_preserves_literal_tag(self):
+        detector = _continued_step5("plan</think>Use the literal tag:")
+        text = "\n  <think>literal"
+        result = detector.detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, text)
+
     def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
         result = Step5Detector().parse_streaming_increment(
             'plan<tool_call>{"code": "<think>x"}</tool_call>'
@@ -801,6 +808,65 @@ class TestReasoningParser(CustomTestCase):
         )
         self.assertEqual(reasoning, "Let me think")
         self.assertEqual(normal, "The answer is 42.")
+
+    def test_parse_non_stream_strips_think_start_after_leading_whitespace(self):
+        """A marker preceded by leading whitespace is still a marker, not reasoning
+        payload. The whitespace is content unless reasoning was forced, matching
+        the streaming path."""
+        open_tag = "\x3cthink\x3e"
+        close_tag = "\x3c/think\x3e"
+        text = (
+            "\n   "
+            + open_tag
+            + "\n  Step 1: 2+2=4\n   "
+            + close_tag
+            + "\n  The answer is 4."
+        )
+
+        reasoning, normal = ReasoningParser("qwen3").parse_non_stream(text)
+        self.assertEqual(reasoning, "\n  Step 1: 2+2=4\n   ")
+        self.assertEqual(normal, "\n   \n  The answer is 4.")
+
+        reasoning, normal = ReasoningParser("deepseek-r1").parse_non_stream(text)
+        self.assertEqual(reasoning, "\n   \n  Step 1: 2+2=4\n   ")
+        self.assertEqual(normal, "\n  The answer is 4.")
+
+    def test_parse_stream_leading_whitespace_matches_non_stream(self):
+        """Char-by-char streaming and parse_non_stream agree on the split."""
+        open_tag = "\x3cthink\x3e"
+        close_tag = "\x3c/think\x3e"
+        text = (
+            "\n   "
+            + open_tag
+            + "\n  Step 1: 2+2=4\n   "
+            + close_tag
+            + "\n  The answer is 4."
+        )
+        for model_type in ("qwen3", "deepseek-r1"):
+            with self.subTest(model_type=model_type):
+                expected = ReasoningParser(model_type).parse_non_stream(text)
+                chunks = [text[i : i + 1] for i in range(len(text))]
+                streaming = _stream_chunks(ReasoningParser(model_type), chunks)
+                self.assertEqual(streaming, expected)
+
+    def test_parse_non_stream_leading_whitespace_without_marker_is_content(self):
+        """Whitespace-only lead with no marker is unchanged."""
+        parser = ReasoningParser("qwen3")
+        text = "\n   just an answer"
+        reasoning, normal = parser.parse_non_stream(text)
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, text)
+
+    def test_leading_whitespace_does_not_suppress_content_fallback(self):
+        for detector in (
+            Ling3Detector(),
+            GraniteThinkingDetector(force_nonempty_content=True),
+        ):
+            for suffix in ("", "</think>"):
+                with self.subTest(detector=type(detector).__name__, suffix=suffix):
+                    result = detector.detect_and_parse("\n<think>answer" + suffix)
+                    self.assertEqual(result.reasoning_text, "")
+                    self.assertEqual(result.normal_text, "\nanswer")
 
     def test_parse_non_stream_preserves_payload_whitespace(self):
         """Non-streaming parsing must not rewrite text inside or after reasoning."""
@@ -1485,6 +1551,12 @@ class TestGraniteThinkingDetector(CustomTestCase):
         detector = GraniteThinkingDetector(force_nonempty_content=True)
         text = "<think>reasoning</think>\n\n"
         result = detector.detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "reasoning")
+        self.assertEqual(result.normal_text, "")
+
+    def test_leading_whitespace_keeps_newline_only_content_exception(self):
+        detector = GraniteThinkingDetector(force_nonempty_content=True)
+        result = detector.detect_and_parse("\n<think>reasoning</think>\n")
         self.assertEqual(result.reasoning_text, "reasoning")
         self.assertEqual(result.normal_text, "")
 
