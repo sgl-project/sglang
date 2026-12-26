@@ -30,6 +30,7 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     processors,
     trainers,
@@ -67,6 +68,30 @@ _SPECIALS = [
     "<sop>",
     "/nothink",
 ]
+# Text that NFC rewrites: combining marks after ASCII and non-ASCII letters,
+# Hangul jamo that compose into syllables, singletons (Angstrom and Kelvin
+# signs, Greek question mark), and non-ASCII digits.
+_NFC_ATOMS = [
+    "e\u0301",
+    "A\u030a",
+    "a\u0308\u0301",
+    "\u00e9",
+    "\u0301",
+    "\u0327\u0301",
+    "\u1100",
+    "\u1161",
+    "\u11a8",
+    "\u1100\u1161\u11a8",
+    "\u212b",
+    "\u212a",
+    "\u037e",
+    "\u0663\u0664",
+    "\uff11",
+]
+_NFC_CORPUS = [
+    "cafe\u0301 na\u0308ive \u212bngstro\u0308m \u1100\u1161\u11a8 x\u0327\u0301",
+    "line one\nTwo e\u0301 a\u0308 o\u0302 \u0663\u0664 12 345\n",
+]
 
 
 @lru_cache(maxsize=1)
@@ -103,8 +128,38 @@ def _safe_backend_json():
     return backend.to_str()
 
 
-def _tokenizer(mutate=None, **kwargs):
-    backend = Tokenizer.from_str(_safe_backend_json())
+@lru_cache(maxsize=1)
+def _qwen35_backend_json():
+    """A Qwen3.5 shaped backend: NFC normalizer, then the Qwen3.5 Split regex
+    (letter runs take combining marks, single digits) + ByteLevel + BPE."""
+    backend = Tokenizer(models.BPE())
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                Regex(ppe._QWEN35_SPLIT_REGEX), behavior="isolated", invert=False
+            ),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    backend.train_from_iterator(
+        (_TRAIN_CORPUS + _NFC_CORPUS) * 20,
+        trainers.BpeTrainer(
+            vocab_size=900,
+            show_progress=False,
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+            special_tokens=[],
+        ),
+    )
+    backend.add_tokens(
+        [AddedToken(t, normalized=False, special=True) for t in _SPECIALS]
+    )
+    return backend.to_str()
+
+
+def _tokenizer(mutate=None, backend_json=_safe_backend_json, **kwargs):
+    backend = Tokenizer.from_str(backend_json())
     if mutate is not None:
         mutate(backend)
     return PreTrainedTokenizerFast(tokenizer_object=backend, **kwargs)
@@ -231,6 +286,89 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         ):
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         return ppe._parallel_ok
+
+
+class TestQwen35PipelineIdsAreIdentical(_EncodeCase):
+    def setUp(self):
+        super().setUp()
+        self._no_min_chars()
+        self.tokenizer = _tokenizer(backend_json=_qwen35_backend_json)
+
+    def test_edge_cases_encode_the_same_at_every_cut_point(self):
+        # Without cuts inside the gaps the comparisons below would hold anyway.
+        self.assertEqual(
+            _chunk_ids(self.tokenizer, "abcd e\u0301fgh\nijk", all_cuts=True)[1],
+            ["abcd", " e\u0301fgh\n", "ijk"],
+        )
+        texts = list(_EDGE_TEXTS) + ["".join(_NFC_ATOMS), " ".join(_NFC_ATOMS)]
+        texts += ["x " + a + " y\n" + a for a in _NFC_ATOMS]
+        for text in list(texts):
+            texts += ["<think>" + text, text + "</think>"]
+        for text in texts:
+            reference = self.tokenizer.encode(text)
+            self.assertEqual(
+                _chunk_ids(self.tokenizer, text, all_cuts=True)[0],
+                reference,
+                repr(text[:80]),
+            )
+            self._assert_matches_encode(self.tokenizer, text)
+
+    def test_a_normalized_added_token_turns_the_intra_gap_cuts_off(self):
+        """Under a normalizer, tokens matched on normalized text are not cut
+        points, so an intra-gap cut could split one ("foo bar" below)."""
+        tokenizer = _tokenizer(
+            lambda b: b.add_tokens([AddedToken("foo bar", normalized=True)]),
+            backend_json=_qwen35_backend_json,
+        )
+        plan = ppe._plan_for(tokenizer)
+        self.assertIsNotNone(plan, "the raw added tokens are still cut points")
+        self.assertIsNone(plan[4])
+        text = "<think>" + "x foo bar y\nfoo bar\n" * 500
+        self.assertEqual(
+            _chunk_ids(tokenizer, text, all_cuts=True)[0], tokenizer.encode(text)
+        )
+        self._assert_matches_encode(tokenizer, text)
+
+
+class TestThreadPoolWhenRayonIsOff(_EncodeCase):
+    """SGLang turns tokenizers' pool off for multimodal models
+    (TOKENIZERS_PARALLELISM=false); the pieces then go through a thread pool
+    with the same ids, and a forked child cannot use its parent's pool."""
+
+    def setUp(self):
+        super().setUp()
+        self._no_min_chars()
+        env = unittest.mock.patch.dict(ppe.os.environ, TOKENIZERS_PARALLELISM="false")
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(setattr, ppe, "_encode_pool", ppe._encode_pool)
+        self.addCleanup(setattr, ppe, "_encode_pool_pid", ppe._encode_pool_pid)
+        self.addCleanup(setattr, ppe, "_parallel_pid", ppe._parallel_pid)
+        self.text = (
+            "<|user|>\n" + "the quick brown fox jumps over the lazy dog\n" * 2000
+        )
+
+    def test_ids_are_identical_through_the_thread_pool(self):
+        ppe._encode_pool = None
+        tokenizer = _tokenizer(backend_json=_qwen35_backend_json)
+        self.assertEqual(
+            ppe.parallel_prompt_encode(tokenizer, self.text, {}),
+            tokenizer.encode(self.text),
+        )
+        self.assertIsNotNone(ppe._encode_pool)
+
+    def test_a_forked_process_gets_its_own_pool(self):
+        tokenizer = _tokenizer()
+        ppe.parallel_prompt_encode(tokenizer, self.text, {})
+        parent_pool = ppe._encode_pool
+        with unittest.mock.patch.object(
+            ppe.os, "getpid", return_value=ppe._encode_pool_pid + 1
+        ):
+            self.assertEqual(
+                ppe.parallel_prompt_encode(tokenizer, self.text, {}),
+                tokenizer.encode(self.text),
+            )
+        self.assertIsNot(ppe._encode_pool, parent_pool)
 
 
 def _post_processor_adds_bos(backend):
