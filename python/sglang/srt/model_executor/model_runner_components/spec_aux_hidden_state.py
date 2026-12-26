@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
+from sglang.srt.configs.loop_plan import layer_visit_plan
 from sglang.srt.configs.model_config import ModelConfig, uses_compressed_kv_attention
 from sglang.srt.runtime_context import get_exec, get_spec
 
@@ -116,6 +117,16 @@ def _resolve_capture_only_aux_hidden_state(
         config.is_dspark = method == "dspark"
 
 
+def _capture_depth(config, depth: int) -> int:
+    visits = getattr(config, "num_layer_visits", None)
+    if visits is not None:
+        return int(visits)
+    passes = int(getattr(config, "num_loops", 1))
+    if passes == 1:
+        return depth
+    return layer_visit_plan(depth, 0, depth, passes).num_visits
+
+
 def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:
     num_layers = getattr(model_config.hf_text_config, "num_hidden_layers", None)
     if num_layers is None:
@@ -123,13 +134,7 @@ def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> N
             "--return-aux-hidden-state-layer-ids requires target num_hidden_layers "
             "in config."
         )
-    # Loop models: target layer ids index layer visits, not physical layers.
-    num_visits = getattr(model_config.hf_text_config, "num_layer_visits", None)
-    if num_visits is None:
-        num_visits = int(num_layers) * int(
-            getattr(model_config.hf_text_config, "num_loops", 1)
-        )
-    num_layers = int(num_visits)
+    num_layers = _capture_depth(model_config.hf_text_config, int(num_layers))
     out_of_range = [layer_id for layer_id in layer_ids if layer_id >= num_layers]
     if out_of_range:
         raise ValueError(
@@ -244,13 +249,9 @@ def _resolve_dflash_aux_hidden_state(
                 "Block-draft-with-target-kv spec requires target num_hidden_layers "
                 f"in config. Got target={target_num_layers}."
             )
-        target_num_layers = int(target_num_layers)
-        # Loop models: target layer ids index layer visits, not physical layers.
-        num_visits = getattr(model_config.hf_text_config, "num_layer_visits", None)
-        if num_visits is None:
-            num_loops = getattr(model_config.hf_text_config, "num_loops", 1)
-            num_visits = target_num_layers * int(num_loops)
-        target_num_layers = int(num_visits)
+        target_num_layers = _capture_depth(
+            model_config.hf_text_config, int(target_num_layers)
+        )
 
         if (
             trained_target_layers is not None

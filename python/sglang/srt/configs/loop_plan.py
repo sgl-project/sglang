@@ -36,6 +36,8 @@ class LayerVisitPlan(msgspec.Struct, frozen=True):
 
     def state_id(self, layer_id: int, pass_idx: int) -> int:
         """Keep first-pass and coda slots at their checkpoint indices."""
+        if not 0 <= layer_id < len(self.prelude) + len(self.passes[0]) + len(self.coda):
+            raise ValueError(f"Invalid physical layer {layer_id}")
         if pass_idx == 0:
             return layer_id
         core = self.passes[0]
@@ -58,3 +60,24 @@ def layer_visit_plan(depth: int, start: int, stop: int, passes: int) -> LayerVis
     extra = core * (passes - 1)
     coda = tuple(LayerVisit(i + len(extra), i, 0) for i in range(stop, depth))
     return LayerVisitPlan(prelude, cycles, coda, tuple(range(depth)) + extra)
+
+
+def iquest_plan(config) -> LayerVisitPlan:
+    depth = config.num_hidden_layers
+    return layer_visit_plan(depth, 0, depth, getattr(config, "loop_num", 2))
+
+
+def nanbeige_plan(config) -> LayerVisitPlan:
+    depth = config.num_hidden_layers
+    return layer_visit_plan(depth, 0, depth, config.num_loops)
+
+
+def full_stack_planner(architectures):
+    if "IQuestLoopCoderForCausalLM" in architectures:
+        return iquest_plan
+    if (
+        "NanbeigeForCausalLM" in architectures
+        or "NanbeigeForSequenceClassification" in architectures
+    ):
+        return nanbeige_plan
+    return None

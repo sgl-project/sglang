@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import msgspec
 from torch import nn
 
+from sglang.srt.configs.loop_plan import full_stack_planner
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
@@ -166,10 +168,15 @@ def resolve_layer_indices(
     pp_range = _resolve_pp_layer_range(model=model, model_num_layers=model_num_layers)
     num_effective_layers = pp_range.end_layer - pp_range.start_layer
 
-    # For LoopCoder models, each loop has its own layer_id, so we need to multiply by loop_num
-    loop_num = _get_loop_num(model_config.hf_config)
-    if loop_num > 1:
-        num_effective_layers = num_effective_layers * loop_num
+    # A wrapper may expose the physical range or inherit the expanded depth.
+    planner = full_stack_planner(model_config.hf_config.architectures)
+    if planner is not None:
+        if not (is_draft_worker and model_config.num_nextn_predict_layers):
+            num_effective_layers = model_config.num_attention_layers
+    else:
+        loop_num = _get_loop_num(model_config.hf_config)
+        if loop_num > 1:
+            num_effective_layers *= loop_num
 
     draft_owns_its_depth = (
         is_draft_worker
