@@ -2009,9 +2009,12 @@ class HybridLinearAttnBackend(AttentionBackend):
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_draft_extend_v2():
-            # DRAFT_EXTEND_V2 runs only full-attn layers in the draft model; skip
-            # linear/mamba metadata (it requires query_start_loc).
+        if (
+            forward_batch.forward_mode.is_draft_extend_v2()
+            or self.full_attn_backend.model_owns_eager_linear_attention_metadata
+        ):
+            # DRAFT_EXTEND_V2 runs only full-attn layers. On models that own
+            # linear-attention metadata, the model prepares it during forward.
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
         # Indexers such as DSA KPool read full-attention metadata before forward,

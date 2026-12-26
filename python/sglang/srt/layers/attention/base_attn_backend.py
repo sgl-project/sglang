@@ -109,6 +109,10 @@ class AttentionBackend(ABC):
     # attention takes the padded queries rather than only the real rows.
     plans_padded_extend_rows: bool = False
 
+    # A hybrid model may prepare its linear-attention metadata inside its own
+    # forward. The full-attention backend opts out of the eager host preparation.
+    model_owns_eager_linear_attention_metadata: bool = False
+
     # Resolved per-mode backend names, stamped by ModelRunner.init_attention_backend
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
