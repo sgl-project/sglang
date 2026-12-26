@@ -8,7 +8,7 @@ The plugin is primarily for **kernel-agent development and full-model evaluation
 
 The earlier plugin monkey-patched new methods onto `Scheduler` and assumed `Scheduler.handle_rpc_request` dynamically looked them up. That stopped working after upstream SGLang moved to an allowlisted `RPC_METHODS` routed through `weight_updater`.
 
-The refactored plugin uses SGLang's existing `HookRegistry` (`HookType.AROUND`) to intercept **only** the two namespaced control RPCs `plugin_forward_hot_reload` and `plugin_restore_forward`. All other RPC requests are immediately delegated to the original Scheduler handler. No normal scheduling or model-forward hot path is hooked, and **no SGLang Core file is modified**.
+The plugin uses SGLang's `HookRegistry` to intercept only `plugin_forward_hot_reload`, `plugin_restore_forward`, and `plugin_set_recapture_shapes`. All other RPC requests go to the original Scheduler handler. The optional local socket hooks Python HTTP server initialization. Neither hook touches the scheduling or model-forward hot path.
 
 The plugin reuses upstream `ModelRunner.recapture_decode_cuda_graph()`; it does not introduce its own graph capture algorithm. The candidate loader, TP checks, state guard, and rollback remain in the existing `forward_hot_reload.py` module.
 
@@ -34,6 +34,69 @@ finally:
 ```
 
 The candidate file must implement `make_forward(original_forward)` returning a callable with the same effective signature and semantics. Source bytes are pinned by SHA256; loading a candidate is an explicitly trusted-code operation.
+
+### Control a local `launch_server`
+
+Start the Python server in an isolated evaluation environment with a single
+tokenizer worker (the default). With multiple tokenizer workers the plugin
+logs a warning and leaves the socket disabled because it cannot drain RPCs
+before worker shutdown. Use a dedicated, owner-only directory (mode `0700`)
+and a unique socket per server.
+
+```bash
+export SGLANG_FORWARD_HOT_RELOAD=1
+export SGLANG_FORWARD_HOT_RELOAD_SOCKET="$(mktemp -d)/reload.sock"
+echo "$SGLANG_FORWARD_HOT_RELOAD_SOCKET"
+python -m sglang.launch_server --model-path "$MODEL" --host 127.0.0.1 \
+    --tokenizer-worker-num 1 --cuda-graph-backend-prefill disabled
+```
+
+In another shell on the same host, set `sock` to the printed path. Use shapes
+from the launch configuration, or omit the `shapes` command to keep all sizes.
+
+```bash
+python -m sglang_forward_hot_reload shapes --socket "$sock" --decode-bs 1,8,32
+python -m sglang_forward_hot_reload reload --socket "$sock" candidate.py --build-timeout-s 60
+python -m sglang_forward_hot_reload restore --socket "$sock"
+```
+
+Each command prints the rank-0 JSON report. Use `--sha256 HEX` to pin a known
+digest. For FULL or BREAKABLE prefill, use `reload --prefill-graphs` and optionally
+`shapes --prefill-tokens 64,128`. Python callers can pass
+`HotReloadClient.from_socket(sock, timeout_s=600.0)` in place of `engine` to all
+three helpers. The socket I/O timeout defaults to 600 seconds. Set it with
+`--timeout-s` on any command. A timeout stops the client waiting and **does
+not cancel a dispatched RPC**. Check the server state before retrying.
+
+**Anyone with socket access can run code as the server user.** The listener
+requires both environment variables, accepts only the three plugin methods,
+uses a same-user Unix socket (mode `0600`), and adds no HTTP routes. The client
+and all ranks must share the candidate and temporary status paths. Keep this
+account private and run one controller at a time.
+
+### Retract before a swap
+
+By default a busy scheduler refuses the operation. To retract running requests,
+configure the server's admin key and give the CLI the matching HTTP base URL.
+Use `SGLANG_ADMIN_API_KEY` or pass `--admin-api-key` explicitly.
+
+```bash
+python -m sglang_forward_hot_reload reload --socket "$sock" candidate.py \
+    --pause-retract http://127.0.0.1:30000
+```
+
+`--pause-retract HTTP_BASE_URL` uses the same server's admin HTTP API for
+pause and resume only. It posts `{"mode":"retract"}` to `/pause_generation`,
+runs the requested operation over the local socket, then calls
+`/continue_generation` even if the operation fails. If the pause reply is lost,
+the client attempts to resume and reports the original error. An explicit
+HTTP rejection skips both the operation and resume. Check the server if
+the client cannot confirm that generation resumed.
+In Python, use `with pause_retract(engine):` or
+`with pause_retract(base_url, admin_api_key=key):` around the operation.
+Use this only when you own the pause. Retracted requests resume on the new
+forward and rebuild their KV. Active batches, in-flight steps and queued
+requests holding KV still block a swap.
 
 ## Safety and limitations
 
@@ -61,6 +124,8 @@ The candidate file must implement `make_forward(original_forward)` returning a c
 
 ```bash
 python -m pytest examples/plugins/forward_hot_reload/tests/test_plugin.py -v
+# Requires SGLang, CPU only:
+python -m pytest examples/plugins/forward_hot_reload/tests/test_server_bridge.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_forward_hot_reload.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_process_state_guard.py -v
 python -m pytest examples/plugins/forward_hot_reload/tests/test_custom_allreduce.py -v

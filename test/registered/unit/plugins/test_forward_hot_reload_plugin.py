@@ -7,6 +7,7 @@ runner are specced stand-ins, and a recapture records the forward that a CUDA
 graph would capture.
 """
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -18,7 +19,7 @@ from importlib.metadata import EntryPoint
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import create_autospec, patch
+from unittest.mock import Mock, create_autospec, patch
 
 import torch
 import torch.distributed as dist
@@ -35,6 +36,9 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     msgpack_encode,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
+    PauseState,
+)
 from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
 from sglang.srt.plugins.hook_registry import HookRegistry  # noqa: E402
@@ -51,8 +55,16 @@ CANDIDATE = "def make_forward(original):\n    return lambda x: original(x) + 1\n
 X = torch.tensor([[2.0]])
 
 
+def _pop_plugin_modules():
+    return {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name.partition(".")[0] == PLUGIN_PACKAGE
+    }
+
+
 @contextlib.contextmanager
-def _plugin_loaded():
+def _plugin_loaded(socket_path=""):
     """Run load_plugins() with the entry point the plugin's pyproject.toml declares,
     as for an installed plugin; remove its hook on exit."""
     pyproject = tomllib.loads((PLUGIN_DIR / "pyproject.toml").read_text())
@@ -63,18 +75,24 @@ def _plugin_loaded():
     ]
     with (
         patch.object(sys, "path", [str(PLUGIN_DIR), *sys.path]),
-        patch.dict(os.environ, {"SGLANG_FORWARD_HOT_RELOAD": "1"}),
+        patch.dict(
+            os.environ,
+            SGLANG_FORWARD_HOT_RELOAD="1",
+            SGLANG_FORWARD_HOT_RELOAD_SOCKET=str(socket_path),
+        ),
         patch("sglang.srt.plugins.entry_points", return_value=entry_points),
         patch("sglang.srt.plugins._plugins_loaded", False),
         patch.object(Scheduler, "handle_rpc_request", Scheduler.handle_rpc_request),
     ):
+        # Other tests may already hold references to this package at collection.
+        original_modules = _pop_plugin_modules()
         try:
             load_plugins()
             yield
         finally:
             HookRegistry.reset()
-            for name in [m for m in sys.modules if m.split(".")[0] == PLUGIN_PACKAGE]:
-                del sys.modules[name]
+            _pop_plugin_modules()
+            sys.modules.update(original_modules)
 
 
 class _DecodeGraph:
@@ -108,6 +126,7 @@ def _scheduler(graph: _DecodeGraph, tp_group):
     scheduler = create_autospec(Scheduler, instance=True)
     scheduler.tp_group = tp_group
     scheduler.tp_worker = SimpleNamespace(model_runner=runner)
+    scheduler.pause_state = PauseState()
     scheduler.is_fully_idle.return_value = True
     scheduler.flush_cache.return_value = True
     return scheduler
@@ -208,6 +227,55 @@ def _recapture_shapes(rank: int, directory: str) -> None:
 
 
 class TestForwardHotReloadPlugin(CustomTestCase):
+    def test_socket_is_scoped_to_http_lifespan_and_plugin_methods(self):
+        """Only plugin requests may reach the tokenizer's MessagePack transport."""
+        from sglang.srt.entrypoints import http_server
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        manager = Mock(spec=TokenizerManager, tokenizer_ipc_name=None)
+        received = []
+
+        async def transport(request):
+            received.append(msgpack_decode(msgpack_encode(request)))
+            return [RpcReqOutput(success=False, message="rejected by scheduler")]
+
+        manager.rpc_communicator = transport
+        manager.collective_rpc = TokenizerManager.collective_rpc.__get__(manager)
+
+        @contextlib.asynccontextmanager
+        async def lifespan(app):
+            yield {"ready": True}
+
+        async def exercise(path):
+            import sglang_forward_hot_reload as plugin
+
+            app = http_server.app
+            http_server.set_global_state(http_server._GlobalState(manager, None, {}))
+            self.assertFalse(path.exists())
+            async with app.router.lifespan_context(app) as state:
+                self.assertTrue(state["ready"])
+                client = plugin.HotReloadClient.from_socket(path)
+                with self.assertRaisesRegex(RuntimeError, "Not a forward hot reload"):
+                    await asyncio.to_thread(client.collective_rpc, "save_remote_model")
+                with self.assertRaisesRegex(RuntimeError, "rejected by scheduler"):
+                    await asyncio.to_thread(plugin.set_recapture_shapes, client, [1, 8])
+            self.assertFalse(path.exists())
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0].method, "plugin_set_recapture_shapes")
+            self.assertEqual(json.loads(received[0].parameters["decode_bs"]), [1, 8])
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "admin.sock"
+            with (
+                patch.object(http_server, "_global_state", None),
+                patch.object(
+                    http_server, "set_global_state", http_server.set_global_state
+                ),
+                patch.object(http_server.app.router, "lifespan_context", lifespan),
+                _plugin_loaded(socket_path=path),
+            ):
+                asyncio.run(exercise(path))
+
     def _run_on_two_ranks(self, body) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
             (Path(directory) / "candidate.py").write_text(CANDIDATE)
