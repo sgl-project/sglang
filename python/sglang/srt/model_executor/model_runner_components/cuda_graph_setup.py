@@ -21,6 +21,9 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.live_update.cuda_graph.registry import (
+    registered as live_update_registered,
+)
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -483,6 +486,7 @@ def drop_elastic_cuda_graph_state(
     current_platform.empty_cache()
 
 
+@live_update_registered("graphs")
 def capture_cuda_graphs(
     *,
     model_runner: ModelRunner,
@@ -567,6 +571,7 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+@live_update_registered("prefill")
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -844,6 +849,7 @@ def capture_prefill_graph(
     return result(prefill_runner, mem_usage, capture_time)
 
 
+@live_update_registered("decode")
 def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> GraphCapture:
