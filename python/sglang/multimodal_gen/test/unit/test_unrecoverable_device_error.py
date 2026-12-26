@@ -2,6 +2,8 @@
 """A non-OOM device error (#38167) must exit the worker instead of serving on a
 broken device while /health still reports ok."""
 
+import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -176,6 +178,106 @@ def test_grouped_request_quoting_a_domain_name_fails_only_that_request(
 
     assert "domain cuda error: x" in outputs[0].error
     assert outputs[1].error is None
+
+
+@pytest.mark.parametrize(
+    "mode, wrapper, extension, peer, error",
+    [
+        ("bf16", False, False, (True, True, "bf16", False), None),
+        ("bf16", False, False, (True, True, "fp8", True), "same precision"),
+        ("bf16", False, False, (True, True, None, False), "unsupported on rank 1"),
+        ("fp8", True, True, (True, True, "fp8", True), None),
+        ("fp8", True, True, (False, True, "fp8", False), "CUDA.*Rank 1"),
+        ("fp8", True, True, (True, False, "fp8", True), "TP_PEER_PARTIALS"),
+        ("fp8", True, True, (True, True, "fp8", False), "sgl_kernel.*rank 1"),
+        ("fp8", False, True, (True, True, "fp8", True), "sgl_kernel.*rank 0"),
+        ("fp8", True, False, (True, True, "fp8", True), "sgl_kernel.*rank 0"),
+    ],
+)
+def test_async_tp_checks_all_ranks_before_ipc(
+    monkeypatch, mode, wrapper, extension, peer, error
+):
+    world = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(gpu_worker_module, "get_world_group", lambda: world)
+    monkeypatch.setattr(gpu_worker_module.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setenv("SGLANG_DIFFUSION_TP_PEER_PARTIALS", "1")
+    # The installed Python wrapper and the loaded extension can be out of sync.
+    available = SimpleNamespace(fp8_scaled_mm_out=Mock())
+    monkeypatch.setitem(
+        sys.modules, "sgl_kernel", available if wrapper else SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        torch.ops, "sgl_kernel", available if extension else SimpleNamespace()
+    )
+
+    def gather(devices, local, group):
+        assert group is world.cpu_group
+        devices[:] = [local, peer]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    ready = Mock(return_value=True)
+    monkeypatch.setattr(gpu_worker_module.ASYNC_TP, "ready", ready)
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            gpu_worker_module._init_async_tp(mode)
+        ready.assert_not_called()
+        return
+
+    def reject_peer(local, *, op, group):
+        assert group is world.cpu_group and op == torch.distributed.ReduceOp.MIN
+        assert local.item() == 1
+        local.zero_()
+
+    monkeypatch.setattr(gpu_worker_module, "get_tp_group", lambda: world)
+    vote = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    gpu_worker_module._init_async_tp(mode)
+    ready.assert_called_once_with(world)
+    # Only the remote group failed to establish IPC.
+    vote.side_effect = reject_peer
+    with pytest.raises(RuntimeError, match="P2P and IPC"):
+        gpu_worker_module._init_async_tp(mode)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_incomplete_async_tp_exits_the_worker(worker, monkeypatch, grouped):
+    worker, device = worker
+    monkeypatch.setattr(gpu_worker_module.ASYNC_TP, "pending", object())
+    error = RuntimeError("TP consumer failed")
+
+    with pytest.raises(gpu_worker_module._FatalDistributedForward, match="Async TP"):
+        if grouped:
+            _run_grouped_requests(worker, monkeypatch, error, 2)
+        else:
+            _forward_raising(worker, error)
+    device.empty_cache.assert_not_called()
+
+
+def test_interrupted_async_tp_stops_before_next_output(worker, monkeypatch):
+    worker, _ = worker
+
+    def outputs():
+        monkeypatch.setattr(gpu_worker_module.ASYNC_TP, "pending", object())
+        yield OutputBatch(error="TP consumer failed")
+        pytest.fail("started a second output with incomplete TP communication")
+
+    result = worker._collect_sequential_outputs(outputs(), 2)
+    assert result.error == "TP consumer failed"
+
+
+def test_sequential_outputs_release_previous_latents(worker):
+    """Keeping the request alive retains its latents during the next forward."""
+    worker, _ = worker
+
+    def outputs():
+        req = Req(sampling_params=SamplingParams(prompt="p"), latents=torch.ones(1))
+        latents = weakref.ref(req.latents)
+        yield req
+        del req
+        assert latents() is None
+        yield OutputBatch()
+
+    worker._collect_sequential_outputs(outputs(), 2)
 
 
 def test_grouped_request_wrapped_device_error_exits_the_worker(worker, monkeypatch):

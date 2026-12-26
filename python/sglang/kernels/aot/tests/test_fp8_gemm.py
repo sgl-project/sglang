@@ -2,7 +2,7 @@ import sys
 
 import pytest
 import torch
-from sgl_kernel import fp8_scaled_mm
+from sgl_kernel import fp8_scaled_mm, fp8_scaled_mm_out
 
 
 def _cuda_version_at_least(major, minor):
@@ -151,6 +151,66 @@ def test_accuracy_sm90_swap_ab(shape_mn, K, with_bias, out_dtype):
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
 def test_scalar_a_channelwise_b(M, with_bias, out_dtype):
     _test_scalar_a_accuracy_once(M, 6144, 4096, with_bias, out_dtype, "cuda")
+
+
+@pytest.mark.parametrize("scalar_a", [False, True])
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_fp8_scaled_mm_out_row_slice(scalar_a, with_bias, out_dtype):
+    if scalar_a and not _native_scalar_a_supported():
+        pytest.skip("Native scalar A scales are unavailable")
+
+    M, N, K = 17, 128, 512
+    a = torch.randn(M, K, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(N, K, device="cuda").to(torch.float8_e4m3fn).t()
+    scale_a = torch.rand(1 if scalar_a else M, device="cuda", dtype=torch.float32)
+    # SM100/120 load per-column inputs elementwise, including offset views.
+    offset = int(torch.cuda.get_device_capability()[0] >= 10)
+    scale_b = torch.rand(N + offset, device="cuda", dtype=torch.float32)[offset:]
+    bias = (
+        torch.randn(N + offset, device="cuda", dtype=out_dtype)[offset:]
+        if with_bias
+        else None
+    )
+    args = (a, b, scale_a, scale_b)
+
+    # Include both guard rows in the bitwise comparison.
+    buffer = torch.full((M + 2, N), -1, device="cuda", dtype=out_dtype)
+    expected = buffer.clone()
+    expected[1:-1] = fp8_scaled_mm(*args, out_dtype, bias)
+    out = buffer[1:-1]
+    result = fp8_scaled_mm_out(*args, bias, out=out)
+    assert result is out
+    assert torch.equal(buffer.view(torch.int16), expected.view(torch.int16))
+
+
+def test_fp8_scaled_mm_out_rejects_invalid_buffer():
+    M, N, K = 8, 128, 256
+    a = torch.randn(M, K, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn(N, K, device="cuda").to(torch.float8_e4m3fn).t()
+    scale_a = torch.ones(M, device="cuda", dtype=torch.float32)
+    scale_b = torch.ones(N, device="cuda", dtype=torch.float32)
+    dtype = torch.bfloat16
+    out = torch.empty(M, N, device="cuda", dtype=dtype)
+    misaligned = out.new_empty((M * N + 1,))[1:].view(M, N)
+    for invalid, message in (
+        (out[:-1], "shape"),
+        (out.float(), "Half or BFloat16"),
+        (out.new_empty((N, M)).t(), "contiguous"),
+        (misaligned, "aligned"),
+        (out.cpu(), "device"),
+        (a.view(dtype), "overlap"),
+        (torch.from_dlpack(a.view(dtype)), "overlap"),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            fp8_scaled_mm_out(a, b, scale_a, scale_b, out=invalid)
+
+    with pytest.raises(RuntimeError, match="bias dtype"):
+        fp8_scaled_mm_out(a, b, scale_a, scale_b, bias=out[0].half(), out=out)
+    with pytest.raises(RuntimeError, match="overlap"):
+        fp8_scaled_mm_out(a, b, scale_a, scale_b, bias=out[0], out=out)
+    with pytest.raises(RuntimeError, match="overlap"):
+        fp8_scaled_mm_out(a, b, scale_a, out[:2].view(torch.float32), out=out)
 
 
 def test_rejects_invalid_a_scale_count():

@@ -12,6 +12,7 @@ import torch
 
 from sglang.kernels import fused_op
 from sglang.kernels.ops import gemm as gemm_ops
+from sglang.kernels.selector import select_kernel
 from sglang.kernels.spec import KernelBackend, PlatformInfo
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.utils import device as device_utils
@@ -242,6 +243,24 @@ def test_apply_fp8_linear_sm120_dispatch_and_fallbacks(
         assert len(records) == 1
         assert records[0].op == "gemm.fp8_scaled_mm"
         assert records[0].backend == expected_backend
+
+
+def test_fp8_scaled_mm_out_is_independent_of_fused_op_dispatch():
+    args = (object(), object(), object(), object())
+    out = torch.empty(1, 16, dtype=torch.bfloat16)
+    spec = select_kernel("gemm.fp8_scaled_mm_out", KernelBackend.AOT)
+    assert spec.target == "sgl_kernel:fp8_scaled_mm_out"
+    write = mock.Mock(return_value=out)
+    with (
+        mock.patch.object(gemm_ops, "get_kernel", return_value=write) as resolve,
+        mock.patch.object(fused_op, "_forced_backend", KernelBackend.TORCH),
+        mock.patch.object(gemm_ops._FP8_SCALED_MM, "forward_native") as native,
+    ):
+        assert gemm_ops.fp8_scaled_mm_out(*args, out=out) is out
+        gemm_ops.fp8_scaled_mm(*args, out.dtype)
+    resolve.assert_called_once_with("gemm.fp8_scaled_mm_out", KernelBackend.AOT)
+    write.assert_called_once_with(*args, None, out=out)
+    native.assert_called_once_with(*args, out.dtype, None)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

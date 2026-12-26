@@ -7,6 +7,9 @@ import torch
 from torch import nn
 
 from sglang.multimodal_gen.runtime.distributed import parallel_state
+from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
+    ASYNC_TP,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     IPC_A2A,
 )
@@ -136,6 +139,7 @@ def test_destroy_releases_sequence_parallel_subgroups_after_partial_init():
         stack.enter_context(patch.object(PROCESS_GROUP, "ULYSSES_PG", ulysses_group))
         stack.enter_context(patch.object(PROCESS_GROUP, "RING_PG", ring_group))
         reset_ipc = stack.enter_context(patch.object(IPC_A2A, "reset"))
+        reset_async_tp = stack.enter_context(patch.object(ASYNC_TP, "reset"))
         destroy_group = stack.enter_context(
             patch.object(parallel_state.torch.distributed, "destroy_process_group")
         )
@@ -143,6 +147,7 @@ def test_destroy_releases_sequence_parallel_subgroups_after_partial_init():
         parallel_state.destroy_model_parallel()
 
         reset_ipc.assert_called_once_with()
+        reset_async_tp.assert_called_once_with()
         assert destroy_group.call_args_list == [call(ulysses_group), call(ring_group)]
         assert PROCESS_GROUP.ULYSSES_PG is None
         assert PROCESS_GROUP.RING_PG is None

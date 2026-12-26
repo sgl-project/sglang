@@ -322,6 +322,7 @@ class ServerArgs(DisaggServerArgsMixin):
     node_rank: int = 0
     dist_init_addr: str | None = None
     tp_size: Optional[int] = None
+    enable_async_tp: bool = field(default=False, kw_only=True)
     # DiT blocks split across stages; each stage keeps its own tp/sp/cfg layout
     pp_size: int = 1
     sp_degree: Optional[int] = None
@@ -2731,6 +2732,17 @@ class ServerArgs(DisaggServerArgsMixin):
             help="The tensor parallelism size. Defaults to 1 if not specified.",
         )
         parser.add_argument(
+            "--enable-async-tp",
+            action=StoreBoolean,
+            default=ServerArgs.enable_async_tp,
+            help=(
+                "Enable asynchronous tensor parallelism for Cosmos3 BF16 and "
+                "ModelOpt FP8 at TP size 2. Cosmos3 allows chunked projections "
+                "at high quality. At lossless quality, BF16 GEMMs (including "
+                "W8A16 steps) require --allow-bf16-reduced-precision-reduction false."
+            ),
+        )
+        parser.add_argument(
             "--pp-size",
             type=int,
             default=ServerArgs.pp_size,
@@ -4553,6 +4565,8 @@ class ServerArgs(DisaggServerArgsMixin):
         return self.component_direct_gpu_weight_loading.get(component_name, False)
 
     def _validate_parallelism(self):
+        if self.enable_async_tp and self.tp_size != 2:
+            raise ValueError("--enable-async-tp requires --tp-size 2")
         if self.kv_gather_degree < 1:
             raise ValueError("kv_gather_degree must be >= 1")
         if self.kv_gather_degree > 1 and self.sp_degree != self.kv_gather_degree:
