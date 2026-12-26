@@ -733,6 +733,19 @@ def validate_metrics_server_port(server_args: Any) -> None:
         raise ValueError(
             f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --port ({cfg.port})"
         )
+    if (
+        cfg.gated_launch_port is not None
+        and cfg.metrics_server_port == cfg.gated_launch_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+            f"--gated-launch-port ({cfg.gated_launch_port})"
+        )
+    if cfg.ssl_port is not None and cfg.metrics_server_port == cfg.ssl_port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+            f"--ssl-port ({cfg.ssl_port})"
+        )
     effective_grpc_port = (
         cfg.grpc_port if cfg.grpc_port is not None else envs.SGLANG_GRPC_PORT.get()
     )

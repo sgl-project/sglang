@@ -461,6 +461,35 @@ class TestMetricsServerPortValidation(CustomTestCase):
             )
             self.assertEqual(rust_sa.metrics_server_port, 9090)
 
+    def test_metrics_server_port_must_differ_from_gated_launch_and_ssl_ports(self):
+        with self.assertRaisesRegex(
+            ValueError, "must differ from --gated-launch-port"
+        ):
+            self._resolve(
+                [
+                    "--enable-metrics",
+                    "--gated-launch-port",
+                    "9090",
+                    "--metrics-server-port",
+                    "9090",
+                ]
+            )
+        with patch.object(envs.SGLANG_RUST_SERVER, "get", return_value=True):
+            with self.assertRaisesRegex(ValueError, "must differ from --ssl-port"):
+                self._resolve(
+                    [
+                        "--enable-metrics",
+                        "--ssl-certfile",
+                        "cert.pem",
+                        "--ssl-keyfile",
+                        "key.pem",
+                        "--ssl-port",
+                        "9443",
+                        "--metrics-server-port",
+                        "9443",
+                    ]
+                )
+
     def test_port_args_rejects_internal_tcp_port_collisions(self):
         # Attention DP TCP branch: dist-init-addr=127.0.0.1:29500 -> port_base=29501,
         # detokenizer=29502, metrics_port=29504, scheduler_input=29505, load_collector=29506.
@@ -1058,11 +1087,13 @@ class TestMetricsPortReservation(unittest.TestCase):
             else:
                 self.assertEqual(seen, [])
 
-        # 4) Rust multi-listener DP offset collisions (HTTP and gRPC) fail BEFORE
-        #    reserve_metrics_socket, PortArgs.init_new, or scheduler launch; unset is a no-op.
-        for label, grpc_port, bad_metrics_port, pattern in (
-            ("http_offset_1", None, 30001, "Rust HTTP listener port"),
-            ("grpc_offset_1", 50051, 50052, "Rust gRPC listener port"),
+        # 4) Rust multi-listener DP offset collisions (HTTP, TLS and gRPC) fail
+        #    BEFORE reserve_metrics_socket, PortArgs.init_new, or scheduler launch;
+        #    unset is a no-op.
+        for label, grpc_port, ssl_port, bad_metrics_port, pattern in (
+            ("http_offset_1", None, None, 30001, "Rust HTTP listener port"),
+            ("tls_offset_1", None, 31000, 31001, "Rust TLS listener port"),
+            ("grpc_offset_1", 50051, None, 50052, "Rust gRPC listener port"),
         ):
             with self.subTest(case=label):
                 called_late = []
@@ -1072,6 +1103,9 @@ class TestMetricsPortReservation(unittest.TestCase):
                     host="127.0.0.1",
                     port=30000,
                     grpc_port=grpc_port,
+                    ssl_port=ssl_port,
+                    ssl_certfile="cert.pem" if ssl_port is not None else None,
+                    ssl_keyfile="key.pem" if ssl_port is not None else None,
                     tp_size=2,
                     attn_dp_size=2,
                     enable_metrics=True,
