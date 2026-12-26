@@ -697,8 +697,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     buf[raw_bs:].zero_()
                 else:
                     buf.zero_()
-            if buffers.draft_probs is not None:
-                buffers.draft_probs.zero_()
             if buffers.dsa_seed_topk is not None:
                 buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()
@@ -756,13 +754,18 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
+        sampling_variant = self._sampling_variant(forward_batch)
+        if buffers.draft_probs is not None and sampling_variant != _GREEDY_VARIANT:
+            # The sampled graph reads only [:bs]. The greedy graph never reads q.
+            probs = forward_batch.spec_info.draft_probs
+            if bs != raw_bs:
+                start = raw_bs if probs is not None else 0
+                buffers.draft_probs[start:bs].zero_()
+            if probs is not None:
+                buffers.draft_probs[:raw_bs].copy_(probs)
+
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
         # DMA engine; foreach would force the ~3x slower compute-kernel copy.
-        if (
-            buffers.draft_probs is not None
-            and forward_batch.spec_info.draft_probs is not None
-        ):
-            buffers.draft_probs[:raw_bs].copy_(forward_batch.spec_info.draft_probs)
         if (
             buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
@@ -831,7 +834,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Replay via backend
         shape_key = self._make_graph_key(
             bs,
-            variant_label=self._sampling_variant(forward_batch),
+            variant_label=sampling_variant,
             attention_variant=self._resolve_attention_variant(forward_batch, bs),
         )
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft"):
