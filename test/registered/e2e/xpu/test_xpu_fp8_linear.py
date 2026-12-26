@@ -481,21 +481,39 @@ class TestXPUFP8Linear(CustomTestCase):
         method.process_weights_after_loading(layer)
         self.assertEqual(layer.input_scale.shape, torch.Size([]))
 
-        x = torch.randn(4, K, dtype=torch.bfloat16, device=self.device) / 3
-        output = method.apply(layer, x)
+        original_scaled_mm = torch._scaled_mm
 
-        q_input = (
-            (x.float() / layer.input_scale.float())
-            .clamp(-448, 448)
-            .to(torch.float8_e4m3fn)
-        )
-        # layer.weight is stored transposed as (K, N) after loading.
-        reference = (q_input.float() * layer.input_scale.float()) @ (
-            layer.weight.float() * layer.weight_scale.float().t()
-        )
-        torch.testing.assert_close(
-            output, reference.to(torch.bfloat16), rtol=0.05, atol=0.2
-        )
+        for m in (1, 4, 17):
+            with self.subTest(m=m):
+                x = torch.randn(m, K, dtype=torch.bfloat16, device=self.device) / 3
+                calls = []
+
+                def traced_scaled_mm(*args, **kwargs):
+                    calls.append(
+                        (
+                            tuple(kwargs["scale_a"].shape),
+                            tuple(kwargs["scale_b"].shape),
+                            kwargs.get("out_dtype"),
+                        )
+                    )
+                    return original_scaled_mm(*args, **kwargs)
+
+                with patch.object(torch, "_scaled_mm", side_effect=traced_scaled_mm):
+                    output = method.apply(layer, x)
+
+                q_input = (
+                    (x.float() / layer.input_scale.float())
+                    .clamp(-448, 448)
+                    .to(torch.float8_e4m3fn)
+                )
+                # layer.weight is stored transposed as (K, N) after loading.
+                reference = (q_input.float() * layer.input_scale.float()) @ (
+                    layer.weight.float() * layer.weight_scale.float().t()
+                )
+                torch.testing.assert_close(
+                    output, reference.to(torch.bfloat16), rtol=0.05, atol=0.2
+                )
+                self.assertEqual(calls, [((m, 1), (1, N), torch.bfloat16)])
 
     def test_prequantized_vector_scale_with_channelwise_weight_scale(self):
         """A one-element pre-quantized input scale is treated as scalar."""
