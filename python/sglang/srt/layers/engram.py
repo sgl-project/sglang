@@ -1936,14 +1936,20 @@ class EngramEmbedding(nn.Module):
         # A graph that captures this exchange cannot replay next to an idle,
         # eager DP rank (prefill_graph_tolerates_sum_len).
         note_dp_exchange_in_prefill_graph()
-        ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
-        get_parallel().tp_group.all_gatherv(
-            indices.contiguous(), sizes=sizes, output=ids
-        )
-        if self.lookup == EngramLookup.REDUCE_SCATTER:
-            out = self._dp_reduce_scatter_lookup(ids, sizes)
+        if self.lookup == EngramLookup.ALL_TO_ALL and self.tp_size >= 4:
+            # At TP>=4, exchanging only each rank's owned columns via all-to-all
+            # cuts hash-ID comm bytes by 1/tp and beats all_gatherv + slice; at
+            # TP2 the transpose pack offsets the 2x ID savings.
+            out = self._dp_all_to_all_lookup(indices, sizes)
         else:
-            out = self._dp_all_to_all_lookup(ids, sizes)
+            ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
+            get_parallel().tp_group.all_gatherv(
+                indices.contiguous(), sizes=sizes, output=ids
+            )
+            if self.lookup == EngramLookup.REDUCE_SCATTER:
+                out = self._dp_reduce_scatter_lookup(ids, sizes)
+            else:
+                out = self._dp_all_to_all_lookup(ids, sizes, ids_gathered=True)
         return out.view(*indices.shape, self.dim)
 
     def _dp_reduce_scatter_lookup(
@@ -1961,17 +1967,44 @@ class EngramEmbedding(nn.Module):
         return local
 
     def _dp_all_to_all_lookup(
-        self, ids: torch.Tensor, sizes: list[int]
+        self,
+        indices: torch.Tensor,
+        sizes: list[int],
+        *,
+        ids_gathered: bool = False,
     ) -> torch.Tensor:
         """Look up this rank's own hash columns for every token, then send each rank
         its part, 1/tp of the bytes a reduce-scatter moves. Hash ids are [token,
-        n-gram size, head], so the columns are in that order."""
+        n-gram size, head], so the columns are in that order. When `ids_gathered` is
+        False (TP>=4), exchange only each rank's k hash columns via all-to-all
+        instead of gathering all columns first."""
         parallel = get_parallel()
         group = parallel.tp_group
         k, n = self._cols_per_rank, sizes[parallel.attn_dp_rank]
-        start = parallel.tp_rank * k
-        own = ids.flatten(1)[:, start : start + k].contiguous()
-        values = self._owned_rows(own).view(own.shape[0], -1)
+        total = sum(sizes)
+        if ids_gathered:
+            start = parallel.tp_rank * k
+            own = indices.flatten(1)[:, start : start + k].contiguous()
+        else:
+            if n > 0:
+                send_ids = (
+                    indices.reshape(n, self.tp_size, k).transpose(0, 1).contiguous()
+                )
+            else:
+                send_ids = indices.new_empty((0, k))
+            own = indices.new_empty((total, k))
+            if len(set(sizes)) > 1:
+                torch.distributed.all_to_all_single(
+                    own,
+                    send_ids.view(self.tp_size * n, k),
+                    output_split_sizes=sizes,
+                    input_split_sizes=[n] * self.tp_size,
+                    group=group.device_group,
+                )
+            else:
+                # Equal counts (MAX_LEN batches, CUDA graphs) take the fixed-size collective.
+                group.all_to_all_single(own.view(-1), send_ids.view(-1))
+        values = self._owned_rows(own).view(total, -1)
         recv = values.new_empty((self.tp_size * n, values.shape[1]))
         if len(set(sizes)) > 1:
             torch.distributed.all_to_all_single(
