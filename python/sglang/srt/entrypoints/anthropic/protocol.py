@@ -27,6 +27,7 @@ class AnthropicError(BaseModel):
 
     type: str
     message: str
+    details: Optional[dict[str, Any]] = None
 
 
 class AnthropicErrorResponse(BaseModel):
@@ -466,6 +467,9 @@ class AnthropicMessagesRequest(PDRoutingFields):
     # when targeting non-Anthropic backends, so the schema must accept them.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None
+    # Server-held Message Threads are not supported; declared so the serving
+    # layer can reject them with ``thread_unsupported_request`` for SDK fallback.
+    thread: Optional[dict[str, Any]] = None
 
     @field_validator("model")
     @classmethod

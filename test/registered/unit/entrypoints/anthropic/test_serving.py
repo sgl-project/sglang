@@ -1898,6 +1898,41 @@ class TestAnthropicServing(unittest.TestCase):
         _, response, _ = self._web_messages([], configured=False, stream=False)
         self.assertEqual(response.status_code, 400)
 
+    def test_thread_request_rejected_with_thread_unsupported_request(self):
+        """Message threads are unsupported and must return thread_unsupported_request so SDKs fall back."""
+        serving = AnthropicServing(_FakeOpenAIServingChat())
+        for thread_payload in (
+            {"type": "create"},
+            {"type": "continue", "previous_message_id": "msg_prev"},
+        ):
+            for stream in (False, True):
+                req = AnthropicMessagesRequest(
+                    model="test-model",
+                    max_tokens=16,
+                    messages=[AnthropicMessage(role="user", content="hi")],
+                    stream=stream,
+                    thread=thread_payload,
+                )
+                response = asyncio.run(serving.handle_messages(req, SimpleNamespace()))
+                self.assertIsInstance(response, JSONResponse)
+                self.assertEqual(response.status_code, 400)
+                payload = json.loads(response.body.decode())
+                self.assertEqual(payload["type"], "error")
+                self.assertEqual(payload["error"]["type"], "invalid_request_error")
+                self.assertEqual(
+                    payload["error"]["details"],
+                    {"error_code": "thread_unsupported_request"},
+                )
+
+        # Errors without details must not serialize a null details field.
+        plain_resp = serving._error_response(
+            status_code=400,
+            error_type="invalid_request_error",
+            message="bad request",
+        )
+        plain_payload = json.loads(plain_resp.body.decode())
+        self.assertNotIn("details", plain_payload["error"])
+
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
     """Chat-template detection for mid-conversation system messages (#28883)."""

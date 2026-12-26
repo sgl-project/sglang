@@ -768,6 +768,14 @@ class AnthropicServing:
         raw_request: Request,
     ) -> Union[JSONResponse, StreamingResponse]:
         """Main entry point for /v1/messages endpoint."""
+        if request.thread is not None:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message="Message threads are not supported by this server.",
+                details={"error_code": "thread_unsupported_request"},
+            )
+
         try:
             chat_request = self._convert_to_chat_completion_request(request)
         except asyncio.CancelledError:
@@ -2319,6 +2327,7 @@ class AnthropicServing:
         error_type: str,
         message: str,
         exception_name: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
     ) -> JSONResponse:
         """Create an Anthropic-format error response.
 
@@ -2336,11 +2345,11 @@ class AnthropicServing:
                 message,
             )
         error_resp = AnthropicErrorResponse(
-            error=AnthropicError(type=error_type, message=message)
+            error=AnthropicError(type=error_type, message=message, details=details)
         )
         return JSONResponse(
             status_code=status_code,
-            content=error_resp.model_dump(),
+            content=error_resp.model_dump(exclude_none=True),
         )
 
     async def handle_count_tokens(
