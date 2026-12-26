@@ -294,6 +294,12 @@ register_op(
     _SM90_100_103_107,
     target="sglang.kernels.ops.attention.deep_select:topk",
 )
+register_op(
+    "attention.deep_select_topk_with_amax8",
+    KernelBackend.JIT,
+    spec.CUDA_SM103_ONLY,
+    target="sglang.kernels.ops.attention.deep_select:try_topk_with_amax8",
+)
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",

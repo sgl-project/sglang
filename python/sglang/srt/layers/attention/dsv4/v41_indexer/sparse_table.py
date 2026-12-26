@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.deep_select import try_topk_with_amax8
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     candidate_row_lens,
 )
@@ -22,6 +23,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -512,9 +514,23 @@ def select_prefill_rows(
     each output per scored row, with ``nblocks`` matching the view."""
     lens_all = data.compress_lens
     zero_offsets = selector.zero_offsets(lens_all)
+    # Only mode 2 fixes which equal maxima survive the block top-k.
+    fuse_amax = (
+        selector.backend.is_sgl_kernel()
+        and out_blocks.shape[1] == 2048
+        and envs.SGLANG_TOPK_V2_MODE.get() == 2
+    )
     for tile, logits in score_tiles(data, kv):
         lens = lens_all[tile]
         tile_zeros = None if zero_offsets is None else zero_offsets[tile]
+        if fuse_amax:
+            keys = try_topk_with_amax8(logits, lens, out=out_positions[tile])
+            if keys is not None:
+                selector.ragged(
+                    keys, nblocks[tile], out=out_blocks[tile], offsets=tile_zeros
+                )
+                del keys
+                continue
         selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
         selector.amax_blocks_ragged(
             logits,
@@ -525,7 +541,6 @@ def select_prefill_rows(
         )
 
 
-# TODO(dark): support fusion of publish + topk of publish layer
 def publish_prefill_table(
     *,
     data: DeepGEMMPrefillData,

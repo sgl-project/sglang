@@ -46,6 +46,7 @@ class _Config(NamedTuple):
         sorted_index: bool,
         return_value: bool,
         page_transform: bool,
+        publish_amax8: bool,
     ) -> str:
         template_args = make_cpp_args(
             value_dtype,
@@ -62,6 +63,7 @@ class _Config(NamedTuple):
             512,  # elements_per_segment, fixed upstream
             self.cluster_size,
             page_transform,
+            publish_amax8,
         )
         return f"TopkSelectConfig<{template_args}>"
 
@@ -118,6 +120,7 @@ def _jit_deep_select_module(
     max_topk: int,
     cluster_size: int,
     page_transform: bool,
+    publish_amax8: bool = False,
 ) -> Module:
     # Validates the call signature; `cache_once` runs this once per valid signature
     if value_dtype not in (torch.bfloat16, torch.float32):
@@ -155,13 +158,14 @@ def _jit_deep_select_module(
             sorted_index=sorted_index,
             return_value=return_value,
             page_transform=page_transform,
+            publish_amax8=publish_amax8,
         )
         for config in configs
     ]
     classes = make_cpp_args(*classes)
     root = (KERNEL_PATH / "csrc" / "deep_select" / "vendor").resolve()
     return load_jit(
-        "deep_select_topk",
+        "deep_select_topk_amax8" if publish_amax8 else "deep_select_topk",
         # cache only distinct key for better readability
         *make_cpp_args(
             value_dtype,
@@ -312,6 +316,65 @@ def topk(
     )
 
 
+def _input_storage_bytes(input: torch.Tensor) -> int:
+    return (
+        input.untyped_storage().nbytes() - input.storage_offset() * input.element_size()
+    )
+
+
+def try_topk_with_amax8(
+    scores: torch.Tensor,
+    end: torch.Tensor,
+    *,
+    out: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Write BF16 top-512 positions and return FP32 maxima for blocks of eight.
+
+    Return None without writing when the SM103 one-CTA path does not apply.
+    The newest block gets +inf. Keys past ceil(end / 8) and rows with end <= 512
+    are unwritten, as the block selector takes all blocks in those short rows.
+    """
+    rows, width = scores.shape
+    if (
+        scores.dtype != torch.bfloat16
+        or out.shape[1] != 512
+        or width < 32768
+        or rows < 128
+        or not current_arch().is_sm(10, 3)
+        or (rows <= _MULTIWAVE_MAX_ROWS and envs.SGLANG_DEEP_SELECT_MULTIWAVE.get())
+    ):
+        return None
+    module = _jit_deep_select_module(
+        value_dtype=scores.dtype,
+        index_dtype=torch.int32,
+        sorted_value=False,
+        sorted_index=False,
+        return_value=False,
+        max_topk=512,
+        cluster_size=1,
+        page_transform=False,
+        publish_amax8=True,
+    )
+    # The FP32 block selector reads four keys per vector.
+    keys = scores.new_empty((rows, (width + 31) // 32 * 4), dtype=torch.float32)
+    module.topk(
+        scores,
+        keys,
+        out,
+        None,
+        end,
+        None,
+        None,
+        0,
+        512,
+        _input_storage_bytes(scores),
+        -1,
+        float("-inf"),
+        False,
+    )
+    return keys
+
+
 def topk_page_transform(
     input: torch.Tensor,
     topk: int,
@@ -399,9 +462,6 @@ def _launch_topk_impl(
             input.device,
             alignment_bytes=_OUTPUT_STRIDE_ALIGNMENT_BYTES,
         )
-    input_storage_bytes = (
-        input.untyped_storage().nbytes() - input.storage_offset() * input.element_size()
-    )
     dispatch(rows, vocab_size).topk(
         input,
         values,
@@ -412,7 +472,7 @@ def _launch_topk_impl(
         page_table,
         page_size,
         topk,
-        input_storage_bytes,
+        _input_storage_bytes(input),
         idx_oob_fill_value,
         value_oob_fill_value,
         abort_when_nan_found,

@@ -76,8 +76,12 @@ public:
         uint32_t num_rounds = ku::ceil_div(num_tail_elems_padded + num_perm_elems, (uint32_t)NUM_ELEMS_PER_ROUND);
         uint32_t num_init_rounds = min(num_rounds, (uint32_t)NUM_INIT_ROUNDS_MAX);
 
+        float* block_keys = nullptr;
+        if constexpr (Config::publish_amax8)
+            block_keys = static_cast<float*>(args.output_value) + batch_idx * args.stride_output_value_batch;
+
         BF16Base::template scan_segs<false>(
-            tma_params, smem,
+            tma_params, smem, block_keys,
             batch_idx, end_vocab_idx, args.topk,
             warp_idx, lane_idx,
             num_perm_segs,

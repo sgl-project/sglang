@@ -1267,6 +1267,13 @@ public:
         return {pivot_value_x2_bits, eqgt.start_pos_in_collector, eqgt.eq_quota, census.cnt_nan};
     }
 
+    static __device__ __forceinline__ float amax8(const nv_bfloat162* values) {
+        nv_bfloat162 key = values[0];
+        CUTE_UNROLL
+        for (int i = 1; i < 4; ++i) key = __hmax2(key, values[i]);
+        return __bfloat162float(__hmax(key.x, key.y));
+    }
+
     // Main part of the normal kernel and phase A of the cluster kernel.
     // The input is divided into:
     //  - a "perm" prefix [0, num_perm_segs * NUM_ELEMS_PER_SEG), visited in pseudo-random order;
@@ -1278,7 +1285,7 @@ public:
     // `topk`, but can be smaller in a cluster CTA whose local range has fewer real elements.
     template<bool USE_CLUSTER_ADDRESSING, typename IsWarpActiveF>
     static __device__ __forceinline__
-    uint32_t scan_segs(const TmaParams &tma_params, SharedMemoryPlanBase &smem,
+    uint32_t scan_segs(const TmaParams &tma_params, SharedMemoryPlanBase &smem, float* block_keys,
                        uint32_t batch_idx, uint32_t end_vocab_idx, uint32_t topk,
                        uint32_t warp_idx, uint32_t lane_idx,
                        uint32_t num_perm_segs,                  // The number of segments to be permuted, globally
@@ -1434,6 +1441,12 @@ public:
                                 Base::advance_perm_state(perm_state, perm_mul, perm_len);
                             }
                         }
+                        if constexpr (Config::publish_amax8) {
+                            // The initial window holds the tail, including the forced newest block and padding.
+                            const uint32_t base = __float_as_uint(unit_base_f);
+                            if (base < end_vocab_idx)
+                                block_keys[base / 8] = base + 8 >= end_vocab_idx ? __uint_as_float(0x7f800000u) : amax8(init_values + i);
+                        }
                     }
                     // fp32-subnormal FP-pipe int-add: index = base + element offset
                     uint32_t index0 = __float_as_uint(unit_base_f + __uint_as_float(i % 4 * 2));
@@ -1548,6 +1561,13 @@ public:
                 smem.tma_load_full_bar[tma_buf_idx].wait(tma_buf_phase);
                 ValueT values[NUM_ELEMS_PER_THREAD_PER_ROUND];
                 Base::template load_swizzled_slice<NUM_128b_PER_THREAD_PER_ROUND>(values, buf, smem_read_offset, chunk_swizzle_mask);
+                if constexpr (Config::publish_amax8) {
+                    // Main rounds hold only full, permuted segments.
+                    static_assert(NUM_ELEMS_PER_THREAD_PER_ROUND == 16);
+                    const uint32_t pos = current_permuted_segment * NUM_ELEMS_PER_SEG + offset_in_segment;
+                    const auto* pairs = reinterpret_cast<const nv_bfloat162*>(values);
+                    *reinterpret_cast<float2*>(block_keys + pos / 8) = make_float2(amax8(pairs), amax8(pairs + 4));
+                }
                 CUTE_UNROLL
                 for (int32_t j = NUM_ELEMS_PER_THREAD_PER_ROUND - 4; j >= 0; j -= 4) {
                     asm volatile (

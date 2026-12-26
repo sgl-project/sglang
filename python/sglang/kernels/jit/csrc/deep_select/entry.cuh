@@ -112,6 +112,18 @@ auto make_plan(
     CHECK_HOST((topk * sizeof(ValueT)) % kOutputAlignmentBytes == 0);
     output_value_ptr = output_value_.data_ptr();
     stride_output_value = output_value_.stride(0);
+  } else if constexpr (Config::publish_amax8) {
+    // The key matrix takes the unused value output slot in the index-only specialization.
+    static_assert(Config::cluster_size == 1 && std::is_same_v<ValueT, nv_bfloat16>);
+    CHECK_HOST(output_value.has_value());
+    const auto keys = output_value.value();
+    TensorMatcher({B, div_ceil(input.size(1), int64_t{32}) * 4})
+        .with_dtype<float>()
+        .with_device<kDLGPU>(device_)
+        .ensure_alignment(alignof(float2))
+        .verify(keys);
+    output_value_ptr = keys.data_ptr();
+    stride_output_value = keys.stride(0);
   } else {
     CHECK_HOST(!output_value.has_value());
   }
