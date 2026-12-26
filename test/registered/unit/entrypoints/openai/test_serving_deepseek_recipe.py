@@ -279,6 +279,33 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(logprob.bytes, [0xF0])
 
+    def test_standalone_tool_parser_honors_unknown_tool_forwarding(self):
+        """The standalone parser drops unlisted calls unless forwarding is enabled."""
+        from sglang.srt.entrypoints.openai.protocol import Function, Tool
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        tools = [Tool(type="function", function=Function(name="get_weather"))]
+        text = _dsml_calls(
+            _invoke("unlisted", city="Rome"), _invoke("get_weather", city="Paris")
+        )
+        for forward in (False, True):
+            with self.subTest(forward=forward):
+                with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                    _, calls = chat._encoding_output().parse_function_call_text(
+                        text, tools
+                    )
+                expected = [(0, "get_weather", {"city": "Paris"})]
+                if forward:
+                    expected.insert(0, (-1, "unlisted", {"city": "Rome"}))
+                self.assertEqual(
+                    [
+                        (call.tool_index, call.name, json.loads(call.parameters))
+                        for call in calls
+                    ],
+                    expected,
+                )
+
     def test_reasoning_effort_matches_across_endpoints(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,
