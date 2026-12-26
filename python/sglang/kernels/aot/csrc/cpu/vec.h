@@ -68,6 +68,11 @@ inline at::vec::Vectorized<float> load_float_vec(const scalar_t* __restrict__ da
   return out;
 }
 
+// bias for conversion of fp8 to bf16 1/256 in float32; kept outside the AVX512
+// block since it is also referenced from ISA-agnostic code (e.g. gemm_fp8.cpp).
+#define kFP8_BIAS 0x3b800000
+constexpr float kFP8_BIAS_F = 1.0f / 256.0f;
+
 #if defined(CPU_CAPABILITY_AVX512)
 
 template <typename scalar_t>
@@ -190,10 +195,6 @@ inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16(__m256i a) {
   // _MM_TERNLOG_A | _MM_TERNLOG_B | _MM_TERNLOG_C: 0b11111110
   return (__m512bh)(_mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110));
 }
-
-// bias for conversion of fp8 to bf16 1/256 in float32
-#define kFP8_BIAS 0x3b800000
-constexpr float kFP8_BIAS_F = 1.0f / 256.0f;
 
 // remove warning: ignoring attributes on template argument ‘__m512bh’ [-Wignored-attributes]
 #pragma GCC diagnostic push
