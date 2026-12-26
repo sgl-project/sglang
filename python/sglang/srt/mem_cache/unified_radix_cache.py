@@ -5077,6 +5077,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- HiCache: Async Event Management ----
 
+    def _count_ready_load_acks(self, cc) -> int:
+        # A load's finish event is recorded only once all its layers are enqueued.
+        cc.finish_load_submissions()
+        return self._count_ready_acks(cc.ack_load_queue)
+
     def _count_ready_acks(self, ack_queue) -> int:
         ready_count = 0
         for ack in ack_queue:
@@ -5219,7 +5224,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._report_storage_totals(self._storage_queue_sizes(extra_pool_names))
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
-            load_acks = self._count_ready_acks(cc.ack_load_queue)
+            load_acks = self._count_ready_load_acks(cc)
             storage_queue_sizes = (
                 self._storage_queue_sizes(extra_pool_names)
                 if self.enable_storage
@@ -5517,7 +5522,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # diverge across ranks.
             finish_count = 0
             if self.pp_rank == 0:
-                finish_count = self._count_ready_acks(cc.ack_load_queue)
+                finish_count = self._count_ready_load_acks(cc)
             # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
             # equal iff reclaim victim order matched on every rank.
             digest = self.tree_core.write_back_duplicate_reclaim_digest
@@ -5530,6 +5535,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 "write_back duplicate-reclaim victims diverged across TP ranks"
             )
 
+        if finish_count > 0:
+            # PP1+ acks on PP0's count, so its own finish events may be unrecorded.
+            cc.finish_load_submissions()
         if self._mamba_host_only_checkpoint():
             self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
