@@ -3,9 +3,14 @@ from typing import List, Optional, Union
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.utils.torch_utils import randn_tensor
 
+from sglang.kernels.ops.activation.activation import (
+    silu_and_mul_with_activation_rounding,
+)
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -91,6 +96,442 @@ def retrieve_latents(
         return encoder_output
 
 
+_CAPTION_EOS_CHECK_STRIDE = 8
+_CAPTION_MAX_NEW_TOKENS = 512
+
+
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        return torch.device("cuda", idx)
+    return device
+
+
+def _gcfg_get(gcfg, key: str, default):
+    if gcfg is None:
+        return default
+    if isinstance(gcfg, dict):
+        return gcfg.get(key, default)
+    return getattr(gcfg, key, default)
+
+
+def _extract_pkv_layer(pkv, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if hasattr(pkv, "layers"):
+        layer = pkv.layers[idx]
+        return layer.keys, layer.values
+    if hasattr(pkv, "key_cache"):
+        return pkv.key_cache[idx], pkv.value_cache[idx]
+    return pkv[idx][0], pkv[idx][1]
+
+
+def _can_use_qwen25vl_caption_cuda_graph(
+    text_encoder: nn.Module, device: torch.device
+) -> bool:
+    """Strictly Hopper SM90-only (sgl_fa3 ships sm_90a binaries)."""
+    if (
+        torch.version.hip is not None
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability(device)[0] != 9
+    ):
+        return False
+    resolved = _normalize_device(device)
+    inner = getattr(text_encoder, "model", None)
+    lm = getattr(inner, "language_model", None) if inner is not None else None
+    lm_head = getattr(text_encoder, "lm_head", None)
+    if (
+        lm is None
+        or lm_head is None
+        or not hasattr(lm, "layers")
+        or not hasattr(lm, "embed_tokens")
+        or not hasattr(lm, "norm")
+    ):
+        return False
+    cfg = getattr(lm, "config", None)
+    if cfg is None or getattr(cfg, "hidden_act", "silu") != "silu":
+        return False
+    if getattr(cfg, "use_sliding_window", False):
+        return False
+    gcfg = getattr(text_encoder, "generation_config", None)
+    if gcfg is not None:
+        do_sample = _gcfg_get(gcfg, "do_sample", False)
+        top_k = _gcfg_get(gcfg, "top_k", 0)
+        num_beams = _gcfg_get(gcfg, "num_beams", 1) or 1
+        if num_beams != 1:
+            return False
+        if do_sample and top_k != 1:
+            return False
+    try:
+        import sgl_fa3  # noqa: F401
+        import sgl_kernel  # noqa: F401
+    except Exception:
+        return False
+    if (
+        lm_head.weight.device != resolved
+        or lm_head.weight.dtype is not torch.bfloat16
+        or getattr(lm_head, "bias", None) is not None
+    ):
+        return False
+    for layer in lm.layers:
+        sa = layer.self_attn
+        mlp = layer.mlp
+        if getattr(sa, "use_tensor_parallel", False):
+            return False
+        if getattr(sa, "sliding_window", None) is not None:
+            return False
+        if not hasattr(mlp, "gate_proj") or not hasattr(mlp, "up_proj"):
+            return False
+        for lin in (
+            sa.q_proj,
+            sa.k_proj,
+            sa.v_proj,
+            sa.o_proj,
+            mlp.gate_proj,
+            mlp.up_proj,
+            mlp.down_proj,
+        ):
+            w = getattr(lin, "weight", None)
+            if (
+                w is None
+                or getattr(lin, "quant_config", None) is not None
+                or w.device != resolved
+                or w.dtype is not torch.bfloat16
+            ):
+                return False
+        if (
+            sa.o_proj.bias is not None
+            or mlp.down_proj.bias is not None
+            or mlp.gate_proj.bias is not None
+            or mlp.up_proj.bias is not None
+        ):
+            return False
+    return True
+
+
+class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
+    """SM90 FA3 1-token CUDA Graph decoder for multimodal Qwen2.5-VL captioning.
+
+    Step-0 multimodal prefill runs through ``text_encoder(...)`` unchanged (preserving
+    vision encoding, 3D M-RoPE, and ``rope_deltas`` bit-for-bit), copies prefill KV
+    into static FA3 buffers, and runs all subsequent 1-token decode steps via a single
+    captured CUDA Graph with zero extra weight VRAM (zero-copy merged views).
+    """
+
+    def __init__(
+        self,
+        text_encoder: nn.Module,
+        device: torch.device,
+        max_cache_len: int = 4096,
+    ):
+        import sgl_fa3
+        import sgl_kernel
+
+        self._sgl_fa3 = sgl_fa3
+        self._sgl_kernel = sgl_kernel
+        self.text_encoder = text_encoder
+        self.lm = text_encoder.model.language_model
+        self.device = _normalize_device(device)
+        self.max_cache_len = max_cache_len
+
+        cfg = self.lm.config
+        self.num_layers = len(self.lm.layers)
+        self.num_heads = int(cfg.num_attention_heads)
+        self.num_kv_heads = int(cfg.num_key_value_heads)
+        self.head_dim = int(self.lm.layers[0].self_attn.head_dim)
+        self.q_dim = self.num_heads * self.head_dim
+        self.kv_dim = self.num_kv_heads * self.head_dim
+        self.inter_dim = int(cfg.intermediate_size)
+        self.vocab_size = int(text_encoder.lm_head.weight.shape[0])
+        self.eps = float(getattr(cfg, "rms_norm_eps", 1e-6))
+
+        # Zero-copy merged QKV (weight + bias) and GateUp parameter views.
+        self.qkv_weights: list[torch.Tensor] = []
+        self.qkv_biases: list[torch.Tensor | None] = []
+        self.gu_weights: list[torch.Tensor] = []
+        for layer in self.lm.layers:
+            sa = layer.self_attn
+            qkv_w = torch.cat(
+                (sa.q_proj.weight.data, sa.k_proj.weight.data, sa.v_proj.weight.data),
+                dim=0,
+            ).contiguous()
+            sa.q_proj.weight = nn.Parameter(qkv_w[: self.q_dim], requires_grad=False)
+            sa.k_proj.weight = nn.Parameter(
+                qkv_w[self.q_dim : self.q_dim + self.kv_dim], requires_grad=False
+            )
+            sa.v_proj.weight = nn.Parameter(
+                qkv_w[self.q_dim + self.kv_dim :], requires_grad=False
+            )
+            self.qkv_weights.append(qkv_w)
+
+            if (
+                sa.q_proj.bias is not None
+                and sa.k_proj.bias is not None
+                and sa.v_proj.bias is not None
+            ):
+                qkv_b = torch.cat(
+                    (sa.q_proj.bias.data, sa.k_proj.bias.data, sa.v_proj.bias.data),
+                    dim=0,
+                ).contiguous()
+                sa.q_proj.bias = nn.Parameter(qkv_b[: self.q_dim], requires_grad=False)
+                sa.k_proj.bias = nn.Parameter(
+                    qkv_b[self.q_dim : self.q_dim + self.kv_dim], requires_grad=False
+                )
+                sa.v_proj.bias = nn.Parameter(
+                    qkv_b[self.q_dim + self.kv_dim :], requires_grad=False
+                )
+                self.qkv_biases.append(qkv_b)
+            else:
+                self.qkv_biases.append(None)
+
+            mlp = layer.mlp
+            gu_w = torch.cat(
+                (mlp.gate_proj.weight.data, mlp.up_proj.weight.data), dim=0
+            ).contiguous()
+            mlp.gate_proj.weight = nn.Parameter(
+                gu_w[: self.inter_dim], requires_grad=False
+            )
+            mlp.up_proj.weight = nn.Parameter(
+                gu_w[self.inter_dim :], requires_grad=False
+            )
+            self.gu_weights.append(gu_w)
+
+        self.k_caches = [
+            torch.empty(
+                (1, max_cache_len, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+        self.v_caches = [
+            torch.empty(
+                (1, max_cache_len, self.num_kv_heads, self.head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+
+        rot_emb = self.lm.layers[0].self_attn.rotary_emb
+        rope_len = min(max_cache_len + 1024, int(rot_emb.cos_sin_cache.shape[0]))
+        cache = rot_emb.cos_sin_cache[:rope_len].to(
+            device=self.device, dtype=torch.bfloat16
+        )
+        half = self.head_dim // 2
+        self.cos_tbl = cache[:, :half].contiguous()
+        self.sin_tbl = cache[:, half:].contiguous()
+        self.max_rope_len = rope_len
+
+        self.static_tok = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+        self.static_kv_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.static_rope_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.static_seqlens = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self.static_step = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self.static_rep_pen = torch.ones((1,), dtype=torch.float32, device=self.device)
+        self.seen_mask = torch.zeros(
+            (1, self.vocab_size), dtype=torch.bool, device=self.device
+        )
+        self.out_buf = torch.empty(
+            (max_cache_len,), dtype=torch.long, device=self.device
+        )
+
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.static_logits: torch.Tensor | None = None
+        self._capture_graph()
+
+    def _decode_step_eager(self) -> torch.Tensor:
+        sgl_fa3 = self._sgl_fa3
+        sgl_kernel = self._sgl_kernel
+        layers = self.lm.layers
+        hd = self.head_dim
+        half = hd // 2
+
+        h = self.lm.embed_tokens(self.static_tok).view(1, -1)
+        cos = self.cos_tbl.index_select(0, self.static_rope_pos).view(1, 1, 1, half)
+        sin = self.sin_tbl.index_select(0, self.static_rope_pos).view(1, 1, 1, half)
+
+        res = h
+        h_n = sgl_kernel.rmsnorm(h, layers[0].input_layernorm.weight, self.eps)
+        for i, layer in enumerate(layers):
+            sa = layer.self_attn
+            qkv = F.linear(h_n, self.qkv_weights[i], self.qkv_biases[i])
+            q = qkv[:, : self.q_dim].view(1, 1, self.num_heads, hd)
+            k = qkv[:, self.q_dim : self.q_dim + self.kv_dim].view(
+                1, 1, self.num_kv_heads, hd
+            )
+            v = qkv[:, self.q_dim + self.kv_dim :].view(1, 1, self.num_kv_heads, hd)
+
+            q1, q2 = q[..., :half], q[..., half:]
+            k1, k2 = k[..., :half], k[..., half:]
+            q = torch.cat((q1 * cos - q2 * sin, q2 * cos + q1 * sin), dim=-1)
+            k = torch.cat((k1 * cos - k2 * sin, k2 * cos + k1 * sin), dim=-1)
+
+            self.k_caches[i].index_copy_(1, self.static_kv_pos, k)
+            self.v_caches[i].index_copy_(1, self.static_kv_pos, v)
+            attn_out = sgl_fa3.flash_attn_with_kvcache(
+                q,
+                self.k_caches[i],
+                self.v_caches[i],
+                cache_seqlens=self.static_seqlens,
+                softmax_scale=sa.scaling,
+                causal=True,
+            ).view(1, -1)
+
+            o_out = F.linear(attn_out, sa.o_proj.weight)
+            sgl_kernel.fused_add_rmsnorm(
+                o_out, res, layer.post_attention_layernorm.weight, self.eps
+            )
+            m_out = F.linear(
+                silu_and_mul_with_activation_rounding(
+                    F.linear(o_out, self.gu_weights[i])
+                ),
+                layer.mlp.down_proj.weight,
+            )
+            next_w = (
+                layers[i + 1].input_layernorm.weight
+                if i + 1 < self.num_layers
+                else self.lm.norm.weight
+            )
+            sgl_kernel.fused_add_rmsnorm(m_out, res, next_w, self.eps)
+            h_n = m_out
+
+        return self.text_encoder.lm_head(h_n)
+
+    def _decode_and_select_eager(self) -> torch.Tensor:
+        logits = self._decode_step_eager()
+        scores = logits.float()
+        penalized = torch.where(
+            scores < 0, scores * self.static_rep_pen, scores / self.static_rep_pen
+        )
+        scores = torch.where(self.seen_mask, penalized, scores)
+        next_tok = scores.argmax(dim=-1, keepdim=True)
+        self.seen_mask[0].index_fill_(0, next_tok.view(-1), True)
+        self.out_buf.index_copy_(0, self.static_step, next_tok.view(1))
+        self.static_tok.copy_(next_tok)
+        self.static_kv_pos.add_(1)
+        self.static_rope_pos.add_(1)
+        self.static_seqlens.add_(1)
+        self.static_step.add_(1)
+        return logits
+
+    def _capture_graph(self) -> None:
+        for _ in range(3):
+            self.static_tok.zero_()
+            self.static_kv_pos.zero_()
+            self.static_rope_pos.zero_()
+            self.static_seqlens.fill_(1)
+            self.static_step.zero_()
+            self.static_rep_pen.fill_(1.0)
+            self.seen_mask.zero_()
+            _ = self._decode_and_select_eager()
+        self.static_tok.zero_()
+        self.static_kv_pos.zero_()
+        self.static_rope_pos.zero_()
+        self.static_seqlens.fill_(1)
+        self.static_step.zero_()
+        self.static_rep_pen.fill_(1.0)
+        self.seen_mask.zero_()
+        torch.cuda.synchronize(self.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.static_logits = self._decode_and_select_eager()
+        torch.cuda.synchronize(self.device)
+        self.graph = graph
+
+    def _select_first_token(
+        self, logits: torch.Tensor, repetition_penalty: float
+    ) -> torch.Tensor:
+        if repetition_penalty != 1.0:
+            scores = logits.float()
+            penalized = torch.where(
+                scores < 0, scores * repetition_penalty, scores / repetition_penalty
+            )
+            scores = torch.where(self.seen_mask, penalized, scores)
+            return scores.argmax(dim=-1, keepdim=True)
+        return logits.argmax(dim=-1, keepdim=True)
+
+    @torch.no_grad()
+    def generate(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        max_new_tokens: int = _CAPTION_MAX_NEW_TOKENS,
+        repetition_penalty: float = 1.0,
+        eos_token_ids: set[int] | None = None,
+    ) -> list[int] | None:
+        p_len = int(input_ids.shape[1])
+        max_steps = min(max_new_tokens, self.max_cache_len - p_len)
+        if max_steps <= 0:
+            return []
+
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+        self.text_encoder.model.rope_deltas = None
+        prefill_out = self.text_encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            use_cache=True,
+            cache_position=torch.arange(p_len, device=self.device),
+            logits_to_keep=1,
+        )
+        rope_deltas = self.text_encoder.model.rope_deltas
+        rope_delta = (
+            int(rope_deltas.reshape(-1)[0].item()) if rope_deltas is not None else 0
+        )
+        start_rope_pos = p_len + rope_delta
+        if start_rope_pos < 0 or start_rope_pos + max_steps > self.max_rope_len:
+            return None
+
+        pkv = prefill_out.past_key_values
+        for i in range(self.num_layers):
+            k_i, v_i = _extract_pkv_layer(pkv, i)
+            self.k_caches[i][:, :p_len].copy_(k_i.transpose(1, 2))
+            self.v_caches[i][:, :p_len].copy_(v_i.transpose(1, 2))
+
+        self.seen_mask.zero_()
+        self.seen_mask[0].index_fill_(0, input_ids[0], True)
+
+        first_logits = prefill_out.logits[:, -1, :]
+        next_tok = self._select_first_token(first_logits, repetition_penalty)
+        self.seen_mask[0].index_fill_(0, next_tok.view(-1), True)
+        self.out_buf[0].copy_(next_tok[0, 0])
+
+        eos_set = eos_token_ids or set()
+        if max_steps == 1 or (eos_set and int(self.out_buf[0].item()) in eos_set):
+            return [int(self.out_buf[0].item())]
+
+        self.static_tok.copy_(next_tok)
+        self.static_kv_pos.fill_(p_len)
+        self.static_rope_pos.fill_(start_rope_pos)
+        self.static_seqlens.fill_(p_len + 1)
+        self.static_step.fill_(1)
+        self.static_rep_pen.fill_(repetition_penalty)
+
+        produced = 1
+        last_checked = 1
+        for step in range(1, max_steps):
+            self.graph.replay()
+            produced = step + 1
+            if eos_set and (produced - last_checked) >= _CAPTION_EOS_CHECK_STRIDE:
+                chunk = self.out_buf[last_checked:produced].tolist()
+                for offset, tid in enumerate(chunk):
+                    if tid in eos_set:
+                        return self.out_buf[: last_checked + offset + 1].tolist()
+                last_checked = produced
+
+        toks = self.out_buf[:produced].tolist()
+        if eos_set:
+            for idx in range(last_checked, len(toks)):
+                if toks[idx] in eos_set:
+                    return toks[: idx + 1]
+        return toks
+
+
 class QwenImageLayeredBeforeDenoisingStage(PipelineStage):
     def __init__(
         self,
@@ -121,6 +562,10 @@ class QwenImageLayeredBeforeDenoisingStage(PipelineStage):
         self.latent_channels = self.vae.z_dim
         # (dtype, device) -> latent mean/std, uploaded once
         self.latent_stats = {}
+        self._caption_cg_decoder: _Qwen25VLMultimodalCaptionCUDAGraphDecoder | None = (
+            None
+        )
+        self._caption_cg_disabled: bool = False
 
         self.prompt_template_encode = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
         self.prompt_template_encode_start_idx = 34
@@ -166,6 +611,48 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
 
         return split_result
 
+    def _get_or_init_caption_cg_decoder(
+        self, device: torch.device, required_len: int
+    ) -> _Qwen25VLMultimodalCaptionCUDAGraphDecoder | None:
+        if self._caption_cg_disabled or getattr(
+            self.text_encoder, "layerwise_offload_managers", None
+        ):
+            return None
+        resolved = _normalize_device(device)
+        if self._caption_cg_decoder is not None:
+            if (
+                self._caption_cg_decoder.text_encoder is self.text_encoder
+                and self._caption_cg_decoder.device == resolved
+                and required_len <= self._caption_cg_decoder.max_cache_len
+            ):
+                return self._caption_cg_decoder
+            if self._caption_cg_decoder.device != resolved:
+                self._caption_cg_decoder = None
+            else:
+                return None
+        if not _can_use_qwen25vl_caption_cuda_graph(self.text_encoder, resolved):
+            self._caption_cg_disabled = True
+            return None
+        max_cache_len = max(4096, required_len)
+        if max_cache_len > 8192:
+            return None
+        try:
+            self._caption_cg_decoder = _Qwen25VLMultimodalCaptionCUDAGraphDecoder(
+                self.text_encoder, resolved, max_cache_len=max_cache_len
+            )
+            logger.info(
+                "QwenImageLayeredBeforeDenoisingStage: enabled SM90 FA3 multimodal caption CUDA Graph decode (max_cache_len=%d).",
+                max_cache_len,
+            )
+        except Exception as exc:
+            logger.warning(
+                "QwenImageLayeredBeforeDenoisingStage: CUDA Graph caption decode unavailable (%s); falling back to eager.",
+                exc,
+            )
+            self._caption_cg_disabled = True
+            return None
+        return self._caption_cg_decoder
+
     def get_image_caption(self, prompt_image, use_en_prompt=True, device=None):
         if use_en_prompt:
             prompt = self.image_caption_prompt_en
@@ -178,8 +665,48 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             return_tensors="pt",
         ).to(device)
         with set_forward_context(current_timestep=0, attn_metadata=None):
+            if device is not None and model_inputs["input_ids"].shape[0] == 1:
+                decoder = self._get_or_init_caption_cg_decoder(
+                    device,
+                    int(model_inputs["input_ids"].shape[1]) + _CAPTION_MAX_NEW_TOKENS,
+                )
+                if decoder is not None:
+                    gcfg = getattr(self.text_encoder, "generation_config", None)
+                    rep_pen = float(_gcfg_get(gcfg, "repetition_penalty", 1.0) or 1.0)
+                    eos_raw = _gcfg_get(gcfg, "eos_token_id", None)
+                    if eos_raw is None:
+                        eos_raw = getattr(
+                            getattr(self.text_encoder, "config", None),
+                            "eos_token_id",
+                            None,
+                        )
+                    if eos_raw is None:
+                        eos_raw = getattr(self.tokenizer, "eos_token_id", None)
+                    if eos_raw is None:
+                        eos_set: set[int] = set()
+                    elif isinstance(eos_raw, (list, tuple, set)):
+                        eos_set = {int(x) for x in eos_raw}
+                    else:
+                        eos_set = {int(eos_raw)}
+                    new_ids = decoder.generate(
+                        input_ids=model_inputs["input_ids"],
+                        attention_mask=model_inputs.get("attention_mask"),
+                        pixel_values=model_inputs.get("pixel_values"),
+                        image_grid_thw=model_inputs.get("image_grid_thw"),
+                        max_new_tokens=_CAPTION_MAX_NEW_TOKENS,
+                        repetition_penalty=rep_pen,
+                        eos_token_ids=eos_set,
+                    )
+                    if new_ids is not None:
+                        output_text = self.vl_processor.tokenizer.decode(
+                            new_ids,
+                            skip_special_tokens=True,
+                            clean_up_tokenization_spaces=False,
+                        )
+                        return output_text.strip()
+
             generated_ids = self.text_encoder.generate(
-                **model_inputs, max_new_tokens=512
+                **model_inputs, max_new_tokens=_CAPTION_MAX_NEW_TOKENS
             )
             generated_ids_trimmed = [
                 out_ids[len(in_ids) :]
