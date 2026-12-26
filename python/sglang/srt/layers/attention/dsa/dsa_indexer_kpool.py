@@ -129,6 +129,32 @@ def _h87_q6_module():
             except Exception as e:  # noqa: BLE001
                 logger.warning("H87: paged_logits_q6_fp8 unavailable, using DeepGEMM next_n: %r", e)
     return _H87_Q6 or None
+
+
+# SGLANG_OPT_H109_LOGITS=1|2 (with H87_NEXTN_LOGITS>=2, on the H26 DSA_SCHED path): a single request's verify /
+# draft-extend rows on sgl-nvidia-mega's paged_logits_h109 (no schedule metadata, tiles grabbed from a device
+# counter, double-buffered TMEM drain) instead of paged_logits_q6_fp8. Bit-identical logits (kb-h109 bench, 0
+# mismatches 32k-557k). =2: the kernel reads the context length / block table and starts the index-K loads before
+# griddepcontrol.wait (their writers are joined streams, full graph edges; q / weights are read after the wait).
+_H109_LOGITS = int(os.environ.get("SGLANG_OPT_H109_LOGITS", "0").strip() or 0)
+_H109 = None
+
+
+def _h109_module():
+    global _H109
+    if _H109 is None:
+        _H109 = False
+        if _H109_LOGITS:
+            try:
+                from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_h109
+
+                rows = int(os.environ.get("SGLANG_OPT_H87_Q6_ROWS", "6") or 6)
+                paged_logits_h109.load_kernel(torch.cuda.current_device(), rows, 64)
+                _H109 = paged_logits_h109
+                logger.info("H109: paged_logits_h109 loaded (rows %d, prewait %d)", rows, int(_H109_LOGITS >= 2))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("H109: paged_logits_h109 unavailable, using q6: %r", e)
+    return _H109 or None
 # SGLANG_OPT_H26_KPOOL_PAR=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
 
@@ -279,6 +305,7 @@ class IndexerKPool(MultiPlatformOp):
             self.sm_count = deep_gemm.get_num_sms()
             if _H87_NEXTN >= 2:
                 _h87_q6_module()  # compile / load outside any graph capture
+                _h109_module()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
 
         self.wq_b = ReplicatedLinear(
@@ -1345,15 +1372,31 @@ class IndexerKPool(MultiPlatformOp):
             and q6.serves(nn[0], 64)
         ):
             next_n, cl2, bt2, md2 = nn
-            logits = q6.paged_logits(
-                q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
-                kv_cache_fp8,
-                weights,
-                cl2,
-                bt2,
-                md2,
-                pool_max_seq_len,
-            )
+            logits = None
+            h109 = _h109_module() if cl2.shape[0] == 1 else None
+            if h109 is not None:
+                try:
+                    logits = h109.paged_logits_b1(
+                        q_fp8.view(1, next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                        kv_cache_fp8,
+                        weights,
+                        cl2,
+                        bt2,
+                        pool_max_seq_len,
+                        prewait=_H109_LOGITS >= 2,
+                    )
+                except ValueError:  # inputs outside its build (checked before any launch)
+                    logits = None
+            if logits is None:
+                logits = q6.paged_logits(
+                    q_fp8.view(cl2.shape[0], next_n, q_fp8.shape[1], q_fp8.shape[2]),
+                    kv_cache_fp8,
+                    weights,
+                    cl2,
+                    bt2,
+                    md2,
+                    pool_max_seq_len,
+                )
         elif nn is not None and q_fp8.shape[0] == nn[1].numel() and q_fp8.is_contiguous():
             next_n, cl2, bt2, md2 = nn
             logits = deep_gemm.fp8_paged_mqa_logits(
