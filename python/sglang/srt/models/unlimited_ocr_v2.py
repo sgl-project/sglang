@@ -30,6 +30,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.mm_utils import general_mm_embed_routine
 from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.deepseek import DeepseekMLP, DeepseekMoE
@@ -42,8 +43,10 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEm
 from sglang.srt.models.unlimited_ocr_v2_support.packed_projections import (
     pack_projections,
 )
+from sglang.srt.models.unlimited_ocr_v2_support.vision_graph import VisionGraphs
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +371,9 @@ class UnlimitedOCRV2LanguageModel(nn.Module):
 class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     """Use the v1 multimodal stack with the v2 DASH language tower."""
 
+    # None runs the vision encoder eagerly.
+    _vision_graphs: Optional[VisionGraphs] = None
+
     def __init__(
         self,
         *,
@@ -381,6 +387,19 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         )
         # The image encoder; split-document prefetch fills it ahead of prefill.
         self.early_embeddings = EarlyEmbeddings(encode=self.get_image_feature)
+
+    def precompile_kernels_after_loading(self) -> None:
+        """Capture the vision graphs. The loader calls this before the KV cache is
+        sized, so mem_fraction_static covers their memory."""
+        param = next(self.sam_model.parameters())
+        if is_cuda() and param.is_cuda and not cuda_graph_fully_disabled():
+            self._vision_graphs = VisionGraphs(
+                self._encode_ocr1_features,
+                max_batch=self._VIT_MAX_BATCH,
+                device=param.device,
+                dtype=self.vision_model.dtype,
+            )
+            self._vision_graphs.capture()
 
     def _build_language_model(self, config, quant_config, prefix):
         # construct the DASH tower directly, without allocating a discarded v1 tower
@@ -433,6 +452,12 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     # vision batches at eight to bound memory.
     _VIT_MAX_BATCH = 8
 
+    def _encode_vision_batch(self, images: torch.Tensor) -> torch.Tensor:
+        """One vision batch, from a CUDA graph when one fits its shape."""
+        if self._vision_graphs is None:
+            return self._encode_ocr1_features(images)
+        return self._vision_graphs(images)
+
     def _encode_ocr1_features_grouped(
         self, tiles: List[torch.Tensor]
     ) -> List[torch.Tensor]:
@@ -448,7 +473,7 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         for _shape, idxs in groups.items():
             batch = torch.cat([tiles[i] for i in idxs], dim=0)
             feat_chunks = [
-                self._encode_ocr1_features(batch[s : s + self._VIT_MAX_BATCH])
+                self._encode_vision_batch(batch[s : s + self._VIT_MAX_BATCH])
                 for s in range(0, batch.shape[0], self._VIT_MAX_BATCH)
             ]
             feats = (
@@ -544,6 +569,9 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Remap checkpoint keys (see ``_rewrite_v2_names``) and load all params."""
         clear_sam_rel_pos_cache()
+        if self._vision_graphs is not None:
+            # They read the tables dropped above.
+            self._vision_graphs.reset()
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         shadowed = 0
