@@ -407,6 +407,9 @@ class Envs:
     # carries no pack_path.
     SGLANG_EXPERT_PACK_PATH = EnvStr(None)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
+    # KV-cost best-fit ADP router parameters: step cost = a * num_reqs + b * kv_tokens.
+    SGLANG_DP_KV_ROUTER_REQ_COST_A = EnvFloat(2048.0)
+    SGLANG_DP_KV_ROUTER_KV_COST_B = EnvFloat(1.0)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
