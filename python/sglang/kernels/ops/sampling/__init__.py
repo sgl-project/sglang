@@ -128,8 +128,8 @@ def softmax_sample(
 def argmax(logits: torch.Tensor) -> torch.Tensor:
     """Row-wise int64 argmax of ``[rows, vocab]``; a value tie takes the lowest index.
 
-    The CUDA JIT kernel never picks a NaN; the NPU kernel and torch fallback
-    preserve torch.argmax's NaN selection.
+    The CUDA JIT kernel and the ROCm split-vocab kernel never pick a NaN; the NPU
+    kernel and torch fallback preserve torch.argmax's NaN selection.
     """
     import torch
 
@@ -153,7 +153,35 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
 
     if logits.is_cuda and argmax_jit.can_argmax(logits):
         return argmax_jit.argmax(logits, index_dtype=torch.int64)
+    if _can_rocm_split_argmax(logits):
+        from sglang.kernels.ops.speculative.row_argmax import _medium_row_argmax
+
+        return _medium_row_argmax(logits, ignore_nan=True)
     return torch.argmax(logits, dim=-1)
+
+
+# torch.argmax reduces a row in one workgroup, so wide rows leave most CUs idle.
+# Outside a CUDA graph the split costs two Triton launches, about 26 us of host
+# time on MI355X; torch.argmax reliably takes longer only from 64 rows of
+# 128000 or more.
+_ROCM_SPLIT_ARGMAX_MIN_VOCAB = 128000
+_ROCM_SPLIT_ARGMAX_MIN_ROWS = 64
+
+
+def _can_rocm_split_argmax(logits: torch.Tensor) -> bool:
+    import torch
+
+    from sglang.srt.utils import is_gfx95_supported
+
+    return (
+        logits.is_cuda
+        and is_gfx95_supported()
+        and logits.ndim == 2
+        and logits.shape[0] >= _ROCM_SPLIT_ARGMAX_MIN_ROWS
+        and logits.shape[1] >= _ROCM_SPLIT_ARGMAX_MIN_VOCAB
+        and logits.stride(1) == 1
+        and logits.dtype == torch.float32
+    )
 
 
 def nemotron_diffusion_step(
