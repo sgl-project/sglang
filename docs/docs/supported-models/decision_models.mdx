@@ -227,9 +227,9 @@ Image requests are also refused when `input`, `state` or a question contains the
 
 ## How answers are computed
 
-The server renders each question as one user message with the model's chat template and thinking turned off, and labels the answers `A` to `Z` for options, `0` to `9` for levels, and `yes` and `no`. It checks that each label is one distinct token at the answer position, then runs one prefill pass per question through the scoring path of `/v1/score` and reads the next-token log-probabilities of the labels over the full vocabulary. For a yes or no question with log-probabilities `lp_yes` and `lp_no` and request temperature `T`:
+The server renders each question as one user message with the model's chat template and thinking turned off, and labels the answers `A` to `Z` for options, `0` to `9` for levels, and `yes` and `no`. It checks that each label is one distinct token at the answer position, then runs one prefill pass per question through the scoring path of `/v1/score` and reads the next-token log-probabilities of the labels over the full vocabulary. For a yes or no question it also scores every single-token surface variant of each answer (`Yes`, ` yes`, and so on) and sums their probabilities into that answer, because models differ in casing and leading space, especially on image inputs. Let `lp_yes` and `lp_no` be the summed log-probabilities of the yes and no variants and `T` the request temperature:
 
-- `probabilities["yes"] = exp(lp_yes / T) / (exp(lp_yes / T) + exp(lp_no / T))`, which equals a softmax of the two label logits divided by `T`, because the vocabulary normalizer cancels.
+- `probabilities["yes"] = exp(lp_yes / T) / (exp(lp_yes / T) + exp(lp_no / T))`, which equals a softmax of the two answer log-probabilities divided by `T`, because the vocabulary normalizer cancels.
 - `label_mass = exp(lp_yes) + exp(lp_no)`, which does not depend on `T`.
 
 Choice and score questions work the same way over their labels. None of these values is a calibrated probability that the decision is correct. Validate any threshold on labeled data from your workload.
@@ -256,7 +256,7 @@ Question fields:
 | --- | --- | --- |
 | `choice` | `id`, `question`, and `options`: 2 to 26 objects with a `name` and an optional `description` | `A` to `Z` in list order |
 | `score` | `id`, `question`, and `levels`: 2 to 10 level descriptions, lowest first | `0` to `9` |
-| `yes_no` | `id`, `question`, and optional `yes` and `no` descriptions | `yes` and `no` |
+| `yes_no` | `id`, `question`, and optional `yes` and `no` descriptions | `yes` and `no`, plus their single-token surface variants |
 
 `question`, descriptions, and levels can also be JSON objects or arrays. Each question becomes one user message: the input, a blank line, the question line, one line per option, level, or described yes or no answer, and a closing instruction to answer with one label only. An option renders as `A: billing` or `A: billing - <description>`, a level as `0: <description>`, and a described yes or no answer as `yes: <description>`.
 

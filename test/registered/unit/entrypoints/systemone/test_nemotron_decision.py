@@ -552,7 +552,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
 
             async def score(option):
                 adapted, _ = handler._convert_to_internal_request(request)
-                return (await handler._score(adapted, None, read_kwargs=option))[2]
+                return (await handler._score(adapted, None, read_kwargs=option))[3]
 
             async def score_all():
                 return await asyncio.gather(*(score(option) for option in options))
