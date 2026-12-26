@@ -1,11 +1,122 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
+from safetensors.torch import load_file, save_file
 
 import sglang.multimodal_gen.runtime.models.encoders.qwen3 as qwen3
 import sglang.srt.layers.activation as srt_activation
+from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.runtime.models.encoders.qwen3 import Qwen3ForCausalLM
+from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
 from sglang.srt.layers.activation import SiluAndMul
+
+
+def _refit_encoder():
+    model = Qwen3ForCausalLM.__new__(Qwen3ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = Qwen3TextConfig()
+    model.quant_config = None
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    model.bind_encoder_tp_group(group)
+    model.block = torch.nn.Module()
+    model.block.qkv_proj = qwen3.QKVParallelLinear(2, 2, 1, bias=False, tp_group=group)
+    model.norm = torch.nn.LayerNorm(2, bias=False)
+    return model
+
+
+def _write_checkpoint(root, weights):
+    directory = root / "text_encoder"
+    directory.mkdir(parents=True)
+    path = directory / "weights.safetensors"
+    save_file(weights, path)
+    return path
+
+
+@pytest.fixture
+def disk_refit(tmp_path):
+    def weights(seed):
+        gen = torch.Generator().manual_seed(seed)
+        return {
+            "model.norm.weight": torch.randn(2, generator=gen),
+            **{
+                f"model.block.{part}_proj.weight": torch.randn(2, 2, generator=gen)
+                for part in "qkv"
+            },
+        }
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    _write_checkpoint(a, weights(1))
+    _write_checkpoint(b, weights(2))
+    model = _refit_encoder()
+    modules = {"text_encoder": model}
+    updater = WeightsUpdater(
+        SimpleNamespace(modules=modules, get_module=modules.get, model_path=str(a))
+    )
+    return model, updater, a, b
+
+
+def _assert_matches_cold(model, checkpoint):
+    cold = _refit_encoder()
+    cold.load_weights(
+        load_file(checkpoint / "text_encoder/weights.safetensors").items()
+    )
+    for name, param in cold.named_parameters():
+        assert torch.equal(model.get_parameter(name), param), name
+
+
+def test_disk_refit_matches_qwen3_cold_load(disk_refit, tmp_path):
+    model, updater, a, b = disk_refit
+    for checkpoint in (a, b, a):
+        success, message = updater.update_weights_from_disk(
+            str(checkpoint), target_modules=["text_encoder"]
+        )
+        assert success, message
+        _assert_matches_cold(model, checkpoint)
+
+    # Existing checkpoints can already use the fused in-memory parameter names.
+    packed = tmp_path / "packed"
+    _write_checkpoint(
+        packed, {name: value + 1 for name, value in model.state_dict().items()}
+    )
+    success, message = updater.update_weights_from_disk(
+        str(packed), target_modules=["text_encoder"]
+    )
+    assert success, message
+    _assert_matches_cold(model, packed)
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing_parameter", "missing_shard", "wrong_shape", "corrupt_file"]
+)
+def test_failed_qwen3_disk_refit_restores_last_checkpoint(
+    disk_refit, tmp_path, failure
+):
+    model, updater, _, b = disk_refit
+    success, message = updater.update_weights_from_disk(
+        str(b), target_modules=["text_encoder"]
+    )
+    assert success, message
+    bad = tmp_path / "bad"
+    weights = {
+        name: torch.zeros_like(t)
+        for name, t in load_file(b / "text_encoder/weights.safetensors").items()
+    }
+    if failure == "missing_parameter":
+        del weights["model.norm.weight"]
+    elif failure == "missing_shard":
+        del weights["model.block.k_proj.weight"]
+    elif failure == "wrong_shape":
+        weights["model.norm.weight"] = torch.zeros(3)
+    path = _write_checkpoint(bad, weights)
+    if failure == "corrupt_file":
+        path.write_bytes(b"invalid safetensors")
+    success, message = updater.update_weights_from_disk(
+        str(bad), target_modules=["text_encoder"]
+    )
+    assert not success
+    assert "text_encoder" in message
+    _assert_matches_cold(model, b)
 
 
 class _CaptureLayer(torch.nn.Module):

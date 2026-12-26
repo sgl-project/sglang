@@ -387,8 +387,6 @@ def _load_weights_into_module(
         if getattr(module, "weight_updates_use_load_weights", False):
             _update_with_module_loader(module, weights_iter, weights_path=weights_path)
             return
-        model_params = dict(module.named_parameters())
-        weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
 
         offload_managers: list = []
         if is_layerwise_offloaded_module(module):
@@ -397,6 +395,13 @@ def _load_weights_into_module(
             ]
 
         fp8_linears = _weight_only_fp8_linears(module)
+        if weights_path is not None and not offload_managers and not fp8_linears:
+            disk_loader = getattr(module, "load_weights_for_disk_refit", None)
+            if disk_loader is not None and disk_loader(weights_iter):
+                return
+
+        model_params = dict(module.named_parameters())
+        weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
         if fp8_linears:
             _apply_generic_fp8_updates(
                 list(weights_iter),
