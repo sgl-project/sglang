@@ -604,6 +604,25 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("openbmb/MiniCPM-o-2_6")
         self.assertEqual(result, "minicpmo")
 
+    def test_get_conv_template_by_model_path_minicpmo_versions(self):
+        """MiniCPM-o 4.6+ uses its checkpoint template; 2.x/4.5 keep minicpmo."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmo", "version": "5.0"}, f)
+            self.assertIsNone(get_conv_template_by_model_path(tmpdir))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmo", "version": "4.6"}, f)
+            self.assertIsNone(get_conv_template_by_model_path(tmpdir))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmo", "version": "4.5"}, f)
+            self.assertEqual(get_conv_template_by_model_path(tmpdir), "minicpmo")
+        # HF-hub paths have no config.json; path names with or without the
+        # hyphen (MiniCPM-o-5.5 / MiniCPM-o5.5) must still be excluded.
+        self.assertIsNone(get_conv_template_by_model_path("openbmb/MiniCPM-o-5.5"))
+        self.assertIsNone(get_conv_template_by_model_path("openbmb/MiniCPM-o5.5"))
+
 
 class TestGenerateEmbeddingConvs(CustomTestCase):
     def test_text_only(self):

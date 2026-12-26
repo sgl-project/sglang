@@ -1164,7 +1164,7 @@ class MiniCPMV4_6(MiniCPMBaseModel):
         prefix: str = "",
     ):
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
-        assert self.version in ((4, 6), (4, 7))
+        assert self.version >= (4, 6)
         self.capture_aux_hidden_states = False
         # ``Qwen3_5ForCausalLM`` returns plain hidden states (body only, no LM
         # head, no LogitsProcessor). Add them here so the downstream sampler

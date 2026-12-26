@@ -16,6 +16,7 @@
 """Inference-only MiniCPM-o model compatible with HuggingFace weights."""
 
 import math
+import types
 from array import array
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Literal, Optional, Tuple, Union
@@ -37,6 +38,7 @@ from transformers.models.whisper.modeling_whisper import (
     WhisperEncoder,
 )
 
+from sglang.srt.configs.minicpmo import is_minicpm_o_hybrid_config
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
@@ -47,8 +49,10 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.idefics2 import Idefics2VisionTransformer
-from sglang.srt.models.minicpmv import MiniCPMBaseModel
+from sglang.srt.models.minicpmv import MiniCPMBaseModel, MiniCPMV4_7
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
+from sglang.srt.models.qwen3 import Qwen3ForCausalLM
+from sglang.srt.models.qwen3_5 import Qwen3_5ForCausalLM
 from sglang.srt.utils import flatten_nested_list, logger
 
 try:
@@ -1316,13 +1320,14 @@ class MultiModalProjector(nn.Module):
         return hidden_states
 
 
-class MiniCPMO(MiniCPMBaseModel):
+class MiniCPMO4_5(MiniCPMBaseModel):
     def __init__(
         self,
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
     ) -> None:
-        super().__init__(config=config, quant_config=quant_config)
+        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
 
         self.llm = self.init_llm(config=config, quant_config=quant_config)
 
@@ -1373,7 +1378,18 @@ class MiniCPMO(MiniCPMBaseModel):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> nn.Module:
-        return Qwen2ForCausalLM(config=config, quant_config=quant_config, prefix=prefix)
+        text_config = config.text_config
+        if self.version >= (4, 5):
+            llm = Qwen3ForCausalLM(
+                config=text_config, quant_config=quant_config, prefix=prefix
+            )
+            llm.get_input_embeddings = types.MethodType(
+                lambda self: self.model.get_input_embeddings(), llm
+            )
+            return llm
+        return Qwen2ForCausalLM(
+            config=text_config, quant_config=quant_config, prefix=prefix
+        )
 
     def init_vision_module(
         self,
@@ -1770,6 +1786,89 @@ class MiniCPMO(MiniCPMBaseModel):
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
+
+
+_MINICPMO5_5_SKIP_WEIGHT_PREFIXES = ("apm.", "audio_projection_layer.", "tts.")
+
+
+class MiniCPMO5_5(MiniCPMV4_7):
+    """MiniCPM-o 5.5 vision-language path.
+
+    Runs the MiniCPM-V 4.6/4.7 vision stack (SigLIP + mid-ViT window merger +
+    MLP merger) and Qwen3.5 hybrid MoE LLM with canvas M-RoPE. The checkpoint
+    uses the 4.7 weight layout (``llm.model.`` / ``vpm.`` / ``vit_merger.`` /
+    ``resampler.``); audio/TTS weights are skipped before the base loader
+    buffers vision weights.
+    """
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        return super().load_weights(
+            (name, weight)
+            for name, weight in weights
+            if not name.startswith(_MINICPMO5_5_SKIP_WEIGHT_PREFIXES)
+        )
+
+
+class MiniCPMO:
+    """MiniCPM-o entry point; dispatches on the checkpoint's text backbone."""
+
+    packed_modules_mapping = {}
+    supported_lora_modules = []
+    embedding_modules = {}
+    embedding_padding_modules = []
+
+    minicpmo: nn.Module
+
+    shared_experts_appended_by_layer = True
+
+    @staticmethod
+    def shared_experts_fusion_disable_reason(hf_config, quant_config):
+        return Qwen3_5ForCausalLM.shared_experts_fusion_disable_reason(
+            getattr(hf_config, "text_config", hf_config), quant_config
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen3_5ForCausalLM.num_fusable_shared_experts(
+            getattr(hf_config, "text_config", hf_config)
+        )
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        instance_class = (
+            MiniCPMO5_5 if is_minicpm_o_hybrid_config(config) else MiniCPMO4_5
+        )
+        try:
+            self.minicpmo = instance_class(
+                config=config, quant_config=quant_config, prefix=prefix
+            )
+        except Exception as e:
+            print(f"Failed to instantiate MiniCPMO: {e}")
+            raise e
+        self.config = config
+
+    def __getattr__(self, name):
+        if name == "minicpmo":
+            return None
+        return getattr(self.minicpmo, name)
+
+    def __setattr__(self, name, value):
+        # eval() returns the inner model, so attributes the loader sets must land on it.
+        if name in ("minicpmo", "config"):
+            super().__setattr__(name, value)
+        else:
+            setattr(self.minicpmo, name, value)
+
+    def __call__(self, *args, **kwargs):
+        return self.minicpmo(*args, **kwargs)
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        return self.minicpmo.load_weights(weights)
 
 
 EntryClass = [MiniCPMO]

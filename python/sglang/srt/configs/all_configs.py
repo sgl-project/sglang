@@ -63,6 +63,7 @@ from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
 from sglang.srt.configs.mamba2 import Mamba2Config
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.minicpm5 import MiniCPM5Config
+from sglang.srt.configs.minicpmo import MiniCPMOConfig
 from sglang.srt.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
 from sglang.srt.configs.minicpmv4_7 import MiniCPMV4_7Config
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
@@ -185,6 +186,7 @@ __all__ = [
     "Lfm2MoeConfig",
     "Lfm2VlConfig",
     "LocateAnythingConfig",
+    "MiniCPMOConfig",
     "MiniCPMV4_6Config",
     "MiniCPMV4_6VisionConfig",
     "MiniCPMV4_7Config",
