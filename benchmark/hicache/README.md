@@ -1,5 +1,10 @@
 ## Run synthetic multi-turn benchmark
 
+If a measured request fails, the benchmark stops the run, cancels outstanding
+requests and exits with a nonzero status. The error identifies the client and
+the one-based turn. Only completed runs append a result to the JSONL log.
+Earlier results are preserved.
+
 ```
 # SGLang server with radix cache disabled
 python -m sglang.launch_server --model-path Qwen/Qwen2.5-14B-Instruct --port 30000 --disable-radix-cache

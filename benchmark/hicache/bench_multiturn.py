@@ -5,6 +5,7 @@ import queue
 import random
 import threading
 import time
+from concurrent.futures import Future, InvalidStateError, wait
 from datetime import datetime
 
 import numpy as np
@@ -12,7 +13,6 @@ import requests
 from tqdm.asyncio import tqdm
 
 from sglang.benchmark.datasets.random import sample_random_requests
-from sglang.benchmark.traffic_requests import RequestFuncOutput
 from sglang.benchmark.utils import get_tokenizer
 from sglang.test.kits.cache_hit_kit import (
     async_request_openai_chat_completions,
@@ -435,66 +435,88 @@ class WorkloadGenerator:
         self.max_parallel = args.max_parallel
         self.output_length = args.output_length
 
+    def _request_label(self, client_id):
+        turn = self.client_records[client_id]["round"] + 1
+        return f"client {client_id}, turn {turn}"
+
+    def _finish(self, error=None):
+        # The first failure wakes both the paced sender and the blocked reader.
+        try:
+            self._finished.set_result(error)
+        except InvalidStateError:
+            return
+        if error is not None:
+            self.response_queue.put(None)
+
     async def handle_request(self, item):
+        if self._finished.done():
+            return
         client_id, payload = item
         try:
             response = await self.request_func(payload, self.url, self.pbar)
-            if self.pbar.n == self.pbar.total:
-                self.finished_time = time.perf_counter()
-            self.response_queue.put((client_id, response))
-        except Exception as e:
-            print(f"Request failed for client {client_id}: {e}")
-            failed_response = RequestFuncOutput()
-            failed_response.success = False
-            failed_response.error = str(e)
-            self.response_queue.put((client_id, failed_response))
+            if not response.success:
+                raise RuntimeError(response.error)
+        except (Exception, asyncio.CancelledError) as exc:
+            label = self._request_label(client_id)
+            reason = str(exc) or type(exc).__name__
+            raise RuntimeError(f"Request failed for {label}: {reason}") from exc
 
-    def request_sender(self):
-        async def request_loop():
-            while True:
-                if self.sent_requests - self.completed_requests < self.max_parallel:
-                    new_request = self.ready_queue.pop()
-                    if new_request:
-                        asyncio.create_task(self.handle_request(new_request))
+        self.finished_time = time.perf_counter()
+        self.response_queue.put((client_id, response))
+
+    async def request_sender(self):
+        done = asyncio.wrap_future(self._finished)
+        pending = set()
+
+        def request_done(task):
+            pending.discard(task)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                self._finish(error)
+
+        try:
+            while not self._finished.done():
+                if self.sent_requests - self.completed_requests >= self.max_parallel:
+                    delay = 0.05
+                else:
+                    request = self.ready_queue.pop()
+                    if request and not self._finished.done():
+                        task = asyncio.create_task(self.handle_request(request))
+                        pending.add(task)
+                        task.add_done_callback(request_done)
                         self.sent_requests += 1
-                else:
-                    await asyncio.sleep(0.05)
-                    continue
 
-                if self.pbar.n == self.pbar.total:
-                    break
+                    if self.distribution == "poisson":
+                        delay = random.expovariate(self.request_rate)
+                    elif self.distribution == "uniform":
+                        interval = (
+                            1.0 / self.request_rate if self.request_rate > 0 else 1.0
+                        )
+                        delay = random.uniform(0, 2 * interval)
+                    else:
+                        raise ValueError("Invalid distribution type")
+                await asyncio.wait({done}, timeout=delay)
+        except Exception as exc:
+            self._finish(exc)
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
-                # Calculate Poisson-distributed wait time
-                if self.distribution == "poisson":
-                    sleep_time = random.expovariate(self.request_rate)
-                elif self.distribution == "uniform":
-                    avg_interval = (
-                        1.0 / self.request_rate if self.request_rate > 0 else 1.0
-                    )
-                    sleep_time = random.uniform(0, 2 * avg_interval)
-                else:
-                    raise ValueError("Invalid distribution type")
-                await asyncio.sleep(sleep_time)  # Wait before sending the next request
-
-        # Create and run the event loop for asynchronous requests
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(request_loop())
-        loop.close()
+    def _responses(self):
+        while self.completed_requests < self.total_requests:
+            item = self.response_queue.get()
+            if item is None or self._finished.done():
+                return
+            yield item
+            self.completed_requests += 1
 
     def response_handler(self):
         next_round_reqs = []
         current_barrier_round = 0
         barrier_round_completed = 0
-        while True:
+        for client_id, response in self._responses():
+            label = self._request_label(client_id)
             try:
-                client_id, response = self.response_queue.get(
-                    timeout=10
-                )  # Block until response is available
-                if not response.success:
-                    print(f"Request failed for client {client_id}: {response.error}")
-                    self.completed_requests += 1
-                    continue
                 # Extend history with response
                 if self.api_format == "openai":
                     if response.generated_text:
@@ -531,7 +553,6 @@ class WorkloadGenerator:
                     self.performance_metrics[f"round_{current_round}"][
                         "generated_len"
                     ].append(response.generated_len)
-                self.completed_requests += 1
 
                 client_total = self.client_records[client_id]["total_rounds"]
                 if self.client_records[client_id]["round"] < client_total:
@@ -566,7 +587,7 @@ class WorkloadGenerator:
                         )
                     if self.enable_round_barrier:
                         next_round_reqs.append(new_req)
-                    else:
+                    elif not self._finished.done():
                         self.ready_queue.append(new_req)
 
                 # Barrier logic: release next round when all clients for
@@ -577,25 +598,31 @@ class WorkloadGenerator:
                 ):
                     barrier_round_completed += 1
                     expected = self.clients_per_round[current_barrier_round]
-                    if barrier_round_completed == expected:
+                    if (
+                        barrier_round_completed == expected
+                        and not self._finished.done()
+                    ):
                         print(
                             f"\n  Barrier: round {current_barrier_round} complete "
                             f"({expected} clients), releasing {len(next_round_reqs)} "
                             f"requests for round {current_barrier_round + 1}"
                         )
-                        self._send_heartbeat(input_len=100, output_len=100)
-                        time.sleep(10)
+                        self._pause_between_rounds()
+                        if self._finished.done():
+                            return
                         for req in next_round_reqs:
                             self.ready_queue.append(req)
                         next_round_reqs = []
                         current_barrier_round += 1
                         barrier_round_completed = 0
-            except queue.Empty:
-                if self.pbar.n == self.pbar.total:
-                    break
-            except ValueError as e:
-                print(f"Error processing response for client {client_id}: {e}")
-                continue
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Error processing response for {label}: {exc}"
+                ) from exc
+
+    def _pause_between_rounds(self):
+        self._send_heartbeat(input_len=100, output_len=100)
+        wait([self._finished], timeout=10)
 
     def _send_heartbeat(self, input_len=100, output_len=20):
         """Send a small heartbeat request to the server."""
@@ -606,18 +633,44 @@ class WorkloadGenerator:
         except Exception as e:
             print(f"Heartbeat request failed: {e}")
 
-    def run(self):
-        request_thread = threading.Thread(target=self.request_sender, daemon=True)
-        response_thread = threading.Thread(target=self.response_handler, daemon=True)
+    def _run_workers(self):
+        self._finished = Future()
 
+        def worker(target):
+            try:
+                target()
+                if not self._finished.done():
+                    if self.completed_requests != self.total_requests:
+                        raise RuntimeError("Worker exited before completing the run")
+                    self._finish()
+            except BaseException as exc:
+                self._finish(exc)
+
+        def send():
+            asyncio.run(self.request_sender())
+
+        sender = threading.Thread(target=worker, args=(send,), daemon=True)
+        receiver = threading.Thread(
+            target=worker, args=(self.response_handler,), daemon=True
+        )
         self.start_time = time.perf_counter()
-        request_thread.start()
-        response_thread.start()
+        try:
+            sender.start()
+            receiver.start()
+            error = self._finished.result()
+        except BaseException as exc:
+            self._finish(exc)
+            raise
+        finally:
+            for thread in (sender, receiver):
+                if thread.is_alive():
+                    thread.join()
+            self.pbar.close()
+        if error is not None:
+            raise error
 
-        request_thread.join()
-        response_thread.join()
-        self.pbar.close()
-
+    def run(self):
+        self._run_workers()
         duration = self.finished_time - self.start_time
         sorted_ttft = sorted(self.performance_metrics["ttft"])
         sorted_latency = sorted(self.performance_metrics["latency"])
@@ -687,7 +740,7 @@ class WorkloadGenerator:
                     self.performance_metrics["generated_len"]
                 )
                 / duration,
-                "throughput": self.pbar.total / duration,
+                "throughput": self.completed_requests / duration,
                 "cache_hit_rate": (
                     0
                     if sum(self.performance_metrics["prompt_len"]) == 0
