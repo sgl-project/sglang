@@ -102,11 +102,15 @@ def prepare_hicache_staging(
     def prepare(pool, packed_drafts=(), *, sidecar=False):
         router = pool.layer_router
         if router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
-            prepare(router.view(IdSpaceKind.FULL))
-            prepare(
-                router.view(IdSpaceKind.SLIDING_WINDOW),
-                tuple(p.swa_kv_pool for p in packed_drafts),
+            from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+                split_swa_draft_pools,
             )
+
+            full, window, window_sidecar = split_swa_draft_pools(packed_drafts)
+            prepare(router.view(IdSpaceKind.FULL), full)
+            prepare(router.view(IdSpaceKind.SLIDING_WINDOW), window)
+            if window_sidecar:
+                prepare(window_sidecar[0], window_sidecar[1:], sidecar=True)
         elif router.wrapped_view() is not None:
             prepare(router.wrapped_view(), packed_drafts, sidecar=sidecar)
         elif isinstance(pool, (MHAKVView, MLAKVView)):

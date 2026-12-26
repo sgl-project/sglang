@@ -232,6 +232,42 @@ def _mha_page_first_environment(**memory_overrides):
 
 
 class TestMHAPageFirstStaging(CustomTestCase):
+    def test_hybrid_staging_follows_draft_pool_ownership(self):
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        def hybrid(full, sliding):
+            return SWAKVPool(
+                size=128,
+                size_swa=128,
+                page_size=PAGE_SIZE,
+                dtype=torch.bfloat16,
+                head_num=4,
+                head_dim=16,
+                full_attention_layer_ids=full,
+                swa_attention_layer_ids=sliding,
+                device="cpu",
+                enable_alt_stream=False,
+            )
+
+        with _mha_page_first_environment():
+            target = hybrid([2], [0, 1])
+            dense = _device_pool(False, layer_num=1)
+            window = hybrid([], [0])
+            anchor, packed = hybrid([], [0]), hybrid([], [0])
+            for sidecar in (anchor, packed):
+                sidecar.swa_uses_full_indices = True
+            kv_cache_builder.prepare_hicache_staging(
+                tp_worker=_worker(target, (dense, window, anchor, packed))
+            )
+            for pool, layers in (
+                (target.full_kv_pool, 2),
+                (target.swa_kv_pool, 3),
+                (anchor.swa_kv_pool, 2),
+            ):
+                k, v = pool.hicache_write_back_staging
+                self.assertEqual((k.shape[1], v.shape[1]), (layers, layers))
+            self.assertIsNone(packed.swa_kv_pool.hicache_write_back_staging)
+
     def test_staging_bytes_are_capped_for_small_pages(self):
         """Page size 1 stages up to 4096 tokens per round, but a wide model
         (32 layers x 32 KV heads x 128, BF16: 512 KiB per token) must not

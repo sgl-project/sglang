@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv import HostPoolOptions
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     DeepSeekV4StateHostPool,
@@ -330,13 +331,14 @@ def build_hybrid_swa_group(
     host_swa_evict_fn: Optional[Callable[[int], Any]] = None,
     device_swa_evict_fn: Optional[Callable[[int], Any]] = None,
     swa_attn_allocator: Any = None,
-    mtp_full_device_pools: tuple[Any, ...] = (),
-    mtp_swa_device_pools: tuple[Any, ...] = (),
-    mtp_swa_full_device_pools: tuple[Any, ...] = (),
+    mtp_draft_device_pools: tuple[Any, ...] = (),
     transfer_layer_id_max: Optional[int] = None,
 ) -> HostPoolGroup:
     """Anchor (full) + SWA host pool group for a hybrid-SWA device pool that
     is not unified (a unified pool's stack is `build_unified_host_stack`)."""
+    mtp_full_device_pools, mtp_swa_device_pools, mtp_swa_full_device_pools = (
+        split_swa_draft_pools(mtp_draft_device_pools)
+    )
     if transfer_layer_id_max is None:
         transfer_layer_id_max = (
             max(full_layer_mapping.keys() | swa_layer_mapping.keys()) + 1
@@ -460,23 +462,19 @@ def _draft_swa_entry(
     )
 
 
-def _mtp_full_device_pools(params: CacheInitParams) -> tuple[Any, ...]:
-    # Each draft depth may use full or sliding-window attention.
-    return tuple(
-        pool.full_kv_pool
-        for pool in params.mtp_draft_device_pools
-        if pool.full_kv_pool.layer_num
-    )
+def split_swa_draft_pools(
+    drafts: tuple[Any, ...],
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
+    """Return draft pools in (full, window, sidecar) order.
 
-
-def _mtp_swa_device_pools(
-    params: CacheInitParams, *, full_indices: bool
-) -> tuple[Any, ...]:
-    return tuple(
-        pool.swa_kv_pool
-        for pool in params.mtp_draft_device_pools
-        if pool.swa_kv_pool.layer_num and pool.swa_uses_full_indices == full_indices
+    Full and window drafts pack with the corresponding target pools. Window
+    drafts that use full-token indices share a separate sidecar pool.
+    """
+    full, _ = _packed_drafts(drafts, IdSpaceKind.FULL, owner=IdSpaceKind.FULL)
+    window, sidecar = _packed_drafts(
+        drafts, IdSpaceKind.SLIDING_WINDOW, owner=IdSpaceKind.FULL
     )
+    return full, window, sidecar
 
 
 def _mtp_swa_sidecar_specs(group: HostPoolGroup) -> list[SidecarPoolSpec]:
@@ -524,9 +522,7 @@ def build_hybrid_swa_stack(
         device_swa_evict_fn=device_swa_evict_fn,
         # For SWA hybrid, device allocation goes through the inner allocator.
         swa_attn_allocator=params.token_to_kv_pool_allocator.swa_attn_allocator,
-        mtp_full_device_pools=_mtp_full_device_pools(params),
-        mtp_swa_device_pools=_mtp_swa_device_pools(params, full_indices=False),
-        mtp_swa_full_device_pools=_mtp_swa_device_pools(params, full_indices=True),
+        mtp_draft_device_pools=params.mtp_draft_device_pools,
     )
     cache_controller = _build_cache_controller(
         params=params,
@@ -1635,9 +1631,7 @@ def build_hybrid_mamba_swa_stack(
         host_swa_evict_fn=host_swa_evict_fn,
         device_swa_evict_fn=device_swa_evict_fn,
         swa_attn_allocator=swa_attn_allocator,
-        mtp_full_device_pools=_mtp_full_device_pools(params),
-        mtp_swa_device_pools=_mtp_swa_device_pools(params, full_indices=False),
-        mtp_swa_full_device_pools=_mtp_swa_device_pools(params, full_indices=True),
+        mtp_draft_device_pools=params.mtp_draft_device_pools,
         transfer_layer_id_max=transfer_layer_id_max,
     )
     host_pool_group.add_entry(
@@ -1667,13 +1661,13 @@ def build_hybrid_mamba_swa_stack(
 
 
 def _packed_drafts(
-    params: CacheInitParams, sub_pool: str, *, owner: str
+    drafts: tuple[Any, ...], sub_pool: str, *, owner: str
 ) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
     """Each packed MTP draft pool's view of a token sub-pool: those packed
     into the sub-pool's host pool, then the window views that address the
     owner's token ids and so travel as a sidecar of their own."""
     packed, by_owner_ids = [], []
-    for pool in params.mtp_draft_device_pools:
+    for pool in drafts:
         if not pool.layer_router.routes_to(sub_pool):
             continue
         view = pool.layer_router.view(sub_pool)
@@ -1739,7 +1733,7 @@ def build_unified_host_stack(
     for s in sub_pools:
         if not s.holds_state:
             token_drafts[s.name], by_owner_ids = _packed_drafts(
-                params, s.name, owner=owner
+                params.mtp_draft_device_pools, s.name, owner=owner
             )
             owner_id_drafts += by_owner_ids
     envelope = storage.page_envelope_pair()
