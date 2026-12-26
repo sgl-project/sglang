@@ -544,6 +544,12 @@ class RustServer:
                 "endpoint": address.to_url(),
                 "peer_token": secrets.token_urlsafe(32),
             }
+            ssl_port = get_serving().ssl_port
+            if ssl_port is not None:
+                # The listener's --ssl-port twin, at the same offset.
+                config["tls_endpoint"] = NetworkAddress(
+                    host, ssl_port + cls._port_offset()
+                ).to_url("https")
             if bind_host == "0.0.0.0" and address.is_ipv6:
                 config["address_error"] = (
                     f"DP rank {config['dp_rank']} listens on IPv4 at {bind_host} "

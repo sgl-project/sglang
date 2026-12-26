@@ -35,14 +35,18 @@ pub mod test_support {
     pub use crate::api_server::http::pre_generate::test_support::*;
     pub use crate::utils::runtime::test_support::*;
 }
+pub use api_server::http::connections::{AcceptedOn, ListenerKind};
 pub use api_server::http::multimodal_processing::{
     MultimodalProcessing, ProcessedMultimodal, ProcessingError,
+};
+pub use api_server::http::tls::{
+    ClientIdentityExtractor, UriSanIdentities, client_config as tls_client_config,
 };
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
     AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
-    MmResample, MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs,
-    ServerArgs,
+    MmResample, MmSpec, MmVideoSpec, ModelConfig, PlaintextListenerRoutes, RequestLogConfig,
+    RustServerServerArgs, ServerArgs, TlsClientAuth, TlsConfig,
 };
 pub use message::finish_reason::AbortReason;
 pub use message::multimodal::{MediaHints, MmItem};
@@ -73,7 +77,9 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::message::config::RuntimeConfig;
-use crate::utils::startup::{advertise_listener_ports, grpc_listen_addr, listen_addr, value_error};
+use crate::utils::startup::{
+    advertise_listener_ports, grpc_listen_addr, listen_addr, tls_listen_addr, value_error,
+};
 use crate::utils::{logging, runtime, shm::ShmSegment};
 
 /// Data past which `push_decode_result_batch` builds its frame without the GIL.
@@ -323,6 +329,7 @@ impl Server {
             Vec::new(),
             std::collections::HashMap::new(),
             false,
+            None,
         )
     }
 
@@ -541,7 +548,9 @@ impl Server {
     /// writes to Python's `AUTH_LEVELS` at install does on the Python server.
     /// `keep_received_body` has native `/generate` keep the bodies the MM
     /// processor asks for (see [`MmProcessor::keeps_received_body`]); off, it
-    /// costs nothing.
+    /// costs nothing. `client_identity_extractor` reads the identities of the
+    /// `--ssl-port` listener's clients (see [`ClientIdentityExtractor`]);
+    /// `None` reads their URI SANs ([`UriSanIdentities`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
         mut server_args: ServerArgs,
@@ -558,6 +567,7 @@ impl Server {
         server_info_state_keys: Vec<String>,
         auth_levels: std::collections::HashMap<String, AuthLevel>,
         keep_received_body: bool,
+        client_identity_extractor: Option<Arc<dyn ClientIdentityExtractor>>,
     ) -> PyResult<Self> {
         server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
@@ -571,11 +581,14 @@ impl Server {
             .map_err(|e| value_error("bad listen address", e))?;
         let grpc_addr = grpc_listen_addr(&server_args, port_offset)
             .map_err(|e| value_error("bad gRPC listen address", e))?;
+        let tls_addr = tls_listen_addr(&server_args, port_offset)
+            .map_err(|e| value_error("bad TLS listen address", e))?;
         let server_args = advertise_listener_ports(server_args, http_addr, grpc_addr);
 
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr,
+                tls_addr,
                 grpc_addr,
                 http_api_worker_num: server_args.http_api_worker_num(),
                 to_scheduler_cap,
@@ -595,6 +608,7 @@ impl Server {
             abort_hook,
             server_info_state_keys,
             keep_received_body,
+            client_identity_extractor,
         };
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
@@ -652,6 +666,9 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ModelConfig>()?;
     m.add_class::<MetricsConfig>()?;
     m.add_class::<Http2Config>()?;
+    m.add_class::<TlsConfig>()?;
+    m.add_class::<TlsClientAuth>()?;
+    m.add_class::<PlaintextListenerRoutes>()?;
     m.add_class::<RequestLogConfig>()?;
     m.add_class::<ServerArgs>()?;
     m.add_class::<MmFamily>()?;

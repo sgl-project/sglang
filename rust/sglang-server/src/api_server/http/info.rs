@@ -1291,10 +1291,18 @@ mod tests {
             "launch_command": "launch --tp-size 4",
             "instance_id": "stale-launch-instance-id",
         });
-        // Gathered in no particular order; published by rank.
+        // Gathered in no particular order; published by rank, with the TLS
+        // twin of a listener that has one.
         let listeners = ["http://10.0.0.1:30000", "http://[fd00::2]:30000"];
+        let rank1_tls = "https://[fd00::2]:31000";
         let rust_server_endpoints = match dp_rank {
-            Some(_) => vec![endpoint(1, listeners[1]), endpoint(0, listeners[0])],
+            Some(_) => vec![
+                RustServerEndpoint {
+                    tls_endpoint: Some(rank1_tls.to_owned()),
+                    ..endpoint(1, listeners[1])
+                },
+                endpoint(0, listeners[0]),
+            ],
             None => Vec::new(),
         };
         // An embedding package registers its own scheduler fields by name.
@@ -1512,7 +1520,7 @@ mod tests {
         let expected_dp_listeners = (dp_rank == Some(0)).then(|| {
             serde_json::json!([
                 {"dp_rank": 0, "url": listeners[0]},
-                {"dp_rank": 1, "url": listeners[1]},
+                {"dp_rank": 1, "url": listeners[1], "tls_url": rank1_tls},
             ])
         });
         assert_eq!(body.get("dp_listeners"), expected_dp_listeners.as_ref());
@@ -1523,6 +1531,7 @@ mod tests {
         RustServerEndpoint {
             dp_rank,
             endpoint: endpoint.to_owned(),
+            tls_endpoint: None,
             peer_token: Some(peer_token(dp_rank)),
         }
     }
