@@ -35,23 +35,30 @@ class TestGigaChat4Detector(CustomTestCase):
             patch.object(envs.SGLANG_FORWARD_UNKNOWN_TOOLS, "get", return_value=False)
         )
 
-    def _assert_parses(self, text, expected_text, expected_calls, extra_chunks=()):
+    def _assert_parses(
+        self,
+        text,
+        expected_text,
+        expected_calls,
+        extra_chunks=(),
+        parser_name="gigachat4",
+    ):
         def normalized(calls):
             return [
                 (call.tool_index, call.name, json.loads(call.parameters))
                 for call in calls
             ]
 
-        parser = FunctionCallParser(self.tools, "gigachat4")
+        parser = FunctionCallParser(self.tools, parser_name)
         normal, calls = parser.parse_non_stream(text)
         self.assertEqual((normal, normalized(calls)), (expected_text, expected_calls))
 
         chunkings = [[text[:i], text[i:]] for i in range(len(text) + 1)]
         chunkings.extend([[text], list(text), *extra_chunks])
         for chunks in chunkings:
-            with self.subTest(chunks=chunks):
+            with self.subTest(parser=parser_name, chunks=chunks):
                 self.assertEqual("".join(chunks), text)
-                parser = FunctionCallParser(self.tools, "gigachat4")
+                parser = FunctionCallParser(self.tools, parser_name)
                 normal, calls = "", []
                 for chunk in chunks:
                     delta, emitted = parser.parse_stream_chunk(chunk)
@@ -101,6 +108,53 @@ class TestGigaChat4Detector(CustomTestCase):
         self._assert_parses(
             PROSE + OPEN + invoke("unknown_tool", "value") + CLOSE, PROSE, []
         )
+
+    def test_closing_tag_inside_parameter_value(self):
+        """Closing GCML tags inside an open parameter must stay part of the value."""
+        for tag in ("</｜GCML｜invoke>", CLOSE):
+            value = f"ends with {tag} here"
+            call = (
+                '<｜GCML｜invoke name="lookup_alpha">'
+                '<｜GCML｜parameter name="path" string="true">notes.txt</｜GCML｜parameter>'
+                f'<｜GCML｜parameter name="text" string="true">{value}</｜GCML｜parameter>'
+                "</｜GCML｜invoke>"
+            )
+            block = OPEN + call + invoke("lookup_beta", "beta") + CLOSE
+            expected = [
+                (0, "lookup_alpha", {"path": "notes.txt", "text": value}),
+                (1, "lookup_beta", {"key": "beta"}),
+            ]
+            self._assert_parses(PROSE + block, PROSE, expected, parser_name="gigachat4")
+            self._assert_parses(block, "", expected, parser_name="gigachat35")
+
+    def test_closing_tag_inside_non_string_and_unclosed_parameter(self):
+        """Non-string JSON values and unclosed parameters must ignore embedded closing tags."""
+        json_val = '["</｜GCML｜invoke>", "</｜GCML｜tool_calls>"]'
+        call = (
+            '<｜GCML｜invoke name="lookup_alpha">'
+            f'<｜GCML｜parameter name="tags" string="false">{json_val}</｜GCML｜parameter>'
+            "</｜GCML｜invoke>"
+        )
+        expected = [
+            (
+                0,
+                "lookup_alpha",
+                {"tags": ["</｜GCML｜invoke>", "</｜GCML｜tool_calls>"]},
+            )
+        ]
+        self._assert_parses(
+            PROSE + OPEN + call + CLOSE, PROSE, expected, parser_name="gigachat4"
+        )
+        self._assert_parses(OPEN + call + CLOSE, "", expected, parser_name="gigachat35")
+
+        truncated = (
+            PROSE
+            + OPEN
+            + '<｜GCML｜invoke name="lookup_alpha">'
+            + '<｜GCML｜parameter name="path" string="true">notes.txt</｜GCML｜parameter>'
+            + '<｜GCML｜parameter name="text" string="true">cut </｜GCML｜invoke>'
+        )
+        self._assert_parses(truncated, truncated, [], parser_name="gigachat4")
 
 
 if __name__ == "__main__":
