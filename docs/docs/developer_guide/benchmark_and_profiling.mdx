@@ -274,6 +274,12 @@ curl -X POST http://127.0.0.1:30000/start_profile \
   }'
 ```
 
+`server_traffic --profile` and `server_batch --profile` send the same field when given `--profile-detailed-annotations`:
+
+```bash Command
+python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --profile-steps 10 --profile-detailed-annotations
+```
+
 The annotations only appear when profiling is active with `detailed_annotations` enabled, so they add no overhead on the normal serving path. The behavior is identical in eager and CUDA graph modes. When viewing the trace (see [View traces](#view-traces)), the augmented `step[...]` markers appear on the GPU stream alongside the kernels for each step.
 
 #### Using `/stop_profile` endpoint
