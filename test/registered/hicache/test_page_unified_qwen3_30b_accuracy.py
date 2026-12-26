@@ -24,7 +24,11 @@ from pathlib import Path
 
 import requests
 
-from sglang.srt.mem_cache.hicache_key_scheme import derive_namespace, namespace_digest
+from sglang.srt.mem_cache.hicache_key_scheme import (
+    checkpoint_model_name,
+    derive_namespace,
+    namespace_digest,
+)
 from sglang.srt.mem_cache.utils import get_hash_str, storage_namespace_seed
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.gsm8k_utils import (
@@ -229,10 +233,11 @@ class TestPageUnifiedQwen330BAccuracy(CustomTestCase):
         return results, accuracy
 
     def _canonical_files(self, cases, namespace):
+        model_name = checkpoint_model_name(self.model_path, self.model_path)
         digest = namespace_digest(
             derive_namespace(
                 # As storage_model_name() builds it; this pool adds no format tag.
-                model_id=f"{self.model_path}-dtype_bfloat16",
+                model_id=f"{model_name}-dtype_bfloat16",
                 dtype="bfloat16",
                 page_size=self.page_size,
                 rank_replicated=False,

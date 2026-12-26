@@ -1,4 +1,4 @@
-"""Page format and resolved logical KV dtype namespace storage keys.
+"""Checkpoint identity, page format and logical KV dtype namespace storage keys.
 
 The unified pool's host mirror stores whole page envelopes, whose bytes are
 token-major entries. A page persisted under another format has the same size,
@@ -14,9 +14,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,6 +30,13 @@ from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConf
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.runtime_context import (
+    create_context,
+    get_model,
+    get_serving,
+    use_context,
+)
+from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -47,6 +56,40 @@ def _config(model_name):
 
 
 class TestStorageModelName(CustomTestCase):
+    def test_file_pages_follow_checkpoint_across_restarts(self):
+        """A stable serving alias must only recover pages from the same checkpoint."""
+        args = ServerArgs(model_path="dummy", device="cpu")
+        with (
+            tempfile.TemporaryDirectory() as root,
+            use_context(create_context(args, role="tokenizer")),
+            get_model().override(model_path=root),
+        ):
+
+            def reopen():
+                name = storage_model_name("alias", HostKVCache, torch.bfloat16)
+                return HiCacheFile(_config(name), file_path=str(Path(root) / "pages"))
+
+            shard = Path(root) / "model.safetensors"
+            shard.write_bytes(b"old")
+            payload = torch.arange(64, dtype=torch.uint8)
+            self.assertTrue(reopen().set("page-0", payload))
+            torch.testing.assert_close(
+                reopen().get("page-0", torch.empty_like(payload)), payload
+            )
+
+            # Same path and size, with a distinct mtime even on coarse filesystems.
+            mtime = shard.stat().st_mtime + 10
+            shard.write_bytes(b"new")
+            os.utime(shard, (mtime, mtime))
+            self.assertFalse(reopen().exists("page-0"))
+
+            with get_serving().override(weight_version="v1"):
+                self.assertTrue(reopen().set("page-0", payload))
+                os.utime(shard, (mtime + 10, mtime + 10))
+                self.assertTrue(reopen().exists("page-0"))
+            with get_serving().override(weight_version="v2"):
+                self.assertFalse(reopen().exists("page-0"))
+
     def test_logical_anchor_pool_uses_the_server_dtype(self):
         """A logical anchor has no physical dtype but still needs isolated keys."""
         pool = LogicalHostPool(size=4, page_size=2)
