@@ -50,11 +50,12 @@ def _score_kernel(
     NQR: tl.constexpr,
     D: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_l = tl.program_id(2)
-    # int64: element offsets pass 2^31 for long sequences with many heads per call.
-    O += pid_l.to(tl.int64) * stride_ol
+    # int64: element offsets pass 2^31 for long sequences with many heads per call,
+    # in Q and K by head and by row, and in O by head and by query block.
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    pid_l = tl.program_id(2).to(tl.int64)
+    O += pid_l * stride_ol
 
     offs_m = pid_m * BLK_M + tl.arange(0, BLK_M)
     offs_n = pid_n * BLK_N + tl.arange(0, BLK_N)

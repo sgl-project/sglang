@@ -15,6 +15,7 @@ none of which an accuracy-only comparison at real sparsity would pin down.
 
 from __future__ import annotations
 
+import math
 import unittest
 from unittest.mock import Mock, patch
 
@@ -655,6 +656,35 @@ class TestRouterPastInt32(unittest.TestCase):
         q, k = q[:, :, tail].contiguous(), k[:, :, tail].contiguous()
         ref = router.route(q, k, **kwargs).index.sort(dim=-1).values
         self.assertTrue(torch.equal(index, ref))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestFusedScoresLargeOffsets(unittest.TestCase):
+    def test_query_rows_past_int32(self):
+        """(M - 1) * stride_qm passes INT32_MAX for one long head: the last query
+        block is read, and its scores written, at int64 offsets."""
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.kernels import (
+            BLK_M,
+            fused_scores,
+        )
+
+        d, n, n_k = 128, 128, 16
+        m = (1 << 24) + BLK_M
+        free, _ = torch.cuda.mem_get_info()
+        if free < 8e9:
+            self.skipTest(f"needs 8 GB of free GPU memory, {free / 1e9:.1f} GB free")
+        torch.manual_seed(0)
+        qp = torch.randn(1, m, d, device="cuda", dtype=torch.bfloat16).mul_(0.1)
+        kp = torch.randn(1, n, d, device="cuda", dtype=torch.bfloat16)
+        out = torch.empty(1, m, n // n_k, device="cuda", dtype=torch.float32)
+
+        fused_scores(qp, kp, out, n_k=n_k, n_valid=n, n_q=1, m_valid=m)
+
+        logits = qp[0, -BLK_M:].float() @ kp[0].float().T
+        expected = torch.logsumexp(
+            logits.view(BLK_M, n // n_k, n_k) * math.log(2.0), dim=-1
+        )
+        torch.testing.assert_close(out[0, -BLK_M:], expected, atol=2e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":
