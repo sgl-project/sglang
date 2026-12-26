@@ -10,7 +10,7 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -53,23 +53,15 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_COMMON_ENVS = {
     "HCCL_OP_EXPANSION_MODE": "AIV",
     # skip gpu branch
     "SGLANG_OPT_FP8_WO_A_GEMM": "0",
-    "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
-    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "False",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
     "SGLANG_OPT_USE_FUSED_HASH_TOPK": "False",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     # mtp
-    "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    "USE_NPU_MOE_GATING_TOP_K": "1",
     "SGLANG_RAGGED_VERIFY_MODE": "static",
     "SGLANG_DSPARK_ENABLE_MULTI_STREAM": "0",
-    "SGLANG_DSPARK_QUANT_AUDIT": "1",
-    "SGLANG_DSPARK_QUANT_AUDIT_STRICT": "0",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1800",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1800",
@@ -107,7 +99,6 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_DECODE_ENVS = {
     "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ": "1",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
     "SGLANG_NPU_USE_MULTI_STREAM": "1",
-    "SGLANG_NPU_SPLIT_SHARED_EXPERT_OVERLAP": "1",
     "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
 }
 
@@ -347,7 +338,7 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPGPQAHigh(
         # the per-prompt question suffixes overflow the 140k-token device pool
         # and the 1.5x host pool, so prefixes evicted from L2 are re-read from
         # the L3 Mooncake store on the later prompts of each group.
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),

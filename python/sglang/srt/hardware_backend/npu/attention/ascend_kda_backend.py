@@ -1,4 +1,3 @@
-import math
 from typing import Optional
 
 import torch
@@ -16,8 +15,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
-_LOG2_E = math.log2(math.e)
 
 
 class _AscendKDAExtendKernel:
@@ -52,16 +49,12 @@ class _AscendKDAExtendKernel:
         num_sequences = query_start_loc.shape[0] - 1
         source_indices = cache_indices[:num_sequences].to(torch.long)
         valid_state_mask = source_indices >= 0
-        # Forward metadata may use -1 for a padded request.  index_select would
-        # otherwise read the last cache slot and index_copy_ would overwrite it.
+        # Forward metadata may use -1 for a padded request.
         # Slot 0 is a gather placeholder for that padded row; its computed result
         # is irrelevant because padded rows are filtered before state writeback.
         gather_indices = source_indices.clamp_min(0)
-        initial_state = (
-            ssm_states.index_select(0, gather_indices)
-            .to(dtype=torch.float32)
-            .contiguous()
-        )
+        # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
+        initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
         scale = k.shape[-1] ** -0.5
         query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
 
@@ -223,7 +216,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 lower_bound=layer.lower_bound,
             )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch,
             conv_states,
             ssm_states,
@@ -330,7 +323,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if g.ndim == 3:
             g = g.unflatten(-1, (-1, layer.head_k_dim))
         preactivated_g = fused_kda_gate(
-            g.flatten(-2),
+            g.flatten(-2).contiguous(),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,
@@ -422,7 +415,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if dense_a.ndim == 3:
             dense_a = dense_a.unflatten(-1, (-1, layer.head_k_dim))
         preactivated_a = fused_kda_gate(
-            dense_a.flatten(-2),
+            dense_a.flatten(-2).contiguous(),
             layer.A_log,
             layer.head_k_dim,
             gate_bias=layer.dt_bias,

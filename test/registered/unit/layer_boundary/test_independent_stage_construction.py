@@ -42,6 +42,14 @@ def next_layer():
 
 
 class TestIndependentStageConstruction(CustomTestCase):
+    def test_attention_facts_preserve_cp_gather_ownership(self):
+        from sglang.srt.layers.layer_boundary import SumGroup
+
+        baseline = facts_of(declare_attn(tp_group=SumGroup.TP))
+        owned = facts_of(declare_attn(tp_group=SumGroup.TP, gathers_attn_cp_input=True))
+        self.assertFalse(baseline.gathers_attn_cp_input)
+        self.assertEqual(owned, replace(baseline, gathers_attn_cp_input=True))
+
     def test_line_connections_carry_the_stack_decisions(self):
         # Dense FFNs on this rank's rows (attention DP, dense TP 1): one before
         # a trailing attention that always leaves its sum, one ending the line.
@@ -152,9 +160,8 @@ class TestIndependentStageConstruction(CustomTestCase):
         )
 
     def test_a_stack_ending_on_a_partial_attention_binds_no_sliced_rows(self):
-        # On these batches that attention keeps the residual on this rank's
-        # attention-TP slice, and no stage after it on this rank brings it
-        # back: such a batch fails at the first stage instead.
+        # No stage after a terminal always-partial attention gathers its sliced residual,
+        # so an attention-ended stack rejects these variants at the first stage.
         cases = {
             BatchVariant.INPUT_SCATTERED: (
                 fixture.parallel_of(
@@ -413,11 +420,8 @@ class TestPipelineCuts(CustomTestCase):
                     for kinds in itertools.product(CUT_STAGES, repeat=count):
                         uncut, rejected = bind_rank(kinds)
                         for cut in range(1, count):
-                            # Input-scattered attention runs only in models
-                            # whose layers end with an FFN, so there a rank's
-                            # stages and the whole stack end on an FFN. An
-                            # attention-ended stack has no sliced-residual path
-                            # to compare with a cut that still supports it.
+                            # Input-scattered models require FFN-ended layers; an
+                            # attention-ended stack has no sliced-residual path to compare.
                             if parallel.enable_attn_tp_input_scattered and (
                                 kinds[cut - 1] not in ("dense", "sparse")
                                 or kinds[-1] == "attention"

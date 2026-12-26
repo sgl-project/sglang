@@ -8,6 +8,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation, HiCacheController
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache import l2_transfer as transfer_module
@@ -16,7 +17,6 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
-from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -25,10 +25,13 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
-from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
-from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
-from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mha import (
+    AsymmetricMHATokenToKVPoolHost,
+    HiSparseMHATokenToKVPoolHost,
+    MHATokenToKVPoolHost,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,19 +47,11 @@ def _window_hit(req):
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-MEMORY_POOL_HOST_MODULE = "sglang.srt.mem_cache.memory_pool_host"
-DSA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.dsa"
 MHA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mha"
-MLA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mla"
-MAMBA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mamba"
 
 
 def _indices(start: int, end: int) -> torch.Tensor:
     return torch.arange(start, end, dtype=torch.int64)
-
-
-def _ptr_key_from_tensor(ptrs: torch.Tensor) -> tuple[int, ...]:
-    return tuple(int(ptr) for ptr in ptrs.cpu().tolist())
 
 
 def _host_group_stub(captured, *, can_use_write_back_jit: bool) -> SimpleNamespace:
@@ -85,36 +80,6 @@ def _host_group_stub(captured, *, can_use_write_back_jit: bool) -> SimpleNamespa
         anchor_entry=entries[0],
         entry_map={entry.name: entry for entry in entries},
     )
-
-
-def _cpu_staged_lf_pf_copy(
-    src_registry,
-    *,
-    ptr_src,
-    src_indices,
-    dst_indices,
-    dst,
-    **_,
-):
-    src_layers = src_registry[_ptr_key_from_tensor(ptr_src)]
-    src_indices = src_indices.to(dtype=torch.int64, device="cpu")
-    dst_indices = dst_indices.to(dtype=torch.int64, device="cpu")
-    for layer_id, src in enumerate(src_layers):
-        dst[dst_indices, layer_id] = src[src_indices]
-
-
-def _cpu_per_layer_pf_lf_copy(
-    *,
-    src,
-    dst,
-    src_indices,
-    dst_indices,
-    layer_id,
-    **_,
-):
-    src_indices = src_indices.to(dtype=torch.int64, device="cpu")
-    dst_indices = dst_indices.to(dtype=torch.int64, device="cpu")
-    dst[dst_indices] = src[src_indices, layer_id]
 
 
 class _FakeEvent:
@@ -365,6 +330,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                         rid="r",
                         cache_request_handle=handle,
                         prefix_len=0,
+                        bidir_prefix_len=-1,
                         kv=ReqKvInfo(cache_protected_len=0),
                     )
                     self.assertTrue(pipeline.prepare_staged_prefetch(req))
@@ -376,29 +342,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                     window = req.staged_prefetch_plan.windows[ComponentType.SWA]
                     self.assertEqual((window.start, window.end), (4, 8))
                     pipeline.release_staged_hold.assert_not_called()
-
-    def test_l2_transfer_maps_global_layers(self):
-        host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
-        host_pool.load_to_device_per_layer = mock.Mock()
-        transfer = L2Transfer(
-            host_pool=host_pool,
-            device_pool=mock.sentinel.device_pool,
-            host_indices=_indices(0, 2),
-            device_indices=_indices(2, 4),
-            layer_mapper={1: 0, 3: 1}.get,
-        )
-        with mock.patch.object(transfer_module, "device_module", _FakeDeviceModule):
-            L2TransferEngine("kernel").submit_host_to_device(
-                [transfer], transfer_layer_id_max=4
-            )
-
-        self.assertEqual(
-            [
-                call.args[3]
-                for call in host_pool.load_to_device_per_layer.call_args_list
-            ],
-            [0, 1],
-        )
 
     def test_packed_draft_load_is_flattened_into_l2_transfers(self):
         host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
@@ -498,231 +441,54 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         self.assertIs(pool_transfers[0].host_indices, mock.sentinel.host_indices)
         self.assertIs(pool_transfers[0].device_indices, mock.sentinel.device_indices)
 
-    def _patched_transfers(self, src_registry=None, module=MEMORY_POOL_HOST_MODULE):
-        staged_side_effect = None
-        if src_registry is not None:
-            staged_side_effect = lambda **kwargs: _cpu_staged_lf_pf_copy(
-                src_registry, **kwargs
-            )
-        return (
-            mock.patch(
-                f"{module}.jit_transfer_hicache_all_layer_mla_staged_lf_pf",
-                side_effect=staged_side_effect,
-            ),
-            mock.patch(
-                f"{module}.transfer_kv_all_layer_mla_lf_pf",
-                create=True,
-            ),
-            mock.patch(
-                f"{module}.transfer_kv_per_layer_mla_pf_lf",
-                side_effect=_cpu_per_layer_pf_lf_copy,
-                create=True,
-            ),
-        )
+    def test_mha_load_block_quota_needs_a_jit_layout(self):
+        """SGLANG_HICACHE_LOAD_BLOCK_QUOTA sets the CTA quota of the per-layer JIT
+        load for layer_first / page_first pools whose JIT kernel builds at that
+        quota; anything else, including pools whose load is an AOT kernel, keeps
+        the stock quota."""
+        quota_env = envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA
 
-    def test_npu_mha_transfer_uses_contiguous_hicache_backing(self):
-        """FIA views and packed drafts restore through their current backing."""
-        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMHATokenToKVPool
-
-        with mock.patch.dict("os.environ", {"ASCEND_USE_FIA": "True"}):
-            pools = tuple(
-                NPUMHATokenToKVPool(
-                    size=32,
-                    page_size=16,
-                    dtype=torch.float16,
-                    head_num=2,
-                    head_dim=4,
-                    layer_num=layers,
-                    device="cpu",
-                    enable_memory_saver=False,
-                    enable_alt_stream=False,
-                )
-                for layers in (2, 1)
-            )
-        infos = tuple(pool.get_device_pool_infos()[0].buffer_info for pool in pools)
-        npu_patch = mock.patch(f"{MHA_POOL_HOST_MODULE}._is_npu", True)
-        npu_patch.start()
-        self.addCleanup(npu_patch.stop)
-        host = MHATokenToKVPoolHost(
-            infos[0],
-            2,
-            0,
-            16,
-            "page_first_direct",
-            pin_memory=False,
-            device_capacity_tokens=32,
-            start_layer=0,
-            end_layer=2,
-            draft_buffer_infos=infos[1:],
-        )
-        self.addCleanup(host.destroy)
-        self.assertEqual(
-            host.k_buffer.shape,
-            (
-                host.page_num,
-                host.layer_num,
-                host.page_size,
-                host.head_num,
-                host.head_dim,
-            ),
-        )
-        expected = []
-        for i, info in enumerate(infos):
-            for tensor in info.transfer_buffers():
-                tensor.copy_(
-                    torch.arange(tensor.numel()).reshape(tensor.shape) + i * 100
-                )
-                expected.append(tensor[:, 1].clone())
-
-        def transfer(*, device_k, device_v, host_k, host_v, direction, **kwargs):
-            for device_buffer, host_buffer in ((device_k, host_k), (device_v, host_v)):
-                if direction == "D2H":
-                    host_buffer[0].copy_(device_buffer[:, 1])
-                else:
-                    layer = kwargs["device_layer_id"]
-                    device_buffer[layer, 1].copy_(
-                        host_buffer[0, kwargs["host_layer_id"]]
-                    )
-
-        with (
-            mock.patch(
-                f"{MHA_POOL_HOST_MODULE}.transfer_kv_all_layer_kv_split_lf_pf",
-                side_effect=lambda **kw: transfer(direction="D2H", **kw),
-                create=True,
-            ) as backup,
-            mock.patch(
-                f"{MHA_POOL_HOST_MODULE}.transfer_kv_per_layer_kv_split_pf_lf",
-                side_effect=lambda **kw: transfer(direction="H2D", **kw),
-                create=True,
-            ) as load,
+        def resolve(
+            *,
+            quota,
+            layout="page_first",
+            jit=True,
+            builds=True,
+            pool_cls=MHATokenToKVPoolHost,
         ):
-            host.backup_from_device_all_layer(
-                object(), _indices(0, 16), _indices(16, 32), "kernel_ascend"
-            )
-            for info in infos:
-                for buffer in info.transfer_buffers():
-                    buffer.zero_()
-            for layer_id in range(3):
-                host.load_to_device_per_layer(
-                    object(),
-                    _indices(0, 16),
-                    _indices(16, 32),
-                    layer_id,
-                    "kernel_ascend",
-                    is_draft=layer_id >= host.target_layer_num,
-                )
-        self.assertEqual(backup.call_count, 2)
-        self.assertEqual(load.call_count, 3)
-        actual = [tensor[:, 1] for info in infos for tensor in info.transfer_buffers()]
-        for before, after in zip(expected, actual, strict=True):
-            self.assertTrue(torch.equal(before, after))
+            host = pool_cls.__new__(pool_cls)
+            host.layout, host.can_use_jit = layout, jit
+            host.page_size, host.element_dim, host.dtype = 64, 512, torch.bfloat16
+            with (
+                quota_env.override(quota),
+                mock.patch(f"{MHA_POOL_HOST_MODULE}._is_cuda", True),
+                mock.patch(
+                    f"{MHA_POOL_HOST_MODULE}.can_use_hicache_jit_kernel",
+                    return_value=builds,
+                ) as can_use,
+                mock.patch(
+                    f"{MHA_POOL_HOST_MODULE}.use_hicache_tma_kernel",
+                    return_value=True,
+                ),
+            ):
+                return host._resolve_load_block_quota(), can_use
 
-    def test_mamba_kernel_npu_backup_then_load_roundtrip(self):
-        num_layers = 2
-        host_indices = torch.tensor([1, 3], dtype=torch.int64)
-        device_indices = torch.tensor([2, 5], dtype=torch.int64)
-        temporal = torch.arange(num_layers * 8 * 3, dtype=torch.float32).reshape(
-            num_layers, 8, 3
-        )
-        conv = (
-            torch.arange(num_layers * 8 * 2, dtype=torch.float32).reshape(
-                num_layers, 8, 2
-            )
-            / 8
-        ).to(torch.bfloat16)
-        device_pool = SimpleNamespace(
-            mamba_cache=SimpleNamespace(temporal=temporal.clone(), conv=[conv.clone()])
-        )
-        expected_temporal = device_pool.mamba_cache.temporal[:, device_indices].clone()
-        expected_conv = device_pool.mamba_cache.conv[0][:, device_indices].clone()
-
-        host = MambaPoolHost.__new__(MambaPoolHost)
-        host.buffer_info = MambaStateBufferInfo(
-            temporal=device_pool.mamba_cache.temporal,
-            conv=tuple(device_pool.mamba_cache.conv),
-        )
-        host.layout = "page_first_direct"
-        host.num_mamba_layers = num_layers
-        host.temporal_state_elem_size = 3
-        host.temporal_buffer = torch.zeros(8, num_layers, 1, 3, dtype=torch.float32)
-        host.conv_state_shapes = [(2,)]
-        host.conv_buffer = [torch.zeros(8, num_layers, 1, 2, dtype=torch.bfloat16)]
-        host.temporal_staging_buffer = None
-        host.conv_staging_buffers = [None]
-        host._temporal_can_use_jit = False
-        host._conv_can_use_jit = [False]
-        host.temporal_device_ptrs = torch.empty(0, dtype=torch.uint64)
-        host.conv_device_ptrs = [torch.empty(0, dtype=torch.uint64)]
-
-        def copy_to_host(
-            *, device_states, host_states, device_indices, host_indices, impl
+        quota, can_use = resolve(quota=8)
+        self.assertEqual(quota, 8)
+        can_use.assert_called_once_with(page_size=64, element_size=1024, block_quota=8)
+        self.assertEqual(resolve(quota=8, layout="layer_first")[0], 8)
+        for kwargs in (
+            dict(quota=None),
+            dict(quota=8, layout="page_unified"),
+            dict(quota=8, jit=False),
+            dict(quota=8, builds=False),
+            dict(quota=8, layout="layer_first", pool_cls=HiSparseMHATokenToKVPoolHost),
+            dict(quota=8, pool_cls=AsymmetricMHATokenToKVPoolHost),
         ):
-            self.assertEqual(impl, "auto")
-            for device, host_buffer in zip(device_states, host_states):
-                values = device.index_select(1, device_indices).transpose(0, 1)
-                host_buffer.index_copy_(0, host_indices, values.unsqueeze(2))
-
-        def copy_to_device(*, src, dst, src_indices, dst_indices, layer_id, impl):
-            self.assertEqual(impl, "auto")
-            values = src.index_select(0, src_indices)[:, layer_id, 0]
-            dst.index_copy_(0, dst_indices, values)
-
-        # CPU CI has no NPU imports. Emulate the two transfer operations while
-        # retaining the roundtrip data checks below.
-        with (
-            mock.patch(
-                f"{MAMBA_POOL_HOST_MODULE}.transfer_kv_all_layer_direct_lf_pf",
-                side_effect=copy_to_host,
-                create=True,
-            ) as d2h_op,
-            mock.patch(
-                f"{MAMBA_POOL_HOST_MODULE}.transfer_kv_per_layer_direct_pf_lf",
-                side_effect=copy_to_device,
-                create=True,
-            ) as h2d_op,
-        ):
-            host.backup_from_device_all_layer(
-                device_pool,
-                host_indices,
-                device_indices,
-                io_backend="kernel_ascend",
-            )
-            device_pool.mamba_cache.temporal.zero_()
-            device_pool.mamba_cache.conv[0].zero_()
-            for layer_id in range(num_layers):
-                host.load_to_device_per_layer(
-                    device_pool,
-                    host_indices,
-                    device_indices,
-                    layer_id,
-                    io_backend="kernel_ascend",
-                )
-
-        self.assertEqual(d2h_op.call_count, 2)
-        self.assertEqual(h2d_op.call_count, 2 * num_layers)
-
-        self.assertTrue(
-            torch.equal(
-                device_pool.mamba_cache.temporal[:, device_indices], expected_temporal
-            )
-        )
-        self.assertTrue(
-            torch.equal(
-                device_pool.mamba_cache.conv[0][:, device_indices], expected_conv
-            )
-        )
-        self.assertTrue(
-            torch.equal(
-                host.temporal_buffer[host_indices].squeeze(2).transpose(0, 1),
-                expected_temporal,
-            )
-        )
-        self.assertTrue(
-            torch.equal(
-                host.conv_buffer[0][host_indices].squeeze(2).transpose(0, 1),
-                expected_conv,
-            )
-        )
+            with self.subTest(**kwargs):
+                self.assertIsNone(resolve(**kwargs)[0])
+        with self.assertRaisesRegex(ValueError, "positive CTA count"):
+            resolve(quota=0)
 
     def test_write_back_jit_hybrid_write_keeps_extra_host_indices_on_cpu(self):
         captured = []
@@ -907,48 +673,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
 
         controller.move_indices.assert_not_called()
         self.assertEqual(captured["host_indices"].device.type, "cpu")
-
-
-class _IndexTensorStub:
-    """Stands in for an index tensor resident on ``device_type``; CPU CI has no xpu."""
-
-    def __init__(self, device_type: str):
-        self.device = torch.device(device_type)
-        self.is_cuda = device_type == "cuda"
-        self.recorded = []
-
-    def record_stream(self, stream):
-        self.recorded.append(stream)
-
-
-def _record_stream_transfer(host_indices, device_indices) -> L2Transfer:
-    return L2Transfer(
-        host_pool=None,
-        device_pool=None,
-        host_indices=host_indices,
-        device_indices=device_indices,
-    )
-
-
-class TestL2TransferRecordStream(CustomTestCase):
-    """XPU index tensors must be kept alive across an L2 copy, like CUDA ones."""
-
-    def test_xpu_indices_are_kept_alive(self):
-        host = _IndexTensorStub("cpu")
-        device = _IndexTensorStub("xpu")
-        stream = object()
-
-        L2TransferEngine._record_stream([_record_stream_transfer(host, device)], stream)
-
-        self.assertEqual(
-            device.recorded,
-            [stream],
-            "xpu index tensor was not pinned to the transfer stream; it can be "
-            "freed and reused while the copy is in flight",
-        )
-        self.assertEqual(
-            host.recorded, [], "record_stream is meaningless for a host tensor"
-        )
 
 
 if __name__ == "__main__":

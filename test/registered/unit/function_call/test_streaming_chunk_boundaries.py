@@ -516,6 +516,10 @@ SAMPLES = {
     ),
     "qwen": _HERMES,
     "qwen3_coder": _QWEN3_CODER,
+    # Qwen4-35B-A3B: calls follow each other with no separator.
+    "qwen4": Sample(
+        calls=_QWEN3_CODER.calls, special_tokens=_QWEN3_CODER.special_tokens
+    ),
     "spark25": Sample(calls=_GLM47.calls),
     # stepfun-ai/step3
     "step3": Sample(
@@ -540,6 +544,14 @@ SAMPLES = {
         ),
         special_tokens=("<tool_call>", "</tool_call>"),
     ),
+    "zyphra_xml": Sample(
+        calls=_calls(
+            "<zyphra_tool_call>\n<function={name}>\n{args}</function>\n</zyphra_tool_call>",
+            "<parameter={k}>\n{v}\n</parameter>\n",
+        ),
+        separator="\n",
+        special_tokens=("<zyphra_tool_call>", "</zyphra_tool_call>"),
+    ),
 }
 
 # GigaChat4 inherits the GCML tool-call format from GigaChat3.5.
@@ -547,6 +559,7 @@ SAMPLES["gigachat4"] = SAMPLES["gigachat35"]
 
 # Parsers that cannot be driven from a fixed sample, with the reason.
 NOT_COVERED = {
+    "ergo": "Grammar-only detector; CONTROL token IDs are parsed in serving_ergo.py",
     "gigachat3": "the chat template renders only one tool call per message",
     "response_template": (
         "built from a per-model response template; chunking is covered in "

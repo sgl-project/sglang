@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch, sentinel
+from unittest.mock import patch, sentinel
 
 import torch
 
@@ -8,14 +8,12 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBack
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
-    GDNKernelDispatcher,
     _validate_gdn_linear_attn_backends,
     validate_gdn_mis_backend,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     maybe_build_flashinfer_checkpoint_plan,
 )
-from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
 from sglang.srt.layers.attention.linear.selection import (
     LinearAttnFamily,
     LinearAttnLaunch,
@@ -152,16 +150,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     backend._init_prefill_conv_block_table(SimpleNamespace(**fields))
                 self.assertIsNone(backend.forward_metadata.conv_block_table)
 
-    @staticmethod
-    def make_target_verify_routing_backend():
-        backend = object.__new__(GDNAttnBackend)
-        nominal_capability = MagicMock(return_value=False)
-        backend.kernel_dispatcher = SimpleNamespace(
-            verify_kernel_is_flashinfer=True,
-            target_verify_supports_strided_qkv=nominal_capability,
-        )
-        return backend, nominal_capability
-
     def test_mis_requires_triton_prefill_backend(self):
         runner = make_runner(self, enable_mis=True)
         with self.assertRaisesRegex(ValueError, "Triton linear-attention prefill"):
@@ -237,20 +225,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     "--enable-deterministic-inference",
                 ):
                     _validate_gdn_linear_attn_backends(backends)
-
-    def test_rejects_explicit_flydsl_prefill_in_deterministic_mode(self):
-        make_runner(
-            self,
-            enable_deterministic_inference=True,
-            linear_attn_prefill_backend="flydsl",
-        )
-        backends = configured_backends()
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "FlyDSL GDN prefill is not supported with --enable-deterministic-inference",
-        ):
-            _validate_gdn_linear_attn_backends(backends)
 
     def test_selects_flashinfer_for_a_page_major_pool(self):
         """The unified pool runs page-major. FlashInfer prefill gathers and
@@ -341,68 +315,6 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             backend.init_forward_metadata(forward_batch)
 
         torch.testing.assert_close(metadata.conv_states_mask_indices, torch.tensor([7]))
-
-    def _run_flydsl_extend(self, *, eager_mixed_as_extend):
-        extend_kernel = MagicMock(spec=FlyDSLGDNKernel)
-        extend_kernel.extend.return_value = (sentinel.output, None, None)
-        extend_kernel.build_prefill_metadata.return_value = sentinel.schedule
-        dispatcher = object.__new__(GDNKernelDispatcher)
-        dispatcher.extend_kernel = extend_kernel
-        backend = object.__new__(GDNAttnBackend)
-        backend.kernel_dispatcher = dispatcher
-        backend._convolve_prefill = lambda layer, batch, qkv, *_: qkv
-        backend._prefill_gates = lambda layer, a, b: (a, b)
-        state = torch.zeros(2, 1, 2, 2)
-        backend.state_layer_cache = lambda _: SimpleNamespace(
-            conv=[state], temporal=state
-        )
-        metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0, 2, 4]),
-            mamba_cache_indices=torch.tensor([1, 0]),
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            eager_mixed_as_extend=eager_mixed_as_extend,
-            extend_seq_lens_cpu=[2, 2],
-            extend_prefix_lens=None,
-            multi_item_delimiter_indices=None,
-        )
-        layer = SimpleNamespace(
-            layer_id=0,
-            q_dim=2,
-            k_dim=2,
-            v_dim=2,
-            num_q_heads=1,
-            num_k_heads=1,
-            num_v_heads=1,
-            head_q_dim=2,
-            head_k_dim=2,
-            head_v_dim=2,
-            A_log=torch.zeros(1),
-            dt_bias=torch.zeros(1),
-        )
-
-        def init_base(instance, _batch):
-            instance.forward_metadata = metadata
-
-        with (
-            patch.object(MambaAttnBackendBase, "init_forward_metadata", init_base),
-            patch.object(gdn_backend, "is_cuda", return_value=False),
-            patch.object(gdn_backend, "is_hip", return_value=False),
-            patch.object(gdn_backend, "is_xpu", return_value=False),
-        ):
-            backend.init_forward_metadata(batch)
-            backend.forward_extend(layer, batch, torch.zeros(4, 6), None, None)
-
-        prefill_metadata = extend_kernel.extend.call_args.kwargs["prefill_metadata"]
-        if eager_mixed_as_extend:
-            extend_kernel.build_prefill_metadata.assert_not_called()
-            self.assertIsNone(prefill_metadata)
-            return
-        extend_kernel.build_prefill_metadata.assert_called_once_with(
-            [2, 2], cu_seqlens=metadata.query_start_loc
-        )
-        self.assertIs(prefill_metadata, sentinel.schedule)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ def _eligible(hidden_states, quant_info, runner_config) -> bool:
         # Under EP the standard dispatcher maps non-local experts to -1,
         # which the contiguous path does not handle; keep the masked path.
         and runner_config.num_local_experts == runner_config.num_experts
+        and not runner_config.no_combine
     )
 
 
