@@ -41,6 +41,19 @@ pub fn shutdown_drain_advisory(
     })
 }
 
+fn is_dns_hostname(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 impl Config {
     /// Validate invariants not enforced by the CLI parser.
     pub(crate) fn validate(&self) -> Result<()> {
@@ -78,11 +91,17 @@ impl Config {
             self.server.shutdown_drain_secs,
         );
         if let Some(cache) = self.model.cache_aware.as_ref() {
+            if let Some(host) = &cache.peer_dns_host {
+                ensure!(
+                    is_dns_hostname(host),
+                    "--kv-peer-dns-host requires a DNS name without a scheme, port or path"
+                );
+            }
             let ms = cache.bootstrap_timeout_ms;
             ensure!(
                 ms > 0,
                 "--kv-bootstrap-timeout-ms must be greater than zero; to boot cold, \
-                 leave --kv-peer-selector unset"
+                 leave --kv-peer-selector and --kv-peer-dns-host unset"
             );
             ensure!(
                 ms <= MAX_KV_BOOTSTRAP_TIMEOUT_MS,

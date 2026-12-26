@@ -157,6 +157,8 @@ metadata:
   name: sgl-router-kv
   namespace: sgl-router-test
 spec:
+  # Also expose the ready router Pod IPs to replicas without API credentials.
+  clusterIP: None
   selector:
     app: sgl-router-kv
   ports:
