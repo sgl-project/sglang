@@ -8,6 +8,7 @@ import copy
 import inspect
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -1028,6 +1029,33 @@ class TestAutoConfigRegistration(CustomTestCase):
                     f"'{model_type}'; the Auto* mappings key on __name__ and "
                     f"would stop resolving this model type",
                 )
+
+    def test_gemma4_unified_keeps_its_own_sub_configs(self):
+        """Checkpoints saved with transformers v5.10+ (google/gemma-4-12B-it-qat-w4a16-ct)
+        omit the derived sizes that the Gemma4 vision/audio configs do not know."""
+        raw = {
+            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            "model_type": "gemma4_unified",
+            "text_config": {"model_type": "gemma4_unified_text", "hidden_size": 3840},
+            "vision_config": {
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "output_proj_dims": 3840,
+            },
+            "audio_config": {
+                "model_type": "gemma4_unified_audio",
+                "audio_embed_dim": 640,
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "config.json"), "w") as f:
+                json.dump(raw, f)
+            config = get_config(directory, trust_remote_code=False)
+
+        self.assertEqual(config.vision_config.model_patch_size, 48)
+        self.assertEqual(config.vision_config.output_proj_dims, 3840)
+        self.assertEqual(config.audio_config.output_proj_dims, 640)
 
     def test_autoconfig_only_registrations_win_over_native(self):
         """zaya / cosmos3-edge have no `_CONFIG_REGISTRY` re-parse to fall back on."""

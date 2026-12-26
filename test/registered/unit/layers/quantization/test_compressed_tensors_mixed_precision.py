@@ -15,16 +15,24 @@ import ast
 import re
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
+import sglang.srt.layers.quantization.compressed_tensors.utils as compressed_tensors_utils
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
     check_equal_or_regex_match,
+    dequantize_packed_embeddings,
     should_ignore_layer,
 )
+from sglang.srt.runtime_context import get_parallel, reset_context
+from sglang.srt.server_args import ServerArgs
+from sglang.test.parallel_groups import parallel_scope, publish
 from sglang.test.test_utils import CustomTestCase
 
 EXPERTS_LAYER = "model.language_model.layers.0.mlp.experts"
@@ -511,6 +519,161 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
             )
             with self.assertRaisesRegex(ValueError, "same scheme"):
                 mixed.get_scheme_dict(linear, layer)
+
+
+class TestGemma4AudioIgnoreNames(CustomTestCase):
+    """google/gemma-4-E4B-it-qat-w4a16-ct lists the audio tower by its checkpoint
+    names, which differ from the module tree SGLang builds."""
+
+    # checkpoint module -> prefix the SGLang layer is built with
+    AUDIO_MODULES = {
+        "feed_forward1.ffw_layer_1.linear": "ffw_layer_start.ffw_layer_1.linear",
+        "feed_forward2.ffw_layer_2.linear": "ffw_layer_end.ffw_layer_2.linear",
+        "lconv1d.linear_start.linear": "lconv1d.linear_start.linear",
+        "lconv1d.linear_end.linear": "lconv1d.linear_end.linear",
+        "self_attn.q_proj.linear": "attention.attn.qkv_proj",
+        "self_attn.k_proj.linear": "attention.attn.qkv_proj",
+        "self_attn.v_proj.linear": "attention.attn.qkv_proj",
+        "self_attn.post.linear": "attention.post.linear",
+        "self_attn.relative_k_proj": (
+            "attention.attn.relative_position_embedding.pos_proj"
+        ),
+    }
+
+    def test_audio_tower_follows_the_ignore_list(self):
+        from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+        vision = "model.vision_tower.encoder.layers.0.self_attn.o_proj.linear"
+        config = {
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "config_groups": {"group_0": {**WNA16_GROUP, "targets": ["Linear"]}},
+        }
+        listed = [f"model.audio_tower.layers.0.{m}" for m in self.AUDIO_MODULES]
+        for ignore, skipped in (
+            ([*listed, vision], True),
+            (["re:.*audio_tower.*", vision], True),
+            ([vision], False),
+        ):
+            quant_config = CompressedTensorsConfig.from_config(
+                {**config, "ignore": ignore}
+            )
+            quant_config.packed_modules_mapping = (
+                Gemma4ForConditionalGeneration.packed_modules_mapping
+            )
+            quant_config.apply_weight_name_mapper(
+                Gemma4ForConditionalGeneration.hf_to_sglang_mapper
+            )
+
+            def is_skipped(name):
+                layer = torch.nn.Linear(1, 1)
+                return quant_config.get_scheme_dict(layer, name) is None
+
+            for module in set(self.AUDIO_MODULES.values()):
+                with self.subTest(ignore=ignore[0], module=module):
+                    self.assertEqual(
+                        is_skipped(f"model.audio_tower.conformer.0.{module}"), skipped
+                    )
+            self.assertTrue(is_skipped(vision))
+            self.assertFalse(is_skipped("model.language_model.layers.0.mlp.down_proj"))
+
+
+class TestPackedEmbedding(CustomTestCase):
+    """unsloth/gemma-4-E4B-it-NVFP4 stores embed_tokens_per_layer as packed int8."""
+
+    NAME = "model.language_model.embed_tokens_per_layer"
+
+    def _parts(self, num_bits, groups, rows=5, cols=24):
+        limit = 2 ** (num_bits - 1)
+        values = torch.randint(-limit, limit, (rows, cols), dtype=torch.int8)
+        scale = torch.rand(rows, groups) + 0.1
+        parts = {
+            f"{self.NAME}.weight_packed": pack_to_int32(values, num_bits),
+            f"{self.NAME}.weight_scale": scale,
+            f"{self.NAME}.weight_shape": torch.tensor([rows, cols]),
+        }
+        return parts, values * scale.repeat_interleave(cols // groups, dim=1)
+
+    def test_table_is_dequantized_and_the_rest_passes_through(self):
+        other = ("model.language_model.layers.0.mlp.down_proj.weight_packed", object())
+        plain = ("model.language_model.embed_tokens.weight", object())
+        for num_bits, groups in ((8, 1), (4, 1), (4, 3)):
+            for rows_per_chunk in (2, 16384):
+                parts, expected = self._parts(num_bits, groups)
+                with (
+                    self.subTest(num_bits=num_bits, groups=groups, rows=rows_per_chunk),
+                    patch.object(
+                        compressed_tensors_utils,
+                        "_EMBEDDING_ROWS_PER_CHUNK",
+                        rows_per_chunk,
+                    ),
+                ):
+                    stream = [other, *parts.items(), plain]
+                    loaded = dict(dequantize_packed_embeddings(stream))
+                    self.assertEqual(
+                        list(loaded), [other[0], f"{self.NAME}.weight", plain[0]]
+                    )
+                    torch.testing.assert_close(loaded[f"{self.NAME}.weight"], expected)
+
+    def test_gemma4_loads_the_packed_table(self):
+        """The model must unpack the table: its own parameter is a plain weight."""
+        from transformers import Gemma4Config, Gemma4TextConfig
+
+        from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
+
+        reset_context()
+        self.addCleanup(reset_context)
+        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
+        self.enterContext(
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
+        )
+        publish(ServerArgs(model_path="dummy", device="cpu"), role="test")
+        get_parallel().override_permanently(
+            pp_group=SimpleNamespace(
+                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
+            )
+        )
+        text = Gemma4TextConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            global_head_dim=16,
+            vocab_size=5,
+            vocab_size_per_layer_input=5,
+            hidden_size_per_layer_input=12,
+            layer_types=["sliding_attention", "full_attention"],
+            pad_token_id=0,
+        )
+        config = Gemma4Config(text_config=text, vision_config=None, audio_config=None)
+        config.language_model_only = True
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "ignore": ["re:.*"],
+                "config_groups": {"group_0": {**WNA16_GROUP, "targets": ["Linear"]}},
+            }
+        )
+        with parallel_scope(tp_size=1, tp_rank=0):
+            model = Gemma4ForConditionalGeneration(config, quant_config)
+        parts, expected = self._parts(num_bits=8, groups=1)
+
+        model.load_weights(parts.items())
+
+        table = model.language_model.embed_tokens_per_layer.weight
+        torch.testing.assert_close(table[:5], expected, check_dtype=False)
+
+    def test_unsupported_tables_raise(self):
+        parts, _ = self._parts(8, 1)
+        zero_point = {f"{self.NAME}.weight_zero_point": torch.zeros(5, 1)}
+        with self.assertRaises(NotImplementedError):
+            list(dequantize_packed_embeddings({**parts, **zero_point}.items()))
+        parts.pop(f"{self.NAME}.weight_scale")
+        with self.assertRaises(ValueError):
+            list(dequantize_packed_embeddings(parts.items()))
 
 
 if __name__ == "__main__":
