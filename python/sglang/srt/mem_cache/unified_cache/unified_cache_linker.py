@@ -45,9 +45,11 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
+    EvictParams,
     InsertParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -1090,6 +1092,72 @@ class UnifiedCacheLinkerWrapper:
             return 0, None
         return pages, submit
 
+    def _prefetch_pre_evict_consensus(
+        self, can_load: bool, pages: int
+    ) -> tuple[bool, bool]:
+        """Agree on the lease and capacity before any rank evicts."""
+        cache = self.cache
+        allocator = cache.token_to_kv_pool_allocator
+        if allocator is None or shares_memory(allocator):
+            # Shared pools reclaim a joint demand, not independent token counts.
+            leased = torch.tensor([can_load], dtype=torch.int)
+            cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
+            return bool(leased.item()), True
+
+        page = cache.page_size
+        tokens = pages * page
+        needs_state = ComponentType.MAMBA in cache.components
+        windows = {
+            w.window_sub_pool: min(pages, w.full_window_pages) * page
+            for w in self._windows
+            if w not in self._skipped_windows
+        }
+        stalled = False
+        while True:
+            full = max(0, tokens - allocator.owner_available_size())
+            state = int(needs_state and not allocator.state_slots.available_size())
+            blocked = stalled
+            if full:
+                pinned = self.cache_linker.pinned_slots(PoolName.KV) * page
+                blocked |= full + pinned > cache.evictable_size()
+            if state:
+                blocked |= cache.mamba_evictable_size(include_pinned=False) == 0
+            window = []
+            for name, demand in windows.items():
+                short = max(0, demand - cache.window_available_size(name))
+                window.append(short)
+                if short:
+                    blocked |= short > cache.window_evictable_size(name)
+
+            # Compare each shortfall with its own rank's reclaimable capacity.
+            # Only the eviction targets need to be identical across ranks.
+            gate = torch.tensor(
+                [not can_load, blocked, full, state, *window],
+                dtype=torch.int64,
+            )
+            cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MAX)
+            lease_failed, blocked, full, state, *window = gate.tolist()
+            if lease_failed:
+                return False, True
+            if not (full or state or any(window)):
+                return True, True
+            if blocked:
+                return True, False
+
+            evicted = cache.evict(
+                EvictParams(
+                    num_tokens=full,
+                    mamba_num=state,
+                    window_num_tokens=dict(zip(windows, window, strict=True)),
+                )
+            )
+            # A peer-pinned victim leaves the tree before its slot becomes reusable.
+            stalled = not (
+                evicted.num_tokens_evicted
+                or evicted.mamba_num_evicted
+                or any(evicted.window_num_tokens_evicted.values())
+            )
+
     def _start_prefetch_load(
         self,
         request: CacheRequestHandle,
@@ -1099,8 +1167,8 @@ class UnifiedCacheLinkerWrapper:
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
         submit_fn = self.cache_linker.prefetch if submit is None else submit
-        end = state.device_hit_len + pages * self.cache.page_size
-        state.key = state.key[:end]
+        num_tokens = pages * self.cache.page_size
+        state.key = state.key[: state.device_hit_len + num_tokens]
         try:
             can_load = submit is not None or self._lease_agreed_prefix(
                 rid=request.rid,
@@ -1108,33 +1176,49 @@ class UnifiedCacheLinkerWrapper:
                 restorable=restorable,
                 pages=pages,
             )
-            if can_load:
+        except Exception:
+            can_load = False
+            logger.warning("External linker prefetch lease failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("load")
+
+        leased, alloc_ok = self._prefetch_pre_evict_consensus(can_load, pages)
+        if leased and alloc_ok:
+            try:
+                keys = state.hashes[:pages]
                 for component in self._components:
                     transfer = component.build_external_linker_transfer(
-                        LinkerTransferPhase.LOAD, None, state.hashes[:pages]
+                        LinkerTransferPhase.LOAD, None, keys
                     )
                     if transfer is None:
+                        alloc_ok = False
                         break
                     state.component_transfers.append((component, transfer))
-                if len(state.component_transfers) == len(self._components):
+                else:
                     state.load_future = submit_fn(
                         [transfer for _, transfer in state.component_transfers]
                     )
-        except Exception:
-            logger.warning("External linker prefetch submission failed", exc_info=True)
-            if self.metrics is not None:
-                self.metrics.increment_linker_failures("load")
+            except Exception:
+                logger.warning(
+                    "External linker prefetch submission failed", exc_info=True
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("load")
         accepted = torch.tensor(
             [
                 state.load_future is not None,
                 state.load_future is None or state.load_future.done(),
+                alloc_ok,
             ],
             dtype=torch.int,
         )
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        all_accepted, all_done = accepted.tolist()
+        all_accepted, all_done, all_alloc_ok = accepted.tolist()
         if not all_accepted:
             state.stop_reason = "rejected"
+            # Report rejection once, even while a peer's write is still draining.
+            if not all_alloc_ok:
+                self.cache.prefetch_rejected_tokens_by_reqid[request] = num_tokens
             self._cancel_prefetch(request)
             if all_done:
                 self._finish_prefetch(request, publish=False)
@@ -1790,6 +1874,7 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.cache.prefetch_rejected_tokens_by_reqid.pop(request, None)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.

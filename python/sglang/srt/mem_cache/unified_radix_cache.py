@@ -640,6 +640,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
+        self.prefetch_rejected_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         # Where storage's Full KV ends for the request, when that is past the
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -4253,6 +4254,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_tokens_by_reqid.pop(request, 0),
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
+
+    def pop_prefetch_rejected_tokens(self, request: CacheRequestHandle) -> int:
+        """Pop the HBM-rejected token count recorded for a failed prefetch."""
+        return self.prefetch_rejected_tokens_by_reqid.pop(request, 0)
 
     def staged_storage_prefix_end(self, request: CacheRequestHandle) -> int:
         if self.buffer_pipeline is None:
