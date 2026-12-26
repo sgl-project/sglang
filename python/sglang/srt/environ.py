@@ -716,6 +716,19 @@ class Envs:
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_nv_mega_default)
+    # DSpark V4.1 draft MXFP8 dense GEMM optimization: unlock FlashInfer autotuning
+    # for draft projections (incl. main_proj and CommitKvProj), fuse draft wq_a+wkv,
+    # and consume pre-quantized Mxfp8SwizzledInput from fused mHC+RMSNorm.
+    SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE = EnvBool(True)
+    # SM103 selective cuDNN dispatch for dense MXFP8 GEMMs where cuDNN beats CuTe-DSL.
+    SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH = EnvBool(True)
+    # SM103a CUDA fast path for DSpark Markov draft step sampling.
+    SGLANG_OPT_DSPARK_BF16_STEP_BIAS = EnvBool(True)
+    # Skip dead BF16 normalized output write in mhc_post_combine_norm_sm103 when quant=True
+    # and the downstream attention layer consumes only the MXFP8 swizzled pair.
+    SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16 = EnvBool(True)
+    # SM103a fused Engram gate + mHC combine + RMSNorm (+ MXFP8 quant) kernel.
+    SGLANG_OPT_SM103_ENGRAM_GATE_FUSED = EnvBool(True)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
@@ -941,6 +954,11 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Offload decode destination ZMQ send_metadata serialization and I/O to a
+    # background thread so DP barriers do not stall on per-peer socket locks.
+    SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
@@ -1924,11 +1942,22 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
+    # On disaggregated decode workers with an explicit --max-running-requests
+    # cap, shrink the default MegaMoE symmetric buffer token cap down to the
+    # decode requirement aligned to DeepGEMM's token alignment (1920). Explicit
+    # SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK always wins.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_AUTO_SIZE_DECODE_BUFFER = EnvBool(True)
     # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    # SM103a (GB300) fast JIT MegaGate for decode batches (M<=192, N=384, K=5120, top_k in {6,8}).
+    SGLANG_OPT_SM103_FAST_MEGA_GATE = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # SM103 (GB300) FP8xFP4 MegaMoE tuning: expected_m-based BLOCK_M=96 tier
+    # ([24.0, 56.5]) and SIMT dispatch pull for BLOCK_M<=128 (respects explicit
+    # DG_MEGA_MOE_* overrides).
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_SM103_TUNING = EnvBool(True)
 
     # ===================================================================
     # Top-k kernels
@@ -2458,6 +2487,9 @@ class Envs:
     # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
     # Off by default; requires the FP8 wo_a path.
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
+    # SM103a (GB300): Split-K=2 2-CTA cluster DSMEM MXFP8 wo_a_einsum kernel for
+    # DeepSeek-V4.1 mega attention (M <= 128, G=8, N=1024, K=4096).
+    SGLANG_OPT_DSV41_SM103_WO_A_EINSUM = EnvBool(False)
     # ROCm gfx950 TP-only: overlap wo_b's all-reduce with its GEMM through mori
     # cco. Off by default: it reserves a symmetric window outside torch's
     # allocator, so a run that enables it wants a lower --mem-fraction-static.

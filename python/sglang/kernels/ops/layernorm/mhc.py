@@ -2797,7 +2797,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         and current_arch().is_sm(10, 3)
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
-        and 0 < m <= 256
+        and 0 < m <= 2048
         and hc_mult == 4
         and k == 20480
         and sinkhorn_iters == 20
@@ -2818,6 +2818,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
             base,
             rms_eps,
             hc_eps,
+            weight_parts=weight_parts,
         )
 
     part_mix = torch.empty((slices, m, mix), device=x.device, dtype=torch.float32)

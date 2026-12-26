@@ -87,6 +87,61 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
             )
         )
 
+    def test_profiler_hold_and_vp_fold_reduce_independently_of_extension_words(self):
+        infos = [
+            dp_attn.MLPSyncBatchInfo(
+                num_dp_ranks=2,
+                tp_size=2,
+                cp_size=1,
+                num_tokens=1,
+                num_tokens_for_logprob=1,
+                can_run_decode_cuda_graph=True,
+                can_run_draft_cuda_graph=True,
+                can_run_prefill_cuda_graph=False,
+                is_extend_in_batch=False,
+                local_can_run_tbo=True,
+                local_forward_mode=ForwardMode.DECODE.value,
+                extension_word=word,
+                can_run_vp_sampled_fold=True,
+            )
+            for word in (3, 5, 7, 9)
+        ]
+        active_ranks = torch.ones(4, dtype=torch.int64)
+        for peer_vote, peer_hold, peer_active, expected in (
+            (True, False, True, (True, False)),
+            (True, True, True, (True, True)),
+            (False, False, True, (False, False)),
+            (False, False, False, (True, True)),
+        ):
+            with self.subTest(vp=peer_vote, hold=peer_hold, active=peer_active):
+                infos[0].can_run_vp_sampled_fold = True
+                infos[2].can_run_vp_sampled_fold = peer_vote
+                infos[3].profiler_decode_hold = peer_hold
+                active_ranks[2:] = int(peer_active)
+                rows = torch.cat([info._get_local_tensor("cpu") for info in infos])
+                with (
+                    dp_attn.get_parallel().override(
+                        tp_group=SimpleNamespace(active_ranks_cpu=active_ranks)
+                    ),
+                    patch.object(
+                        dp_attn,
+                        "exchange_sync_rows",
+                        side_effect=lambda output, local, group: output.copy_(rows),
+                    ),
+                ):
+                    infos[0].all_gather(device="cpu", group=object())
+                self.assertEqual(
+                    (
+                        infos[0].can_run_vp_sampled_fold,
+                        infos[0].any_profiler_decode_hold,
+                    ),
+                    expected,
+                )
+                self.assertEqual(
+                    infos[0].global_extension_words.tolist(),
+                    [[3, 5], [7, 9] if peer_active else [0, 0]],
+                )
+
     def test_skip_all_gather_policy(self):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):
             self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=1))

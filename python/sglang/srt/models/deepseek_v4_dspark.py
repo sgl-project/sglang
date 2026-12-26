@@ -22,6 +22,7 @@ from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     CommitKvProj,
     can_fuse_commit_kv_norm_mxfp8,
+    stacked_wkv_mxfp8_weight_and_scale,
 )
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
@@ -33,19 +34,29 @@ from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
-    lm_head_vp_spans_replicas,
 )
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.linear import LinearBase, ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
-    accepts_mxfp8_swizzled_input,
+)
+from sglang.srt.layers.quantization.mxfp8_input import accepts_mxfp8_swizzled_input
+from sglang.srt.layers.quantization.mxfp8_input import (
+    accepts_mxfp8_swizzled_input as linear_accepts_mxfp8_swizzled_input,
+)
+from sglang.srt.layers.quantization.mxfp8_input import (
     batch_invariant_or_deterministic,
+    deepgemm_mxfp8_linear_input,
+    deepgemm_pair_takes_flashinfer,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -70,6 +81,7 @@ from sglang.srt.models.deepseek_v4 import (
     MqaAttentionBase,
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
+    _fp8_wo_a_einsum,
     _fused_wo_a_arch_supported,
     hc_head_torch,
     make_hc_head_params,
@@ -84,6 +96,8 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
     get_parallel,
     get_platform,
 )
@@ -143,12 +157,159 @@ class DSparkAttention(MqaAttentionBase):
 
         self.alt_streams = alt_streams
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._fused_wqkv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._fused_wqkv_checked: bool = False
+        self._accepts_mxfp8_swizzled_input: Optional[bool] = None
         if _model_ops is not None:
             self.register_buffer(
                 "_q_post_norm_weight",
                 torch.ones(self.head_dim),
                 persistent=False,
             )
+
+        self.use_mega_attention = (
+            self.is_dsv41
+            and _is_cuda
+            and _model_ops is None
+            and not self.q_head_norm
+            and not is_unified_kv_triton()
+            and get_context().is_config_namespace_published("exec")
+            and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        )
+        self.mega_wo_a: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self.mega_wq_b_permuted = False
+        if self.use_mega_attention:
+            from sglang.kernels.ops.attention.dsv4.rope import (
+                precompute_cos_sin_table,
+            )
+
+            self.register_buffer(
+                "mega_cos_sin_cache",
+                precompute_cos_sin_table(**self.rope_kwargs),
+                persistent=False,
+            )
+            self.wo_b.deepgemm_mxfp8_input = (
+                isinstance(self.wo_b.quant_method, Fp8LinearMethod)
+                and self.wo_b.quant_method.block_quant
+                and self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
+            )
+        else:
+            self.register_buffer("mega_cos_sin_cache", None, persistent=False)
+
+    def _wq_b_uses_flashinfer_mxfp8(self) -> bool:
+        method = self.wq_b.quant_method
+        if not isinstance(method, Fp8LinearMethod):
+            return False
+        backend = method.mxfp8_dense_backend
+        return bool(
+            (method.use_mxfp8 or method.block_fp8_as_mxfp8)
+            and backend is not None
+            and (backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl())
+        )
+
+    def setup_mega_attention(self) -> None:
+        if not self.use_mega_attention:
+            return
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+            interleave_query_rows,
+            quantize_wo_a,
+        )
+
+        self.mega_wq_b_permuted = (
+            self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
+        )
+        if self.mega_wq_b_permuted:
+            method = self.wq_b.quant_method
+            if method.use_mxfp8:
+                for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
+                    param.data.copy_(
+                        interleave_query_rows(param.data, self.n_local_heads)
+                    )
+                method._process_mxfp8_linear_weight_scale(self.wq_b)
+            else:
+                block_n, block_k = method.weight_block_size
+                sf = self.wq_b.weight_scale_inv.data.repeat_interleave(
+                    block_n // 16, dim=0
+                )
+                sf = (
+                    sf.view(self.n_local_heads, 32, -1)
+                    .transpose(0, 1)
+                    .reshape(sf.shape)
+                )
+                self.wq_b.weight.data.copy_(
+                    interleave_query_rows(self.wq_b.weight.data, self.n_local_heads)
+                )
+                self.wq_b.weight_scale_inv.data = sf.contiguous()
+                method.weight_block_size = [16, block_k]
+        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
+
+    def _compute_q_mega_from_raw(self, q_raw: torch.Tensor) -> torch.Tensor:
+        _, q_for_wqb = self._normalize_q_lora(q_raw)
+        q, _ = self.wq_b(q_for_wqb)
+        return q.view(-1, self.n_local_heads, self.head_dim)
+
+    def _compute_q_mega(self, x: torch.Tensor | Mxfp8SwizzledInput) -> torch.Tensor:
+        q, _ = self.wq_a(x)
+        return self._compute_q_mega_from_raw(q)
+
+    def _forward_mega(
+        self,
+        q: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+        defer_all_reduce: bool,
+    ) -> torch.Tensor | mhc.AttnOutput:
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import pack_query
+
+        kernel_num_heads = self._kernel_num_heads(q.shape[0], attn_backend)
+        attn_sink = self._local_attn_sink(kernel_num_heads)
+        if not self.mega_wq_b_permuted:
+            out = attn_backend.packed_query_buffer(
+                rows=q.shape[0], padded_heads=kernel_num_heads, dtype=q.dtype
+            )
+            q = pack_query(q, kernel_num_heads, out=out)
+        mhc.run_deferred_attn_stats_fork()
+        data, scale = attn_backend.forward(
+            q=q,
+            k=q,
+            v=q,
+            layer=self.attn,
+            forward_batch=forward_batch,
+            compress_ratio=0,
+            attn_sink=attn_sink,
+            save_kv_cache=False,
+            cos_sin_cache=self.mega_cos_sin_cache,
+        )
+        groups = self.n_local_groups
+        rows = data.shape[0]
+        o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        if self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows):
+            y, y_sf = mhc.empty_deepgemm_mxfp8_pair(
+                rows,
+                groups * self.o_lora_rank,
+                data.device,
+                flashinfer=deepgemm_pair_takes_flashinfer(),
+            )
+            _fp8_wo_a_einsum(
+                o_fp8,
+                o_s,
+                *self.mega_wo_a,
+                recipe=(1, 1, 32),
+                out=(y.view(rows, groups, -1), y_sf),
+            )
+            value = deepgemm_mxfp8_linear_input(y, y_sf)
+        else:
+            value = _fp8_wo_a_einsum(
+                o_fp8, o_s, *self.mega_wo_a, recipe=(1, 1, 32)
+            ).reshape(rows, -1)
+        out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+        return (
+            mhc.AttnOutput(out)
+            if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
+            else out
+        )
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
         kv, _ = self.wkv(x)
@@ -187,14 +348,104 @@ class DSparkAttention(MqaAttentionBase):
             positions=positions,
         )
 
-    def _compute_q(
+    def _invalidate_fused_wqkv_cache(self) -> None:
+        self._fused_wqkv_cache = None
+        self._fused_wqkv_checked = False
+        self._accepts_mxfp8_swizzled_input = None
+
+    def _fused_wqkv_mxfp8_buffers(
         self,
-        x: torch.Tensor,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if not envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.get():
+            return None
+        if self._fused_wqkv_checked:
+            return self._fused_wqkv_cache
+        self._fused_wqkv_checked = True
+        wq_a = self.wq_a
+        wkv = self.wkv
+        if not (isinstance(wq_a, LinearBase) and isinstance(wkv, LinearBase)):
+            return None
+        q_method = wq_a.quant_method
+        kv_method = wkv.quant_method
+        if not (
+            isinstance(q_method, Fp8LinearMethod)
+            and isinstance(kv_method, Fp8LinearMethod)
+        ):
+            return None
+        if not (
+            q_method.block_fp8_as_mxfp8
+            and kv_method.block_fp8_as_mxfp8
+            and q_method.w8a8_mxfp8_linear is not None
+            and q_method.mxfp8_dense_backend == kv_method.mxfp8_dense_backend
+            and (
+                q_method.mxfp8_dense_backend.is_flashinfer_cutedsl()
+                or q_method.mxfp8_dense_backend.is_flashinfer_cutlass()
+            )
+            and bool(wq_a.__dict__.get("block_fp8_mxfp8_ready", False))
+            and bool(wkv.__dict__.get("block_fp8_mxfp8_ready", False))
+            and wq_a.bias is None
+            and wkv.bias is None
+        ):
+            return None
+        # 128x4 swizzled scales concatenate cleanly only when each block's N is 128-aligned.
+        if (
+            wq_a.weight.shape[0] % 128 != 0
+            or wkv.weight.shape[0] % 128 != 0
+            or wq_a.weight.shape[1] != wkv.weight.shape[1]
+            or wq_a.weight.dtype != wkv.weight.dtype
+            or wq_a.weight.device != wkv.weight.device
+        ):
+            return None
+        weight = torch.cat([wq_a.weight.data, wkv.weight.data], dim=0).contiguous()
+        scale = torch.cat(
+            [
+                wq_a.weight_scale_inv_swizzled.data.reshape(-1),
+                wkv.weight_scale_inv_swizzled.data.reshape(-1),
+            ],
+            dim=0,
+        ).contiguous()
+        self._fused_wqkv_cache = (weight, scale)
+        return self._fused_wqkv_cache
+
+    def _run_fused_wqkv(
+        self,
+        x_linear: torch.Tensor | Mxfp8SwizzledInput,
+        fused_buffers: Tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        weight, weight_scale = fused_buffers
+        quant_method = self.wq_a.quant_method
+        extra_kwargs = {}
+        min_tokens = quant_method.mxfp8_prefill_autotune_min_tokens
+        if min_tokens is not None:
+            input_tensor = x_linear[0] if isinstance(x_linear, tuple) else x_linear
+            num_tokens = input_tensor.numel() // input_tensor.shape[-1]
+            if num_tokens >= min_tokens:
+                extra_kwargs["pin_tactic"] = batch_invariant_or_deterministic()
+        if isinstance(x_linear, tuple):
+            return quant_method.w8a8_mxfp8_linear(
+                input=x_linear[0],
+                weight=weight,
+                weight_scale=weight_scale,
+                input_scale=x_linear[1],
+                bias=None,
+                **extra_kwargs,
+            )
+        return quant_method.w8a8_mxfp8_linear(
+            input=x_linear,
+            weight=weight,
+            weight_scale=weight_scale,
+            input_scale=None,
+            bias=None,
+            **extra_kwargs,
+        )
+
+    def _compute_q_from_raw(
+        self,
+        q_raw: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_a(x)
-        _, q_for_wqb = self._normalize_q_lora(q)
+        _, q_for_wqb = self._normalize_q_lora(q_raw)
         q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if _model_ops is not None:
@@ -220,12 +471,22 @@ class DSparkAttention(MqaAttentionBase):
         )
         return q if q_out is None else q_out.copy_(q)
 
+    def _compute_q(
+        self,
+        x: torch.Tensor | Mxfp8SwizzledInput,
+        positions: torch.Tensor,
+        q_out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        q, _ = self.wq_a(x)
+        return self._compute_q_from_raw(q, positions, q_out=q_out)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         *,
+        x_quant: Optional[Mxfp8SwizzledInput] = None,
         defer_all_reduce: bool = False,
     ) -> torch.Tensor:
         # Idle ranks have no draft KV rows or attention metadata, but still
@@ -233,17 +494,87 @@ class DSparkAttention(MqaAttentionBase):
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(hidden_states)
 
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            DeepseekV4MegaAttnBackend,
+        )
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
+        x_in = x_quant if x_quant is not None else hidden_states
+        fused_wqkv = self._fused_wqkv_mxfp8_buffers()
 
         enable_multi_stream = (
             self.alt_streams is not None
             and get_is_capture_mode()
             and hidden_states.shape[0] <= self._multi_stream_bs_limit
         )
+
+        use_mega = (
+            self.use_mega_attention
+            and self.mega_wo_a is not None
+            and not pool.uniform_fp8
+            and isinstance(attn_backend, DeepseekV4MegaAttnBackend)
+        )
+
+        if use_mega:
+            if fused_wqkv is not None:
+                qkv = self._run_fused_wqkv(x_in, fused_wqkv)
+                q_raw = qkv[..., : self.q_lora_rank]
+                kv = qkv[..., self.q_lora_rank :]
+                if enable_multi_stream:
+                    current_stream = torch.get_device_module().current_stream()
+                    stream_kv = self.alt_streams[0]
+                    stream_kv.wait_stream(current_stream)
+                    with torch.get_device_module().stream(stream_kv):
+                        self._store_block_kv(
+                            kv=kv,
+                            positions=positions,
+                            forward_batch=forward_batch,
+                            attn_backend=attn_backend,
+                            pool=pool,
+                        )
+                    q = self._compute_q_mega_from_raw(q_raw)
+                    current_stream.wait_stream(stream_kv)
+                else:
+                    self._store_block_kv(
+                        kv=kv,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        attn_backend=attn_backend,
+                        pool=pool,
+                    )
+                    q = self._compute_q_mega_from_raw(q_raw)
+            elif enable_multi_stream:
+                current_stream = torch.get_device_module().current_stream()
+                stream_kv = self.alt_streams[0]
+                stream_kv.wait_stream(current_stream)
+                with torch.get_device_module().stream(stream_kv):
+                    kv = self.kv_proj_only(x_in)
+                    self._store_block_kv(
+                        kv=kv,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        attn_backend=attn_backend,
+                        pool=pool,
+                    )
+                q = self._compute_q_mega(x_in)
+                current_stream.wait_stream(stream_kv)
+            else:
+                kv = self.kv_proj_only(x_in)
+                self._store_block_kv(
+                    kv=kv,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                    pool=pool,
+                )
+                q = self._compute_q_mega(x_in)
+            return self._forward_mega(q, forward_batch, attn_backend, defer_all_reduce)
+
+        if self.use_mega_attention:
+            mhc.run_deferred_attn_stats_fork()
 
         local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False)
         q_padded: Optional[torch.Tensor] = None
@@ -264,12 +595,25 @@ class DSparkAttention(MqaAttentionBase):
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
-        if enable_multi_stream:
-            current_stream = torch.get_device_module().current_stream()
-            stream_kv = self.alt_streams[0]
-            stream_kv.wait_stream(current_stream)
-            with torch.get_device_module().stream(stream_kv):
-                kv = self.kv_proj_only(hidden_states)
+        if fused_wqkv is not None:
+            qkv = self._run_fused_wqkv(x_in, fused_wqkv)
+            q_raw = qkv[..., : self.q_lora_rank]
+            kv = qkv[..., self.q_lora_rank :]
+            if enable_multi_stream:
+                current_stream = torch.get_device_module().current_stream()
+                stream_kv = self.alt_streams[0]
+                stream_kv.wait_stream(current_stream)
+                with torch.get_device_module().stream(stream_kv):
+                    self._store_block_kv(
+                        kv=kv,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        attn_backend=attn_backend,
+                        pool=pool,
+                    )
+                q = self._compute_q_from_raw(q_raw, positions, q_out=q_out)
+                current_stream.wait_stream(stream_kv)
+            else:
                 self._store_block_kv(
                     kv=kv,
                     positions=positions,
@@ -277,10 +621,24 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+                q = self._compute_q_from_raw(q_raw, positions, q_out=q_out)
+        elif enable_multi_stream:
+            current_stream = torch.get_device_module().current_stream()
+            stream_kv = self.alt_streams[0]
+            stream_kv.wait_stream(current_stream)
+            with torch.get_device_module().stream(stream_kv):
+                kv = self.kv_proj_only(x_in)
+                self._store_block_kv(
+                    kv=kv,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                    pool=pool,
+                )
+            q = self._compute_q(x_in, positions, q_out=q_out)
             current_stream.wait_stream(stream_kv)
         else:
-            kv = self.kv_proj_only(hidden_states)
+            kv = self.kv_proj_only(x_in)
             self._store_block_kv(
                 kv=kv,
                 positions=positions,
@@ -288,7 +646,7 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(x_in, positions, q_out=q_out)
 
         if q_padded is not None:
             q = q_padded
@@ -377,12 +735,24 @@ class DSparkAttention(MqaAttentionBase):
             mhc.AttnOutput(out) if defer_all_reduce and self.attn_tp_size > 1 else out
         )
 
-    @staticmethod
-    def accepts_mxfp8_swizzled_input():
-        return False
+    def accepts_mxfp8_swizzled_input(self) -> bool:
+        if self._accepts_mxfp8_swizzled_input is not None:
+            return self._accepts_mxfp8_swizzled_input
+        ok = (
+            self.is_dsv41
+            and _is_cuda
+            and linear_accepts_mxfp8_swizzled_input(self.wq_a)
+            and linear_accepts_mxfp8_swizzled_input(self.wkv)
+            and not use_flashinfer_bi_quantizers(self.wq_a.weight.device)
+        )
+        self._accepts_mxfp8_swizzled_input = ok
+        return ok
 
     @staticmethod
     def accepts_deepgemm_mxfp8_input():
+        return False
+
+    def needs_bf16_input_with_mxfp8(self) -> bool:
         return False
 
 
@@ -471,12 +841,21 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         # draft step adds the bias, keeps the logits and selects in one pass.
         if per_partition == self.vocab_size:
             return
-        vocab_gather = make_vocab_gather(
-            shard_group,
-            local_width=per_partition,
-            prefer_nvlink=self._is_dsv41
-            and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
-        )
+        prefer_nvlink = self._is_dsv41 and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get()
+        if prefer_nvlink and shard_group is lm_head_vp_group():
+            from sglang.srt.distributed.device_communicators.vocab_exchange import (
+                vocab_gather_for,
+            )
+
+            vocab_gather = vocab_gather_for(
+                shard_group, local_width=per_partition, dtype=torch.float32
+            )
+        else:
+            vocab_gather = make_vocab_gather(
+                shard_group,
+                local_width=per_partition,
+                prefer_nvlink=prefer_nvlink,
+            )
         if shard_group.rank == 0:
             cls_name = type(vocab_gather).__name__
             logger.info("DSpark markov_w2 vocab gather: %s", cls_name)
@@ -508,6 +887,11 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         latent = self.get_prev_embeddings(prev_tokens)
         shard = self._tp_shard
         if shard is None:
+            if self._opt_markov_w2_bf16 and envs.SGLANG_OPT_DSPARK_BF16_STEP_BIAS.get():
+                # Keep the bias in BF16; the step add upcasts it to FP32.
+                return F.linear(
+                    latent.to(self.markov_w2.weight.dtype), self.markov_w2.weight
+                ), state
             return self.project_bias(latent), state
         weight_local = self.markov_w2.weight[
             shard.org_vocab_start : shard.org_vocab_end
@@ -649,7 +1033,11 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
         self, hidden_states, positions, forward_batch, quantized
     ):
         return self.self_attn(
-            positions, hidden_states, forward_batch, defer_all_reduce=True
+            positions,
+            hidden_states,
+            forward_batch,
+            x_quant=quantized,
+            defer_all_reduce=True,
         )
 
     def forward(self, positions, hidden_states, forward_batch):
@@ -659,7 +1047,7 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=False,
+            allow_cross_layer_fusion=True,
         )
 
 
@@ -807,6 +1195,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
 
         if self.uses_own_vocab_modules:
+            vp_group = lm_head_vp_group()
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -817,7 +1206,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 config.vocab_size,
                 config.hidden_size,
                 prefix=add_prefix("lm_head", prefix),
-                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                use_attn_tp_group=vp_group is None and get_parallel().enable_dp_lm_head,
+                tp_group=vp_group,
             )
         else:
             self.embed_tokens: Optional[nn.Module] = None
@@ -835,11 +1225,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
-            if lm_head_vp_spans_replicas():
-                raise ValueError(
-                    "DSpark does not support an --lm-head-vp-size group wider than "
-                    "one attention replica."
-                )
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -1051,6 +1436,19 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
         last = self.stages[-1]
         x = last.norm(x_post_hc)
+        return self._project_base_logits(x)
+
+    def compute_vp_base_logits(self, x, group, *, slot_rows: int):
+        from sglang.srt.distributed.device_communicators.vocab_exchange import (
+            hidden_all_gather,
+        )
+
+        features = self.collapse_hc_head(x)
+        hidden = self.stages[-1].norm(features)
+        hidden = hidden_all_gather(group, hidden, slot_rows=slot_rows)
+        return self._project_base_logits(hidden), features
+
+    def _project_base_logits(self, x):
         weight = self.lm_head.weight
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
@@ -1177,7 +1575,153 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
+            stage.self_attn.setup_mega_attention()
             stage.refresh_mhc_norm_weight_cache()
+            if isinstance(stage.self_attn, DSparkAttention):
+                stage.self_attn._invalidate_fused_wqkv_cache()
+
+    def enable_draft_mxfp8_autotune(self) -> int:
+        """Unlock FlashInfer tactic lookup/tuning for block-FP8-as-MXFP8 draft linears."""
+        if not envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.get():
+            return 0
+        unlocked = 0
+        for layer in self.modules():
+            if not isinstance(layer, LinearBase):
+                continue
+            method = layer.quant_method
+            if not isinstance(method, Fp8LinearMethod):
+                continue
+            if not method.block_fp8_as_mxfp8 or not bool(
+                layer.__dict__.get("block_fp8_mxfp8_ready", False)
+            ):
+                continue
+            backend = method.mxfp8_dense_backend
+            if backend is None or not (
+                backend.is_flashinfer_cutedsl() or backend.is_flashinfer_cutlass()
+            ):
+                continue
+            method.mxfp8_prefill_autotune_min_tokens = 1
+            unlocked += 1
+        return unlocked
+
+    def autotune_draft_mxfp8_kernels(
+        self, num_tokens: int, *, dtype: torch.dtype
+    ) -> int:
+        """Tune resident and fused MXFP8 draft GEMM layouts up to ``num_tokens``."""
+        if not envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.get():
+            return 0
+        if DeepseekV4ForCausalLMDSpark.enable_draft_mxfp8_autotune(self) == 0:
+            return 0
+        from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
+
+        tuned_tokens = map_to_hybrid_bucket_uncapped(max(1, num_tokens))
+        seen = set()
+        pin_tactic = batch_invariant_or_deterministic()
+
+        def _tune_weight_layout(
+            weight: torch.Tensor,
+            scale: torch.Tensor,
+            runner,
+        ) -> None:
+            if weight.numel() == 0:
+                return
+            key = (
+                weight.shape,
+                weight.stride(),
+                weight.dtype,
+                scale.shape,
+                scale.stride(),
+                scale.dtype,
+            )
+            if key in seen:
+                return
+            seen.add(key)
+            x = torch.zeros(
+                (tuned_tokens, weight.shape[1]),
+                dtype=dtype,
+                device=weight.device,
+            )
+            runner(x)
+            del x
+
+        for layer in self.modules():
+            if not isinstance(layer, LinearBase):
+                continue
+            method = layer.quant_method
+            if not isinstance(method, Fp8LinearMethod):
+                continue
+            if not (method.use_mxfp8 or method.block_fp8_as_mxfp8):
+                continue
+            if method.block_fp8_as_mxfp8 and not bool(
+                layer.__dict__.get("block_fp8_mxfp8_ready", False)
+            ):
+                continue
+            backend = method.mxfp8_dense_backend
+            if backend is None or not (
+                backend.is_flashinfer_cutedsl() or backend.is_flashinfer_cutlass()
+            ):
+                continue
+            _tune_weight_layout(
+                layer.weight,
+                layer.weight_scale_inv_swizzled,
+                lambda x, _m=method, _l=layer: _m.apply(_l, x),
+            )
+
+        for stage in self.stages:
+            if not isinstance(stage.self_attn, DSparkAttention):
+                continue
+            fused_wqkv = stage.self_attn._fused_wqkv_mxfp8_buffers()
+            if fused_wqkv is not None:
+                fused_w, fused_s = fused_wqkv
+                q_method = stage.self_attn.wq_a.quant_method
+                _tune_weight_layout(
+                    fused_w,
+                    fused_s,
+                    lambda x, _m=q_method, _w=fused_w, _s=fused_s: _m.w8a8_mxfp8_linear(
+                        input=x,
+                        weight=_w,
+                        weight_scale=_s,
+                        input_scale=None,
+                        bias=None,
+                        pin_tactic=pin_tactic,
+                    ),
+                )
+
+        wkv_linears = [
+            stage.self_attn.wkv
+            for stage in self.stages
+            if isinstance(stage.self_attn, DSparkAttention)
+        ]
+        stacked_wkv = stacked_wkv_mxfp8_weight_and_scale(wkv_linears=wkv_linears)
+        if stacked_wkv is not None and wkv_linears:
+            stacked_w, stacked_s = stacked_wkv
+            kv_method = wkv_linears[0].quant_method
+            if (
+                isinstance(kv_method, Fp8LinearMethod)
+                and kv_method.w8a8_mxfp8_linear is not None
+            ):
+                _tune_weight_layout(
+                    stacked_w,
+                    stacked_s,
+                    lambda x, _m=kv_method, _w=stacked_w, _s=stacked_s: (
+                        _m.w8a8_mxfp8_linear(
+                            input=x,
+                            weight=_w,
+                            weight_scale=_s,
+                            input_scale=None,
+                            bias=None,
+                            pin_tactic=pin_tactic,
+                        )
+                    ),
+                )
+
+        if seen:
+            logger.info(
+                "FlashInfer DSpark draft autotune: %d MXFP8 weight layouts at M=%d.",
+                len(seen),
+                tuned_tokens,
+            )
+        return len(seen)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

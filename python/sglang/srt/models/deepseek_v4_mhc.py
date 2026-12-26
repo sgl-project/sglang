@@ -275,6 +275,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    skip_bf16_output: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -314,6 +315,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    skip_bf16_output: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -332,6 +334,7 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        skip_bf16_output=skip_bf16_output,
     )
 
 
@@ -407,11 +410,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
 
+    use_sm103_mhc_mix = (
+        hc.sm103_packed is not None
+        and get_platform().device_sm == 103
+        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+    )
+    bf16_decode_max_m = 2048 if use_sm103_mhc_mix else 256
     bf16_decode_grid = (
         bf16_parts is not None
         and get_platform().is_sm100
         and get_platform().device_sm != 107
-        and x_flat.shape[0] <= 256
+        and x_flat.shape[0] <= bf16_decode_max_m
     )
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
@@ -935,6 +944,13 @@ def _post_fusion(
             quant=quant,
             moe_input=None if moe_input is None else moe_input.views(),
             residual_ready_before_pdl=True,
+            skip_output=(
+                quant
+                and next.skip_bf16_output
+                and not next.extend
+                and not is_in_prefill_graph_scope()
+                and envs.SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16.get()
+            ),
         )
         if quant:
             return HcState(

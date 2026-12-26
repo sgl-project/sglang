@@ -732,6 +732,149 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
             self.assertEqual(method.mxfp8_prefill_autotune_min_tokens, 1)
         self.assertIsNone(fallback.quant_method.mxfp8_prefill_autotune_min_tokens)
 
+    def test_dspark_draft_autotune_hook_and_fused_wqkv_parity(self):
+        from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
+            commit_kv_proj_fused,
+        )
+        from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+        from sglang.srt.models.deepseek_v4_dspark import (
+            DeepseekV4ForCausalLMDSpark,
+            DSparkAttention,
+        )
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        wq_a = self._ready_layer(256, 256)
+        wkv = self._ready_layer(128, 256)
+        config = DeepSeekV4Config(
+            architectures=["DeepseekV4ForCausalLM"],
+            quantization_config={},
+            rope_scaling={},
+            compress_ratios=[0],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+            hidden_size=256,
+            num_attention_heads=1,
+            q_lora_rank=256,
+            qk_nope_head_dim=64,
+            o_groups=1,
+            o_lora_rank=128,
+            max_position_embeddings=128,
+        )
+        config.head_dim = 128
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(attn_tp_rank=0, attn_tp_group=None),
+        ):
+            attn = DSparkAttention(config, layer_id=0)
+        attn.wq_a = wq_a
+        attn.wkv = wkv
+
+        # Rollback guard disables fused wqkv_a and draft autotune unlocking.
+        with envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.override(False):
+            self.assertIsNone(attn._fused_wqkv_mxfp8_buffers())
+            dummy_model = torch.nn.Module()
+            dummy_model.attn = attn
+            dummy_model.stages = [SimpleNamespace(self_attn=attn)]
+            self.assertEqual(
+                DeepseekV4ForCausalLMDSpark.enable_draft_mxfp8_autotune(dummy_model), 0
+            )
+            self.assertIsNone(wq_a.quant_method.mxfp8_prefill_autotune_min_tokens)
+
+        with envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.override(True):
+            dummy_model = torch.nn.Module()
+            dummy_model.attn = attn
+            dummy_model.stages = [SimpleNamespace(self_attn=attn)]
+            unlocked = DeepseekV4ForCausalLMDSpark.enable_draft_mxfp8_autotune(
+                dummy_model
+            )
+            self.assertEqual(unlocked, 2)
+            self.assertEqual(wq_a.quant_method.mxfp8_prefill_autotune_min_tokens, 1)
+            self.assertEqual(wkv.quant_method.mxfp8_prefill_autotune_min_tokens, 1)
+
+            fused_buffers = attn._fused_wqkv_mxfp8_buffers()
+            self.assertIsNotNone(fused_buffers)
+            x = torch.randn(32, 256, device="cuda", dtype=torch.bfloat16)
+            ref_q, _ = wq_a(x)
+            ref_kv, _ = wkv(x)
+            fused_out = attn._run_fused_wqkv(x, fused_buffers)
+            torch.testing.assert_close(fused_out[:, :256], ref_q, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(fused_out[:, 256:], ref_kv, atol=1e-2, rtol=1e-2)
+
+            # Pre-quantized Mxfp8SwizzledInput must match separate projections.
+            x_q, x_sf = fp8_utils.flashinfer_mxfp8_quantize(
+                x, is_sf_swizzled_layout=True, alignment=32
+            )
+            fused_quant_out = attn._run_fused_wqkv(
+                Mxfp8SwizzledInput(x_q, x_sf), fused_buffers
+            )
+            torch.testing.assert_close(
+                fused_quant_out[:, :256], ref_q, atol=1e-2, rtol=1e-2
+            )
+            torch.testing.assert_close(
+                fused_quant_out[:, 256:], ref_kv, atol=1e-2, rtol=1e-2
+            )
+
+            # CommitKvProj must forward pin_tactic=False once draft autotune is unlocked.
+            wkv_mock = mock.Mock(
+                return_value=torch.empty(32, 128, device="cuda", dtype=torch.bfloat16)
+            )
+            with mock.patch.object(wkv.quant_method, "w8a8_mxfp8_linear", wkv_mock):
+                commit_kv_proj_fused(main_x=x, wkv_linears=[wkv])
+            self.assertEqual(wkv_mock.call_args.kwargs.get("pin_tactic"), False)
+
+    @unittest.skipUnless(get_device_sm() == 103, "cuDNN dispatch requires SM103")
+    def test_sm103_cudnn_mxfp8_dispatch_and_rollback(self):
+        from sglang.srt.environ import envs
+
+        if not fp8_utils._cudnn_mxfp8_reuses_graphs():
+            self.skipTest("FlashInfer cuDNN override-shape support is required")
+
+        def quantize_random(rows, cols):
+            values = torch.randn((rows, cols), dtype=torch.bfloat16, device="cuda")
+            return fp8_utils.flashinfer_mxfp8_quantize(values * 0.125, True, 32)
+
+        for n, k, m, expected in (
+            (32768, 1280, 960, "cudnn"),
+            (25600, 6144, 960, "cudnn"),
+            (32768, 1280, 768, "cute-dsl"),
+            (5120, 8192, 960, "cute-dsl"),
+        ):
+            with self.subTest(n=n, k=k, m=m):
+                x, x_scale = quantize_random(m, k)
+                weight, weight_scale = quantize_random(n, k)
+                args = dict(
+                    input=x,
+                    weight=weight,
+                    weight_scale=weight_scale.reshape(-1),
+                    input_scale=x_scale,
+                    backend="cute-dsl",
+                )
+                with (
+                    mock.patch.object(
+                        fp8_utils,
+                        "flashinfer_mm_mxfp8",
+                        wraps=fp8_utils.flashinfer_mm_mxfp8,
+                    ) as gemm,
+                    envs.SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH.override(False),
+                ):
+                    reference = fp8_utils.flashinfer_mxfp8_blockscaled_linear(**args)
+                    self.assertEqual(gemm.call_args.kwargs["backend"], "cute-dsl")
+                with (
+                    mock.patch.object(
+                        fp8_utils,
+                        "flashinfer_mm_mxfp8",
+                        wraps=fp8_utils.flashinfer_mm_mxfp8,
+                    ) as gemm,
+                    envs.SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH.override(True),
+                ):
+                    output = fp8_utils.flashinfer_mxfp8_blockscaled_linear(**args)
+                    self.assertEqual(gemm.call_args.kwargs["backend"], expected)
+                torch.testing.assert_close(output, reference, rtol=5e-2, atol=1e-1)
+
 
 class TestFlashinferBatchInvariantMxfp8Dispatch(CustomTestCase):
     """The dense MXFP8 GEMM's route under the deterministic mode (no GPU work):

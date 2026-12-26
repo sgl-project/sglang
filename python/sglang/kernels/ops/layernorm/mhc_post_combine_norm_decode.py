@@ -138,6 +138,7 @@ def mhc_post_combine_norm_decode(
     quant: bool = False,
     moe_input: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = None,
     residual_ready_before_pdl: bool = False,
+    skip_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Return ``(updated_residual, normed_rows, q, sf)``; ``q``/``sf`` are None
     unless ``quant``. ``moe_input`` is ``MegaMoeInput.views()``: the normed rows
@@ -149,7 +150,7 @@ def mhc_post_combine_norm_decode(
         and x.is_cuda
         and x.ndim == 2
         and x.dtype == torch.bfloat16
-        and x.shape[0] <= 640
+        and x.shape[0] <= MAX_ROWS
         and x.shape[1] == 5120
         and x.is_contiguous()
         and residual.is_contiguous()
@@ -185,6 +186,7 @@ def mhc_post_combine_norm_decode(
             quant=quant,
             moe_input=moe_input,
             residual_ready_before_pdl=residual_ready_before_pdl,
+            skip_output=skip_output,
         )
 
     m = x.shape[0]
