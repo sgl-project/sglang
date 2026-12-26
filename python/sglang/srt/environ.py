@@ -921,6 +921,12 @@ class Envs:
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
+    # H50 bounded admission hold on a PD decode server: a transferred request
+    # waits in the waiting queue while the running batch is non-empty, for at
+    # most this many scheduler steps, then joins. 0 disables. Counted in steps
+    # (identical on every TP rank), not wall time. Length-blind: queue state and
+    # a constant only. Fake-bootstrap (warmup) and health-check requests skip it.
+    SGLANG_DISAGG_DECODE_ADMIT_HOLD_STEPS = EnvInt(0)
 
     # ===================================================================
     # Distributed and model-parallel runtime
