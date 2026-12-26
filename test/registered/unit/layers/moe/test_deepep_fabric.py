@@ -1,5 +1,6 @@
 """Check SAIL DeepEP FABRIC isolation and the dispatch dtype state switch."""
 
+import os
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,6 +25,21 @@ class _PlainBuffer:
     @staticmethod
     def get_low_latency_rdma_size_hint(tokens, hidden, ranks, experts):
         return tokens * hidden * ranks * experts
+
+    @staticmethod
+    def _normal_config():
+        return SimpleNamespace(
+            get_nvl_buffer_size_hint=lambda hidden_bytes, ranks: hidden_bytes,
+            get_rdma_buffer_size_hint=lambda hidden_bytes, ranks: hidden_bytes,
+        )
+
+    @classmethod
+    def get_dispatch_config(cls, ranks):
+        return cls._normal_config()
+
+    @classmethod
+    def get_combine_config(cls, ranks):
+        return cls._normal_config()
 
     def __init__(
         self,
@@ -162,6 +178,80 @@ class TestDeepEPFabric(CustomTestCase):
             envs.SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED.override(True),
         ):
             self.assertFalse(deepep.DeepEPBuffer.mnnvl_fabric_supported())
+
+
+class TestNvshmemMaxTeams(CustomTestCase):
+    """Regression tests for #61355: multi-node DeepEP exhausted NVSHMEM's
+    default team limit (max = 7) because nothing set NVSHMEM_MAX_TEAMS."""
+
+    def test_unset_env_gets_default_floor(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NVSHMEM_MAX_TEAMS", None)
+            deepep._set_nvshmem_max_teams()
+            self.assertEqual(
+                os.environ["NVSHMEM_MAX_TEAMS"],
+                str(deepep._NVSHMEM_MAX_TEAMS_DEFAULT),
+            )
+
+    def test_larger_user_value_is_preserved(self):
+        with patch.dict(os.environ, {"NVSHMEM_MAX_TEAMS": "1024"}):
+            deepep._set_nvshmem_max_teams()
+            self.assertEqual(os.environ["NVSHMEM_MAX_TEAMS"], "1024")
+
+    def test_smaller_user_value_is_raised_to_floor(self):
+        with patch.dict(os.environ, {"NVSHMEM_MAX_TEAMS": "7"}):
+            deepep._set_nvshmem_max_teams()
+            self.assertEqual(
+                os.environ["NVSHMEM_MAX_TEAMS"],
+                str(deepep._NVSHMEM_MAX_TEAMS_DEFAULT),
+            )
+
+    def test_malformed_user_value_raises_like_qp_depth(self):
+        with patch.dict(os.environ, {"NVSHMEM_MAX_TEAMS": "not-a-number"}):
+            with self.assertRaises(ValueError):
+                deepep._set_nvshmem_max_teams()
+
+    def test_buffer_creation_sets_floor_in_normal_mode_too(self):
+        """The floor must be in place before Buffer construction (where
+        DeepEP initializes NVSHMEM) for normal mode as well as
+        low-latency; #61355 crashed without any manual env vars."""
+        group = SimpleNamespace(size=lambda: 2)
+        seen_at_construction = {}
+
+        class _RecordingBuffer(_PlainBuffer):
+            def __init__(self, *args, **kwargs):
+                seen_at_construction["NVSHMEM_MAX_TEAMS"] = os.environ.get(
+                    "NVSHMEM_MAX_TEAMS"
+                )
+                super().__init__(*args, **kwargs)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NVSHMEM_MAX_TEAMS", None)
+            with ExitStack() as stack:
+                for context in (
+                    patch.dict(get_resources().buffers, {}, clear=True),
+                    patch.object(deepep, "Buffer", _RecordingBuffer, create=True),
+                    patch.object(deepep, "_is_npu", False),
+                    patch.object(
+                        deepep, "_is_mnnvl_fabric_supported", return_value=False
+                    ),
+                    patch.object(
+                        torch.cuda,
+                        "get_device_properties",
+                        return_value=SimpleNamespace(multi_processor_count=32),
+                    ),
+                ):
+                    stack.enter_context(context)
+                deepep.DeepEPBuffer.get_deepep_buffer(
+                    group,
+                    hidden_size=128,
+                    param_bytes=2,
+                    deepep_mode=DeepEPMode.NORMAL,
+                )
+        self.assertEqual(
+            seen_at_construction["NVSHMEM_MAX_TEAMS"],
+            str(deepep._NVSHMEM_MAX_TEAMS_DEFAULT),
+        )
 
 
 class TestDeepEPDispatcherDtype(CustomTestCase):
