@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for DeepSeek-V4-Flash on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [DeepSeek-V4-Flash Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details. On the 950PR/DT Series, each card is a single die, so `--tp-size` equals the card count for that role.
 </Note>
 
 ### Low Latency
@@ -16,6 +16,7 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count w
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16cards-in128k-out1k-prefix90-20ms) |
 | DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation (CP off) | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16cards-in128k-out1k-prefix90-off-cp-20ms) |
+| DeepSeek-V4-Flash | 950PR/DT Series | 4 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 7ms | 23s | Native | [Optimal Configuration](#deepseek-v4-flash-native-4p-950pr/dt-series-in64k-out1k-prefix90-7ms) |
 
 ### High Throughput
 
@@ -143,6 +144,100 @@ python -m sglang.benchmark.server_traffic \
     --warmup-requests 32 \
     --request-rate inf
 ```
+
+### DeepSeek-V4-Flash Native 4P 950PR/DT Series IN64K OUT1K PREFIX90 7ms
+
+**Model**: DeepSeek-V4-Flash
+
+**Hardware**: 950PR/DT Series
+
+**Cards**: 4
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: Native
+
+**Dataset**: 64k+1k (90% prefix cache hit rate)
+
+**TPOT**: 7ms
+
+**TTFT**: 23s
+
+#### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the DeepSeek-V4-Flash-0731 weights
+# ============================================================
+
+MODEL_PATH=/path/to/DeepSeek-V4-Flash-0731
+
+export SGLANG_USE_FIA_NZ=1
+export SGLANG_NPU_USE_MULTI_STREAM=1
+export HCCL_OP_EXPANSION_MODE=AIV
+
+python3 -m sglang.launch_server \
+    --model-path "${MODEL_PATH}" \
+    --page-size 128 \
+    --tp-size 4 \
+    --trust-remote-code \
+    --device npu \
+    --attention-backend dsv4 \
+    --watchdog-timeout 9000 \
+    --host 127.0.0.1 --port 6688 \
+    --mem-fraction-static 0.72 \
+    --max-running-requests 32 \
+    --prefill-max-requests 32 \
+    --chunked-prefill-size 65536 \
+    --max-prefill-tokens 65536 \
+    --cuda-graph-bs-decode 1 2 4 8 \
+    --enable-dp-lm-head \
+    --attn-dp-size 4 \
+    --reasoning-parser deepseek-v4 \
+    --speculative-algorithm DSPARK \
+    --speculative-draft-attention-backend ascend \
+    --speculative-num-draft-tokens 7 \
+    --speculative-dspark-block-size 6
+```
+
+<Note>
+This recipe keeps prefix caching enabled for shared-prefix workloads; do not pass `--disable-radix-cache`. For long-context workloads, keep `--max-running-requests` within the available KV capacity and keep `--cuda-graph-bs-decode` close to the typical per-rank decode batch to leave memory for KV cache. For high-concurrency random-input workloads, increase concurrency at the cost of higher TPOT. Prefill CP is not used in this 950PR/DT configuration.
+</Note>
+
+#### Accuracy Check
+
+```bash Command
+sgl-eval run gsm8k \
+    --model "${MODEL_PATH}" \
+    --base-url http://localhost:6688/v1 \
+    --num-examples 10 \
+    --max-tokens 2048
+```
+
+The recorded run scored `100.00%` on 10 GSM8K examples with no truncated or errored responses.
+
+#### Benchmark
+
+The recorded run used 20 requests in one shared-prefix group, each with a 57,600-token shared prefix, a 6,400-token unique suffix, and 1,000 output tokens.
+
+```bash Command
+python3 -m sglang.benchmark.server_traffic \
+    --dataset-name generated-shared-prefix \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 6688 \
+    --gsp-num-groups 1 \
+    --gsp-prompts-per-group 20 \
+    --gsp-system-prompt-len 57600 \
+    --gsp-question-len 6400 \
+    --gsp-output-len 1000 \
+    --max-concurrency 20 \
+    --num-prompts 20 \
+    --request-rate inf
+```
+
+Recorded results at concurrency 20: mean TPOT 6.73 ms, mean TTFT 22.97 s, output throughput 655.40 tok/s, total throughput 43,536.80 tok/s, and mean accept length 5.99.
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
