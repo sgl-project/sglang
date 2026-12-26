@@ -28,7 +28,7 @@ class RobertaClassificationHead(nn.Module):
         self.out_proj = nn.Linear(config.hidden_size, config.num_labels)
 
     def forward(self, features, **kwargs):
-        x = features[0, :]  # take <s> token (equiv. to [CLS])
+        x = features[..., 0, :]  # take <s> token (equiv. to [CLS])
         x = self.dense(x)
         x = torch.tanh(x)
         x = self.out_proj(x)
@@ -293,7 +293,7 @@ class XLMRobertaForSequenceClassification(nn.Module):
             config=config, quant_config=quant_config, prefix=prefix
         )
         self.classifier = RobertaClassificationHead(config)
-        self.pooler = CrossEncodingPooler(config, self.classifier, self.roberta.pooler)
+        self.pooler = CrossEncodingPooler(config, self.classifier, batch_cls=True)
 
     def forward(
         self,
