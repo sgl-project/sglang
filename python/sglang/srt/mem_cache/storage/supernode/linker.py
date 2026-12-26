@@ -276,11 +276,31 @@ class SupernodeLinker(UnifiedCacheLinker):
                             split,
                             fb_idx,
                         )
+        backup_fallback = None
+        if best_peer is not None and best_split > 0:
+            order = (
+                [best_fallback]
+                + [i for i in range(len(self.fallback_linkers)) if i != best_fallback]
+                if best_fallback is not None
+                else list(range(len(self.fallback_linkers)))
+            )
+            for fb_idx in order:
+                if best_split == best_pages:
+                    # Pure peer plan: the backup must cover the whole prefix.
+                    if fallback_suffix_ends[fb_idx][0] >= best_pages:
+                        backup_fallback = fb_idx
+                        break
+                elif all(rows[2 * (num_peers + fb_idx)][1 : best_split + 1]):
+                    # Spliced plan: the backup must cover the peer-owned
+                    # [0..best_split] span it would replace.
+                    backup_fallback = fb_idx
+                    break
         return best_pages, partial(
             self._prefetch,
             peer=best_peer,
             split=best_split,
             fallback=best_fallback,
+            backup_fallback=backup_fallback,
         )
 
     def _prefetch(
@@ -289,6 +309,7 @@ class SupernodeLinker(UnifiedCacheLinker):
         peer: int | None,
         split: int,
         fallback: int | None,
+        backup_fallback: int | None = None,
     ) -> Future[bool] | None:
         pages = len(next(t for t in transfers if t.name == PoolName.KV).keys)
         logger.debug(
@@ -302,7 +323,15 @@ class SupernodeLinker(UnifiedCacheLinker):
         if not split:
             return self.fallback_linkers[fallback].prefetch(transfers)
         if split == pages:
-            return self.peer_tier.prefetch(transfers, peer)
+            peer_future = self.peer_tier.prefetch(transfers, peer)
+            if backup_fallback is not None:
+                peer_future = _cascade_on_failure(
+                    peer_future,
+                    lambda: self.fallback_linkers[backup_fallback].prefetch_direct(
+                        transfers
+                    ),
+                )
+            return peer_future
 
         peer_transfers, fallback_transfers = [], []
         for transfer in transfers:
@@ -326,6 +355,13 @@ class SupernodeLinker(UnifiedCacheLinker):
                     )
                 )
         peer_future = self.peer_tier.prefetch(peer_transfers, peer)
+        if backup_fallback is not None:
+            peer_future = _cascade_on_failure(
+                peer_future,
+                lambda: self.fallback_linkers[backup_fallback].prefetch_direct(
+                    peer_transfers
+                ),
+            )
         try:
             fallback_future = self.fallback_linkers[fallback].prefetch(
                 fallback_transfers
@@ -390,6 +426,51 @@ class SupernodeLinker(UnifiedCacheLinker):
             self.peer_tier.close()
         for fallback in self.fallback_linkers:
             fallback.close()
+
+
+def _cascade_on_failure(
+    primary: Future[bool] | None, fallback_submit
+) -> Future[bool] | None:
+    if primary is None:
+        return fallback_submit()
+    out: Future[bool] = Future()
+    # A running result cannot be cancelled while a child may still write slots.
+    out.set_running_or_notify_cancel()
+
+    def propagate(child: Future[bool]) -> None:
+        if out.done():
+            return
+        try:
+            out.set_result(child.result() is True)
+        except Exception:
+            out.set_result(False)
+
+    def on_primary(done: Future[bool]) -> None:
+        if out.done():
+            return
+        if done.cancelled():
+            out.set_result(False)
+            return
+        try:
+            if done.result() is True:
+                out.set_result(True)
+                return
+        except Exception:
+            pass
+        if out.done():
+            return
+        try:
+            backup = fallback_submit()
+        except Exception:
+            logger.warning("Supernode backup prefetch submission failed", exc_info=True)
+            backup = None
+        if backup is None:
+            out.set_result(False)
+        else:
+            backup.add_done_callback(propagate)
+
+    primary.add_done_callback(on_primary)
+    return out
 
 
 def _join_transfers(*transfers: Future[bool] | None) -> Future[bool] | None:
