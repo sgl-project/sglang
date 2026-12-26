@@ -882,6 +882,53 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(rows[0].prompt_len, 100)
         self.assertEqual(rows[1].prompt_len, 50)
 
+    def test_agentic_trace_prompt_len_uses_first_non_empty_turn(self):
+        trace = {
+            "metadata": {"source": "test"},
+            "conversations": [
+                [
+                    {"messages": [], "prompt_tokens": 0},
+                    {
+                        "messages": [{"role": "user", "content": "Run the tests."}],
+                        "prompt_tokens": 50,
+                    },
+                ],
+                [
+                    {"messages": [], "prompt_tokens": None},
+                    {
+                        "messages": [{"role": "user", "content": "Run the tests."}],
+                        "prompt_tokens": 50,
+                    },
+                ],
+                [
+                    {"messages": []},
+                    {
+                        "messages": [{"role": "user", "content": "Run the tests."}],
+                        "prompt_tokens": 50,
+                    },
+                ],
+            ],
+        }
+        path = self.tmpdir_path / "agentic_trace_leading_empty_turn.json"
+        with open(path, "w") as f:
+            json.dump(trace, f)
+
+        args = make_args(
+            dataset_name="agentic-trace",
+            dataset_path=str(path),
+            num_prompts=10,
+        )
+        rows = AgenticTraceDataset.from_args(args).load(self.tokenizer)
+
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([row.prompt_len for row in rows], [50, 50, 50])
+        self.assertTrue(
+            all(
+                row.prompt == [[{"role": "user", "content": "Run the tests."}]]
+                for row in rows
+            )
+        )
+
     def test_agentic_trace_offset_and_max_turns(self):
         dataset_path = self._write_agentic_trace_json()
         args = make_args(
