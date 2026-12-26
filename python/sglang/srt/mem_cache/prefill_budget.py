@@ -480,9 +480,12 @@ class PrefillBudget:
             return (
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
             )
+        # The peak already charges each decode's last token, which is never
+        # stored, and the reserve, so a price equal to the room still fits.
+        # A strict check refused the request at the length the door clip keeps.
         return (
             decode_projection.paged_input + decode_projection.peak_tokens()
-            < self.remaining_current
+            <= self.remaining_current
         )
 
     def _write_storage_tokens(self, write: PrefillWrite) -> int:

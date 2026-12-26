@@ -20,6 +20,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.mem_cache import prefill_budget
+from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
     SWATokenToKVPoolAllocator,
@@ -882,12 +883,30 @@ class TestDecodeProjection(unittest.TestCase):
         node = ("prefix", 100)
         # The prefix stays held until the later of its users finishes.
         first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
-        self.assertTrue(self._fits(47, first, last))
-        self.assertFalse(self._fits(46, first, last))
+        self.assertTrue(self._fits(46, first, last))
+        self.assertFalse(self._fits(45, first, last))
         # It comes back once, not once per user.
         users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
-        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
-        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertTrue(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(190, *users, DecodingRequest(300, 5)))
+
+    def test_a_request_at_the_door_clip_limit_is_admitted_on_an_idle_pool(self):
+        # The door clip keeps up to this many new tokens for a 100-token prompt
+        # in a 1000-row pool; the overhead page is part of the paged input.
+        allocator = SimpleNamespace(page_size=1)
+        limit = BaseTokenToKVPoolAllocator.max_new_tokens_for_memory(
+            allocator,
+            100,
+            1 << 30,
+            token_capacity=1000,
+            sliding_window_size=None,
+            chunk_size=None,
+            prefill_retire_lag=0,
+            eviction_interval=0,
+        )
+        available = 1000 - (100 + allocator.page_size)
+        self.assertTrue(self._fits(available, DecodingRequest(limit, 0)))
+        self.assertFalse(self._fits(available, DecodingRequest(limit + 1, 0)))
 
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)

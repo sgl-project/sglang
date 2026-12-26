@@ -1188,7 +1188,7 @@ class TestPrefillAdder(CustomTestCase):
 
         # Its 600 tokens left at ratio 0.3 are charged 180, though its output
         # already passes 1000 * 0.3.
-        for available, admitted in ((292, False), (293, True)):
+        for available, admitted in ((291, False), (292, True)):
             with self.subTest("estimated", available=available):
                 running = req("running", 1000, False, output_len=400)
                 self.assertEqual(
