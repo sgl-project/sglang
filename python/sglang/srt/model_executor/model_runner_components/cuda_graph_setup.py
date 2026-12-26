@@ -686,6 +686,20 @@ def capture_prefill_graph(
 
     prefill_config = get_exec().graph.cuda_graph_config.prefill
     prefill_backend = prefill_config.backend
+    if prefill_backend in (Backend.BREAKABLE, Backend.TC_PIECEWISE):
+        from sglang.srt.layers.utils.training_free_loop import loop_has_recurrent_state
+
+        # A token bucket can replay with more requests than it captured.
+        # Captured row saves would then miss state updated by the eager mixer.
+        raw_loop = get_model().training_free_loop
+        if raw_loop and loop_has_recurrent_state(
+            raw_loop, model_runner.model_config.hf_config
+        ):
+            logger.warning(
+                "Using eager prefill for a recurrent training-free loop because "
+                "segmented graphs cannot replay variable request rows."
+            )
+            return result(eager_runner)
     parallel = get_parallel()
     from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 
