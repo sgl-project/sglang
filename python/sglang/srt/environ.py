@@ -2523,6 +2523,12 @@ class Envs:
     # torch's Philox state + greedy argmax). Same distribution as the Gumbel sampler.
     SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE = EnvBool(False)
     SGLANG_OPT_USE_INKLING_SHEARED_BIAS = EnvBool(True)
+    # JSON expert placement for Inkling-2 routed experts under expert parallelism:
+    # {"slots": {"<layer_id>": [logical expert held by each physical slot]}};
+    # rank r owns slots [r*E/ep, (r+1)*E/ep). Must be identical on every rank:
+    # startup fails if ranks differ, including when only some of them set it.
+    # Unset keeps contiguous placement.
+    SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE = EnvStr(None)
     # Use the autotuned JIT all-reduce, falling back to torch multimem for
     # shapes where it wins.
     SGLANG_OPT_USE_INKLING_CUSTOM_AR = EnvBool(True)

@@ -2287,19 +2287,32 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        placement_file = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.get()
+        if placement_file is not None and shard_config["ep"] > 1:
+            # Presharded expert rows are stored in the file's slot order,
+            # which the structural signature (names, shapes, dtypes) does not capture.
+            shard_config["inkling2_expert_placement"] = self._file_cache_tag(
+                placement_file
+            )
         return shard_config
 
     @staticmethod
     def _normalize_init_expert_location(value: Optional[str]) -> Optional[str]:
         if value is None or value == "trivial":
             return value
-        if value.endswith((".json", ".pt")) and os.path.isfile(value):
-            h = hashlib.sha1()
-            with open(value, "rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(chunk)
-            return f"file:{os.path.basename(value)}:sha1:{h.hexdigest()[:16]}"
+        if value.endswith((".json", ".pt")):
+            return PreshardedModelLoader._file_cache_tag(value)
         return value
+
+    @staticmethod
+    def _file_cache_tag(path: str) -> str:
+        if not os.path.isfile(path):
+            return path
+        h = hashlib.sha1()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return f"file:{os.path.basename(path)}:sha1:{h.hexdigest()[:16]}"
 
     def _build_subfolder_name(self, shard_config: Dict[str, Any]) -> str:
         combined = hashlib.sha1(
