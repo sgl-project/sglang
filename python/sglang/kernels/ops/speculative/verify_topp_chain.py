@@ -32,7 +32,8 @@ CLUSTER = 8
 THREADS = int(os.environ.get("SGLANG_OPT_H77_TOPP_THREADS", "1024"))
 assert THREADS in (256, 384, 512, 768, 1024), THREADS
 MAX_ITEMS = 32
-MAX_VOCAB = CLUSTER * THREADS * MAX_ITEMS
+# The served bound (at 1024 threads), independent of the H77 thread override.
+MAX_VOCAB = CLUSTER * 1024 * MAX_ITEMS
 MAX_ROWS = 65535
 # StateSlot of the kernel: step, arrive, rows with > 1 round, rows at the round cap.
 STATE_SLOTS = 4
