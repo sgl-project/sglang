@@ -89,8 +89,9 @@ _SPEC_REGISTRY: dict[str, ComfyUICheckpointSpec] = {}
 
 
 # Per-layer comfy_quant formats verified on the H3 single-file path: Comfy-Org's
-# int8_convrot and fp8_scaled files. Their w6a8_int8 file has no SGLD kernel.
-_H3_SERIALIZED_FORMATS = frozenset({"int8_tensorwise", "float8_e4m3fn"})
+# int8_convrot and fp8_scaled files, plus W4A4 (convrot_w4a4) checkpoints.
+# Their w6a8_int8 file has no SGLD kernel.
+_H3_SERIALIZED_FORMATS = frozenset({"int8_tensorwise", "float8_e4m3fn", "convrot_w4a4"})
 
 
 def register_comfyui_checkpoint(
