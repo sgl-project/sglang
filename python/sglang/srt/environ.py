@@ -1383,6 +1383,9 @@ class Envs:
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
     SGLANG_ROCM_DISABLE_LINEARQUANT = EnvBool(False)
+    # GLM-5.3-Flash KDA decode on gfx942 from a prebuilt code object
+    # (kernels/ops/attention/linear/kda_decode_gfx942), bit-identical to Triton.
+    SGLANG_ROCM_KDA_DECODE_GFX942 = EnvBool(True)
     USE_ROCM_AITER_ROPE_BACKEND = EnvStr("0")
     # Enable dual-stream MoE (shared experts vs routed experts) on the
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
