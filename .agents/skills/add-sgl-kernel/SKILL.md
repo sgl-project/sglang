@@ -1,6 +1,6 @@
 ---
 name: add-sgl-kernel
-description: Step-by-step tutorial for adding a heavyweight AOT CUDA/C++ kernel to sgl-kernel (including tests & benchmarks)
+description: Add a heavyweight AOT CUDA/C++ kernel to sgl-kernel with tests and benchmarks.
 ---
 
 # Tutorial: Adding a New Kernel to `sgl-kernel` (AOT / Heavyweight)
@@ -20,16 +20,14 @@ Add a new operation that scales each element of a tensor by a scalar factor:
 - Supported dtypes: **FP16 (`torch.float16`), BF16 (`torch.bfloat16`), FP32 (`torch.float32`)**
   - Dispatched via `DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16` macro (defined in `python/sglang/kernels/aot/include/utils.h`)
 
-## Two rules of thumb (must follow)
+## When to use AOT (`sgl-kernel`) vs JIT
 
-1. **Prefer `python/sglang/kernels/jit` first** when the kernel does **not** depend on CUTLASS or another large C++ project. This is the default path for lightweight kernels that benefit from rapid iteration.
-2. **Prefer `sgl-kernel`** when the kernel **does** depend on CUTLASS or another large C++ project, or when it should be part of the AOT wheel / torch op registration flow.
-3. **Exception**: if the dependency is `flashinfer`, or CUTLASS that is already provided through `flashinfer`, the kernel can still be implemented as `jit_kernel`.
+Use `sgl-kernel` (AOT) when the kernel depends on CUTLASS or another large C++ project, or belongs in the AOT wheel / torch op registration flow. For lightweight kernels (including those using `flashinfer` or CUTLASS via `flashinfer`), prefer [add-jit-kernel](../add-jit-kernel/SKILL.md); see [kernel-organization](../kernel-organization/SKILL.md) for namespace and ownership rules.
 
-In addition, every new kernel must ship with:
+Every new kernel must ship with:
 
 - **Tests** (pytest)
-- **A benchmark script** (`marker.do_bench` from `sglang.kernels.jit.benchmark` — it works for any callable, not only JIT kernels)
+- **A benchmark script** using `marker.do_bench` from `sglang.kernels.jit.benchmark` (works for any callable, not only JIT kernels; see [benchmark-marker.md](../add-jit-kernel/references/benchmark-marker.md))
 
 ---
 
@@ -51,8 +49,8 @@ You will typically touch these files/areas:
 
 Pick the right subdirectory:
 
-- `csrc/elementwise/` — for element-wise ops (our example)
-- `csrc/gemm/`, `csrc/attention/`, `csrc/moe/` — for other categories
+- `csrc/elementwise/` -- for element-wise ops (our example)
+- `csrc/gemm/`, `csrc/attention/`, `csrc/moe/` -- for other categories
 
 Create `python/sglang/kernels/aot/csrc/elementwise/scale.cu`:
 
@@ -177,17 +175,7 @@ def scale(
     factor: float,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """
-    Element-wise scale: out = input * factor.
-
-    Supported dtypes: torch.float16, torch.bfloat16, torch.float32.
-
-    Parameters
-    ----------
-    input  : CUDA input tensor
-    factor : scale factor (float)
-    out    : optional pre-allocated CUDA output tensor (same shape/dtype as input)
-    """
+    """Scale CUDA tensor `input` by `factor` into `out` (fp16, bf16, fp32)."""
     if out is None:
         out = torch.empty_like(input)
     torch.ops.sgl_kernel.scale.default(out, input, factor)
@@ -263,7 +251,7 @@ if __name__ == "__main__":
 
 ## Step 7: Add a benchmark (required)
 
-Every benchmark must account for L2 cache reuse — see [`rules/kernel-benchmark.md`](../../../.claude/rules/kernel-benchmark.md).
+Every benchmark must account for L2 cache reuse -- see [`rules/kernel-benchmark.md`](../../../.claude/rules/kernel-benchmark.md) and [benchmark-marker.md](../add-jit-kernel/references/benchmark-marker.md).
 
 Create `python/sglang/kernels/aot/benchmark/bench_scale.py`:
 
@@ -356,8 +344,8 @@ Blackwell coverage signal for AOT `sgl-kernel` changes.
 - `python/sglang/kernels/aot/include/sgl_kernel_ops.h`
 - `python/sglang/kernels/aot/csrc/common_extension.cc`
 - `python/sglang/kernels/aot/CMakeLists.txt`
-- `python/sglang/kernels/aot/include/utils.h` — `DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16` macro and friends
-- `python/sglang/kernels/aot/csrc/elementwise/activation.cu` — reference for the FP16/BF16/FP32 dispatch pattern
+- `python/sglang/kernels/aot/include/utils.h` -- `DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16` macro and friends
+- `python/sglang/kernels/aot/csrc/elementwise/activation.cu` -- reference for the FP16/BF16/FP32 dispatch pattern
 
 ## Summary of AOT Wheel Files Created/Modified
 
