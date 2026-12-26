@@ -424,6 +424,14 @@ class CompletionRequest(PDRoutingFields):
     # For custom metric labels
     custom_labels: Optional[Dict[str, str]] = None
 
+    @field_validator("max_tokens", mode="before")
+    @classmethod
+    def validate_max_tokens_type(cls, v):
+        # Lax int parsing would read a boolean as a 0- or 1-token limit.
+        if isinstance(v, bool):
+            raise ValueError("max_tokens must not be a boolean")
+        return v
+
     @field_validator("max_tokens")
     @classmethod
     def validate_max_tokens_positive(cls, v):
