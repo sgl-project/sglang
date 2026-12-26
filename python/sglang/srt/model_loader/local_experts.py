@@ -50,13 +50,15 @@ class OtherRankExperts:
 
 
 def other_rank_experts(model: nn.Module) -> Optional[OtherRankExperts]:
-    """Built from the model's MoE layers that report the experts they store,
-    or None if no layer leaves any expert to another rank."""
+    """Built from the model's MoE layers, or None if no layer leaves any
+    expert to another rank."""
+    # The MoE layer module imports this package's weight_utils.
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
     stored: Dict[int, FrozenSet[int]] = {}
     read_all: Set[int] = set()
     for name, module in model.named_modules():
-        stored_ids = getattr(module, "stored_checkpoint_expert_ids", None)
-        if stored_ids is None:
+        if not isinstance(module, FusedMoE):
             continue
         # The checkpoint names carry the same `layers.N` as the module names;
         # `layer_id` need not equal it, so it is only the fallback.
@@ -64,7 +66,7 @@ def other_rank_experts(model: nn.Module) -> Optional[OtherRankExperts]:
         layer = int(match.group(1)) if match else getattr(module, "layer_id", None)
         if not isinstance(layer, int):
             continue
-        ids = stored_ids()
+        ids = module.stored_checkpoint_expert_ids()
         if ids is None:
             read_all.add(layer)
         else:

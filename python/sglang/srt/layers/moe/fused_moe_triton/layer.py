@@ -1439,15 +1439,19 @@ class FusedMoE(torch.nn.Module):
         mapped checkpoint, which it drops or copies; keeping one would keep its
         whole shard mapped."""
         params = list(self.parameters(recurse=False))
-        if not params or isinstance(self.quant_method, KTEPWrapperMethod):
+        if isinstance(self.quant_method, KTEPWrapperMethod):
             return None
-        for param in params:
-            # A tensor that holds every expert, or a loader other than ours
-            # (paged experts keep a host table of every expert), needs them all.
-            if getattr(param, "_sglang_require_global_experts", False):
-                return None
-            if getattr(param, "weight_loader", None) != self.weight_loader:
-                return None
+        # A loader other than ours (paged experts keep a host table of every
+        # expert) needs them all.
+        if any(getattr(p, "weight_loader", None) != self.weight_loader for p in params):
+            return None
+        # A tensor that holds every expert, such as ModelOpt NVFP4's input
+        # scales, still gets the other experts' tensors and copies them.
+        params = [
+            p for p in params if not getattr(p, "_sglang_require_global_experts", False)
+        ]
+        if not params:
+            return None
         metadata = (
             get_global_expert_location_metadata() if self.uses_expert_location else None
         )
