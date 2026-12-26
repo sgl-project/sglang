@@ -342,9 +342,13 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     RECORD_STEP_TIME,
     PrefillStats,
     SchedulerMetricsReporter,
+    _prefill_attention_pairs,
 )
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
+)
+from sglang.srt.managers.scheduler_components.output_sender import (
+    SchedulerOutputCallback,
 )
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
@@ -431,6 +435,9 @@ from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
+from sglang.srt.multimodal.transport.paired_shm_cache import (
+    clear_mm_shm_receiver_cache,
+)
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
@@ -461,6 +468,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -473,9 +481,6 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.speculative.spec_sampling_mask import (
-    validate_spec_sampling_mask_request,
-)
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
@@ -563,19 +568,20 @@ def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
     step_us: int,
-    generated: int,
+    generated: Optional[int] = None,
 ) -> None:
+    """Add one step to [n, Σb, Σt, Σb², Σb·t] and, with ``generated``, Σg."""
     if batch_size <= 0 or step_us <= 0:
         return
     b = float(batch_size)
     t = float(step_us)
-    g = float(generated)
     totals[0] += 1.0
     totals[1] += b
     totals[2] += t
     totals[3] += b * b
     totals[4] += b * t
-    totals[5] += g
+    if generated is not None:
+        totals[5] += float(generated)
 
 
 _is_npu = is_npu()
@@ -596,6 +602,9 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # The gang's decode moments, set in init_load_inquirer; a scheduler built
+    # without it (a test double) records no gang step.
+    decode_moment_gang_totals: Optional[list[float]] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -627,11 +636,25 @@ class Scheduler(
         self,
         server_args: ServerArgs,
         port_args: PortArgs,
+        *,
+        output_sink: Optional[SchedulerOutputCallback] = None,
     ):
+        """
+        Args:
+            output_sink: If given, called with each scheduler output (token outputs,
+                aborts, control replies) instead of sending it to the tokenizer or
+                detokenizer over ZMQ, on every rank it is passed to. Outputs are
+                not detokenized: token outputs arrive as `BatchTokenIDOutput`.
+                The callback runs on the scheduler thread inside the event loop,
+                so it must return quickly.
+        """
         # NOTE: KEEP THE FOLLOWING CODE STYLE for this function:
         # Keep __init__ as an orchestrator: sequence init_* and maybe_init_* calls
         # with minimal glue. Move substantial component-specific logic into
         # dedicated methods instead of adding inline blocks here.
+        from sglang.srt.kernel_plugins.megakernel import check_oot_megakernel_worker
+
+        check_oot_megakernel_worker(server_args)
         self.init_startup_timing_begin()
         self.is_initializing = True
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
@@ -703,7 +726,7 @@ class Scheduler(
         self.init_metrics_collector()
 
         # Init inter-process communication
-        self.init_ipc_channels(port_args)
+        self.init_ipc_channels(port_args, output_sink)
         self.init_idle_sleeper()
 
         # Init tokenizer
@@ -1000,7 +1023,9 @@ class Scheduler(
         )
         self.metrics_collector = self.metrics_collector_context.collector
 
-    def init_ipc_channels(self, port_args: PortArgs):
+    def init_ipc_channels(
+        self, port_args: PortArgs, output_sink: Optional[SchedulerOutputCallback] = None
+    ):
         is_rank_zero = is_scheduler_io_rank()
         self.ipc_channels = SchedulerIpcChannels.create(
             port_args=port_args,
@@ -1015,6 +1040,7 @@ class Scheduler(
                 or get_observability().enable_metrics_for_all_schedulers
             ),
             enable_scripted_runtime=envs.SGLANG_TEST_SCRIPTED_RUNTIME.get(),
+            output_sink=output_sink,
         )
 
         self.load_snapshot_writer = None
@@ -1469,7 +1495,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker._draft_model_runners()
+                    self.draft_worker.draft_model_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -1550,8 +1576,10 @@ class Scheduler(
         set_random_seed(self.random_seed)
 
         # Print debug info
+        # The server's device, not the runner's: MLX runs its Torch side on the host.
+        memory_device = get_device().device
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
-            self.device, get_device().gpu_id, empty_cache=False
+            memory_device, get_device().gpu_id, empty_cache=False
         )
         if get_parallel().tp_rank == 0:
             logger.info(
@@ -1560,7 +1588,7 @@ class Scheduler(
                 f"max_prefill_tokens={self.max_prefill_tokens}, "
                 f"max_running_requests={self.max_running_requests}, "
                 f"context_len={self.model_config.context_len}, "
-                f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
+                f"{'available_cpu_mem' if memory_device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
 
@@ -1684,6 +1712,8 @@ class Scheduler(
             # exact depth off the page grid.
             share_history_supported=not self.is_hybrid_ssm
             or tracks_exact_state_depth(self.model_config),
+            mm_eviction_supported=get_resolved_model_impl(self.model_config)
+            != ModelImpl.TRANSFORMERS,
             attention_eviction_supported=(
                 self.model_config.model_is_mrope
                 and getattr(attn_backend, "supports_retained_recurrent_state", False)
@@ -3404,6 +3434,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
+            metrics_collector=self.metrics_collector,
             local_relay=self._hosts_rust_server()
             and get_serving().grpc_port is not None,
         )
@@ -3421,9 +3452,16 @@ class Scheduler(
 
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
+        self.total_prefill_attention_pairs = 0
         self.total_prefill_busy_us = 0
         self.total_prefill_steps = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
+        # The gang's decode moments [n, ΣB, Σt, ΣB², ΣB·t] (_record_gang_step);
+        # they stay zero on every rank but DP gather slot 0.
+        self.decode_moment_gang_totals: list[float] = [0.0] * 5
+        self._prev_gang_launch: Optional[Tuple[int, float]] = None
+        # Launches in a row whose batch carried a gang batch.
+        self._gang_decode_run = 0
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
         self._sched_idled = False
@@ -3464,9 +3502,13 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: (
                 self.total_prefill_uncached_tokens
             ),
+            get_total_prefill_attention_pairs=lambda: (
+                self.total_prefill_attention_pairs
+            ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_total_prefill_steps=lambda: self.total_prefill_steps,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_decode_moment_gang_totals=lambda: self.decode_moment_gang_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
             # them; the receiver counts a TokenizerManager's.
@@ -4110,7 +4152,6 @@ class Scheduler(
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )
-            # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
             # A turn the session rejected keeps a one-token stub for its ids, so
@@ -4118,8 +4159,14 @@ class Scheduler(
             if isinstance(req.finished_reason, FINISH_ABORT) or (
                 self.dllm_config is None and isinstance(req.to_finish, FINISH_ABORT)
             ):
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
+                if (
+                    session.streaming
+                    and self.disaggregation_mode == DisaggregationMode.NULL
+                ):
+                    self.request_retirer.retire_unadmitted(req)
+                else:
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
                 return
 
         else:
@@ -4212,6 +4259,18 @@ class Scheduler(
                     self._add_request_to_queue(req)
                     return
 
+        if self.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_config import validate_clover_request
+
+            error_msg = validate_clover_request(
+                req, generation_config=self.model_config.hf_generation_config
+            )
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
+
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)
             if error_msg is not None:
@@ -4273,34 +4332,20 @@ class Scheduler(
             return
 
         if req.return_sampling_mask:
-            if (
-                self.disaggregation_mode != DisaggregationMode.NULL
-                and not self.disagg_metadata_buffers.enable_sampling_mask
-            ):
-                self._reject_bad_request(
-                    req,
-                    "return_sampling_mask requires "
-                    "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and "
-                    "decode servers when using disaggregated serving.",
-                )
-                return
-            top_k = req.sampling_params.top_k
-            sampling_mask_cap = self.server_args.sampling_mask_max_tokens
-            if top_k != 1 and not (1 < top_k <= sampling_mask_cap):
-                error_msg = (
-                    "return_sampling_mask requires top_k=1 for greedy sampling "
-                    f"or finite 1 < top_k <= {sampling_mask_cap}; got top_k="
-                    f"{top_k}. Lower top_k or increase "
-                    "--sampling-mask-max-tokens."
-                )
-                self._reject_bad_request(req, error_msg)
-                return
-
-        if req.return_sampling_mask and not self.spec_algorithm.is_none():
-            error_msg = validate_spec_sampling_mask_request(req, self.spec_algorithm)
+            error_msg = validate_sampling_mask_request(
+                req,
+                max_tokens=self.server_args.sampling_mask_max_tokens,
+                spec_algorithm=self.spec_algorithm,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
+            )
             if error_msg is not None:
                 self._reject_bad_request(req, error_msg)
                 return
+            # Prefill raises a zero budget to 1 to sample the handoff token, for
+            # which the client gets no row.
+            if req.sampling_params.max_new_tokens == 0:
+                req.return_sampling_mask = False
 
         # Handle multimodal inputs
         if recv_req.mm_inputs is not None:
@@ -4359,7 +4404,7 @@ class Scheduler(
                     self.tree_cache.release_session(req.session.session_id)
             if prefix_len:
                 SessionController.adjust_mm_offsets(
-                    prefix_len, image_inputs, req.origin_input_ids
+                    prefix_len, image_inputs, req.origin_input_ids, copy_items=True
                 )
             req.extend_image_inputs(
                 image_inputs,
@@ -4373,11 +4418,15 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         if req.eviction_request is not None:
             try:
                 req.eviction_request.validate_input(
                     req.origin_input_ids, req.multimodal_inputs
                 )
+                self.tree_cache.session.validate_eviction_resume(req)
             except ValueError as error:
                 self._reject_bad_request(req, str(error))
                 return
@@ -4411,6 +4460,9 @@ class Scheduler(
                 # Even a queued abort would have to run a denoising block.
                 self.request_retirer.retire_unadmitted(req)
                 return
+        if req.sampling_params.max_new_tokens == 0:
+            # The clamps can also leave no output token.
+            req.return_sampling_mask = False
         if req.eviction_request is not None:
             max_pos_emb = int(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
@@ -4797,6 +4849,16 @@ class Scheduler(
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:
+            # A rejected append cannot borrow the session's row. Waiting for
+            # another row to run its abort stub can keep the session busy forever.
+            if (
+                not is_retracted
+                and isinstance(req.to_finish, FINISH_ABORT)
+                and req.session is not None
+                and req.session.streaming
+            ):
+                self.request_retirer.retire_unadmitted(req)
+                return
             if self._abort_on_queued_limit(req):
                 return
             self._prefetch_kvcache(req)
@@ -4834,6 +4896,29 @@ class Scheduler(
             disaggregation_mode=self.disaggregation_mode,
             transfer_backend=self.transfer_backend,
         )
+
+    def _reject_over_mm_patch_budget(self, req: Req) -> bool:
+        mm = req.multimodal_inputs
+        if mm is None:
+            return False
+        cfg = get_schedule()
+        limits = (cfg.max_mm_patch_tokens_per_request, cfg.max_prefill_mm_patch_tokens)
+        if limits == (None, None):
+            return False
+        try:
+            total = mm.vit_patch_tokens()
+        except ValueError as error:
+            self._reject_bad_request(req, str(error))
+            return True
+        for limit, kind in zip(limits, ("per-request", "prefill batch")):
+            if limit is not None and total > limit:
+                self._reject_bad_request(
+                    req,
+                    f"The multimodal input requires {total} raw ViT patch tokens "
+                    f"after image alignment, exceeding the {kind} limit of {limit}.",
+                )
+                return True
+        return False
 
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
@@ -5061,6 +5146,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         # Validate prompts length
         error_msg = validate_input_length(
             req,
@@ -5135,6 +5223,7 @@ class Scheduler(
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
+                    exact_match=True,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
                 )
@@ -5167,6 +5256,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
+            device=device,
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
@@ -5692,6 +5782,7 @@ class Scheduler(
                     running_batch=running_batch,
                     num_held_rows=waiting_held_rows,
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return False
@@ -5747,6 +5838,7 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        schedule = get_schedule()
         return self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -5759,7 +5851,8 @@ class Scheduler(
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.get_max_running_requests(),
-            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_max_requests=schedule.prefill_max_requests,
+            max_prefill_mm_patch_tokens=schedule.max_prefill_mm_patch_tokens,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
@@ -5808,6 +5901,12 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        streaming_sessions_enabled = bool(
+            getattr(
+                getattr(self, "server_args", None), "enable_streaming_session", False
+            )
+        )
+        uncovered_released_mm: Optional[List[Req]] = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -5858,6 +5957,17 @@ class Scheduler(
                 continue
 
             with scan.match(req) as scope:
+                if streaming_sessions_enabled:
+                    mm_inputs = getattr(req, "multimodal_inputs", None)
+                    if (
+                        mm_inputs is not None
+                        and mm_inputs.released_mm_before_pos > 0
+                        and req.prefix_len < mm_inputs.released_mm_before_pos
+                    ):
+                        if uncovered_released_mm is None:
+                            uncovered_released_mm = []
+                        uncovered_released_mm.append(req)
+                        continue
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
@@ -5869,6 +5979,7 @@ class Scheduler(
 
                 outcome = adder.add_one_req(
                     req,
+                    match=scope,
                     has_chunked_req=(self.chunked_req is not None),
                     truncation_align_size=self.truncation_align_size,
                 )
@@ -5876,10 +5987,8 @@ class Scheduler(
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted:
-                    scope.keep()
-                    if running_loras is not None:
-                        running_loras.add(req.lora_id)
+                if outcome.admitted and running_loras is not None:
+                    running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
@@ -5904,6 +6013,19 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
+
+        if uncovered_released_mm is not None:
+            for req in uncovered_released_mm:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self._abort_unavailable(
+                    req,
+                    message=(
+                        "Streaming session cannot continue because its reusable KV "
+                        "prefix no longer covers historical media whose features "
+                        "were released."
+                    ),
+                )
 
     def _compatible_prefill_candidate(
         self,
@@ -6047,6 +6169,7 @@ class Scheduler(
             self.model_config,
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
+            device=self.device,
         )
 
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
@@ -6087,13 +6210,14 @@ class Scheduler(
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
-            and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
             and new_batch.input_embeds is None
             # Beam member rows are not supported inside a mixed extend batch.
             and all(r.beam_group is None for r in running_batch.reqs)
+            # Prefill-only (scoring, max_new_tokens=0) rows must stay in an
+            # is_prefill_only batch; mixing would sample them.
+            and not any(r.is_prefill_only for r in new_batch.reqs)
         ):
-            # TODO (lianmin): support return_logprob + mixed chunked prefill
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             if finishing_reqs:
@@ -7073,6 +7197,7 @@ class Scheduler(
         # Submit this batch's queued host backups before the next scheduler step.
         self.tree_cache.flush_pending_backups()
 
+        self._record_gang_step(batch)
         self._record_step_counters(batch, result)
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
@@ -7132,6 +7257,7 @@ class Scheduler(
         if is_prefill:
             self.total_prefill_busy_us += step_us
             self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            self.total_prefill_attention_pairs += _prefill_attention_pairs(batch)
             self.total_prefill_steps += 1
         else:
             batch_size = len(batch.reqs)
@@ -7141,6 +7267,35 @@ class Scheduler(
                 step_us,
                 result.get_num_generated_tokens(batch_size),
             )
+
+    def _record_gang_step(self, batch: ScheduleBatch) -> None:
+        """Add a step to the gang's decode moments. Only DP gather slot 0's
+        batches carry the gang's batch (dp_gang_decode_reqs), and that rank
+        launches every gang step in lockstep, an idle batch when it has no
+        requests of its own: its launch cadence is the gang's step time in
+        every mode, so this runs before any mode or health-check filter."""
+        gang = self.decode_moment_gang_totals
+        if gang is None:
+            return
+        prev = self._prev_gang_launch
+        self._prev_gang_launch = (batch.forward_iter, batch.launch_ts)
+        reqs = batch.dp_gang_decode_reqs
+        if not reqs:
+            self._gang_decode_run = 0
+            return
+        contiguous = (
+            prev is not None
+            and not batch.after_idle_gap
+            and prev[0] + 1 == batch.forward_iter
+        )
+        self._gang_decode_run = self._gang_decode_run + 1 if contiguous else 1
+        # The cadence times the step one launch back, two under the overlap
+        # schedule: sample once both of those carried a gang batch too.
+        if self._gang_decode_run < 3:
+            return
+        step_us = int((batch.launch_ts - prev[1]) * 1e6)
+        if step_us < STEP_MAX_US:
+            _accumulate_decode_moment(gang, reqs, step_us)
 
     def _ack_waiting_health_checks(self) -> None:
         probes = [r for r in self.waiting_queue if is_health_check_generate_req(r)]
@@ -7580,6 +7735,10 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            if (
+                session_controller := getattr(self, "session_controller", None)
+            ) is not None:
+                session_controller.on_cache_reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
@@ -7591,6 +7750,7 @@ class Scheduler(
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
+            clear_mm_shm_receiver_cache()
 
             if empty_cache:
                 current_platform.empty_cache()

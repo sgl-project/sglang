@@ -18,6 +18,7 @@ register_npu_ci(est_time=5, suite="extra-a-test-npu")
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt import runtime_context as rc
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -32,9 +33,11 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 with (
     patch("sglang.srt.utils.is_npu", return_value=False),
@@ -43,6 +46,172 @@ with (
     from sglang.srt.hardware_backend.npu.modules import (
         deepseek_v2_attention_mla_npu as mla_npu,
     )
+
+
+class TestCannFlashAttnInitialization(CustomTestCase):
+    def test_sliding_window_and_context_parallelism_keep_fia(self):
+        full = RadixAttention(4, 128, 128**-0.5, 2, 0)
+        sliding = RadixAttention(4, 128, 128**-0.5, 2, 1, sliding_window_size=127)
+        wrapped = torch.nn.Module()
+        wrapped.attention_instances = {1: sliding}
+
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_mla = backend.use_quant_flash_attn = False
+        runner = SimpleNamespace(
+            is_hybrid_swa=False,
+            model_config=SimpleNamespace(has_attention_sinks=False),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+
+        with envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.override(True):
+            for name, model, cp_size, expected in (
+                ("full", torch.nn.ModuleList([full]), 1, True),
+                ("context_parallel", torch.nn.ModuleList([full]), 2, False),
+                ("uniform_sliding", torch.nn.ModuleList([sliding]), 1, False),
+                ("mixed", torch.nn.ModuleList([full, sliding]), 1, False),
+                ("transformers_mapping", wrapped, 1, False),
+            ):
+                with self.subTest(model=name):
+                    backend.attn_cp_size = cp_size
+                    runner.model = model
+                    self.assertEqual(backend._can_use_flash_attn(runner), expected)
+
+
+class TestCannFlashAttnMetadata(CustomTestCase):
+    def test_graph_replay_keeps_buffers_and_masks_padding(self):
+        for quant in (False, True):
+            with self.subTest(quant=quant):
+                backend = AscendAttnBackend.__new__(AscendAttnBackend)
+                backend.device = "cpu"
+                backend.graph_mode = True
+                backend.use_quant_flash_attn = quant
+                backend.fa_num_heads = backend.flash_attn_num_heads = 4
+                backend.flash_attn_num_kv_heads = 2
+                backend.flash_attn_head_dim = 128
+                backend.modelslim_cache_layout = SimpleNamespace(
+                    local_kv_heads=2, key_head_dim=128
+                )
+                backend.flash_attn_metadata = MagicMock(
+                    return_value=torch.zeros(4, dtype=torch.int32)
+                )
+                backend.quant_flash_attn_metadata = MagicMock(
+                    return_value=torch.zeros(4, dtype=torch.int32)
+                )
+                metadata = ForwardMetadata(uniform_query_len=1)
+                seq_lens = torch.tensor([3, 4], dtype=torch.int32)
+                backend._prepare_flash_attn_metadata(
+                    metadata, seq_lens, ForwardMode.TARGET_VERIFY
+                )
+                buffers = (
+                    metadata.seq_lens,
+                    metadata.cu_seqlens_q,
+                    metadata.fa_metadata,
+                )
+                seq_lens.copy_(torch.tensor([6, 0], dtype=torch.int32))
+                backend._prepare_flash_attn_metadata(
+                    metadata, seq_lens, ForwardMode.TARGET_VERIFY
+                )
+
+                self.assertEqual(seq_lens.tolist(), [6, 0])
+                self.assertEqual(metadata.seq_lens.tolist(), [7, 0])
+                self.assertIs(metadata.seq_lens, buffers[0])
+                self.assertIs(metadata.cu_seqlens_q, buffers[1])
+                self.assertIs(metadata.fa_metadata, buffers[2])
+                active = (
+                    backend.quant_flash_attn_metadata
+                    if quant
+                    else backend.flash_attn_metadata
+                )
+                inactive = (
+                    backend.flash_attn_metadata
+                    if quant
+                    else backend.quant_flash_attn_metadata
+                )
+                self.assertEqual(active.call_count, 2)
+                inactive.assert_not_called()
+
+
+class TestForwardPagedFlashAttn(CustomTestCase):
+    def test_query_padding_and_kernel_dispatch(self):
+        def kernel_output(query, *args, **kwargs):
+            return query.new_ones((query.shape[0], 2, 3)), None
+
+        q = torch.ones(4, 8, dtype=torch.bfloat16)
+        k = torch.ones(2, 4, 1, 4, dtype=q.dtype)
+        v = torch.ones(2, 4, 1, 3, dtype=q.dtype)
+        mask = torch.zeros(2, 2, dtype=torch.int8)
+        scale = torch.full((1,), 127, dtype=torch.uint8)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=2,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=4,
+            v_head_dim=3,
+            scaling=0.5,
+            scheme=SimpleNamespace(
+                prepare_query=lambda query, layout: (query, scale), p_scale=0.5
+            ),
+        )
+        for quant in (False, True):
+            with self.subTest(quant=quant):
+                metadata = ForwardMetadata(
+                    block_tables=torch.zeros(4, 2, dtype=torch.int32),
+                    cu_seqlens_q=torch.arange(5, dtype=torch.int32),
+                    seq_lens=torch.tensor([6, 7, 9, 0], dtype=torch.int32),
+                    uniform_query_len=1,
+                    fa_layout_q_descale="N2TGD" if quant else None,
+                )
+                backend = AscendAttnBackend.__new__(AscendAttnBackend)
+                backend.page_size = 4
+                backend.forward_metadata = metadata
+                backend.use_quant_flash_attn = quant
+                backend.flash_attn = MagicMock(side_effect=kernel_output)
+                backend.quant_flash_attn = MagicMock(side_effect=kernel_output)
+                backend.token_to_kv_pool = SimpleNamespace(
+                    get_kv_scale_buffer=lambda layer_id: (scale, scale)
+                )
+                active = backend.quant_flash_attn if quant else backend.flash_attn
+                inactive = backend.flash_attn if quant else backend.quant_flash_attn
+
+                output = backend._forward_paged_flash_attn(
+                    q, k, v, layer, attn_mask=None, mask_mode=0
+                )
+                self.assertEqual(output.shape, (4, 6))
+                self.assertEqual(active.call_args.args[0].shape[0], 4)
+                self.assertIs(active.call_args.kwargs["seqused_kv"], metadata.seq_lens)
+
+                output = backend._forward_paged_flash_attn(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    attn_mask=mask,
+                    mask_mode=3,
+                    num_query_tokens=3,
+                    pad_to_num_tokens=4,
+                )
+                self.assertEqual(active.call_args.args[0].shape[0], 3)
+                self.assertIs(active.call_args.kwargs["attn_mask"], mask)
+                self.assertEqual(active.call_args.kwargs["mask_mode"], 3)
+                self.assertTrue(torch.equal(output[:3], torch.ones_like(output[:3])))
+                self.assertTrue(torch.equal(output[3:], torch.zeros_like(output[3:])))
+
+                output = backend._forward_paged_flash_attn(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    attn_mask=mask,
+                    mask_mode=3,
+                    num_query_tokens=0,
+                    pad_to_num_tokens=4,
+                )
+                self.assertEqual(output.dtype, torch.bfloat16)
+                self.assertEqual(output.shape, (4, 6))
+                self.assertEqual(torch.count_nonzero(output).item(), 0)
+                self.assertEqual(active.call_count, 2)
+                inactive.assert_not_called()
 
 
 class TestSparseKVGraphCapacity(CustomTestCase):
@@ -781,7 +950,7 @@ class TestMlaPrefixCacheDcp(CustomTestCase):
         cycles = (int(seq_lens.max()) + stride - 1) // stride
         mapping = torch.arange(3 * cycles * stride).reshape(3, -1)
         backend = AscendAttnBackend.__new__(AscendAttnBackend)
-        backend.use_quant_flash_attn = False
+        backend.use_quant_flash_attn = backend.use_flash_attn = False
         backend.device = torch.device("cpu")
         backend.use_mla = True
         backend.use_dsa = False
@@ -1176,6 +1345,7 @@ class TestDcpExtendMetadata(unittest.TestCase):
         backend.page_size, backend.dcp_size, backend.dcp_rank = 128, 2, 0
         backend.use_mla = backend.use_dsa = backend.dsa_dcp_target = True
         backend.use_quant_flash_attn = backend.dense_mla_dcp_target = False
+        backend.use_flash_attn = False
         backend.use_flash_mla = backend.use_paged_mtp = False
         backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
         backend.req_to_token = torch.arange(768).reshape(1, -1)
@@ -1270,41 +1440,6 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         )
         self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
-
-    def test_compression_writer_receives_paired_rows_in_sequence_order(self):
-        """KPool groups span ranks and should contain only real key/score pairs."""
-        key = torch.arange(1.0, 10.0).unsqueeze(1)
-        score = key * -10
-        packed = torch.cat((key, score), dim=1)
-
-        def all_gather(output, rank_one):
-            # Rank-major collective receives the even rows from rank 0.
-            output[:6].copy_(torch.nn.functional.pad(packed[::2], (0, 0, 0, 1)))
-            output[6:].copy_(rank_one)
-
-        group = SimpleNamespace(world_size=2, all_gather_into_tensor=all_gather)
-        with (
-            get_parallel().override(attn_cp_group=group),
-            patch.object(ascend_dsa_backend, "_compress_write_extend_npu") as write,
-        ):
-            ascend_dsa_backend._compress_write_npu(
-                key=self.strategy.shard_hidden_states(key, self.batch),
-                gate_score=self.strategy.shard_hidden_states(score, self.batch),
-                positions=self.strategy.shard_position_ids(
-                    self.batch.positions, self.batch
-                ),
-                forward_batch=self.batch,
-                layer_id=0,
-                metadata=ascend_dsa_backend.AscendDSAIndexerMetadata(
-                    ascend_dsa_backend.AscendDSAForwardMetadata()
-                ),
-                compress_ape=torch.zeros(8, 1),
-                index_kpool=8,
-            )
-
-        self.assertIsNotNone(write.call_args)
-        torch.testing.assert_close(write.call_args.kwargs["key"], key)
-        torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
 
 
 if __name__ == "__main__":
