@@ -9,7 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
-register_amd_ci(est_time=50, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=80, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
@@ -431,6 +431,130 @@ def test_expert_gemm_mfma_order(monkeypatch, fmt, tokens, gather):
     local = ((flat >= start) & (flat < start + nexp)).nonzero().flatten()
     assert local.numel() > 0
     assert all(torch.equal(plain[:, local], o[:, local]) for o in order)
+
+
+# Inkling2's fused decode MoE front against the chain it replaces: route_topk, then AITER's moe_sorting and its
+# fused MX quant-sort; every buffer AITER's 2-stage MoE reads must match bitwise.
+_needs_gfx950_front = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or "gfx95" not in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="Requires a gfx950 GPU",
+)
+EXPERTS, LOCAL, HIDDEN, TOP_K, BLOCK_M = 384, 48, 4608, 8, 32
+ROUTE_SCALE = 2.5
+
+
+def _shuffle_idx(npad, x, y):
+    # mx_scale_shuffle_idx (aiter csrc/include/mx_quant_utils.h): sorted row x, scale column y
+    return (
+        (x // 32 * npad) * 32
+        + (y // 8) * 256
+        + (y % 4) * 64
+        + (x % 16) * 4
+        + (y % 8) // 4 * 2
+        + (x % 32) // 16
+    )
+
+
+def _aiter_chain(partials, bias, one, x, start, fp8):
+    from aiter.fused_moe import moe_sorting
+    from aiter.ops.quant import (
+        fused_dynamic_mxfp4_quant_moe_sort,
+        fused_dynamic_mxfp8_quant_moe_sort,
+    )
+
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    _, ids, weights = route_topk(partials, bias, TOP_K, ROUTE_SCALE, one)
+    mask = torch.zeros(EXPERTS + 1, dtype=torch.int32, device="cuda")
+    mask[start : start + LOCAL] = 1
+    sorted_ids, sorted_w, sorted_e, nvalid, moe_buf = moe_sorting(
+        ids,
+        weights,
+        EXPERTS,
+        HIDDEN,
+        torch.bfloat16,
+        BLOCK_M,
+        mask,
+        None,
+        0,
+        accumulate=True,
+    )[:5]
+    quant_sort = (
+        fused_dynamic_mxfp8_quant_moe_sort
+        if fp8
+        else fused_dynamic_mxfp4_quant_moe_sort
+    )
+    q, scales = quant_sort(
+        x,
+        sorted_ids=sorted_ids,
+        num_valid_ids=nvalid,
+        token_num=x.shape[0],
+        topk=TOP_K,
+        block_size=BLOCK_M,
+    )
+    return weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf
+
+
+def _inputs(tokens, start, case, seed):
+    from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    gate = (torch.randn(EXPERTS, HIDDEN, device="cuda", generator=g) * 0.02).bfloat16()
+    bias = torch.randn(EXPERTS, device="cuda", generator=g) * 0.01
+    if case == "one_expert":
+        bias[start + 5] += (
+            100.0  # every token routes to the same local expert (bitmask bit T - 1 set)
+        )
+    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
+    if case == "zero_rows":
+        # amax 0, AITER's e8m0 rule on empty blocks: whole rows, and one 32-block inside the other rows
+        x[::2] = 0
+        x[1::2, 64:96] = 0
+    return linear_k_group_partials(x, gate), bias, x
+
+
+@_needs_gfx950_front
+@pytest.mark.parametrize("case", ["random", "one_expert", "zero_rows"])
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("start", [0, LOCAL])
+@pytest.mark.parametrize("tokens", [1, 4, 16])
+def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
+    """Routing, sorted layout, valid counts, the quantized x of routed tokens and the sorted e8m0 scales of real rows
+    match bitwise, and the output buffer is zeroed, over two launches with different inputs on the same state (a
+    graph replay after the in-kernel reset)."""
+    pytest.importorskip("aiter")
+    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
+
+    one = torch.ones((), device="cuda")
+    state = FrontState(torch.device("cuda"), LOCAL)
+    npad = ((HIDDEN // 32) + 7) // 8 * 8
+    for launch in range(2):
+        partials, bias, x = _inputs(tokens, start, case, seed=1000 * launch + tokens)
+        ref = [t.cpu() for t in _aiter_chain(partials, bias, one, x, start, fp8)]
+        r_w, r_ids, r_si, r_sw, r_se, r_nv, r_q, r_s, _ = ref
+        n0 = int(r_nv[0])
+        real = [row for row in range(n0) if int(r_si[row]) & 0xFFFFFF < tokens]
+        idx = torch.tensor(
+            [_shuffle_idx(npad, row, c) for row in real for c in range(HIDDEN // 32)],
+            dtype=torch.long,
+        )
+        # AITER quantizes only tokens with a local route; stage 1 reads no other row
+        routed = ((r_ids >= start) & (r_ids < start + LOCAL)).any(1)
+        out = fused_front(
+            state=state, partials=partials, bias=bias, global_scale=one, route_scale=ROUTE_SCALE, x=x,
+            start=start, num_experts=EXPERTS, fp8=fp8,
+        )  # fmt: skip
+        w, ids, si, sw, se, nv, q, s, moe_buf = [t.cpu() for t in out]
+        assert torch.equal(w, r_w) and torch.equal(ids, r_ids)
+        assert torch.equal(nv, r_nv)
+        assert torch.equal(si[:n0], r_si[:n0]) and torch.equal(sw[:n0], r_sw[:n0])
+        assert torch.equal(se[: n0 // BLOCK_M], r_se[: n0 // BLOCK_M])
+        assert torch.equal(q.view(torch.uint8)[routed], r_q.view(torch.uint8)[routed])
+        assert torch.equal(
+            s.view(torch.uint8).flatten()[idx], r_s.view(torch.uint8).flatten()[idx]
+        )
+        assert (moe_buf == 0).all()
 
 
 if __name__ == "__main__":
