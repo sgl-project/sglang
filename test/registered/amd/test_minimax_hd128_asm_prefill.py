@@ -36,12 +36,14 @@ class TestMiniMaxHD128AsmPrefill(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from sglang.srt.layers.attention import aiter_backend
+        from sglang.srt.layers.radix_attention import AttentionType
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
         if "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
             raise unittest.SkipTest("HD128 ASM prefill requires gfx950")
         cls.ab = aiter_backend
         cls.extend_mode = ForwardMode.EXTEND
+        cls.attn_type = AttentionType.DECODER
 
     def exercise(self, q_lens, k_lens, kv_heads=1):
         torch.manual_seed(4102)
@@ -98,6 +100,7 @@ class TestMiniMaxHD128AsmPrefill(unittest.TestCase):
             layer_id=0,
             logit_cap=0.0,
             is_cross_attention=False,
+            attn_type=self.attn_type,
             sliding_window_size=-1,
             qk_head_dim=128,
             v_head_dim=128,
