@@ -1,5 +1,6 @@
 """DeepSeek V4.1 low-ratio (1 / 2) indexer on ROCm: FlyDSL fp4 paged MQA logits over the split
-payload / scale index-K pools, then the top-k v2 transform -- the DeepGEMM path's contract."""
+payload / scale index-K pools, then the top-k v2 transform -- the DeepGEMM path's contract. On
+gfx942 without AITER's gfx942 kernels the logits come from triton_mqa_logits_gfx942."""
 
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     cat_candidate_blocks,
     select_candidate_blocks_hip,
     slice_candidate_blocks,
+    topk_compact_candidate_rows,
     topk_transform_paged_hip,
     topk_within_candidate_blocks_hip,
     topk_within_candidate_blocks_page8,
@@ -39,7 +41,10 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     FP4PrefillWorkspace,
     FP4RowgroupDecodeWorkspace,
     FP4RowgroupPrefillWorkspace,
+    _alloc_logits,
+    _guard_page_table,
     aiter_fp4_paged_mqa_logits,
+    aiter_has_fp4_mqa_logits_gfx942,
     aiter_has_fp4_rowgroup,
     aiter_has_opus_mqa_logits,
     index_q_rope_pack_flydsl,
@@ -60,6 +65,10 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hip import (
     index_k_norm_rope_pack_store_split,
 )
+from sglang.kernels.ops.attention.dsv4.triton_mqa_logits_gfx942 import (
+    triton_candidate_mqa_logits,
+    triton_paged_mqa_logits,
+)
 from sglang.kernels.ops.gemm.dsv4_indexer_head_weights_hip import indexer_head_weights
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_gemv_split_k
 from sglang.srt.environ import envs
@@ -75,6 +84,11 @@ if TYPE_CHECKING:
 
 # fp32 logits scored per candidate-block chunk stay under this many bytes
 _CANDIDATE_SCORE_BUDGET_BYTES = 1 << 30
+
+_TRITON_PAGE8_ERROR = (
+    "the gfx942 Triton indexer reads the page-64 index-K pool; set "
+    "SGLANG_HIP_DSV41_INDEX_K_PAGE8=0"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +119,20 @@ def _fp4_opus_prefill_enabled() -> bool:
             "OPUS MXFP4 MQA logits kernels; keeping the FlyDSL prefill kernel."
         )
         return False
+    return True
+
+
+@functools.lru_cache(maxsize=1)
+def _use_triton_mqa_logits() -> bool:
+    """Whether the indexer scores with the Triton kernels of triton_mqa_logits_gfx942: on gfx942
+    when the installed AITER has no gfx942 FP4 MQA logits kernels (ROCm/aiter#7017). A candidate
+    consumer then scores only its candidate blocks."""
+    if not is_gfx942_supported() or aiter_has_fp4_mqa_logits_gfx942():
+        return False
+    logger.info(
+        "The installed AITER has no gfx942 FP4 MQA logits kernels (ROCm/aiter#7017); the "
+        "low-ratio indexer scores with the Triton gfx942 kernels."
+    )
     return True
 
 
@@ -245,6 +273,118 @@ def _indexer_inputs(layer, x, q_lora, pos):
     q_fp4, q_scale = pack_fp4_query_flydsl(q)
     weights = _indexer_head_weights(indexer, x)  # [T, H] bf16, already scaled
     return q_fp4, q_scale, weights
+
+
+def _indexer_inputs_bf16(layer, x, q_lora, pos):
+    """The query on its fp4 grid in bf16 (exact) and the pre-scaled head weights, for the
+    Triton kernels."""
+    indexer = layer.indexer
+    assert indexer.n_local_heads == indexer.n_heads
+    q = indexer.queries(q_lora, layer.freqs_cis, positions=pos)
+    return q, _indexer_head_weights(indexer, x)
+
+
+def _score_decode_rows_triton(
+    *,
+    backend,
+    layer,
+    x: torch.Tensor,
+    q_lora: torch.Tensor,
+    pos: torch.Tensor,
+    consume: bool,
+) -> Optional[torch.Tensor]:
+    """Decode / target-verify rows on the Triton kernels: their full-context logits; a candidate
+    consumer (consume) scores only its candidate blocks and writes its top-k here, returning
+    None. Its compact row is bit for bit the one topk_within_candidate_blocks_hip gathers from
+    the full logits, so the selection is the same."""
+    pool = backend.token_to_kv_pool
+    metadata = backend.forward_metadata
+    ratio = layer.compress_ratio
+    indexer_metadata = metadata.low_ratio_indexer_metadata(ratio)
+    q, weights = _indexer_inputs_bf16(layer, x, q_lora, pos)
+    k_payload = pool.get_index_k_fp4_payload_buffer(layer.layer_id)
+    k_scale = pool.get_index_k_fp4_scale_buffer(layer.layer_id)
+    # the step's decode workspace pads the table once for every layer, capture-safe
+    workspace = metadata.fp4_low_ratio_decode_workspaces.get(ratio)
+    if workspace is not None and workspace.guarded_page_table.shape[0] == q.shape[0]:
+        page_table, max_seq_len = workspace.guarded_page_table, workspace.max_seq_len
+    else:
+        page_table, max_seq_len = _guard_page_table(
+            page_table=indexer_metadata.page_table,
+            page_table_bucket=LOW_RATIO_PAGE_TABLE_BUCKET,
+        )
+    if not consume:
+        return triton_paged_mqa_logits(
+            q=q,
+            weights=weights,
+            k_payload=k_payload,
+            k_scale=k_scale,
+            page_table=page_table,
+            c4_seq_lens=indexer_metadata.compressed_seq_lens,
+            max_seq_len=max_seq_len,
+            page_size=indexer_metadata.compressed_page_size,
+        )
+    candidates = backend.candidate_masks
+    assert (
+        isinstance(candidates, CandidateBlocks)
+        and candidates.ids.shape[0] == q.shape[0]
+        and candidates.block_size == layer.indexer.candidate_block_size
+    ), "candidate blocks missing for decode"
+    compact = triton_candidate_mqa_logits(
+        q=q,
+        weights=weights,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        page_table=page_table,
+        c4_seq_lens=indexer_metadata.compressed_seq_lens,
+        ids=candidates.ids,
+        block_size=candidates.block_size,
+        page_size=indexer_metadata.compressed_page_size,
+    )
+    topk_compact_candidate_rows(
+        compact=compact,
+        compact_lens=candidates.compact_lens,
+        ids=candidates.ids,
+        candidates=candidates,
+        seq_lens=indexer_metadata.compressed_seq_lens,
+        page_table=indexer_metadata.page_table,
+        page_size=indexer_metadata.compressed_page_size,
+        page_indices=metadata.core_metadata.sparse_page_indices(ratio),
+        raw_indices=metadata.core_metadata.sparse_raw_indices(ratio),
+    )
+    return None
+
+
+def _score_prefill_rows_triton(
+    *,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    k_payload: torch.Tensor,
+    k_scale: torch.Tensor,
+    page_table: torch.Tensor,
+    c4_seq_lens: torch.Tensor,
+    page_size: int,
+) -> torch.Tensor:
+    """Prefill rows' full-context logits on the Triton kernel, in the pooled logits block."""
+    guarded, max_seq_len = _guard_page_table(
+        page_table=page_table, page_table_bucket=LOW_RATIO_PAGE_TABLE_BUCKET
+    )
+    return triton_paged_mqa_logits(
+        q=q,
+        weights=weights,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        page_table=guarded,
+        c4_seq_lens=c4_seq_lens,
+        max_seq_len=max_seq_len,
+        page_size=page_size,
+        out=_alloc_logits(
+            num_tokens=q.shape[0],
+            max_seq_len=max_seq_len,
+            device=q.device,
+            is_decode=False,
+        ),
+    )
 
 
 def build_low_ratio_decode_workspaces(
@@ -462,52 +602,66 @@ def low_ratio_index_topk_hip_decode(
             backend.candidate_masks = None
         two_level = False
 
-    q_fp4, q_scale, weights = _indexer_inputs(layer, x, q_lora, pos)
-    k_payload = pool.get_index_k_fp4_payload_buffer(layer.layer_id)
-    k_scale = pool.get_index_k_fp4_scale_buffer(layer.layer_id)
     page8 = pool.low_ratio_index_k_page8(layer.layer_id)
-    if two_level and indexer.uses_candidates:
-        candidates = backend.candidate_masks
-        assert (
-            isinstance(candidates, CandidateBlocks)
-            and candidates.ids.shape[0] == q_fp4.shape[0]
-            and candidates.block_size == indexer.candidate_block_size
-        ), "candidate blocks missing for decode"
-        if page8:
-            topk_within_candidate_blocks_page8(
-                q_fp4=q_fp4,
-                q_scale=q_scale,
-                weights=weights,
-                k_payload=k_payload,
-                k_scale=k_scale,
-                candidates=candidates,
-                seq_lens=indexer_metadata.compressed_seq_lens,
-                page_table=indexer_metadata.page_table,
-                page_size=indexer_metadata.compressed_page_size,
-                page_indices=core.sparse_page_indices(ratio),
-                raw_indices=core.sparse_raw_indices(ratio),
-                is_decode=True,
-            )
+    if not _use_triton_mqa_logits():
+        q_fp4, q_scale, weights = _indexer_inputs(layer, x, q_lora, pos)
+        k_payload = pool.get_index_k_fp4_payload_buffer(layer.layer_id)
+        k_scale = pool.get_index_k_fp4_scale_buffer(layer.layer_id)
+        if two_level and indexer.uses_candidates:
+            candidates = backend.candidate_masks
+            assert (
+                isinstance(candidates, CandidateBlocks)
+                and candidates.ids.shape[0] == q_fp4.shape[0]
+                and candidates.block_size == indexer.candidate_block_size
+            ), "candidate blocks missing for decode"
+            if page8:
+                topk_within_candidate_blocks_page8(
+                    q_fp4=q_fp4,
+                    q_scale=q_scale,
+                    weights=weights,
+                    k_payload=k_payload,
+                    k_scale=k_scale,
+                    candidates=candidates,
+                    seq_lens=indexer_metadata.compressed_seq_lens,
+                    page_table=indexer_metadata.page_table,
+                    page_size=indexer_metadata.compressed_page_size,
+                    page_indices=core.sparse_page_indices(ratio),
+                    raw_indices=core.sparse_raw_indices(ratio),
+                    is_decode=True,
+                )
+                return
+        logits = aiter_fp4_paged_mqa_logits(
+            q_fp4=q_fp4,
+            q_scale=q_scale,
+            k_payload=k_payload,
+            k_scale=k_scale,
+            weights=weights,
+            page_table=indexer_metadata.page_table,
+            c4_seq_lens=indexer_metadata.compressed_seq_lens,
+            weight_scale=1.0,
+            page_table_bucket=LOW_RATIO_PAGE_TABLE_BUCKET,
+            is_decode=True,
+            decode_workspace=metadata.fp4_low_ratio_decode_workspaces.get(ratio),
+            page8=page8,
+            rowgroup_table_columns=rowgroup_table_columns(
+                backend.max_kv_len,
+                ratio,
+                LOW_RATIO_PAGE_TABLE_BUCKET,
+            ),
+        )
+    else:
+        assert not page8, _TRITON_PAGE8_ERROR
+        logits = _score_decode_rows_triton(
+            backend=backend,
+            layer=layer,
+            x=x,
+            q_lora=q_lora,
+            pos=pos,
+            consume=two_level and indexer.uses_candidates,
+        )
+        if logits is None:
+            # a candidate consumer, selected from its candidate blocks
             return
-    logits = aiter_fp4_paged_mqa_logits(
-        q_fp4=q_fp4,
-        q_scale=q_scale,
-        k_payload=k_payload,
-        k_scale=k_scale,
-        weights=weights,
-        page_table=indexer_metadata.page_table,
-        c4_seq_lens=indexer_metadata.compressed_seq_lens,
-        weight_scale=1.0,
-        page_table_bucket=LOW_RATIO_PAGE_TABLE_BUCKET,
-        is_decode=True,
-        decode_workspace=metadata.fp4_low_ratio_decode_workspaces.get(ratio),
-        page8=page8,
-        rowgroup_table_columns=rowgroup_table_columns(
-            backend.max_kv_len,
-            ratio,
-            LOW_RATIO_PAGE_TABLE_BUCKET,
-        ),
-    )
     # level one is bounded on device by the compressed lengths: a captured step cannot read them back
     if two_level and indexer.uses_candidates:
         topk_within_candidate_blocks_hip(
@@ -703,12 +857,17 @@ def low_ratio_index_topk_hip_extend(
     assert indexer_metadata is not None, f"no prefill indexer metadata for {ratio = }"
     num_tokens = pos.shape[0]
     assert indexer_metadata.page_table.shape[0] >= num_tokens
-    q_fp4, q_scale, weights = _indexer_inputs(layer, x, q_lora, pos)
+    use_triton = _use_triton_mqa_logits()
+    if not use_triton:
+        q_fp4, q_scale, weights = _indexer_inputs(layer, x, q_lora, pos)
+    else:
+        q_bf16, weights = _indexer_inputs_bf16(layer, x, q_lora, pos)
     k_payload = pool.get_index_k_fp4_payload_buffer(layer.layer_id)
     k_scale = pool.get_index_k_fp4_scale_buffer(layer.layer_id)
     prefill_workspace = metadata.fp4_low_ratio_prefill_workspaces.get(ratio)
     page8 = pool.low_ratio_index_k_page8(layer.layer_id)
-    opus = not page8 and _fp4_opus_prefill_enabled()
+    assert not (use_triton and page8), _TRITON_PAGE8_ERROR
+    opus = not (page8 or use_triton) and _fp4_opus_prefill_enabled()
     if (page8 or opus) and not (
         isinstance(prefill_workspace, FP4RowgroupPrefillWorkspace)
         and prefill_workspace.request_page_table.shape[0] == len(extend_lens_cpu)
@@ -793,6 +952,16 @@ def low_ratio_index_topk_hip_extend(
                 req_lo=req_lo,
                 rows_per_request=rows_per_request,
                 row_ends=indexer_metadata.compressed_seq_lens[rows],
+            )
+        if use_triton:
+            return _score_prefill_rows_triton(
+                q=q_bf16[rows],
+                weights=weights[rows],
+                k_payload=k_payload,
+                k_scale=k_scale,
+                page_table=indexer_metadata.page_table[rows],
+                c4_seq_lens=indexer_metadata.compressed_seq_lens[rows],
+                page_size=indexer_metadata.compressed_page_size,
             )
         return flydsl_rows(rows)
 
