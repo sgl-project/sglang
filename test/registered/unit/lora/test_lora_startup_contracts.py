@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import OPTConfig
 
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.configs.glm5_next import Glm5NextTextConfig
@@ -20,7 +21,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.lora.backend.uno_cublas_backend import UnoCublasLoRABackend
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.lora_manager import LoRAManager
-from sglang.srt.lora.utils import get_hidden_dim
+from sglang.srt.lora.utils import get_default_hidden_dim, get_hidden_dim
 from sglang.srt.models.beam import BeamModel
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.laguna import LagunaModel
@@ -170,6 +171,31 @@ class TestGlm5NextPerLayerAttentionDims(CustomTestCase):
                 self.assertEqual(
                     get_hidden_dim(name, config, model, layer_idx), expected
                 )
+
+
+class TestDefaultHiddenDimMHA(CustomTestCase):
+    """MHA configs without num_key_value_heads (e.g. OPT) size full-width K/V."""
+
+    def test_opt_config_qkv_proj(self):
+        config = OPTConfig(
+            hidden_size=768, num_attention_heads=12, num_hidden_layers=12
+        )
+        self.assertEqual(get_default_hidden_dim("qkv_proj", config, 0), (768, 2304))
+        self.assertEqual(get_default_hidden_dim("o_proj", config, 0), (768, 768))
+
+    def test_explicit_none_kv_heads_and_head_dim(self):
+        mha = SimpleNamespace(
+            hidden_size=512,
+            num_attention_heads=8,
+            num_key_value_heads=None,
+            head_dim=None,
+        )
+        self.assertEqual(get_default_hidden_dim("qkv_proj", mha, 0), (512, 1536))
+
+        gqa = SimpleNamespace(
+            hidden_size=512, num_attention_heads=8, num_key_value_heads=2, head_dim=64
+        )
+        self.assertEqual(get_default_hidden_dim("qkv_proj", gqa, 0), (512, 768))
 
 
 class TestBeamLoraConstruction(CustomTestCase):
