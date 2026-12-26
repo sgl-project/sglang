@@ -340,13 +340,13 @@ class IndexerKPool(MultiPlatformOp):
 
     def fuse_x_projections(self) -> None:
         """Stack wk, the compress gate and weights_proj into x_proj_weight, so the
-        target-verify path projects x once (fp32 out) instead of three GEMMs.
+        indexer projects x once (fp32 out) instead of three GEMMs.
 
         Must run again after any of the three is reloaded. An existing stack is
         refreshed in place: captured CUDA graphs keep reading its address, so they
         cannot fall back to the unfused path, and a reload that the bf16 stack cannot
         hold exactly is rejected."""
-        if not is_gfx95_supported():
+        if not (is_cuda() or is_gfx95_supported()):
             return
         wk = getattr(self.wk, "weight", None)
         head = self.weights_proj.weight
@@ -368,7 +368,7 @@ class IndexerKPool(MultiPlatformOp):
         if not head_exact:
             raise ValueError(
                 f"Layer {self.layer_id}: reloaded indexer weights_proj is not bf16-exact, "
-                "but target verify already runs on the bf16 stacked x projection; send "
+                "but the indexer already runs on the bf16 stacked x projection; send "
                 "bf16-representable weights_proj values."
             )
         torch.cat(parts, out=self.x_proj_weight)
@@ -1855,12 +1855,12 @@ class IndexerKPool(MultiPlatformOp):
         num_draft_tokens = plan.num_draft_tokens
 
         fused_x_proj = self._use_fused_x_proj()
-        # On one stream, the k-pool write launch also applies the key LayerNorm and
-        # rotates and quantizes the query.
+        # The k-pool write launch also applies the key LayerNorm and
+        # rotates and quantizes the query in one pass.
         fuse_write_quant = (
             fused_x_proj
             and return_indices
-            and not enable_dual_stream
+            and (is_cuda() or not enable_dual_stream)
             and self.head_dim == self.block_size
         )
         if fused_x_proj:
@@ -2088,22 +2088,27 @@ class IndexerKPool(MultiPlatformOp):
                 return_indices,
             )
 
-        precompute_compress_gate = (
-            self.index_kpool > 1
-            and self.index_kpool_compress
-            and enable_dual_stream
-            and forward_batch.forward_mode.is_decode_or_idle()
-            and self.compress_gate_stream is not None
-        )
-        query, key, gate_score, head_weights = self._get_q_k_bf16(
-            q_lora,
-            x,
-            positions,
-            enable_dual_stream,
-            forward_batch=forward_batch,
-            precompute_compress_gate=precompute_compress_gate,
-            precompute_head_gate=enable_dual_stream and return_indices,
-        )
+        fused_x_proj = is_cuda() and x.shape[0] > 0 and self._use_fused_x_proj()
+        if fused_x_proj:
+            query, key, gate_score, head_weights = self._get_q_k_fused_x_proj(q_lora, x)
+            gate_score = gate_score.to(self.index_kpool_compress_gate.dtype)
+        else:
+            precompute_compress_gate = (
+                self.index_kpool > 1
+                and self.index_kpool_compress
+                and enable_dual_stream
+                and forward_batch.forward_mode.is_decode_or_idle()
+                and self.compress_gate_stream is not None
+            )
+            query, key, gate_score, head_weights = self._get_q_k_bf16(
+                q_lora,
+                x,
+                positions,
+                enable_dual_stream,
+                forward_batch=forward_batch,
+                precompute_compress_gate=precompute_compress_gate,
+                precompute_head_gate=enable_dual_stream and return_indices,
+            )
 
         has_kpool_extend_plan = metadata.attn_metadata.kpool_extend_plan is not None
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
@@ -2130,20 +2135,30 @@ class IndexerKPool(MultiPlatformOp):
         if overlap_decode or self._can_overlap_prefill(forward_batch, return_indices):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
-            if gate_score is not None:
+            if gate_score is not None and not fused_x_proj:
                 self.alt_stream.wait_stream(self.compress_gate_stream)
             with torch.cuda.stream(self.alt_stream):
                 kpool_extend_cache = compress_write()
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._resolve_head_gate_weights(
+                    x,
+                    q_scale,
+                    head_weights,
+                    head_weights_are_unscaled=fused_x_proj,
+                )
             current_stream.wait_stream(self.alt_stream)
         else:
             if return_indices:
                 q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
             kpool_extend_cache = compress_write()
             if return_indices:
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                weights = self._resolve_head_gate_weights(
+                    x,
+                    q_scale,
+                    head_weights,
+                    head_weights_are_unscaled=fused_x_proj,
+                )
 
         if not return_indices:
             return None
