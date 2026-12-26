@@ -195,12 +195,13 @@ class _FakeExternalTreeCore:
             return None
         return list(self.offload_transfers)
 
-    def mark_external_linker_offload_pending(self, node_id):
+    def mark_external_linker_offload_pending(self, node_id, publish_kv=True):
         node = self.nodes[node_id]
-        assert (
-            not node.external_cache_stored and node.write_through_pending_id is None
-        ), "invalid external offload state"
-        node.write_through_pending_id = node_id
+        if publish_kv:
+            assert (
+                not node.external_cache_stored and node.write_through_pending_id is None
+            ), "invalid external offload state"
+            node.write_through_pending_id = node_id
 
     def finish_external_linker_offload(self, node_ids, ack_id, success):
         nodes = [self.nodes[node_id] for node_id in node_ids]
@@ -1633,6 +1634,65 @@ class TestUnifiedCacheLinkerPythonBackend(
 
         return consumer, consumer_req_pool, consumer_linker
 
+    def test_split_checkpoint_offloads_and_restores_across_instances(self):
+        self.cfg = CacheConfig(
+            page_size=1,
+            components=(ComponentType.FULL, ComponentType.MAMBA),
+            kv_size=64,
+            max_context_len=64,
+        )
+        tokens = list(range(1, 9))
+        for ack_before_split in (False, True):
+            with self.subTest(ack_before_split=ack_before_split):
+                cache, allocator, req_pool = build_fixture(self.cfg)
+                stored_keys = defaultdict(set)
+                backend = _InMemoryUnifiedCacheLinker(stored_keys)
+                cache.init_cache_linker(backend)
+                self._insert(cache, allocator, req_pool, tokens)
+                if ack_before_split:
+                    for _ in backend.offload_calls:
+                        backend.complete_next_offload(True)
+                    cache.check_hicache_events()
+                before = len(backend.offload_calls)
+                inserted = self._insert(cache, allocator, req_pool, tokens[:4])
+                checkpoint_key = cache.tree_core.get_last_hash_value(
+                    inserted.last_device_node
+                )
+                state_calls = [
+                    transfers
+                    for transfers in backend.offload_calls[before:]
+                    if len(transfers) == 1 and transfers[0].name == PoolName.MAMBA
+                ]
+                self.assertEqual(len(state_calls), 1)
+                self.assertEqual(state_calls[0][0].keys, [checkpoint_key])
+                self.assertTrue(
+                    torch.equal(
+                        state_calls[0][0].device_indices,
+                        node_device_value(
+                            cache, inserted.last_device_node, ComponentType.MAMBA
+                        ),
+                    )
+                )
+                while backend.pending_offloads:
+                    backend.complete_next_offload(True)
+                cache.check_hicache_events()
+                # A repeat insert at the same split point must not re-offload.
+                after_ack = len(backend.offload_calls)
+                self._insert(cache, allocator, req_pool, tokens[:4])
+                self.assertEqual(len(backend.offload_calls), after_ack)
+                cache.sanity_check()
+                # A separate consumer must now restore the split prefix from L3.
+                consumer, _, consumer_req_pool = build_fixture(self.cfg)
+                consumer.init_cache_linker(_InMemoryUnifiedCacheLinker(stored_keys))
+                match = consumer.match_prefix(
+                    MatchPrefixParams(
+                        key=RadixKey(array("q", tokens[:4])),
+                        req=self._make_req(consumer_req_pool),
+                    )
+                )
+                self.assertEqual(match.host_hit_length, 4)
+                self.assertEqual(match.mamba_host_hit_length, 1)
+
     def test_mamba_state_round_trips_only_at_its_checkpoint(self):
         tokens = list(range(1, 7))
         consumer, consumer_req_pool, consumer_linker = self._mamba_linker_consumer(
@@ -1937,6 +1997,42 @@ def test_offload_carries_the_inserting_session():
     wrapper.offload_nodes([8])
 
     assert linker.offload_sessions == ["session-a", None]
+
+
+@pytest.mark.parametrize("stored,pending", [(True, None), (False, 7)])
+@pytest.mark.parametrize("success", [True, False])
+def test_component_offload_preserves_kv_status_and_pins_until_ack(
+    stored, pending, success
+):
+    node = SimpleNamespace(
+        id=7, external_cache_stored=stored, write_through_pending_id=pending
+    )
+    locks, unlocks = [], []
+    cache = _cache_for_wrapper(
+        tree_core=_FakeExternalTreeCore({node.id: node}),
+        inc_lock_ref=lambda node_id: (
+            locks.append(node_id) or SimpleNamespace(to_dec_params=lambda: None)
+        ),
+        dec_lock_ref=lambda *args: unlocks.append(args),
+    )
+    backend = _FakeLinker()
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    transfer = PoolTransfer(name=PoolName.MAMBA, keys=["checkpoint"])
+
+    wrapper._offload_node(node.id, [transfer])
+    assert backend.queued_offloads == [[transfer]]
+    assert locks == [node.id] and not unlocks
+    assert (node.external_cache_stored, node.write_through_pending_id) == (
+        stored,
+        pending,
+    )
+    backend.completed_offloads.append(success)
+    wrapper.commit_completed_offloads(wrapper.take_completed_offloads(1))
+    assert unlocks == [(node.id, None)]
+    assert (node.external_cache_stored, node.write_through_pending_id) == (
+        stored,
+        pending,
+    )
 
 
 def test_offload_skips_node_already_stored_by_tree_core():

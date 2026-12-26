@@ -1498,8 +1498,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> None:
         self._binding.mark_external_cache_stored_path(from_node_id, until_node_id)
 
-    def mark_external_linker_offload_pending(self, node_id: NodeId) -> None:
-        self._binding.mark_external_linker_offload_pending(node_id)
+    def mark_external_linker_offload_pending(
+        self, node_id: NodeId, publish_kv: bool = True
+    ) -> None:
+        self._binding.mark_external_linker_offload_pending(node_id, publish_kv)
 
     def finish_external_linker_offload(
         self, node_ids: Sequence[NodeId], ack_id: NodeId, success: bool

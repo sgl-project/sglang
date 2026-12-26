@@ -418,21 +418,28 @@ class TestOffloadOrder(CustomTestCase):
         linker.freeze_gc_once = lambda: None
         linker.record_transfer_ready = lambda: SimpleNamespace(synchronize=lambda: None)
         linker.pool_group = SimpleNamespace(
-            resolve_transfers=lambda transfers, allow_partial: transfers
+            resolve_transfers=lambda transfers, allow_partial, allow_missing_kv: (
+                transfers if allow_missing_kv else []
+            )
         )
         linker.storage = MagicMock()
-        linker.storage.batch_set_v2.return_value = {PoolName.MAMBA: [False]}
+        linker.storage.batch_set_v2.side_effect = [
+            {PoolName.MAMBA: [False]},
+            {PoolName.MAMBA: [True]},
+        ]
         kv = PoolTransfer(PoolName.KV, keys=["k"])
         mamba = PoolTransfer(PoolName.MAMBA, keys=["k"])
         self.assertTrue(linker.offload([kv, mamba]))
         self.assertTrue(linker.offload([kv]))
+        self.assertTrue(linker.offload([mamba]))
         self.assertEqual(linker.offload_results.qsize(), 0)
         linker.offload_queue.put(None)
         linker.offload_thread_func()
         self.assertEqual(
-            [linker.pop_completed_offload() for _ in range(2)], [False, True]
+            [linker.pop_completed_offload() for _ in range(3)], [False, True, True]
         )
-        linker.storage.batch_set_v2.assert_called_once_with([mamba], None)
+        self.assertEqual(linker.storage.batch_set_v2.call_count, 2)
+        linker.storage.batch_set_v2.assert_called_with([mamba], None)
 
 
 class TestPPLookup(CustomTestCase):

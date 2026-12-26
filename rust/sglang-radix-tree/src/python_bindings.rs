@@ -2430,9 +2430,13 @@ macro_rules! __tree_core_methods {
                 &self,
                 py: Python<'_>,
                 node_id: NodeId,
+                publish_kv: bool,
             ) -> PyResult<()> {
-                py.detach(|| self.core().mark_external_linker_offload_pending(node_id))
-                    .map_err(tree_core_assertion_error)
+                py.detach(|| {
+                    self.core()
+                        .mark_external_linker_offload_pending_with_mode(node_id, publish_kv)
+                })
+                .map_err(tree_core_assertion_error)
             }
 
             /// Finalize external-store state for an offload and its split fragments.
@@ -3788,12 +3792,17 @@ macro_rules! tree_core_binding {
             }
 
             /// Publish an accepted external offload as pending.
+            #[pyo3(signature = (node_id, publish_kv = true))]
             fn mark_external_linker_offload_pending(
                 &self,
                 py: Python<'_>,
                 node_id: NodeId,
+                publish_kv: bool,
             ) -> PyResult<()> {
-                catch_native_panic(|| self.inner.mark_external_linker_offload_pending(py, node_id))
+                catch_native_panic(|| {
+                    self.inner
+                        .mark_external_linker_offload_pending(py, node_id, publish_kv)
+                })
             }
 
             /// Finalize external-store state for an offload and its split fragments.
