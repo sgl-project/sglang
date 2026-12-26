@@ -135,6 +135,7 @@ class PrefillStats:
     log_storage_hit_tokens: int = 0
     num_pending_tokens: int = 0
     log_replay_tokens: int = 0
+    log_state_miss_tokens: int = 0
 
     @classmethod
     def from_adder(
@@ -146,6 +147,7 @@ class PrefillStats:
     ):
         return cls(
             log_input_tokens=adder.log_input_tokens,
+            log_state_miss_tokens=adder.log_state_miss_tokens,
             log_replay_tokens=adder.log_replay_tokens,
             log_hit_tokens=adder.log_hit_tokens,
             reprocessed_log_input_tokens=adder.reprocessed_log_input_tokens,
@@ -875,6 +877,7 @@ class SchedulerMetricsReporter:
                 device_hit_tokens=prefill_stats.log_device_hit_tokens,
                 host_hit_tokens=prefill_stats.log_host_hit_tokens,
                 storage_hit_tokens=prefill_stats.log_storage_hit_tokens,
+                state_miss_tokens=prefill_stats.log_state_miss_tokens,
             )
 
             # Basics

@@ -854,6 +854,47 @@ class TestDPBalanceMetrics(CustomTestCase):
         reporter.current_scheduler_metrics_enabled = True
         return reporter, registry, {k: str(v) for k, v in labels.items()}
 
+    def test_state_misses_preserve_the_prefill_hit_rate_denominator(self):
+        from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+            PoolStats,
+        )
+
+        reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
+        scheduler = reporter.scheduler
+        scheduler.forward_ct = 1
+        scheduler.enable_lora = False
+        scheduler.request_lists = lambda: {kind: [] for kind in ListKind}
+        scheduler.pool_stats_observer = SimpleNamespace(
+            get_pool_stats=lambda: PoolStats(0, 0.0, 16, 0, full_capacity=16)
+        )
+        scheduler.kv_events_publisher.publish_kv_events = Mock()
+
+        name = "sglang:prefill_state_miss_tokens_total"
+        self.assertEqual(registry.get_sample_value(name, labels), 0)
+        stats = PrefillStats(
+            log_input_tokens=12,
+            reprocessed_log_input_tokens=4,
+            log_hit_tokens=4,
+            log_device_hit_tokens=4,
+            log_state_miss_tokens=6,
+            new_token_ratio=1.0,
+            num_running_reqs=QueueCount(),
+            num_new_seqs=2,
+        )
+        reporter.report_prefill_stats(
+            batch=None, prefill_stats=stats, can_run_cuda_graph=False
+        )
+        self.assertEqual(registry.get_sample_value(name, labels), 6)
+        # Four hits and eight effective input tokens, six of which lacked state.
+        modes = {
+            sample.labels["mode"]: sample.value
+            for family in registry.collect()
+            for sample in family.samples
+            if sample.name == "sglang:prefill_effective_tokens_total"
+        }
+        self.assertEqual(modes["input"], 8)
+        self.assertEqual(sum(modes.values()), 12)
+
     def test_realtime_spec_verify_counts_request_rows_between_logs(self):
         reporter, registry, labels = self._reporter_with_collector(attn_dp_rank=0)
         reporter.decode_log_interval = 10
