@@ -469,6 +469,55 @@ in-kernel waits give up after `SGLANG_XPU_MONO_DEADLINE_S` seconds (default 2;
 the rank that gives up first tells the peer), and the server stops with an
 error that names the likely cause instead of hanging.
 
+## R-Fork (Remote Instance Weight Loading) on Intel XPU [Experimental]
+
+[R-Fork](/docs/advanced_features/rfork) loads a new server's weights from a running
+seed server instead of from disk. On XPU:
+
+- The `nccl` backend builds an XCCL group between each seed and client TP rank.
+- The `transfer_engine` backend uses Mooncake TransferEngine with its TENT engine
+  (`MC_USE_TENT=1`, as for [P/D disaggregation](#mooncake-backend)). As on CUDA, the
+  seed registers its weights as merged regions read from the allocator's memory
+  snapshot.
+- The `modelexpress` backend is not supported on XPU.
+
+The client calls the seed's admin endpoints, so start both servers with the same admin
+key (`--admin-api-key` or `SGLANG_ADMIN_API_KEY`); a seed without one refuses the request.
+
+```bash
+export SGLANG_ADMIN_API_KEY=<admin_api_key>   # in both shells
+
+# Seed (XPU 0)
+python -m sglang.launch_server --model-path <model> --device xpu --base-gpu-id 0 --port 30000
+
+# Client (XPU 1), loading the seed's weights over XCCL
+python -m sglang.launch_server --model-path <model> --device xpu --base-gpu-id 1 --port 30100 \
+    --load-format remote_instance --remote-instance-weight-loader-backend nccl \
+    --remote-instance-weight-loader-seed-instance-ip 127.0.0.1 \
+    --remote-instance-weight-loader-seed-instance-service-port 30000 \
+    --remote-instance-weight-loader-send-weights-group-ports "[60000]"
+```
+
+For `transfer_engine`, set `MC_USE_TENT=1` on both servers and pass
+`--remote-instance-weight-loader-start-seed-via-transfer-engine` to both. Pass
+`--remote-instance-weight-loader-backend transfer_engine` to the client, and give it
+its own `--engine-info-bootstrap-port`. Seed and client must use the same model and
+TP size. Because the client also gets the seed flag, it can serve further clients once
+it has loaded: point the next client at its service port.
+
+With `--enable-memory-saver`:
+
+- An `nccl` client loads over R-Fork as usual. It receives each weight into a staging
+  buffer outside the memory-saver pool and copies it in, because oneCCL cannot use
+  memory saver's virtual-memory allocations directly.
+- An `nccl` seed serves clients as usual. It copies each weight into a temporary
+  buffer before sending it, for the same reason.
+- A `transfer_engine` client logs `Fallback load_format to 'auto'` and loads its
+  weights from disk (its `/server_info` reports `load_format: auto`).
+- A seed started with `--remote-instance-weight-loader-start-seed-via-transfer-engine`
+  refuses to start, because memory saver remaps the weight memory TransferEngine
+  registers.
+
 ## Memory Saver (release/resume memory occupation) on Intel XPU [Experimental]
 
 SGLang can temporarily release most of the GPU memory it holds — model weights

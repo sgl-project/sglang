@@ -5,12 +5,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import torch
-import torch.distributed as dist
 
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import init_custom_process_group
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_npu, is_xpu
 from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.utils.process_group import sync_new_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,26 @@ class WeightExporter:
         if reason is not None:
             raise RuntimeError(reason)
 
+    def _rank_group(
+        self, ports: str, group_name: str
+    ) -> tuple[str, str, Optional[str]]:
+        # These fields come from a remote client: report a bad request back,
+        # since an assert here would take down the seed's scheduler.
+        if group_name == "":
+            return "", "", "Group name cannot be empty"
+        ports_list = ports.split(",")
+        if len(ports_list) != self.tp_size:
+            return (
+                "",
+                "",
+                (
+                    f"Expected {self.tp_size} ports, but got {len(ports_list)} ports; "
+                    "the client's TP size must match the seed's."
+                ),
+            )
+        group_port = ports_list[self.tp_rank]
+        return group_port, f"{group_name}_{group_port}_{self.tp_rank}", None
+
     def init_weights_send_group_for_remote_instance(
         self,
         master_address,
@@ -59,16 +80,18 @@ class WeightExporter:
         assert torch.distributed.is_initialized(), (
             "Default torch process group must be initialized"
         )
-        assert group_name != "", "Group name cannot be empty"
-
-        ports_list = ports.split(",")
-        assert len(ports_list) == self.tp_size, (
-            f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
-        )
-        group_port = ports_list[self.tp_rank]
-        group_name = f"{group_name}_{group_port}_{self.tp_rank}"
+        group_port, group_name, error = self._rank_group(ports, group_name)
+        if error is not None:
+            logger.error(
+                f"Rejecting init_weights_send_group_for_remote_instance: {error}"
+            )
+            return False, error
         backend = "hccl" if backend == "nccl" and is_npu() else backend
         device_type = "cuda" if not is_npu() else "npu"
+        if is_xpu():
+            # The client side picks xccl too; see RemoteInstanceConnector.build_group.
+            backend = "xccl" if backend == "nccl" else backend
+            device_type = "xpu"
 
         logger.info(
             f"init custom process group: tp_rank={self.tp_rank}, gpu_id={self.gpu_id}, master_address={master_address}, master_port={group_port}, "
@@ -88,7 +111,10 @@ class WeightExporter:
                 group_name=group_name,
                 device_id=torch.device(device_type, self.gpu_id),
             )
-            dist.barrier(group=self._weights_send_group[group_name])
+            sync_new_process_group(
+                self._weights_send_group[group_name],
+                torch.device(device_type, self.gpu_id),
+            )
             success = True
             message = f"Succeeded to init group through {na.to_host_port_str()} group."
         except Exception as e:
@@ -111,14 +137,10 @@ class WeightExporter:
         assert torch.distributed.is_initialized(), (
             "Default torch process group must be initialized"
         )
-        assert group_name != "", "Group name cannot be empty"
-
-        ports_list = ports.split(",")
-        assert len(ports_list) == self.tp_size, (
-            f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
-        )
-        group_port = ports_list[self.tp_rank]
-        group_name = f"{group_name}_{group_port}_{self.tp_rank}"
+        group_port, group_name, error = self._rank_group(ports, group_name)
+        if error is not None:
+            logger.error(f"Rejecting send_weights_to_remote_instance: {error}")
+            return False, error
 
         send_group = self._weights_send_group.get(group_name)
         if send_group is None:
@@ -135,10 +157,16 @@ class WeightExporter:
             prepare_send = getattr(
                 model, "prepare_remote_instance_nccl_send_tensor", None
             )
+            # Workaround for oneCCL < 2022.3.0: sending memory saver's XPU weights,
+            # Level Zero virtual-memory mappings, fails and aborts the seed. Drop once
+            # torch's oneCCL is >= 2022.3.0 (torch 2.16 ships 2022.2.1, still broken).
+            staged = is_xpu() and get_exec().features.enable_memory_saver
             for name, weights in model.named_parameters():
                 send_tensor = (
                     prepare_send(name, weights) if prepare_send is not None else weights
                 )
+                if staged:
+                    send_tensor = send_tensor.clone()
                 torch.distributed.broadcast(
                     send_tensor,
                     src=0,
