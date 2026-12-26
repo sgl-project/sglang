@@ -46,6 +46,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_schema: Optional[Dict[str, Any]] = None
         self._current_param_buffer = ""
         self._current_param_is_complex = False
+        self._current_param_depth = 0
         self._current_string_started = False
         self._is_first_param = True
 
@@ -295,6 +296,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_is_complex = self._schema_has_type(
             self._current_param_schema, ("object", "array")
         ) or self._buffer.startswith(self.PARAM_START_PREFIX)
+        self._current_param_depth = 0
         self._current_string_started = False
 
         prefix = "{}{}: ".format(
@@ -306,22 +308,73 @@ class MinimaxM3Detector(BaseFormatDetector):
         return True
 
     def _consume_complex_param(self, calls: List[ToolCallItem]) -> bool:
-        end_token = self._parameter_end_token(self._current_param_name)
-        end = self._buffer.find(end_token)
-        if end == -1:
-            flush_length = self._flushable_prefix_length(self._buffer, end_token)
-            self._current_param_buffer += self._buffer[:flush_length]
-            self._buffer = self._buffer[flush_length:]
+        kind, start, end = self._find_same_name_tag(
+            self._buffer, self._current_param_name
+        )
+        if kind == "open":
+            self._current_param_depth += 1
+            self._current_param_buffer += self._buffer[:end]
+            self._buffer = self._buffer[end:]
+            return True
+        if kind == "close" and self._current_param_depth > 0:
+            self._current_param_depth -= 1
+            self._current_param_buffer += self._buffer[:end]
+            self._buffer = self._buffer[end:]
+            return True
+        if kind != "close":
+            self._current_param_buffer += self._buffer[:start]
+            self._buffer = self._buffer[start:]
             return False
 
-        self._current_param_buffer += self._buffer[:end]
+        self._current_param_buffer += self._buffer[:start]
         value = self._parse_parameter(
             self._current_param_buffer, self._current_param_schema
         )
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
-        self._buffer = self._buffer[end + len(end_token) :]
+        self._buffer = self._buffer[end:]
         self._clear_current_param()
         return True
+
+    @classmethod
+    def _is_partial_same_name_tag(cls, suffix: str, tag_name: str) -> bool:
+        if suffix.startswith("/"):
+            suffix = suffix[1:]
+        stripped = suffix.lstrip()
+        if not stripped:
+            return True
+        if tag_name.startswith(stripped):
+            return True
+        return stripped.startswith(tag_name) and not stripped[len(tag_name) :].strip()
+
+    @classmethod
+    def _find_same_name_tag(
+        cls, text: str, tag_name: str
+    ) -> Tuple[Optional[str], int, int]:
+        cursor = 0
+        while True:
+            pos = text.find(cls.PARAM_START_PREFIX, cursor)
+            if pos == -1:
+                flush_length = cls._flushable_prefix_length(
+                    text, cls.PARAM_START_PREFIX
+                )
+                return None, flush_length, len(text)
+
+            content_start = pos + len(cls.PARAM_START_PREFIX)
+            gt = text.find(">", content_start)
+            if gt == -1:
+                if cls._is_partial_same_name_tag(text[content_start:], tag_name):
+                    return "partial", pos, len(text)
+                cursor = content_start
+                continue
+
+            inner = text[content_start:gt]
+            if inner.startswith("/"):
+                if inner[1:].strip() == tag_name:
+                    return "close", pos, gt + 1
+            elif inner.strip() == tag_name:
+                return "open", pos, gt + 1
+
+            cursor = content_start
 
     def _consume_scalar_param(self, calls: List[ToolCallItem]) -> bool:
         end_token = self._parameter_end_token(self._current_param_name)
@@ -367,6 +420,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_schema = None
         self._current_param_buffer = ""
         self._current_param_is_complex = False
+        self._current_param_depth = 0
         self._current_string_started = False
 
     def _append_stream_call(
