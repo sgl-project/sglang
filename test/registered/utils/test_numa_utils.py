@@ -27,29 +27,6 @@ register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
 register_cuda_ci(est_time=5, stage="base-c", runner_config="4-gpu-b200")
 
 
-# Pin _is_xpu=False so these cases still reach the mocked pynvml on a real XPU
-# host, where _query_numa_node_for_gpu short-circuits into the XPU sysfs branch.
-
-
-def _get_gpu_info():
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        name = pynvml.nvmlDeviceGetName(handle)
-        if isinstance(name, bytes):
-            name = name.decode()
-        count = pynvml.nvmlDeviceGetCount()
-        pynvml.nvmlShutdown()
-        return name, count
-    except Exception:
-        return "", 0
-
-
-_gpu_name, _gpu_count = _get_gpu_info()
-
-
 class TestNumaBindIntersection(unittest.TestCase):
     """Tests for constraint-aware NUMA binding (node CPUs intersected with the
     process's allowed CPUs)."""
