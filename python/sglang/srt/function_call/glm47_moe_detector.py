@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import re
 from enum import Enum
 from functools import lru_cache
@@ -16,7 +17,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import safe_literal_eval
+from sglang.srt.function_call.utils import _parse_finite_float, safe_literal_eval
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +211,22 @@ def _needs_argument_context(schema: Any) -> bool:
     return False
 
 
+def _contains_non_finite_number(value: Any) -> bool:
+    """Whether value is or contains a float that JSON cannot represent."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+    return False
+
+
 def _convert_to_number(value: str) -> Any:
     """Convert string to appropriate number type (int or float).
 
@@ -221,7 +238,7 @@ def _convert_to_number(value: str) -> Any:
     """
     try:
         if "." in value or "e" in value.lower():
-            return float(value)
+            return _parse_finite_float(value)
         else:
             return int(value)
     except (ValueError, AttributeError):
@@ -260,14 +277,24 @@ def parse_arguments(
     """
     # Strategy 1: Direct JSON parsing
     try:
-        return _coerce_numeric_string(json.loads(json_value), arg_type), True
+        parsed_value = json.loads(
+            json_value,
+            parse_constant=_parse_finite_float,
+            parse_float=_parse_finite_float,
+        )
+        return _coerce_numeric_string(parsed_value, arg_type), True
     except (json.JSONDecodeError, ValueError):
         pass
 
     # Strategy 2: Unescape and parse
     try:
         wrapped = json.loads('{"tmp": "' + json_value + '"}')
-        return _coerce_numeric_string(json.loads(wrapped["tmp"]), arg_type), True
+        parsed_value = json.loads(
+            wrapped["tmp"],
+            parse_constant=_parse_finite_float,
+            parse_float=_parse_finite_float,
+        )
+        return _coerce_numeric_string(parsed_value, arg_type), True
     except (json.JSONDecodeError, ValueError, KeyError):
         pass
 
@@ -286,6 +313,8 @@ def parse_arguments(
     # Strategy 3: ast.literal_eval
     try:
         parsed_value = safe_literal_eval(json_value)
+        if _contains_non_finite_number(parsed_value):
+            raise ValueError("Non-finite number literal")
         return parsed_value, True
     except (ValueError, SyntaxError):
         pass
