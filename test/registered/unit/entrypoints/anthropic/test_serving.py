@@ -1240,7 +1240,7 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_custom_tool_constraints_are_forwarded(self):
         for tool_fields, tool_choice, expected in (
-            ({}, {"type": "auto"}, (False, True)),
+            ({}, {"type": "auto"}, (None, True)),
             (
                 {"strict": True},
                 {"type": "auto", "disable_parallel_tool_use": False},
@@ -1264,6 +1264,10 @@ class TestAnthropicServing(unittest.TestCase):
                     tool_choice=tool_choice,
                 )
                 converted = self._serving()._convert_to_chat_completion_request(request)
+                self.assertEqual(
+                    "strict" in converted.tools[0].function.model_dump(),
+                    "strict" in tool_fields,
+                )
                 self.assertEqual(
                     (converted.tools[0].function.strict, converted.parallel_tool_calls),
                     expected,

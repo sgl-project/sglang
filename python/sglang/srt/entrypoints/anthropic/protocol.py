@@ -214,7 +214,7 @@ class AnthropicCustomTool(BaseModel):
     name: str
     description: Optional[str] = None
     input_schema: dict[str, Any]
-    strict: bool = False
+    strict: Optional[bool] = None
     defer_loading: Optional[bool] = None
 
     @field_validator("input_schema")

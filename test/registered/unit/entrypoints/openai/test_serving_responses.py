@@ -90,6 +90,21 @@ class RequestChatTemplateTrustTestCase(CustomTestCase):
 
 
 class InputMessageConstructionTestCase(CustomTestCase):
+    def test_function_tool_preserves_strict_in_prompt(self):
+        serving = make_serving()
+        for fields in ({}, {"strict": False}, {"strict": True}):
+            with self.subTest(fields=fields):
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    tools=[{"type": "function", "name": "lookup", **fields}],
+                    store=False,
+                )
+                (tool,) = serving._response_tools_to_chat_tools(request)
+                function = tool.function.model_dump()
+                self.assertEqual("strict" in function, "strict" in fields)
+                self.assertIs(function.get("strict"), fields.get("strict"))
+
     @staticmethod
     def _history_call(arguments, **extra):
         return {

@@ -2139,7 +2139,7 @@ class ResponseTool(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     parameters: Optional[Dict[str, Any]] = None
-    strict: bool = False
+    strict: Optional[bool] = None
     # Inner schemas for ``namespace`` tools.
     tools: Optional[List[Dict[str, Any]]] = None
     defer_loading: Optional[bool] = None

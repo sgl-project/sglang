@@ -654,7 +654,7 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(chat_request.input_ids, encoding.encode(expected))
         self.assertEqual(
             [(tool.function.name, tool.function.strict) for tool in chat_request.tools],
-            [("search_docs", False), ("create_ticket", True)],
+            [("search_docs", None), ("create_ticket", True)],
         )
 
     def test_responses_search_results_reuse_exact_definitions(self):
