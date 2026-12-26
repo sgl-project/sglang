@@ -69,9 +69,11 @@ from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
+    reserve_prefill_capacity,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.prefill import NoKVPrefillCapacity
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.decode_tracking import (
@@ -521,7 +523,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     orig_seq_lens: torch.Tensor = None  # shape: [b], int32
 
     # The output locations of the KV cache
-    out_cache_loc: torch.Tensor = None  # shape: [b], int64
+    out_cache_loc: Optional[torch.Tensor] = None
     # DSV4-NPU: KV-only per-pool slot bundle from
     # DSV4NPUTokenToKVPoolAllocator (None elsewhere).
     out_cache_loc_dsv4: Optional[Any] = None
@@ -868,6 +870,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
     def prepare_for_extend(self):
+        allocator = self.token_to_kv_pool_allocator
+        prefill_capacity = (
+            allocator if isinstance(allocator, NoKVPrefillCapacity) else None
+        )
         self.forward_mode = ForwardMode.EXTEND
 
         if self.is_dllm():
@@ -919,9 +925,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.encoder_swa_reset = resets
         cow_rows = reused_cow_rows(reqs)
         # Allocate memory
-        out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
-            self
-        )
+        if prefill_capacity is None:
+            out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = (
+                alloc_for_extend(self)
+            )
+        else:
+            out_cache_loc = req_pool_indices_tensor = req_pool_indices_cpu = None
 
         # Set fields
         input_embeds = []
@@ -934,8 +943,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         multimodal_inputs = []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
-            req.extend_batch_idx += 1
-
             # If input_embeds are available, store them
             if req.input_embeds is not None:
                 # Slice to match extend_input_len — PrefillAdder truncates
@@ -967,38 +974,40 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             multimodal_inputs.append(req.multimodal_inputs)
 
-            # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
-            # flag will always True
-            if not req.retracted_stain:
-                new_cached = pre_len - req.already_computed
-                if req.is_dllm():
-                    # Denoising revisits the current block while only earlier
-                    # blocks are a reusable prefix. Recomputing that block must
-                    # not subtract its size from cross-request cache hits.
-                    new_cached = max(0, new_cached)
-                req.cached_tokens += new_cached
+            if prefill_capacity is None:
+                req.extend_batch_idx += 1
+                # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
+                # flag will always True
+                if not req.retracted_stain:
+                    new_cached = pre_len - req.already_computed
+                    if req.is_dllm():
+                        # Denoising revisits the current block while only earlier
+                        # blocks are a reusable prefix. Recomputing that block must
+                        # not subtract its size from cross-request cache hits.
+                        new_cached = max(0, new_cached)
+                    req.cached_tokens += new_cached
 
-                # Calculate detailed breakdown of cached tokens by source (for HiCache)
-                # Only compute once on FIRST chunk - subsequent chunks in chunked prefill
-                # would incorrectly count previously computed tokens as cache hits.
-                if not req._cache_breakdown_computed:
-                    # storage_hit_length is set after pop_prefetch_loaded_span()
-                    # returns a completed prefetch.
-                    (
-                        req.cached_tokens_device,
-                        req.cached_tokens_host,
-                        req.cached_tokens_storage,
-                    ) = split_cached_prefix_by_tier(
-                        prefix_len=req.prefix_len,
-                        host_hit_len=req.materialized_host_hit_len(),
-                        storage_hit_len=req.storage_hit_length,
-                        storage_hit_start=req.storage_hit_start,
-                        host_hit_is_storage=req.host_hit_is_storage,
-                    )
-                    req._cache_breakdown_computed = True
+                    # Calculate detailed breakdown of cached tokens by source (for HiCache)
+                    # Only compute once on FIRST chunk - subsequent chunks in chunked prefill
+                    # would incorrectly count previously computed tokens as cache hits.
+                    if not req._cache_breakdown_computed:
+                        # storage_hit_length is set after pop_prefetch_loaded_span()
+                        # returns a completed prefetch.
+                        (
+                            req.cached_tokens_device,
+                            req.cached_tokens_host,
+                            req.cached_tokens_storage,
+                        ) = split_cached_prefix_by_tier(
+                            prefix_len=req.prefix_len,
+                            host_hit_len=req.materialized_host_hit_len(),
+                            storage_hit_len=req.storage_hit_length,
+                            storage_hit_start=req.storage_hit_start,
+                            host_hit_is_storage=req.host_hit_is_storage,
+                        )
+                        req._cache_breakdown_computed = True
 
-                req.already_computed = seq_len
-            req.is_retracted = False
+                    req.already_computed = seq_len
+                req.is_retracted = False
 
             if self.return_logprob:
                 # Find input logprob token ids.
@@ -1125,6 +1134,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.sampling_info = SamplingBatchInfo(
             vocab_size=self.model_config.vocab_size, device=self.device
         )
+        if prefill_capacity is not None:
+            # A raw-K/V prefill can bind its rows after the other batch inputs
+            # are ready, so a preparation failure leaves no reservation.
+            self.req_pool_indices, self.req_pool_indices_cpu = reserve_prefill_capacity(
+                self, prefill_capacity
+            )
+            for req, seq_len in zip(reqs, seq_lens):
+                req.extend_batch_idx += 1
+                req.is_retracted = False
+                req.already_computed = seq_len
+                req._cache_breakdown_computed = True
 
     def _prepare_prefill_tracking(self) -> None:
         self._clear_tracking()

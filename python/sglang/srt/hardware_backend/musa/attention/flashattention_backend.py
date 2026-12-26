@@ -1427,6 +1427,8 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
+        if self.fa_skip_kv_cache:
+            return
         self._ensure_metadata_types()
         if (
             getattr(forward_batch, "input_ids", None) is not None
@@ -1450,6 +1452,8 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
     ):
         """Prepare MUSA scheduler metadata through the v0.5.16 graph hook."""
         super().init_forward_metadata_out_graph(forward_batch, in_capture)
+        if self.fa_skip_kv_cache:
+            return
         self._ensure_metadata_types()
         if in_capture:
             self._prepare_graph_capture_scheduler_metadata(
