@@ -91,6 +91,7 @@ from sglang.srt.utils.device import (
     is_cuda,
     is_pin_memory_available,
 )
+from sglang.srt.utils.pad_rows import pad_tensor_to_size
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
@@ -1967,22 +1968,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return None
         return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
-    def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
-        if tensor.shape[0] == size:
-            return tensor
-        if value == 0:
-            return torch.cat(
-                [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],
-                dim=0,
-            )
-        else:
-            return torch.cat(
-                [
-                    tensor,
-                    tensor.new_full((size - tensor.shape[0], *tensor.shape[1:]), value),
-                ],
-                dim=0,
-            )
+    def _pad_tensor_to_size(
+        self,
+        tensor: torch.Tensor,
+        size: int,
+        *,
+        value: bool | int | float = 0,
+    ):
+        return pad_tensor_to_size(tensor, size, value=value)
 
     @property
     def logical_forward_mode(self) -> ForwardMode:
