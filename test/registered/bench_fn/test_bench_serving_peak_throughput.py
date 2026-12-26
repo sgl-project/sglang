@@ -278,6 +278,30 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
         )
         self.assertAlmostEqual(m_usage.max_output_tokens_per_s, 8.0)
 
+    def test_tpot_excludes_the_request_cap_when_usage_is_missing(self):
+        """An early stop must not spread decode time over ungenerated tokens."""
+        outputs = [
+            _make_output(
+                start_time=0.0,
+                ttft=0.1,
+                itl=[0.08],
+                output_len=length,
+                generated_text=text,
+                output_len_reported=reported,
+            )
+            for length, text, reported in [
+                (128, "one two three", False),  # 80 ms / 2
+                (5, "two words", True),  # 80 ms / 4
+                (128, "one", False),  # no decode interval
+                (128, "", False),
+            ]
+        ]
+        metrics, _ = calculate_metrics(
+            None, outputs, 1.0, _WordTokenizer(), "sglang-oai-chat"
+        )
+        self.assertAlmostEqual(metrics.mean_tpot_ms, 30.0)
+        self.assertAlmostEqual(metrics.p99_tpot_ms, 39.8)
+
     def test_retokenized_itl_zero_token_and_multi_segment_chunks(self):
         out = _make_output(
             start_time=0.0,
