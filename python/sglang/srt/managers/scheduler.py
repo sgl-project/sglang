@@ -7505,7 +7505,8 @@ class Scheduler(
         if ignore_waiting:
             # Transferred PD-decode KV and retained dLLM blocks can outlive
             # last_batch. A paused flush must preserve their request rows.
-            for kind in (ListKind.WAITING, ListKind.DLLM):
+            # Grammar requests cannot leave their queue until scheduling resumes.
+            for kind in (ListKind.WAITING, ListKind.DLLM, ListKind.GRAMMAR):
                 busy_lists.discard(kind)
                 idle &= not any(r.kv.holds_kv for r in lists.get(kind, ()))
         idle &= not any(lists.get(name) for name in busy_lists)
