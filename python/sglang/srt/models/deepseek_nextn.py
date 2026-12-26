@@ -306,33 +306,71 @@ class DeepseekModelNextN(nn.Module):
         return hidden_states
 
 
+def _nextn_layer_id(config: PretrainedConfig) -> int:
+    depth = getattr(config, "num_hidden_layers", None)
+    if type(depth) is not int or depth < 1:
+        raise ValueError(
+            f"NextN requires a positive integer num_hidden_layers, got {depth!r}"
+        )
+    return 0 if depth == 1 else depth
+
+
+class _NextNWeightsMapper(WeightsMapper):
+    def __init__(self, layer_id: int) -> None:
+        prefixes = {}
+        self.exact = {}
+        for root in ("model.", ""):
+            layer = f"{root}layers.{layer_id}"
+            decoder = f"{root}decoder"
+            self.exact[layer] = decoder
+            self.exact[layer + "*"] = decoder + "*"
+            prefixes[layer + "."] = decoder + "."
+            # Special NextN modules live outside the decoder block.
+            for name in ("enorm", "hnorm", "eh_proj", "shared_head.norm"):
+                key = f"{layer}.{name}"
+                self.exact[key] = root + name
+                prefixes[key + "."] = root + name + "."
+        super().__init__(orig_to_new_prefix=prefixes)
+
+    def _map_name(self, key: str):
+        if key in self.exact:
+            return self.exact[key]
+        return super()._map_name(key)
+
+
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
 
-    # Support amd/DeepSeek-R1-0528-MXFP4 renaming: model.layers.61*.
-    # Ref: HF config.json for amd/DeepSeek-R1-0528-MXFP4
-    # https://huggingface.co/amd/DeepSeek-R1-0528-MXFP4/blob/main/config.json
-    hf_to_sglang_mapper = WeightsMapper(
-        orig_to_new_substr={
-            "model.layers.61": "model.decoder",
-        },
-    )
-
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> WeightsMapper:
-        return cls.hf_to_sglang_mapper
+        # Preserve explicit subclass overrides (e.g., GlmMoeDsaForCausalLMNextN
+        # sets `hf_to_sglang_mapper = WeightsMapper()` to keep checkpoint names).
+        for base in cls.__mro__:
+            if base is DeepseekV3ForCausalLMNextN:
+                break
+            if "hf_to_sglang_mapper" in base.__dict__:
+                return base.__dict__["hf_to_sglang_mapper"]
+        return _NextNWeightsMapper(_nextn_layer_id(config))
 
     def _resolve_nextn_quant_config(self, config, quant_config):
         if quant_config is None or quant_config.get_name() != "quark":
             return quant_config
 
+        layer_id = _nextn_layer_id(config)
         from sglang.srt.layers.quantization.quark.utils import should_ignore_layer
 
-        ckpt_prefix = f"model.layers.{config.num_hidden_layers}"
-        mapped_prefix = self.get_hf_to_sglang_mapper(config)._map_name(ckpt_prefix)
-        if should_ignore_layer(mapped_prefix, quant_config.exclude_layers):
-            return None
+        exclusions = quant_config.exclude_layers
+        for root in ("model.", ""):
+            for name in (f"{root}layers.{layer_id}", f"{root}decoder"):
+                # Quark handles exact names and re: patterns. Only these two
+                # literal globs explicitly cover the entire layer.
+                if (
+                    should_ignore_layer(name, exclusions)
+                    or name + "*" in exclusions
+                    or name + ".*" in exclusions
+                ):
+                    return None
         return quant_config
 
     def __init__(
