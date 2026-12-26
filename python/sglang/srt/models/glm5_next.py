@@ -412,9 +412,10 @@ class _KdaNpuW8A8Int8LinearMethod(LinearMethodBase):
             q_weight = F.pad(q_weight, (0, 0, 0, self._pad))
             scale = F.pad(scale, (0, 0, 0, self._pad), value=1.0)
 
+        scale_dtype = torch.float32 if orig_dtype == torch.float16 else orig_dtype
         layer.weight = nn.Parameter(q_weight, requires_grad=False)
         layer.weight_scale = nn.Parameter(
-            scale.squeeze(-1).to(orig_dtype), requires_grad=False
+            scale.squeeze(-1).to(scale_dtype), requires_grad=False
         )
         del q_weight, scale
 
@@ -773,15 +774,20 @@ class Glm5NextLinearAttention(nn.Module):
             return False
         if quant_config is None:
             return True
-        if quant_config.get_name() not in {
+        quant_name = quant_config.get_name()
+        allow_modelslim = (
+            "fused_qkvbfg_a_proj" in fused_projs
+            and _KDA_FP8_INPUT_MODULES
+            <= frozenset(envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get())
+        )
+        if quant_name not in {
             "fp8",
-            "modelslim",
             "mxfp8",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
             "quark",
-        }:
+        } and not (allow_modelslim and quant_name == "modelslim"):
             return False
 
         source_projs = [
@@ -2641,6 +2647,30 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         continue
 
                     name = maybe_map_fp8_block_scale_name(name)
+                    # if checkpoint stores fused QKV weight, split it into three parts
+                    if (
+                        ".qkv_proj." in name
+                        and name not in params_dict
+                        and (
+                            fused_name := name.replace(
+                                ".qkv_proj.", ".fused_qkvbfg_a_proj."
+                            )
+                        )
+                        in params_dict
+                    ):
+                        param = params_dict[fused_name]
+                        output_dim = getattr(param, "output_dim", 0)
+                        if loaded_weight.shape[output_dim] % 3 != 0:
+                            raise ValueError(
+                                f"Packed QKV weight {name!r} has output size "
+                                f"{loaded_weight.shape[output_dim]}, expected a multiple of 3 "
+                                "for equal Q/K/V splits"
+                            )
+                        for shard_id, qkv_shard in enumerate(
+                            loaded_weight.chunk(3, dim=output_dim)
+                        ):
+                            param.weight_loader(param, qkv_shard, shard_id)
+                        continue
                     if name not in params_dict:
                         continue
 
