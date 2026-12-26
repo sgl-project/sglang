@@ -51,9 +51,12 @@ def topk_candidates(
     out: torch.Tensor,
     *,
     out_offsets: Optional[torch.Tensor] = None,
+    layout: Optional[torch.Tensor] = None,
+    meta: Optional[torch.Tensor] = None,
 ) -> None:
     """``scores`` fp32 or bf16 ``[rows, cap]`` and ``indices`` int32
-    ``[rows, cap]`` (only the first ``min(count[row], cap)`` entries are read: an overflowing row is clipped), ``thr``
+    ``[rows, cap]`` (only the first ``min(count[row], cap)`` entries are read: an overflowing row is clipped), unless
+    ``layout`` / ``meta`` (the fp4 indexer's, bf16 only) mark banked rows; ``thr``
     fp32 ``[rows]`` (a per-row threshold <= every candidate, ``-inf`` keeps
     every key), ``out`` int32 ``[rows, k]``, ``k`` in {512, 1024, 2048};
     a bf16 slab's ``-inf`` row holds every key in key order and its
@@ -61,4 +64,8 @@ def topk_candidates(
     ``out_offsets[row]`` is added to every emitted index. bf16 slabs need
     ``cap`` in [4096, 12288], a multiple of 8."""
     module = _jit_topk_candidates_module(out.shape[1], scores.dtype)
-    module.run(scores, indices, count, thr, out_offsets, out)
+    if scores.dtype == torch.bfloat16:
+        module.run(scores, indices, count, layout, meta, thr, out_offsets, out)
+    else:
+        assert layout is None and meta is None, "layout / meta are for bf16 slabs"
+        module.run(scores, indices, count, thr, out_offsets, out)

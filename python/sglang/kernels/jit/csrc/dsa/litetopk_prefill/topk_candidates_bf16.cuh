@@ -16,8 +16,17 @@
 // value. A wider bin (wide exact ties, e.g. a row of all-zero scores) falls back to a CTA radix select
 // over the whole row, read from global memory.
 //
-// The whole row (24 KB) stays resident in three shared-memory stages, filled by bulk TMA. T = -inf
-// rows (short rows that keep every key) use the row minimum as T.
+// The whole row (24 KB) stays resident in three shared-memory stages. T = -inf rows (short rows that
+// keep every key) use the row minimum as T.
+//
+// Slab layouts (`layout`, per row; a null `layout` means 0 for every row): 0, the candidates at the
+// row's first `count` positions, filled by bulk TMA (a T = -inf row holds every key in key order, so
+// position t is key t and the index slab is not read); 1 and 2, the banked slabs of the fp4 indexer
+// (fp4_indexer.cuh): `meta` holds the banks' counts, read segment by segment into the stages,
+// and a selected position maps back through the segment table. Layout 1 entries are {bf16 score << 16
+// | index} in the index slab; layout 2 keeps the score and the index at the same position of the two
+// slabs. A layout-1 row whose banks fit the shared-memory slots is selected in place on a speculative
+// copy of the banks' heads.
 //
 // NaN scores are excluded by construction (the indexer emits finite logits >= T).
 #pragma once
@@ -46,6 +55,8 @@ struct TopKCandidatesBF16Params {
   const uint32_t* __restrict__ scores;  // [rows, cap] bf16, viewed as packed pairs
   const int32_t* __restrict__ indices;  // [rows, cap]
   const int32_t* __restrict__ count;
+  const int32_t* __restrict__ layout;  // nullable ([rows], 0 for every row when null): see the file comment
+  const int32_t* __restrict__ meta;    // [rows, 16]: bank counts 0..7, spill 8, bank cap 9, banks 10
   const float* __restrict__ thr;
   const int32_t* __restrict__ out_offsets;  // nullable: added to every emitted index
   int32_t* __restrict__ out;
@@ -90,6 +101,11 @@ struct TopKCandidatesBF16Impl {
         int32_t ids[kTopK];         // selected positions in the row
         uint32_t tie_key[kTieCap];  // composite keys of the rank-k bin: higher = taken first
       } sel;
+      struct {  // refine_pivot: a 256-bin histogram and its results, past the selection
+        uint32_t skip[kTopK + kTieCap];
+        uint32_t hist[256];
+        uint32_t byte, above, extra, eq;
+      } refine;
     };
     union {
       uint32_t warp_sums[kNumWarps];
@@ -100,7 +116,15 @@ struct TopKCandidatesBF16Impl {
     uint32_t count_above;
     uint32_t emit_counter;  // packed (ties << 16 | above-pivot)
     float row_min, row_max;
+    // banked rows: segment s (banks 0..7, then the spill zone) = {first logical entry, first slab position - first
+    // logical entry, first slab position, -}; entry 9 = {n, ...}
+    alignas(16) uint32_t seg[10][4];
+    uint32_t num_segs;     // segments up to the last non-empty one
+    uint32_t staged;       // the row is selected in place on the speculative copy
+    int32_t layout;        // the row's layout (warp 1)
+    uint32_t slot_cnt[4];  // staged rows: the banks' counts
     alignas(8) uint64_t full_bar[kNumStages];
+    alignas(8) uint64_t spec_bar;  // the speculative bank copy
     union alignas(128) {
       uint32_t data[kNumStages][kStageElems / 2];  // packed bf16 pairs
       struct {  // radix_ties / select_row scratch: the stage buffers are dead after pass 2
@@ -125,6 +149,113 @@ struct TopKCandidatesBF16Impl {
   uint32_t pivot;             // the rank-k bin
   uint32_t hi_x2, lo_x2;      // pass 2: bf16 values of the pivot bin's upper and lower edges, twice
   float lin_scale, lin_bias;  // T = -inf rows: bin = (score - min) * kNumBins / (max - min)
+  bool packed;                // the row's candidates are banked (no bulk copy)
+  bool wide;                  // banked with separate score / index slabs (layout 2)
+  bool staged;                // packed row selected in place on the speculative copy
+  bool two_groups;            // staged rows: some bank holds more than 64 vectors (group 1 is used)
+  uint32_t spec_p;            // staged rows: this thread's group-0 vector (first slot entry); group g at + 512 g
+  int32_t spec_left;          // staged rows: entries of its slot from that vector on
+
+  // Speculative staging: before any per-row load, the first kSpecLen entries of each of kSpecBanks banks (bank b at
+  // b * cap / kSpecBanks of the index slab) are bulk-copied to slot b (capacity kSlotCap) at kSpecOff (past stage 0,
+  // so a layout-0 row's stage 0 and the radix_ties scratch never overlap it). A layout-1 row with k < n, a finite
+  // T, kSpecBanks banks of at most kSlotCap entries and no spill is selected in place on the slots' 4 B entries
+  // {bf16 score << 16 | key - start}: positions are slot entries. A bank past kSpecLen gets its rest by a second copy
+  // once the counts are known (full_bar[1]). Every other row waits for the copy before it writes the stage buffers
+  // or exits.
+  static constexpr uint32_t kSpecBanks = 4;
+  static constexpr uint32_t kSpecLen = 512;
+  static constexpr uint32_t kSlotCap = 1016;
+  static constexpr uint32_t kSpecOff = kStageBytes;
+  // slot b starts at b * (kSlotCap + 4) entries (+ 28 banks mod 32): the two slots read by one 8-lane LDS.128 phase
+  // never share a bank, so the phase is conflict-free
+  static constexpr uint32_t kSpecEntries = kSpecBanks * (kSlotCap + 4);
+  static_assert(kSlotCap % 8 == 0 && (kSlotCap + 4) % 32 == 28 && kSpecLen % 4 == 0 && kSpecLen <= kSlotCap);
+  static_assert(kSpecOff + 4 * kSpecEntries <= kNumStages * kStageBytes);
+  SGL_DEVICE static uint32_t slot_base(uint32_t b) {
+    return b * (kSlotCap + 4);
+  }
+  SGL_DEVICE static bool spec_ok(const TopKCandidatesBF16Params& params) {
+    return params.cap % (4 * kSpecBanks) == 0 && params.cap / kSpecBanks >= kSlotCap && params.indices_stride % 4 == 0;
+  }
+  SGL_DEVICE const uint32_t* stg() const {
+    return reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(&smem.data[0][0]) + kSpecOff);
+  }
+
+  // 4 consecutive 16-bit values (2 per word) to base[d..d + 4), the first cnt - e of them
+  SGL_DEVICE static void
+  store_quad(uint16_t* base, uint32_t d, bool even, uint32_t e, uint32_t cnt, uint32_t lo, uint32_t hi) {
+    if (e + 4 <= cnt) {
+      if (even) {
+        reinterpret_cast<uint32_t*>(base)[d / 2] = lo;
+        reinterpret_cast<uint32_t*>(base)[d / 2 + 1] = hi;
+      } else {
+        base[d] = static_cast<uint16_t>(lo);
+        reinterpret_cast<uint32_t*>(base)[(d + 1) / 2] = __byte_perm(lo, hi, 0x5432);
+        base[d + 3] = static_cast<uint16_t>(hi >> 16);
+      }
+    } else if (e < cnt) {
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (e + i < cnt) base[d + i] = static_cast<uint16_t>((i < 2 ? lo : hi) >> (16 * (i % 2)));
+      }
+    }
+  }
+
+  // Banked candidates (not staged) -> bf16 scores at dst[0, n) in logical order, from the slabs in global memory.
+  SGL_DEVICE void convert_banked(uint16_t* dst, uint32_t n, const int32_t* indices_row) {
+    using namespace device;
+    // banked entries -> the stage buffers' bf16 scores in logical order. Each segment goes to a group of G warps
+    // (G = 8 / segments, rounded down to a power of two), so all segments load at once; up to kBatch quads per
+    // lane in flight. Work unit: a quad of 4 consecutive entries (bank caps are multiples of 4, so a quad never
+    // leaves its bank): one vector load, two 4 B stores when the segment's first logical position is even, else
+    // four 2 B stores
+    const uint16_t* const scores16 = reinterpret_cast<const uint16_t*>(row);
+    const uint32_t num_segs = smem.num_segs;
+    const uint32_t lg = num_segs <= 1 ? 3u : num_segs == 2 ? 2u : num_segs <= 4 ? 1u : 0u;  // log2 G
+    const uint32_t li = ((warp_id & ((1u << lg) - 1)) << 5) + lane_id, step = (4 * kWarpThreads) << lg;
+    constexpr uint32_t kBatch = 3;
+    for (uint32_t sg = warp_id >> lg; sg < num_segs; sg += kNumWarps >> lg) {
+      const uint32_t first = smem.seg[sg][0], start = smem.seg[sg][2], cnt = smem.seg[sg + 1][0] - first;
+      const bool even = (first & 1u) == 0;
+      for (uint32_t e0 = 4 * li; e0 < cnt; e0 += kBatch * step) {
+        uint32_t v[kBatch][2];  // the quads' bf16 scores, 2 per word
+#pragma unroll
+        for (uint32_t j = 0; j < kBatch; ++j) {
+          const uint32_t e = e0 + j * step;
+          v[j][0] = v[j][1] = 0;
+          if (e < cnt) {
+            if (wide) {
+              AlignedVector<uint32_t, 2> h;
+              h.load(scores16 + start + e);
+              v[j][0] = h[0];
+              v[j][1] = h[1];
+            } else {
+              AlignedVector<uint32_t, 4> w;
+              w.load(indices_row + start + e);
+              v[j][0] = __byte_perm(w[0], w[1], 0x7632);
+              v[j][1] = __byte_perm(w[2], w[3], 0x7632);
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < kBatch; ++j) {
+          const uint32_t e = e0 + j * step, d = first + e;
+          store_quad(dst, d, even, e, cnt, v[j][0], v[j][1]);
+        }
+      }
+    }
+  }
+
+  // logical candidate e < n (banks in order, then the spill zone) -> slab position (smem.seg)
+  SGL_DEVICE uint32_t phys(uint32_t e) const {
+    uint32_t o = 0;
+    for (uint32_t s = 1; s < smem.num_segs; ++s) {
+      const auto fo = *reinterpret_cast<const uint2*>(&smem.seg[s][0]);  // {first, offset}
+      o = e >= fo.x ? fo.y : o;
+    }
+    return e + o;
+  }
 
   // ---- per-element helpers -----------------------------------------------------------------
 
@@ -296,6 +427,198 @@ struct TopKCandidatesBF16Impl {
       const uint32_t key = composite_key(raw, base + i);
       if (eq_slot < kTieCap) smem.sel.tie_key[eq_slot] = key;
     }
+  }
+
+  // ---- staged rows: pass 1 / pass 2 on the slots in place ------------------------------------
+  // The slots form one stage of 4 B entries read as 8-entry vectors (2 LDS.128 each); a vector never straddles two
+  // slots (kSlotCap % 8 == 0), and its valid entries are those below its slot's count.
+  // Thread tx owns, in group g, vector (tx >> 4) * 4 + (tx & 3) + 64 g of slot (tx >> 2) & 3: a slot's leading
+  // vectors (the valid ones) spread over the leading warps, as a layout-0 row's leading positions do.
+  static constexpr uint32_t kSlotVecs = kSlotCap / kVecElems;
+  static_assert(kSpecBanks == 4 && kBlockSize == 256 && kGroups == 2 && kSlotVecs <= 128);
+
+  // valid entries (0..8) of this thread's group-g vector
+  SGL_DEVICE uint32_t spec_nv(uint32_t g) const {
+    return static_cast<uint32_t>(min(max(spec_left - static_cast<int32_t>(64 * kVecElems * g), 0), 8));
+  }
+
+  // 8 staged entries from `p` (4-aligned) -> their bf16 scores as 4 bf16x2 words (a stage vector)
+  SGL_DEVICE void load8(uint32_t p, uint32_t (&v)[4]) const {
+    device::AlignedVector<uint32_t, 4> a, b;
+    a.load(stg() + p);
+    b.load(stg() + p + 4);
+    v[0] = __byte_perm(a[0], a[1], 0x7632);
+    v[1] = __byte_perm(a[2], a[3], 0x7632);
+    v[2] = __byte_perm(b[0], b[1], 0x7632);
+    v[3] = __byte_perm(b[2], b[3], 0x7632);
+  }
+
+  SGL_DEVICE void hist_staged() {
+#pragma unroll
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      if (g > 0 && !two_groups) break;
+      const uint32_t nv = spec_nv(g);
+      if (nv == 0) continue;
+      uint32_t v[4];
+      load8(spec_p + 64 * kVecElems * g, v);
+#pragma unroll
+      for (uint32_t w = 0; w < 4; ++w) {
+        const uint32_t b = bins_of(y_of(v[w]));
+        atomicAdd(&smem.hist[2 * w < nv ? b & 0xFFFFu : kNumBins], 1u);
+        atomicAdd(&smem.hist[2 * w + 1 < nv ? b >> 16 : kNumBins], 1u);
+      }
+    }
+  }
+
+  SGL_DEVICE void emit_staged() {
+    uint32_t gt_mask = 0, ge_mask = 0;
+#pragma unroll
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      if (g > 0 && !two_groups) break;
+      const uint32_t nv = spec_nv(g);
+      if (nv == 0) continue;
+      uint32_t v[4], y[4];
+      load8(spec_p + 64 * kVecElems * g, v);
+#pragma unroll
+      for (uint32_t w = 0; w < 4; ++w) {
+        y[w] = y_of(v[w]);
+      }
+      const uint32_t gt = pack_hits8(
+          set_ge_bf16x2(y[0], hi_x2),
+          set_ge_bf16x2(y[1], hi_x2),
+          set_ge_bf16x2(y[2], hi_x2),
+          set_ge_bf16x2(y[3], hi_x2));
+      const uint32_t ge = pack_hits8(
+          set_ge_bf16x2(y[0], lo_x2),
+          set_ge_bf16x2(y[1], lo_x2),
+          set_ge_bf16x2(y[2], lo_x2),
+          set_ge_bf16x2(y[3], lo_x2));
+      const uint32_t valid = (1u << nv) - 1;
+      gt_mask |= (gt & valid) << (kVecElems * g);
+      ge_mask |= (ge & valid) << (kVecElems * g);
+    }
+    uint32_t eq_mask = ge_mask & ~gt_mask;
+    const uint32_t before =
+        topk_cands::warp_reserve(__popc(gt_mask) | __popc(eq_mask) << 16, &smem.emit_counter, lane_id);
+    uint32_t gt_slot = before & 0xFFFFu;
+    uint32_t eq_slot = before >> 16;
+#pragma unroll
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      if (((gt_mask >> (kVecElems * g)) & 0xFFu) == 0) continue;
+#pragma unroll
+      for (uint32_t j = 0; j < kVecElems; ++j) {
+        const bool hit = (gt_mask >> (kVecElems * g + j)) & 1u;
+        if (hit) smem.sel.ids[gt_slot] = spec_p + 64 * kVecElems * g + j;
+        gt_slot += hit ? 1u : 0u;
+      }
+    }
+    for (; eq_mask != 0; eq_mask &= eq_mask - 1, ++eq_slot) {
+      const uint32_t e = __ffs(eq_mask) - 1;
+      const uint32_t p = spec_p + 64 * (e / kVecElems) * kVecElems + e % kVecElems;
+      const uint32_t key = composite_key(stg()[p] >> 16, p);
+      if (eq_slot < kTieCap) smem.sel.tie_key[eq_slot] = key;
+    }
+  }
+
+  // ---- pivot-bin overflow ------------------------------------------------------------------
+  // A pivot bin spans several bf16 values. When it holds more than kTieCap candidates, the tie buffer keeps only the
+  // first kTieCap in arrival order, which can drop a value above the k-th one. refine_pivot (whole CTA, rare: only
+  // when the bin overflows) narrows the pivot to the exact k-th value: two 256-bin rounds over the bin members'
+  // order-preserving 16-bit keys find it, members above it join the above-pivot ids, and the tie buffer is refilled
+  // with the members equal to it, so only copies of the k-th value can be truncated.
+
+  // order-preserving 16-bit key of a bf16 (as composite_key's high half)
+  SGL_DEVICE static uint32_t order16(uint32_t raw) {
+    raw = raw == 0x8000u ? 0u : raw;
+    return raw & 0x8000u ? ~raw & 0xFFFFu : raw | 0x8000u;
+  }
+
+  // f(raw, pos) for every candidate in the pivot bin (the same members and positions as emit_stage / emit_staged)
+  template <bool kLinear, typename F>
+  SGL_DEVICE void for_pivot_members(F&& f) const {
+    const auto in_bin = [&](uint32_t raw) {
+      const uint32_t w = raw * 0x10001u;
+      return ((kLinear ? lin_bins(w) : bins_of(y_of(w))) & 0xFFFFu) == pivot;
+    };
+    if (staged) {
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        if (g > 0 && !two_groups) break;
+        const uint32_t nv = spec_nv(g);
+        for (uint32_t j = 0; j < nv; ++j) {
+          const uint32_t p = spec_p + 64 * kVecElems * g + j;
+          const uint32_t raw = stg()[p] >> 16;
+          if (in_bin(raw)) f(raw, p);
+        }
+      }
+      return;
+    }
+    for (uint32_t s = 0; s < num_stages; ++s) {
+      const uint32_t n_s = stage_len(s);
+      for (uint32_t i = tx; i < n_s; i += kBlockSize) {
+        const uint32_t raw = (smem.data[s][i / 2] >> (16 * (i % 2))) & 0xFFFFu;
+        if (in_bin(raw)) f(raw, s * kStageElems + i);
+      }
+    }
+  }
+
+  // thread 0: the bin b of h (256 bins, counted from the top) holding rank `need` (1-based); smem.refine.byte = b,
+  // smem.refine.above = the count in the bins above b
+  SGL_DEVICE void refine_scan(uint32_t need) {
+    if (tx == 0) {
+      uint32_t above = 0, b = 255;
+      for (;; --b) {
+        const uint32_t c = smem.refine.hist[b];
+        if (above + c >= need || b == 0) break;
+        above += c;
+      }
+      smem.refine.byte = b;
+      smem.refine.above = above;
+    }
+  }
+
+  template <bool kLinear>
+  SGL_DEVICE void refine_pivot() {
+    auto& r = smem.refine;
+    const uint32_t count_above = smem.count_above;
+    const uint32_t quota = kTopK - count_above;  // >= 1
+    // round 0: high byte of the key
+    r.hist[tx] = 0;  // kBlockSize == 256
+    __syncthreads();
+    for_pivot_members<kLinear>([&](uint32_t raw, uint32_t) { atomicAdd(&r.hist[order16(raw) >> 8], 1u); });
+    __syncthreads();
+    refine_scan(quota);
+    __syncthreads();
+    const uint32_t hi_byte = r.byte, above0 = r.above;
+    __syncthreads();
+    // round 1: low byte within that high byte
+    r.hist[tx] = 0;
+    __syncthreads();
+    for_pivot_members<kLinear>([&](uint32_t raw, uint32_t) {
+      const uint32_t k = order16(raw);
+      if ((k >> 8) == hi_byte) atomicAdd(&r.hist[k & 0xFFu], 1u);
+    });
+    __syncthreads();
+    refine_scan(quota - above0);
+    if (tx == 0) r.extra = 0, r.eq = 0;
+    __syncthreads();
+    const uint32_t kth = hi_byte << 8 | r.byte;  // the k-th value's key
+    // members above it are selected outright; members equal to it refill the tie buffer
+    for_pivot_members<kLinear>([&](uint32_t raw, uint32_t pos) {
+      const uint32_t k = order16(raw);
+      if (k > kth) {
+        smem.sel.ids[count_above + atomicAdd(&r.extra, 1u)] = static_cast<int32_t>(pos);
+      } else if (k == kth) {
+        const uint32_t slot = atomicAdd(&r.eq, 1u);
+        if (slot < kTieCap) smem.sel.tie_key[slot] = composite_key(raw, pos);
+      }
+    });
+    __syncthreads();
+    if (tx == 0) {
+      smem.count_above = count_above + r.extra;
+      smem.emit_counter = r.eq << 16;
+    }
+    __syncthreads();
   }
 
   // ---- selection ---------------------------------------------------------------------------
@@ -537,11 +860,15 @@ struct TopKCandidatesBF16Impl {
       thr_x2 = t16 * 0x10001u;
     }
     // ---- pass 1: histogram of y's high bits ----
+    if (staged) {
+      hist_staged();
+    } else {
 #pragma unroll
-    for (uint32_t s = 0; s < kNumStages; ++s) {
-      if (s >= num_stages) break;
-      ptx::mbar_wait_parity(&smem.full_bar[s], 0);
-      hist_stage<false>(s);
+      for (uint32_t s = 0; s < kNumStages; ++s) {
+        if (s >= num_stages) break;
+        if (!packed) ptx::mbar_wait_parity(&smem.full_bar[s], 0);
+        hist_stage<false>(s);
+      }
     }
     __syncthreads();
     find_pivot();
@@ -552,6 +879,10 @@ struct TopKCandidatesBF16Impl {
     const uint32_t edge_hi = pivot + 1 < kNumBins ? (pivot + 1 + kBinBase) << kBinShift : 0x7F80u;  // +inf
     const uint32_t edge_lo = pivot > 0 ? (pivot + kBinBase) << kBinShift : 0u;
     hi_x2 = edge_hi * 0x10001u, lo_x2 = edge_lo * 0x10001u;
+    if (staged) {
+      emit_staged();
+      return;
+    }
 #pragma unroll
     for (uint32_t s = 0; s < kNumStages; ++s) {
       if (s >= num_stages) break;
@@ -565,7 +896,7 @@ struct TopKCandidatesBF16Impl {
     using namespace device;
     float lo = INFINITY, hi = -INFINITY;
     for (uint32_t s = 0; s < num_stages; ++s) {
-      ptx::mbar_wait_parity(&smem.full_bar[s], 0);
+      if (!packed) ptx::mbar_wait_parity(&smem.full_bar[s], 0);
       const uint32_t n_s = stage_len(s);
       for (uint32_t i = tx; i < n_s; i += kBlockSize) {
         const float v = __uint_as_float(((smem.data[s][i / 2] >> (16 * (i % 2))) & 0xFFFFu) << 16);
@@ -614,14 +945,64 @@ struct TopKCandidatesBF16Impl {
         for (uint32_t s = 0; s < kNumStages; ++s) {
           ptx::mbar_init(&smem.full_bar[s], 1);
         }
+        ptx::mbar_init(&smem.spec_bar, 1);
         ptx::fence_proxy_async_shared();
-        ptx::mbar_arrive_expect_tx(&smem.full_bar[0], kStageBytes);
         PDLWaitPrimary<true>();
-        // stage 0 needs no count: the slab row always holds a full stage
-        ptx::cp_async_bulk_g2s(smem.data[0], row, kStageBytes, &smem.full_bar[0]);
+        const int32_t layout = params.layout != nullptr ? params.layout[bx] : 0;  // in flight during the copies below
+        if (spec_ok(params) && layout != 0) {  // layout-0 rows skip it (it would gate their stage 1 / 2 loads)
+          const int32_t* const src = params.indices + bx * params.indices_stride;
+          uint32_t* const dst = const_cast<uint32_t*>(stg());
+          ptx::mbar_arrive_expect_tx(&smem.spec_bar, 4 * kSpecBanks * kSpecLen);
+#pragma unroll
+          for (uint32_t b = 0; b < kSpecBanks; ++b) {
+            ptx::cp_async_bulk_g2s(
+                dst + slot_base(b), src + b * (params.cap / kSpecBanks), 4 * kSpecLen, &smem.spec_bar);
+          }
+        }
+        if (layout == 0) {  // stage 0 needs no count: the slab row always holds a full stage
+          ptx::mbar_arrive_expect_tx(&smem.full_bar[0], kStageBytes);
+          ptx::cp_async_bulk_g2s(smem.data[0], row, kStageBytes, &smem.full_bar[0]);
+        }
       }
     } else if (warp_id == 1) {
       if (lane_id == 0) smem.emit_counter = 0;
+      PDLWaitPrimary<true>();
+      // the layout, T and the bank meta load together (meta is unused on a layout-0 row)
+      const int32_t layout = params.layout != nullptr ? params.layout[bx] : 0;
+      const float t = params.thr[bx];
+      const int32_t* const meta = params.meta + bx * 16;
+      const uint32_t m = params.layout != nullptr && lane_id < 11 ? static_cast<uint32_t>(meta[lane_id]) : 0u;
+      if (lane_id == 0) smem.layout = layout;
+      if (layout != 0) {
+        // banked row: lane s < 9 owns segment s (banks, then the spill zone)
+        const uint32_t bank_cap = __shfl_sync(0xffffffffu, m, 9), banks = __shfl_sync(0xffffffffu, m, 10);
+        const uint32_t c = (lane_id < banks && lane_id < 8) || lane_id == 8 ? m : 0u;
+        const uint32_t n_row = __reduce_add_sync(0xffffffffu, c);
+        const uint32_t c_max = __reduce_max_sync(0xffffffffu, lane_id < 8 ? c : 0u);
+        const bool st = spec_ok(params) && layout == 1 && n_row > kTopK && t != -INFINITY && banks == kSpecBanks &&
+                        bank_cap == params.cap / kSpecBanks && __shfl_sync(0xffffffffu, c, 8) == 0 && c_max <= kSlotCap;
+        if (lane_id < kSpecBanks) smem.slot_cnt[lane_id] = c;
+        static_assert(kSpecLen == 64 * kVecElems);  // group 1 <=> a second copy
+        if (lane_id == 0) smem.staged = (st ? 1u : 0u) | (c_max > kSpecLen ? 2u : 0u);
+        if (lane_id == 9) smem.seg[9][0] = n_row;
+        if (!st) {         // the segment table (staged rows do not use it)
+          uint32_t e = c;  // inclusive prefix sum of the entries
+#pragma unroll
+          for (uint32_t d = 1; d < 16; d *= 2) {
+            const uint32_t e_up = __shfl_up_sync(0xffffffffu, e, d);
+            if (lane_id >= d) e += e_up;
+          }
+          const uint32_t nonempty = __ballot_sync(0xffffffffu, c > 0);
+          const uint32_t start = (lane_id < 8 ? lane_id : banks) * bank_cap;
+          if (lane_id < 10) {
+            smem.seg[lane_id][0] = e - c;
+            smem.seg[lane_id][1] = start - (e - c);  // slab position - logical position inside the segment
+            smem.seg[lane_id][2] = start;
+            smem.seg[lane_id][3] = 0;
+          }
+          if (lane_id == 0) smem.num_segs = 32 - __clz(nonempty);
+        }
+      }
     } else if (warp_id >= 4) {
       // 8-byte stores: STS.128 does not reach the full shared-memory store bandwidth
       AlignedVector<uint32_t, 2> zeros;
@@ -634,24 +1015,86 @@ struct TopKCandidatesBF16Impl {
     thr = params.thr[bx];
     const int32_t off = params.out_offsets != nullptr ? params.out_offsets[bx] : 0;
     __syncthreads();
+    const int32_t layout = smem.layout;
+    if (layout != 0) n = smem.seg[9][0];
 
     const auto indices_row = params.indices + bx * params.indices_stride;
+    packed = layout != 0;
+    wide = layout == 2;
+    const uint32_t idx_mask = wide ? 0xFFFFFFFFu : 0xFFFFu;
     const auto out = params.out + bx * params.out_stride;
     // a T = -inf row holds every key of the row in key order: position t is key t, the index slab is not read
-    const bool identity = thr == -INFINITY;
-    if (n <= kTopK) {  // every candidate is selected, -1 past the row
+    const bool identity = thr == -INFINITY && !packed;
+    staged = packed && (smem.staged & 1u) != 0;
+    two_groups = (smem.staged & 2u) != 0;
+    {
+      const uint32_t slot = (tx >> 2) & 3u, rel = ((tx >> 4) * 4 + (tx & 3u)) * kVecElems;
+      spec_p = slot_base(slot) + rel;
+      spec_left = static_cast<int32_t>(smem.slot_cnt[slot]) - static_cast<int32_t>(rel);
+    }
+    const uint32_t lim = staged ? kSpecEntries : n;  // positions of the selection
+    uint16_t* const dst = reinterpret_cast<uint16_t*>(&smem.data[0][0]);
+    if (staged && two_groups) {  // the rest of the banks past kSpecLen (the barriers are initialized by now)
+      if (warp_id == 0 && lane_id == 0) {
+        uint32_t bytes = 0;
+#pragma unroll
+        for (uint32_t b = 0; b < kSpecBanks; ++b) {
+          bytes += smem.slot_cnt[b] > kSpecLen ? (smem.slot_cnt[b] - kSpecLen + 3) / 4 * 16 : 0u;
+        }
+        ptx::mbar_arrive_expect_tx(&smem.full_bar[1], bytes);
+#pragma unroll
+        for (uint32_t b = 0; b < kSpecBanks; ++b) {
+          const uint32_t c = smem.slot_cnt[b];
+          if (c > kSpecLen) {
+            ptx::cp_async_bulk_g2s(
+                const_cast<uint32_t*>(stg()) + slot_base(b) + kSpecLen,
+                indices_row + b * (params.cap / kSpecBanks) + kSpecLen,
+                (c - kSpecLen + 3) / 4 * 16,
+                &smem.full_bar[1]);
+          }
+        }
+      }
+      ptx::mbar_wait_parity(&smem.full_bar[1], 0);
+    }
+    // a banked row uses the copy or overwrites its slots (convert): wait for it here
+    if (spec_ok(params) && packed) ptx::mbar_wait_parity(&smem.spec_bar, 0);
+    if (n <= kTopK) {    // every candidate is selected, -1 past the row
+      uint32_t seg = 0;  // banked rows: the segment of t (t rises along the loop)
       static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
-        out[t] = t < n ? (identity ? static_cast<int32_t>(t) : indices_row[t]) + off : -1;  //
+        int32_t v = -1;
+        if (t < n) {
+          if (packed) {
+            while (t >= smem.seg[seg + 1][0]) {
+              ++seg;
+            }
+            v = (indices_row[smem.seg[seg][2] + (t - smem.seg[seg][0])] & idx_mask) + off;
+          } else {
+            v = (identity ? static_cast<int32_t>(t) : indices_row[t]) + off;
+          }
+        }
+        out[t] = v;
       });
-      if (tx == 0) {
+      if (tx == 0 && !packed) {
         ptx::mbar_wait_parity(&smem.full_bar[0], 0);  // no CTA exits with a copy in flight
+        if (spec_ok(params) && packed) ptx::mbar_wait_parity(&smem.spec_bar, 0);
       }
       return PDLTriggerSecondary<true>();
     }
     num_stages = div_ceil(n, kStageElems);
     __builtin_assume(num_stages == 1 || num_stages == 2 || num_stages == 3);
     const bool is_issuer = warp_id == 0 && lane_id == 0;
-    if (is_issuer) {
+    if (staged) {
+    } else if (packed) {
+      // wide rows gather their indices from the banks at the end: warm them in L2 meanwhile, one lane per segment
+      if (wide && warp_id == 0 && lane_id < smem.num_segs) {
+        const uint32_t cnt = smem.seg[lane_id + 1][0] - smem.seg[lane_id][0];
+        if (cnt > 0) ptx::cp_async_bulk_prefetch_l2(indices_row + smem.seg[lane_id][2], (cnt * 4 + 15) / 16 * 16);
+      }
+      convert_banked(dst, n, indices_row);
+      __syncthreads();
+    } else if (is_issuer) {
+      // stages 1, 2 overlap the slots, and no CTA exits with a copy in flight
+      if (spec_ok(params) && packed) ptx::mbar_wait_parity(&smem.spec_bar, 0);
       for (uint32_t s = 1; s < num_stages; ++s) {
         load_stage(s);
       }
@@ -667,6 +1110,13 @@ struct TopKCandidatesBF16Impl {
 
     PDLTriggerSecondary<true>();
     __syncthreads();
+    if ((smem.emit_counter >> 16) > kTieCap) {  // the pivot bin overflowed the tie buffer (CTA-uniform)
+      if (thr == -INFINITY) {
+        refine_pivot<true>();
+      } else {
+        refine_pivot<false>();
+      }
+    }
     const uint32_t count_above = smem.count_above;
     const uint32_t quota = kTopK - count_above;  // taken from the pivot bin, >= 1
 
@@ -692,8 +1142,26 @@ struct TopKCandidatesBF16Impl {
     constexpr uint32_t kPerThread = host::div_ceil(kQuads, kBlockSize);
     AlignedVector<int32_t, 4> res[kPerThread];
     // one copy per row kind, so the index loads of a sampled row stay unconditional (all in flight before a store)
-    const auto gather = [&](auto identity_t) {
-      constexpr bool kIdentity = decltype(identity_t)::value;
+    // kMode: 0 identity (T = -inf layout-0 row), 1 layout 0, 2 staged, 3 banked via the segment table;
+    // banked rows read the segment table once into registers ({first, offset} of segments 1..9; segments past
+    // num_segs start at n, so the unconditional compares give phys())
+    uint2 segt[9];
+    const auto gather = [&](auto mode_t) {
+      constexpr int kMode = decltype(mode_t)::value;
+      if constexpr (kMode == 3) {
+#pragma unroll
+        for (uint32_t s = 0; s < 9; ++s) {
+          segt[s] = *reinterpret_cast<const uint2*>(&smem.seg[s + 1][0]);
+        }
+      }
+      const auto phys_r = [&](uint32_t e) {
+        uint32_t o = 0;
+#pragma unroll
+        for (uint32_t s = 0; s < 9; ++s) {
+          o = e >= segt[s].x ? segt[s].y : o;
+        }
+        return e + o;
+      };
 #pragma unroll
       for (uint32_t r = 0; r < kPerThread; ++r) {  // every load in flight before the first store
         const uint32_t q4 = r * kBlockSize + tx;
@@ -704,15 +1172,24 @@ struct TopKCandidatesBF16Impl {
           for (uint32_t i = 0; i < 4; ++i) {
             // unsigned compare: an id outside the row (negative included) never reaches the gather
             const auto id = static_cast<uint32_t>(ids[i]);
-            res[r][i] = id < n ? (kIdentity ? static_cast<int32_t>(id) : indices_row[id]) + off : -1;
+            res[r][i] = id < lim ? (kMode == 0   ? static_cast<int32_t>(id)
+                                    : kMode == 1 ? indices_row[id]
+                                    : kMode == 2 ? static_cast<int32_t>(stg()[id] & 0xFFFFu)
+                                                 : static_cast<int32_t>(indices_row[phys_r(id)] & idx_mask)) +
+                                       off
+                                 : -1;
           }
         }
       }
     };
-    if (identity) {
-      gather(std::true_type{});
+    if (staged) {
+      gather(std::integral_constant<int, 2>{});
+    } else if (packed) {
+      gather(std::integral_constant<int, 3>{});
+    } else if (identity) {
+      gather(std::integral_constant<int, 0>{});
     } else {
-      gather(std::false_type{});
+      gather(std::integral_constant<int, 1>{});
     }
 #pragma unroll
     for (uint32_t r = 0; r < kPerThread; ++r) {
@@ -740,6 +1217,14 @@ __global__ __launch_bounds__(Impl::kBlockSize, Impl::kOccupancy)  //
       .pivot = 0,
       .hi_x2 = 0,
       .lo_x2 = 0,
+      .lin_scale = 0.0f,
+      .lin_bias = 0.0f,
+      .packed = false,
+      .wide = false,
+      .staged = false,
+      .two_groups = false,
+      .spec_p = 0,
+      .spec_left = 0,
   };
   impl.run(params);
 }
@@ -753,6 +1238,8 @@ struct TopKCandidatesBF16Kernel {
   run(const tvm::ffi::TensorView scores,
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView count,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> layout,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> meta,
       const tvm::ffi::TensorView thr,
       const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
       const tvm::ffi::TensorView out) {
@@ -779,6 +1266,7 @@ struct TopKCandidatesBF16Kernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(count);
+    CHECK_HOST(layout.has_value() == meta.has_value()) << "layout and meta come together";
     TensorMatcher({R})  // thr
         .with_dtype<fp32_t>()
         .with_device(device_)
@@ -796,6 +1284,8 @@ struct TopKCandidatesBF16Kernel {
         .scores = static_cast<const uint32_t*>(scores.data_ptr()),
         .indices = static_cast<const int32_t*>(indices.data_ptr()),
         .count = static_cast<const int32_t*>(count.data_ptr()),
+        .layout = nullptr,
+        .meta = nullptr,
         .thr = static_cast<const float*>(thr.data_ptr()),
         .out_offsets = nullptr,
         .out = static_cast<int32_t*>(out.data_ptr()),
@@ -804,6 +1294,18 @@ struct TopKCandidatesBF16Kernel {
         .out_stride = O.unwrap(),
         .cap = static_cast<uint32_t>(L.unwrap()),
     };
+    if (layout.has_value()) {
+      TensorMatcher({R})  // layout
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(layout.value());
+      TensorMatcher({R, 16})  // meta
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(meta.value());
+      params.layout = static_cast<const int32_t*>(layout.value().data_ptr());
+      params.meta = static_cast<const int32_t*>(meta.value().data_ptr());
+    }
     if (out_offsets.has_value()) {
       TensorMatcher({R})  // out_offsets
           .with_dtype<int32_t>()

@@ -112,6 +112,18 @@ SGL_DEVICE void mbar_wait_parity_suspend(Bar bar, uint32_t parity, uint32_t susp
       : "memory");
 }
 
+// The same with a compile-time parity: no parity register to rebuild per wait in a loop unrolled by the phase.
+template <uint32_t kParity, MBarAddress Bar>
+SGL_DEVICE void mbar_wait_parity_suspend(Bar bar, uint32_t suspend_ns = 10'000'000u) {
+  asm volatile(
+      "{\n\t.reg .pred p;\n\t"
+      "WAIT_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\n\t"
+      "@!p bra WAIT_%=;\n\t}\n" ::"r"(to_shared(bar)),
+      "n"(kParity),
+      "r"(suspend_ns)
+      : "memory");
+}
+
 // Cluster-scope acquire: needed when peer CTAs deliver the data (st.async, remote release arrives).
 template <MBarAddress Bar>
 SGL_DEVICE void mbar_wait_parity_cluster(Bar bar, uint32_t parity) {
