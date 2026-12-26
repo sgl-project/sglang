@@ -534,6 +534,9 @@ class Envs:
     # HiCache: GPU sleep cycles before each layer's host-to-device load, so a forward
     # that skips the per-layer load wait reads unloaded layers
     SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES = EnvInt(0)
+    # KV canary read-fence probe (sglang.test.kv_canary.read_fence_probe): when set,
+    # it gives a prefill's request rows away only while this file exists
+    SGLANG_TEST_READ_FENCE_PROBE_ARM_FILE = EnvStr(None)
 
     # ===================================================================
     # CI reporting: per-model metrics jsonl for nightly XPU dashboard

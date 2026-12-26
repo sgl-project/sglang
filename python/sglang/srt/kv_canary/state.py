@@ -80,9 +80,10 @@ class CanaryDeviceState:
             CanaryEndpoint.kernel_run_counter_view) and hands a shape [1] tensor to the kernel,
             which atomicAdds 1 regardless of whether the plan had any active entry. Health watchdog
             reads this array to confirm "canary path actually ran".
-        slot_run_counters: Per-CanaryLaunchTag int64 counter array, shape [num_tags], device. Same
-            view-handed-to-kernel pattern as kernel_run_counters; each launch adds its active entry
-            count to its slot. Used for periodic stats ("protected N tokens").
+        verify_slot_counters: Per-CanaryLaunchTag int64 counter array, shape [num_tags], device.
+            Counts active verification entries, including entries that report violations.
+        write_slot_counters: Per-CanaryLaunchTag int64 counter array, shape [num_tags], device.
+            Each write launch adds its written slot count to its tag's slot.
         enable_chain_position_assert: int32 [1] device flag gating the write kernel's chain-step
             write_position assert. allocate() defaults to 1; CanaryManager zeros it during
             __init__ for the warmup window and mark_init_finished() flips it back to 1.
@@ -90,7 +91,8 @@ class CanaryDeviceState:
 
     violation_log: ViolationLog
     kernel_run_counters: torch.Tensor
-    slot_run_counters: torch.Tensor
+    verify_slot_counters: torch.Tensor
+    write_slot_counters: torch.Tensor
     enable_chain_position_assert: torch.Tensor
 
     @classmethod
@@ -112,12 +114,14 @@ class CanaryDeviceState:
             violation_write_index=violation_write_index,
         )
         kernel_run_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
-        slot_run_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
+        verify_slot_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
+        write_slot_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
         enable_chain_position_assert = torch.ones(1, dtype=torch.int32, device=device)
         return cls(
             violation_log=violation_log,
             kernel_run_counters=kernel_run_counters,
-            slot_run_counters=slot_run_counters,
+            verify_slot_counters=verify_slot_counters,
+            write_slot_counters=write_slot_counters,
             enable_chain_position_assert=enable_chain_position_assert,
         )
 
@@ -131,6 +135,6 @@ class CanaryDeviceState:
         return (
             config.ring_capacity * VIOLATION_FIELDS * torch.int64.itemsize
             + torch.int32.itemsize
-            + 2 * num_tags * torch.int64.itemsize
+            + 3 * num_tags * torch.int64.itemsize
             + torch.int32.itemsize
         )

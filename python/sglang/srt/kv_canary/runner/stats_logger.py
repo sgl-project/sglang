@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 
 
 class PeriodicCanaryStatsLogger:
+    """Count slot operations across passes and bands, including sweep checks.
+
+    A token can contribute more than once. protected_tokens is the combined
+    verify and write count retained for existing log consumers.
+    """
+
     def __init__(
         self,
         *,
@@ -51,17 +57,22 @@ class PeriodicCanaryStatsLogger:
         device_state = self._device_state
         return {
             "step": outer_step_counter,
-            "slot_sum": device_state.slot_run_counters.sum().view(1),
+            "verify_sum": device_state.verify_slot_counters.sum().view(1),
+            "write_sum": device_state.write_slot_counters.sum().view(1),
             "write_index": device_state.violation_log.violation_write_index,
         }
 
     def _postprocess_on_host(self, host_data: dict[str, Any]) -> None:
+        verify_tokens = int(host_data["verify_sum"].item())
+        write_tokens = int(host_data["write_sum"].item())
         logger.info(
-            "[canary] runner=%s step=%d protected_tokens=%d sweep_passes=%d "
-            "violations=%d launch_tags_active=%d/%d",
+            "[canary] runner=%s step=%d protected_tokens=%d verify_tokens=%d "
+            "write_tokens=%d sweep_passes=%d violations=%d launch_tags_active=%d/%d",
             self._runner_label,
             int(host_data["step"]),
-            int(host_data["slot_sum"].item()),
+            verify_tokens + write_tokens,
+            verify_tokens,
+            write_tokens,
             self._sweep_orchestrator.sweep_passes,
             int(host_data["write_index"].item()),
             len(self._active_tags),

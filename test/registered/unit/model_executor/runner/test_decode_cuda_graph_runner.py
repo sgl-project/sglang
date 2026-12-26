@@ -463,6 +463,8 @@ class TestKvCanaryReadFence(CustomTestCase):
             (None, SharedReadEnds.PRE_REPLAY, SharedReadEnds.PRE_REPLAY),
             (resolved, SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY),
             (resolved, SharedReadEnds.IN_REPLAY, SharedReadEnds.IN_REPLAY),
+            (resolved, SharedReadEnds.POST_REPLAY, SharedReadEnds.POST_REPLAY),
+            (resolved, SharedReadEnds.UNKNOWN, SharedReadEnds.UNKNOWN),
             # A capture that recorded the marker before the canary resolved.
             (unresolved, SharedReadEnds.IN_REPLAY, SharedReadEnds.POST_REPLAY),
             (unresolved, SharedReadEnds.PRE_REPLAY, SharedReadEnds.POST_REPLAY),

@@ -229,6 +229,16 @@ class CanaryManager:
             for index in range(num_sfms)
         )
 
+    # Diagnostic reads only. Both properties synchronize with the device.
+    # Serving uses the periodic logger's delayed copies instead.
+    @property
+    def verify_tokens(self) -> int:
+        return int(self._device_state.verify_slot_counters.sum().item())
+
+    @property
+    def write_tokens(self) -> int:
+        return int(self._device_state.write_slot_counters.sum().item())
+
     @property
     def num_prefix_bands(self) -> int:
         return len(self._bands)

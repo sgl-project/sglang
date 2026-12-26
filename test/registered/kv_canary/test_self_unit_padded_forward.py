@@ -1,20 +1,26 @@
-"""Canary writes for prefill with DP padding and CUDA graph bucket padding."""
+"""Live canary rows under padded prefill and decode graph replay."""
 
 from __future__ import annotations
 
 import unittest
+from contextlib import nullcontext
 
 import torch
 
+from sglang.kernels.ops.attention.metadata import normal_decode_set_metadata
 from sglang.kernels.ops.kv_canary.consts import (
     CANARY_CHAIN_ANCHOR,
     OBS_INCOMPLETE,
     OBS_PADDING,
+    VIOLATION_FIELD_FAIL_REASON_BITS,
+    VIOLATION_FIELD_SLOT_IDX,
+    FailReason,
     RealKvHashMode,
     canary_chain_extend_hash,
     splitmix64,
     to_signed_int64,
 )
+from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, RealKvSource
 from sglang.kernels.ops.kv_canary.verify_ref import (
     _compute_real_kv_hash_scalar,
     materialize_real_kv_sources,
@@ -23,7 +29,7 @@ from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryMode
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
-from sglang.srt.kv_canary.storage.api import PoolKind
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -35,7 +41,7 @@ from sglang.test.kv_canary.fixtures import (
 from sglang.test.kv_canary.runner_test_base import make_config, make_perturb_config
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="extra-a", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for real canary kernels")
@@ -200,6 +206,10 @@ class TestPaddedForward(CustomTestCase):
         batch.swa_stores = batch.out_cache_loc[:8]
         self.assertEqual(self._forward(batch), [[5, 3, OBS_PADDING]] * 2)
 
+        self.assertEqual(self.manager.verify_tokens, 0)
+        # Eight live tokens, two passes, two bands.
+        self.assertEqual(self.manager.write_tokens, 32)
+
         decode = make_forward_batch(
             device,
             bs=3,
@@ -212,6 +222,10 @@ class TestPaddedForward(CustomTestCase):
         decode.swa_stores = decode.out_cache_loc
         self.assertEqual(self._forward(decode), [[6, 4, OBS_PADDING]] * 2)
         self.assertEqual(self.log.violation_write_index.item(), 0)
+
+        # FULL sees 5+3 cached rows, SWA sees 4+3, both checked twice.
+        self.assertEqual(self.manager.verify_tokens, 30)
+        self.assertEqual(self.manager.write_tokens, 40)
 
         # Check the complete chain against CPU values, including the decode append.
         for band in self.bands:
@@ -247,6 +261,180 @@ class TestPaddedForward(CustomTestCase):
         next_batch.swa_stores = next_batch.out_cache_loc
         self._forward(next_batch)
         self.assertGreater(self.log.violation_write_index.item(), 0)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA graph replay requires CUDA")
+class TestPaddedDecodeReplay(CustomTestCase):
+    def test_replay_follows_remapped_pages_when_the_batch_shrinks(self):
+        """Replay must follow the new pages even when inactive columns still contain garbage."""
+        device = torch.device("cuda")
+        page_size, num_slots, shift = 4, 128, 16
+        pool = make_req_to_token_pool(device)
+        # Each request starts with two contiguous pages. SWA uses different slots.
+        pool.req_to_token[1:5, :8] = torch.arange(8, 40, device=device).view(4, 8)
+        lut = torch.zeros(num_slots, dtype=torch.int64, device=device)
+        lut[page_size:-shift] = torch.arange(
+            page_size + shift, num_slots, device=device
+        )
+
+        def band(kind):
+            kv = torch.zeros(
+                num_slots // page_size, page_size * 16, dtype=torch.uint8, device=device
+            )
+            return CanaryBand(
+                kind=kind,
+                labels=torch.zeros(
+                    num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device
+                ),
+                real_kv_sources=(
+                    RealKvSource(
+                        tensor=kv,
+                        page_size=page_size,
+                        token_stride_bytes=16,
+                        read_bytes_per_segment=16,
+                    ),
+                ),
+                first_slot=page_size,
+                kv_token_id_vs_position_offset=0,
+                swa_index_lut=lut if kind == PoolKind.SWA else None,
+            )
+
+        full, swa = band(PoolKind.FULL), band(PoolKind.SWA)
+        full_kv, swa_kv = (
+            b.real_kv_sources[0].tensor.view(-1, 16) for b in (full, swa)
+        )
+
+        class Attention:
+            def physical_rows(self, batch, *, sub_pool):
+                if sub_pool == IdSpaceKind.SLIDING_WINDOW:
+                    return PhysicalRows.table(
+                        batch.swa_pages, page_size, batch.swa_stores
+                    )
+                return PhysicalRows.table(batch.pages, page_size)
+
+        manager = CanaryManager(
+            backend_provider=Attention,
+            config=make_config(
+                mode=CanaryMode.LOG,
+                real_kv_hash_mode=RealKvHashMode.ALL,
+                enable_verify_token_assert=False,
+            ),
+            perturb_config=make_perturb_config(),
+            bands=(full, swa),
+            device=device,
+            req_to_token_pool=pool,
+            launch_capacities=CanaryLaunchCapacities(
+                per_forward_verify_capacity=256,
+                per_forward_write_req_capacity=4,
+                per_forward_write_entry_capacity=4,
+            ),
+            swa_window_size=6,
+        )
+        poison = 999999
+
+        def run(batch, *, capture=None, replay=None):
+            with (
+                manager.with_ops_outside_graph(
+                    single_forward_indices=[0], maybe_inaccurate_forward_batch=batch
+                ),
+                manager.with_active_single_forward_manager(0),
+            ):
+                if replay is not None:
+                    replay.replay()
+                    return
+                with (
+                    torch.cuda.graph(capture) if capture is not None else nullcontext()
+                ):
+                    normal_decode_set_metadata(
+                        batch.cache_lens,
+                        batch.cu_lens,
+                        batch.pages,
+                        pool.req_to_token,
+                        batch.req_pool_indices,
+                        batch.pages.shape[1],
+                        batch.seq_lens,
+                        seq_len_delta=0,
+                        page_size=page_size,
+                        swa_page_table=batch.swa_pages,
+                        full_to_swa_index_mapping=lut,
+                        zero_tail=False,
+                    )
+                    pre = manager.pre_ops_maybe_inside_graph(batch)
+                    values = batch.input_ids.byte()[:, None].expand(-1, 16)
+                    full_kv.index_copy_(0, batch.out_cache_loc, values)
+                    swa_kv.index_copy_(0, batch.swa_stores, values)
+                    manager.post_ops_maybe_inside_graph(batch, pre)
+
+        graphs = {}
+        for bs in (1, 4):
+            padding = torch.zeros(bs, dtype=torch.int64, device=device)
+            batch = make_forward_batch(
+                device,
+                bs=bs,
+                seq_lens_list=(1,) * bs,
+                req_pool_indices=padding,
+                positions=padding.clone(),
+                out_cache_loc=torch.arange(bs, device=device),
+            )
+            batch.swa_stores = batch.out_cache_loc.clone()
+            batch.pages = torch.full((bs, 8), poison, dtype=torch.int32, device=device)
+            batch.swa_pages = batch.pages.clone()
+            batch.cache_lens = torch.empty_like(batch.seq_lens)
+            batch.cu_lens = torch.empty(bs + 1, dtype=torch.int32, device=device)
+            run(batch)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            run(batch, capture=graph)
+            graphs[bs] = graph, batch
+        manager.mark_init_finished()
+        lengths = [0] * 4
+
+        def step(active, bucket):
+            graph, batch = graphs[bucket]
+            batch.pages.fill_(poison)
+            batch.swa_pages.fill_(poison)
+            for i in range(bucket):
+                req = i + 1 if i < active else 0
+                pos = lengths[i] if req else 0
+                # Inactive lanes write to distinct scratch slots on the reserved page.
+                slot = int(pool.req_to_token[req, pos]) if req else i
+                batch.req_pool_indices[i] = req
+                batch.seq_lens[i] = pos + 1
+                batch.positions[i] = pos
+                batch.input_ids[i] = req * 10 + pos
+                batch.out_cache_loc[i] = slot
+                batch.swa_stores[i] = slot + shift if req else i
+                lengths[i] += int(req != 0)
+            run(batch, replay=graph)
+
+        for bs in (4, 1, 4, 1):
+            step(bs, bs)
+        step(2, 4)  # Request 1 crosses onto its second page in a padded batch.
+        # Move the first sealed row of that page from slot 12 to slot 80.
+        for b, kv, delta in ((full, full_kv, 0), (swa, swa_kv, shift)):
+            kv[80 + delta].copy_(kv[12 + delta])
+            b.labels[80 + delta].copy_(b.labels[12 + delta])
+        pool.req_to_token[1, 4:8] = torch.arange(80, 84, device=device)
+        step(1, 1)
+        step(2, 4)
+        manager.drain()
+        log = manager._device_state.violation_log
+        self.assertEqual(log.violation_write_index.item(), 0)
+        self.assertEqual(graphs[4][1].pages[0, -1].item(), poison)
+
+        # Only a verifier following the new mapping can detect this corruption.
+        full_kv[82, 0] ^= 1
+        step(1, 1)
+        manager.drain()
+        records = log.violation_ring[: log.violation_write_index.item()].cpu()
+        self.assertTrue(
+            any(
+                int(row[VIOLATION_FIELD_SLOT_IDX]) == 82
+                and int(row[VIOLATION_FIELD_FAIL_REASON_BITS])
+                & int(FailReason.VERIFY_REAL_KV_HASH_MISMATCH)
+                for row in records
+            )
+        )
 
 
 if __name__ == "__main__":

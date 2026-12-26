@@ -36,7 +36,8 @@ class CanaryEndpoint:
     kernel_kind: CanaryLaunchTag
     canary_buf: torch.Tensor
     real_kv_sources: tuple[RealKvSource, ...]
-    slot_run_counter_view: torch.Tensor
+    verify_slot_counter_view: torch.Tensor
+    write_slot_counter_view: torch.Tensor
     kernel_run_counter_view: torch.Tensor
     enable_chain_position_assert: torch.Tensor
 
@@ -61,19 +62,25 @@ class CanaryEndpoint:
                 f"kv-canary: launch_per_forward not supported on sweep endpoint {self.kernel_kind.name}"
             )
 
-        context = self._make_verify_or_write_context(
+        verify_context = self._make_verify_or_write_context(
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
+            slot_run_counter=self.verify_slot_counter_view,
         )
         launch_canary_verify_kernel(
-            context=context,
+            context=verify_context,
             plan=verify_plan,
             check_verify_expected_token=enable_verify_token_assert,
             check_fingerprint=self._seals,
             skip_unknown_stored_token=skip_unknown_stored_token,
         )
+        write_context = self._make_verify_or_write_context(
+            violation_log=violation_log,
+            real_kv_hash_mode=real_kv_hash_mode,
+            slot_run_counter=self.write_slot_counter_view,
+        )
         self._launch_write(
-            context=context,
+            context=write_context,
             write_plan=write_plan,
             input_ids=input_ids,
             positions=positions,
@@ -103,6 +110,7 @@ class CanaryEndpoint:
             context=self._make_verify_or_write_context(
                 violation_log=violation_log,
                 real_kv_hash_mode=real_kv_hash_mode,
+                slot_run_counter=self.write_slot_counter_view,
             ),
             write_plan=write_plan,
             input_ids=input_ids,
@@ -153,6 +161,7 @@ class CanaryEndpoint:
             context=self._make_verify_or_write_context(
                 violation_log=violation_log,
                 real_kv_hash_mode=real_kv_hash_mode,
+                slot_run_counter=self.verify_slot_counter_view,
             ),
             plan=verify_plan,
             check_verify_expected_token=False,
@@ -168,13 +177,14 @@ class CanaryEndpoint:
         *,
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
+        slot_run_counter: torch.Tensor,
     ) -> VerifyOrWriteContext:
         return VerifyOrWriteContext(
             canary_buf=self.canary_buf,
             kernel_kind=self.kernel_kind,
             violation_ring=violation_log.violation_ring,
             violation_write_index=violation_log.violation_write_index,
-            slot_run_counter=self.slot_run_counter_view,
+            slot_run_counter=slot_run_counter,
             kernel_run_counter=self.kernel_run_counter_view,
             real_kv_sources=self.real_kv_sources,
             real_kv_hash_mode=real_kv_hash_mode,
@@ -209,7 +219,10 @@ def build_endpoints_from_group(
                 real_kv_sources=(
                     () if canary_pass is CanaryPass.HEAD else group.real_kv_sources
                 ),
-                slot_run_counter_view=device_state.slot_run_counters[
+                verify_slot_counter_view=device_state.verify_slot_counters[
+                    tag.value : tag.value + 1
+                ],
+                write_slot_counter_view=device_state.write_slot_counters[
                     tag.value : tag.value + 1
                 ],
                 kernel_run_counter_view=device_state.kernel_run_counters[

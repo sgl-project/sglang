@@ -341,16 +341,25 @@ class TestDraftExtendStaging(CustomTestCase):
                 )
                 runner.canary_manager = None
 
-        first = worker.draft_runner_list[0]
-        first.canary_manager = SimpleNamespace(reads_shared_tables_after_forward=True)
-        target.shared_read_done_event = object()
-        multi_layer.MultiLayerEagleDraftWorker._finish_staged_reads(worker)
+        finish = multi_layer.MultiLayerEagleDraftWorker._finish_staged_reads
+        for draft in worker.draft_runner_list:
+            draft.canary_manager = SimpleNamespace(
+                reads_shared_tables_after_forward=True
+            )
+            target.shared_read_done_event = object()
+            finish(worker)
+            self.assertIsNone(target.shared_read_done_event)
+            draft.canary_manager.reads_shared_tables_after_forward = False
+
+        # A draft marker cannot replace a missing target event.
+        target.shared_read_done_event = None
+        finish(worker)
         self.assertIsNone(target.shared_read_done_event)
-        first.canary_manager.reads_shared_tables_after_forward = False
-        worker.cuda_graph_runner_for_draft_extend.runners[-1].canary_read_done = None
-        target.shared_read_done_event = object()
-        multi_layer.MultiLayerEagleDraftWorker._finish_staged_reads(worker)
-        self.assertIsNone(target.shared_read_done_event)
+        for last in (None, SimpleNamespace(canary_read_done=None)):
+            worker.cuda_graph_runner_for_draft_extend.runners[-1] = last
+            target.shared_read_done_event = object()
+            finish(worker)
+            self.assertIsNone(target.shared_read_done_event)
 
 
 def _choices_of(backends):

@@ -453,6 +453,32 @@ class TestHeldForwardKeepsTheOriginalRows(CustomTestCase):
             self._staged_draft(rewrite=True), self._staged_draft(rewrite=False)
         )
 
+    def test_only_prepared_rows_survive_an_early_rewrite(self):
+        """Force a second stream to reuse the row before resolve reads it."""
+
+        def run(*, prepared, rewrite):
+            request = _RequestA()
+            batch = request.next_token_batch(ForwardMode.DECODE)
+            with request.forward(batch):
+                if prepared:
+                    request.manager.resolve(batch)
+                if rewrite:
+                    marker = torch.cuda.Event()
+                    marker.record()
+                    scheduler = torch.cuda.Stream()
+                    scheduler.wait_event(marker)
+                    with torch.cuda.stream(scheduler):
+                        request.give_its_row_to_request_b()
+                    torch.cuda.current_stream().wait_stream(scheduler)
+                request.run_model(batch)
+                info = request.sample(batch)
+            return request.report(info)
+
+        control = run(prepared=False, rewrite=False)
+        self._assert_same_report(run(prepared=True, rewrite=True), control)
+        violations, _, _ = run(prepared=False, rewrite=True)
+        self.assertGreater(violations, 0)
+
     def _assert_same_report(self, held, undisturbed) -> None:
         held_violations, held_labels, held_info = held
         violations, labels, info = undisturbed

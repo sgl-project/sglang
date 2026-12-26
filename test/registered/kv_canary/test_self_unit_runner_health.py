@@ -12,6 +12,7 @@ from sglang.srt.kv_canary.runner import stats_logger as stats_logger_module
 from sglang.srt.kv_canary.runner.health_checker import KernelRunCounterHealthChecker
 from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kv_canary import read_fence_probe
 from sglang.test.kv_canary.runner_test_base import (
     CanaryManagerTestCase,
     make_config,
@@ -21,6 +22,48 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=13, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=45, suite="extra-a-test-1-gpu-small-amd")
+
+
+class TestReadFenceProbe(CustomTestCase):
+    def test_cached_extension_needs_exact_counts_on_its_own_step(self):
+        def stats(step, verified, written, violations=0):
+            return (
+                f"[canary] runner=target step={step} protected_tokens={verified + written} "
+                f"verify_tokens={verified} write_tokens={written} sweep_passes=0 "
+                f"violations={violations}\n"
+            )
+
+        marker = f"{read_fence_probe.MARKER} step=6 prefix=8 extend=2 rewritten=9\n"
+        check = read_fence_probe.check_cached_extension
+        baseline = stats(5, 10, 20)
+        armed = stats(6, 26, 24)
+        good = marker + baseline + armed
+        self.assertTrue(check(good))
+        self.assertFalse(check(baseline + armed))
+        self.assertFalse(check(marker + armed))
+        self.assertFalse(check(marker + baseline + stats(7, 26, 24)))
+        for verified, written in (
+            (0, 4),
+            (8, 4),
+            (16, 0),
+            (16, 2),
+            (1, 1),
+            (17, 4),
+            (16, 5),
+        ):
+            with (
+                self.subTest(verified=verified, written=written),
+                self.assertRaisesRegex(AssertionError, "Step 6 expected"),
+            ):
+                check(marker + baseline + stats(6, 10 + verified, 20 + written))
+        for bad in (
+            stats(7, 30, 30, violations=1),
+            marker.replace("step=6", "step=-1"),
+            marker.replace("rewritten=9", "rewritten=7"),
+            marker.replace("prefix=8", "prefix=0"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                check(good + bad)
 
 
 class TestSelfUnitManagerHealth(CanaryManagerTestCase):
@@ -75,17 +118,23 @@ class TestSelfUnitManagerHealth(CanaryManagerTestCase):
             check_twice(is_draft=False)
 
     def test_periodic_stats_log_every_n_step(self) -> None:
-        """Verify periodic stats are logged at the configured interval."""
+        """Verify periodic stats are logged at the configured interval with separate verify/write counts."""
         config = make_config(stats_print_every_n_steps=5)
         manager = make_manager(device=self.device, config=config)
-        manager._device_state.slot_run_counters.fill_(7)
+        manager._device_state.verify_slot_counters.fill_(3)
+        manager._device_state.write_slot_counters.fill_(4)
+        n_tags = len(CanaryLaunchTag)
 
         with self.assertLogs(stats_logger_module.logger.name, level=logging.INFO) as cm:
             for _ in range(11):
                 manager._stats_logger.step()
                 manager._outer_step_counter += 1
         log_text = "\n".join(cm.output)
-        self.assertIn("protected_tokens=", log_text)
+        self.assertIn(f"protected_tokens={7 * n_tags}", log_text)
+        self.assertIn(f"verify_tokens={3 * n_tags}", log_text)
+        self.assertIn(f"write_tokens={4 * n_tags}", log_text)
+        self.assertEqual(manager.verify_tokens, 3 * n_tags)
+        self.assertEqual(manager.write_tokens, 4 * n_tags)
         self.assertTrue("step=5" in log_text or "step=10" in log_text)
 
 
