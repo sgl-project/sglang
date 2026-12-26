@@ -1291,9 +1291,6 @@ def _refreshes_rope_cos_sin(
     return owned_by_stage and first_in_stage
 
 
-_PreparedQKV = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
-
-
 class Qwen3_5AttentionDecoderLayer(nn.Module):
     """Qwen3.5 Decoder Layer with Full Attention."""
 
@@ -1644,7 +1641,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> _PreparedQKV:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        prepared = getattr(forward_batch, "_qwen_mtp_qkv", None)
+        if prepared is not None:
+            return prepared
         if _is_cuda and self.attn_output_gate:
             return self.forward_prepare_cuda_fused(
                 positions=positions,
@@ -1687,17 +1687,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        *,
-        prepared_qkv: Optional[_PreparedQKV] = None,
     ) -> torch.Tensor:
         """Full attention forward pass."""
-        if prepared_qkv is None:
-            prepared_qkv = self._prepare_qkv_gate(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
-        q, k, v, gate = prepared_qkv
+        q, k, v, gate = self._prepare_qkv_gate(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+        )
 
         attn_output = self.attn(q, k, v, forward_batch)
 
@@ -1719,8 +1715,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
-        *,
-        prepared_qkv: Optional[_PreparedQKV] = None,
         **kwargs,
     ):
         hidden_states = self.attn_boundary.prepare(
@@ -1736,7 +1730,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
-                prepared_qkv=prepared_qkv,
             )
 
         # Fully Connected
@@ -2068,8 +2061,6 @@ class Qwen3_5ForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
-        *,
-        prepared_qkv: Optional[_PreparedQKV] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         if (
             self.flashinfer_mnnvl_cutedsl_fusion is not None
@@ -2094,14 +2085,6 @@ class Qwen3_5ForCausalLM(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        layer_kwargs = {}
-        if prepared_qkv is not None:
-            if self.end_layer - self.start_layer != 1 or not isinstance(
-                self.layers[self.start_layer], Qwen3_5AttentionDecoderLayer
-            ):
-                raise ValueError("Prepared QKV requires a single full-attention layer.")
-            layer_kwargs["prepared_qkv"] = prepared_qkv
-
         aux_hidden_states = AuxHiddenStateList()
         # Pass through decoder layers
         for layer_idx in range(self.start_layer, self.end_layer):
@@ -2116,7 +2099,6 @@ class Qwen3_5ForCausalLM(nn.Module):
                     captured_last_layer_outputs=aux_hidden_states
                     if getattr(layer, "_is_layer_to_capture", False)
                     else None,
-                    **layer_kwargs,
                 )
 
             # Process deepstack embeddings if provided

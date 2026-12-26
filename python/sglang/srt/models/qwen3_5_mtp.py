@@ -315,7 +315,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             )
         if fb.num_token_non_padded is not None:
             fb.num_token_non_padded = torch.full_like(fb.num_token_non_padded, bs)
-        prepared_qkv = tuple(
+        fb._qwen_mtp_qkv = tuple(
             value[last] if value is not None else None for value in qkv
         )
         get_attn_backend().init_forward_metadata(fb)
@@ -323,13 +323,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             get_forward().scoped(forward_batch=fb),
             forward_context(get_forward_context(), forward_batch=fb),
         ):
-            result = self.model(
-                fb.input_ids,
-                fb.positions,
-                fb,
-                hidden_states[last],
-                prepared_qkv=prepared_qkv,
-            )
+            result = self.model(fb.input_ids, fb.positions, fb, hidden_states[last])
             return self.logits_processor(fb.input_ids, result, self.lm_head, fb)
 
     @torch.no_grad()
