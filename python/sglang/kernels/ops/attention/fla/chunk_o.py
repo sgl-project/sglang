@@ -51,6 +51,12 @@ def chunk_fwd_kernel_o(
     IS_VARLEN: tl.constexpr,
     output_indices=None,
     HAS_OUTPUT_INDICES: tl.constexpr = False,
+    initial_state=None,
+    initial_state_indices=None,
+    stride_init_state=0,
+    USE_INIT_STATE_H0: tl.constexpr = False,
+    w=None,
+    FUSED_VNEW_SINGLE_CHUNK: tl.constexpr = False,
 ):
     i_v, i_t, i_bh = (
         tl.program_id(0),
@@ -89,10 +95,23 @@ def chunk_fwd_kernel_o(
         o += i_h * V
     else:
         o += (bos * H + i_h) * V
-    h += (i_tg * H + i_h).to(tl.int64) * V * K
+    if USE_INIT_STATE_H0:
+        use_init_h0 = i_t == 0
+        init_idx = tl.load(initial_state_indices + i_n).to(tl.int64)
+        valid_init_h0 = init_idx >= 0
+        h0_ptr = initial_state + init_idx * stride_init_state + i_h * V * K
+    else:
+        use_init_h0 = False
+        valid_init_h0 = False
+        h0_ptr = h
+    if not FUSED_VNEW_SINGLE_CHUNK:
+        h += (i_tg * H + i_h).to(tl.int64) * V * K
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    if FUSED_VNEW_SINGLE_CHUNK:
+        w += (bos * H + i_h) * K
+        b_wh = tl.zeros([BT, BV], dtype=tl.float32)
 
     o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
@@ -102,18 +121,46 @@ def chunk_fwd_kernel_o(
         m_k = o_k < K
         p_q = q + o_t[:, None] * (Hg * K) + o_k[None, :]
         p_k = k + o_k[:, None] + o_t[None, :] * (Hg * K)
-        p_h = h + o_v[:, None] * K + o_k[None, :]
         # [BT, BK]
         b_q = tl.load(p_q, mask=m_t[:, None] & m_k[None, :], other=0.0)
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
         # [BV, BK]
-        b_h = tl.load(p_h, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
+        if FUSED_VNEW_SINGLE_CHUNK:
+            b_h = tl.load(
+                h0_ptr + o_v[:, None] * K + o_k[None, :],
+                mask=(o_v[:, None] < V) & m_k[None, :] & valid_init_h0,
+                other=0.0,
+            ).to(b_q.dtype)
+        elif USE_INIT_STATE_H0:
+            if use_init_h0:
+                b_h = tl.load(
+                    h0_ptr + o_v[:, None] * K + o_k[None, :],
+                    mask=(o_v[:, None] < V) & m_k[None, :] & valid_init_h0,
+                    other=0.0,
+                ).to(b_q.dtype)
+            else:
+                b_h = tl.load(
+                    h + o_v[:, None] * K + o_k[None, :],
+                    mask=(o_v[:, None] < V) & m_k[None, :],
+                    other=0.0,
+                )
+        else:
+            p_h = h + o_v[:, None] * K + o_k[None, :]
+            b_h = tl.load(p_h, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
 
         # [BT, BK] @ [BK, BV] -> [BT, BV]
-        b_o += tl.dot(b_q, tl.trans(b_h))
+        b_h_t = tl.trans(b_h)
+        b_o += tl.dot(b_q, b_h_t)
         # [BT, BK] @ [BK, BT] -> [BT, BT]
         b_A += tl.dot(b_q, b_k)
+        if FUSED_VNEW_SINGLE_CHUNK:
+            b_w = tl.load(
+                w + o_t[:, None] * (H * K) + o_k[None, :],
+                mask=m_t[:, None] & m_k[None, :],
+                other=0.0,
+            )
+            b_wh += tl.dot(b_w, b_h_t)
 
     if USE_G:
         g += bos * H + i_h
@@ -135,6 +182,8 @@ def chunk_fwd_kernel_o(
     else:
         p_o = o + o_t[:, None] * (H * V) + o_v[None, :]
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+    if FUSED_VNEW_SINGLE_CHUNK:
+        b_v = (b_v - b_wh).to(b_v.dtype)
 
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
@@ -253,7 +302,7 @@ def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    h: torch.Tensor,
+    h: Optional[torch.Tensor],
     g: Optional[torch.Tensor] = None,  # cumsum of log decay
     scale: Optional[float] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
@@ -261,6 +310,9 @@ def chunk_fwd_o(
     chunk_indices: Optional[torch.LongTensor] = None,
     out: Optional[torch.Tensor] = None,
     output_indices: Optional[torch.Tensor] = None,
+    initial_state: Optional[torch.Tensor] = None,
+    initial_state_indices: Optional[torch.Tensor] = None,
+    w: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
@@ -278,10 +330,22 @@ def chunk_fwd_o(
 
     if (out is None) != (output_indices is None):
         raise ValueError("out and output_indices must be supplied together")
+    fused_vnew_single_chunk = (
+        w is not None
+        and initial_state is not None
+        and initial_state_indices is not None
+        and cu_seqlens is not None
+        and BT == chunk_size
+    )
+    if h is None and not fused_vnew_single_chunk:
+        raise ValueError("h is required unless fused single-chunk v_new is active")
     o = torch.zeros_like(v) if out is None else out
 
-    use_grouped = output_indices is None and _use_grouped_three_head(
-        q, k, v, h, g, cu_seqlens, chunk_size, NT
+    use_grouped = (
+        output_indices is None
+        and initial_state is None
+        and w is None
+        and _use_grouped_three_head(q, k, v, h, g, cu_seqlens, chunk_size, NT)
     )
     if use_grouped:
         chunk_fwd_kernel_o_grouped_three_head[(2, 16, NT)](
@@ -328,6 +392,17 @@ def chunk_fwd_o(
             IS_VARLEN=cu_seqlens is not None,
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            stride_init_state=(initial_state.stride(0) if initial_state is not None else 0),
+            USE_INIT_STATE_H0=(
+                initial_state is not None
+                and initial_state_indices is not None
+                and cu_seqlens is not None
+                and BT == chunk_size
+            ),
+            w=w,
+            FUSED_VNEW_SINGLE_CHUNK=fused_vnew_single_chunk,
             num_warps=4,
             num_stages=2,
         )
