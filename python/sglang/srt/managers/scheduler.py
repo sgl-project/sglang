@@ -394,6 +394,7 @@ from sglang.srt.managers.utils import (
     GenerationBatchResult,
     PinnedSmallD2HRing,
     allocate_distinct_stream,
+    compute_num_reserved_tokens,
     get_preserve_last_token_id,
     is_health_check_generate_req,
     is_war_barrier_enabled,
@@ -1547,6 +1548,7 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        self.num_reserved_tokens = compute_num_reserved_tokens()
         # Must precede resolve_min_free_slots, which sizes its threshold to it.
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -3693,7 +3695,9 @@ class Scheduler(
                 )
             max_new_tokens = min(max_new_tokens, self.max_new_tokens_limit)
 
-        context_max_new_tokens = self.max_req_len - input_len
+        # The frontends leave omitted or defaulted output limits to us.
+        # Apply the same draft reservation to the full prompt, including history.
+        context_max_new_tokens = self.max_req_len - input_len - self.num_reserved_tokens
         max_new_tokens = max(
             0,
             min(

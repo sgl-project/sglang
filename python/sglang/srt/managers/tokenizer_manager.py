@@ -2304,19 +2304,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
         max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
+        context_max_new_tokens = (
+            self.max_req_len - input_token_num - self.num_reserved_tokens
+        )
         if (
             self.validate_total_tokens
             and max_new_tokens is not None
             and max_new_tokens > context_max_new_tokens
         ):
+            reservation = (
+                f" With {self.num_reserved_tokens} tokens reserved for speculative "
+                f"decoding, at most {max(0, context_max_new_tokens)} completion tokens fit."
+                if self.num_reserved_tokens
+                else ""
+            )
             if self.allow_auto_truncate:
                 logger.warning(
                     f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
                     f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
+                    f"on this server).{reservation} Truncating max_new_tokens."
                 )
                 obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
             else:
@@ -2326,8 +2333,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"{get_context_length_sentence(self.max_req_len)} "
                     f"You requested a total of {total_tokens} "
                     f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
+                    f"{max_new_tokens} tokens for the completion.{reservation} "
+                    "Please reduce the number of tokens in the input messages or "
+                    "the completion to fit within the limit."
                 )
                 raise ValueError(error_msg)
 
