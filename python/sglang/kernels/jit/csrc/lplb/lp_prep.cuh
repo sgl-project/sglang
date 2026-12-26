@@ -38,7 +38,7 @@ __global__ void lp_prep_kernel(
     float* __restrict__ A_full,                  // (NC, NV) — last column is written
     float* __restrict__ b,                       // (NC,)    — written
     float* __restrict__ t1,                      // (NUM_SINGLE,) — written
-    const float* __restrict__ global_counts,     // (num_logical,)
+    const int32_t* __restrict__ global_counts,    // (num_logical,), int counts from the EP all-reduce
     const int64_t* __restrict__ log_single,      // (NUM_SINGLE,)
     const int64_t* __restrict__ log_replicated,  // (NUM_RED_LOG,)
     const float* __restrict__ B1,                // (NUM_GPUS, NUM_SINGLE)
@@ -60,12 +60,12 @@ __global__ void lp_prep_kernel(
   // ---- Stage 1: gather raw t1 / b1 + partial sum for total ----
   float local_sum = 0.f;
   for (int i = tid; i < NUM_SINGLE; i += BLOCK_DIM) {
-    float v = global_counts[log_single[i]];
+    const float v = static_cast<float>(global_counts[log_single[i]]);
     shared_t1[i] = v;  // raw, scaled below
     local_sum += v;
   }
   for (int i = tid; i < NUM_RED_LOG; i += BLOCK_DIM) {
-    float v = global_counts[log_replicated[i]];
+    const float v = static_cast<float>(global_counts[log_replicated[i]]);
     shared_b1[i] = v;
     local_sum += v;
   }
@@ -164,7 +164,7 @@ void lp_prep(
       .with_device(device_)
       .verify(t1);
   TensorMatcher({-1})  // global_counts, gathered through log_single / log_replicated
-      .with_dtype<float>()
+      .with_dtype<int32_t>()
       .with_device(device_)
       .verify(global_counts);
   TensorMatcher({NUM_SINGLE})  // log_single
@@ -197,7 +197,7 @@ void lp_prep(
       static_cast<float*>(A_full.data_ptr()),
       static_cast<float*>(b.data_ptr()),
       static_cast<float*>(t1.data_ptr()),
-      static_cast<const float*>(global_counts.data_ptr()),
+      static_cast<const int32_t*>(global_counts.data_ptr()),
       static_cast<const int64_t*>(log_single.data_ptr()),
       static_cast<const int64_t*>(log_replicated.data_ptr()),
       static_cast<const float*>(B1.data_ptr()),
