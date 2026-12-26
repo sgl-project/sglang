@@ -93,6 +93,10 @@ SYNC_TOKEN_IDS_ACROSS_TP = envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP.get()
 SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPROB")
 _CUSTOM_SAMPLER_FACTORIES: Dict[str, Callable[[], "Sampler"]] = {}
 
+# Inductor picks reduction tiles from the first seeded draw. A tiny first
+# top-k can otherwise slow down later full-vocabulary draws on the same graph.
+_MIN_SEEDED_DRAW_WIDTH = 4096
+
 
 def _trace_e2e_sampler(stage: str, **fields) -> None:
     if not envs.SGLANG_TRACE_SAMPLER_E2E.get():
@@ -999,7 +1003,13 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         # apply log to get logprobs. Therefore, we cannot use log_softmax directly.
         # For now, we use log to the modified probs to get logprobs, but for numerical
         # stability, we'd better come up with a solution to use log_softmax.
-        logprobs = probs_sort.to(torch.float64, copy=return_filtered_probs)
+        # Filtering has already zeroed every rank >= max_top_k. The hash
+        # depends on the rank, so dropping the masked tail preserves the draw.
+        logprobs = probs_sort
+        if max_top_k is not None:
+            width = max(max_top_k, _MIN_SEEDED_DRAW_WIDTH)
+            logprobs = logprobs[:, :width]
+        logprobs = logprobs.to(torch.float64, copy=return_filtered_probs)
         if not return_filtered_probs:
             del probs_sort
         logprobs.log_()
