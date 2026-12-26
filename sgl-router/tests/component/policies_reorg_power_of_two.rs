@@ -108,10 +108,10 @@ async fn prefill_uses_estimated_queue_time_only_when_both_engines_have_rates() {
 }
 
 #[tokio::test]
-async fn decode_orders_by_waiting_running_kv_fraction_then_tokens() {
+async fn decode_orders_by_active_waiting_kv_fraction_then_tokens() {
     let cases = [
-        (load(50, 1, 90, 100, 0), load(1, 2, 1, 100, 0)),
-        (load(1, 1, 90, 100, 0), load(2, 1, 1, 100, 0)),
+        (load(1, 2, 90, 100, 0), load(50, 1, 1, 100, 0)),
+        (load(2, 1, 90, 100, 0), load(1, 2, 1, 100, 0)),
         (load(1, 1, 100, 1000, 0), load(1, 1, 20, 100, 0)),
         (load(1, 1, 10, 100, 0), load(1, 1, 100, 1000, 0)),
     ];
@@ -200,5 +200,78 @@ async fn multiple_candidates_never_select_the_unique_busiest_engine() {
         assert!(engines[..7]
             .iter()
             .any(|engine| Arc::ptr_eq(engine, &pick.engine)));
+    }
+}
+
+#[tokio::test]
+async fn full_pool_choices_always_selects_the_exact_least_loaded_engine() {
+    let engines: Vec<_> = (0..8)
+        .map(|i| engine(&i.to_string(), Stage::Plain, i))
+        .collect();
+    let policy = PowerOfTwoPolicy::new(EngineReportedLoadTable::new()).with_choices(8);
+    let model = ModelId("m".into());
+    let request = PickRequest::new(&model, Stage::Plain, 10);
+    for _ in 0..16 {
+        let pick = policy.pick(&engines, &request).await.unwrap();
+        assert!(Arc::ptr_eq(&pick.engine, &engines[0]));
+    }
+}
+
+/// With a stale member in a multi-engine sample, every comparison must fall
+/// back to local in-flight load rather than mixing metrics across pairs.
+#[tokio::test]
+async fn stale_sample_member_keeps_all_comparisons_on_local_load() {
+    let a = engine("a", Stage::Plain, 2);
+    let b = engine("b", Stage::Plain, 1);
+    let c = engine("c", Stage::Plain, 0);
+    let table = EngineReportedLoadTable::new();
+    let now = Instant::now();
+    table.set(&a.url, 0, load(1, 0, 10, 100, 0), now);
+    table.set(&c.url, 0, load(1, 5, 10, 100, 500), now);
+    let policy = PowerOfTwoPolicy::new(table).with_choices(3);
+    let engines = [a, b, c];
+    let model = ModelId("m".into());
+    let request = PickRequest::new(&model, Stage::Plain, 10);
+    for _ in 0..32 {
+        let pick = policy.pick(&engines, &request).await.unwrap();
+        assert!(Arc::ptr_eq(&pick.engine, &engines[2]));
+    }
+}
+
+/// When all sampled engines are fresh but only a subset have queue-time
+/// estimates (A/B/C pending tokens 10/15/20, queue_ms 100/None/20), every pair
+/// must compare by the token tuple so selection is transitive and rotation-invariant.
+#[tokio::test]
+async fn partial_queue_time_estimates_stay_rotation_invariant_on_token_tuple() {
+    let a = engine("a", Stage::Prefill, 0);
+    let b = engine("b", Stage::Prefill, 0);
+    let c = engine("c", Stage::Prefill, 0);
+    let table = EngineReportedLoadTable::new();
+    let now = Instant::now();
+    let with_rate = |pending: u64, tokens: u64, busy_us: u64| {
+        let mut stat = load(1, 1, 10, 100, pending);
+        let native = stat.native_cache.as_mut().unwrap();
+        native.total_prefill_uncached_tokens = tokens;
+        native.total_prefill_busy_us = busy_us;
+        stat
+    };
+    table.set(&a.url, 0, with_rate(10, 0, 0), now);
+    table.set(&a.url, 0, with_rate(10, 100, 1_000_000), now);
+    table.set(&b.url, 0, with_rate(15, 0, 0), now);
+    table.set(&c.url, 0, with_rate(20, 0, 0), now);
+    table.set(&c.url, 0, with_rate(20, 1_000, 1_000_000), now);
+
+    let policy = PowerOfTwoPolicy::new(table).with_choices(3);
+    let model = ModelId("m".into());
+    let request = PickRequest::new(&model, Stage::Prefill, 10);
+    for rotation in [
+        [Arc::clone(&a), Arc::clone(&b), Arc::clone(&c)],
+        [Arc::clone(&b), Arc::clone(&c), Arc::clone(&a)],
+        [Arc::clone(&c), Arc::clone(&a), Arc::clone(&b)],
+    ] {
+        for _ in 0..16 {
+            let pick = policy.pick(&rotation, &request).await.unwrap();
+            assert!(Arc::ptr_eq(&pick.engine, &a));
+        }
     }
 }

@@ -629,7 +629,32 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = match self.processor.as_ref() {
+            Some(formatter)
+                if has_image_parts(request) && formatter.media_placeholders().image.is_some() =>
+            {
+                let media_prompt = formatter
+                    .render_request_with_media(request.clone(), &self.worker_defaults)
+                    .context("render chat")?;
+                if !media_prompt
+                    .media
+                    .iter()
+                    .all(|item| item.kind == sglang_processor::MediaKind::Image)
+                {
+                    anyhow::bail!("render chat: unsupported media modality");
+                }
+                let images = media_prompt
+                    .media
+                    .into_iter()
+                    .map(|item| item.source)
+                    .collect();
+                (media_prompt.prompt, media_prompt.prefix, images)
+            }
+            _ => {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
@@ -655,7 +680,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.
@@ -663,6 +688,18 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
+}
+
+fn has_image_parts(request: &JsonValue) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
+            })
+        })
+    })
 }
 
 /// Whether every message's content is a string or `text` parts only.
