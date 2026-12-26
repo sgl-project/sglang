@@ -67,7 +67,7 @@ def redact_watermark_secrets(value: Any, *, in_watermark_config: bool = False) -
     if isinstance(value, dict):
         return {
             key: (
-                "<redacted>"
+                ("<redacted>" if item is not None else None)
                 if key in WATERMARK_SECRET_FIELD_NAMES
                 or (in_watermark_config and key in {"key", "key_b", "keys"})
                 else redact_watermark_secrets(
