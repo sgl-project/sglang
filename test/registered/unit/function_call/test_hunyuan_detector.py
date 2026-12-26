@@ -157,6 +157,23 @@ class TestHunyuanDetectorDetectAndParse(CustomTestCase):
             {"city": "Beijing", "date": f"docs about {embedded} tags"},
         )
 
+    def test_omitted_arg_value_close_falls_back_to_call_close(self):
+        """When the model omits the value-closing tag, _find_call_end must
+        still end the call at the first call-closing tag; returning -1 for
+        the never-closed value drops the whole call."""
+        d = self.detector
+        text = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}tomorrow"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(json.loads(result.calls[0].parameters), {"city": "Beijing"})
+
 
 class TestHunyuanDetectorArgDeserialization(CustomTestCase):
     """Test type-aware argument deserialization."""
@@ -361,6 +378,65 @@ class TestHunyuanDetectorStreaming(CustomTestCase):
             json.loads(collected[0]["parameters"]),
             {"city": "Beijing", "date": f"docs about {embedded} tags"},
         )
+
+    def test_streaming_omitted_arg_value_close_completes_at_finish(self):
+        """With the value-closing tag omitted, finish() must complete the
+        call with the value up to the call-closing tag and closed JSON;
+        treating the open value as never-ending leaks the closing tags into
+        the streamed string and leaves the JSON unterminated."""
+        detector = self._new_detector()
+        d = detector
+        full = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}tomorrow"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        all_calls = []
+        for ch in full:
+            all_calls.extend(detector.parse_streaming_increment(ch, self.tools).calls)
+        all_calls.extend(detector.finish(self.tools).calls)
+
+        collected = _collect_streamed_tool_calls(all_calls)
+        self.assertEqual(
+            json.loads(collected[0]["parameters"]),
+            {"city": "Beijing", "date": "tomorrow"},
+        )
+
+    def test_streaming_omitted_arg_value_close_with_second_call(self):
+        """A new call-start tag after an unclosed value must end the first
+        call at its own closing tag; waiting for the value-closing tag
+        merges the second call into the first call's value."""
+        detector = self._new_detector()
+        d = detector
+        first = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Beijing{d.arg_value_end_token}"
+            f"{d.arg_key_start_token}date{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}tomorrow"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        second = (
+            f"{d.bot_token}{d.tool_call_start_token}get_weather{d.tool_sep_token}"
+            f"{d.arg_key_start_token}city{d.arg_key_end_token}"
+            f"{d.arg_value_start_token}Tokyo{d.arg_value_end_token}"
+            f"{d.tool_call_end_token}{d.eot_token}"
+        )
+        all_calls = []
+        for ch in first + second:
+            all_calls.extend(detector.parse_streaming_increment(ch, self.tools).calls)
+        all_calls.extend(detector.finish(self.tools).calls)
+
+        collected = _collect_streamed_tool_calls(all_calls)
+        self.assertEqual(len(collected), 2)
+        self.assertEqual(
+            json.loads(collected[0]["parameters"]),
+            {"city": "Beijing", "date": "tomorrow"},
+        )
+        self.assertEqual(json.loads(collected[1]["parameters"]), {"city": "Tokyo"})
 
 
 _S = ":opensource"

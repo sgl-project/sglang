@@ -510,11 +510,15 @@ class HunyuanDetector(BaseFormatDetector):
     # Non-streaming
     # ------------------------------------------------------------------
 
-    def _find_call_end(self, text: str, start: int = 0) -> int:
+    def _find_call_end(self, text: str, start: int = 0, final: bool = False) -> int:
         """Index of the closing tool_call tag that lies outside any open
         <arg_value>, or -1 while the call is still open. A closing tag inside
         an open value is literal content (e.g. the model writing about tool
-        calls), so skip past the value's own closing tag and keep looking."""
+        calls), so skip past the value's own closing tag and keep looking.
+        When a new <arg_key> or <tool_call> starts before the open value's
+        own closing tag (or, with final=True, the output ends with the value
+        still open), the model omitted the value-closing tag: fall back to
+        the first call-closing tag rather than losing the whole call."""
         pos = start
         while True:
             end = text.find(self.tool_call_end_token, pos)
@@ -523,13 +527,20 @@ class HunyuanDetector(BaseFormatDetector):
             av_start = text.rfind(self.arg_value_start_token, start, end)
             if av_start == -1:
                 return end
-            av_end = text.find(
-                self.arg_value_end_token, av_start + len(self.arg_value_start_token)
-            )
-            if av_end == -1:
-                return -1
-            if av_end < end:
+            value_start = av_start + len(self.arg_value_start_token)
+            av_end = text.find(self.arg_value_end_token, value_start)
+            if av_end != -1 and av_end < end:
                 return end
+            markers = [
+                text.find(token, value_start)
+                for token in (self.arg_key_start_token, self.tool_call_start_token)
+            ]
+            markers = [m for m in markers if m != -1]
+            next_marker = min(markers) if markers else -1
+            if next_marker != -1 and (av_end == -1 or next_marker < av_end):
+                return end
+            if av_end == -1:
+                return end if final else -1
             pos = av_end + len(self.arg_value_end_token)
 
     def has_tool_call(self, text: str) -> bool:
@@ -566,7 +577,7 @@ class HunyuanDetector(BaseFormatDetector):
                 match = self.tool_call_regex.match(text, marker.start())
                 if match is None:
                     break  # Do not expose an incomplete call as text.
-                end_idx = self._find_call_end(text, match.end())
+                end_idx = self._find_call_end(text, match.end(), final=True)
                 if end_idx == -1:
                     break  # Do not expose an incomplete call as text.
                 cursor = end_idx + len(self.tool_call_end_token)
@@ -624,7 +635,9 @@ class HunyuanDetector(BaseFormatDetector):
             logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
             return StreamingParseResult()
 
-    def _continue_streaming(self, tools: List[Tool]) -> StreamingParseResult:
+    def _continue_streaming(
+        self, tools: List[Tool], final: bool = False
+    ) -> StreamingParseResult:
         calls: List[ToolCallItem] = []
         normal = []
         while True:
@@ -676,7 +689,7 @@ class HunyuanDetector(BaseFormatDetector):
                     tool_name not in self._tool_indices
                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
                 ):
-                    end = self._find_call_end(self._buffer, boundary_pos)
+                    end = self._find_call_end(self._buffer, boundary_pos, final=final)
                     if end == -1:
                         break
                     logger.warning(
@@ -703,15 +716,17 @@ class HunyuanDetector(BaseFormatDetector):
                 self._buffer = self._buffer[boundary_pos:]
 
             # Phase 2: stream argument JSON of the current tool.
-            calls.extend(self._stream_args(tools))
+            calls.extend(self._stream_args(tools, final=final))
             if self._streaming_tool_name is not None:
                 break  # current tool still open; need more data.
 
         return StreamingParseResult(normal_text="".join(normal), calls=calls)
 
-    def _stream_args(self, tools: List[Tool]) -> List[ToolCallItem]:
+    def _stream_args(
+        self, tools: List[Tool], final: bool = False
+    ) -> List[ToolCallItem]:
         """Emit argument-JSON deltas for the currently-open tool call."""
-        end_idx = self._find_call_end(self._buffer)
+        end_idx = self._find_call_end(self._buffer, final=final)
         is_complete = end_idx != -1
 
         if is_complete:
@@ -750,6 +765,21 @@ class HunyuanDetector(BaseFormatDetector):
                     self._streaming_tool_name or "", partial_key, tools
                 ):
                     partial_value = tail[av_start + len(self.arg_value_start_token) :]
+                    # While the value is open, a call-closing tag or a new
+                    # key/call marker is ambiguous: literal content, or
+                    # structure after an omitted value-closing tag. Hold the
+                    # tail back until _find_call_end resolves the ambiguity
+                    # so it never leaks into the streamed JSON string.
+                    cut = len(partial_value)
+                    for token in (
+                        self.tool_call_end_token,
+                        self.arg_key_start_token,
+                        self.tool_call_start_token,
+                    ):
+                        p = partial_value.find(token)
+                        if p != -1:
+                            cut = min(cut, p)
+                    partial_value = partial_value[:cut]
 
         # Avoid emitting a lone "{" before any arg content is knowable.
         if not is_complete and not self._completed_args and partial_value is None:
@@ -825,7 +855,7 @@ class HunyuanDetector(BaseFormatDetector):
         return []
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        result = self._continue_streaming(tools)
+        result = self._continue_streaming(tools, final=True)
         if self._buffer and self._streaming_tool_name is None:
             if not self._in_wrapper and not self._buffer.startswith(
                 self.tool_call_start_token
