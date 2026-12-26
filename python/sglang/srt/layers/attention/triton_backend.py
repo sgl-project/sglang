@@ -2560,6 +2560,18 @@ class TritonAttnBackend(AttentionBackend):
                 kv_indices.numel(), dtype=kv_indices.dtype, device=kv_indices.device
             )
             return compact_k, compact_v, compact_indices, 1, False
+        if (
+            raw_fp4 is not None
+            and forward_mode == ForwardMode.EXTEND
+            and allow_identity_indices
+        ):
+            # A shared prefix can have more references than physical slots.
+            # Unpack K and V once per slot and preserve the original indices.
+            k_fp4, v_fp4, k_scale, v_scale, out_dtype = raw_fp4
+            pool_k, pool_v = self.gather_dequant_fp4_block16_kv(
+                k_fp4, k_scale, v_fp4, v_scale, kv_indices=None, out_dtype=out_dtype
+            )
+            return pool_k, pool_v, kv_indices, self.page_size, False
         kv_layer = self.kv_layers.read(layer_id)
         return kv_layer.key(), kv_layer.value(), kv_indices, self.page_size, False
 

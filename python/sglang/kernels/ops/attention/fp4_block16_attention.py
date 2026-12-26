@@ -13,12 +13,12 @@
 # ==============================================================================
 """Row-selective Triton kernels for block-16 FP4-MX KV caches (`fp4_mx_block16`).
 
-Avoids full-pool KV dequantization by:
+The kernels reduce KV dequantization work by:
 1. Fusing on-the-fly FP4 dequantization into the split-KV Triton decode stage-1 kernel
    (O(active KV tokens), zero extra KV workspace, CUDA-graph capture/replay safe),
    using grouped GQA Tensor Core `tl.dot` when `kv_group_num > 1` and zero-SFU bitwise
    E2M1/UE8M0 decoding with coalesced packed-byte and group-scale loads.
-2. Gathering and dequantizing only the active `kv_indices` rows for eager extend/prefill.
+2. Dequantizing K and V together for extend, in either gathered or physical slot order.
 """
 
 from __future__ import annotations
@@ -145,7 +145,10 @@ def _gather_dequant_fp4_block16_kv_kernel(
         live_end = tl.load(kv_indptr_ptr + live_end_idx * stride_indptr).to(tl.int64)
         if tok_idx >= live_end:
             return
-    slot = tl.load(kv_indices_ptr + tok_idx * stride_idx).to(tl.int64)
+    if kv_indices_ptr is None:
+        slot = tok_idx
+    else:
+        slot = tl.load(kv_indices_ptr + tok_idx * stride_idx).to(tl.int64)
 
     BLOCK_HALF_DK: tl.constexpr = BLOCK_DK // 2
     BLOCK_GRP_K: tl.constexpr = BLOCK_DK // 16
@@ -208,12 +211,15 @@ def gather_dequant_fp4_block16_kv(
     k_scale: torch.Tensor,
     v_fp4: torch.Tensor,
     v_scale: torch.Tensor,
-    kv_indices: torch.Tensor,
+    kv_indices: Optional[torch.Tensor],
     *,
     kv_indptr: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather and dequantize only the active `kv_indices` rows from packed FP4-MX pools.
+    """Dequantize K and V together, gathering rows if indices are supplied.
+
+    With no indices, output rows stay in physical slot order. The caller
+    passes the original, possibly repeated slot IDs to attention.
 
     When ``kv_indptr`` is supplied, entries at or past ``kv_indptr[-1]`` are skipped on
     device so over-allocated buffers (e.g. deterministic tile-aligned SWA ``kv_indices``)
@@ -224,8 +230,14 @@ def gather_dequant_fp4_block16_kv(
     dk = half_dk * 2
     dv = half_dv * 2
     assert dk % 16 == 0 and dv % 16 == 0
-    assert kv_indices.ndim == 1
-    num_tokens = kv_indices.numel()
+    if kv_indices is None:
+        assert kv_indptr is None
+        num_tokens = pool_size
+        stride_idx = 1
+    else:
+        assert kv_indices.ndim == 1
+        num_tokens = kv_indices.numel()
+        stride_idx = kv_indices.stride(0)
 
     out_k = torch.empty(
         (num_tokens, head_num, dk), dtype=out_dtype, device=k_fp4.device
@@ -256,7 +268,7 @@ def gather_dequant_fp4_block16_kv(
         out_k,
         out_v,
         live_end_idx,
-        kv_indices.stride(0),
+        stride_idx,
         kv_indptr.stride(0) if has_live_end else 1,
         k_fp4.stride(0),
         k_fp4.stride(1),

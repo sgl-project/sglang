@@ -249,9 +249,10 @@ def test_flat_fp4_mx_uses_fast_paths_across_page_sizes(page_size):
     def _record_fallback_decode(*args, **kwargs):
         fallback_decode_calls.append((args, kwargs))
 
-    def _record_gather(k_fp4, k_scale, v_fp4, v_scale, indices, **kwargs):
-        gather_calls.append((indices.clone(), kwargs))
-        out = torch.zeros((indices.numel(), 4, 64), dtype=torch.bfloat16)
+    def _record_gather(k_fp4, k_scale, v_fp4, v_scale, kv_indices, **kwargs):
+        gather_calls.append((kv_indices, kwargs))
+        rows = kv_indices.numel() if kv_indices is not None else k_fp4.shape[0]
+        out = torch.zeros((rows, 4, 64), dtype=torch.bfloat16)
         return out, out.clone()
 
     backend.decode_attention_fp4_block16_fwd = _record_fp4_decode
@@ -354,6 +355,20 @@ def test_flat_fp4_mx_uses_fast_paths_across_page_sizes(page_size):
     assert extend_calls[0][1]["page_size"] == 1
     assert extend_calls[0][1]["identity_kv_indices"] is True
     assert pool.plain_read_calls == 0
+
+    # Two requests share 768 slots in the 1024-slot pool.
+    shared_ids = torch.arange(768, dtype=torch.int32).repeat(2)
+    pk, pv, ids, ps, identity = backend._read_extend_kv_for_indices(
+        0,
+        shared_ids,
+        ForwardMode.EXTEND,
+        kv_indptr=torch.tensor([0, 768, 1536], dtype=torch.int32),
+        allow_identity_indices=True,
+    )
+    assert pool.plain_read_calls == 0
+    assert pk.shape == pv.shape == (1024, 4, 64)
+    assert ids is shared_ids and ps == page_size and not identity
+    assert gather_calls[-1][0] is None
 
 
 def test_e4m3_block16_is_not_dispatched_on_triton_backend():
