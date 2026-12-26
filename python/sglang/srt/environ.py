@@ -1561,9 +1561,6 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
-    # DeepSeek-V4.1 NPU ratio-2 split compressor (opt-in). The fused tail is
-    # selected automatically whenever its geometry holds.
-    SGLANG_NPU_DSV41_SPLIT_COMPRESSOR = EnvBool(False)
 
     # ===================================================================
     # MUSA

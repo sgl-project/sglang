@@ -1481,26 +1481,20 @@ class LowRatioCompressAscendBackendMixin:
             # offset comes from start_pos. Second arg False: the attention
             # state pool, never the nested c4-indexer one.
             state_pool = pool._get_state_pool(layer.layer_id, False)
-            kv = self._dsv41_split_low_ratio_compress(
-                layer, x, forward_batch, state_pool
+            compress = (
+                _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
             )
-            if kv is None:
-                compress = (
-                    _ds41_ops().compressor
-                    if is_npu_arch35()
-                    else _dsv41_a3_compressor
-                )
-                kv = compress(
-                    x=x.view(-1, x.shape[-1]),
-                    wkv=compressor.wkv.weight,
-                    wgate=compressor.wgate.weight,
-                    seqused=fm.seqused,
-                    start_pos=fm.start_pos,
-                    cmp_ratio=ratio,
-                    cu_seqlens=fm.actual_seq_lengths_q_pa,
-                    state_cache=state_pool.state_cache_3d,
-                    state_block_table=fm.dsv4_cycle_state_block_table,
-                )
+            kv = compress(
+                x=x.view(-1, x.shape[-1]),
+                wkv=compressor.wkv.weight,
+                wgate=compressor.wgate.weight,
+                seqused=fm.seqused,
+                start_pos=fm.start_pos,
+                cmp_ratio=ratio,
+                cu_seqlens=fm.actual_seq_lengths_q_pa,
+                state_cache=state_pool.state_cache_3d,
+                state_block_table=fm.dsv4_cycle_state_block_table,
+            )
         tail = self._dsv41_fused_compress_tail(layer, kv, forward_batch, ratio)
         if tail is not None:
             return tail
@@ -1613,102 +1607,6 @@ class LowRatioCompressAscendBackendMixin:
             slots,
             store_args[0],
         )
-
-    # ---- Split ratio-2 compressor (decode / target verify) ----------------
-    #
-    # Replaces the fused ds41 compressor op with one packed | gate | kv |
-    # bf16->fp32 DeepGEMM plus a tilelang state-ring kernel. Every kernel
-    # input is step-level (the request bank table, window starts and live
-    # flags), so eager forwards read the forward-metadata tables directly and
-    # aclgraph replays refresh the very same tensors in place.
-
-    def _dsv41_split_low_ratio_compress(self, layer, x, forward_batch, state_pool):
-        """Split ratio-2 compression: one packed | gate | kv | bf16->fp32
-        DeepGEMM plus the tilelang state-ring compressor.
-
-        Opt-in through ``SGLANG_NPU_DSV41_SPLIT_COMPRESSOR``. Returns None on
-        any gate miss (mode, token layout) so the caller keeps the fused ds41
-        op.
-        """
-        if not is_npu_arch35() or not envs.SGLANG_NPU_DSV41_SPLIT_COMPRESSOR.get():
-            return None
-        mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
-            return None
-        tokens = x.reshape(-1, x.shape[-1])
-        if tokens.shape[0] == 0:
-            return None
-        rows = self._dsv41_split_compress_rows(forward_batch)
-        if rows is None:
-            return None
-        banks, start_pos, seqused, tokens_per_req = rows
-        import deep_gemm
-        from sglang.srt.hardware_backend.npu.dsv4.dsv41_compress_state import (
-            compress_and_update_state_decode,
-        )
-
-        compressor = layer.compressor
-        weight = getattr(compressor, "_dsv41_split_weight", None)
-        if weight is None:
-            # Built on the first call, which the graph runner's warmup keeps
-            # eager. | score | kv | packing: the kernel consumes the (score,
-            # latent) strided halves of one packed fp32 GEMM output.
-            weight = torch.cat(
-                [compressor.wgate.weight, compressor.wkv.weight], dim=0
-            )
-            compressor._dsv41_split_weight = weight
-        dim = compressor.wkv.weight.shape[0]
-        # DeepGEMM wants a 32-byte aligned output row stride (fp32 rows: a
-        # multiple of 8 elements); the kernel reads both halves as strided
-        # rows either way.
-        phys_cols = -(-(2 * dim) // 8) * 8
-        out = torch.empty(
-            (tokens.shape[0], phys_cols), dtype=torch.float32, device=x.device
-        )
-        deep_gemm.bf16_gemm_nt(tokens, weight, out[:, : 2 * dim])
-        score, latent = out[:, : 2 * dim].chunk(2, dim=-1)
-        # The kernel compacts the kept block-end rows of live requests to
-        # the fused op's min(n, n // ratio + bs) row contract itself, so the
-        # unfused tail and the fused-tail gate stay row-aligned with the
-        # ratio metadata without any host-side packing.
-        return compress_and_update_state_decode(
-            score,
-            latent,
-            state_pool.state_cache_3d,
-            banks,
-            start_pos,
-            seqused,
-            tokens_per_req=tokens_per_req,
-            batch_size=int(banks.numel()),
-            compress_ratio=2,
-        )
-
-    def _dsv41_split_compress_rows(self, forward_batch):
-        """Request-level rows (banks, start_pos, seqused) plus the uniform
-        window width for the split compressor.
-
-        These are the very tensors the fused ds41 op consumes: eager builds
-        fill them per step and aclgraph replays refresh them in place, so
-        the kernel binds the same storage in both paths. Returns None
-        whenever the token layout is not the uniform per-request one the
-        kernel expansion assumes (ragged verify, mismatched row counts).
-        """
-        fm = self.forward_metadata
-        banks = getattr(fm, "dsv4_cycle_state_block_table", None)
-        start_pos = getattr(fm, "start_pos", None)
-        seqused = getattr(fm, "seqused", None)
-        if banks is None or start_pos is None or seqused is None:
-            return None
-        dspark_layout = getattr(self, "_dspark_ragged_verify_layout", None)
-        if dspark_layout is not None and dspark_layout(forward_batch) is not None:
-            return None
-        total_q = forward_batch.positions.numel()
-        bs = int(banks.numel())
-        if total_q == 0 or bs == 0 or total_q % bs:
-            return None
-        if start_pos.numel() < bs or seqused.numel() < bs:
-            return None
-        return banks, start_pos[:bs], seqused[:bs], total_q // bs
 
     def _low_ratio_index_topk(
         self,
