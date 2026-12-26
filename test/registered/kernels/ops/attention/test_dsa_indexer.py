@@ -1419,9 +1419,10 @@ class TestDSAIndexer(CustomTestCase):
         seq_lens = torch.tensor([2048, 4096], dtype=torch.int32, device=self.device)
         expected_plan = torch.empty(3, dtype=torch.int32, device=self.device)
 
-        for topk_backend, should_use_topk_v2 in [
-            (DSATopKBackend.SGL_KERNEL, True),
-            (DSATopKBackend.FLASHINFER, False),
+        for topk_backend, should_use_topk_v2, should_drop_wide in [
+            (DSATopKBackend.SGL_KERNEL, True, True),
+            (DSATopKBackend.FLASHINFER, False, True),
+            (DSATopKBackend.TORCH, False, False),
         ]:
             with self.subTest(topk_backend=topk_backend.value):
                 backend = object.__new__(DeepseekSparseAttnBackend)
@@ -1468,12 +1469,235 @@ class TestDSAIndexer(CustomTestCase):
                     mock_plan_topk_v2.assert_not_called()
                 self.assertEqual(
                     backend.dsa_drop_wide_page_table,
-                    should_use_topk_v2,
+                    should_drop_wide,
                 )
                 self.assertEqual(
                     backend.decode_cuda_graph_metadata["page_table"] is None,
-                    should_use_topk_v2,
+                    should_drop_wide,
                 )
+
+    def test_flashinfer_compact_paged_and_compressed_row_starts(self):
+        """Fused FlashInfer PAGED uses compact real_page_table without copying
+        strided scores, handles compressed zero-based row_starts (e.g. MX
+        logits), reuses token_to_batch_idx, and uses trivial_topk_transform."""
+        import flashinfer
+        from sglang.kernels.ops.attention.dsa import trivial_topk as trivial_topk_mod
+
+        page_size, topk, batch_size, max_len = 64, 2048, 3, 4096
+        num_pages = max_len // page_size
+        real_pt = torch.stack(
+            [
+                b * num_pages
+                + torch.randperm(num_pages, device=self.device, dtype=torch.int32)
+                + 10
+                for b in range(batch_size)
+            ]
+        )
+        page_table_1 = real_pt.repeat_interleave(
+            page_size, dim=1
+        ) * page_size + torch.arange(
+            page_size, dtype=torch.int32, device=self.device
+        ).repeat(num_pages)
+
+        def _make_meta(seqlens, cu_q, extend_lens, token_to_batch=None):
+            cu_k = torch.tensor(
+                [0, 3200, 7296, 9796], dtype=torch.int32, device=self.device
+            )
+            return DSAIndexerMetadata(
+                attn_metadata=DSAMetadata(
+                    page_size=page_size,
+                    cache_seqlens_int32=seqlens,
+                    max_seq_len_q=1,
+                    max_seq_len_k=max_len,
+                    cu_seqlens_q=cu_q,
+                    cu_seqlens_k=cu_k,
+                    page_table_1=None,
+                    real_page_table=real_pt,
+                    dsa_cache_seqlens_int32=seqlens.clamp(max=topk),
+                    dsa_cu_seqlens_q=cu_q,
+                    dsa_cu_seqlens_k=torch.zeros(
+                        seqlens.shape[0] + 1, dtype=torch.int32, device=self.device
+                    ),
+                    dsa_extend_seq_lens_list=extend_lens,
+                    dsa_seqlens_expanded=seqlens,
+                    token_to_batch_idx=token_to_batch,
+                ),
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.FLASHINFER,
+            )
+
+        seqlens_dec = torch.tensor(
+            [3200, 4096, 2500], dtype=torch.int32, device=self.device
+        )
+        decode_meta = _make_meta(
+            seqlens_dec,
+            torch.arange(batch_size + 1, dtype=torch.int32, device=self.device),
+            [1] * batch_size,
+        )
+
+        # 1) Compact page_size=64 (page_table_1=None), zero-copy strided fp32/bf16,
+        # small vs large tie-break, and deterministic=True.
+        orig_fi = flashinfer.top_k_page_table_transform
+        for dtype in (torch.float32, torch.bfloat16):
+            backing = torch.full(
+                (batch_size, max_len + 128), -5.0, dtype=dtype, device=self.device
+            )
+            backing[:, :1024] = 10.0
+            backing[:, 1024:3072] = 1.0
+            strided = backing[:, :max_len]
+            self.assertFalse(strided.is_contiguous())
+            outs = {}
+            for tie_break in ("small", "large"):
+                with (
+                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                    envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(True),
+                    envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override(tie_break),
+                    patch.object(
+                        flashinfer, "top_k_page_table_transform", wraps=orig_fi
+                    ) as mock_fi,
+                ):
+                    out = decode_meta.topk_transform(strided, topk)
+                    self.assertTrue(
+                        torch.equal(out, decode_meta.topk_transform(strided, topk))
+                    )
+                self.assertEqual(
+                    mock_fi.call_args_list[0].args[0].data_ptr(), strided.data_ptr()
+                )
+                self.assertEqual(
+                    mock_fi.call_args_list[0].kwargs["page_size"], page_size
+                )
+                outs[tie_break] = out
+            for row in (0, 1):
+                for tb, tie_slice in (
+                    ("small", slice(1024, 2048)),
+                    ("large", slice(2048, 3072)),
+                ):
+                    expected = torch.cat(
+                        [page_table_1[row, :1024], page_table_1[row, tie_slice]]
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            torch.sort(outs[tb][row]).values,
+                            torch.sort(expected).values,
+                        )
+                    )
+
+        # 2) CUDA graph capture/replay with page_table_1=None and compact page_size=64.
+        g_scores = torch.randn(
+            (batch_size, max_len), dtype=torch.float32, device=self.device
+        )
+        g_lens = seqlens_dec.clone()
+        g_meta = _make_meta(
+            g_lens,
+            torch.arange(batch_size + 1, dtype=torch.int32, device=self.device),
+            [1] * batch_size,
+        )
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(True),
+            envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override("small"),
+        ):
+            _ = g_meta.topk_transform(g_scores, topk)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                g_out = g_meta.topk_transform(g_scores, topk)
+            g_scores.normal_()
+            g_lens.copy_(
+                torch.tensor([1500, 3500, 2200], dtype=torch.int32, device=self.device)
+            )
+            g.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(g_out, g_meta.topk_transform(g_scores, topk)))
+
+        # 3) Multi-request compressed zero-based row_starts (MX logits): whole
+        # (reusing token_to_batch_idx without repeat_interleave) and chunked.
+        q_lens = [2, 3, 2]
+        row_to_req = torch.tensor(
+            [0, 0, 1, 1, 1, 2, 2], dtype=torch.int32, device=self.device
+        )
+        ext_lens = torch.tensor(
+            [1800, 3200, 2048, 3000, 4096, 1200, 2500],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        ext_meta = _make_meta(
+            ext_lens,
+            torch.tensor([0, 2, 5, 7], dtype=torch.int32, device=self.device),
+            q_lens,
+            token_to_batch=row_to_req,
+        )
+        mx_scores = self._make_tie_free_logits(len(row_to_req), max_len)
+        zero_ks = torch.zeros_like(row_to_req)
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.override(True),
+            envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.override("small"),
+            patch(
+                "sglang.srt.layers.attention.dsa.dsa_topk_backend.torch.repeat_interleave",
+                wraps=torch.repeat_interleave,
+            ) as mock_ri,
+            patch.object(
+                flashinfer, "top_k_page_table_transform", wraps=orig_fi
+            ) as mock_fi,
+        ):
+            whole_out = ext_meta.topk_transform(mx_scores, topk, ks=zero_ks)
+            mock_ri.assert_not_called()
+            self.assertTrue(
+                torch.equal(mock_fi.call_args.kwargs["page_table_row_starts"], zero_ks)
+            )
+            ones = torch.ones_like(row_to_req)
+            chunked_out = torch.cat(
+                [
+                    ext_meta.topk_transform(
+                        mx_scores[s:e],
+                        topk,
+                        ks=zero_ks[s:e],
+                        cu_seqlens_q=ones[s:e],
+                        ke_offset=ext_lens[s:e],
+                        batch_idx_list=row_to_req[s:e],
+                    )
+                    for s, e in ((0, 3), (3, len(row_to_req)))
+                ],
+                dim=0,
+            )
+        self._assert_paged_topk_exact(
+            whole_out, mx_scores, zero_ks, ext_lens, row_to_req, page_table_1, topk
+        )
+        self.assertTrue(torch.equal(whole_out, chunked_out))
+
+        # 4) Empty shapes, oversized page table slice, and trivial_topk fast path.
+        with envs.SGLANG_DSA_FUSE_TOPK.override(True):
+            self.assertEqual(
+                decode_meta.topk_transform(
+                    torch.empty((0, max_len), dtype=torch.float32, device=self.device),
+                    topk,
+                    ke_offset=torch.empty((0,), dtype=torch.int32, device=self.device),
+                ).shape,
+                (0, topk),
+            )
+            sub_meta = _make_meta(
+                seqlens_dec[:2],
+                torch.arange(3, dtype=torch.int32, device=self.device),
+                [1, 1],
+            )
+            self.assertEqual(
+                sub_meta.topk_transform(g_scores[:2], topk).shape, (2, topk)
+            )
+            short_meta = _make_meta(
+                torch.tensor([10, 64, 100], dtype=torch.int32, device=self.device),
+                torch.arange(batch_size + 1, dtype=torch.int32, device=self.device),
+                [1] * batch_size,
+            )
+            with patch.object(
+                trivial_topk_mod,
+                "trivial_topk_transform",
+                wraps=trivial_topk_mod.trivial_topk_transform,
+            ) as mock_trivial:
+                t_out = short_meta.trivial_topk(topk)
+            mock_trivial.assert_called_once()
+            self.assertTrue(torch.equal(t_out[0, :10], page_table_1[0, :10]))
+            self.assertTrue(torch.all(t_out[0, 10:] == -1))
 
     # TODO: enable this test after indexer accuracy aligned
     # @patch("sglang.srt.layers.attention.dsa.dsa_indexer.deep_gemm")

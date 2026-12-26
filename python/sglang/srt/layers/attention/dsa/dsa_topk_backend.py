@@ -203,12 +203,10 @@ class DSATopKBackend(Enum):
                 f"offset={topk_indices_offset is not None}"
             )
 
-        # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
-        # which is always present here: the fold only drops it for the decode case
-        # dispatched to v2 above.
-        assert attn_metadata.page_table_1 is not None
-
         if self.is_sgl_kernel():
+            # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
+            # which is always present here: wide-table dropping only applies to v2/FlashInfer.
+            assert attn_metadata.page_table_1 is not None
             from sgl_kernel import (
                 fast_topk_transform_fused,
                 fast_topk_transform_ragged_fused,
@@ -246,25 +244,64 @@ class DSATopKBackend(Enum):
         if self.is_flashinfer():
             import flashinfer
 
+            if logits.shape[0] == 0 or topk == 0 or logits.shape[1] == 0:
+                return logits.new_full((logits.shape[0], topk), -1, dtype=torch.int32)
+
+            lengths_i32 = lengths.to(
+                dtype=torch.int32, device=logits.device
+            ).contiguous()
+            row_starts_i32 = (
+                None
+                if row_starts is None
+                else row_starts.to(dtype=torch.int32, device=logits.device).contiguous()
+            )
+            deterministic = (
+                envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get()
+                or is_batch_invariant_mode_enabled()
+            )
+            tie_break = _flashinfer_tie_break_value()
+
             if topk_transform_method == TopkTransformMethod.PAGED:
+                page_size = attn_metadata.page_size
+                if (
+                    attn_metadata.real_page_table is not None
+                    and page_size > 0
+                    and (page_size & (page_size - 1)) == 0
+                ):
+                    src_page_table = attn_metadata.real_page_table
+                else:
+                    assert attn_metadata.page_table_1 is not None
+                    src_page_table = attn_metadata.page_table_1
+                    page_size = 1
+
                 row_to_batch, page_table_row_starts = _build_flashinfer_paged_args(
                     attn_metadata=attn_metadata,
-                    row_starts=row_starts,
+                    row_starts=row_starts_i32,
                     cu_seqlens_q_topk=cu_seqlens_q_topk,
                     batch_idx_list=batch_idx_list,
                     device=logits.device,
                     num_rows=logits.shape[0],
                 )
+                if row_to_batch is None and src_page_table.shape[0] > logits.shape[0]:
+                    src_page_table = src_page_table[: logits.shape[0]]
+                score_input = (
+                    logits
+                    if logits.stride(-1) == 1 and logits.stride(0) >= logits.shape[1]
+                    else logits.contiguous()
+                )
+                if src_page_table.stride(-1) != 1:
+                    src_page_table = src_page_table.contiguous()
                 return flashinfer.top_k_page_table_transform(
-                    logits.contiguous(),
-                    attn_metadata.page_table_1.contiguous(),
-                    lengths.contiguous(),
+                    score_input,
+                    src_page_table,
+                    lengths_i32,
                     topk,
                     row_to_batch=row_to_batch,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
+                    deterministic=deterministic,
+                    tie_break=tie_break,
+                    page_size=page_size,
                     dsa_graph_safe=True,
-                    row_starts=row_starts,
+                    row_starts=row_starts_i32,
                     page_table_row_starts=page_table_row_starts,
                 )
             if topk_transform_method == TopkTransformMethod.RAGGED:
@@ -273,15 +310,18 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
+                offsets_i32 = topk_indices_offset.to(
+                    dtype=torch.int32, device=logits.device
+                ).contiguous()
                 return flashinfer.top_k_ragged_transform(
                     logits.contiguous(),
-                    topk_indices_offset.contiguous(),
-                    lengths.contiguous(),
+                    offsets_i32,
+                    lengths_i32,
                     topk,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
+                    deterministic=deterministic,
+                    tie_break=tie_break,
                     dsa_graph_safe=True,
-                    row_starts=row_starts,
+                    row_starts=row_starts_i32,
                 )
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
 
@@ -552,11 +592,18 @@ def _build_flashinfer_paged_args(
     device: torch.device,
     num_rows: int,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    row_to_batch = (
-        torch.as_tensor(batch_idx_list, dtype=torch.int32, device=device)
-        if batch_idx_list is not None
-        else None
-    )
+    if batch_idx_list is not None:
+        row_to_batch = torch.as_tensor(batch_idx_list, dtype=torch.int32, device=device)
+    elif (
+        row_starts is not None
+        and attn_metadata.token_to_batch_idx is not None
+        and attn_metadata.token_to_batch_idx.shape[0] == num_rows
+    ):
+        row_to_batch = attn_metadata.token_to_batch_idx.to(
+            dtype=torch.int32, device=device
+        )
+    else:
+        row_to_batch = None
 
     # Both dynamic mappings contain one entry per logit row. Supplying the known
     # size avoids synchronizing CUDA to infer the sum of the repeat counts.
@@ -586,16 +633,23 @@ def _build_flashinfer_paged_args(
                 output_size=num_rows,
             )
 
+    if row_to_batch is not None and not row_to_batch.is_contiguous():
+        row_to_batch = row_to_batch.contiguous()
+
     if row_starts is not None and row_to_batch is None:
         raise RuntimeError(
             "PAGED topk_transform with row_starts requires cu_seqlens_q metadata."
         )
 
-    page_table_row_starts = row_starts
-    if page_table_row_starts is not None and row_to_batch is not None:
-        page_table_row_starts = (
-            page_table_row_starts - attn_metadata.cu_seqlens_k[:-1][row_to_batch]
-        )
+    # Both packed batch-global scores (row_starts = ks) and compressed per-row
+    # scores (row_starts = 0, e.g. Blackwell MX logits) select request-local
+    # positions [0, length) relative to row_starts[i], so each request's page
+    # table always starts at slot/page 0 (matching `_topk_transform_v2_packed`).
+    # FlashInfer also requires an explicit page_table_row_starts when page_size > 1
+    # and row_starts is provided.
+    page_table_row_starts = (
+        torch.zeros_like(row_starts) if row_starts is not None else None
+    )
 
     return row_to_batch, page_table_row_starts
 

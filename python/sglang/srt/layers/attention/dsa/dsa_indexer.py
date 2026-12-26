@@ -2407,6 +2407,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if (
             self.sampled_prefill_topk is not None
             and isinstance(metadata, DSAIndexerMetadata)
+            and metadata.topk_backend.is_sgl_kernel()
             and not metadata.force_unfused_topk
         ):
             row_lo, row_hi = 0, q_offset
