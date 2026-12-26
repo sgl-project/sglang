@@ -520,9 +520,8 @@ def test_pruned_chunked_lm_head_numeric_and_single_binding(monkeypatch):
     from sglang.srt.lora.dense.plan import DensePlan, Overlap
     from sglang.srt.lora.layers import get_lora_layer
 
-    monkeypatch.setenv("SGLANG_ENABLE_LOGPROB_CHUNK", "true")
     monkeypatch.setenv("SGLANG_LOGPROB_CHUNK_SIZE", "4")
-    assert envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
+    assert envs.SGLANG_LOGPROB_CHUNK_SIZE.get() == 4
     backend = TritonV2LoRABackend(SLOTS, DEVICE)
     backend.validate_lora_targets(None, {"lm_head"})
     backend.lm_head_runner._plan_tables[POOL_RANK] = _FixedPlanTable(
