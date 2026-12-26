@@ -4945,6 +4945,50 @@ class TestPipelineResolutionCliOverride(unittest.TestCase):
         self.assertTrue(server_args.enable_torch_compile)
 
 
+class TestUnrecognizedArgsRedaction(unittest.TestCase):
+    def test_unrecognized_secret_flag_value_is_redacted(self):
+        """The unrecognized-arguments error names a credential flag but not its value."""
+        # An LLM-server credential flag is not a diffusion flag, so it lands here.
+        parser = FlexibleArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        args, unknown_args = parser.parse_known_args(
+            [
+                "--model-path",
+                "/fake",
+                "--ssl-keyfile-password",
+                "sk-test-placeholder",
+            ]
+        )
+
+        with self.assertRaises(SystemExit) as cm:
+            ServerArgs.from_cli_args(args, unknown_args)
+
+        message = str(cm.exception)
+        self.assertIn("--ssl-keyfile-password", message)
+        self.assertNotIn("sk-test-placeholder", message)
+
+    def test_unrecognized_watermark_config_is_redacted(self):
+        """The watermark key is redacted from the error, as in launch_command."""
+        watermark_config = '{"key": "wm-test-placeholder"}'
+        for argv in (
+            ["--watermark-config", watermark_config],
+            [f"--watermark-config={watermark_config}"],
+        ):
+            with self.subTest(argv=argv):
+                parser = FlexibleArgumentParser()
+                ServerArgs.add_cli_args(parser)
+                args, unknown_args = parser.parse_known_args(
+                    ["--model-path", "/fake", *argv]
+                )
+
+                with self.assertRaises(SystemExit) as cm:
+                    ServerArgs.from_cli_args(args, unknown_args)
+
+                message = str(cm.exception)
+                self.assertIn("--watermark-config", message)
+                self.assertNotIn("wm-test-placeholder", message)
+
+
 class TestDisaggTimeoutArgs(unittest.TestCase):
     def test_disagg_role_alias_cli_arg_is_accepted(self):
         parser = FlexibleArgumentParser()

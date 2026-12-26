@@ -4146,7 +4146,15 @@ class ServerArgs(DisaggServerArgsMixin):
             cls._extract_component_attention_backends(remaining)
         )
         if remaining:
-            raise SystemExit(f"error: unrecognized arguments: {' '.join(remaining)}")
+            from sglang.srt.sampling.watermarking.redaction import (
+                redact_watermark_command_line,
+            )
+            from sglang.srt.server_args import redact_secret_cli_args
+
+            raise SystemExit(
+                "error: unrecognized arguments: "
+                f"{redact_watermark_command_line(redact_secret_cli_args(remaining))}"
+            )
 
         provided_args = cls.get_provided_args(args, unknown_args, argv=argv)
         explicit_arg_names = set(provided_args)

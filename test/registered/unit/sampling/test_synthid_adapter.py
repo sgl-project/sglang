@@ -14,7 +14,11 @@ from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import load_watermark_config
-from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
+from sglang.srt.sampling.watermarking.redaction import (
+    redact_watermark_cli_args,
+    redact_watermark_command_line,
+    redact_watermark_secrets,
+)
 from sglang.srt.sampling.watermarking.synthid import adapter
 from sglang.srt.sampling.watermarking.synthid.algorithm import SynthIDConfig
 from sglang.srt.sampling.watermarking.synthid.watermark import SynthIDWatermark
@@ -410,6 +414,29 @@ class TestSynthIDEngine(CustomTestCase):
         self.assertFalse(verified.isnan().any())
         # The kept logits are the pipeline's to sanitize at the end of the stages.
         self.assertTrue(logits[1, 0].isnan())
+
+
+class TestWatermarkCommandLineRedaction(CustomTestCase):
+    def test_parsed_config_catches_spellings_the_flag_match_misses(self):
+        """An abbreviated --watermark-config is caught only by matching the parsed value."""
+        config = '{"key": "wm-test-placeholder"}'
+        argv = ["--model-path", "m", "--watermark-con", config]
+        argv += [f"--watermark-con={config}", "--seed", "1"]
+        redacted = [
+            "--model-path",
+            "m",
+            "--watermark-con",
+            "<redacted>",
+            "--watermark-con=<redacted>",
+            "--seed",
+            "1",
+        ]
+        self.assertEqual(redact_watermark_cli_args(argv, config), redacted)
+        self.assertEqual(
+            redact_watermark_command_line(argv, config), " ".join(redacted)
+        )
+        # Without the parsed value an abbreviation is not recognised.
+        self.assertIn(config, redact_watermark_cli_args(argv))
 
 
 if __name__ == "__main__":

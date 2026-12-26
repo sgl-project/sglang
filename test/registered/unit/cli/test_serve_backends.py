@@ -264,6 +264,49 @@ class TestServeDirectLaunch(CustomTestCase):
             stdout.getvalue(), "sglang serve --model-path Qwen/Qwen3-8B --tp 2\n"
         )
 
+    def test_dry_run_redacts_the_access_keys(self):
+        """The printed command must not carry the --api-key / --admin-api-key values."""
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self._run(
+                [
+                    "--model-path",
+                    "Qwen/Qwen3-8B",
+                    "--api-key",
+                    "sk-test-placeholder",
+                    "--admin-api-key=sk-test-admin-placeholder",
+                    "--dry-run",
+                ]
+            )
+        self.assertNotIn("placeholder", stdout.getvalue())
+        self.assertEqual(
+            stdout.getvalue(),
+            "sglang serve --model-path Qwen/Qwen3-8B --api-key '<redacted>' "
+            "'--admin-api-key=<redacted>'\n",
+        )
+
+    def test_dry_run_redacts_the_watermark_config(self):
+        """The printed command must not carry the --watermark-config key, as in launch_command."""
+        watermark_config = '{"key": "wm-test-placeholder"}'
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self._run(
+                [
+                    "--model-path",
+                    "Qwen/Qwen3-8B",
+                    "--watermark-config",
+                    watermark_config,
+                    f"--watermark-config={watermark_config}",
+                    "--dry-run",
+                ]
+            )
+        self.assertNotIn("placeholder", stdout.getvalue())
+        self.assertEqual(
+            stdout.getvalue(),
+            "sglang serve --model-path Qwen/Qwen3-8B --watermark-config '<redacted>' "
+            "'--watermark-config=<redacted>'\n",
+        )
+
     def test_model_without_a_command_for_this_machine_launches_directly(self):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):

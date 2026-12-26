@@ -27,6 +27,8 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 
+from sglang.srt.sampling.watermarking.redaction import redact_watermark_cli_args
+from sglang.srt.server_args import redact_secret_cli_args
 from sglang.srt.utils.auth import admin_auth_headers
 
 try:
@@ -227,7 +229,10 @@ def run_with_torchrun():
     # Build torchrun command
     cmd = ["torchrun", f"--nproc-per-node={inference_parallel_size}", __file__] + args
 
-    print(f"Running: {' '.join(cmd)}", file=sys.stderr)
+    # Printed before any parsing, so a pasted server flag such as
+    # --watermark-config is redacted too, even though this tool rejects it.
+    shown = redact_watermark_cli_args(redact_secret_cli_args(cmd))
+    print(f"Running: {' '.join(shown)}", file=sys.stderr)
 
     # Execute torchrun with the original script
     try:

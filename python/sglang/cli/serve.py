@@ -261,7 +261,14 @@ def serve(args, extra_argv):
             get_model_path(request.argv)  # Raise the existing actionable CLI error.
 
         if dry_run:
-            print(shlex.join(["sglang", "serve", *extra_argv]))
+            from sglang.srt.sampling.watermarking.redaction import (
+                redact_watermark_cli_args,
+            )
+            from sglang.srt.server_args import redact_secret_cli_args
+
+            # Redacted as launch_command is, but kept shell-quoted.
+            argv = redact_watermark_cli_args(redact_secret_cli_args(extra_argv))
+            print(shlex.join(["sglang", "serve", *argv]))
             return
 
         registered.backend.run(request)
