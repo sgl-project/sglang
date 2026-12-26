@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.arg_groups.model_overrides.deepseek_v4 import DSV4_PAGE_SIZE
 from sglang.srt.arg_groups.overrides import (
     _attention_backend_default,
     _attention_backend_fa3_fp8_fallback,
@@ -40,7 +41,13 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
 )
-from sglang.srt.configs.model_config import uses_kda_attention
+from sglang.srt.configs.model_config import (
+    _hf_arch,
+    _hf_attr,
+    is_deepseek_dsa,
+    is_deepseek_v4,
+    uses_kda_attention,
+)
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -55,6 +62,86 @@ logger = logging.getLogger(__name__)
 
 # Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
 XPU_DECODE_MAX_Q_GROUP_SIZE = 16
+# DeepseekV4AttnBackend (CUDA/HIP) hardcodes qk_nope_head_dim(448) + qk_rope_head_dim(64).
+_DSV4_HEAD_DIM = 512
+
+
+def _hf_head_dim(hf_config: Any) -> Optional[int]:
+    text_config = _hf_attr(hf_config, "text_config") or hf_config
+    head_dim = _hf_attr(text_config, "head_dim")
+    if head_dim is not None:
+        return int(head_dim)
+    qk_nope = _hf_attr(text_config, "qk_nope_head_dim")
+    qk_rope = _hf_attr(text_config, "qk_rope_head_dim")
+    if qk_nope is not None and qk_rope is not None:
+        return int(qk_nope) + int(qk_rope)
+    hidden_size = _hf_attr(text_config, "hidden_size")
+    num_attention_heads = _hf_attr(text_config, "num_attention_heads")
+    if hidden_size is not None and num_attention_heads:
+        return int(hidden_size) // int(num_attention_heads)
+    return None
+
+
+def validate_deepseek_attention_backends(
+    *,
+    prefill_backend: Optional[str] = None,
+    decode_backend: Optional[str] = None,
+    draft_backend: Optional[str] = None,
+    hf_config: Any,
+    head_dim: Optional[int] = None,
+    page_size: Optional[int],
+    device: Optional[str],
+) -> None:
+    """Validate model-architecture and geometry requirements for DeepSeek-only backends.
+
+    Mirrors the runtime checks in DeepseekSparseAttnBackend and DeepseekV4AttnBackend
+    so incompatible configurations fail with ValueError before GPU weight loading.
+    """
+    backends = (prefill_backend, decode_backend, draft_backend)
+    if "dsa" not in backends and "dsv4" not in backends:
+        return
+
+    arch_desc = _hf_arch(hf_config) or "unknown architecture"
+    if draft_backend is not None and prefill_backend is None and decode_backend is None:
+        backend_context = f"speculative_draft_attention_backend={draft_backend!r}"
+    else:
+        backend_context = f"prefill={prefill_backend!r}, decode={decode_backend!r}"
+        if draft_backend is not None:
+            backend_context += (
+                f", speculative_draft_attention_backend={draft_backend!r}"
+            )
+
+    if "dsa" in backends and not is_deepseek_dsa(hf_config):
+        raise ValueError(
+            "The 'dsa' attention backend only supports DeepSeek DSA models, "
+            f"but got {arch_desc} ({backend_context}). "
+            "Use a compatible attention backend or omit the backend flag to use the default."
+        )
+
+    if "dsv4" in backends:
+        if not is_deepseek_v4(hf_config):
+            raise ValueError(
+                "The 'dsv4' attention backend only supports DeepSeek-V4 models, "
+                f"but got {arch_desc} ({backend_context}). "
+                "Use a compatible attention backend or omit the backend flag to use the default."
+            )
+        # CUDA/HIP DeepseekV4AttnBackend hardcodes head_dim == 512 and page_size == 256;
+        # NPU routes 'dsv4' to DeepseekV4AscendAttnBackend with page_size == 128.
+        if device != "npu" and not get_platform().is_npu:
+            resolved_head_dim = (
+                _hf_head_dim(hf_config) if head_dim is None else head_dim
+            )
+            if resolved_head_dim is not None and resolved_head_dim != _DSV4_HEAD_DIM:
+                raise ValueError(
+                    f"The 'dsv4' attention backend requires head_dim == {_DSV4_HEAD_DIM} "
+                    "(qk_nope_head_dim=448 + qk_rope_head_dim=64), "
+                    f"got head_dim={resolved_head_dim}."
+                )
+            if page_size is not None and page_size != DSV4_PAGE_SIZE:
+                raise ValueError(
+                    f"The 'dsv4' attention backend requires page_size == {DSV4_PAGE_SIZE}, "
+                    f"got page_size={page_size}."
+                )
 
 
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
@@ -206,7 +293,16 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     run_post_process_pass(server_args, _cutedsl_prefill_backend_fill)
 
-    prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
+    view = resolved_view(server_args)
+    prefill_backend, decode_backend = attention_backends_of(view)
+    validate_deepseek_attention_backends(
+        prefill_backend=prefill_backend,
+        decode_backend=decode_backend,
+        hf_config=model_config.hf_config,
+        head_dim=model_config.head_dim,
+        page_size=view.page_size,
+        device=view.device,
+    )
     if "trtllm_mha" in (prefill_backend, decode_backend):
         if prefill_backend == "trtllm_mha" and not (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120

@@ -360,6 +360,65 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # stash on that instead.
             algo.handle_server_args(server_args)
 
+    validate_deepseek_draft_attention_backend(server_args)
+
+
+def validate_deepseek_draft_attention_backend(server_args: ServerArgs) -> None:
+    """Validate DeepSeek-only draft attention backends ('dsa', 'dsv4') against the draft model config."""
+    cfg = resolved_view(server_args)
+    draft_backend = cfg.speculative_draft_attention_backend
+    if draft_backend not in ("dsa", "dsv4"):
+        return
+
+    from sglang.srt.arg_groups.attention_hook import (
+        validate_deepseek_attention_backends,
+    )
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    draft_path = cfg.speculative_draft_model_path
+    if draft_path is None or draft_path == cfg.model_path:
+        has_model_config = getattr(server_args, "_model_config", None) is not None
+        if not has_model_config and (
+            cfg.model_path.lower() in ("none", "dummy")
+            or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+        ):
+            return
+        model_config = model_config_of(server_args)
+        hf_config = model_config.hf_config
+        head_dim = model_config.head_dim
+    else:
+        if (
+            draft_path.lower() in ("none", "dummy")
+            or parse_connector_type(draft_path) == ConnectorType.INSTANCE
+        ):
+            return
+        if (cfg.speculative_algorithm or "").upper() == "DSPARK":
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                load_dspark_hf_config,
+            )
+
+            hf_config = load_dspark_hf_config(
+                draft_path,
+                trust_remote_code=cfg.trust_remote_code,
+                revision=cfg.speculative_draft_model_revision,
+                model_override_args=json.loads(cfg.json_model_override_args),
+                model_config_parser=cfg.model_config_parser,
+                target_model_path=cfg.model_path,
+                target_revision=cfg.revision,
+            )
+        else:
+            hf_config = _load_draft_hf_config(cfg)
+        head_dim = None
+
+    validate_deepseek_attention_backends(
+        draft_backend=draft_backend,
+        hf_config=hf_config,
+        head_dim=head_dim,
+        page_size=cfg.page_size,
+        device=cfg.device,
+    )
+
 
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)

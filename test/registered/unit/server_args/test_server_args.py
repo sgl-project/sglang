@@ -6539,5 +6539,569 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestDeepSeekAttentionBackendValidation(CustomTestCase):
+    """DeepSeek-only attention backends (dsa, dsv4) must fail with ValueError
+    during argument resolution and validation before GPU weight loading when
+    paired with an incompatible model architecture or geometry."""
+
+    _MINI_QWEN2_CONFIG = {
+        "architectures": ["Qwen2ForCausalLM"],
+        "model_type": "qwen2",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": 1024,
+    }
+
+    _MINI_DSA_NEXTN_CONFIG = {
+        "architectures": ["DeepseekV3ForCausalLMNextN"],
+        "model_type": "deepseek_v3",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "num_hidden_layers": 1,
+        "vocab_size": 128,
+        "kv_lora_rank": 16,
+        "q_lora_rank": 16,
+        "qk_nope_head_dim": 8,
+        "qk_rope_head_dim": 8,
+        "v_head_dim": 8,
+        "index_topk": 64,
+        "index_head_dim": 8,
+        "index_n_heads": 2,
+    }
+
+    _MINI_DSV4_NEXTN_CONFIG = {
+        "architectures": ["DeepseekV4ForCausalLMNextN"],
+        "model_type": "deepseek_v4",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "num_hidden_layers": 1,
+        "vocab_size": 128,
+        "qk_nope_head_dim": 448,
+        "qk_rope_head_dim": 64,
+        "head_dim": 512,
+        "v_head_dim": 512,
+        "index_topk": 512,
+        "index_head_dim": 128,
+        "index_n_heads": 64,
+    }
+
+    @staticmethod
+    def _write_config(directory: str, config: dict) -> str:
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        return directory
+
+    @classmethod
+    def _write_mini_qwen2(cls, tmpdir: str) -> str:
+        return cls._write_config(tmpdir, cls._MINI_QWEN2_CONFIG)
+
+    @staticmethod
+    def _make_model_config(
+        *,
+        architectures: list[str],
+        head_dim: int = 128,
+        attention_arch: AttentionArch = AttentionArch.MHA,
+        **hf_fields,
+    ) -> SimpleNamespace:
+        hf_config = SimpleNamespace(architectures=architectures, **hf_fields)
+        return SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=hf_fields.get("text_config", hf_config),
+            is_encoder_decoder=False,
+            attention_arch=attention_arch,
+            head_dim=head_dim,
+        )
+
+    def test_resolve_once_rejects_deepseek_backends_for_non_deepseek_model(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = self._write_mini_qwen2(tmpdir)
+            base = dict(
+                model_path=model_dir,
+                device="cuda",
+                disable_cuda_graph=True,
+                disable_prefill_cuda_graph=True,
+                chunked_prefill_size=128,
+                page_size=16,
+            )
+            cases = (
+                ({"attention_backend": "dsa"}, "dsa.*Qwen2ForCausalLM"),
+                (
+                    {"attention_backend": "triton", "prefill_attention_backend": "dsa"},
+                    "dsa.*Qwen2ForCausalLM",
+                ),
+                (
+                    {"attention_backend": "triton", "decode_attention_backend": "dsa"},
+                    "dsa.*Qwen2ForCausalLM",
+                ),
+                ({"attention_backend": "dsv4"}, "dsv4.*Qwen2ForCausalLM"),
+                (
+                    {
+                        "attention_backend": "triton",
+                        "prefill_attention_backend": "dsv4",
+                    },
+                    "dsv4.*Qwen2ForCausalLM",
+                ),
+                (
+                    {"attention_backend": "triton", "decode_attention_backend": "dsv4"},
+                    "dsv4.*Qwen2ForCausalLM",
+                ),
+            )
+            for overrides, pattern in cases:
+                with (
+                    self.subTest(overrides=overrides),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    ServerArgs(**base, **overrides).resolve_once()
+
+            # Control: compatible backend and split overrides away from dsa succeed.
+            for overrides in (
+                {"attention_backend": "triton"},
+                {
+                    "attention_backend": "dsa",
+                    "prefill_attention_backend": "triton",
+                    "decode_attention_backend": "triton",
+                },
+            ):
+                with self.subTest(control=overrides):
+                    args = ServerArgs(**base, **overrides)
+                    args.resolve_once()
+                    args.check_server_args()
+
+    def test_check_server_args_rejects_deepseek_backends_without_resolve(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = self._write_mini_qwen2(tmpdir)
+            base = dict(
+                model_path=model_dir,
+                served_model_name="qwen2-mini",
+                device="cuda",
+                chunked_prefill_size=128,
+                page_size=16,
+            )
+            cases = (
+                ({"attention_backend": "dsa"}, "dsa.*Qwen2ForCausalLM"),
+                ({"prefill_attention_backend": "dsa"}, "dsa.*Qwen2ForCausalLM"),
+                ({"decode_attention_backend": "dsa"}, "dsa.*Qwen2ForCausalLM"),
+                ({"attention_backend": "dsv4"}, "dsv4.*Qwen2ForCausalLM"),
+                ({"prefill_attention_backend": "dsv4"}, "dsv4.*Qwen2ForCausalLM"),
+                ({"decode_attention_backend": "dsv4"}, "dsv4.*Qwen2ForCausalLM"),
+            )
+            for overrides, pattern in cases:
+                with (
+                    self.subTest(overrides=overrides),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    ServerArgs(**base, **overrides).check_server_args()
+
+    @override_platform(is_npu=False, is_xpu=False, is_mlu=False, is_sail=False)
+    def test_dsa_backend_accepts_dsa_models_and_rejects_non_dsa_deepseek(self):
+        dsa_model = self._make_model_config(
+            architectures=["DeepseekV32ForCausalLM"],
+            attention_arch=AttentionArch.MLA,
+            head_dim=256,
+            index_topk=2048,
+        )
+        pixtral_dsa_model = self._make_model_config(
+            architectures=["PixtralForConditionalGeneration"],
+            attention_arch=AttentionArch.MLA,
+            head_dim=256,
+            text_config=SimpleNamespace(
+                architectures=["MistralLarge4ForCausalLM"],
+                index_topk=2048,
+            ),
+        )
+        for model_cfg, overrides in (
+            (dsa_model, {"attention_backend": "dsa"}),
+            (
+                dsa_model,
+                {"attention_backend": "triton", "prefill_attention_backend": "dsa"},
+            ),
+            (
+                dsa_model,
+                {"attention_backend": "triton", "decode_attention_backend": "dsa"},
+            ),
+            (pixtral_dsa_model, {"attention_backend": "dsa"}),
+        ):
+            with self.subTest(
+                arch=model_cfg.hf_config.architectures[0], overrides=overrides
+            ):
+                args = ServerArgs(model_path="dummy", device="cuda", **overrides)
+                args._model_config = model_cfg
+                handle_attention_backend_compatibility(args)
+
+        # Plain DeepSeek-V3 (MLA without index_topk) and DeepSeek-V4 are not DSA.
+        for model_cfg, overrides, pattern in (
+            (
+                self._make_model_config(
+                    architectures=["DeepseekV3ForCausalLM"],
+                    attention_arch=AttentionArch.MLA,
+                    head_dim=256,
+                ),
+                {"attention_backend": "dsa"},
+                "dsa.*DeepseekV3ForCausalLM",
+            ),
+            (
+                self._make_model_config(
+                    architectures=["DeepseekV4ForCausalLM"],
+                    head_dim=512,
+                ),
+                {"attention_backend": "dsa"},
+                "dsa.*DeepseekV4ForCausalLM",
+            ),
+            (
+                dsa_model,
+                {"attention_backend": "dsa", "decode_attention_backend": "dsv4"},
+                "dsv4.*DeepseekV32ForCausalLM",
+            ),
+        ):
+            with (
+                self.subTest(
+                    arch=model_cfg.hf_config.architectures[0], overrides=overrides
+                ),
+                self.assertRaisesRegex(ValueError, pattern),
+            ):
+                args = ServerArgs(model_path="dummy", device="cuda", **overrides)
+                args._model_config = model_cfg
+                handle_attention_backend_compatibility(args)
+
+    def test_dsv4_backend_validates_architecture_head_dim_and_page_size(self):
+        with override_platform(is_npu=False, is_xpu=False, is_mlu=False, is_sail=False):
+            valid_dsv4 = self._make_model_config(
+                architectures=["DeepseekV4ForCausalLM"],
+                head_dim=512,
+            )
+            for overrides in (
+                {"attention_backend": "dsv4", "page_size": 256},
+                {
+                    "attention_backend": "triton",
+                    "decode_attention_backend": "dsv4",
+                    "page_size": 256,
+                },
+            ):
+                with self.subTest(valid=overrides):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        served_model_name="dsv4",
+                        device="cuda",
+                        chunked_prefill_size=-1,
+                        **overrides,
+                    )
+                    args._model_config = valid_dsv4
+                    handle_attention_backend_compatibility(args)
+                    args.check_server_args()
+
+            bad_head_dim = self._make_model_config(
+                architectures=["DeepseekV4ForCausalLM"],
+                head_dim=128,
+            )
+            args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                attention_backend="dsv4",
+                page_size=256,
+            )
+            args._model_config = bad_head_dim
+            with self.assertRaisesRegex(ValueError, "head_dim == 512"):
+                handle_attention_backend_compatibility(args)
+
+            args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                attention_backend="triton",
+                decode_attention_backend="dsv4",
+                page_size=16,
+            )
+            args._model_config = valid_dsv4
+            with self.assertRaisesRegex(ValueError, "page_size == 256"):
+                handle_attention_backend_compatibility(args)
+
+        # NPU routes dsv4 to DeepseekV4AscendAttnBackend with page_size=128.
+        with override_platform(is_npu=True, is_xpu=False, is_mlu=False, is_sail=False):
+            npu_args = ServerArgs(
+                model_path="dummy",
+                device="npu",
+                attention_backend="dsv4",
+                page_size=128,
+            )
+            npu_args._model_config = self._make_model_config(
+                architectures=["DeepseekV4ForCausalLM"],
+                head_dim=512,
+            )
+            handle_attention_backend_compatibility(npu_args)
+
+    def test_speculative_draft_attention_backend_rejects_incompatible_draft_models(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target_dir = self._write_mini_qwen2(os.path.join(tmpdir, "target"))
+            draft_dir = self._write_mini_qwen2(os.path.join(tmpdir, "draft"))
+
+            # Full resolve_once() with separate incompatible draft and with bundled draft.
+            base_resolve = dict(
+                model_path=target_dir,
+                device="cuda",
+                attention_backend="triton",
+                disable_cuda_graph=True,
+                disable_prefill_cuda_graph=True,
+                chunked_prefill_size=128,
+                page_size=16,
+            )
+            for overrides, pattern in (
+                (
+                    {
+                        "speculative_algorithm": "EAGLE",
+                        "speculative_draft_model_path": draft_dir,
+                        "speculative_num_steps": 2,
+                        "speculative_eagle_topk": 1,
+                        "speculative_num_draft_tokens": 3,
+                        "speculative_draft_attention_backend": "dsa",
+                    },
+                    "dsa.*Qwen2ForCausalLM.*speculative_draft_attention_backend",
+                ),
+                (
+                    {
+                        "speculative_algorithm": "EAGLE",
+                        "speculative_draft_model_path": draft_dir,
+                        "speculative_num_steps": 2,
+                        "speculative_eagle_topk": 1,
+                        "speculative_num_draft_tokens": 3,
+                        "speculative_draft_attention_backend": "dsv4",
+                    },
+                    "dsv4.*Qwen2ForCausalLM.*speculative_draft_attention_backend",
+                ),
+                (
+                    {"speculative_draft_attention_backend": "dsa"},
+                    "dsa.*Qwen2ForCausalLM.*speculative_draft_attention_backend",
+                ),
+                (
+                    {"speculative_draft_attention_backend": "dsv4"},
+                    "dsv4.*Qwen2ForCausalLM.*speculative_draft_attention_backend",
+                ),
+            ):
+                with (
+                    self.subTest(resolve_overrides=overrides),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    ServerArgs(**base_resolve, **overrides).resolve_once()
+
+            # Direct check_server_args() without resolve_once().
+            base_check = dict(
+                model_path=target_dir,
+                served_model_name="qwen2-mini",
+                device="cuda",
+                attention_backend="triton",
+                chunked_prefill_size=128,
+                page_size=16,
+            )
+            for overrides, pattern in (
+                (
+                    {
+                        "speculative_draft_model_path": draft_dir,
+                        "speculative_draft_attention_backend": "dsa",
+                    },
+                    "dsa.*Qwen2ForCausalLM",
+                ),
+                (
+                    {
+                        "speculative_draft_model_path": draft_dir,
+                        "speculative_draft_attention_backend": "dsv4",
+                    },
+                    "dsv4.*Qwen2ForCausalLM",
+                ),
+                (
+                    {"speculative_draft_attention_backend": "dsa"},
+                    "dsa.*Qwen2ForCausalLM",
+                ),
+                (
+                    {"speculative_draft_attention_backend": "dsv4"},
+                    "dsv4.*Qwen2ForCausalLM",
+                ),
+            ):
+                with (
+                    self.subTest(check_overrides=overrides),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    ServerArgs(**base_check, **overrides).check_server_args()
+
+            # Compatible DSA target with an incompatible separate non-DSA draft must
+            # validate against the draft config, not the target config.
+            args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                attention_backend="dsa",
+                speculative_algorithm="EAGLE",
+                speculative_draft_model_path=draft_dir,
+                speculative_num_steps=2,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=3,
+                speculative_draft_attention_backend="dsa",
+            )
+            args._model_config = self._make_model_config(
+                architectures=["DeepseekV32ForCausalLM"],
+                attention_arch=AttentionArch.MLA,
+                head_dim=256,
+                index_topk=2048,
+            )
+            with (
+                override_platform(
+                    is_npu=False, is_xpu=False, is_mlu=False, is_sail=False
+                ),
+                self.assertRaisesRegex(ValueError, "dsa.*Qwen2ForCausalLM"),
+            ):
+                handle_speculative_decoding(args)
+
+    def test_speculative_draft_attention_backend_accepts_compatible_and_validates_dsv4_geometry(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dsa_draft_dir = self._write_config(
+                os.path.join(tmpdir, "dsa_draft"), self._MINI_DSA_NEXTN_CONFIG
+            )
+            dsv4_draft_dir = self._write_config(
+                os.path.join(tmpdir, "dsv4_draft"), self._MINI_DSV4_NEXTN_CONFIG
+            )
+            dsv4_bad_head_dim_dir = self._write_config(
+                os.path.join(tmpdir, "dsv4_bad_head_dim"),
+                {
+                    **self._MINI_DSV4_NEXTN_CONFIG,
+                    "qk_nope_head_dim": 64,
+                    "qk_rope_head_dim": 64,
+                    "head_dim": 128,
+                },
+            )
+            dsa_target = self._make_model_config(
+                architectures=["DeepseekV32ForCausalLM"],
+                attention_arch=AttentionArch.MLA,
+                head_dim=256,
+                index_topk=2048,
+            )
+            dsv4_target = self._make_model_config(
+                architectures=["DeepseekV4ForCausalLM"],
+                head_dim=512,
+            )
+
+            with override_platform(
+                is_npu=False, is_xpu=False, is_mlu=False, is_sail=False
+            ):
+                # Compatible DSA draft passes both speculative hook and check_server_args.
+                dsa_args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dsv32",
+                    device="cuda",
+                    attention_backend="dsa",
+                    chunked_prefill_size=-1,
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_model_path=dsa_draft_dir,
+                    speculative_num_steps=2,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=3,
+                    speculative_draft_attention_backend="dsa",
+                )
+                dsa_args._model_config = dsa_target
+                handle_speculative_decoding(dsa_args)
+                dsa_args.check_server_args()
+
+                # Compatible DSV4 draft (head_dim=512, page_size=256) passes.
+                dsv4_args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dsv4",
+                    device="cuda",
+                    attention_backend="dsv4",
+                    page_size=256,
+                    chunked_prefill_size=-1,
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_model_path=dsv4_draft_dir,
+                    speculative_num_steps=2,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=3,
+                    speculative_draft_attention_backend="dsv4",
+                )
+                dsv4_args._model_config = dsv4_target
+                handle_speculative_decoding(dsv4_args)
+                dsv4_args.check_server_args()
+
+                # Incompatible DSV4 draft head_dim raises ValueError.
+                bad_head_dim_args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dsv4",
+                    device="cuda",
+                    attention_backend="dsv4",
+                    page_size=256,
+                    chunked_prefill_size=-1,
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_model_path=dsv4_bad_head_dim_dir,
+                    speculative_num_steps=2,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=3,
+                    speculative_draft_attention_backend="dsv4",
+                )
+                bad_head_dim_args._model_config = dsv4_target
+                with self.assertRaisesRegex(ValueError, "head_dim == 512"):
+                    handle_speculative_decoding(bad_head_dim_args)
+                with self.assertRaisesRegex(ValueError, "head_dim == 512"):
+                    bad_head_dim_args.check_server_args()
+
+                # Incompatible DSV4 draft page_size on CUDA raises ValueError.
+                bad_page_args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dsv4",
+                    device="cuda",
+                    attention_backend="triton",
+                    page_size=16,
+                    chunked_prefill_size=-1,
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_model_path=dsv4_draft_dir,
+                    speculative_num_steps=2,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=3,
+                    speculative_draft_attention_backend="dsv4",
+                )
+                bad_page_args._model_config = dsv4_target
+                with self.assertRaisesRegex(ValueError, "page_size == 256"):
+                    handle_speculative_decoding(bad_page_args)
+                with self.assertRaisesRegex(ValueError, "page_size == 256"):
+                    bad_page_args.check_server_args()
+
+                # Dummy draft path without model config stays safe.
+                ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    device="cuda",
+                    chunked_prefill_size=-1,
+                    speculative_draft_model_path="dummy",
+                    speculative_draft_attention_backend="dsa",
+                ).check_server_args()
+
+            # NPU DSV4 draft uses page_size=128 cleanly.
+            with override_platform(
+                is_npu=True, is_xpu=False, is_mlu=False, is_sail=False
+            ):
+                npu_args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dsv4",
+                    device="npu",
+                    attention_backend="dsv4",
+                    page_size=128,
+                    chunked_prefill_size=-1,
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_model_path=dsv4_draft_dir,
+                    speculative_num_steps=2,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=3,
+                    speculative_draft_attention_backend="dsv4",
+                )
+                npu_args._model_config = dsv4_target
+                handle_speculative_decoding(npu_args)
+                npu_args.check_server_args()
+
+
 if __name__ == "__main__":
     unittest.main()
