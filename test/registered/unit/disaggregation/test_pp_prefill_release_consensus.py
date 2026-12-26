@@ -178,11 +178,13 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
         self.store[room] = KVPoll.Failed
 
 
-def _classify(req, message, status_code=None):
-    # A real transfer error carries a 500; a requested abort carries none.
-    req.finished_reason = (
-        "error" if status_code == HTTPStatus.INTERNAL_SERVER_ERROR else "abort"
-    )
+def _classify(req, message, status_code=None, err_type=None):
+    # A real transfer error is a 500 of type KVTransferError; a requested abort
+    # carries neither.
+    req.finished_reason = {
+        (HTTPStatus.INTERNAL_SERVER_ERROR, "KVTransferError"): "error",
+        (None, None): "abort",
+    }.get((status_code, err_type), (status_code, err_type))
 
 
 class TestPPPrefillReleaseConsensus(CustomTestCase):
@@ -443,6 +445,20 @@ class TestTransferReleaseClassification(CustomTestCase):
             )
         self.assertEqual(requested_aborts, frozenset())
         self.assertEqual(reduce.call_count, 2)
+
+    def test_abort_reports_its_error_type(self):
+        """Clients read the type from the finish reason, as `_classify` assumes."""
+        req = FakeReq(return_logprob=False)
+        req.finish_outside_step = lambda reason: setattr(req, "finished_reason", reason)
+        utils.prepare_abort(
+            req,
+            "m",
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            err_type="KVTransferError",
+        )
+        reason = req.finished_reason.to_json()
+        self.assertEqual(reason["status_code"], HTTPStatus.INTERNAL_SERVER_ERROR)
+        self.assertEqual(reason["err_type"], "KVTransferError")
 
 
 if __name__ == "__main__":
