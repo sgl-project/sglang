@@ -218,7 +218,7 @@ def _run_requests(
         for parallel in (False, True):
             vae_config.use_parallel_tiling = parallel
             vae.prepare_for_next_req()
-            request = Req(sampling_params=Kandinsky6SRSamplingParams())
+            request = Req(sampling_params=Kandinsky6SRSamplingParams(quality="exact"))
             request.extra[SR_DENOISED_KEY] = chunks
             with (
                 patch.object(vae, "decode", wraps=vae.decode) as decode,

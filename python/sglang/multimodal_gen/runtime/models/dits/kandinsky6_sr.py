@@ -10,7 +10,14 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from einops import rearrange
 
+from sglang.kernels.ops.diffusion import (
+    KANDINSKY6_SR_FUSED_OPS,
+    k6sr_gated_residual_ln_modulate_to_dtype,
+    k6sr_ln_modulate_to_dtype,
+    k6sr_qk_rmsnorm_matrix_rope,
+)
 from sglang.multimodal_gen.configs.models.dits.kandinsky6_sr import (
     WIDE_INPUT_INSTRUCT_TYPES,
     Kandinsky6SRArchConfig,
@@ -207,6 +214,7 @@ class Kandinsky6SRTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         # missing checkpoint tensors must fail, not be zero-filled
         for param in self.parameters():
             param.missing_param_init = "error"
+        KANDINSKY6_SR_FUSED_OPS.mark(self)
         self.__post_init__()
 
     def preprocess_loaded_state_dict(
@@ -267,6 +275,16 @@ class Kandinsky6SRTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         visual_embed, shard = shard_seq(visual_embed)
         visual_rope = shard_like(visual_rope, shard, pad_mode="repeat_last")
         attn_meta = tail_attn_meta(shard, visual_embed.shape[0], visual_embed.device)
+        if self._can_use_fused_forward(visual_embed, visual_rope, compute_dtype, shard):
+            return self._forward_fused_blocks(
+                visual_embed,
+                time_embed,
+                visual_rope,
+                visual_shape,
+                compute_dtype,
+                attn_meta,
+                shard,
+            )
         for block in self.visual_transformer_blocks:
             visual_embed = block(
                 visual_embed,
@@ -281,6 +299,140 @@ class Kandinsky6SRTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             time_embed,
             compute_dtype=self.out_layer.out_layer.weight.dtype,
         )
+
+    def _can_use_fused_forward(
+        self,
+        visual_embed: torch.Tensor,
+        visual_rope: torch.Tensor,
+        compute_dtype: torch.dtype,
+        shard,
+    ) -> bool:
+        return (
+            KANDINSKY6_SR_FUSED_OPS.is_enabled(self)
+            and visual_embed.is_cuda
+            and torch.version.hip is None
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and compute_dtype in (torch.bfloat16, torch.float16)
+            and visual_rope.dtype == torch.float32
+            and len(self.visual_transformer_blocks) > 0
+            and shard.orig_len == visual_embed.shape[1]
+        )
+
+    def _forward_fused_blocks(
+        self,
+        visual_embed: torch.Tensor,
+        time_embed: torch.Tensor,
+        visual_rope: torch.Tensor,
+        visual_shape: torch.Size,
+        compute_dtype: torch.dtype,
+        attn_meta: dict | None,
+        shard,
+    ) -> torch.Tensor:
+        blocks = self.visual_transformer_blocks
+        first_mod = blocks[0].visual_modulation(time_embed).unsqueeze(dim=1)
+        attn_params, ff_params = torch.chunk(first_mod, 2, dim=-1)
+        shift_a, scale_a, gate_a = torch.chunk(attn_params, 3, dim=-1)
+        shift_f, scale_f, gate_f = torch.chunk(ff_params, 3, dim=-1)
+
+        normed, residual_fp32 = k6sr_ln_modulate_to_dtype(
+            visual_embed,
+            shift_a,
+            scale_a,
+            out_dtype=compute_dtype,
+            eps=blocks[0].self_attention_norm.eps,
+            return_fp32_copy=True,
+        )
+        assert residual_fp32 is not None
+        num_blocks = len(blocks)
+        for idx, block in enumerate(blocks):
+            attn = block.self_attention
+            q, _ = attn.to_query(normed)
+            k, _ = attn.to_key(normed)
+            v, _ = attn.to_value(normed)
+            shape = q.shape[:-1]
+            q = q.reshape(*shape, attn.local_num_heads, -1)
+            k = k.reshape(*shape, attn.local_num_heads, -1)
+            v = v.reshape(*shape, attn.local_num_heads, -1)
+            if (
+                attn.query_norm.weight is not None
+                and attn.key_norm.weight is not None
+                and q.shape[-1] % 2 == 0
+            ):
+                q_eps = (
+                    attn.query_norm.eps
+                    if attn.query_norm.eps is not None
+                    else torch.finfo(torch.float32).eps
+                )
+                q, k = k6sr_qk_rmsnorm_matrix_rope(
+                    q,
+                    k,
+                    attn.query_norm.weight,
+                    attn.key_norm.weight,
+                    visual_rope,
+                    eps=q_eps,
+                )
+            else:
+                q = attn.query_norm(q.float()).to(compute_dtype)
+                k = attn.key_norm(k.float()).to(compute_dtype)
+            attn_out = attn.attention(q, k, v, attn_mask_meta=attn_meta)
+            attn_out = attn_out.flatten(-2, -1)
+            attn_out, _ = attn.out_layer(attn_out)
+
+            ff_in = k6sr_gated_residual_ln_modulate_to_dtype(
+                residual_fp32,
+                attn_out,
+                gate_a,
+                shift_f,
+                scale_f,
+                out_dtype=compute_dtype,
+                eps=block.feed_forward_norm.eps,
+            )
+            ff_out = block.feed_forward(ff_in)
+
+            if idx + 1 < num_blocks:
+                next_block = blocks[idx + 1]
+                next_mod = next_block.visual_modulation(time_embed).unsqueeze(dim=1)
+                next_attn_params, next_ff_params = torch.chunk(next_mod, 2, dim=-1)
+                shift_a, scale_a, gate_a = torch.chunk(next_attn_params, 3, dim=-1)
+                normed = k6sr_gated_residual_ln_modulate_to_dtype(
+                    residual_fp32,
+                    ff_out,
+                    gate_f,
+                    shift_a,
+                    scale_a,
+                    out_dtype=compute_dtype,
+                    eps=next_block.self_attention_norm.eps,
+                )
+                shift_f, scale_f, gate_f = torch.chunk(next_ff_params, 3, dim=-1)
+            else:
+                out_dtype = self.out_layer.out_layer.weight.dtype
+                out_shift, out_scale = torch.chunk(
+                    self.out_layer.modulation(time_embed).unsqueeze(dim=1),
+                    2,
+                    dim=-1,
+                )
+                final_in = k6sr_gated_residual_ln_modulate_to_dtype(
+                    residual_fp32,
+                    ff_out,
+                    gate_f,
+                    out_shift,
+                    out_scale,
+                    out_dtype=out_dtype,
+                    eps=self.out_layer.norm.eps,
+                )
+                out_proj, _ = self.out_layer.out_layer(
+                    final_in.reshape(*visual_shape, -1)
+                )
+                pt, ph, pw = self.out_layer.patch_size
+                return rearrange(
+                    out_proj,
+                    "b t h w (c pt ph pw) -> b (t pt) (h ph) (w pw) c",
+                    pt=pt,
+                    ph=ph,
+                    pw=pw,
+                )
+        raise RuntimeError("unreachable")
 
     def post_load_weights(self) -> None:
         """Rebuild RoPE / time-embedding tables that a meta-device init left on meta."""
