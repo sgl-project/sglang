@@ -1005,21 +1005,6 @@ class AscendAttnBackend(AttentionBackend):
                 ]
                 // self.page_size
             )
-        if (
-            metadata.attention_path is _AttentionPath.FIA
-            and _is_ngram_verify(forward_batch.spec_info)
-            and forward_batch.forward_mode.is_target_verify()
-        ):
-            from sgl_kernel_npu.operators.attention import (
-                build_ngram_attention_mask,
-            )
-
-            self.forward_metadata.ngram_attn_mask = build_ngram_attention_mask(
-                forward_batch.spec_info.custom_mask,
-                forward_batch.seq_lens,
-                int(forward_batch.spec_info.draft_token_num),
-                self.forward_metadata.block_tables.shape[1] * self.page_size,
-            )
         if metadata.uses_paged_flash_attn:
             # Match the query extent before DP padding and skip FIA's host metadata.
             seq_lens = forward_batch.seq_lens[: forward_batch._original_batch_size]
@@ -1039,6 +1024,21 @@ class AscendAttnBackend(AttentionBackend):
                 extend_seq_lens=forward_batch.extend_seq_lens,
             )
             return
+        if (
+            metadata.attention_path is _AttentionPath.FIA
+            and _is_ngram_verify(forward_batch.spec_info)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sgl_kernel_npu.operators.attention import (
+                build_ngram_attention_mask,
+            )
+
+            self.forward_metadata.ngram_attn_mask = build_ngram_attention_mask(
+                forward_batch.spec_info.custom_mask,
+                forward_batch.seq_lens,
+                int(forward_batch.spec_info.draft_token_num),
+                self.forward_metadata.block_tables.shape[1] * self.page_size,
+            )
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
             extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
