@@ -1,6 +1,7 @@
 from typing import Optional, Tuple, Union
 
 import torch
+import torch_npu
 from sgl_kernel_npu.operators.attention.gdn import (
     chunk_gated_delta_rule,
     fused_gdn_gating,
@@ -25,6 +26,9 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
+    # Prefill kernels consume device offsets and never read logical_num_tokens.
+    needs_logical_num_tokens = False
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.conv_states_shape = torch.Size(
@@ -41,14 +45,30 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             backends.decode, backends.prefill, backends.verify
         )
 
-    def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
-        if self.forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
-            self.forward_metadata.conv_states_mask_indices = (
-                forward_batch.mamba_track_indices[mamba_track_mask_indices]
-            )
+    def _prepare_mamba_track_metadata(
+        self, forward_batch: ForwardBatch, *, use_host_metadata: bool = False
+    ):
+        metadata = self.forward_metadata
+        if not metadata.has_mamba_track_mask:
+            return
+
+        # Prefill metadata already selects these rows for the convolution inputs.
+        track_rows = metadata.mamba_track_mask_indices if use_host_metadata else None
+        if track_rows is None:
+            mask = forward_batch.mamba_prefill_track_mask_cpu
+            device_mask = forward_batch.mamba_track_mask
+            if (
+                use_host_metadata
+                and mask is not None
+                and len(mask) == device_mask.numel()
+                and forward_batch.tbo_parent_token_range is None
+            ):
+                rows = [position for position, track in enumerate(mask) if track]
+                track_rows = self._track_indices_to_device(rows)
+            else:
+                track_rows = device_mask.nonzero(as_tuple=True)[0]
+        track_slots = forward_batch.mamba_track_indices
+        metadata.conv_states_mask_indices = track_slots.index_select(0, track_rows)
 
     def prepare_gdn_inputs(
         self,
@@ -104,7 +124,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.forward_mode,
             forward_batch.spec_info,
         )
-        self._prepare_mamba_track_metadata(forward_batch)
+        self._prepare_mamba_track_metadata(forward_batch, use_host_metadata=True)
         self.graph_mode = False
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
@@ -320,7 +340,19 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
-                ssm_states[cache_indices] = last_recurrent_state
+                if (
+                    forward_batch.forward_mode == ForwardMode.EXTEND
+                    and not self.graph_mode
+                    and cache_indices.numel() > 0
+                    and ssm_states.is_contiguous()
+                    and last_recurrent_state.shape
+                    == (cache_indices.numel(), *ssm_states.shape[1:])
+                ):
+                    torch_npu.npu_scatter_nd_update_(
+                        ssm_states, cache_indices.unsqueeze(1), last_recurrent_state
+                    )
+                else:
+                    ssm_states[cache_indices] = last_recurrent_state
             if h is not None:
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata

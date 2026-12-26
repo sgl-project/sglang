@@ -26,6 +26,7 @@ def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
     obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
+    obj.use_unquantized_flash_attn = False
     obj.use_flash_mla = obj.use_mla = True
     obj.use_paged_mtp = False
     obj.use_dsa = False
@@ -199,12 +200,11 @@ def test_graph_metadata_preserves_prefix_and_stable_addresses(backend):
 def test_target_verify_dispatches_to_flash_mla_and_zeroes_padding(backend):
     mode = ForwardMode.TARGET_VERIFY
     batch = make_batch(mode, [125, 0])
-    metadata = mod.ForwardMetadata(
-        seq_lens=torch.empty_like(batch.seq_lens),
-        block_tables=torch.zeros(2, 4, dtype=torch.int32),
-    )
-    backend._prepare_flash_mla_metadata(metadata, batch.seq_lens)
-    backend.forward_metadata = metadata
+    with patch.object(
+        mod, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
+    ):
+        backend.init_forward_metadata(batch)
+    metadata = backend.forward_metadata
     width = 8
     tokens = 2 * width + 2  # DP padding.
     q = torch.zeros(tokens, 2, 512, dtype=torch.bfloat16)

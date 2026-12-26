@@ -82,6 +82,8 @@ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
 class MambaAttnBackendBase(AttentionBackend):
+    needs_logical_num_tokens = True
+
     supports_mis: bool = False
     supports_retained_recurrent_state: bool = False
 
@@ -472,7 +474,7 @@ class MambaAttnBackendBase(AttentionBackend):
                     and forward_batch.tbo_parent_token_range is None
                 ):
                     logical_num_tokens = sum(forward_batch.extend_seq_lens_cpu)
-                else:
+                elif self.needs_logical_num_tokens:
                     logical_num_tokens = int(query_start_loc[-1])
                 if has_mamba_track_mask:
                     track_conv_indices = self._init_track_conv_indices(
