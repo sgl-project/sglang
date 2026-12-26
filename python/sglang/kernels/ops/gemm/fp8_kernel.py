@@ -598,6 +598,50 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
+@functools.lru_cache(maxsize=None)
+def _get_sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _select_sm89_triton_config(
+    M: int,
+    N: int,
+    K: int,
+    block_k: int,
+    sm_count: int,
+) -> Dict[str, Any]:
+    bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+    bn = 64 if M <= 32 and N <= 8192 else 128
+    base_blocks = triton.cdiv(M, bm) * triton.cdiv(N, bn)
+    k_tiles = K // block_k
+    split_k = 1
+    # Split-K incurs a second reduce kernel launch and 8 * split_k * M * N bytes
+    # of fp32 partial traffic; gate on large K (>= 8192) and bounded partial
+    # traffic (<= 25% of weight bytes) so small-K shapes don't regress.
+    if K >= 8192 and K % block_k == 0 and base_blocks < sm_count:
+        for cand in (8, 4, 2):
+            if (
+                k_tiles >= cand * 2
+                and base_blocks * cand <= sm_count * 2
+                and 32 * cand * M <= K
+            ):
+                split_k = cand
+                break
+    config: Dict[str, Any] = {
+        "BLOCK_SIZE_M": bm,
+        "BLOCK_SIZE_N": bn,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 3,
+    }
+    if M <= 16:
+        config["SWAP_AB"] = True
+    if split_k > 1:
+        config["SPLIT_K"] = split_k
+    return config
+
+
 def w8a8_block_fp8_matmul_triton(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -649,20 +693,46 @@ def w8a8_block_fp8_matmul_triton(
                 if key not in ("SPLIT_K", "SWAP_AB")
             }
     else:
-        # Default config
-        # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
-        config = {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": block_size[0],
-            "BLOCK_SIZE_K": block_size[1],
-            "GROUP_SIZE_M": 32,
-            "num_warps": 4,
-            "num_stages": 3,
-        }
+        platform = get_platform()
+        is_sm89 = platform.is_cuda and platform.device_capability == (8, 9)
+        context = get_context()
+        is_deterministic = context.is_config_namespace_published("exec") and (
+            get_exec().deterministic.enable_deterministic_inference
+        )
+        if (
+            is_sm89
+            and not is_deterministic
+            and block_n == 128
+            and block_k == 128
+            and M <= 64
+        ):
+            dev_idx = (
+                A.device.index
+                if A.device.index is not None
+                else torch.cuda.current_device()
+            )
+            config = _select_sm89_triton_config(
+                M, N, K, block_k, _get_sm_count(dev_idx)
+            )
+        else:
+            # Default config
+            # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
+            config = {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": block_size[0],
+                "BLOCK_SIZE_K": block_size[1],
+                "GROUP_SIZE_M": 32,
+                "num_warps": 4,
+                "num_stages": 3,
+            }
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
-    hopper_tuned = get_platform().is_sm90 and (
+    platform = get_platform()
+    is_sm89_or_sm90 = platform.is_sm90 or (
+        platform.is_cuda and platform.device_capability == (8, 9)
+    )
+    hopper_tuned = is_sm89_or_sm90 and (
         config.get("SWAP_AB", False) or config.get("SPLIT_K", 1) > 1
     )
     if hopper_tuned:
