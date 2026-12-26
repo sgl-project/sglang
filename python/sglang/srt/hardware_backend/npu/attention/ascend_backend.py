@@ -1048,8 +1048,7 @@ class AscendAttnBackend(AttentionBackend):
             )
             return
         if (
-            metadata.attention_path is _AttentionPath.FIA
-            and _is_ngram_verify(forward_batch.spec_info)
+            _is_ngram_verify(forward_batch.spec_info)
             and forward_batch.forward_mode.is_target_verify()
         ):
             from sgl_kernel_npu.operators.attention import (
