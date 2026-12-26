@@ -194,6 +194,14 @@ class ReqKvInfo:
     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Window rows the request still owns below a window's cursor: the window
+    # behind each interior resume point of an unpublished span
+    # (SGLANG_SWA_RETAIN_WINDOWS_ONLY). Per sub-pool, ascending disjoint
+    # half-open [start, end) row positions; they go to the tree with the point
+    # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
+    retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
+        default_factory=dict
+    )
 
     # Host-side KV backup the request holds across a retraction (unified cache).
     retraction_backup: Optional[RetractionBackup] = None
@@ -265,9 +273,38 @@ class ReqKvInfo:
         for sub_pool, cursor in self.window_evicted_seqlens.items():
             self.window_evicted_seqlens[sub_pool] = min(cursor, length)
 
+    def retained_window_ranges(self, sub_pool: str) -> list[tuple[int, int]]:
+        return list(self.retained_windows.get(sub_pool, ()))
+
+    def add_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        """Hold [start, end); a range abutting a held one joins it."""
+        ranges = self.retained_windows.setdefault(sub_pool, [])
+        assert all(e <= start or end <= s for s, e in ranges), (
+            f"retained window [{start}, {end}) overlaps {ranges}"
+        )
+        for i, (s, e) in enumerate(ranges):
+            if e == start:
+                start = s
+                ranges.pop(i)
+                break
+        for i, (s, e) in enumerate(ranges):
+            if s == end:
+                end = e
+                ranges.pop(i)
+                break
+        ranges.append((start, end))
+        ranges.sort()
+
+    def drop_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        self.retained_windows[sub_pool].remove((start, end))
+
     def mark_kv_released(self) -> None:
+        assert not any(self.retained_windows.values()), (
+            f"releasing a row that still owns retained windows {self.retained_windows}"
+        )
         self.kv_allocated_len = 0
         self.window_evicted_seqlens.clear()
+        self.retained_windows.clear()
 
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""
@@ -319,6 +356,9 @@ class ReqKvInfo:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)
         self.kv_committed_len = min(self.kv_committed_len, end)
+        assert all(e <= end for r in self.retained_windows.values() for _, e in r), (
+            f"truncating to {end} below retained windows {self.retained_windows}"
+        )
         self.clamp_evicted_seqlens(end)
 
     def protect_prefix(self, length: int) -> None:

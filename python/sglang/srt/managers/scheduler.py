@@ -422,6 +422,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -631,6 +632,8 @@ class Scheduler(
     _copy_done_events: Optional[tuple] = None
     _copy_done_idx: int = 0
     _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
+    # Class-level default so stub schedulers built via __new__ keep the merge order.
+    sort_running_longest_kv_first: bool = False
 
     def __init__(
         self,
@@ -1495,7 +1498,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker.draft_model_runners()
+                    self.draft_worker.draft_kv_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -1706,6 +1709,13 @@ class Scheduler(
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
         attn_backend = self.tp_worker.model_runner.attn_backend
+        # Two-batch overlap splits the batch by row index; HiSparse is untested.
+        self.sort_running_longest_kv_first = (
+            attn_backend is not None
+            and attn_backend.resolve(ForwardMode.DECODE).prefers_longest_kv_first
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not self.enable_hisparse
+        )
         self.session_controller = SessionController(
             self.tree_cache,
             # Publishing a streaming turn needs the recurrent state saved at an
@@ -5389,6 +5399,8 @@ class Scheduler(
                 else:
                     # Merge running_batch with prefill batch
                     running_batch.merge_batch(last_batch)
+                    if self.sort_running_longest_kv_first:
+                        running_batch.sort_longest_kv_first()
 
         # Every step, not only after a merge: overlap merges a prefill's requests
         # before its result finishes them, and update_running_batch may never run.
