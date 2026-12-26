@@ -121,6 +121,42 @@ class MlxTpModelWorker(TpModelWorker):
         # rid -> req.retraction_count when its MLX state was created.
         self._req_retraction_count: dict[str, int] = {}
         self._mlx_pool_initialized = False
+        self._bind_mlx_weight_updater()
+
+    def _bind_mlx_weight_updater(self) -> None:
+        from sglang.srt.hardware_backend.mlx.weight_updater import MlxWeightUpdater
+
+        updater = getattr(self._model_runner, "weight_updater", None)
+        if isinstance(updater, MlxWeightUpdater):
+            updater.bind_runner(self._mlx_runner)
+
+    def weight_update_runners(self):
+        self._bind_mlx_weight_updater()
+        return [("target", self._model_runner)]
+
+    def clear_cache_pool(self) -> None:
+        """Clear all native MLX KV, request, and pool caches on flush."""
+        self._mlx_active_rids.clear()
+        self._req_retraction_count.clear()
+        if getattr(self, "_mlx_runner", None) is not None:
+            self._mlx_runner.clear()
+
+    def get_weights_by_name(self, recv_req):
+        """Return a flattened parameter slice from the native MLX model."""
+        if getattr(self, "_mlx_runner", None) is None:
+            return None
+        from sglang.srt.hardware_backend.mlx.kv_cache import (
+            collect_unwrapped_parameters,
+        )
+
+        param = collect_unwrapped_parameters(self._mlx_runner.model).get(recv_req.name)
+        if param is None:
+            return None
+        flat = param.reshape(-1)
+        truncate_size = getattr(recv_req, "truncate_size", None)
+        if truncate_size is not None and truncate_size > 0:
+            flat = flat[:truncate_size]
+        return flat.astype(mx.float32).tolist()
 
     def get_pad_input_ids_func(self):
         """Override since the stub ModelRunner has no real model."""
