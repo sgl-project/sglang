@@ -30,12 +30,9 @@ FORMATS = tuple(_MIN_ROWS)
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def _min_rows(q, sm, dtype, n):
+def _min_rows(q, sm):
     if sm == (12, 1):  # DGX Spark
         return 8 if q in (Q.IQ4_NL, Q.IQ4_XS) else 2
-    if sm == (9, 0) and dtype == torch.bfloat16 and n >= 1024:
-        # H100 PCIe measurements against SGLang MMVQ and MMQ.
-        return 3 if q == Q.IQ3_S else 2
     return _MIN_ROWS[q]
 
 
@@ -79,7 +76,7 @@ def can_use_gguf_mmq_few(
     # cp.async rounds each end of a stage to a 16-byte boundary.
     block, size = GGML_QUANT_SIZES[quant_type]
     return (
-        m >= _min_rows(quant_type, cuda.capability, x.dtype, n)
+        m >= _min_rows(quant_type, cuda.capability)
         and _whole_stages(quant_type, m, n, k, cuda.num_sms)
         and weight.shape[1] == k // block * size
         and weight.numel() % 16 == 0

@@ -211,7 +211,7 @@ Selection depends on the number of activation rows in the projection, which can 
 | `Q8_0`, `IQ3_S` | 5 | 2 |
 | `IQ4_XS` | 6 | 8 |
 
-For BF16 on SM90 with at least 1,024 output features, the minimum is two rows for all eight formats except `IQ3_S`, which requires three.
+The minimum row counts follow [llama.cpp's dense MMQ-Few policy](https://github.com/ggml-org/llama.cpp/blob/b79696f1f556cb30b0c184838115007d929baca8/ggml/src/ggml-cuda/mmq-few.cu#L814-L858) across all three activation dtypes and output widths.
 
 The upper limit is 24 rows. The input width must be at least 2,048 and divisible by the kernel stage width (256 or 512). Both tensors must be contiguous and the packed weight buffer must start and end on 16-byte boundaries. Other inputs and Torch compilation use the existing GGUF dispatch paths. MoE expert kernels are unchanged.
 

@@ -25,17 +25,24 @@ register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 class TestMMQFewPolicy(unittest.TestCase):
     def test_crossover(self):
+        # Dense crossovers from ggml_cuda_mmq_few_min_ncols in llama.cpp.
+        expected = {
+            Q.Q3_K: 3,
+            Q.Q5_K: 3,
+            Q.Q4_K: 4,
+            Q.Q6_K: 4,
+            Q.IQ4_NL: 4,
+            Q.Q8_0: 5,
+            Q.IQ3_S: 5,
+            Q.IQ4_XS: 6,
+        }
+        self.assertCountEqual(FORMATS, expected)
+        for sm in ((8, 0), (8, 9), (9, 0), (10, 0), (12, 0)):
+            self.assertEqual({q: _min_rows(q, sm) for q in FORMATS}, expected)
         for q in FORMATS:
             self.assertEqual(
-                _min_rows(q, (9, 0), torch.bfloat16, 1024), 3 if q == Q.IQ3_S else 2
+                _min_rows(q, (12, 1)), 8 if q in (Q.IQ4_NL, Q.IQ4_XS) else 2
             )
-            self.assertEqual(
-                _min_rows(q, (12, 1), torch.float16, 1024),
-                8 if q in (Q.IQ4_NL, Q.IQ4_XS) else 2,
-            )
-        for sm in ((8, 0), (8, 9), (9, 0), (10, 0), (12, 0)):
-            self.assertEqual(_min_rows(Q.Q4_K, sm, torch.float32, 4096), 4)
-            self.assertEqual(_min_rows(Q.Q8_0, sm, torch.bfloat16, 512), 5)
 
     def test_stage_boundaries(self):
         for q in FORMATS:
@@ -69,6 +76,15 @@ class TestGGUFMMQFew(unittest.TestCase):
     @torch.inference_mode()
     def test_layout_guards(self):
         x = torch.ones((8, 2048), dtype=torch.float16, device="cuda")
+        sm = current_arch().cuda.capability
+        for q in FORMATS:
+            rows = _min_rows(q, sm)
+            weight = torch.from_numpy(packed_weight(q, 1024, 2048, 7)).cuda()
+            for dtype in (torch.float16, torch.bfloat16, torch.float32):
+                with self.subTest(q=q.name, dtype=dtype):
+                    a = x.to(dtype)
+                    self.assertFalse(can_use_gguf_mmq_few(a[: rows - 1], weight, q))
+                    self.assertTrue(can_use_gguf_mmq_few(a[:rows], weight, q))
         w = torch.from_numpy(packed_weight(Q.Q4_K, 128, 2048, 7)).cuda()
         self.assertTrue(can_use_gguf_mmq_few(x, w, Q.Q4_K))
         misaligned = torch.empty(w.numel() + 1, device="cuda", dtype=w.dtype)[
