@@ -2919,26 +2919,34 @@ class LowRatioCompressAscendBackendMixin:
                     fm, f"dsv41_cmp_topk_length_c{compress_ratio}"
                 )[:t].reshape(-1),
             )
-        if getattr(layer, "_v41f_fused_flashmla_call", False):
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv41_model_ops
+
+        fused_state = dsv41_model_ops.active_fused_flashmla_decode_state(layer)
+        if fused_state is not None:
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_flashmla_adapter import (
                 dsv41_flashmla_mega_decode,
             )
 
+            positions = (
+                forward_batch.positions
+                if fused_state.fused_flashmla_positions is None
+                else fused_state.fused_flashmla_positions
+            )
             return dsv41_flashmla_mega_decode(
                 attention_q,
                 k_cache=pool.get_swa_buffer(layer.layer_id).view(torch.uint8),
                 indices=win_indices,
                 topk_length=win_lengths.reshape(-1),
-                positions=getattr(layer, "_v41f_positions", forward_batch.positions)[:t],
-                cos_sin_cache=layer._v41f_cos_sin,
+                positions=positions[:t],
+                cos_sin_cache=fused_state.cos_sin,
                 sinks=self._dsv41_attention_sinks(
                     attn_sink, q.device, int(self._dsv4_q_head_num)
                 ),
                 softmax_scale=layer.scaling,
                 live_rows=self._dsv41_live_rows_for(fm, forward_batch, t),
-                n_wv_group=int(getattr(layer, "_v41f_n_wv_group", 8)),
-                enable_q_norm=bool(getattr(layer, "_v41f_enable_q_norm", False)),
-                rms_norm_eps=float(getattr(layer, "_v41f_rms_norm_eps", 0.0)),
+                n_wv_group=fused_state.fused_flashmla_n_wv_group,
+                enable_q_norm=fused_state.fused_flashmla_enable_q_norm,
+                rms_norm_eps=fused_state.fused_flashmla_rms_norm_eps,
                 **extra_kwargs,
             )
         return dsv41_flashmla_decode(

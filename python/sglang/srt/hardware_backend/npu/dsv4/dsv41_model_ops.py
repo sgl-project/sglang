@@ -75,6 +75,12 @@ class Dsv41ModelState:
         "qb_w",
         "cos_sin",
         "index_q_dim",
+        "use_fused_flashmla_decode",
+        "fused_flashmla_n_wv_group",
+        "fused_flashmla_enable_q_norm",
+        "fused_flashmla_rms_norm_eps",
+        "fused_flashmla_call",
+        "fused_flashmla_positions",
     )
 
     def __init__(self) -> None:
@@ -86,6 +92,12 @@ class Dsv41ModelState:
         self.qb_w = None
         self.cos_sin = None
         self.index_q_dim = 0
+        self.use_fused_flashmla_decode = False
+        self.fused_flashmla_n_wv_group = 8
+        self.fused_flashmla_enable_q_norm = False
+        self.fused_flashmla_rms_norm_eps = 0.0
+        self.fused_flashmla_call = False
+        self.fused_flashmla_positions = None
 
 
 class _V41fQKVIndexCache:
@@ -152,12 +164,13 @@ def _setup_fused_flashmla_decode(layer, state: Dsv41ModelState) -> None:
     """Enable fused Q-norm + Q-RoPE + decode attention + O-RoPE + FP8 cast on A5."""
     from sglang.srt.environ import envs
 
-    layer.attn_mqa._v41f_fused_flashmla = False
+    layer.attn_mqa._dsv41_npu_state = state
+    state.use_fused_flashmla_decode = False
     if not layer.is_dsv41:
         return
     if not envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.get():
         return
-    if not (state.use_wv_o_proj or getattr(layer, "use_npu_arch35_mxfp8_wo_a", False)):
+    if not (state.use_wv_o_proj or layer.use_npu_arch35_mxfp8_wo_a):
         return
     if layer.attn_tp_size != 1 or layer.n_local_heads not in (64, 128):
         return
@@ -167,17 +180,14 @@ def _setup_fused_flashmla_decode(layer, state: Dsv41ModelState) -> None:
         return
     if not _has_fused_flashmla_decode_kernel():
         return
-    cos_sin = state.cos_sin
-    if cos_sin is None:
-        cos_sin = Dsv4NpuRoPE.for_freqs(
-            layer.freqs_cis, getattr(layer, "rotary_emb", None)
+    if state.cos_sin is None:
+        state.cos_sin = Dsv4NpuRoPE.for_freqs(
+            layer.freqs_cis, layer.rotary_emb
         ).ensure_half_split()
-        state.cos_sin = cos_sin
-    layer.attn_mqa._v41f_fused_flashmla = True
-    layer.attn_mqa._v41f_cos_sin = cos_sin
-    layer.attn_mqa._v41f_n_wv_group = layer.n_local_groups
-    layer.attn_mqa._v41f_enable_q_norm = bool(layer.q_head_norm)
-    layer.attn_mqa._v41f_rms_norm_eps = float(layer.eps)
+    state.use_fused_flashmla_decode = True
+    state.fused_flashmla_n_wv_group = layer.n_local_groups
+    state.fused_flashmla_enable_q_norm = bool(layer.q_head_norm)
+    state.fused_flashmla_rms_norm_eps = float(layer.eps)
     if layer.layer_id == 0:
         logger.info(
             "fused_flashmla_decode enabled: layer=%s heads=%s groups=%s q_norm=%s wv_o_fused=%s mxfp8_wo_a=%s",
@@ -186,7 +196,7 @@ def _setup_fused_flashmla_decode(layer, state: Dsv41ModelState) -> None:
             layer.n_local_groups,
             layer.q_head_norm,
             state.use_wv_o_proj,
-            getattr(layer, "use_npu_arch35_mxfp8_wo_a", False),
+            layer.use_npu_arch35_mxfp8_wo_a,
         )
 
 
@@ -197,7 +207,8 @@ def should_use_fused_flashmla_decode(
     *,
     defer_all_reduce: bool = False,
 ) -> bool:
-    if not getattr(layer.attn_mqa, "_v41f_fused_flashmla", False):
+    state = getattr(layer, "_dsv41_npu_state", None)
+    if state is None or not state.use_fused_flashmla_decode:
         return False
     if not getattr(attn_backend, "use_dsv41_flashmla", False):
         return False
@@ -211,10 +222,41 @@ def should_use_fused_flashmla_decode(
     )
     if not is_decode_or_verify:
         return False
-    state = getattr(layer, "_dsv41_npu_state", None)
-    if state is not None and state.use_wv_o_proj and not defer_all_reduce:
+    if state.use_wv_o_proj and not defer_all_reduce:
         return True
-    return bool(getattr(layer, "use_npu_arch35_mxfp8_wo_a", False))
+    return bool(layer.use_npu_arch35_mxfp8_wo_a)
+
+
+def bind_fused_flashmla_decode(
+    layer,
+    positions: torch.Tensor,
+    forward_batch,
+    attn_backend,
+    *,
+    defer_all_reduce: bool = False,
+) -> bool:
+    """Bind per-forward fused decode decision and positions on the layer state."""
+    state = getattr(layer, "_dsv41_npu_state", None)
+    if state is None:
+        return False
+    active = should_use_fused_flashmla_decode(
+        layer, forward_batch, attn_backend, defer_all_reduce=defer_all_reduce
+    )
+    state.fused_flashmla_call = active
+    state.fused_flashmla_positions = positions if active else None
+    return active
+
+
+def is_fused_flashmla_decode_active(layer) -> bool:
+    state = getattr(layer, "_dsv41_npu_state", None)
+    return state is not None and state.fused_flashmla_call
+
+
+def active_fused_flashmla_decode_state(attn_layer) -> Optional[Dsv41ModelState]:
+    state = getattr(attn_layer, "_dsv41_npu_state", None)
+    if state is not None and state.fused_flashmla_call:
+        return state
+    return None
 
 
 def _setup_wv_o_proj(layer, state: Dsv41ModelState) -> None:
@@ -462,7 +504,7 @@ def _forward_prepare_v41f_qkv_lora(
     # The kernel stops at the raw q_b GEMM output. V4.1 has no per-head
     # RMSNorm (q_head_norm False). The q RoPE stays here; the indexer accepts
     # the raw projection or the preprojected index Q folded into q_b.
-    if not getattr(layer.attn_mqa, "_v41f_fused_flashmla_call", False):
+    if not state.fused_flashmla_call:
         if layer.q_head_norm:
             q = npu_norm_ops.rms_norm(q, layer.q_rms_norm_ones, layer.eps)[0]
         cos4_q, sin4_q = layer._get_npu_rope_position_cache(
@@ -637,6 +679,30 @@ def _project_wv_o_fused(
     return y
 
 
+def _project_wo_a_mxfp8_prequant(layer, o: tuple[torch.Tensor, torch.Tensor]):
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+
+    o_fp8, o_sf = o
+    o_scale = (
+        o_sf.contiguous()
+        .view(torch.uint8)
+        .view(o_fp8.shape[0], layer.n_local_groups, -1, 2)
+        .view(torch.float8_e8m0fnu)
+    )
+    return npu_matmul_ops.transpose_quant_batchmatmul(
+        o_fp8,
+        layer.wo_a.weight,
+        dtype=torch.bfloat16,
+        bias=None,
+        group_sizes=(0, 0, 32),
+        x1_scale=o_scale,
+        x2_scale=layer.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+        perm_x1=(1, 0, 2),
+        perm_x2=(0, 1, 2),
+        perm_y=(1, 0, 2),
+    )
+
+
 def try_project_wv_o(
     layer,
     o,
@@ -648,11 +714,18 @@ def try_project_wv_o(
     defer_all_reduce,
 ):
     state = getattr(layer, "_dsv41_npu_state", None)
-    if state is None or not _can_use_v41f_wv_o_proj(
+    if state is None:
+        return None
+    if _can_use_v41f_wv_o_proj(
         state, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
     ):
-        return None
-    return _project_wv_o_fused(layer, state, o, positions, forward_batch)
+        return _project_wv_o_fused(layer, state, o, positions, forward_batch)
+    if isinstance(o, tuple) and layer.use_npu_arch35_mxfp8_wo_a:
+        # Fused FlashMLA decode already applied inverse O-RoPE and per-32 FP8
+        # quantization; feed (out_fp8, out_sf) directly into wo_a + wo_b.
+        wo_a_out = _project_wo_a_mxfp8_prequant(layer, o)
+        return layer._project_wo_b(wo_a_out, defer_all_reduce)
+    return None
 
 
 def packed_rope_table(layer):
