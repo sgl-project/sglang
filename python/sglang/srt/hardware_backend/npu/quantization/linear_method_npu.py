@@ -400,6 +400,7 @@ class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
             layer.weight.data = torch.ops.npu.npu_convert_weight_to_int4pack(
                 layer.weight.data.to(torch.int32)
             )
+        layer.weight.data = npu_format_cast(layer.weight.data)
 
     def apply(
         self,
