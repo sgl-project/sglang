@@ -67,6 +67,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    release_local_serialized_tensors,
+    release_own_rank,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
@@ -75,12 +77,15 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_xpu
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+_is_xpu = is_xpu()
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
 RPC_METHODS = ("save_remote_model", "save_sharded_model")
@@ -352,6 +357,7 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
         if self._session is None:
+            release_own_rank(recv_req.serialized_named_tensors)
             return UpdateWeightsFromTensorReqOutput(
                 success=False,
                 message="update_weights_from_tensor must run between "
@@ -360,22 +366,43 @@ class SchedulerWeightUpdaterManager:
         if error := self._weight_update_error(
             "update_weights_from_tensor", recv_req.selector
         ):
+            release_own_rank(recv_req.serialized_named_tensors)
             return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
-            named_tensors = self.tp_worker.deserialize_own_rank(
-                recv_req.serialized_named_tensors
-            )
             runners = self._select_runners(recv_req.selector)
-            if error := self._derived_copy_write_error(
-                runners, named_tensors, recv_req.load_format, recv_req.selector
-            ):
-                return UpdateWeightsFromTensorReqOutput(success=False, message=error)
-            # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
-                named_tensors = unwrap_local_serialized_tensors(
-                    named_tensors, device=self.tp_worker.model_runner.device
+            if not runners and _is_xpu:
+                # A PP stage hosting none of the selected runners loads nothing,
+                # and reading an XPU payload copies the whole bucket to its
+                # device: release it unread instead. CUDA still reads its own
+                # copy, which keeps the producer's IPC refcounts right.
+                release_own_rank(recv_req.serialized_named_tensors)
+                named_tensors = None
+            else:
+                named_tensors = self.tp_worker.deserialize_own_rank(
+                    recv_req.serialized_named_tensors
                 )
+            if runners and (
+                error := self._derived_copy_write_error(
+                    runners, named_tensors, recv_req.load_format, recv_req.selector
+                )
+            ):
+                # Turned down before this rank opened its nested per-rank handles.
+                release_local_serialized_tensors(named_tensors)
+                # This rank has read its payload, but the other TP ranks may not
+                # have yet: the producer unlinks a payload it owns once the reply
+                # arrives, so wait for them, as the load below does.
+                control_request_barrier()
+                return UpdateWeightsFromTensorReqOutput(success=False, message=error)
+            if recv_req.load_format != "flattened_bucket" and named_tensors is not None:
+                if runners:
+                    named_tensors = unwrap_local_serialized_tensors(
+                        named_tensors, device=self.tp_worker.model_runner.device
+                    )
+                else:
+                    # A PP stage hosting none of the selected runners must not open
+                    # the handles, but still counts as done with them.
+                    release_local_serialized_tensors(named_tensors)
             success, message = True, "Success"
             for _, runner in runners:
                 success, message = runner.weight_updater.update_weights_from_tensor(

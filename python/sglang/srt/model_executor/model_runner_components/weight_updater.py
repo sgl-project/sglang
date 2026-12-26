@@ -42,9 +42,11 @@ from sglang.srt.utils import (
     dynamic_import,
     get_available_gpu_memory,
     init_custom_process_group,
+    is_xpu,
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.srt.utils.xpu_tensor_shm import release_unread
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
@@ -56,6 +58,9 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+# As xpu_tensor_shm decides whether to stage.
+_is_xpu = is_xpu()
 
 
 def _unsupported_derived_weight_cache_error(
@@ -510,11 +515,9 @@ class WeightUpdater:
                     f"{name}: expected one serialized copy per engine rank "
                     f"({copies}), got {len(tensor.values)}"
                 )
-        rank = _engine_rank()
-        named_tensors = [
-            (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
-            for name, tensor in named_tensors
-        ]
+        named_tensors = _unwrap_tensors(
+            named_tensors, rank=_engine_rank(), device=infered_device
+        )
         if load_format == "direct":
             _model_load_weights_direct(self.get_model(), named_tensors)
         elif load_format in self.custom_weight_loaders:
@@ -776,16 +779,119 @@ def _unwrap_tensor(tensor, rank, device):
     return tensor.to(device)
 
 
+def _unwrap_tensors(named_tensors, rank, device):
+    try:
+        return [
+            (name, _unwrap_tensor(tensor, rank=rank, device=device))
+            for name, tensor in named_tensors
+        ]
+    except Exception:
+        # Unwrapping stopped partway, leaving this rank's later nested payloads
+        # staged with no reader; release them (those read are gone already).
+        release_local_serialized_tensors(named_tensors)
+        raise
+
+
 def unwrap_local_serialized_tensors(named_tensors, device: str):
     if not any(isinstance(t, LocalSerializedTensor) for _, t in named_tensors):
         return named_tensors
     monkey_patch_torch_reductions()
-    rank = _engine_rank()
     current_device = torch.get_device_module(device).current_device()
-    return [
-        (name, _unwrap_tensor(tensor, rank=rank, device=current_device))
-        for name, tensor in named_tensors
-    ]
+    return _unwrap_tensors(named_tensors, rank=_engine_rank(), device=current_device)
+
+
+# The release_* helpers below run on a request already being turned down or
+# skipped, so like release_unread they are best effort: a malformed request is
+# logged, never raised from. Only XPU staging leaves anything to release.
+
+
+def release_local_serialized_tensors(named_tensors) -> None:
+    """Release this rank's own nested payloads, which it will not unwrap."""
+    if not _is_xpu:
+        return
+    for value in _nested_payloads(named_tensors, rank=_engine_rank()):
+        release_unread(value)
+
+
+def release_own_rank(serialized_named_tensors) -> None:
+    """Release this rank's own payload, turned down before deserializing; see
+    utils/xpu_tensor_shm."""
+    if not _is_xpu:
+        return
+    try:
+        payload = serialized_named_tensors[_engine_rank()]
+    except (IndexError, KeyError, TypeError):
+        logger.warning("The request carries no payload for this rank to release")
+        return
+    released = release_unread(payload)
+    if isinstance(released, list):
+        release_local_serialized_tensors(released)
+
+
+def release_undispatched(serialized_named_tensors) -> None:
+    """Release every rank's payload of a request turned down before dispatch,
+    which no rank will read; see utils/xpu_tensor_shm."""
+    if not _is_xpu:
+        return
+    if isinstance(serialized_named_tensors, (str, bytes, bytearray, memoryview)):
+        # One payload sent bare, not a list of them: iterating it would release
+        # each character, one logged failure apiece, and never the payload.
+        serialized_named_tensors = [serialized_named_tensors]
+    elif not isinstance(serialized_named_tensors, (list, tuple)):
+        return
+    entries = []
+    for payload in serialized_named_tensors:
+        released = release_unread(payload)
+        if isinstance(released, list):
+            entries.extend(released)
+    # Each rank's copy carries the same nested payloads, so release those once.
+    for value in _nested_payloads(entries, rank=None):
+        release_unread(value)
+
+
+def _nested_payloads(named_tensors, rank: Optional[int]) -> list:
+    """The per-rank payloads nested in a request's LocalSerializedTensors: this
+    rank's, or every rank's with rank=None. A malformed entry is skipped and
+    the others are still returned; repeats are dropped where they hash."""
+    nested, seen = [], set()
+    if not isinstance(named_tensors, (list, tuple)):
+        return nested
+    for entry in named_tensors:
+        try:
+            _, tensor = entry
+            if not isinstance(tensor, LocalSerializedTensor):
+                continue
+            values = list(tensor.values) if rank is None else [tensor.values[rank]]
+        except Exception:
+            logger.warning(
+                "Skipping a malformed entry while releasing an unread payload",
+                exc_info=True,
+            )
+            continue
+        for value in values:
+            try:
+                if value in seen:
+                    continue
+                seen.add(value)
+            except TypeError:
+                pass  # unhashable, as a bytearray payload is: release it anyway
+            nested.append(value)
+    return nested
+
+
+def own_nested_payloads(unpickled, rank: int) -> list:
+    """The per-rank payloads engine rank ``rank`` reads out of its own unpickled
+    payload's LocalSerializedTensors. Malformed entries are skipped quietly, for
+    that rank to turn down; for xpu_tensor_shm.shared_reader_segments."""
+    nested = []
+    for entry in unpickled if isinstance(unpickled, (list, tuple)) else ():
+        try:
+            _, tensor = entry
+            if isinstance(tensor, LocalSerializedTensor):
+                nested.append(tensor.values[rank])
+        except Exception:
+            continue
+    return nested
 
 
 @dataclass

@@ -626,6 +626,108 @@ sglang serve --model-path <hybrid model> --device xpu \
 - Tri-pool models (full attention, SWA and ShortConv state, such as Inkling) are
   also not tested on XPU.
 
+## RL Weight Sync (`update_weights_from_tensor`) on Intel XPU
+
+Online RL training pushes fresh weights into a colocated engine after every
+optimizer step. The API is the same as on CUDA — pass device tensors inside a
+weight-update session:
+
+```python
+engine.begin_weight_update()
+engine.update_weights_from_tensor([(name, tensor) for name, tensor in params])
+engine.end_weight_update()
+```
+
+The transport underneath differs. PyTorch has no XPU tensor IPC — there is no
+`UntypedStorage._share_xpu_` and no XPU branch in
+`torch/multiprocessing/reductions.py` (tracked in
+[intel/torch-xpu-ops#1678](https://github.com/intel/torch-xpu-ops/issues/1678)) —
+so SGLang stages each serialized XPU tensor through a POSIX shared-memory
+segment: the trainer copies device to host, the payload carries only the
+segment name, and each scheduler copies host to its own device. Practical
+consequences:
+
+- **Size `/dev/shm` for one copy of the bucket.** `Engine.update_weights_from_tensor`
+  stages each tensor once for the whole TP group and unlinks the staging when
+  the call returns. With `--pp-size` above 1 it stages one copy per engine rank
+  (`tp_size * pp_size`) instead, because later pipeline stages may still be
+  loading when the call returns; each rank unlinks its own copy once it has
+  loaded it or turned the request down. `load_lora_adapter_from_tensors` always
+  stages one copy per engine rank, each unlinked by the rank that reads it;
+  adapters are small.
+  Per-rank producers such as `sglang.srt.weight_sync.utils.update_weights`
+  (what veRL calls) also stage one copy per engine rank. Exhaustion surfaces as a
+  `Failed to stage a ... XPU tensor through shared memory` error; raise
+  `--shm-size` in containers.
+- **Cost is one device-to-host plus one host-to-device copy per tensor**, measured
+  at roughly 1 GiB/s and 2 GiB/s respectively on Arc Pro B60. Syncing a whole
+  Llama-3.2-1B (146 tensors, 2.3 GiB) through `update_weights_from_tensor` takes
+  about 3.7 s, and a whole Llama-3.1-8B (291 tensors, 15 GiB) about 22 s in 1.5 GiB
+  buckets. The per-tensor waits are not the cost: each is 10-25 us, because a copy
+  into unpinned host memory has already blocked in `copy_()`.
+- **Send weights in buckets, not all at once.** Where CUDA IPC maps the trainer's
+  memory, a staged payload is copied, so the tensors a single call carries are all
+  live on the device before any of them is loaded. One call holding a whole model
+  therefore needs free device memory equal to the model, on top of the weights it
+  is replacing. veRL and similar trainers already bucket; keep a bucket well under
+  what is free. `load_format="flattened_bucket"` also amortizes the per-tensor
+  overhead.
+- **Producer and consumer must be on the same node and see the same `/dev/shm`.**
+  Separate containers on one host usually get a private `/dev/shm` each, and then
+  every read fails with `Shared-memory segment ... is gone`. Share it, for
+  instance with `docker run --ipc=host`, or by running trainer and engine in one
+  container or pod.
+- **Diffusion servers need one payload per GPU worker.** A staged payload can be
+  read only once, so with more than one worker a `sglang.multimodal_gen`
+  `update_weights_from_tensor` call carrying a single payload is refused on XPU.
+  On CUDA, every worker can read that one payload. A call labeling its payloads
+  with `payload_gpu_uuids` must name each worker's GPU exactly once on XPU, and
+  no two payloads may share a staged segment, as `[payload] * n` does; otherwise
+  every worker refuses the call.
+- **Serializing payloads yourself** — `load_format="flattened_bucket"`, or a raw
+  `POST /update_weights_from_tensor` — needs one call first, which CUDA does not:
+
+  ```python
+  from sglang.srt.utils.xpu_tensor_shm import (
+      monkey_patch_xpu_tensor_reductions,
+      serialize_per_reader,
+      staged_xpu_segments,
+  )
+
+  monkey_patch_xpu_tensor_reductions()  # already done in an Engine's process
+  ```
+
+  If the caller waits for an update on an engine with one pipeline stage,
+  serialize and send inside a `staged_xpu_segments(producer_owned=True)` block,
+  and call `hand_off()` on it right before sending. Make the per-rank copies with
+  `serialize_per_reader`, so that they share one host copy of each tensor:
+
+  ```python
+  with staged_xpu_segments(producer_owned=True) as staging:
+      payloads = serialize_per_reader(bucket, tp_size, output_str=True)
+      staging.hand_off()
+      response = requests.post(
+          f"{base_url}/update_weights_from_tensor",
+          json={"serialized_named_tensors": payloads},
+      )
+  response.raise_for_status()
+  ```
+
+  The staging is then reclaimed once the server answers, and also if anything
+  fails before `hand_off()`, such as `/dev/shm` filling up partway. A failure after
+  it, such as a dropped connection, leaves the staging in place, because the engine
+  may still be reading it; the producer's resource tracker reclaims it at exit.
+  A payload serialized outside that block is unlinked by the rank that reads
+  it, so it can be read only once and every engine rank needs its own: a request
+  repeating one for several ranks, directly or in the per-rank payloads a
+  `LocalSerializedTensor` nests, or reusing one `LocalSerializedTensor` for
+  several weights, is turned down. Those have no safety net, so a crash between
+  staging and loading leaves `sgl_shm_xputensor_<pid>_*` segments in `/dev/shm`;
+  segments a scope owns
+  survive only if the producer's whole process tree dies at once, taking
+  `multiprocessing`'s resource tracker with it. Remove leftovers once no weight
+  sync is in flight.
+
 ## Prefill-Decode (P/D) Disaggregation on Intel XPU [Experimental]
 
 SGLang supports prefill-decode disaggregation on Intel XPU with the [Mooncake](https://github.com/kvcache-ai/Mooncake) and [NIXL](https://github.com/ai-dynamo/nixl) KV-transfer backends. Both are covered by the XPU nightly P/D test.

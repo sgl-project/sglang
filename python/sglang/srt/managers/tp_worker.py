@@ -61,6 +61,9 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
     merge_graph_time_usage,
 )
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    release_own_rank,
+)
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     get_device,
@@ -224,11 +227,16 @@ class BaseTpWorker(ABC):
         break producer-side CUDA-IPC refcounting."""
         parallel = get_parallel()
         monkey_patch_torch_reductions()
-        return MultiprocessingSerializer.deserialize(
-            serialized_named_tensors[
-                parallel.tp_size * parallel.pp_rank + parallel.tp_rank
-            ]
-        )
+        payload = serialized_named_tensors[
+            parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+        ]
+        try:
+            return MultiprocessingSerializer.deserialize(payload)
+        except Exception:
+            # A read stopping partway leaves the rest of this rank's XPU staging
+            # with no reader; release it (what was read is gone already).
+            release_own_rank(serialized_named_tensors)
+            raise
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
         parameter = self.model_runner.weight_exporter.get_weights_by_name(

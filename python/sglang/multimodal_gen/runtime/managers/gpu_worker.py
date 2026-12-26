@@ -313,6 +313,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self.pipeline: ComposedPipelineBase = None
 
         self.init_device_and_model()
+        # Every rank of every replica is here in lockstep, as a handler is not.
+        self.gather_worker_gpu_uuids()
         load_snapshot = None if current_platform.is_cpu() else capture_memory_snapshot()
         self._load_peak_reserved_mb = (
             load_snapshot.peak_reserved_mb if load_snapshot is not None else 0.0

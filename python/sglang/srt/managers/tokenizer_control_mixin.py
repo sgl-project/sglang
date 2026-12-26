@@ -104,6 +104,10 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    own_nested_payloads,
+    release_undispatched,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -120,6 +124,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
+from sglang.srt.utils.xpu_tensor_shm import shared_reader_segments
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -219,6 +224,13 @@ def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
         raise ValueError(
             "serialized_named_tensors must hold one payload per engine rank "
             f"(tp_size * pp_size = {expected}), got {len(payloads)}"
+        )
+    if shared := shared_reader_segments(payloads, nested=own_nested_payloads):
+        # The first read of such a segment unlinks it.
+        raise ValueError(
+            f"serialized_named_tensors entries share staged XPU tensor segments "
+            f"{shared}, which can be read only once: serialize each rank's "
+            f"payload, and each weight's LocalSerializedTensor, separately"
         )
 
 
@@ -729,19 +741,31 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
-        assert get_parallel().dp_size == 1, (
-            "data-parallel replicas are not supported for update weights from tensor"
-        )
+        if get_parallel().dp_size != 1:
+            # Turned down before dispatch, so no reader will release the payloads.
+            # Raised, not asserted: under python -O an assert would let the
+            # released payloads be dispatched.
+            release_undispatched(obj.serialized_named_tensors)
+            raise AssertionError(
+                "data-parallel replicas are not supported for update weights from tensor"
+            )
 
         if obj.abort_all_requests:
             self.abort_request(abort_all=True)
 
-        obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
-            obj.serialized_named_tensors
-        )
+        try:
+            normalized = normalize_serialized_named_tensor_payloads(
+                obj.serialized_named_tensors
+            )
+        except Exception:
+            # A malformed entry turns the request down before dispatch too.
+            release_undispatched(obj.serialized_named_tensors)
+            raise
+        obj.serialized_named_tensors = normalized
         try:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
         except ValueError as e:
+            release_undispatched(obj.serialized_named_tensors)
             return False, str(e)
 
         async with self.is_pause_cond:
@@ -823,6 +847,13 @@ class TokenizerControlMixin:
             self.pending_lora_unloads.pop(obj.lora_name)
         return result
 
+    def _check_no_incomplete_unload(self: TokenizerManager, lora_name: str) -> None:
+        if lora_name in self.pending_lora_unloads:
+            raise ValueError(
+                f"LoRA adapter '{lora_name}' has an incomplete unload. "
+                "Retry the unload before loading it again."
+            )
+
     async def _load_lora_adapter_locked(
         self: TokenizerManager,
         obj: LoadLoRAAdapterReqInput | LoadLoRAAdapterFromTensorsReqInput,
@@ -831,11 +862,7 @@ class TokenizerControlMixin:
     ) -> LoRAUpdateOutput:
         """Load one adapter on every rank and evict LRU adapters over the limit;
         the caller holds lora_update_lock."""
-        if obj.lora_name in self.pending_lora_unloads:
-            raise ValueError(
-                f"LoRA adapter '{obj.lora_name}' has an incomplete unload. "
-                "Retry the unload before loading it again."
-            )
+        self._check_no_incomplete_unload(obj.lora_name)
 
         new_adapter = LoRARef(
             lora_name=obj.lora_name,
@@ -917,6 +944,7 @@ class TokenizerControlMixin:
     ) -> LoadLoRAAdapterFromTensorsReqOutput:
         self.auto_create_handle_loop()
 
+        dispatched = False
         try:
             _check_lora_update_supported()
             logger.info(
@@ -930,6 +958,10 @@ class TokenizerControlMixin:
             check_one_payload_per_engine_rank(obj.serialized_named_tensors)
 
             async with self.lora_update_lock:
+                # _load_lora_adapter_locked checks this as well; checking first
+                # tells a load turned down here from one already dispatched.
+                self._check_no_incomplete_unload(obj.lora_name)
+                dispatched = True
                 return await self._load_lora_adapter_locked(
                     obj, lora_path=TENSOR_LORA_PATH
                 )
@@ -938,6 +970,9 @@ class TokenizerControlMixin:
                 success=False,
                 error_message=str(e),
             )
+        finally:
+            if not dispatched:
+                release_undispatched(obj.serialized_named_tensors)
 
     async def unload_lora_adapter(
         self: TokenizerManager,

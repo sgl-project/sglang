@@ -10,8 +10,9 @@ from sglang.srt.arg_groups.serving_hook import ssl_verify_of
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs, translate_renamed_kwargs
-from sglang.srt.utils import MultiprocessingSerializer, kill_process_tree
+from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
+from sglang.srt.utils.xpu_tensor_shm import serialize_per_reader, staged_xpu_segments
 
 
 def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
@@ -81,6 +82,11 @@ class HttpServerEngineAdapter(EngineBase):
         Returns:
             The JSON response from the server
         """
+        response = self._post(endpoint, payload)
+        response.raise_for_status()
+        return response.json()
+
+    def _post(self, endpoint: str, payload: Optional[dict] = None) -> requests.Response:
         url = f"{self.server_args.url()}/{endpoint}"
         cfg = resolving_view(self.server_args)
         # Every endpoint but /generate is an admin one, which takes the admin key when set.
@@ -90,14 +96,12 @@ class HttpServerEngineAdapter(EngineBase):
             else admin_auth_headers(cfg.admin_api_key)
             or bearer_auth_headers(cfg.api_key)
         )
-        response = requests.post(
+        return requests.post(
             url,
             json=payload or {},
             headers=headers,
             verify=ssl_verify_of(self.server_args),
         )
-        response.raise_for_status()
-        return response.json()
 
     def begin_weight_update(self, selector: str = "all"):
         return self._make_request("begin_weight_update", {"selector": selector})
@@ -118,17 +122,21 @@ class HttpServerEngineAdapter(EngineBase):
         """
 
         cfg = resolving_view(self.server_args)
-        return self._make_request(
-            "update_weights_from_tensor",
-            {
-                "serialized_named_tensors": [
-                    MultiprocessingSerializer.serialize(named_tensors, output_str=True)
-                    for _ in range(cfg.tp_size * cfg.pp_size)
-                ],
+        with staged_xpu_segments(producer_owned=cfg.pp_size == 1) as staging:
+            request = {
+                "serialized_named_tensors": serialize_per_reader(
+                    named_tensors, cfg.tp_size * cfg.pp_size, output_str=True
+                ),
                 "load_format": load_format,
                 "flush_cache": flush_cache,
-            },
-        )
+            }
+            staging.hand_off()
+            # The block ends once the server answers, whatever the status: a
+            # failed or interrupted wait may leave a reader mid-read, an answer
+            # does not.
+            response = self._post("update_weights_from_tensor", request)
+        response.raise_for_status()
+        return response.json()
 
     def shutdown(self):
         kill_process_tree(self.process.pid, wait_timeout=60)
