@@ -1302,7 +1302,9 @@ def _dsa_index_k_shard_layout(config: PretrainedConfig) -> bool:
         return False
     if not (is_gfx95_supported() and aiter_can_use_preshuffle_paged_mqa()):
         return False
-    if get_exec().kernel.dsa_decode_backend not in ("triton", "flashmla_kv"):
+    # ROCm leaves triton as the only DSA backend with a DCP path, so it is also
+    # the only one here whose draft extend returns partials for the merge.
+    if get_exec().kernel.dsa_decode_backend != "triton":
         return False
     # The kpool tail resolves its own page table per batch; a sharded index-K
     # has no story for it (and the backend refuses the pair outright).
