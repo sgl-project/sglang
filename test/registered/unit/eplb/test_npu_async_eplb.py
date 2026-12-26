@@ -1041,7 +1041,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
         worker.device_module.stream.return_value = nullcontext()
         worker._migration_stream = object()
         worker.metadata = Mock()
-        worker.plan_group = worker._plan_header = None
+        worker.plan_group = worker._plan_buffer = None
         worker._rotation_buffers = runtime.RotationBuffers.create(
             [torch.zeros(4, 8, dtype=torch.uint8) for _ in range(2)]
         )
@@ -1924,7 +1924,7 @@ class TestAsyncEplbPlanExchange(unittest.TestCase):
             broadcast=Mock(
                 side_effect=lambda tensor, **_: messages.append(tensor.tolist())
             ),
-            all_reduce=Mock(),
+            all_reduce=Mock(side_effect=AssertionError("unexpected allocation vote")),
         ):
             rows = plan_exchange.broadcast_placement(
                 plan,
@@ -1933,7 +1933,7 @@ class TestAsyncEplbPlanExchange(unittest.TestCase):
                 None,
                 physical.shape,
                 2,
-                header=plan_exchange.allocate_plan_header(),
+                buffer=plan_exchange.allocate_plan_buffer(),
             )
         self.assertEqual(messages[0], [1, 3, 0])
         torch.testing.assert_close(rows.logical_to_physical, logical[1:, :, :3])
@@ -1959,7 +1959,7 @@ class TestAsyncEplbPlanExchange(unittest.TestCase):
                 None,
                 physical.shape,
                 2,
-                header=plan_exchange.allocate_plan_header(),
+                buffer=plan_exchange.allocate_plan_buffer()[:3],
             )
         broadcast.assert_called_once()
 

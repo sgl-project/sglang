@@ -62,9 +62,27 @@ def _pack_placement(
     return payload, width, static_rows_by_rank
 
 
-def allocate_plan_header() -> torch.Tensor:
-    """Allocate the reusable CPU header before startup agreement."""
-    return torch.empty(3, dtype=torch.int64, device="cpu")
+def allocate_plan_buffer() -> torch.Tensor:
+    """Reserve 256 KiB per rank before startup agreement, including the header."""
+    return torch.empty(32 * 1024, dtype=torch.int64, device="cpu")
+
+
+def _allocate_large_plan(size, rank, group, failed_rank):
+    """Agree on allocation success before any rank enters the payload collectives."""
+    receive_error = None
+    try:
+        buffer = torch.empty(size, dtype=torch.int64, device="cpu")
+    except Exception as exc:
+        receive_error = exc
+
+    failed_rank.fill_(rank if receive_error is not None else -1)
+    dist.all_reduce(failed_rank, op=dist.ReduceOp.MAX, group=group)
+    failed = int(failed_rank.item())
+    if failed >= 0:
+        raise RuntimeError(
+            f"Async EPLB rank {failed} could not allocate placement receive buffers"
+        ) from receive_error
+    return buffer
 
 
 def broadcast_placement(
@@ -75,10 +93,11 @@ def broadcast_placement(
     physical_shape: torch.Size,
     num_logical: int,
     *,
-    header: torch.Tensor,
+    buffer: torch.Tensor,
 ) -> PlacementRows | None:
     """Broadcast changed rows; scatter only the static picks each rank uses."""
     # Header: [changed layers (-1 on failure), replica width, static dispatch flag].
+    header = buffer[:3]
     static_rows_by_rank = None
     if rank == 0:
         header.zero_()
@@ -114,33 +133,30 @@ def broadcast_placement(
         layer_count * num_slots,
         layer_count * num_logical * replica_width,
     )
+    # All ranks decide from the same header and startup capacity. Only a
+    # larger plan needs another allocation and a vote. The single planner
+    # consumes these views before it can receive the next plan.
+    payload_size = sum(field_sizes)
+    dispatch_size = layer_count * num_logical if has_static_dispatch else 0
+    required = payload_size + dispatch_size
+    if required > buffer.numel():
+        # The root already owns the packed payload.
+        size = required if rank else dispatch_size
+        buffer = _allocate_large_plan(size, rank, group, header[:1])
+    if rank != 0:
+        payload = buffer[:payload_size]
+
     local_dispatch = None
-    receive_error = None
-    try:
-        if rank != 0:
-            payload = torch.empty(sum(field_sizes), dtype=torch.int64, device="cpu")
-        if has_static_dispatch:
-            local_dispatch = torch.empty(
-                (layer_count, num_logical), dtype=torch.int64, device="cpu"
-            )
-    except Exception as exc:
-        receive_error = exc
-
-    # The header was decoded above. Reuse its storage to agree on both
-    # allocations before any rank enters the payload broadcast or scatter.
-    failed_rank = header[:1]
-    failed_rank.fill_(rank if receive_error is not None else -1)
-    dist.all_reduce(failed_rank, op=dist.ReduceOp.MAX, group=group)
-    failed = int(failed_rank.item())
-    if failed >= 0:
-        raise RuntimeError(
-            f"Async EPLB rank {failed} could not allocate placement receive buffers"
-        ) from receive_error
-
-    dist.broadcast(payload, src=0, group=group)
     if has_static_dispatch:
-        assert local_dispatch is not None
-        dist.scatter(local_dispatch, static_rows_by_rank, src=0, group=group)
+        local_dispatch = buffer[-dispatch_size:].view(layer_count, num_logical)
+        # The rank-specific picks and common tables occupy disjoint storage.
+        work = group.broadcast(payload, 0)
+        try:
+            group.scatter(local_dispatch, static_rows_by_rank or [], 0).wait()
+        finally:
+            work.wait()
+    else:
+        dist.broadcast(payload, src=0, group=group)
     layer_ids, physical, logical = payload.split(field_sizes)
     return PlacementRows(
         layers=tuple(layer_ids.tolist()),

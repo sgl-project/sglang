@@ -38,7 +38,7 @@ from sglang.srt.hardware_backend.npu.eplb.placement import (
 )
 from sglang.srt.hardware_backend.npu.eplb.plan_exchange import (
     PlacementRows,
-    allocate_plan_header,
+    allocate_plan_buffer,
     broadcast_placement,
     populated_replica_width,
 )
@@ -197,7 +197,7 @@ class NpuEplbRuntime:
         self.plan_group: dist.ProcessGroup
         self.migration_group: dist.ProcessGroup
         # Reused only by the single planner worker. Allocate it before the startup vote.
-        self._plan_header = allocate_plan_header()
+        self._plan_buffer = allocate_plan_buffer()
         self.log_metrics = get_bool_env_var(
             "SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS"
         )
@@ -370,7 +370,7 @@ class NpuEplbRuntime:
                 self.plan_group,
                 self.metadata.physical_to_logical_map_cpu.shape,
                 self.metadata.num_logical_experts,
-                header=self._plan_header,
+                buffer=self._plan_buffer,
             )
             # A non-root failure must still participate in the broadcast.
             # The planning vote aborts all ranks before any weight transfer.
