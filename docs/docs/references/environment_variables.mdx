@@ -107,7 +107,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_DG_CACHE_DIR` | Directory for caching compiled DeepGEMM kernels | `{SGLANG_CACHE_DIR}/deep_gemm` |
 | `SGLANG_DG_USE_NVRTC` | Use NVRTC instead of NVCC for DeepGEMM JIT compilation (Experimental) | `"false"` |
 | `SGLANG_USE_DEEPGEMM_BMM` | Use DeepGEMM for Batched Matrix Multiplication (BMM) operations (SM90 only) | `"false"` |
-| `SGLANG_JIT_DEEPGEMM_FAST_WARMUP` | Precompile less kernels during warmup, which reduces the warmup time from 30min to less than 3min. Might cause performance degradation during runtime. | `"false"` |
+| `SGLANG_JIT_DEEPGEMM_FAST_WARMUP` | Warm up DeepGEMM on a sampled list of M values. Set to false to use every M. Both lists compile the same kernels. | `"true"` |
 
 ## DeepEP Configuration
 
