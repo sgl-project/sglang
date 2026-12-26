@@ -67,10 +67,12 @@ from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
+    compute_logprob_chunk_size,
     compute_row_log_normalizer,
     gather_token_id_logprobs,
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
+    logprob_chunk_bytes_per_row,
 )
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -93,6 +95,7 @@ from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_d2h,
     async_h2d_tensor,
+    get_available_gpu_memory,
     is_cpu,
     is_gfx95_supported,
     is_gfx1250_supported,
@@ -1019,6 +1022,24 @@ class LogitsProcessor(nn.Module):
                 beam_normalizer=beam_normalizer,
             )
 
+        lm_head_weight = getattr(lm_head, "weight", None)
+        native_dtype = (
+            lm_head_weight.dtype
+            if lm_head_weight is not None
+            and lm_head_weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            else pruned_states.dtype
+        )
+        keep_native_dtype = (
+            pruned_states.is_cuda
+            and native_dtype in (torch.float16, torch.bfloat16)
+            and type(self)._get_logits is LogitsProcessor._get_logits
+            and self.input_logprob_processor.enable_fast_input_logprobs
+            and not self.final_logit_softcapping
+            and not self.use_fp32_lm_head
+            and not self.use_fp32_lm_head_output
+            and not self._is_lm_head_vp(lm_head)
+            and logits_metadata.input_candidate_selectors is None
+        )
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(
             pruned_states=pruned_states,
             sample_indices=sample_indices,
@@ -1032,6 +1053,7 @@ class LogitsProcessor(nn.Module):
                 or (self._is_lm_head_vp(lm_head) and self._lm_head_vp_spans_replicas)
             ),
             lm_head_scratch_bytes=self.lm_head_scratch_bytes(pruned_states, lm_head),
+            keep_native_dtype=keep_native_dtype,
         )
 
         logits_output = LogitsProcessorOutput(
@@ -1538,6 +1560,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
+        keep_native_dtype: bool = False,
     ) -> torch.Tensor:
         """Get logits from hidden_states."""
         if self._is_lm_head_vp(lm_head):
@@ -1574,16 +1597,18 @@ class LogitsProcessor(nn.Module):
             if self.do_tensor_parallel_all_gather_dp_attn
             else LoRABatchLayout.DP_LOCAL
         )
-        logits_buffer = (
-            logits_metadata.next_token_logits_buffer
-            if use_logits_buffer and not self.do_tensor_parallel_all_gather
-            else None
-        )
         keeps_lm_head_dtype = (
             logits_metadata.logits_in_lm_head_dtype
             # Softcapping writes fp32; the tensor-parallel gather is not supported.
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather
+        )
+        logits_buffer = (
+            logits_metadata.next_token_logits_buffer
+            if use_logits_buffer
+            and not self.do_tensor_parallel_all_gather
+            and not (keep_native_dtype and not keeps_lm_head_dtype)
+            else None
         )
         logits = None
         if (
@@ -1635,7 +1660,9 @@ class LogitsProcessor(nn.Module):
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )
             if self.use_attn_tp_group:
-                logits = self._gather_attn_tp_logits(logits)
+                logits = self._gather_attn_tp_logits(
+                    logits, keep_native_dtype=keep_native_dtype
+                )
             elif self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
             ):
@@ -1658,8 +1685,12 @@ class LogitsProcessor(nn.Module):
                 "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
             )
 
-        if keeps_lm_head_dtype:
-            return self._mask_invalid_vocab_columns(logits[:, : self.vocab_size])
+        if keeps_lm_head_dtype or (
+            keep_native_dtype and not self.final_logit_softcapping
+        ):
+            if logits.shape[-1] > self.vocab_size:
+                logits = logits[:, : self.vocab_size]
+            return self._mask_invalid_vocab_columns(logits)
         return self._finish_logits(logits, logits_metadata, use_logits_buffer)
 
     def _finish_logits(
@@ -2028,7 +2059,9 @@ class LogitsProcessor(nn.Module):
             return hidden_states, local_hidden_states
         return hidden_states, hidden_states
 
-    def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
+    def _gather_attn_tp_logits(
+        self, logits: torch.Tensor, *, keep_native_dtype: bool = False
+    ) -> torch.Tensor:
         if self.vocab_size % self.attn_tp_size == 0:
             global_logits = torch.empty(
                 (
@@ -2041,7 +2074,7 @@ class LogitsProcessor(nn.Module):
             )
             attn_tp_all_gather_into_tensor(global_logits, logits)
             global_logits = global_logits.permute(1, 0, 2)
-            if not self._casts_gathered_shards(global_logits):
+            if keep_native_dtype or not self._casts_gathered_shards(global_logits):
                 global_logits = global_logits.reshape(logits.shape[0], self.vocab_size)
         else:
             global_logits = torch.empty(
@@ -2559,3 +2592,124 @@ def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
         processor.prebuild_logits_gatherer(shard_width=shard_width, dtype=dtype)
         for processor in processors
     )
+
+
+def configure_logprob_chunk_size(
+    *,
+    model: Optional[nn.Module],
+    device: str,
+    gpu_id: int,
+    model_dtype: torch.dtype,
+    is_draft_worker: bool = False,
+    lora_backend: Any = None,
+) -> Optional[int]:
+    """Cap default input-logprob chunk size once at startup from free VRAM.
+
+    Leaves the default chunk size untouched whenever post-capture free memory
+    has room, and shrinks uniformly across each processor's TP collective group
+    when free memory is tight. Explicit SGLANG_LOGPROB_CHUNK_SIZE overrides are
+    always preserved.
+    """
+    default_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
+    if (
+        is_draft_worker
+        or model is None
+        or envs.SGLANG_LOGPROB_CHUNK_SIZE.is_set()
+        or default_chunk_size <= 0
+    ):
+        return None
+    device_type = str(device).split(":", 1)[0]
+    if device_type in ("cpu", "mps"):
+        return None
+
+    processors = [
+        module
+        for module in model.modules()
+        if isinstance(module, LogitsProcessor)
+        and module.input_logprob_processor.logprobs_chunk_size > 0
+        and not module.do_tensor_parallel_all_gather_dp_attn
+        and not module._lm_head_vp_spans_replicas
+    ]
+    if not processors:
+        return None
+
+    available_memory_gb = get_available_gpu_memory(device, gpu_id, empty_cache=True)
+    available_bytes = max(int(available_memory_gb * (1 << 30)), 0)
+
+    heads = [module for module in model.modules() if isinstance(module, ParallelLMHead)]
+    if not heads:
+        heads = [
+            module
+            for module in model.modules()
+            if isinstance(module, VocabParallelEmbedding)
+        ]
+    lm_head_dtype = model_dtype
+    for head in heads:
+        weight = getattr(head, "weight", None)
+        if weight is not None and weight.dtype == torch.float32:
+            lm_head_dtype = torch.float32
+            break
+
+    resolved_sizes = []
+    max_vocab_size = 0
+    max_bytes_per_row = 0
+    for lp in processors:
+        proc = lp.input_logprob_processor
+        uses_native_16bit = (
+            device_type == "cuda"
+            and type(lp)._get_logits is LogitsProcessor._get_logits
+            and proc.enable_fast_input_logprobs
+            and not lp.final_logit_softcapping
+            and not lp.use_fp32_lm_head
+            and not lp.use_fp32_lm_head_output
+            and lp._lm_head_vp_group is None
+            and lm_head_dtype in (torch.float16, torch.bfloat16)
+        )
+        bytes_per_row = logprob_chunk_bytes_per_row(
+            proc.vocab_size,
+            keep_native_dtype=uses_native_16bit,
+            is_tp_gather=lp.do_tensor_parallel_all_gather,
+            enable_fast_input_logprobs=proc.enable_fast_input_logprobs,
+            include_logits=True,
+        )
+        local_rows = compute_logprob_chunk_size(
+            available_bytes=available_bytes,
+            bytes_per_row=bytes_per_row,
+            default_chunk_size=proc.logprobs_chunk_size,
+        )
+        collective_group = (
+            lp._lm_head_vp_group.cpu_group
+            if lp._lm_head_vp_group is not None
+            else proc.chunking_group
+        )
+        if collective_group is not None:
+            cap = torch.tensor(local_rows, dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(
+                cap,
+                op=torch.distributed.ReduceOp.MIN,
+                group=collective_group,
+            )
+            local_rows = int(cap.item())
+        resolved_sizes.append(local_rows)
+        max_vocab_size = max(max_vocab_size, proc.vocab_size)
+        max_bytes_per_row = max(max_bytes_per_row, bytes_per_row)
+
+    resolved = min(resolved_sizes)
+    if resolved < default_chunk_size:
+        for lp in processors:
+            lp.input_logprob_processor.logprobs_chunk_size = resolved
+        if lora_backend is not None and hasattr(
+            lora_backend, "lm_head_logprobs_chunk_size"
+        ):
+            lora_backend.lm_head_logprobs_chunk_size = resolved
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            logger.info(
+                "Adjusted input logprobs chunk size from %d to %d "
+                "(vocab_size=%d, avail_mem=%.2f GiB, est_bytes_per_row=%.2f MiB).",
+                default_chunk_size,
+                resolved,
+                max_vocab_size,
+                available_memory_gb,
+                max_bytes_per_row / (1 << 20),
+            )
+    return resolved

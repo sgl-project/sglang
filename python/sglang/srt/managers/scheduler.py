@@ -1508,6 +1508,21 @@ class Scheduler(
 
         refresh_deep_gemm_layout_memory_budget(model_runner, only_if_initialized=True)
 
+        from sglang.srt.layers.logits_processor import configure_logprob_chunk_size
+
+        configure_logprob_chunk_size(
+            model=model_runner.model,
+            device=model_runner.device,
+            gpu_id=model_runner.gpu_id,
+            model_dtype=model_runner.model_config.dtype,
+            is_draft_worker=model_runner.is_draft_worker,
+            lora_backend=(
+                model_runner.lora_manager.lora_backend
+                if model_runner.lora_manager is not None
+                else None
+            ),
+        )
+
         if (
             get_exec().moe.elastic_ep_backend is not None
             and get_exec().moe.ep_join_mode == "recover"
