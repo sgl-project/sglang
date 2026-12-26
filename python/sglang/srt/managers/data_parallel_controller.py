@@ -487,6 +487,7 @@ class DataParallelController:
         threads = []
         sockets = []
         ready_events = []
+        self.launch_errors = []
         for dp_rank in range(get_parallel().num_dp_ranks):
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
@@ -529,6 +530,8 @@ class DataParallelController:
             thread.start()
         for event in ready_events:
             event.wait()
+        if self.launch_errors:
+            raise self.launch_errors[0]
 
     def launch_tensor_parallel_group_thread(
         self,
@@ -538,8 +541,15 @@ class DataParallelController:
         dp_rank: int,
         ready_event: threading.Event,
     ):
-        self.launch_tensor_parallel_group(server_args, port_args, base_gpu_id, dp_rank)
-        ready_event.set()
+        try:
+            self.launch_tensor_parallel_group(
+                server_args, port_args, base_gpu_id, dp_rank
+            )
+        except Exception as e:
+            self.launch_errors.append(e)
+            return
+        finally:
+            ready_event.set()
 
         # This thread cannot be closed because otherwise the `kill_itself_when_parent_died`
         # function in scheduler.py will kill the scheduler.
