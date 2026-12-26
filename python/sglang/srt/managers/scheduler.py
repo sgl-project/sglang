@@ -401,7 +401,11 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    match_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -5626,6 +5630,10 @@ class Scheduler(
         for req in self.waiting_queue:
             if pending >= budget:
                 break
+            if req.last_node is None:
+                # Not matched yet: a cache-agnostic policy ranks without matching,
+                # and the cached prefix would count as pending.
+                match_kv_cache(req, self.tree_cache, probe_external=False)
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
 
