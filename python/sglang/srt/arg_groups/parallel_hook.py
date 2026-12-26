@@ -7,10 +7,12 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.attention_hook import _check_dcp_kv_head_layout
 from sglang.srt.arg_groups.cp_tp_group_sharing_hook import (
     resolve_cp_tp_group_sharing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
@@ -176,6 +178,11 @@ def handle_context_parallelism(server_args: Any):
                 f"attn_tp_size={attn_tp_size} and dcp_size={cfg.dcp_size} "
                 f"(tp_size={cfg.tp_size}, attn_dp_size={view.attn_dp_size}, "
                 f"attn_cp_size={view.attn_cp_size})."
+            )
+        _, decode_backend = attention_backends_of(view)
+        if decode_backend == "trtllm_mha":
+            _check_dcp_kv_head_layout(
+                model_config_of(server_args), attn_tp_size, cfg.dcp_size
             )
 
     if cfg.moe_dp_size > 1:
