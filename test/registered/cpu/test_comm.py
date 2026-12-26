@@ -259,6 +259,22 @@ class TestComm(CustomTestCase):
     def test_all_gather(self):
         self._spawn_and_check(all_gather_fn, init_legacy_shm=True)
 
+    def test_all_gather_invalid_dim(self):
+        # Regression test: shm_allgather must reject an out-of-range dim
+        # with a checked error instead of indexing result_shape out of
+        # bounds. The check runs before any shared-memory access, so no
+        # distributed setup is needed here.
+        tensor = torch.randn(2, 10)
+        for bad_dim in (2, 1000000, -3, -100):
+            with self.assertRaisesRegex(RuntimeError, "dim must be in range"):
+                torch.ops.sgl_kernel.shm_allgather(tensor, bad_dim)
+
+        # A 0-dim tensor has no valid dim.
+        scalar = torch.randn(())
+        for bad_dim in (0, -1):
+            with self.assertRaisesRegex(RuntimeError, "dim must be in range"):
+                torch.ops.sgl_kernel.shm_allgather(scalar, bad_dim)
+
     def test_all_gather_into_tensor(self):
         self._spawn_and_check(all_gather_into_tensor_fn, init_legacy_shm=True)
 
