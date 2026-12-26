@@ -419,8 +419,12 @@ class Sampler(nn.Module):
         else:
             backend = get_exec().kernel.sampling_backend
             can_split_mixed_seeded = (
-                not return_sampling_mask
+                sampling_info.sampling_seeds is not None
+                and not return_sampling_mask
                 and not return_logprob
+                and sampling_info.seeded_row_indices is not None
+                and sampling_info.unseeded_row_indices is not None
+                and sampling_info.unseeded_row_indices_i64 is not None
                 and not self.enable_deterministic
                 and is_cuda()
                 and not _is_hip
@@ -429,9 +433,6 @@ class Sampler(nn.Module):
                 and probs.is_cuda
                 and probs.dtype == torch.float32
                 and probs.is_contiguous()
-                and sampling_info.sampling_seeds is not None
-                and sampling_info.seeded_row_indices is not None
-                and sampling_info.unseeded_row_indices is not None
                 and not sampling_info.facts.any_greedy
                 and not sampling_info.facts.need_min_p
                 and not sampling_info.facts.watermark
@@ -441,12 +442,13 @@ class Sampler(nn.Module):
             if can_split_mixed_seeded:
                 s_idx = sampling_info.seeded_row_indices
                 u_idx = sampling_info.unseeded_row_indices
+                u_idx_i64 = sampling_info.unseeded_row_indices_i64
                 s_tokens = top_k_top_p_min_p_sampling_from_probs_torch(
                     probs.index_select(0, s_idx),
                     sampling_info.top_ks.index_select(0, s_idx),
                     sampling_info.top_ps.index_select(0, s_idx),
-                    sampling_info.min_ps.index_select(0, s_idx),
-                    sampling_info.facts.need_min_p,
+                    None,
+                    False,
                     sampling_info.sampling_seeds.index_select(0, s_idx),
                     positions.index_select(0, s_idx),
                     return_filtered_probs=False,
@@ -473,7 +475,7 @@ class Sampler(nn.Module):
                     probs.shape[0], dtype=torch.int32, device=probs.device
                 )
                 batch_next_token_ids.index_copy_(0, s_idx, s_tokens)
-                batch_next_token_ids.index_copy_(0, u_idx.long(), u_tokens)
+                batch_next_token_ids.index_copy_(0, u_idx_i64, u_tokens)
                 return batch_next_token_ids, None
             if sampling_info.sampling_seeds is not None:
                 # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
@@ -989,7 +991,7 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: Optional[torch.Tensor],
-    min_ps: torch.Tensor,
+    min_ps: Optional[torch.Tensor],
     need_min_p_sampling: bool,
 ) -> None:
     """Zero, in place, the entries of descending-sorted ``probs_sort`` that
@@ -1016,7 +1018,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
-    min_ps: torch.Tensor,
+    min_ps: Optional[torch.Tensor],
     need_min_p_sampling: bool,
     sampling_seeds: Optional[torch.Tensor],
     positions: torch.Tensor,
