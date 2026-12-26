@@ -194,6 +194,7 @@ if _is_gfx95:
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
+        prepare_merged_stage1_weights_hip,
     )
     from sglang.srt.models.kimi_k3_amd.moe import (
         KimiK3MoEHip,
@@ -3155,6 +3156,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # Allocate o_proj's output in the attention-TP group's symmetric
             # memory, where the stage boundary sums it.
             self.o_proj.use_dp_attention_reduce = True
+        self._merged_stage1_w = None
+        self._merged_stage1_dims = None
+        self._stage1_parts = None
         if self.use_output_gate:
             projection_size = config.num_attention_heads * config.v_head_dim
             # Shard by attn-TP to match the attention output (DSV2 MLA shards
@@ -3254,9 +3258,16 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             return AttnForwardMethod.MLA
         return method
 
+    def prepare_qkv_latent(self, hidden_states, forward_batch):
+        if self._stage1_parts is not None:
+            return self._stage1_parts[0]
+        return super().prepare_qkv_latent(hidden_states, forward_batch)
+
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        if self._stage1_parts is not None:
+            return
         if (
             self._gate_alt_stream is not None
             and get_is_capture_mode()
@@ -3274,6 +3285,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
         if pre is not None and "gate" in pre:
             return mono_output_gate_hip(pre, alt)
+        if self._stage1_parts is not None:
+            return self._stage1_parts[1]
         if alt is None:
             return self.g_proj(hidden_states)[0]
         with torch.cuda.stream(alt):
@@ -3307,13 +3320,26 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     ) -> torch.Tensor:
         assert self.use_output_gate, "forward_pre_o_proj needs the gated o_proj wrapper"
         assert not self._return_pre_o_proj, "forward_pre_o_proj is not re-entrant"
+        stage1 = self.__dict__.pop("_precomputed_stage1", None)
+        if stage1 is not None:
+            from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import use_stage1_hip
+
+            self._stage1_parts = use_stage1_hip(
+                self, stage1, hidden_states, forward_batch
+            )
         self._return_pre_o_proj, self._pre_o_proj_out = True, None
-        self.forward(positions, hidden_states, forward_batch, zero_allocator, **kwargs)
-        out = self._pre_o_proj_out
-        self._return_pre_o_proj, self._pre_o_proj_out = False, None
-        if out is None:
-            raise RuntimeError("MLA forward returned without reaching o_proj")
-        return out
+        try:
+            self.forward(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
+            if self._pre_o_proj_out is None:
+                raise RuntimeError("MLA forward returned without reaching o_proj")
+            return self._pre_o_proj_out
+        finally:
+            self._return_pre_o_proj, self._pre_o_proj_out = False, None
+            if stage1 is not None:
+                self.indexer.__dict__.pop("_mono_pre", None)
+                self._stage1_parts = self._gate_hidden_states = None
 
 
 def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
@@ -4690,6 +4716,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                 and layer.self_attn.indexer is not None
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
+                if _is_gfx95:
+                    prepare_merged_stage1_weights_hip(layer.self_attn)
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
 
