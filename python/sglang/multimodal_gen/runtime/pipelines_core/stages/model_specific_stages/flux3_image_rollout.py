@@ -141,7 +141,15 @@ def init_flux3_image_rollout_env_if_enabled(
     pipeline_config: Any,
 ) -> None:
     """Record the conditional and unconditional CFG branches' denoising env."""
-    if not (batch.rollout and batch.rollout_return_denoising_env):
+    if not batch.rollout:
+        return
+    if not batch.rollout_return_denoising_env:
+        init_rollout_env_if_enabled(
+            batch=batch,
+            pos_cond_kwargs=None,
+            neg_cond_kwargs=None,
+            pipeline_config=pipeline_config,
+        )
         return
     negative_text, positive_text = batch.extra["flux3_text"]
     init_rollout_env_if_enabled(

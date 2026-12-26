@@ -197,8 +197,7 @@ def _serialize_stream_via_store(
     *,
     path_prefix: str,
     stored: dict[str, torch.Tensor],
-    serialized_dit_timesteps: dict | None,
-    serialized_dit_sigmas: dict | None,
+    serialized_schedule: dict[str, dict | None],
 ) -> dict:
     log_probs = stream_data.rollout_log_probs
     if (
@@ -233,8 +232,7 @@ def _serialize_stream_via_store(
                     else None
                 ),
             ),
-            "timesteps": serialized_dit_timesteps,
-            "sigmas": serialized_dit_sigmas,
+            **serialized_schedule,
             "latent_step_indices": _maybe_serialize(dit_trajectory.latent_step_indices),
         }
     return {
@@ -275,8 +273,7 @@ def _serialize_denoising_env_via_store(
 def _serialize_stream(
     stream_data: RolloutStreamData,
     *,
-    serialized_dit_timesteps: dict | None,
-    serialized_dit_sigmas: dict | None,
+    serialized_schedule: dict[str, dict | None],
 ) -> dict:
     serialized_debug_tensors = None
     if stream_data.rollout_debug_tensors is not None:
@@ -289,8 +286,7 @@ def _serialize_stream(
         dit_trajectory = stream_data.dit_trajectory
         serialized_dit_trajectory = {
             "latents": _maybe_serialize(dit_trajectory.latents),
-            "timesteps": serialized_dit_timesteps,
-            "sigmas": serialized_dit_sigmas,
+            **serialized_schedule,
             "latent_step_indices": _maybe_serialize(dit_trajectory.latent_step_indices),
         }
     return {
@@ -315,13 +311,18 @@ def _serialize_denoising_env(env: RolloutDenoisingEnv | None) -> dict | None:
 
 def _serialize_schedule(
     dit_trajectory: RolloutDitTrajectory | None,
-) -> tuple[dict | None, dict | None]:
+) -> dict[str, dict | None]:
     if dit_trajectory is None:
-        return None, None
-    return (
-        _maybe_serialize(dit_trajectory.timesteps),
-        _maybe_serialize(dit_trajectory.sigmas),
-    )
+        return {}
+    schedule: dict[str, dict | None] = {
+        "timesteps": _maybe_serialize(dit_trajectory.timesteps),
+        "sigmas": _maybe_serialize(dit_trajectory.sigmas),
+    }
+    if dit_trajectory.uncut_timesteps is not None:
+        schedule["uncut_timesteps"] = _maybe_serialize(dit_trajectory.uncut_timesteps)
+    if dit_trajectory.uncut_sigmas is not None:
+        schedule["uncut_sigmas"] = _maybe_serialize(dit_trajectory.uncut_sigmas)
+    return schedule
 
 
 def _serialize_sample_output(
@@ -367,7 +368,7 @@ def _serialize_extra_streams(
     *,
     extra_stream_outputs: dict[str, dict[str, Any]],
     extra_stream_rollouts: dict[str, RolloutStreamData],
-    extra_stream_schedules: dict[str, tuple[dict | None, dict | None]],
+    extra_stream_schedules: dict[str, dict[str, dict | None]],
     stored: dict[str, torch.Tensor] | None,
 ) -> dict[str, dict] | None:
     rolled_out_without_output = [
@@ -379,12 +380,11 @@ def _serialize_extra_streams(
         if stream_data is None:
             rollout_fields = _NO_ROLLOUT_FIELDS
         else:
-            timesteps, sigmas = extra_stream_schedules[stream]
+            schedule = extra_stream_schedules[stream]
             if stored is None:
                 rollout_fields = _serialize_stream(
                     _slice_stream_for_sample(stream_data, sample_idx, batch_size),
-                    serialized_dit_timesteps=timesteps,
-                    serialized_dit_sigmas=sigmas,
+                    serialized_schedule=schedule,
                 )
             else:
                 rollout_fields = _serialize_stream_via_store(
@@ -393,8 +393,7 @@ def _serialize_extra_streams(
                     batch_size,
                     path_prefix=f"extra_streams.{stream}.",
                     stored=stored,
-                    serialized_dit_timesteps=timesteps,
-                    serialized_dit_sigmas=sigmas,
+                    serialized_schedule=schedule,
                 )
             # Lets a caller tell that its overrides reached the stream's controller.
             rollout_fields = {
@@ -452,7 +451,7 @@ def _build_response(
             for stream, stream_data in rollout_trajectory_data.streams.items()
             if stream != PRIMARY_STREAM
         }
-    serialized_dit_timesteps, serialized_dit_sigmas = _serialize_schedule(
+    serialized_schedule = _serialize_schedule(
         primary.dit_trajectory if primary is not None else None
     )
     extra_stream_schedules = {
@@ -492,8 +491,7 @@ def _build_response(
         if stored is None:
             primary_fields = _serialize_stream(
                 _slice_stream_for_sample(primary, sample_idx, batch_size),
-                serialized_dit_timesteps=serialized_dit_timesteps,
-                serialized_dit_sigmas=serialized_dit_sigmas,
+                serialized_schedule=serialized_schedule,
             )
             serialized_denoising_env = _serialize_denoising_env(
                 _slice_denoising_env_for_sample(env, sample_idx, batch_size)
@@ -505,8 +503,7 @@ def _build_response(
                 batch_size,
                 path_prefix="",
                 stored=stored,
-                serialized_dit_timesteps=serialized_dit_timesteps,
-                serialized_dit_sigmas=serialized_dit_sigmas,
+                serialized_schedule=serialized_schedule,
             )
             serialized_denoising_env = _serialize_denoising_env_via_store(
                 env, sample_idx, batch_size, stored=stored

@@ -629,6 +629,13 @@ class DenoisingStage(PipelineStage):
         self, num_inference_steps: int | tuple[int, int], batch: Req
     ) -> None:
         """Apply request-dependent transformer acceleration in trace-safe order."""
+        total_steps = (
+            sum(num_inference_steps)
+            if isinstance(num_inference_steps, tuple)
+            else num_inference_steps
+        )
+        if total_steps <= 0:
+            return
         skip_softmax_params = resolve_skip_softmax_params(
             batch.sampling_params.skip_softmax_params
         )

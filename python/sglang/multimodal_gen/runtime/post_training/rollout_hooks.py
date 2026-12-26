@@ -44,6 +44,12 @@ from sglang.multimodal_gen.runtime.post_training.sp_utils import (
 )
 
 
+class ZeroStepRolloutComplete(Exception):
+    """Internal control-flow signal raised after ``init_rollout_env_if_enabled``
+    finalizes and publishes a zero-step rollout (``rollout_stop_step_index == -1``).
+    Caught by ``PipelineStage.__call__`` so denoise stages exit before touching the DiT."""
+
+
 def _drop_rollout_working_state(batch: Req) -> None:
     batch.rollout_controllers = {}
     batch._rollout_denoising_env_state = None
@@ -59,6 +65,8 @@ def rollout_scope(batch: Req):
     batch.rollout_trajectory_data = None
     try:
         yield
+    except ZeroStepRolloutComplete:
+        raise
     except BaseException:
         batch.rollout_trajectory_data = None
         raise
@@ -182,6 +190,11 @@ def prepare_rollout_if_enabled(
                 "streams step together"
             )
     stop_step_index = batch.rollout_stop_step_index
+    if stop_step_index == -1 and batch.rollout_return_generated_output:
+        raise ValueError(
+            "rollout_stop_step_index=-1 skips all denoising steps and requires "
+            "rollout_return_generated_output=False"
+        )
     if stream not in _requested_rollout_streams(batch):
         # Without a controller the stream keeps its scheduler's own Euler step.
         if stop_step_index is not None and scheduler is not None:
@@ -212,11 +225,32 @@ def prepare_rollout_if_enabled(
     # After the build: sigma_max comes from the uncut grid.
     if stop_step_index is not None:
         controller.stop_at(stop_step_index)
+        if stop_step_index == -1:
+            controller.initial_latents = latents.detach().clone()
         if stream == PRIMARY_STREAM:
             # The loop iterates the primary stream's timesteps.
             batch.timesteps = controller.timesteps
     # Rebind: per-output copies of a request share the dict object.
     batch.rollout_controllers = {**batch.rollout_controllers, stream: controller}
+
+
+def _complete_zero_step_rollout(*, batch: Req, pipeline_config: Any) -> None:
+    """Finalize every prepared stream from its pre-SP initial noise and publish."""
+    for stream, controller in batch.rollout_controllers.items():
+        if controller.stream_data is not None:
+            raise RuntimeError(f"Rollout stream {stream!r} was already finalized")
+        if controller.initial_latents is None:
+            raise RuntimeError(
+                f"Zero-step rollout stream {stream!r} is missing its initial latents"
+            )
+        controller.collect_rollout_stream_data(
+            batch=batch,
+            final_latents=controller.initial_latents,
+            num_inference_steps=0,
+            final_timestep=controller.initial_timestep,
+            gather_latents_for_sp=False,
+        )
+    publish_rollout_if_enabled(batch=batch, pipeline_config=pipeline_config)
 
 
 def init_rollout_env_if_enabled(
@@ -233,22 +267,30 @@ def init_rollout_env_if_enabled(
     Called once, before the loop, with the kwargs in the form the stage builds them,
     before any engine rewrite (BCG padding, prompt K/V caching, CFG batching).
     ``neg_cond_kwargs`` is None when the request builds no negative cond.
+
+    When ``batch.rollout_stop_step_index == -1``, finalizes all prepared streams
+    from their initial noise, publishes ``batch.rollout_trajectory_data``, and
+    raises ``ZeroStepRolloutComplete`` so the stage exits before touching the DiT.
     """
-    if not (batch.rollout and batch.rollout_return_denoising_env):
+    if not batch.rollout:
         return
-    if batch._rollout_denoising_env_state is not None:
-        raise RuntimeError("The denoising env of this request was already recorded")
-    if pos_cond_kwargs is None:
-        raise ValueError("The denoising stage recorded no conditional branch")
-    env_args = denoising_env_args_of(pipeline_config)
-    batch._rollout_denoising_env_state = RolloutDenoisingEnv(
-        pos_cond_kwargs=_env_kwargs(pos_cond_kwargs, env_args),
-        neg_cond_kwargs=(
-            _env_kwargs(neg_cond_kwargs, env_args)
-            if neg_cond_kwargs is not None
-            else None
-        ),
-    )
+    if batch.rollout_return_denoising_env:
+        if batch._rollout_denoising_env_state is not None:
+            raise RuntimeError("The denoising env of this request was already recorded")
+        if pos_cond_kwargs is None:
+            raise ValueError("The denoising stage recorded no conditional branch")
+        env_args = denoising_env_args_of(pipeline_config)
+        batch._rollout_denoising_env_state = RolloutDenoisingEnv(
+            pos_cond_kwargs=_env_kwargs(pos_cond_kwargs, env_args),
+            neg_cond_kwargs=(
+                _env_kwargs(neg_cond_kwargs, env_args)
+                if neg_cond_kwargs is not None
+                else None
+            ),
+        )
+    if batch.rollout_stop_step_index == -1:
+        _complete_zero_step_rollout(batch=batch, pipeline_config=pipeline_config)
+        raise ZeroStepRolloutComplete()
 
 
 def _env_kwargs(

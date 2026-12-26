@@ -927,6 +927,173 @@ class TestRolloutStopStepUnit(unittest.TestCase):
         primary = batch.rollout_trajectory_data.streams[PRIMARY_STREAM]
         self.assertEqual(primary.rollout_log_probs.shape, (1, 3))
 
+    def test_zero_step_rollout_validation_and_executor_short_circuit(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
+            SyncExecutor,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+            OutputBatch,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
+            PipelineStage,
+        )
+        from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+            ZeroStepRolloutComplete,
+            rollout_scope,
+        )
+
+        # Validation rejects invalid stop_step_index values and generated output.
+        with self.assertRaises(ValueError):
+            SamplingParams(prompt="test", rollout=False, rollout_stop_step_index=-1)
+        with self.assertRaises(ValueError):
+            SamplingParams(
+                prompt="test",
+                rollout=True,
+                rollout_stop_step_index=-1,
+                rollout_return_generated_output=True,
+            )
+        with self.assertRaises(ValueError):
+            SamplingParams(
+                prompt="test",
+                rollout=True,
+                rollout_stop_step_index=-2,
+                rollout_return_generated_output=False,
+            )
+
+        events: list[str] = []
+        initial_latents = torch.randn(1, 4, 4, 4)
+
+        class _MockPipelineConfig:
+            def shard_latents_for_sp(self, *, batch, latents):
+                return latents, False
+
+            def gather_denoising_env_static_for_sp(self, batch, kwargs):
+                return kwargs
+
+        class _FakeDenoiseStage(PipelineStage):
+            def __init__(self, srv_args):
+                self.server_args = srv_args
+
+            def forward(self, batch, server_args):
+                with rollout_scope(batch):
+                    _prepare_primary_stream(batch, server_args.pipeline_config)
+                    # Mutating batch.latents after prepare must not corrupt the
+                    # captured zero-step initial noise.
+                    batch.latents = torch.zeros_like(batch.latents)
+                    init_rollout_env_if_enabled(
+                        batch=batch,
+                        pos_cond_kwargs={"encoder_hidden_states": torch.ones(1, 3)},
+                        neg_cond_kwargs=None,
+                        pipeline_config=server_args.pipeline_config,
+                    )
+                    events.append("dit_loop_ran")
+                    return batch
+
+            def verify_output(self, batch, server_args):
+                events.append("verify_output_ran")
+                return super().verify_output(batch, server_args)
+
+        class _UnreachableStage(PipelineStage):
+            def __init__(self, name: str, srv_args):
+                self.server_args = srv_args
+                self._name = name
+
+            def forward(self, batch, server_args):
+                events.append(self._name)
+                return batch
+
+        for return_env in (True, False):
+            events.clear()
+            batch = Req(
+                sampling_params=SamplingParams(
+                    prompt="test",
+                    rollout=True,
+                    rollout_sde_type="sde",
+                    rollout_return_dit_trajectory=True,
+                    rollout_return_denoising_env=return_env,
+                    rollout_return_generated_output=False,
+                    rollout_stop_step_index=-1,
+                )
+            )
+            batch.scheduler = FlowMatchEulerDiscreteScheduler(shift=3.0)
+            batch.scheduler.set_timesteps(4)
+            expected_timesteps = batch.scheduler.timesteps.clone()
+            expected_sigmas = batch.scheduler.sigmas.clone()
+            batch.timesteps = expected_timesteps.clone()
+            batch.latents = initial_latents.clone()
+
+            server_args = types.SimpleNamespace(
+                pipeline_config=_MockPipelineConfig(),
+                disable_conditioning_cache=True,
+                conditioning_cache_max_size_mb=0,
+                enable_layerwise_nvtx_marker=False,
+                use_fsdp_inference=False,
+                stage_deployment=None,
+                comfyui_mode=False,
+                should_cpu_offload_component=lambda _name: False,
+            )
+            executor = SyncExecutor(server_args)
+            executor.component_residency_manager = types.SimpleNamespace(
+                state=types.SimpleNamespace(stage_name=None),
+                begin_request=lambda *a, **kw: None,
+                before_stage=lambda *a, **kw: None,
+                begin_stage=lambda *a, **kw: None,
+                end_stage=lambda *a, **kw: None,
+                finish_request=lambda *a, **kw: None,
+            )
+            output = executor.execute(
+                [
+                    _FakeDenoiseStage(server_args),
+                    _UnreachableStage("post_denoise_ran", server_args),
+                    _UnreachableStage("decode_ran", server_args),
+                ],
+                batch,
+                server_args,
+            )
+            self.assertIsInstance(output, OutputBatch)
+            self.assertTrue(output.generated_output_skipped)
+            self.assertEqual(events, [])
+            self.assertEqual(batch.rollout_controllers, {})
+            traj = output.rollout_trajectory_data.streams[PRIMARY_STREAM].dit_trajectory
+            self.assertEqual(traj.latents.shape, (1, 1, 4, 4, 4))
+            self.assertTrue(torch.equal(traj.latents[0, 0], initial_latents[0]))
+            self.assertTrue(torch.equal(traj.timesteps, expected_timesteps[:1]))
+            self.assertTrue(torch.equal(traj.sigmas, expected_sigmas[:1]))
+            self.assertTrue(torch.equal(traj.uncut_timesteps, expected_timesteps))
+            self.assertTrue(torch.equal(traj.uncut_sigmas, expected_sigmas))
+            if return_env:
+                self.assertIsNotNone(output.rollout_trajectory_data.denoising_env)
+            else:
+                self.assertIsNone(output.rollout_trajectory_data.denoising_env)
+
+        # Direct call inside rollout_scope still propagates ZeroStepRolloutComplete
+        # while preserving the published rollout_trajectory_data.
+        direct_batch = Req(
+            sampling_params=SamplingParams(
+                prompt="test",
+                rollout=True,
+                rollout_return_dit_trajectory=True,
+                rollout_return_denoising_env=False,
+                rollout_return_generated_output=False,
+                rollout_stop_step_index=-1,
+            )
+        )
+        direct_batch.scheduler = FlowMatchEulerDiscreteScheduler(shift=3.0)
+        direct_batch.scheduler.set_timesteps(4)
+        direct_batch.timesteps = direct_batch.scheduler.timesteps.clone()
+        direct_batch.latents = initial_latents.clone()
+        with self.assertRaises(ZeroStepRolloutComplete):
+            with rollout_scope(direct_batch):
+                _prepare_primary_stream(direct_batch, _MockPipelineConfig())
+                init_rollout_env_if_enabled(
+                    batch=direct_batch,
+                    pos_cond_kwargs=None,
+                    neg_cond_kwargs=None,
+                    pipeline_config=_MockPipelineConfig(),
+                )
+        self.assertIsNotNone(direct_batch.rollout_trajectory_data)
+        self.assertEqual(direct_batch.rollout_controllers, {})
+
 
 if __name__ == "__main__":
     unittest.main()

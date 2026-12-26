@@ -205,6 +205,36 @@ class PipelineExecutor(ABC):
             profiler.step_stage()
 
     @staticmethod
+    def _zero_step_rollout_output_if_done(payload: Any) -> Any | None:
+        """Return ``OutputBatch`` immediately once all requests in ``payload``
+        have published a zero-step rollout, skipping all post-denoising stages."""
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+            rollout_output_without_decode,
+        )
+
+        if isinstance(payload, Req):
+            if (
+                payload.rollout
+                and payload.rollout_stop_step_index == -1
+                and payload.rollout_trajectory_data is not None
+            ):
+                return rollout_output_without_decode(payload)
+            return None
+        if (
+            isinstance(payload, list)
+            and payload
+            and all(
+                isinstance(req, Req)
+                and req.rollout
+                and req.rollout_stop_step_index == -1
+                and req.rollout_trajectory_data is not None
+                for req in payload
+            )
+        ):
+            return [rollout_output_without_decode(req) for req in payload]
+        return None
+
+    @staticmethod
     def retain_stage_output(current, result):
         if not isinstance(result, OutputBatch):
             return result
