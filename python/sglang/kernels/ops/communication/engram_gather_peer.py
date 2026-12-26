@@ -31,19 +31,26 @@ def _engram_gather_peer(
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
     FP8_FROM_BYTES: tl.constexpr,
+    COLS_PER_RANK: tl.constexpr = 0,
 ):
     # The body of both peer gather kernels below.
     tok = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
     col_ok = cols < n_cols
     idx = tl.load(ids_ptr + tok * ids_stride + cols, mask=col_ok, other=0).to(tl.int64)
-    # Owner = the last shard whose first row is <= idx; starts is padded to a
-    # power of two with int64 max, so the search never runs past a real shard.
-    owner = tl.zeros([ROWS], dtype=tl.int32)
-    for step in tl.static_range(LOG2_WORLD):
-        probe = owner + (1 << (LOG2_WORLD - 1 - step))
-        start = tl.load(starts_ptr + probe)
-        owner = tl.where(start <= idx, probe, owner)
+    if COLS_PER_RANK > 0:
+        # Hash columns divide evenly across ranks and each rank owns whole
+        # per-head subtables in column order, so the column index directly
+        # identifies the owning shard without searching row boundaries.
+        owner = tl.where(col_ok, cols // COLS_PER_RANK, 0).to(tl.int32)
+    else:
+        # Owner = the last shard whose first row is <= idx; starts is padded to a
+        # power of two with int64 max, so the search never runs past a real shard.
+        owner = tl.zeros([ROWS], dtype=tl.int32)
+        for step in tl.static_range(LOG2_WORLD):
+            probe = owner + (1 << (LOG2_WORLD - 1 - step))
+            start = tl.load(starts_ptr + probe)
+            owner = tl.where(start <= idx, probe, owner)
     # Bases are pre-biased by each shard's first row, so a global id indexes them.
     offs = tl.arange(0, DIM)
     mask = col_ok[:, None]
@@ -83,6 +90,7 @@ def _engram_gather_peer_kernel(
     LOG2_WORLD: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    COLS_PER_RANK: tl.constexpr = 0,
 ):
     _engram_gather_peer(
         ids_ptr,
@@ -99,6 +107,7 @@ def _engram_gather_peer_kernel(
         E8M0_ZERO,
         MXFP4,
         False,
+        COLS_PER_RANK,
     )
 
 
@@ -117,6 +126,7 @@ def _engram_gather_peer_bytes_kernel(
     LOG2_WORLD: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    COLS_PER_RANK: tl.constexpr = 0,
 ):
     # GPUs without FP8 types (before SM89): e4m3 rows are decoded from bytes.
     _engram_gather_peer(
@@ -134,6 +144,7 @@ def _engram_gather_peer_bytes_kernel(
         E8M0_ZERO,
         MXFP4,
         True,
+        COLS_PER_RANK,
     )
 
 
@@ -154,6 +165,7 @@ def engram_gather_peer(
     dim: int,
     block_size: int,
     mxfp4: bool = False,
+    cols_per_rank: int = 0,
 ) -> torch.Tensor:
     """Gather ``ids`` ([T, C] int, unit column stride) into ``out`` ([T, C, dim]
     bf16, contiguous), reading each id from the shard that owns it.
@@ -187,6 +199,7 @@ def engram_gather_peer(
             LOG2_WORLD=world.bit_length() - 1,
             E8M0_ZERO=_E8M0_ZERO,
             MXFP4=mxfp4,
+            COLS_PER_RANK=cols_per_rank,
             num_warps=4,
         )
     return out

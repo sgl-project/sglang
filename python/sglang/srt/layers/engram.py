@@ -1062,6 +1062,28 @@ class _HostTable:
             logger.info(msg)
 
 
+def _resolve_peer_cols_per_rank(
+    column_bounds: Optional[tuple[int, ...]],
+    shards: list[tuple[int, int]],
+    *,
+    is_direct_peer: bool = True,
+) -> tuple[int, int]:
+    """Return (cols_per_rank, expected_cols) when every shard owns whole
+    contiguous hash columns, or (0, 0) to fall back to row binary search."""
+    if not is_direct_peer or column_bounds is None or len(column_bounds) <= 1:
+        return 0, 0
+    world = len(shards)
+    n_cols = len(column_bounds) - 1
+    k = cols_per_rank(n_cols, world)
+    if k is not None and all(
+        shards[r]
+        == (column_bounds[r * k], column_bounds[(r + 1) * k] - column_bounds[r * k])
+        for r in range(world)
+    ):
+        return k, n_cols
+    return 0, 0
+
+
 class _PeerShards:
     """One rank's engram row shard in exportable device memory (CUDA VMM), with
     every TP peer's shard mapped into this process after `connect`.
@@ -1073,7 +1095,16 @@ class _PeerShards:
     process.
     """
 
-    def __init__(self, rows: int, dim: int, group, *, mxfp4: bool = False, prop=None):
+    def __init__(
+        self,
+        rows: int,
+        dim: int,
+        group,
+        *,
+        mxfp4: bool = False,
+        prop=None,
+        column_bounds: Optional[tuple[int, ...]] = None,
+    ):
         from sglang.srt.utils.cuda_vmm_utils import (
             VmmReservation,
             align_up,
@@ -1098,6 +1129,9 @@ class _PeerShards:
         self.w_bias: Optional[torch.Tensor] = None
         self.s_bias: Optional[torch.Tensor] = None
         self.starts: Optional[torch.Tensor] = None
+        self._column_bounds = column_bounds
+        self._cols_per_rank: int = 0
+        self._expected_cols: int = 0
 
     def views(self) -> tuple[torch.Tensor, torch.Tensor]:
         from sglang.srt.utils.cuda_vmm_utils import tensor_from_pointer
@@ -1186,6 +1220,11 @@ class _PeerShards:
         self.w_bias = torch.tensor(w_bias, dtype=torch.int64, device=device)
         self.s_bias = torch.tensor(s_bias, dtype=torch.int64, device=device)
         self.starts = torch.tensor(starts, dtype=torch.int64, device=device)
+        self._cols_per_rank, self._expected_cols = _resolve_peer_cols_per_rank(
+            self._column_bounds,
+            shards,
+            is_direct_peer=type(self) is _PeerShards,
+        )
         torch.cuda.synchronize()
 
     def lookup(self, indices: torch.Tensor) -> torch.Tensor:
@@ -1195,6 +1234,7 @@ class _PeerShards:
         out = torch.empty(
             *flat.shape, self.dim, dtype=torch.bfloat16, device=indices.device
         )
+        cpr = self._cols_per_rank if flat.shape[1] == self._expected_cols else 0
         engram_gather_peer(
             flat,
             out,
@@ -1204,6 +1244,7 @@ class _PeerShards:
             self.dim,
             FP8_BLOCK_SIZE,
             mxfp4=self.mxfp4,
+            cols_per_rank=cpr,
         )
         return out.view(*indices.shape, self.dim)
 
@@ -1590,7 +1631,11 @@ class EngramEmbedding(nn.Module):
             self.scale = nn.Parameter(scale, requires_grad=False)
         elif config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
             self.peer = _PeerShards(
-                self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4
+                self.rows,
+                dim,
+                get_parallel().tp_group,
+                mxfp4=mxfp4,
+                column_bounds=column_bounds,
             )
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
