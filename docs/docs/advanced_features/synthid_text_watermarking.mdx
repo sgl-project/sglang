@@ -22,7 +22,7 @@ Store the configuration in a file readable only by the server account. The keys 
 
 ```bash
 chmod 600 /run/secrets/synthid.json
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen2.5-7B-Instruct \
   --enable-watermark \
   --watermark-algorithm synthid \
@@ -59,7 +59,7 @@ Unwatermarked rows in the same batch draw the same tokens as on a server without
 SynthID supports EAGLE and EAGLE3 with `--speculative-eagle-topk 1`, the default acceptance thresholds of 1, and at most 8 `--speculative-num-draft-tokens`.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --speculative-algorithm EAGLE3 \
   --speculative-draft-model-path lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B \

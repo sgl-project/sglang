@@ -159,6 +159,7 @@ from sglang.srt.managers.mm_utils import (
     require_vision_tower,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -1228,9 +1229,19 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # The tables (freqs_cis, and the flashmla_mega cos/sin cache built from
+        # the same kwargs) are indexed by token position with no clamp. Decode
+        # runs ahead of the committed length -- speculative verify places draft
+        # tokens at seq_len .. seq_len + num_draft_tokens - 1 -- so a request
+        # that reaches context_len == max_position_embeddings reads rows past a
+        # table of exactly max_position_embeddings rows (illegal memory access
+        # in the fused norm/rope kernel). Size the tables like the req_to_token
+        # row, which already covers the decode-ahead. The frequencies depend on
+        # original_seq_len, not seqlen, so rows below max_position_embeddings
+        # are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=get_req_to_token_row_width(config.max_position_embeddings),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -5074,8 +5085,12 @@ class DeepseekV4Model(nn.Module):
             if (
                 local_positions is not None
                 and positions.shape[0] == local_positions.shape[0]
+                and getattr(self.config, "model_type", None) != "deepseek_v41"
             ):
                 forward_batch.positions = positions
+            # V4.1's Engram hashes the full prompt and its compressor restores
+            # global request metadata. Keep the batch positions global; attention
+            # receives the CP-local positions explicitly from the runner.
 
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):

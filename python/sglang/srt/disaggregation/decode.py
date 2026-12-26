@@ -196,6 +196,27 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
+_DEFER_PUBLISH_DEVICE_TYPES = ("cuda", "xpu")
+
+
+def _resolve_defer_publish(
+    *, enable_hisparse: bool, enable_staging: bool, device_available: bool
+) -> bool:
+    # A page-index readback on the WAR-fenced schedule stream would wait on the
+    # in-flight forward, so publish on the next call, off that stream.
+    return (
+        envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
+        and get_schedule().launches_before_result
+        and not enable_hisparse
+        # Staging registers a room only at publish but polls every queued request.
+        and not enable_staging
+        # XPU also needs SGLANG_ENABLE_WAR_BARRIER, which is on by default only on CUDA.
+        and get_device().device in _DEFER_PUBLISH_DEVICE_TYPES
+        and device_available
+        and is_war_barrier_enabled()
+    )
+
+
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.req import Req
@@ -563,7 +584,8 @@ class DecodeRequest:
 
 
 class _PendingPublish(msgspec.Struct, frozen=True):
-    allocated: torch.cuda.Event
+    # A torch.cuda.Event on CUDA, which does not subclass torch.Event.
+    allocated: Any
     decode_req: DecodeRequest
     dst_kv_indices: torch.Tensor
     prefix_len: int
@@ -719,27 +741,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.host_reserved_tokens = 0
         self.host_window_entries = []
         self.gloo_group = parallel.attn_tp_group.cpu_group
+        self._device_module = scheduler.device_module
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
-        # A page-index readback on the WAR-fenced schedule stream would wait on the
-        # in-flight forward, so publish on the next call, off that stream.
-        self._defer_publish = (
-            envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
-            and get_schedule().launches_before_result
-            and not scheduler.enable_hisparse
-            # Staging registers a room only at publish but polls every queued request.
-            and not transfer_queue.enable_staging
-            and torch.cuda.is_available()
-            and is_war_barrier_enabled()
+        self._defer_publish = _resolve_defer_publish(
+            enable_hisparse=scheduler.enable_hisparse,
+            enable_staging=transfer_queue.enable_staging,
+            device_available=self._device_module.is_available(),
         )
+        if parallel.tp_rank == 0:
+            logger.info(
+                "Decode deferred destination publish: %s",
+                "enabled" if self._defer_publish else "disabled",
+            )
         self._pending_publish: List[_PendingPublish] = []
-        # Assumes nothing else in-process draws priority -1 (true for srt on CUDA),
-        # so this cannot alias a stream that waits on the forward; on ROCm,
+        # Assumes nothing else in-process draws priority -1 (true for srt on CUDA
+        # and XPU), so this cannot alias a stream that waits on the forward; on ROCm,
         # high-priority NCCL streams share the pool, a slot repeating every 32 draws.
         self._publish_stream = (
-            torch.cuda.Stream(priority=-1)
-            if torch.cuda.is_available()
-            and (self._defer_publish or get_schedule().launches_before_result)
+            self._device_module.Stream(priority=-1)
+            if self._defer_publish
+            or (torch.cuda.is_available() and get_schedule().launches_before_result)
             else None
         )
         self.tp_rank = parallel.tp_rank
@@ -1771,7 +1793,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # A take of pages a forward may still use (freed while it ran)
                 # queued its wait for that forward on this stream first, so this
                 # event, and the readback the publish gates on it, follow it.
-                allocated = torch.cuda.Event()
+                allocated = self._device_module.Event()
                 allocated.record()
                 storage = self._storage()
                 # The publish reads these rows' ids back later, off the
@@ -1857,11 +1879,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             else:
                 # A page move since the allocation rebinds these ids on the
                 # schedule stream: read them back after it.
-                self._publish_stream.wait_stream(torch.cuda.current_stream())
+                self._publish_stream.wait_stream(self._device_module.current_stream())
             # End the prealloc hold before publishing so _send_kv_metadata can
             # either record the peer transfer or take a single fresh readback hold.
             storage.end_receive_hold(entry.decode_req.req)
-            with torch.cuda.stream(self._publish_stream):
+            with self._device_module.stream(self._publish_stream):
                 self._publish_destination(
                     decode_req=entry.decode_req,
                     dst_kv_indices=entry.dst_kv_indices,
@@ -1874,7 +1896,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
         # later schedule-stream work, which the forwards wait on.
-        torch.cuda.current_stream().wait_stream(self._publish_stream)
+        self._device_module.current_stream().wait_stream(self._publish_stream)
 
     def state_transfer_payloads(
         self,
@@ -2264,14 +2286,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_pages = kv_to_page_indices(
                 kv_indices, page_size, on_device=True
             ).int()
-            caller_stream = torch.cuda.current_stream()
+            caller_stream = self._device_module.current_stream()
             publish_stream = self._publish_stream
             if (
                 wait_for_forward
                 and publish_stream is None
                 and torch.cuda.is_available()
             ):
-                publish_stream = torch.cuda.Stream(priority=-1)
+                publish_stream = self._device_module.Stream(priority=-1)
                 self._publish_stream = publish_stream
             use_publish_stream = (
                 wait_for_forward
@@ -2282,7 +2304,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 alloc_done = self.scheduler.device_module.Event()
                 alloc_done.record(stream=caller_stream)
                 publish_stream.wait_event(alloc_done)
-                stream_ctx = torch.cuda.stream(publish_stream)
+                stream_ctx = self._device_module.stream(publish_stream)
                 event_stream = publish_stream
                 stage_stream = publish_stream
             else:
@@ -2303,7 +2325,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     forward_done = self.scheduler.device_module.Event()
                     forward_done.record(stream=self.scheduler.forward_stream)
                     event_stream.wait_event(forward_done)
-                readback_ready = torch.cuda.Event()
+                readback_ready = self._device_module.Event()
                 readback_ready.record(stream=event_stream)
         else:
             page_indices = self._transfer_page_indices(
