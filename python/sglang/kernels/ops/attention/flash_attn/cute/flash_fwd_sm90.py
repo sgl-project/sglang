@@ -61,6 +61,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         is_split_kv: bool = False,
         registers: Sm90Registers,
         fp8_kv_dequant: bool = False,
+        fp8_kv_mma: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -70,16 +71,30 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         self.num_mma_regs, self.num_producer_regs = registers.mma, registers.producer
         self.intra_wg_overlap = intra_wg_overlap
         self.mma_pv_is_rs = mma_pv_is_rs
-        # FP8 e4m3 paged K/V is staged in smem, cast to fp16 by the MMA warpgroups,
-        # and its descales are folded into the softmax scale and the final O scale.
+        # Both FP8 KV paths fold descales into the softmax and final O scales.
         self.fp8_kv_dequant = fp8_kv_dequant
+        self.fp8_kv_mma = fp8_kv_mma
+        if fp8_kv_mma:
+            assert fp8_kv_dequant and self.tile_hdim == self.tile_hdimv == 512
+            # K and V are TMA'd by page; the PV ordering below needs the overlap loop.
+            assert intra_wg_overlap and not paged_kv_non_tma
+            # The e4m3 high term plus e5m2 residual is exact for bf16 Q
+            # when 2^-6 <= |q| <= 464. Both terms use the same scale.
+            self.fp8_res_dtype = cutlass.Float8E5M2
+            # P is scaled before its cast so small probabilities keep precision over
+            # long contexts (down to ~2^-25 of the row max); the inverse joins the
+            # final O scale.
+            self.fp8_p_scale = 256.0
+            # K needs no conversion, so it is TMA'd into one of two sK slots and the
+            # next K load overlaps the current QK.
+            self.num_k_slots_mma = 2
         if fp8_kv_dequant:
-            assert self.dtype == Float16, "FP8-KV dequant computes in fp16"
+            assert self.dtype == Float16, "FP8-KV uses fp16 storage for the cast path"
             # hdim 512: two MMA warpgroups share 64 Q rows and each owns one
             # 256-wide half of O and V. hdim 256: each owns 64 Q rows and reads
             # all of V.
             assert self.tile_hdim == self.tile_hdimv and self.tile_hdim in (256, 512)
-            # The cast writes only slot 0 of sK/sV; one staging slot feeds both.
+            # Both paths use one V stage. FP8 MMA sizes the K pipeline separately.
             assert self.num_stages == 1
             # RS PV leaves no sP, which keeps sQ + sK + sV + sStage within 227 KB.
             assert mma_pv_is_rs and not self.Q_in_regs
@@ -116,23 +131,25 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         return sQ_layout_atom, sK_layout_atom, sV_layout_atom, sO_layout_atom, sP_layout_atom
 
     def _get_tiled_mma(self):
-        # hdim 512 uses two MMA warpgroups along N; each owns one
-        # 256-wide half of S's columns in QK and of O in PV.
+        # At hdim 512 the warpgroups each own 256 output channels. FP8 QK
+        # splits the 64 keys between them, then exchanges the two halves of P.
         atom_layout_n = 2 if max(self.tile_hdim, self.tile_hdimv) > 256 else 1
+        mma_dtype = self.kv_dtype if self.fp8_kv_mma else self.dtype
+        self.qk_atom_n = self.tile_n // atom_layout_n if self.fp8_kv_mma else self.tile_n
         tiled_mma_qk = sm90_utils_basic.make_trivial_tiled_mma(
-            self.dtype,
-            self.dtype,
+            mma_dtype,
+            mma_dtype,
             cute.nvgpu.OperandMajorMode.K,
             cute.nvgpu.OperandMajorMode.K,
             Float32,
             atom_layout_mnk=(self.tile_m // 64, atom_layout_n, 1),
-            tiler_mn=(64, self.tile_n),
+            tiler_mn=(64, self.qk_atom_n),
         )
         tiled_mma_pv = sm90_utils_basic.make_trivial_tiled_mma(
-            self.dtype,
-            self.dtype,
+            mma_dtype,
+            mma_dtype,
             cute.nvgpu.OperandMajorMode.K,
-            cute.nvgpu.OperandMajorMode.MN,
+            cute.nvgpu.OperandMajorMode.K if self.fp8_kv_mma else cute.nvgpu.OperandMajorMode.MN,
             Float32,
             atom_layout_mnk=(self.tile_m // 64, atom_layout_n, 1),
             tiler_mn=(64, min(256, self.tile_hdimv)),
@@ -182,6 +199,32 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 cute.struct.MemRange[self.kv_dtype, cute.cosize(self.sStage_layout)],
                 self.buffer_align_bytes,
             ]
+            if const_expr(self.fp8_kv_mma):
+                sQ_mma_struct, sK_mma_struct, sVt_mma_struct = [
+                    cute.struct.Align[
+                        cute.struct.MemRange[self.kv_dtype, cute.cosize(layout)],
+                        self.buffer_align_bytes,
+                    ]
+                    for layout in (self.sQ_mma_layout, self.sK_layout, self.sVt_mma_layout)
+                ]
+                mbar_ptr_K_mma_struct = cute.struct.MemRange[
+                    cutlass.Int64, self.num_k_slots_mma * 2
+                ]
+
+                # After narrowing Q, its lower half holds the E5M2 residual
+                # and the upper half is free until the epilogue stores O.
+                @cute.struct
+                class SharedStorageQKVMma:
+                    mbar_ptr_Q: mbar_ptr_Q_struct
+                    mbar_ptr_Stage: mbar_ptr_Q_struct
+                    mbar_ptr_K: mbar_ptr_K_mma_struct
+                    sQ: sQ_struct
+                    sQ_mma: sQ_mma_struct
+                    sK: sK_mma_struct
+                    sVt: sVt_mma_struct
+                    sStage: sStage_struct
+
+                return SharedStorageQKVMma
 
             @cute.struct
             class SharedStorageQKVStage:
@@ -303,7 +346,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # FP8-KV: at hdim 512 the two MMA warpgroups split O/V along N
         # (atom_layout_n == 2), so each reads only its half of sV.
         self.v_split_across_wgs = max(self.tile_hdim, self.tile_hdimv) > 256
-        # FP8-KV syncs both warpgroups on every K tile, which rules out ping-pong.
+        # FP8-KV uses both warpgroups on the same tile, which rules out ping-pong.
         self.use_scheduler_barrier = not self.fp8_kv_dequant and (
             (self.num_wg_mma >= 2 and self.tile_hdim <= 128)
             if const_expr(self.intra_wg_overlap)
@@ -317,29 +360,43 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         self.rescale_O_before_gemm = self.tile_hdimv > 128 and self.intra_wg_overlap
         self._setup_attributes()
         # TODO: we prob don't need most of what's in _setup_attributes
-        # FP8-KV: sK/sV hold the fp16 cast of the fp8 tile staged in sStage.
+        # Only the cast path widens the cache tiles in shared memory.
         sK_dtype, sV_dtype = (
             (self.dtype, self.dtype)
-            if const_expr(self.fp8_kv_dequant)
+            if const_expr(self.fp8_kv_dequant and not self.fp8_kv_mma)
             else (mK.element_type, mV.element_type)
         )
+        k_stages = self.num_k_slots_mma if const_expr(self.fp8_kv_mma) else self.num_stages
         sO_dtype = self.o_dtype if const_expr(self.fp8_kv_dequant) else mQ.element_type
         self.sQ_layout, self.sK_layout, self.sV_layout, self.sO_layout = [
             sm90_utils.make_smem_layout(elem_type, LayoutEnum.ROW_MAJOR, shape, stage)
             for elem_type, shape, stage in [
                 (mQ.element_type, (self.tile_m, self.tile_hdim), None),
-                (sK_dtype, (self.tile_n, self.tile_hdim), self.num_stages),
+                (sK_dtype, (self.tile_n, self.tile_hdim), k_stages),
                 (sV_dtype, (self.tile_n, self.tile_hdimv), self.num_stages),
                 # sO aliases sQ in the compute dtype; SplitKV does not stage O through it.
                 # FP8-KV stores O in its own (16-bit) dtype.
                 (sO_dtype, (self.tile_m, self.tile_hdimv), None),
             ]
         ]
-        # One fp8 staging tile serves both K and V (tile_hdim == tile_hdimv).
+        # FP8 MMA loads K directly into sK, leaving the staging tile for V.
         self.sStage_layout = None
+        self.sQ_mma_layout = None
+        self.sVt_mma_layout = None
         if const_expr(self.fp8_kv_dequant):
             self.sStage_layout = sm90_utils.make_smem_layout(
                 self.kv_dtype, LayoutEnum.ROW_MAJOR, (self.tile_n, self.tile_hdim), 1
+            )
+        if const_expr(self.fp8_kv_mma):
+            self.sQ_mma_layout = sm90_utils.make_smem_layout(
+                self.kv_dtype, LayoutEnum.ROW_MAJOR, (self.tile_m, self.tile_hdim), None
+            )
+            # V^T as (head_dim_v, tile_n), K-major: the PV B operand.
+            self.sVt_mma_layout = sm90_utils.make_smem_layout(
+                self.kv_dtype,
+                LayoutEnum.ROW_MAJOR,
+                (self.tile_hdimv, self.tile_n),
+                self.num_stages,
             )
         self.sP_layout = None
         if const_expr(not self.mma_pv_is_rs):
@@ -511,6 +568,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             self.sO_layout,
             self.sP_layout,
             self.sStage_layout,
+            self.sQ_mma_layout,
+            self.sVt_mma_layout,
             self.gmem_tiled_copy_Q,
             self.gmem_tiled_copy_K,
             self.gmem_tiled_copy_V,
@@ -560,6 +619,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sO_layout: cute.ComposedLayout,
         sP_layout: cute.ComposedLayout | None,
         sStage_layout: cute.ComposedLayout | None,
+        sQ_mma_layout: cute.ComposedLayout | None,
+        sVt_mma_layout: cute.ComposedLayout | None,
         gmem_tiled_copy_Q: cute.TiledCopy,
         gmem_tiled_copy_K: cute.TiledCopy,
         gmem_tiled_copy_V: cute.TiledCopy,
@@ -615,6 +676,15 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             pipeline_stage = self._make_pipeline_stage(
                 storage.mbar_ptr_Stage.data_ptr(), tma_warp, load_threads, mma_warps
             )
+            if const_expr(self.fp8_kv_mma):
+                pipeline_k = pipeline_custom.PipelineTmaAsync.create(
+                    barrier_storage=storage.mbar_ptr_K.data_ptr(),
+                    num_stages=self.num_k_slots_mma,
+                    producer_group=tma_warp,
+                    consumer_group=mma_warps,
+                    tx_count=self.tma_copy_bytes["K"],
+                    defer_sync=True,
+                )
         elif const_expr(self.use_tma_KV):
             pipeline_k = pipeline_custom.PipelineTmaAsync.create(
                 barrier_storage=storage.mbar_ptr_K.data_ptr(),
@@ -659,22 +729,42 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # Get shared memory buffer
         # ///////////////////////////////////////////////////////////////////////////////
         sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner, dtype=self.q_dtype)
-        # FP8-KV with bf16 Q: the QK MMA reads an fp16 view of the same bytes,
-        # which the MMA warpgroups narrow in place once per tile.
         sQ_mma = sQ
-        if const_expr(self.q_dtype != self.dtype):
+        sQ_res = None
+        sExchange = None
+        if const_expr(self.fp8_kv_mma):
+            sQ_mma = storage.sQ_mma.get_tensor(
+                sQ_mma_layout.outer, swizzle=sQ_mma_layout.inner
+            )
+            sQ_res = storage.sQ.get_tensor(
+                sQ_mma_layout.outer, swizzle=sQ_mma_layout.inner, dtype=self.fp8_res_dtype
+            )
+            # Per lane: 16 bytes each for P_hi and P_res, two FP32 row statistics.
+            # Lanes are contiguous so each word transfer is bank conflict free.
+            layout = cute.make_layout((self.num_threads_per_warp_group, 10, 2))
+            half_bytes = cute.cosize(sQ_mma_layout)
+            assert cute.cosize(layout) * 4 <= half_bytes
+            base = cute.recast_ptr(storage.sQ.data_ptr(), dtype=Int32) + half_bytes // 4
+            sExchange = cute.make_tensor(base, layout)
+        elif const_expr(self.q_dtype != self.dtype):
             sQ_mma = storage.sQ.get_tensor(
                 sQ_layout.outer, swizzle=sQ_layout.inner, dtype=self.dtype
             )
         sK = storage.sK.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
-        if const_expr(not self.Q_in_regs):
-            sV = storage.sV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
-        else:
-            sV = storage.sQ.get_tensor(
-                sV_layout.outer, swizzle=sV_layout.inner, dtype=mV.element_type
+        if const_expr(self.fp8_kv_mma):
+            sVt = storage.sVt.get_tensor(
+                sVt_mma_layout.outer, swizzle=sVt_mma_layout.inner
             )
-        # Transpose view of V to tensor with layout (head_dim_v, tile_n) for tiled mma
-        sVt = layout_utils.transpose_view(sV)
+            sV = layout_utils.transpose_view(sVt)
+        else:
+            if const_expr(not self.Q_in_regs):
+                sV = storage.sV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
+            else:
+                sV = storage.sQ.get_tensor(
+                    sV_layout.outer, swizzle=sV_layout.inner, dtype=mV.element_type
+                )
+            # Transpose view of V to tensor with layout (head_dim_v, tile_n) for tiled mma
+            sVt = layout_utils.transpose_view(sV)
         sP = None
         if const_expr(sP_layout is not None):
             sP = storage.sP.get_tensor(sP_layout.outer, swizzle=sP_layout.inner)
@@ -751,6 +841,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     block_info,
                     SeqlenInfoCls,
                     TileSchedulerCls,
+                    sK=sK,
+                    pipeline_k=pipeline_k,
                 )
             else:
                 self.load(
@@ -813,10 +905,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 sStage,
                 pipeline_stage,
                 descale_tensors,
+                sQ_res,
+                sExchange,
             )
 
     def _make_pipeline_stage(self, barrier_storage, tma_warp, load_threads, mma_warps):
-        # One fp8 staging slot: K and V tiles alternate through it in consumer order.
+        # The cast path stages both K and V. FP8 MMA only stages V.
         if const_expr(self.use_tma_KV):
             return pipeline_custom.PipelineTmaAsync.create(
                 barrier_storage=barrier_storage,
@@ -1195,14 +1289,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         block_info: BlockInfo,
         SeqlenInfoCls: Callable,
         TileSchedulerCls: Callable,
+        sK: cute.Tensor,
+        pipeline_k: Optional[pipeline.PipelineAsync],
     ):
         """FP8-KV producer: streams fp8 K/V tiles through the single sStage slot in
-        the order the MMA warpgroups cast them (see the FP8-KV consumer section)."""
+        the order the MMA warpgroups cast them (see the FP8-KV consumer section).
+        With FP8 MMA, K goes straight to its sK slot and only V uses sStage."""
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
         tidx, _, _ = cute.arch.thread_idx()
         is_kv_load_warp = warp_idx_in_wg == 0 or const_expr(not self.use_tma_KV)
         q_producer_phase = Int32(1)
         stage_phase = Int32(1)
+        k_producer_state = None
+        if const_expr(self.fp8_kv_mma):
+            k_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.num_k_slots_mma
+            )
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
@@ -1214,14 +1316,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 else head_idx
             )
             mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
-            stage = partial(
-                self._stage_kv_tile,
-                self._make_stage_copy(
-                    mK, mV, sStage, tma_atom_K, tma_atom_V, mPageTable, batch_idx,
-                    head_idx_kv, tidx, seqlen.seqlen_k,
-                ),
-                pipeline_stage=pipeline_stage,
+            stage_copy = self._make_stage_copy(
+                mK, mV, sStage, tma_atom_K, tma_atom_V, mPageTable, batch_idx,
+                head_idx_kv, tidx, seqlen.seqlen_k, sK,
             )
+            stage = partial(self._stage_kv_tile, stage_copy, pipeline_stage=pipeline_stage)
             n_block_min, n_block_max = block_info.get_n_block_min_max(
                 seqlen, m_block, split_idx
             )
@@ -1239,7 +1338,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     q_producer_phase,
                 )
                 if is_kv_load_warp:
-                    if const_expr(self.intra_wg_overlap):
+                    if const_expr(self.fp8_kv_mma):
+                        # Same order as the cast path below, but K has its own pipeline,
+                        # so only the V loads advance the staging phase.
+                        load_k = partial(self._load_k_slot, stage_copy, pipeline_k)
+                        load_k(n_block_max - 1, k_producer_state)
+                        k_producer_state.advance()
+                        for i in cutlass.range(n_block_max - 1 - n_block_min, unroll=1):
+                            n_block = n_block_max - 2 - i
+                            load_k(n_block, k_producer_state)
+                            k_producer_state.advance()
+                            stage(n_block=n_block + 1, K_or_V="V", phase=stage_phase)
+                            stage_phase ^= 1
+                        stage(n_block=n_block_min, K_or_V="V", phase=stage_phase)
+                        stage_phase ^= 1
+                    elif const_expr(self.intra_wg_overlap):
                         stage(n_block=n_block_max - 1, K_or_V="K", phase=stage_phase)
                         stage_phase ^= 1
                         for i in cutlass.range(n_block_max - 1 - n_block_min, unroll=1):
@@ -1307,6 +1420,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         head_idx_kv: Int32,
         tidx: Int32,
         seqlen_k: Int32,
+        sK: cute.Tensor,
     ) -> SimpleNamespace:
         if const_expr(self.use_tma_KV):
             # page_size == tile_n: one TMA box per page, indexed through the page table.
@@ -1319,7 +1433,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 for mX in (mK, mV)
             ]
             copy_K, _, _ = copy_utils.tma_get_copy_fn(
-                tma_atom_K, 0, cute.make_layout(1), gK, sStage
+                tma_atom_K, 0, cute.make_layout(1), gK,
+                sK if const_expr(self.fp8_kv_mma) else sStage,
             )
             copy_V, _, _ = copy_utils.tma_get_copy_fn(
                 tma_atom_V, 0, cute.make_layout(1), gV, sStage
@@ -1377,6 +1492,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             pipeline_stage.producer_commit_w_index(0)
 
     @cute.jit
+    def _load_k_slot(
+        self,
+        stage_copy: SimpleNamespace,
+        pipeline_k: pipeline.PipelineAsync,
+        n_block: Int32,
+        k_state: pipeline.PipelineState,
+    ):
+        page_idx = stage_copy.mPageTable[stage_copy.batch_idx, n_block]
+        pipeline_k.producer_acquire(k_state)
+        stage_copy.copy_K(
+            src_idx=page_idx,
+            dst_idx=k_state.index,
+            tma_bar_ptr=pipeline_k.sync_object_full.get_barrier(k_state.index),
+        )
+
+    @cute.jit
     def mma(
         self,
         tiled_mma_qk: cute.TiledMma,
@@ -1408,6 +1539,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sStage: Optional[cute.Tensor] = None,
         pipeline_stage: Optional[pipeline.PipelineAsync] = None,
         descale_tensors=None,
+        sQ_res: Optional[cute.Tensor] = None,
+        sExchange: Optional[cute.Tensor] = None,
     ):
         warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
         warp_group_thread_layout = cute.make_layout(
@@ -1441,7 +1574,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
         q_consumer_phase = Int32(0)
         kv_consumer_state = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Consumer, self.num_stages
+            pipeline.PipelineUserType.Consumer,
+            self.num_k_slots_mma if const_expr(self.fp8_kv_mma) else self.num_stages,
         )
 
         tile_scheduler = TileSchedulerCls()
@@ -1458,7 +1592,46 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             scores_scale = cute.make_rmem_tensor_like(softmax.row_max, Float32)
 
         dequant = None
-        if const_expr(self.fp8_kv_dequant):
+        mma_fp8 = None
+        if const_expr(self.fp8_kv_mma):
+            mma_fp8 = self._make_fp8_mma(
+                tiled_mma_qk,
+                tSrQ,
+                tSrK,
+                sQ,
+                sQ_mma,
+                sQ_res,
+                sK,
+                sVt,
+                sStage,
+                pipeline_k,
+                pipeline_stage,
+                tidx,
+                warp_group_idx,
+                warp_group_thread_layout(warp_group_idx),
+                tOrP,
+                sExchange,
+            )
+            mma_one_n_block_all = partial(
+                self.mma_one_n_block_intrawg_overlap_fp8_mma,
+                acc_O=acc_O,
+                check_inf=True,
+                scores_scale=scores_scale,
+                mma_fp8=mma_fp8,
+            )
+            process_first_half_block = partial(
+                self.first_half_block_overlap_fp8_mma,
+                scores_scale=scores_scale,
+                acc_O=acc_O,
+                mma_fp8=mma_fp8,
+            )
+            process_last_half_block = partial(
+                self.last_half_block_overlap_fp8_mma,
+                scores_scale=scores_scale,
+                acc_O=acc_O,
+                mma_fp8=mma_fp8,
+            )
+        elif const_expr(self.fp8_kv_dequant):
             dequant = self._make_fp8_kv_dequant(
                 sQ, sQ_mma, sK, sV, sStage, pipeline_stage, tidx, warp_group_idx
             )
@@ -1536,6 +1709,8 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     softmax_scale,
                     num_rows=cute.size(softmax.row_max),
                 )
+                if const_expr(self.fp8_kv_mma):
+                    v_descale = v_descale * Float32(1.0 / self.fp8_p_scale)
 
             mask = AttentionMaskCls(seqlen)
             mask_fn = partial(
@@ -1570,7 +1745,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             if q_loaded:
                 pipeline_q.consumer_wait_w_index_phase(0, q_consumer_phase)
                 q_consumer_phase ^= 1
-                if const_expr(self.q_dtype != self.dtype):
+                if const_expr(self.fp8_kv_mma):
+                    self._quantize_q_fp8(mma_fp8)
+                elif const_expr(self.q_dtype != self.dtype):
                     self._narrow_q_fp16(dequant)
             O_should_accumulate = False
             if not q_loaded:
@@ -1714,6 +1891,10 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         else:
                             sink_val.fill(-Float32.inf)
 
+            if const_expr(self.fp8_kv_mma):
+                # Merge the per-lane sums before finalize reduces each quad
+                # and accounts for the sink once.
+                self._exchange_stats(mma_fp8, softmax_tile.row_sum, is_max=False)
             # normalize acc_O by row_sum and calculate the lse
             row_scale = softmax_tile.finalize(final_scale=v_descale, sink_val=sink_val)
             softmax_tile.rescale_O(acc_O, row_scale)
@@ -1979,6 +2160,569 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 barrier_id=int(NamedBarrierFwd.DequantVFull),
                 number_of_threads=self.num_mma_threads,
             )
+
+    # ///////////////////////////////////////////////////////////////////////////////
+    # FP8-MMA consumer (fp8_kv_mma, hdim 512). The tile order is the cast path's
+    # with intra-WG overlap, but K has its own two-slot pipeline and V alone goes
+    # through sStage. kv_consumer_state has two stages and advances once per block,
+    # so its (index, phase) addresses K's slot and its index is the one-slot V
+    # staging phase; both stay valid across tiles.
+    # ///////////////////////////////////////////////////////////////////////////////
+
+    def _make_fp8_mma(
+        self,
+        tiled_mma_qk: cute.TiledMma,
+        tSrQ: cute.Tensor,
+        tSrK: cute.Tensor,
+        sQ: cute.Tensor,
+        sQ_mma: cute.Tensor,
+        sQ_res: cute.Tensor,
+        sK: cute.Tensor,
+        sVt: cute.Tensor,
+        sStage: cute.Tensor,
+        pipeline_k: pipeline.PipelineAsync,
+        pipeline_stage: pipeline.PipelineAsync,
+        tidx: Int32,
+        warp_group_idx: Int32,
+        wg_thr_layout,
+        tOrP: cute.Tensor,
+        sExchange: cute.Tensor,
+    ) -> SimpleNamespace:
+        # Trace-time setup (plain Python, called from the jit mma()).
+        tiled_mma_qk_res = sm90_utils_basic.make_trivial_tiled_mma(
+            self.fp8_res_dtype,
+            self.kv_dtype,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            Float32,
+            atom_layout_mnk=(self.tile_m // 64, 2, 1),
+            tiler_mn=(64, self.qk_atom_n),
+        )
+        _, tSrQ_res, _ = sm90_utils.partition_fragment_ABC(
+            tiled_mma_qk_res.get_slice(wg_thr_layout),
+            (self.tile_m, self.tile_n, self.tile_hdim),
+            sQ_res,
+            sK,
+        )
+        pv = self._make_pv_scratch(sVt, wg_thr_layout, pv_cols=64)
+        # One 256-thread pass splits the bf16 Q tile.
+        vec = 8
+        thr_copy_Q = copy_utils.tiled_copy_2d(
+            self.kv_dtype, self.tile_hdim // vec, self.num_mma_threads, num_copy_elems=vec
+        ).get_slice(tidx)
+        # V: each warpgroup transposes the 256-wide half of V its own PV reads,
+        # LDSM.T -> PRMT -> STSM (FA3's FP8 V transpose). Static half coordinates
+        # keep the 128-bit alignment that STSM needs.
+        half = self.tile_hdimv // 2
+        sStageVt = layout_utils.transpose_view(sStage[None, None, 0])
+        sVt0 = sVt[None, None, 0]
+        ldsm_copy = cute.make_tiled_copy_tv(
+            cute.make_copy_atom(cute.nvgpu.warp.LdMatrix8x8x16bOp(True, 4), self.kv_dtype),
+            cute.make_layout((32, 4, 1, 1), stride=(4, 1, 0, 0)),
+            cute.make_layout((2, 2, 1, 4), stride=(1, 2, 16, 4)),
+        )
+        # FA3's bank-conflict-free STSM layout permutes V's output columns;
+        # _permute_output_fp8 undoes it on O once per tile.
+        stsm_copy = cute.make_tiled_copy_tv(
+            cute.make_copy_atom(cute.nvgpu.warp.StMatrix8x8x16bOp(False, 4), self.kv_dtype),
+            cute.make_layout((8, 4, 4, 1), stride=(4, 1, 32, 0)),
+            cute.make_layout((1, 4, 2, 2), stride=(0, 1, 4, 8)),
+        )
+        wg_tidx = tidx % self.num_threads_per_warp_group
+        ldsm_thr = ldsm_copy.get_slice(wg_tidx)
+        stsm_thr = stsm_copy.get_slice(wg_tidx)
+        tStage_V, tsVt = [], []
+        for h in range(2):
+            tS = ldsm_thr.partition_S(
+                cute.flat_divide(cute.local_tile(sStageVt, (half, self.tile_n), (h, 0)), (64, 8))
+            )
+            tD = stsm_thr.partition_D(
+                cute.flat_divide(cute.local_tile(sVt0, (half, self.tile_n), (h, 0)), (8, 16))
+            )
+            tStage_V.append(cute.group_modes(tS, 1, cute.rank(tS)))
+            tsVt.append(cute.group_modes(tD, 1, cute.rank(tD)))
+        qk_fn = partial(
+            self._gemm_qk_fp8_compensated,
+            tiled_mma_qk,
+            tiled_mma_qk_res.op,
+            (self.tile_m, self.tile_n),
+            # The residual term goes first, while the running sum is still small.
+            tSrQ_res,
+            tSrQ,
+            tSrK,
+        )
+        return SimpleNamespace(
+            qk_fn=qk_fn,
+            qk_shape=tiled_mma_qk.partition_shape_C((self.tile_m, self.tile_n)),
+            sExchange=sExchange,
+            lane=tidx % self.num_threads_per_warp_group,
+            pv=pv,
+            tOrP=tOrP,
+            tOrP_res=cute.make_rmem_tensor(tOrP.layout, self.fp8_res_dtype),
+            pipeline_k=pipeline_k,
+            pipeline_stage=pipeline_stage,
+            warp_group_idx=warp_group_idx,
+            tQsrc=thr_copy_Q.partition_S(sQ),
+            tQhi=thr_copy_Q.partition_D(sQ_mma),
+            tQres=thr_copy_Q.partition_D(sQ_res),
+            ldsm_copy=ldsm_copy,
+            stsm_copy=stsm_copy,
+            tStage_V0=tStage_V[0],
+            tStage_V1=tStage_V[1],
+            tsVt0=tsVt[0],
+            tsVt1=tsVt[1],
+        )
+
+    @cute.jit
+    def _quantize_q_fp8(self, m: SimpleNamespace):
+        """Split bf16 Q into an e4m3 high term and an e5m2 residual."""
+        rQ = cute.make_rmem_tensor_like(m.tQsrc)
+        rHi = cute.make_rmem_tensor_like(m.tQhi)
+        rRes = cute.make_rmem_tensor_like(m.tQres)
+        cute.autovec_copy(m.tQsrc, rQ)
+        q = rQ.load().to(Float32)
+        q_hi = q.to(self.kv_dtype)
+        rHi.store(q_hi)
+        rRes.store((q - q_hi.to(Float32)).to(self.fp8_res_dtype))
+        cute.autovec_copy(rHi, m.tQhi)
+        # Every thread holds its Q values in registers before sQ is overwritten.
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.NarrowQ), number_of_threads=self.num_mma_threads
+        )
+        cute.autovec_copy(rRes, m.tQres)
+        cute.arch.fence_view_async_shared()
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.NarrowQ), number_of_threads=self.num_mma_threads
+        )
+
+    @cute.jit
+    def _gemm_qk_fp8_compensated(
+        self,
+        tiled_mma: cute.TiledMma,
+        res_op,
+        shape,
+        tQ_first: cute.Tensor,
+        tQ_second: cute.Tensor,
+        tK: cute.Tensor,
+        B_idx: Int32,
+        mid: Optional[Callable] = None,
+        split_acc: Optional[cute.Tensor] = None,
+        acc: Optional[cute.Tensor] = None,
+    ):
+        if const_expr(acc is None):
+            acc = cute.make_rmem_tensor(tiled_mma.partition_shape_C(shape), Float32)
+        rK = tK[None, None, None, B_idx]
+        if const_expr(split_acc is None):
+            # First block: a private second accumulator, waited for and folded here.
+            acc2 = cute.make_rmem_tensor(tiled_mma.partition_shape_C(shape), Float32)
+            self._gemm_qk_fp8_split(
+                tiled_mma, res_op, acc, acc2, tQ_first, tQ_second, rK, None
+            )
+            warpgroup.wait_group(0)
+            self._fold_qk_split(acc, acc2)
+        else:
+            # The caller waits and folds split_acc before it reuses the scratch.
+            self._gemm_qk_fp8_split(
+                tiled_mma, res_op, acc, split_acc, tQ_first, tQ_second, rK, mid
+            )
+        return acc
+
+    @cute.jit
+    def _gemm_qk_fp8_split(
+        self,
+        tiled_mma: cute.TiledMma,
+        res_op,
+        acc: cute.Tensor,
+        acc2: cute.Tensor,
+        tA_res: cute.Tensor,
+        tA_hi: cute.Tensor,
+        rK: cute.Tensor,
+        mid: Optional[Callable],
+    ):
+        # Splitting K avoids ptxas serializing the WGMMAs (C7511).
+        # Use the same reduction order for causal and image masks.
+        nk = const_expr(cute.size(tA_hi.shape[2]))
+        warpgroup.fence()
+        for t in cutlass.range_constexpr(2):
+            tA = tA_res if const_expr(t == 0) else tA_hi
+            if const_expr(t == 1 and mid is not None):
+                mid()
+                warpgroup.fence()
+            for k in cutlass.range_constexpr(nk):
+                atom = cute.make_mma_atom(res_op if const_expr(t == 0) else tiled_mma.op)
+                # Only the first step into each accumulator starts from zero.
+                atom.set(
+                    warpgroup.Field.ACCUMULATE, not (t == 0 and (k == 0 or k == nk // 2))
+                )
+                tC = acc if const_expr(k < nk // 2) else acc2
+                cute.gemm(atom, tC, tA[None, None, k], rK[None, None, k], tC)
+        warpgroup.commit_group()
+
+    @cute.jit
+    def _fold_qk_split(self, acc: cute.Tensor, acc2: cute.Tensor):
+        for i in cutlass.range_constexpr(cute.size(acc)):
+            acc[i] = acc[i] + acc2[i]
+
+    def _make_pv_scratch(self, sVt: cute.Tensor, wg_thr_layout, pv_cols: int):
+        """PV in pv_cols-wide column chunks: one 64 x pv_cols WGMMA per warpgroup into
+        an fp32 scratch that is added to O after each chunk."""
+        half = self.tile_hdimv // 2
+        assert half % pv_cols == 0
+        tiled_mma = sm90_utils_basic.make_trivial_tiled_mma(
+            self.kv_dtype,
+            self.kv_dtype,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            Float32,
+            atom_layout_mnk=(self.tile_m // 64, 2, 1),
+            tiler_mn=(64, pv_cols),
+            a_source=warpgroup.OperandSource.RMEM,
+        )
+        tiled_mma_res = sm90_utils_basic.make_trivial_tiled_mma(
+            self.fp8_res_dtype,
+            self.kv_dtype,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            Float32,
+            atom_layout_mnk=(self.tile_m // 64, 2, 1),
+            tiler_mn=(64, pv_cols),
+            a_source=warpgroup.OperandSource.RMEM,
+        )
+        wg_mma = tiled_mma.get_slice(wg_thr_layout)
+        # Rows [c * pv_cols, (c + 1) * pv_cols) of each warpgroup's half of sVt.
+        chunk_layout = cute.make_layout(
+            ((8, pv_cols // 8, 2), (self.tile_n, 1), (1, 1)),
+            stride=((self.tile_n, 8 * self.tile_n, half * self.tile_n), (1, 0), (0, 0)),
+        )
+        tVs = []
+        acc = None
+        for c in range(half // pv_cols):
+            sVt_c = cute.make_tensor(sVt.iterator + c * pv_cols * self.tile_n, chunk_layout)
+            acc, _, tV_c = sm90_utils.partition_fragment_ABC(
+                wg_mma, (self.tile_m, 2 * pv_cols, self.tile_n), None, sVt_c
+            )
+            tVs.append(tV_c)
+        return SimpleNamespace(
+            tiled_mma=tiled_mma, tiled_mma_res=tiled_mma_res, acc=acc, tVs=tVs, n8=pv_cols // 8
+        )
+
+    @cute.jit
+    def _issue_pv_chunk(self, m: SimpleNamespace, c: cutlass.Constexpr[int]):
+        pv = m.pv
+        tV = pv.tVs[c][None, None, None, 0]
+        warpgroup.fence()
+        a_hi = cute.make_mma_atom(pv.tiled_mma.op)
+        a_res = cute.make_mma_atom(pv.tiled_mma_res.op)
+        a_hi.set(warpgroup.Field.ACCUMULATE, False)
+        a_res.set(warpgroup.Field.ACCUMULATE, True)
+        for k in cutlass.range_constexpr(cute.size(m.tOrP.shape[2])):
+            cute.gemm(a_hi, pv.acc, m.tOrP[None, None, k], tV[None, None, k], pv.acc)
+            a_hi.set(warpgroup.Field.ACCUMULATE, True)
+        for k in cutlass.range_constexpr(cute.size(m.tOrP_res.shape[2])):
+            cute.gemm(a_res, pv.acc, m.tOrP_res[None, None, k], tV[None, None, k], pv.acc)
+        warpgroup.commit_group()
+
+    @cute.jit
+    def _fold_pv_chunk(
+        self, m: SimpleNamespace, acc_O: cute.Tensor, c: cutlass.Constexpr[int], scale: cute.Tensor
+    ):
+        # Row r + 2 * mi in the softmax view maps to ((e, r, j), mi)
+        # in the accumulator. Fold the rescale into the FP32 add.
+        pv = m.pv
+        fo = cute.group_modes(acc_O, 1, cute.rank(acc_O))
+        fc = cute.group_modes(pv.acc, 1, cute.rank(pv.acc))
+        for mi in cutlass.range_constexpr(cute.size(fc.shape[1])):
+            for e in cutlass.range_constexpr(2):
+                for r in cutlass.range_constexpr(2):
+                    for j in cutlass.range_constexpr(pv.n8):
+                        idx = ((e, r, c * pv.n8 + j), mi)
+                        fo[idx] = fo[idx] * scale[r + 2 * mi] + fc[((e, r, j), mi)]
+
+    @cute.jit
+    def _transpose_v_half(self, m: SimpleNamespace, tStage_V, tsVt):
+        for i in cutlass.range_constexpr(cute.size(tStage_V.shape[1])):
+            dst = tsVt[None, i]
+            # Every lane's STSM address is 16-byte aligned; keep that through slicing.
+            dst = cute.make_tensor(dst.iterator.align(16), dst.layout)
+            rV = cute.make_rmem_tensor_like(dst)
+            cute.copy(m.ldsm_copy, tStage_V[None, i], rV)
+            rV_u32 = cute.recast_tensor(rV, cutlass.Uint32)
+            for j in cutlass.range_constexpr(cute.size(rV_u32) // 2):
+                upper = rV_u32[2 * j]
+                lower = rV_u32[2 * j + 1]
+                rV_u32[2 * j] = cute.arch.prmt(upper, lower, cutlass.Uint32(0x6420))
+                rV_u32[2 * j + 1] = cute.arch.prmt(upper, lower, cutlass.Uint32(0x7531))
+            cute.copy(m.stsm_copy, rV, dst)
+
+    @cute.jit
+    def _transpose_v_fp8(self, m: SimpleNamespace, phase: Int32):
+        """Move this warpgroup's V half from sStage into sVt, transposed."""
+        m.pipeline_stage.consumer_wait_w_index_phase(0, phase)
+        if m.warp_group_idx == 0:
+            self._transpose_v_half(m, m.tStage_V0, m.tsVt0)
+        else:
+            self._transpose_v_half(m, m.tStage_V1, m.tsVt1)
+        # The LDSM reads complete before the slot is refilled; each warp releases.
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
+        m.pipeline_stage.consumer_release_w_index(0)
+        # This warpgroup's PV reads only the half it wrote.
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.DequantV0) + m.warp_group_idx,
+            number_of_threads=self.num_threads_per_warp_group,
+        )
+
+    @cute.jit
+    def _permute_Cregs_fp8(self, acc: cute.Tensor):
+        """FA3's register permutation from the QK accumulator to the FP8 PV A operand."""
+        acc_u64 = cute.recast_tensor(acc, cutlass.Int64)
+        flat = cute.make_tensor(acc_u64.iterator, cute.make_layout(cute.size(acc_u64)))
+        for i in cutlass.range_constexpr(cute.size(flat) // 4):
+            tmp = flat[4 * i + 1]
+            flat[4 * i + 1] = flat[4 * i + 2]
+            flat[4 * i + 2] = tmp
+
+    @cute.jit
+    def _permute_output_fp8(self, acc: cute.Tensor):
+        """Undo the O column permutation from the FP8 P layout and the STSM V store."""
+        # The FP8 accumulator's local permutation first, then FA3's cross-lane one;
+        # the order matters.
+        frag32 = cute.group_modes(acc, 1, cute.rank(acc))
+        for mi in cutlass.range_constexpr(cute.size(frag32.shape[1])):
+            for j in cutlass.range_constexpr(cute.size(frag32.shape[0][1])):
+                for i in cutlass.range_constexpr(frag32.shape[0][2] // 2):
+                    tmp = frag32[((1, j, 2 * i), mi)]
+                    frag32[((1, j, 2 * i), mi)] = frag32[((0, j, 2 * i + 1), mi)]
+                    frag32[((0, j, 2 * i + 1), mi)] = tmp
+        frag = cute.group_modes(cute.recast_tensor(acc, cutlass.Int64), 1, cute.rank(acc))
+        n8 = frag.shape[0][2]
+        assert n8 % 2 == 0
+        quad_idx = cute.arch.lane_idx() % 4
+        lane_03 = quad_idx == 0 or quad_idx == 3
+        upper_src = Int32(0)
+        if quad_idx == 1:
+            upper_src = Int32(2)
+        elif quad_idx == 2:
+            upper_src = Int32(3)
+        elif quad_idx == 3:
+            upper_src = Int32(1)
+        lower_src = upper_src ^ Int32(2)
+        for mi in cutlass.range_constexpr(cute.size(frag.shape[1])):
+            for j in cutlass.range_constexpr(cute.size(frag.shape[0][1])):
+                for i in cutlass.range_constexpr(n8 // 2):
+                    upper = frag[((0, j, 2 * i), mi)]
+                    lower = frag[((0, j, 2 * i + 1), mi)]
+                    upper0, lower0 = upper, lower
+                    if not lane_03:
+                        upper0, lower0 = lower, upper
+                    upper0 = utils.shuffle_sync(upper0, upper_src, width=4)
+                    lower0 = utils.shuffle_sync(lower0, lower_src, width=4)
+                    if lane_03:
+                        frag[((0, j, 2 * i), mi)] = upper0
+                        frag[((0, j, 2 * i + 1), mi)] = lower0
+                    else:
+                        frag[((0, j, 2 * i), mi)] = lower0
+                        frag[((0, j, 2 * i + 1), mi)] = upper0
+
+    @cute.jit
+    def _publish_p(self, acc_S: cute.Tensor, m: SimpleNamespace):
+        """Softmax probabilities -> the compensated (e4m3, e5m2) pair of PV A
+        fragments."""
+        self._permute_Cregs_fp8(acc_S)
+        layout = acc_S.layout
+        n8 = layout.shape[0][2]
+        assert n8 % 4 == 0
+        # FP8 form of FA3's convert_layout_acc_Aregs.
+        tP_acc = cute.make_tensor(
+            acc_S.iterator,
+            cute.make_layout(
+                ((4, 2, 2), layout.shape[1], (n8 // 4, layout.shape[2])),
+                stride=((1, 4, 8), layout.stride[1], (16, layout.stride[2])),
+            ),
+        )
+        p = tP_acc.load() * Float32(self.fp8_p_scale)
+        p_hi = p.to(self.kv_dtype)
+        p_res = (p - p_hi.to(Float32)).to(self.fp8_res_dtype)
+        hi = cute.make_rmem_tensor_like(m.tOrP[None, None, 0])
+        res = cute.make_rmem_tensor_like(m.tOrP_res[None, None, 0])
+        hi.store(p_hi)
+        res.store(p_res)
+        # A QK half is one K step of the PV A operand. The stats barrier
+        # separates the previous P reads from these stores.
+        dst = m.sExchange[m.lane, None, m.warp_group_idx]
+        for j in cutlass.range_constexpr(4):
+            dst[j] = cute.recast_tensor(hi, Int32)[j]
+            dst[4 + j] = cute.recast_tensor(res, Int32)[j]
+
+    @cute.jit
+    def _fetch_p(self, m: SimpleNamespace):
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.Fp8Exchange), number_of_threads=self.num_mma_threads
+        )
+        for k in cutlass.range_constexpr(2):
+            src = m.sExchange[m.lane, None, k]
+            hi = cute.recast_tensor(m.tOrP[None, None, k], Int32)
+            res = cute.recast_tensor(m.tOrP_res[None, None, k], Int32)
+            for j in cutlass.range_constexpr(4):
+                hi[j] = src[j]
+                res[j] = src[4 + j]
+
+    @cute.jit
+    def _exchange_stats(self, m: SimpleNamespace, vals: cute.Tensor, is_max: cutlass.Constexpr):
+        # Corresponding lanes own the same two rows. The intervening P
+        # barrier protects these slots until both warpgroups have read them.
+        stats = cute.recast_tensor(m.sExchange, Float32)
+        for r in cutlass.range_constexpr(2):
+            stats[m.lane, 8 + r, m.warp_group_idx] = vals[r]
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.Fp8Exchange), number_of_threads=self.num_mma_threads
+        )
+        for r in cutlass.range_constexpr(2):
+            other = stats[m.lane, 8 + r, 1 - m.warp_group_idx]
+            if const_expr(is_max):
+                vals[r] = utils.fmax(vals[r], other)
+            else:
+                vals[r] += other
+
+    @cute.jit
+    def _split_row_max(self, m: SimpleNamespace, softmax: Softmax, acc_S: cute.Tensor):
+        scores = layout_utils.reshape_acc_to_mn(acc_S)
+        maxima = cute.make_rmem_tensor_like(softmax.row_max)
+        for r in cutlass.range_constexpr(2):
+            mx = softmax._compute_row_max(scores[r, None].load(), softmax.row_max[r])
+            maxima[r] = cute.arch.warp_reduction_max(mx, threads_in_group=4)
+        self._exchange_stats(m, maxima, is_max=True)
+        return maxima
+
+    @cute.jit
+    def _split_exp_row(
+        self, softmax: Softmax, acc_S: cute.Tensor, maxima: cute.Tensor,
+        scale: cute.Tensor, r: cutlass.Constexpr[int],
+    ):
+        scores = layout_utils.reshape_acc_to_mn(acc_S)
+        prev = softmax.row_max[r]
+        softmax.row_max[r] = maxima[r]
+        mx = 0.0 if maxima[r] == -Float32.inf else maxima[r]
+        scale[r] = cute.math.exp2((prev - mx) * softmax.scale_log2, fastmath=True)
+        p = cute.math.exp2(
+            scores[r, None].load() * softmax.scale_log2 - mx * softmax.scale_log2,
+            fastmath=True,
+        )
+        softmax.row_sum[r] = softmax._compute_row_sum(p, softmax.row_sum[r] * scale[r])
+        scores[r, None].store(p)
+
+    @cute.jit
+    def first_half_block_overlap_fp8_mma(
+        self,
+        n_block: Int32,
+        kv_consumer_state,
+        softmax: Softmax,
+        seqlen: SeqlenInfoQK,
+        mma_fp8: SimpleNamespace,
+        scores_scale: Optional[cute.Tensor] = None,
+        acc_O: Optional[cute.Tensor] = None,
+        mask_fn: Callable = None,
+        score_mod_fn: Optional[Callable] = None,
+        is_first_block: bool = False,
+    ):
+        m = mma_fp8
+        m.pipeline_k.consumer_wait_w_index_phase(
+            kv_consumer_state.index, kv_consumer_state.phase
+        )
+        acc_S = m.qk_fn(B_idx=kv_consumer_state.index)
+        m.pipeline_k.consumer_release_w_index(kv_consumer_state.index)
+        if const_expr(score_mod_fn is not None):
+            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+        mask_fn(acc_S, n_block=n_block, mask_seqlen=True)
+        softmax.reset()
+        maxima = self._split_row_max(m, softmax, acc_S)
+        for r in cutlass.range_constexpr(2):
+            self._split_exp_row(softmax, acc_S, maxima, scores_scale, r)
+        self._publish_p(acc_S, m)
+        acc_O.fill(0.0)
+        return kv_consumer_state
+
+    @cute.jit
+    def last_half_block_overlap_fp8_mma(
+        self,
+        kv_consumer_state,
+        zero_init: bool,
+        mma_fp8: SimpleNamespace,
+        scores_scale: Optional[cute.Tensor] = None,
+        softmax: Optional[Softmax] = None,
+        acc_O: Optional[cute.Tensor] = None,
+    ):
+        self._fetch_p(mma_fp8)
+        self._transpose_v_fp8(mma_fp8, phase=kv_consumer_state.index)
+        for c in cutlass.range_constexpr(len(mma_fp8.pv.tVs)):
+            self._issue_pv_chunk(mma_fp8, c)
+            warpgroup.wait_group(0)
+            self._fold_pv_chunk(mma_fp8, acc_O, c, scores_scale)
+        # O has been accumulated in permuted column order; restore it once per tile.
+        self._permute_output_fp8(acc_O)
+        kv_consumer_state.advance()
+        return kv_consumer_state
+
+    @cute.jit
+    def _issue_qk(self, m: SimpleNamespace, slot: cutlass.Constexpr[int], phase, acc, split_acc):
+        def transpose_v():
+            self._transpose_v_fp8(m, phase=phase)
+
+        m.qk_fn(B_idx=slot, mid=transpose_v, split_acc=split_acc, acc=acc)
+
+    @cute.jit
+    def mma_one_n_block_intrawg_overlap_fp8_mma(
+        self,
+        smem_pipe_read: pipeline.PipelineState | pipeline_custom.PipelineStateSimple,
+        n_block: Int32,
+        mma_pv_fn: Callable,  # passed by the shared main loop; unused
+        acc_O: cute.Tensor,
+        softmax: Softmax,
+        seqlen: SeqlenInfoQK,
+        mma_fp8: SimpleNamespace,
+        scores_scale: Optional[cute.Tensor] = None,
+        score_mod_fn: Optional[Callable] = None,
+        mask_fn: Optional[Callable] = None,
+        check_inf: cutlass.Constexpr = True,
+    ):
+        # QK[n] overlaps the transpose of V[n + 1]; PV[n + 1] follows.
+        m = mma_fp8
+        smem_pipe_read_v = smem_pipe_read.clone()
+        smem_pipe_read.advance()
+        k_slot = smem_pipe_read.index
+        m.pipeline_k.consumer_wait_w_index_phase(k_slot, smem_pipe_read.phase)
+
+        # Static K slots let WGMMA use immediate descriptors. Transpose
+        # V[n + 1] between the residual and high terms of QK[n].
+        acc_S = cute.make_rmem_tensor(m.qk_shape, Float32)
+        split_acc = cute.make_rmem_tensor_like(acc_S)
+        if k_slot == 0:
+            self._issue_qk(m, 0, smem_pipe_read_v.index, acc_S, split_acc)
+        else:
+            self._issue_qk(m, 1, smem_pipe_read_v.index, acc_S, split_acc)
+        self._fetch_p(m)
+        self._issue_pv_chunk(m, 0)
+        warpgroup.wait_group(1)  # QK has finished, PV chunk 0 may still be in flight.
+        m.pipeline_k.consumer_release_w_index(k_slot)
+        self._fold_qk_split(acc_S, split_acc)
+        if const_expr(score_mod_fn is not None):
+            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+        if const_expr(mask_fn is not None):
+            mask_fn(acc_S=acc_S, n_block=n_block)
+        maxima = self._split_row_max(m, softmax, acc_S)
+        row_scale = cute.make_rmem_tensor_like(scores_scale)
+        # While PV[n + 1] is in flight, compute softmax[n] one row at a time.
+        n_chunks = const_expr(len(m.pv.tVs))
+        for c in cutlass.range_constexpr(n_chunks):
+            warpgroup.wait_group(0)
+            self._fold_pv_chunk(m, acc_O, c, scores_scale)
+            if const_expr(c + 1 < n_chunks):
+                self._issue_pv_chunk(m, c + 1)
+            if const_expr(c < 2):
+                self._split_exp_row(softmax, acc_S, maxima, row_scale, c)
+        self._publish_p(acc_S, m)
+        scores_scale.store(row_scale.load())
+        return smem_pipe_read
 
     @cute.jit
     def first_half_block_overlap_fp8(

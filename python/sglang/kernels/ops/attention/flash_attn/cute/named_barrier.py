@@ -18,6 +18,7 @@ class NamedBarrierFwd(enum.IntEnum):
     DequantV0 = enum.auto()
     DequantV1 = enum.auto()
     DequantVFull = enum.auto()
+    Fp8Exchange = enum.auto()
     NarrowQ = enum.auto()
 
 
