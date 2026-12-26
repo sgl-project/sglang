@@ -435,7 +435,7 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
-        assert activation in ("swish", "sigmoid")
+        assert activation in _GATE_ACTIVATION_FNS
         # TODO: Drop this check and its marker once SGLang requires a kernel version
         # with sigmoid gating.
         if (
