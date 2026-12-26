@@ -721,27 +721,36 @@ mod tests {
     }
 
     #[test]
-    fn qwen_tool_calls_drop_split_terminal_special_tokens() {
-        let events = futures::executor::block_on(
-            processor(Some("qwen"), None, 1)
-                .process_stream(stream::iter(vec![
-                    chunk(
-                        0,
-                        "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{}}\n</tool_call>",
-                        false,
-                    ),
-                    chunk(0, "<|im_end|>", true),
-                ]))
-                .collect::<Vec<_>>(),
-        );
-
-        assert!(!events.iter().any(|event| matches!(
-            event,
-            Ok(ChatEvent::Delta {
-                content: Some(text),
-                ..
-            }) if text.contains("<|im_end|>")
-        )));
+    fn split_terminal_markers_preserve_pending_prose() {
+        let mut guided = processor(Some("glm47"), None, 1);
+        guided.tool_options.choice = Some(ChatCompletionToolChoiceOption::Required);
+        guided.tools = Some(vec![ToolDefinition {
+            name: "get_weather".into(),
+            parameters: None,
+            strict: None,
+        }]);
+        let native = r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#;
+        let array = r#"[{"name":"get_weather","parameters":{}}]"#;
+        for (chat, call, marker) in [
+            (processor(Some("qwen"), None, 1), native, "<|im_end|>"),
+            (guided, array, "<|user|>"),
+        ] {
+            let input = stream::iter([
+                chunk(0, call, false),
+                chunk(0, "after<", false),
+                chunk(0, marker, true),
+            ]);
+            let events =
+                futures::executor::block_on(chat.process_stream(input).collect::<Vec<_>>());
+            let content = events
+                .into_iter()
+                .filter_map(|event| match event.unwrap() {
+                    ChatEvent::Delta { content, .. } => content,
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(content, "after<", "{marker}");
+        }
     }
 
     #[test]

@@ -68,10 +68,7 @@ pub(super) fn chat_delta(
 
 /// Parse tool calls out of a completed (unary) generation's content.
 ///
-/// Returns `(content, None)` when no parser is configured or no call parses —
-/// the content passes through untouched. With a parser, a successful parse
-/// returns the leftover non-tool text and the calls; `parallel_tool_calls`
-/// false truncates the batch to the first call, mirroring Python.
+/// Keep the parser's prose even when tool choice rejects every parsed call.
 pub(crate) async fn parse_chat_tool_calls(
     content: String,
     parser: Option<&str>,
@@ -105,6 +102,8 @@ pub(crate) async fn parse_chat_tool_calls(
                 ),
             )
         }
+        // Legacy parsers can trim plain text even when no markup was present.
+        Ok((_, Some(normal))) if normal != content.trim() => (normal, None),
         _ => (content, None),
     }
 }
@@ -134,9 +133,9 @@ mod tests {
     };
     use sglang_processor::dynamo_protocols::types::CreateChatCompletionStreamResponse as StreamResponse;
     use sglang_processor::dynamo_protocols::types::{
-        ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
-        ChatCompletionToolChoiceOption, FinishReason as OpenAIFinishReason, FunctionCallStream,
-        FunctionType, Role,
+        ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
+        ChatCompletionMessageToolCallChunk, ChatCompletionToolChoiceOption,
+        FinishReason as OpenAIFinishReason, FunctionCallStream, FunctionType, Role,
     };
 
     fn stream_item(text: &str, finish: Option<OpenAIFinishReason>) -> Annotated<StreamResponse> {
@@ -374,6 +373,65 @@ mod tests {
         // Calls were emitted, so the terminal reason is rewritten.
         assert_eq!(
             choice(&items[terminal_position]).finish_reason,
+            Some(OpenAIFinishReason::ToolCalls)
+        );
+    }
+
+    #[tokio::test]
+    async fn unary_rejected_call_keeps_only_the_prose() {
+        let tools = [super::ToolDefinition {
+            name: "weather".into(),
+            parameters: None,
+            strict: None,
+        }];
+        for (parser, text, expected) in [
+            ("glm47", "hello<tool_call>other\n</tool_call>", "hello"),
+            ("pythonic", " hello\n", " hello\n"),
+        ] {
+            let (content, calls) = parse_chat_tool_calls(
+                text.into(),
+                Some(parser),
+                Some(&tools),
+                &Default::default(),
+                true,
+            )
+            .await;
+            assert_eq!(content, expected);
+            assert!(calls.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn split_tool_frames_emit_metadata_once() {
+        let mut first = stream_item("<tool_call>", None);
+        first.data.as_mut().unwrap().choices[0].delta.role = None;
+        let mut last = stream_item(
+            r#"{"name":"a","arguments":{}}</tool_call><tool_call>{"name":"b","arguments":{}}</tool_call>"#,
+            Some(OpenAIFinishReason::Stop),
+        );
+        let input = &mut last.data.as_mut().unwrap().choices[0];
+        input.delta.reasoning_content = Some("thinking".into());
+        input.delta.refusal = Some("refusal".into());
+        input.token_ids = Some(vec![42]);
+        input.logprobs = Some(ChatChoiceLogprobs {
+            content: None,
+            refusal: None,
+        });
+        let chunks = stream::iter([first, last]);
+        let frames = sglang_processor::tool_call_stream("qwen", None, None, false, chunks)
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(frames.len(), 2);
+        for (i, frame) in frames.iter().map(choice).enumerate() {
+            assert_eq!(frame.delta.role.is_some(), i == 0);
+            assert_eq!(frame.delta.reasoning_content.is_some(), i == 0);
+            assert_eq!(frame.delta.refusal.is_some(), i == 0);
+            assert_eq!(frame.token_ids.is_some(), i == 0);
+            assert_eq!(frame.logprobs.is_some(), i == 0);
+            assert_eq!(frame.delta.tool_calls.as_ref().unwrap()[0].index, i as u32);
+        }
+        assert_eq!(
+            choice(&frames[1]).finish_reason,
             Some(OpenAIFinishReason::ToolCalls)
         );
     }

@@ -352,16 +352,12 @@ impl V2Parser {
         }
     }
 
-    fn id(&self, family: &str, index: usize) -> String {
+    fn id(&self, index: usize) -> String {
         let id = match self {
             Self::Native(parser) => parser.tool_call_id(index),
             Self::Unified(parser, _) => parser.tool_call_id(index),
         };
-        id.map(str::to_owned).unwrap_or_else(|| match family {
-            "glm47" => uuid::Uuid::new_v4().to_string(),
-            "deepseek_v4" => tool_call_id(),
-            _ => format!("call-{}", uuid::Uuid::new_v4()),
-        })
+        id.map(str::to_owned).unwrap_or_else(tool_call_id)
     }
 }
 
@@ -375,6 +371,7 @@ impl ToolStream {
     fn push(
         &mut self,
         family: &str,
+        markers: &'static [&'static str],
         options: &ToolCallOptions,
         tools: &[Tool],
         mut choice: ChatChoiceStream,
@@ -386,6 +383,20 @@ impl ToolStream {
         };
         let finish = choice.finish_reason.take();
         let start = out.len();
+        // The first frame owns the input chunk's metadata, even when a call splits it.
+        let mut emit = |content, calls| {
+            let mut delta =
+                std::mem::replace(&mut choice.delta, super::chat_delta(None, None, None));
+            delta.content = Some(ChatCompletionMessageContent::Text(content));
+            delta.tool_calls = calls;
+            out.push(ChatChoiceStream {
+                index: choice.index,
+                delta,
+                logprobs: choice.logprobs.take(),
+                token_ids: choice.token_ids.take(),
+                finish_reason: None,
+            });
+        };
         let mut normal = String::new();
         // Every supported closing marker ends in '>'. Advance up to each possible
         // boundary so V2 cannot coalesce text before and after a call.
@@ -432,44 +443,36 @@ impl ToolStream {
                     continue;
                 }
                 if !normal.is_empty() {
-                    choice.delta.content = Some(ChatCompletionMessageContent::Text(
-                        std::mem::take(&mut normal),
-                    ));
-                    out.push(choice.clone());
-                    choice.logprobs = None;
+                    emit(std::mem::take(&mut normal), None);
                 }
                 // Abandoned provisional calls reserve a V2 index but never reach the wire.
                 let call = ChatCompletionMessageToolCallChunk {
                     index: self.emitted,
-                    id: Some(self.parser.id(family, index)),
+                    id: Some(self.parser.id(index)),
                     r#type: Some(FunctionType::Function),
                     function: Some(function),
                     custom: None,
                 };
-                let mut frame = choice.clone();
-                frame.delta.content = Some(ChatCompletionMessageContent::Text(String::new()));
-                frame.delta.tool_calls = Some(vec![call]);
-                out.push(frame);
-                choice.logprobs = None;
+                emit(String::new(), Some(vec![call]));
                 self.emitted += 1;
             }
         }
-        // GLM may flush held prose with a standalone marker. Restore the frame
+        // A parser may flush held prose with a standalone marker. Restore the frame
         // boundary so the processor can filter the marker without losing prose.
         if self.emitted != 0
             && normal.len() > text.len()
-            && post_tool_terminal_markers(Some(family)).contains(&text.trim())
+            && markers.contains(&text.trim())
             && let Some(prefix) = normal.strip_suffix(&text)
         {
-            choice.delta.content = Some(ChatCompletionMessageContent::Text(prefix.to_owned()));
-            out.push(choice.clone());
-            choice.logprobs = None;
+            emit(prefix.to_owned(), None);
             normal = text;
         }
         if !normal.is_empty()
             || choice.delta.role.is_some()
             || choice.delta.reasoning_content.is_some()
+            || choice.delta.refusal.is_some()
             || choice.logprobs.is_some()
+            || choice.token_ids.is_some()
             || (finish.is_some() && out.len() == start)
         {
             choice.delta.content =
@@ -504,6 +507,7 @@ where
         uses_structural_tag: uses_tool_call_structural_tag,
     };
     if let Some(family) = options.family(parser) {
+        let markers = post_tool_terminal_markers(Some(parser));
         let schemas = v2_tools(tools.into_iter().flatten());
         let mut choices = HashMap::new();
         return Box::pin(stream.flat_map(move |mut item| {
@@ -517,7 +521,7 @@ where
                     pending: None,
                     emitted: 0,
                 });
-                state.push(family, &options, &schemas, choice, emitted);
+                state.push(family, markers, &options, &schemas, choice, emitted);
             };
             if response.choices.len() == 1 {
                 let choice = response.choices.pop().unwrap();
@@ -652,7 +656,7 @@ impl ToolCallOptions {
                     let name = call.name?;
                     self.accepts(family, &name, &schemas)
                         .then(|| ToolCallResponse {
-                            id: parser.id(family, call.tool_index),
+                            id: parser.id(call.tool_index),
                             tp: ToolCallType::Function,
                             function: CalledFunction {
                                 name,
