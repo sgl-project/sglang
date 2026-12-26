@@ -23,9 +23,14 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo, IndexKeyLayout
+from sglang.srt.mem_cache.device_pool_info import (
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+    MambaStateBufferInfo,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -33,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
     MHATokenToKVPoolHost,
@@ -875,6 +881,89 @@ class TestNixlUnified(CustomTestCase):
         )
         self.assertEqual(len(captured["host_buffers"]), 4)
         self.assertEqual(captured["direction"], "WRITE")
+
+    @staticmethod
+    def _mamba_host_pool(temporal_size: int, conv_num: int) -> MambaPoolHost:
+        layers, slots = 2, 4
+        return MambaPoolHost(
+            MambaStateBufferInfo(
+                temporal=torch.zeros((layers, slots, 1, 8, temporal_size)),
+                conv=tuple(torch.zeros((layers, slots, 8, 2)) for _ in range(conv_num)),
+            ),
+            host_to_device_ratio=1.0,
+            host_size=0,
+            device_capacity=slots,
+            pin_memory=False,
+            layout="page_first",
+        )
+
+    def test_lookup_finds_mamba_state_written_in_place(self):
+        """A stored state must be found, also a conv-only one (LFM3, Inkling), which
+        has no temporal object: its pages were written and every lookup missed."""
+        # (temporal size, conv buffers): names of the stored state objects. Those of
+        # a conv-only state are positional; renaming them would orphan stored pages.
+        cases = {
+            (0, 1): ["_mamba"],
+            (0, 3): ["_mamba_temporal", "_mamba_conv_0", "_mamba_conv_1"],
+            (4, 1): ["_mamba_temporal", "_mamba_conv_0"],
+        }
+        for (temporal_size, conv_num), names in cases.items():
+            with self.subTest(temporal_size=temporal_size, conv_num=conv_num):
+                keys = [f"t{temporal_size}_c{conv_num}_p{i}" for i in range(3)]
+                self.hicache.register_mem_pool_host(MockMemPoolHost(True))
+                pool = self._mamba_host_pool(temporal_size, conv_num)
+                self.hicache.register_mem_host_pool_v2(pool, PoolName.MAMBA)
+                self.assertTrue(
+                    self.hicache._hybrid_pool_ctx[PoolName.MAMBA].is_zero_copy
+                )
+                for i, buf in enumerate(pool.kv_buffer):
+                    buf[0].fill_(i + 1)
+                page = pool.get_data_page(0).clone()
+
+                self.assertEqual(
+                    self.hicache.batch_set_v1(keys, torch.arange(6)), [True] * 3
+                )
+                # The state belongs to the last page of the prefix only.
+                state = PoolTransfer(
+                    name=PoolName.MAMBA,
+                    keys=[keys[-1]],
+                    host_indices=torch.tensor([0]),
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+                self.assertEqual(
+                    self.hicache.batch_set_v2([state])[PoolName.MAMBA], [True]
+                )
+                prefix = self.hicache._get_suffixed_key(keys[-1], PoolName.MAMBA)
+                self.assertEqual(
+                    self.hicache._query_keys_exist([prefix + n for n in names]),
+                    [True] * len(names),
+                )
+
+                hit = self.hicache.batch_exists_v2(keys, [state])
+                self.assertEqual(hit.kv_hit_pages, 3)
+
+                for buf in pool.kv_buffer:
+                    buf.zero_()
+                self.assertEqual(
+                    self.hicache.batch_get_v2([state])[PoolName.MAMBA], [True]
+                )
+                self.assertTrue(torch.equal(pool.get_data_page(0), page))
+
+    def test_write_that_the_lookup_could_not_find_is_refused(self):
+        """A pool that hands out more buffers per page than the lookup asks for must
+        fail the write instead of storing pages that never hit."""
+        pool = MockHybridPool()
+        meta = pool.get_page_buffer_meta
+        pool.get_page_buffer_meta = lambda indices: tuple(
+            part + part[:1] for part in meta(indices)
+        )
+        self.hicache.register_mem_host_pool_v2(pool, PoolName.MAMBA)
+
+        state = PoolTransfer(
+            name=PoolName.MAMBA, keys=["p0"], host_indices=torch.tensor([0])
+        )
+        self.assertEqual(self.hicache.batch_set_v2([state])[PoolName.MAMBA], [False])
+        self.assertEqual(self._files_under(self.test_dir), [])
 
     def test_batch_get_v2_uses_bounce_buffer_for_non_zero_copy_pool(self):
         pool = MockHybridPool(expose_zero_copy=False)

@@ -623,7 +623,12 @@ class HiCacheNixl(HiCacheStorage):
         self, pool_name: PoolName, host_pool: HostKVCache
     ) -> int:
         if pool_name == PoolName.MAMBA:
-            return 1 + len(getattr(host_pool, "conv_buffer", []) or [])
+            conv_num = len(getattr(host_pool, "conv_buffer", []) or [])
+            # Must match get_page_buffer_meta, which drops the 0-element temporal
+            # part of a conv-only state.
+            if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
+                return 1 + conv_num
+            return conv_num
         if hasattr(host_pool, "v_buffer"):
             return 2
         return 1
@@ -650,7 +655,7 @@ class HiCacheNixl(HiCacheStorage):
                 len(ptr_list),
             )
             return [], [], 0
-        key_multiplier = len(ptr_list) // page_num
+        key_multiplier = self._get_hybrid_key_multiplier(transfer.name, ctx.host_pool)
         key_strs = self._get_hybrid_component_keys(
             transfer.keys or [], transfer.name, key_multiplier
         )
