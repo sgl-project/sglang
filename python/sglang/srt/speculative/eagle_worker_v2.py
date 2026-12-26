@@ -1643,7 +1643,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else:
                 dsa_extend_topk_capture = forward_batch.spec_info.dsa_seed_topk_capture
             # Fancy indexing returns a fresh tensor (detached from the buffer).
-            dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
+            # H77: index_select along dim 0 is the same gather (same rows, a fresh
+            # tensor) in one small-index launch.
+            dsa_seed_topk_indices = (
+                dsa_extend_topk_capture.index_select(0, select_index)
+                if envs.SGLANG_OPT_H77_SEED_INDEX_SELECT.get()
+                and select_index.dim() == 1
+                else dsa_extend_topk_capture[select_index]
+            )
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:

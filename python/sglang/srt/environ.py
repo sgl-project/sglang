@@ -1923,6 +1923,12 @@ class Envs:
     SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
     SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
     SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
+    # H77 (port of #56648 + #53004 onto the base's argmax exchange): the draft-extend
+    # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR
+    # instead of the full-logits all-gather), and the DSA seed rows are gathered
+    # with index_select.
+    SGLANG_OPT_H77_EXTEND_ARGMAX = EnvBool(False)
+    SGLANG_OPT_H77_SEED_INDEX_SELECT = EnvBool(False)
     SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
