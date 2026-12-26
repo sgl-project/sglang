@@ -15,6 +15,10 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
+from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
+    DSv41ThrowawayTopK,
+    can_use_dsv41_throwaway_prefill,
+)
 
 from .scoring import (
     decode_scores,
@@ -68,6 +72,9 @@ class FullTopKIndexer:
             and not use_deep_gemm_decode
             and is_deep_select_supported()
         )
+        self._throwaway = (
+            DSv41ThrowawayTopK() if can_use_dsv41_throwaway_prefill() else None
+        )
 
     def topk_prefill(self, inputs: PrefillInputs) -> None:
         if self.use_deep_gemm_prefill:
@@ -103,6 +110,31 @@ class FullTopKIndexer:
                     inputs, local_data, local[: local_data.num_rows]
                 )
                 out.copy_(shard.gather(local, data.num_rows))
+            data.write_page_indices(inputs)
+            return
+        if self._throwaway is not None and self._throwaway.can_prefill(
+            num_heads=inputs.indexer.n_local_heads,
+            top_k=inputs.indexer.index_topk,
+            compression_ratio=inputs.compress_ratio,
+            expected_ratio=2,
+            has_row_shard=shard is not None,
+        ):
+            kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+                inputs.layer_id, data.k_slots
+            )
+            self._throwaway.prefill_full_topk(
+                q_fp4=data.q_fp4,
+                q_sf=data.q_sf,
+                weights=data.weights,
+                k_fp4=kv_fp4,
+                k_sf=kv_sf,
+                request_starts=data.request_starts,
+                compress_lens=data.compress_lens,
+                lens_per_request=data.lens_per_request,
+                rows_per_request=data.rows_per_request,
+                compression_ratio=inputs.compress_ratio,
+                out=out,
+            )
             data.write_page_indices(inputs)
             return
         kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(

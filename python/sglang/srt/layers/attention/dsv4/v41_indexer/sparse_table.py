@@ -22,6 +22,10 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
     sparse_logits,
 )
+from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
+    DSv41ThrowawayTopK,
+    can_use_dsv41_throwaway_prefill,
+)
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -107,6 +111,29 @@ class _SparsePrefillTable(_SparseTable):
         )
 
 
+class _ThrowawayPrefillCandidates(CandidateMetadata, msgspec.Struct):
+    """Candidate blocks published by FlashInfer Throwaway TopK (SM100+ MXFP4)."""
+
+    blocks: torch.Tensor  # [rows, 2048] int32, sorted, unique, INT32_MAX padded
+    valid_lens: torch.Tensor  # [rows] int32, token counts
+    rows_per_request: Optional[List[int]]
+
+    def tail(self, rows_per_request: List[int]) -> _ThrowawayPrefillCandidates:
+        assert self.rows_per_request is not None, (
+            "a table of gathered rows has no requests"
+        )
+        rows = get_tail_row_indices(
+            full_rows_per_request=self.rows_per_request,
+            tail_rows_per_request=rows_per_request,
+            device=self.blocks.device,
+        )
+        return _ThrowawayPrefillCandidates(
+            blocks=self.blocks[rows].contiguous(),
+            valid_lens=self.valid_lens[rows].contiguous(),
+            rows_per_request=rows_per_request,
+        )
+
+
 class SparseTableBackend:
     def __init__(
         self,
@@ -128,12 +155,48 @@ class SparseTableBackend:
         self._retired_cached_row_ids: list = []
         # per layer, newest first; graphs captured on older ones keep reading them
         self._graph_tables: dict = {}
+        self._throwaway = (
+            DSv41ThrowawayTopK() if can_use_dsv41_throwaway_prefill() else None
+        )
 
-    def publish_prefill(self, inputs: PrefillInputs):
+    def publish_prefill(self, inputs: PrefillInputs, *, allow_throwaway: bool = True):
         inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
             return None
+        if (
+            allow_throwaway
+            and self._throwaway is not None
+            and self.topk_blocks == 2048
+            and self._throwaway.can_prefill(
+                num_heads=inputs.indexer.n_local_heads,
+                top_k=inputs.indexer.index_topk,
+                compression_ratio=inputs.compress_ratio,
+                expected_ratio=1,
+                has_row_shard=inputs.row_shard is not None,
+            )
+        ):
+            kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+                inputs.layer_id, data.k_slots
+            )
+            blocks, valid_lens = self._throwaway.publish_prefill_candidates(
+                q_fp4=data.q_fp4,
+                q_sf=data.q_sf,
+                weights=data.weights,
+                k_fp4=kv_fp4,
+                k_sf=kv_sf,
+                request_starts=data.request_starts,
+                compress_lens=data.compress_lens,
+                lens_per_request=data.lens_per_request,
+                rows_per_request=data.rows_per_request,
+                out=inputs.out_raw_indices[: data.num_rows],
+            )
+            data.write_page_indices(inputs)
+            return _ThrowawayPrefillCandidates(
+                blocks=blocks,
+                valid_lens=valid_lens,
+                rows_per_request=data.rows_per_request,
+            )
         index_page_size = self.token_to_kv_pool.get_index_k_page_size(
             inputs.compress_ratio
         )
@@ -167,6 +230,33 @@ class SparseTableBackend:
         if data is None:
             return
         assert published is not None
+        if isinstance(published, _ThrowawayPrefillCandidates):
+            assert self._throwaway is not None
+            assert self._throwaway.can_prefill(
+                num_heads=inputs.indexer.n_local_heads,
+                top_k=inputs.indexer.index_topk,
+                compression_ratio=inputs.compress_ratio,
+                expected_ratio=1,
+                has_row_shard=inputs.row_shard is not None,
+            )
+            kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+                inputs.layer_id, data.k_slots
+            )
+            self._throwaway.consume_prefill_candidates(
+                q_fp4=data.q_fp4,
+                q_sf=data.q_sf,
+                weights=data.weights,
+                k_fp4=kv_fp4,
+                k_sf=kv_sf,
+                request_starts=data.request_starts,
+                compress_lens=data.compress_lens,
+                lens_per_request=data.lens_per_request,
+                rows_per_request=data.rows_per_request,
+                candidate_blocks=published.blocks,
+                out=inputs.out_raw_indices[: data.num_rows],
+            )
+            data.write_page_indices(inputs)
+            return
         select_prefill_table(
             table=published,
             data=data,
@@ -247,7 +337,7 @@ class SparseTableBackend:
         """Writes the candidate source's table into ``table``, padded to ``num_rows``
         rows by repeating the last live row; allocates new buffers for the layer when
         ``table`` is None."""
-        published = self.publish_prefill(inputs)
+        published = self.publish_prefill(inputs, allow_throwaway=False)
         assert published is not None, "candidate source published no sparse table"
         live = published.blocks.shape[0]
         rows = torch.arange(num_rows, device=published.blocks.device).clamp_max(

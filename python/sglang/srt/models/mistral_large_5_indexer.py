@@ -56,6 +56,13 @@ class MistralLarge5Indexer(nn.Module):
                 f"Mistral 5 index head_dim must be {_QUANT_BLOCK}, got {self.head_dim}"
             )
         self.padded_heads = next(h for h in _DEEP_GEMM_HEADS if h >= self.n_heads)
+        from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
+            can_use_ml5_throwaway_primsts,
+        )
+
+        self.q_heads = (
+            self.n_heads if can_use_ml5_throwaway_primsts() else self.padded_heads
+        )
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         eps = config.index_norm_eps
         self.q_input_norm = LayerNorm(hidden, eps=eps)
@@ -106,7 +113,7 @@ class MistralLarge5Indexer(nn.Module):
             weights = kw[:, self.head_dim : self.head_dim + self.n_heads]
             q = q.view(num_tokens, self.n_heads, self.head_dim)
             q_fp8, weights = quantize_sparse_mqa_queries(
-                q, weights, self.padded_heads, self.weights_scale
+                q, weights, self.q_heads, self.weights_scale
             )
         return {
             "mqa_index_q": q_fp8,
