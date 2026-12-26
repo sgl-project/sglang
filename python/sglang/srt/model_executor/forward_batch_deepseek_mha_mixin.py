@@ -65,9 +65,14 @@ class ForwardBatchDeepSeekMHAMixin:
     mha_one_shot: Optional[bool] = None
     # KV Indices for MHA_ONE_SHOT forward method
     mha_one_shot_kv_indices: Optional[torch.Tensor] = None
+    # Maximum number of latent KV rows the backend can expand at once.
+    mha_kv_workspace_size: Optional[int] = None
 
     def get_max_chunk_capacity(self):
-        return envs.SGLANG_MAX_KV_CHUNK_CAPACITY.get()
+        capacity = envs.SGLANG_MAX_KV_CHUNK_CAPACITY.get()
+        if self.mha_kv_workspace_size is not None:
+            return min(capacity, self.mha_kv_workspace_size)
+        return capacity
 
     def set_prefix_chunk_idx(self, idx: int):
         self.prefix_chunk_idx = idx

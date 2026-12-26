@@ -1,8 +1,8 @@
 ---
-title: LingBot World 2.0
-description: "Serve LingBot World 2.0 realtime camera-controlled video world models with SGLang-diffusion."
+title: LingBot-World 2.0
+description: "Serve LingBot-World 2.0 realtime camera-controlled video world models with SGLang-diffusion."
 metatags:
-    description: "Serve LingBot World 2.0 realtime camera-controlled video world models with SGLang-diffusion."
+    description: "Serve LingBot-World 2.0 realtime camera-controlled video world models with SGLang-diffusion."
 tag: REALTIME
 modalities: [video]
 use_cases: [robotics]
@@ -27,7 +27,7 @@ Use the [Realtime WebUI](#3-realtime-webui) to start a camera-controlled session
 
 ## 2. Model capabilities
 
-[LingBot World 2.0](https://huggingface.co/robbyant/lingbot-world-v2-14b-causal-fast-diffusers) is the 14B realtime camera-controlled world model in the LingBot family. It generates continuously from a live causal session, accepts control updates between chunks, and reuses DiT and VAE state for incremental frame delivery.
+[LingBot-World 2.0](https://huggingface.co/robbyant/lingbot-world-v2-14b-causal-fast-diffusers) is the 14B realtime camera-controlled world model in the LingBot family. It generates continuously from a live causal session, accepts control updates between chunks, and reuses DiT and VAE state for incremental frame delivery.
 
 Choose 2.0 when the larger model and interactive KV-window path justify an 8-GPU deployment. Like the earlier LingBot release, it prioritizes responsive control and bounded causal state over the full-clip global context of offline video diffusion.
 
@@ -80,7 +80,7 @@ ws://127.0.0.1:30000/v1/realtime_video/generate
 
 ## 5. HTTP and WebSocket API
 
-LingBot World 2.0 uses the realtime video WebSocket endpoint. The server keeps one live session, generates one chunk at a time, and accepts runtime control events while generation is running.
+LingBot-World 2.0 uses the realtime video WebSocket endpoint. The server keeps one live session, generates one chunk at a time, and accepts runtime control events while generation is running.
 
 ### Endpoints
 
@@ -201,7 +201,7 @@ ws.send_binary(msgspec.msgpack.encode({
 
 ## 6. Consistency
 
-LingBot World 2.0 uses raw-frame websocket GT plus per-chunk latency guards for consistency checks.
+LingBot-World 2.0 uses raw-frame websocket GT plus per-chunk latency guards for consistency checks.
 
 <a id="6-notes" />
 
