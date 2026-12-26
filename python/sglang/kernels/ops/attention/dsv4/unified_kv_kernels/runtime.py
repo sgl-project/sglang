@@ -229,13 +229,12 @@ def _dev_key(device) -> int:
 
 def prepare_fp8_hca_persist(device, num_heads: int) -> bool:
     """Allocate this device's persistent-decode workspace (~64 MiB) when the
-    switch is on and the kernel can serve this rank. Call outside capture,
+    kernel can serve this rank. Call outside capture,
     before warmup; idempotent. One workspace per device is enough because
     every decode layer runs on the forward's compute stream in order."""
-    from sglang.srt.environ import envs
     from sglang.srt.utils import is_gfx95_supported
 
-    if not envs.SGLANG_DSV4_FP8_HCA_PERSIST.get() or num_heads != HCA_PS_HEADS:
+    if num_heads != HCA_PS_HEADS:
         return False
     if not is_gfx95_supported():
         return False
@@ -269,7 +268,6 @@ def fp8_hca_persist_wanted(
         and v_head_dim == 512
         and max_seqlen_q == 1
         and per_token
-        and envs.SGLANG_DSV4_FP8_HCA_PERSIST.get()
         and envs.SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS.get() <= T <= HCA_PS_MAX_ROWS
     ):
         return False
@@ -318,14 +316,12 @@ _FLYDSL_V4_DECODE_SOURCES = ("auto", "aiter", "intree")
 def _flydsl_v4_decode():
     """The FlyDSL v4 nm decode API (ROCm/aiter#5882) or None (asm kernel).
 
-    SGLANG_DSV4_FLYDSL_DECODE=0 forces None. SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
+    SGLANG_DSV4_FLYDSL_DECODE_SOURCE:
     auto (default) takes aiter.ops.flydsl when the installed aiter ships it, else
     sglang's in-tree copy (flydsl_v4nm); aiter / intree take only that one.
     """
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_DSV4_FLYDSL_DECODE.get():
-        return None
     source = envs.SGLANG_DSV4_FLYDSL_DECODE_SOURCE.get()
     if source not in _FLYDSL_V4_DECODE_SOURCES:
         raise ValueError(
@@ -419,11 +415,9 @@ def decode_fp8_2buff(
     """Decode over the two-pool fp8 unified_kv, through aiter's FlyDSL v4 nm
     decode (split merge in the same launch) where available, else the asm kernel.
 
-    On the asm kernel, with ``SGLANG_DSV4_FP8_HCA_PERSIST`` the HCA stream
-    (H128, one q row per sequence) takes the persistent kernel, and with
-    ``SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL`` plus ``kv_len_hint`` (the longest
-    KV a row of this stream can see, fixed per server) the split count comes
-    from aiter's latency model with a constant ``split_indptr``.
+    On gfx950 the HCA stream can use persistent asm for 128 heads and one
+    query per sequence. Otherwise, when available, the server's KV length
+    hint selects a constant split plan from AITER's latency model.
 
     Q arrives in the same packed form as the pool rows (nope fp8 + duplicated
     e8m0 tile scales) with its rope half beside it in bf16, which is why this
@@ -506,12 +500,9 @@ def decode_fp8_2buff(
             )
         split_indptr = None
         if num_kv_splits is None and kv_len_hint is not None:
-            from sglang.srt.environ import envs
-
-            if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
-                plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
-                if plan is not None:
-                    num_kv_splits, split_indptr = plan
+            plan = fp8_decode_split_plan(n_seq, H, kv_len_hint, q.device)
+            if plan is not None:
+                num_kv_splits, split_indptr = plan
         # Left None, the wrapper's occupancy heuristic picks it, folds the
         # cross-split merge back into `out`, and leaves the final bf16 there
         # whether or not it split. Pinning it to 1 costs 6.9x at bs=1 kv=2048.

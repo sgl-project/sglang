@@ -315,7 +315,7 @@ class ViTPatchGenerator(nn.Module):
         else:
             input_dims = tuple(d // self.patch_size for d in input_size)
 
-        pos_embed = self._get_pos_embeddings(batch_size, input_dims)
+        pos_embed = self._get_pos_embeddings(input_dims)
 
         if patch_idxs is None:
             return pos_embed
@@ -327,7 +327,7 @@ class ViTPatchGenerator(nn.Module):
         )
         return pos_embed
 
-    def _get_pos_embeddings(self, batch_size: int, input_dims: tuple[int, int]):
+    def _get_pos_embeddings(self, input_dims: tuple[int, int]):
         if (self.num_rows, self.num_cols) == input_dims:
             return self.pos_embed
 
@@ -473,7 +473,7 @@ class RadioModel(nn.Module):
             num_frames is not None
             and getattr(self.config, "video_temporal_patch_size", 1) > 1
         ):
-            return self._forward_video_temporal(pixel_values, num_frames)
+            return self._forward_video_temporal(pixel_values)
         if isinstance(pixel_values, list):
             return self._forward_dynamic(pixel_values)
         y = self.model(pixel_values)
@@ -513,9 +513,7 @@ class RadioModel(nn.Module):
             num_patches_list,
         )
 
-    def _forward_video_temporal(
-        self, pixel_values: torch.Tensor, num_frames: int
-    ) -> torch.Tensor:
+    def _forward_video_temporal(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Process video frames with temporal compression (tubelet grouping)."""
         T = self.config.video_temporal_patch_size
         patch_gen = self.model.patch_generator
