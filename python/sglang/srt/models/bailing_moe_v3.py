@@ -27,6 +27,11 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.attention.graph_utils import real_rows_scope
+from sglang.srt.layers.attention.trtllm_mla_backend import (
+    MlaPrefillGraphBreakLayer,
+    TRTLLMMLABackend,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -35,6 +40,10 @@ from sglang.srt.layers.layer_boundary import (
     declare_attn,
     declare_ffn,
     is_dense_ffn_fully_dp,
+)
+from sglang.srt.layers.layer_boundary.adapters.attention import (
+    AttentionInputs,
+    get_attn_tp_context,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -93,6 +102,15 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+    suspend_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
@@ -1759,7 +1777,7 @@ class BailingMoEAttention(nn.Module):
         return output
 
 
-class BailingMoELinearDecoderLayer(nn.Module):
+class BailingMoELinearDecoderLayer(nn.Module, MlaPrefillGraphBreakLayer):
     def __init__(
         self,
         config: PretrainedConfig,
@@ -1924,12 +1942,18 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     zero_allocator=zero_allocator,
                 )
             elif self.use_mla:
-                hidden_states = self.attention(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    zero_allocator=zero_allocator,
-                )
+                if self._run_mla_as_prefill_graph_break(forward_batch):
+                    # Allocated before the break so the next graph segment reads it.
+                    output = hidden_states.new_empty(hidden_states.shape)
+                    self._eager_mla_attention(hidden_states, positions, output)
+                    hidden_states = output
+                else:
+                    hidden_states = self.attention(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        zero_allocator=zero_allocator,
+                    )
             else:
                 hidden_states = self.attention(
                     hidden_states=hidden_states,
@@ -1952,6 +1976,65 @@ class BailingMoELinearDecoderLayer(nn.Module):
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states
+
+    @staticmethod
+    def _run_mla_as_prefill_graph_break(forward_batch: ForwardBatch) -> bool:
+        """Whether this MLA layer runs as one eager break of a breakable prefill graph.
+
+        Under BCG, trtllm_mla pins absorbed MLA on its FlashInfer fallback, which
+        casts the layer's whole FP8 latent pool to BF16 on every call. As a break,
+        the layer keeps the eager TRT-LLM MHA chunked-prefix path, while KDA, MoE
+        and the collectives stay captured.
+        """
+        if not (
+            is_in_prefill_graph_scope()
+            and is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not get_attn_tp_context().input_scattered
+        ):
+            return False
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        # The backend skips the FlashInfer fallback by the same flag.
+        return (
+            isinstance(backend, TRTLLMMLABackend)
+            and backend.mla_runs_as_prefill_graph_break
+        )
+
+    @eager_on_graph
+    def _eager_mla_attention(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        forward_batch = get_forward_batch()
+        n = forward_batch.global_num_token_non_padded_cpu
+        if n == 0:
+            output.zero_()
+            return
+        hidden_states = hidden_states[:n]
+        attn_tp_context = get_attn_tp_context()
+        with suspend_breakable_cuda_graph(), real_rows_scope(forward_batch, n):
+            # The captured attn boundary registered the padded rows. Cleared on
+            # exit so the live batch is not held past this break.
+            attn_tp_context.set_attn_inputs(
+                AttentionInputs(
+                    hidden_states, forward_batch, self.attention.prepare_qkv_latent
+                )
+            )
+            try:
+                result = self.attention(
+                    # M-RoPE positions are [3, num_tokens].
+                    positions=positions[..., :n],
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    # The CUDA MHA_CHUNKED_KV path the gate selects never reads it.
+                    zero_allocator=None,
+                )
+            finally:
+                attn_tp_context.clear_attn_inputs()
+        output[:n].copy_(result)
+        output[n:].zero_()
 
 
 class BailingMoELinearModel(nn.Module):

@@ -4439,40 +4439,6 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(context.exception.status_code, 400)
         self.assertIn("must be an integer", context.exception.detail)
 
-    def _setup_nemotron_super(self):
-        """Drive _apply_jinja_template (chat_template_name=None) with a
-        Nemotron-3 Super reasoning_config carrying effort_kwarg."""
-        self.tm.server_args.reasoning_parser = "nemotron_3"
-        self.chat.reasoning_parser = "nemotron_3"
-        self.tm.server_args.served_model_name = (
-            "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"
-        )
-        self.template_manager.chat_template_name = None
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking",
-            default_enabled=True,
-            effort_kwarg="low_effort",
-        )
-        _use_chat_encoding(self.chat, None)
-
-    def _run_jinja_with_effort(self, effort):
-        req = ChatCompletionRequest(
-            model="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
-            messages=[{"role": "user", "content": "hi"}],
-            reasoning_effort=effort,
-        )
-        with (
-            patch.object(self.chat, "_encode_messages", return_value=None),
-            patch.object(
-                self.chat,
-                "_handle_last_assistant_message",
-                return_value=([{"role": "user", "content": "hi"}], None),
-            ),
-        ):
-            self.chat._process_messages(req, False)
-        _, kwargs = self.tm.tokenizer.apply_chat_template.call_args
-        return kwargs
-
     def _use_preserved_reasoning_template(self):
         template = _compile_jinja_template(
             "{% for m in messages if m.role == 'assistant' %}"

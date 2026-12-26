@@ -1409,13 +1409,24 @@ class UnifiedRadixCache(BasePrefixCache):
         self._accumulate_tracker(tracker, result.tracker)
         return result.node_id, result.made_progress
 
+    def _linker_eviction_scope(self, node_id: NodeId):
+        # Capture the original device rows before the tree removes the node.
+        return (
+            self.linker.eviction_scope(node_id)
+            if self.linker is not None
+            else nullcontext()
+        )
+
     def _evict_device_leaf(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
+        scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
-        self._apply_eviction_result(result)
+        # A write-back request keeps the node resident until demotion.
+        with scope if result.backup_kv is None else nullcontext():
+            self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
                 result.unbacked_tokens,
@@ -1426,8 +1437,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
         """Demote a backed-up node, consuming its step result."""
+        scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.demote(node_id)
-        self._apply_eviction_result(result)
+        with scope:
+            self._apply_eviction_result(result)
         self._accumulate_tracker(tracker, result.tracker)
 
     def _drop_subtree_no_host(
@@ -1925,6 +1938,11 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
+            if self.enable_session_radix_cache and req.kv.cache_inserted_len > 0:
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    self.session_refs.register_session_ref(req=req, leaf=req.last_node)
             self._release_request_mamba(req)
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
@@ -2015,6 +2033,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
+        if insert_params.mamba_reuse_value is not None:
+            # Cleanup must not free the tree's borrowed slot.
+            insert_params = replace(
+                insert_params, mamba_value=insert_params.mamba_reuse_value
+            )
         reuse_existing_mamba = False
         if self._mamba_host_only_checkpoint():
             mamba = self.components.get(ComponentType.MAMBA)
@@ -2141,12 +2164,6 @@ class UnifiedRadixCache(BasePrefixCache):
             # No later checkpoint picks up what the branch cut off a finished request.
             self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
             return
-
-        if self.enable_session_radix_cache and is_finished:
-            from sglang.srt.managers.req_types import FINISH_ABORT
-
-            if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(req=req, leaf=last_node)
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.

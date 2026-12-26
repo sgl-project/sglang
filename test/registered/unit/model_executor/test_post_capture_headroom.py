@@ -362,7 +362,7 @@ class TestSpeculativeStepBacking(CustomTestCase):
                 model_runner=SimpleNamespace(token_to_kv_pool=target)
             ),
             draft_worker=SimpleNamespace(
-                _draft_model_runners=lambda: [
+                draft_model_runners=lambda: [
                     SimpleNamespace(token_to_kv_pool=draft),
                     SimpleNamespace(token_to_kv_pool=eager),
                 ]
