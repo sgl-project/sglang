@@ -629,10 +629,11 @@ def _is_qwen3_coder(ctx):
 
 
 def _is_qwen4(ctx):
-    # The system line every Qwen4 prompt opens with, as rendered by the
-    # checkpoint's tokenizer-compat/chat_template.jinja.
+    # Qwen3.8-Flash-Next shares the effort header and XML tools, but only
+    # Qwen4 checks for the "off" effort to close the thinking block.
     return (
         ctx.has_text("Reasoning effort is set to ")
+        and ctx.has_pattern(r"""\beffort\s*==\s*['"]off['"]""")
         and ctx.has_text("preserve_thinking")
         and _is_qwen3_coder(ctx)
     )
