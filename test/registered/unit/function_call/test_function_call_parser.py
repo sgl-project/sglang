@@ -1075,6 +1075,15 @@ class TestBaseFormatDetector(unittest.TestCase):
         self.detector = TestFormatDetector()
         self.tools = _city_tools()
 
+    def test_ends_with_partial_token_returns_longest_prefix(self):
+        held = "<|action_start|> <|"
+        self.assertEqual(
+            self.detector._ends_with_partial_token(
+                f"hi {held}", "<|action_start|> <|plugin|>"
+            ),
+            len(held),
+        )
+
     def test_sequential_tool_index_assignment(self):
         """Test that multiple tool calls get sequential tool_index values (0, 1, 2, ...)."""
         # Simulate streaming chunks for two consecutive tool calls
