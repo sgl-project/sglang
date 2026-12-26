@@ -105,10 +105,12 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
     # Probed last: it imports FlashInfer modules and sets a process
     # environment default.
     flashinfer_gdn_prefill_available: Callable[[], bool]
+    kda_prefill_backend: Optional[str] = None
 
     @classmethod
     def probe(cls) -> LinearAttnPlatformFacts:
-        from sglang.srt.utils import is_cuda, is_npu
+        from sglang.srt.platforms import current_platform
+        from sglang.srt.utils import is_cuda, is_npu, is_sail
 
         def flashinfer_gdn_prefill_available() -> bool:
             from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
@@ -117,7 +119,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
 
             return is_flashinfer_gdn_prefill_available()
 
-        cuda = is_cuda()
+        cuda = is_cuda() and not is_sail()
         return cls(
             is_cuda=cuda,
             is_npu=is_npu(),
@@ -126,6 +128,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
             ),
             cuda_version=torch.version.cuda,
             flashinfer_gdn_prefill_available=flashinfer_gdn_prefill_available,
+            kda_prefill_backend=current_platform.get_default_kda_prefill_backend(),
         )
 
 
@@ -300,11 +303,13 @@ def _kda_prefill_default(
     model: LinearAttnModelFacts,
     platform: LinearAttnPlatformFacts,
 ) -> Optional[str]:
-    """FlashInfer for safe-gate KDA prefill on SM100/SM103/SM107."""
+    """Platform prefill capability, else FlashInfer on validated CUDA devices."""
+    if launch.backend != "triton" or model.kda_gate_lower_bound is None:
+        return None
+    if platform.kda_prefill_backend is not None:
+        return platform.kda_prefill_backend
     if (
-        model.kda_gate_lower_bound is not None
-        and launch.backend == "triton"
-        and not launch.deterministic_inference
+        not launch.deterministic_inference
         and not launch.two_batch_overlap
         and not launch.full_prefill_cuda_graph
         and platform.is_cuda

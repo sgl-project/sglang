@@ -326,6 +326,127 @@ def test_rel_bias_decode_multi_query(batch, qlen, window, num_sms):
     )
 
 
+sm100_family = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="Requires an SM100-family GPU",
+)
+
+
+@sm100_family
+@pytest.mark.parametrize("window", [None, 511])
+def test_padded_verify_rel_bias_matches_reference(monkeypatch, window):
+    """MTP verify on the padded FA4 attention (GQA group 6 padded to 8) with the
+    fused prologue's relative bias returns the FP32 reference result."""
+    from sglang.kernels.ops.attention import flash_attention_v4 as fa4
+    from sglang.kernels.ops.attention.inkling2_attn import pad_head_groups
+    from sglang.srt.models.inkling_common import inkling2_attn as model
+
+    torch.manual_seed(0)
+    kv_heads, group, padded_group, d, page, qlen = 2, 6, 8, 128, 128, 4
+    heads, scale = kv_heads * group, d**-0.5
+    extent = 1024 if window is None else window + 1
+    seqused = torch.tensor([1500, 300, 129], device="cuda", dtype=torch.int32)
+    batch = seqused.shape[0]
+    tokens = batch * qlen
+    pages = (int(seqused.max()) + page - 1) // page
+    page_table = (
+        torch.randperm(batch * pages, device="cuda", dtype=torch.int32).view(
+            batch, pages
+        )
+        + 1
+    )
+    kc = torch.randn(batch * pages + 1, page, kv_heads, d, device="cuda").bfloat16()
+    vc = torch.randn_like(kc)
+    q = (torch.randn(tokens, heads, d, device="cuda") * 0.3).bfloat16()
+    rel = torch.randn(tokens, heads, extent, device="cuda").bfloat16()
+    gate = torch.randn(tokens, heads * d, device="cuda").bfloat16()
+    sinks = torch.randn(tokens, heads, device="cuda").bfloat16()
+
+    # The call FlashAttentionBackend.forward_extend makes for the padded layer.
+    def padded_attention(q, k, v, forward_batch, *, return_lse, **kwargs):
+        out, lse = fa4.flash_attn_with_kvcache(
+            q=q,
+            k_cache=kc,
+            v_cache=vc,
+            page_table=page_table,
+            cache_seqlens=seqused,
+            cu_seqlens_q=torch.arange(
+                0, tokens + 1, qlen, device="cuda", dtype=torch.int32
+            ),
+            max_seqlen_q=qlen,
+            softmax_scale=scale,
+            causal=True,
+            window_size=(-1, -1) if window is None else (window, 0),
+            return_softmax_lse=return_lse,
+            num_splits=padded_attention.num_splits,
+            out=torch.empty(q.shape, dtype=torch.float32, device="cuda"),
+            pack_gqa=True,
+            **kwargs,
+        )
+        return out, lse.T
+
+    layer = SimpleNamespace(
+        hip=False,
+        fused_decode_prologue=True,
+        is_local=window is not None,
+        num_tp_heads=heads,
+        num_tp_kv_heads=kv_heads,
+        padded_group=padded_group,
+        verify_wave_splits=True,
+        verify_max_splits=128,
+        group_all_reduce=False,
+        _project_sources=lambda sources, mode: (q, None, None, None, gate, sinks),
+        _decode_prologue=lambda *args, **kwargs: (
+            pad_head_groups(q, group, padded_group),
+            None,
+            None,
+            pad_head_groups(rel, group, padded_group),
+        ),
+        wo_ud=lambda output: (output, None),
+    )
+    monkeypatch.setattr(model, "serving_attention_backend", lambda batch: "fa4")
+    monkeypatch.setattr(
+        model, "get_model", lambda: SimpleNamespace(kv_cache_dtype="auto")
+    )
+    monkeypatch.setattr(
+        model, "get_platform", lambda: SimpleNamespace(is_sm90=False, is_sm120=False)
+    )
+    monkeypatch.setattr(
+        model,
+        "get_parallel",
+        lambda: SimpleNamespace(moe_ep_size=1, attn_tp_group=None),
+    )
+    monkeypatch.setattr(model, "all_reduce", lambda output, group, multicast: output)
+    # The backend metadata of this verify batch, for a layer that reads it.
+    metadata = SimpleNamespace(
+        swa_spec_metadata=None, max_seq_len_q=qlen, cache_seqlens_int32=seqused
+    )
+    monkeypatch.setattr(
+        model,
+        "get_attn_backend",
+        lambda: SimpleNamespace(forward_metadata=metadata),
+        raising=False,
+    )
+    out = model.Inkling2Attention._forward(
+        layer,
+        gate,
+        None,
+        SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=batch),
+        attn=SimpleNamespace(sliding_window_size=window),
+        attn_padded=padded_attention,
+    )
+
+    ref_out, ref_lse = _rel_bias_attention_ref(
+        q, kc, vc, page_table, seqused, rel, scale, window
+    )
+    weight = torch.sigmoid(gate.float().view(tokens, heads, d)) * torch.sigmoid(
+        ref_lse - sinks.float()
+    ).unsqueeze(-1)
+    torch.testing.assert_close(
+        out.float().view(tokens, heads, d), ref_out * weight, atol=2e-2, rtol=2e-2
+    )
+
+
 H, KVH, D, DR, W, T8 = 12, 2, 128, 16, 4, 8
 
 

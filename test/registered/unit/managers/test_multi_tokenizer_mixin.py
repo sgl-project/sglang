@@ -13,7 +13,11 @@ import torch
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    run_in_child,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -40,6 +44,20 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _run_detokenizer_router_child(worker_ipcs, server_args, port_args):
+    from sglang.srt.managers import io_struct
+    from sglang.srt.managers.multi_tokenizer_mixin import (
+        run_multi_detokenizer_router_process,
+    )
+    from sglang.srt.runtime_context import reset_context
+
+    reset_context()
+    io_struct._USE_PICKLE_IPC = True
+    run_multi_detokenizer_router_process(
+        worker_ipcs, server_args, port_args, enable_metrics=False
+    )
 
 
 def _request_stats(prompt_tokens, cached_tokens, cached_tokens_details=None):
@@ -557,9 +575,9 @@ class TestMultiTokenizerMixin(CustomTestCase):
 
         self.assertEqual(sent, [("worker-a", ["rid-0", "rid-1"])])
 
-    def test_spawned_detokenizer_router_uses_multimodal_msgpack_ipc(self):
+    def test_detokenizer_router_process_uses_multimodal_msgpack_ipc(self):
         """With detokenizer_worker_num=2 and default SGLANG_USE_PICKLE_IPC=1, a
-        spawned MultiDetokenizerRouter must publish server_args so it decodes
+        MultiDetokenizerRouter child must publish server_args so it decodes
         and forwards MessagePack frames instead of calling recv_pyobj."""
         import multiprocessing as mp
         import tempfile
@@ -568,9 +586,6 @@ class TestMultiTokenizerMixin(CustomTestCase):
         import zmq
 
         from sglang.srt.managers import io_struct
-        from sglang.srt.managers.multi_tokenizer_mixin import (
-            run_multi_detokenizer_router_process,
-        )
         from sglang.srt.runtime_context import get_context
         from sglang.srt.server_args import ServerArgs
         from sglang.srt.utils.network import get_zmq_socket
@@ -593,21 +608,30 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 idx += 1
             rids = [rid_by_worker[0], rid_by_worker[1]]
 
-            ctx = zmq.Context()
-            workers = [
-                get_zmq_socket(ctx, zmq.PULL, ipc, bind=True) for ipc in worker_ipcs
-            ]
-            for sock in workers:
-                sock.setsockopt(zmq.RCVTIMEO, 15000)
-            sched_tx = get_zmq_socket(ctx, zmq.PUSH, router_ipc, bind=False)
-
-            proc = mp.get_context("spawn").Process(
-                target=run_multi_detokenizer_router_process,
-                args=(worker_ipcs, server_args, port_args),
-                kwargs={"enable_metrics": False},
+            # Fork before creating zmq.Context so libzmq threads are not
+            # inherited by the child.
+            proc = mp.get_context("fork").Process(
+                target=run_in_child,
+                args=(
+                    _run_detokenizer_router_child,
+                    worker_ipcs,
+                    server_args,
+                    port_args,
+                ),
             )
             proc.start()
+            ctx = None
+            workers = []
+            sched_tx = None
             try:
+                ctx = zmq.Context()
+                workers = [
+                    get_zmq_socket(ctx, zmq.PULL, ipc, bind=True) for ipc in worker_ipcs
+                ]
+                for sock in workers:
+                    sock.setsockopt(zmq.RCVTIMEO, 15000)
+                sched_tx = get_zmq_socket(ctx, zmq.PUSH, router_ipc, bind=False)
+
                 batch = _make_batch_token_id_output()
                 batch.rids = rids
                 with (
@@ -642,10 +666,12 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 if proc.is_alive():
                     proc.kill()
                     proc.join(timeout=5)
-                sched_tx.close(linger=0)
+                if sched_tx is not None:
+                    sched_tx.close(linger=0)
                 for sock in workers:
                     sock.close(linger=0)
-                ctx.term()
+                if ctx is not None:
+                    ctx.term()
 
 
 if __name__ == "__main__":

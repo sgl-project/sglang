@@ -19,9 +19,11 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Dict,
     Hashable,
     Mapping,
@@ -41,12 +43,15 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_available_tokens,
     get_cp_sharded_padded_chunk_tokens,
 )
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    PrefillCost,
+    PrefillWrite,
     RunningWindowPricing,
     chunk_granule,
     demand_inputs,
@@ -55,6 +60,11 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retirement,
 )
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.prefill_match import MatchScope
+    from sglang.srt.session.streaming_session import SessionMatch
 
 
 def estimate_swa_kv_tokens(
@@ -167,11 +177,14 @@ class DecodeProjection(NamedTuple):
         return self.headroom * (self.upfront_tokens + peak)
 
 
-def _single_window_hit(
+def _single_window_tokens(
     window_host_hit_lengths: Optional[Mapping[str, int]],
 ) -> int:
-    """Host hit tokens of a pool keeping one window, whatever its name."""
+    """Token count for a single window, independent of the pool name."""
     return max((window_host_hit_lengths or {}).values(), default=0)
+
+
+_NO_WINDOWS = MappingProxyType({})
 
 
 class PrefillBudget:
@@ -193,6 +206,9 @@ class PrefillBudget:
     # Set when `check_prefill` refuses a request no wait can admit;
     # the scheduler aborts it instead of keeping it queued.
     unschedulable = False
+    # A fixed block reservation can leave no room for even the first page
+    # of context. Only block admission treats this as a terminal refusal.
+    block_unschedulable = False
     # True when admission prices each demand on the allocator rather than
     # against a remaining token count; such a budget has no `remaining_total`.
     prices_by_demand = False
@@ -205,12 +221,15 @@ class PrefillBudget:
 
         self.allocator = allocator
         self.tree_cache = tree_cache
+        self._unified_cache = (
+            tree_cache if isinstance(tree_cache, UnifiedRadixCache) else None
+        )
         self._state = allocator.state
         # Fixed pools only need admission-time state-slot accounting when an
         # external linker can pin and defer releasing evicted state slots.
         self.has_state_slots = (
             isinstance(self._state, StateStorage)
-            and isinstance(tree_cache, UnifiedRadixCache)
+            and self._unified_cache is not None
             and tree_cache.has_pinned_device_slots
         )
         self.pending_state_slots = 0
@@ -221,6 +240,46 @@ class PrefillBudget:
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
+
+        self._pricing_match: Optional[MatchScope] = None
+        self._total_window: Optional[str] = None
+
+    @contextmanager
+    def pricing_match(self, match: "MatchScope") -> Iterator[None]:
+        """Price the candidate's tail through preemption and admission."""
+        match.session_match.validate()
+        previous, self._pricing_match = self._pricing_match, match
+        try:
+            yield
+        finally:
+            self._pricing_match = previous
+
+    @property
+    def _private_hit(self) -> Optional["SessionMatch"]:
+        # A kept match has already returned its tail to the allocator.
+        match = self._pricing_match
+        return match.session_match if match is not None and not match.retained else None
+
+    def remaining_for_preemption(self, req: "Req") -> float:
+        """Price the row and its tail together, even before a retry rematches."""
+        hit = self._private_hit
+        assert hit is None or hit.req is req, "Cannot price a different request's tail"
+        remaining = self.remaining_total
+        kv = req.kv
+        cut = req.session_cut
+        if hit is None and cut is not None:
+            slot = cut.resolve(self.tree_cache.session, req)
+            if slot is not None:
+                kv = slot.kv
+                remaining += cut.returned_tokens(
+                    slot, self.page_size, self._total_window
+                )
+        return remaining - self._slot_reserve(kv, len(req.full_untruncated_fill_ids))
+
+    def _tail_credit(self, window: str | None = None) -> int:
+        if self._private_hit is None:
+            return 0
+        return self._private_hit.returned_tokens(self.page_size, window)
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
@@ -251,7 +310,7 @@ class PrefillBudget:
         global_available_size = self.allocator.available_size()
         if is_cp_sharded_padded():
             global_available_size = from_cp_sharded(global_available_size)
-        return global_available_size + evictable
+        return global_available_size + evictable + self._tail_credit()
 
     @property
     def remaining_total(self):
@@ -275,6 +334,76 @@ class PrefillBudget:
         if not self.has_state_slots:
             return 0
         return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
+
+    def request_slot_reserve(
+        self, req, *, extend_input_len: Optional[int] = None
+    ) -> int:
+        if extend_input_len is None:
+            extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        return self._slot_reserve(req.kv, req.prefix_len + extend_input_len)
+
+    def _slot_reserve(self, kv, prefill_tokens: int) -> int:
+        return self.allocator.request_slot_reserve(
+            has_req_pool_slot=kv.req_pool_idx is not None,
+            prefill_tokens=prefill_tokens,
+        )
+
+    def state_slots_with_load_back(self, req) -> int:
+        """Charge the request and its current restore. The cache allocates
+        copy-on-write slots only when it saves a checkpoint."""
+        if not self.has_state_slots:
+            return 0
+        slots = self.request_state_slots(req)
+        if req.mamba_host_hit_length <= 0:
+            return slots
+        cache = self._unified_cache
+        linker = cache.linker if cache is not None else None
+        direct_hit = linker is not None and linker.has_hit(req.rid) is True
+        # A direct linker load can write into the working slot already priced.
+        shared = int(direct_hit and not req.kv.holds_mamba)
+        return slots + req.mamba_host_hit_length - shared
+
+    def defer_for_state_slots(self, req) -> None:
+        cache = self._unified_cache
+        if cache is not None and cache.buffer_pipeline is not None:
+            cache.buffer_pipeline.defer_staged_admission(req, "mamba")
+
+    def full_load_back_charge(self, req) -> int:
+        """Price the actual FULL transfer while the selected match is pinned."""
+        cache = self._unified_cache
+        if (
+            self.load_back_needs_full_tokens
+            and cache is not None
+            and cache.buffer_pipeline is None
+            and not (cache.linker is not None and cache.linker.has_hit(req.rid))
+        ):
+            return cache.full_load_back_tokens(req.best_match_node)
+        return req.host_hit_length
+
+    def credited_window_tokens(self, req, prefix_len: int) -> Optional[Dict[str, int]]:
+        """None credits the whole prefix in every window."""
+        return None
+
+    def prepare_block_for_pricing(self, req) -> None:
+        """Apply any pre-allocation retirement before pricing a staged block."""
+
+    def can_fit_block(self, req, *, width: int, check_current: bool = False) -> bool:
+        """Whether a whole fresh write fits. Fixed pools check current rows
+        directly. Shared pools can check them alongside committed demand."""
+        return self._can_write_tokens(self.ceil_paged_tokens(width))
+
+    def max_extend_tokens(self, req, *, limit: int) -> int:
+        """Bound a splittable write. Fixed pools leave a page for continuation."""
+        remaining = int(self.remaining_total)
+        if remaining > 0:
+            limit = min(limit, remaining)
+        return max(0, min(limit, self._available_write_tokens() - self.page_size))
+
+    def _can_write_tokens(self, need: int) -> bool:
+        return self.remaining_current >= need
+
+    def _available_write_tokens(self) -> int:
+        return int(self.remaining_current)
 
     def request_held_state_slots(self, req) -> int:
         return 0
@@ -356,26 +485,45 @@ class PrefillBudget:
             < self.remaining_current
         )
 
-    def can_allocate_prefill(
-        self,
-        *,
-        paged_input: int,
-        extend_input_len: int,
-        max_new_tokens: int,
-        chunk_limit: int | None,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        window_host_hit_lengths: Optional[Mapping[str, int]] = None,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-    ) -> bool:
-        """Whether the selected shape fits. ``admitted_chunk_limit`` (the
-        chunk limit admission chose) and ``cached_tokens`` are for budgets
-        that price a request's chunking; a fixed pool charges tokens."""
-        return paged_input + state_slots * self.state_slot_cost <= min(
+    def _write_storage_tokens(self, write: PrefillWrite) -> int:
+        if write.storage_tokens is not None:
+            return write.storage_tokens
+        return self.ceil_paged_tokens(write.extend_input_len)
+
+    def price(self, write: PrefillWrite) -> PrefillCost:
+        """Quote a fixed shape without changing the pass's reservations."""
+        storage = self._write_storage_tokens(write)
+        overhead = (
+            self.page_size
+            + write.extra_tokens
+            + write.state_slots * self.state_slot_cost
+        )
+        step = KVDemand(storage + overhead, _NO_WINDOWS, write.state_slots)
+        future = write.max_new_tokens
+        if write.commit_unfinished:
+            future += (
+                self.ceil_paged_tokens(write.unfinished_input_len)
+                + write.deferred_max_new_tokens
+            )
+        committed = (
+            KVDemand(step.full_tokens + future, _NO_WINDOWS, write.state_slots)
+            if future
+            else step
+        )
+        required = step
+        if write.checked_input_tokens is not None:
+            required = KVDemand(
+                write.checked_input_tokens + write.state_slots * self.state_slot_cost,
+                _NO_WINDOWS,
+                write.state_slots,
+            )
+        return PrefillCost(step=step, committed=committed, required=required)
+
+    def can_allocate_prefill(self, cost: PrefillCost) -> bool:
+        demand = cost.required
+        return demand.full_tokens <= min(
             self.remaining_current, self.remaining_total
-        ) and self.state_slots_fit(state_slots)
+        ) and self.state_slots_fit(demand.state_slots)
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
         available_tokens = int(self.remaining_total)
@@ -401,45 +549,33 @@ class PrefillBudget:
     ) -> int | None:
         return chunk_limit
 
-    def reserve(
-        self,
-        extend_input_len: int,
-        max_new_tokens: int,
-        *,
-        extra_tokens: int = 0,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        chunk_limit: int | None = None,
-        is_chunked_continuation: bool = False,
-        unfinished_input_len: int = 0,
-        deferred_max_new_tokens: int = 0,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-        commit_unfinished: bool = False,
-        raw_extend_input_len: int | None = None,
-    ) -> None:
-        """Charge one admitted chunk or request. ``unfinished_input_len`` and
-        ``deferred_max_new_tokens`` describe the rest of a request this chunk
-        does not finish; a budget that commits whole requests always charges
-        them, at the chunk limit admission chose (``admitted_chunk_limit``),
-        and this one charges them only with ``commit_unfinished``.
-        ``raw_extend_input_len`` is the chunk's length before page rounding."""
-        extend_input_len = self.ceil_paged_tokens(extend_input_len)
-        immediate = (
-            extend_input_len
-            + self.page_size
-            + extra_tokens
-            + state_slots * self.state_slot_cost
-        )
-        self.total_offset += immediate + max_new_tokens
-        self.current_offset += immediate
-        self.pending_state_slots += state_slots
-        if commit_unfinished:
-            # Later passes allocate the rest, so only the total carries it.
-            self.total_offset += (
-                self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
-            )
+    def reserve(self, cost: PrefillCost) -> None:
+        """Apply the winning quote. No request or allocator reads here."""
+        self.total_offset += cost.committed.full_tokens
+        self.current_offset += cost.step.full_tokens
+        self.pending_state_slots += cost.step.state_slots
+        self.pending_request_rows += cost.step.request_rows
+
+    def block_release_pending(self) -> bool:
+        """Whether a forward or cache transfer could release rows before a retry."""
+        steps = self.allocator.forward_steps
+        return (
+            steps is not None and steps.in_flight()
+        ) or self.tree_cache.transfers_in_flight()
+
+    @contextmanager
+    def reserve_decode_blocks(self, count: int, block_size: int):
+        """Protect waiting decodes during admission, then let them use the space."""
+        tokens = count * self.ceil_paged_tokens(block_size)
+        self._adjust_decode_reserve(tokens)
+        try:
+            yield
+        finally:
+            self._adjust_decode_reserve(-tokens)
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        # A future block competes for total capacity but writes nothing now.
+        self.total_offset += tokens
 
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit the window rows the running requests ``reqs`` may still add
@@ -453,16 +589,32 @@ class SWAPrefillBudget(PrefillBudget):
     def __init__(self, *args, all_swa=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.all_swa = all_swa
+        if all_swa:
+            from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+            self._total_window = BaseSWAKVPool.WINDOW_SUB_POOL
         # The projection prices a pool that holds the whole prompt: the FULL
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
 
+    def _can_write_tokens(self, need: int) -> bool:
+        return super()._can_write_tokens(need) and self.remaining_window_tokens >= need
+
+    def _available_write_tokens(self) -> int:
+        return min(super()._available_write_tokens(), int(self.remaining_window_tokens))
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        super()._adjust_decode_reserve(tokens)
+        if not self.req_ring:
+            self.swa_offset += tokens
+
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 
-        return self.tree_cache.window_evictable_size(BaseSWAKVPool.WINDOW_SUB_POOL)
+        name = BaseSWAKVPool.WINDOW_SUB_POOL
+        return self.tree_cache.window_evictable_size(name) + self._tail_credit(name)
 
     def _available_and_evictable(self):
         if self.all_swa:
@@ -473,7 +625,11 @@ class SWAPrefillBudget(PrefillBudget):
         global_full_available_size = self.allocator.full_available_size()
         if is_cp_sharded_padded():
             global_full_available_size = from_cp_sharded(global_full_available_size)
-        return global_full_available_size + self.tree_cache.full_evictable_size()
+        return (
+            global_full_available_size
+            + self.tree_cache.full_evictable_size()
+            + self._tail_credit()
+        )
 
     @property
     def remaining_window_tokens(self):
@@ -499,14 +655,16 @@ class SWAPrefillBudget(PrefillBudget):
             sliding_window_size=self.tree_cache.sliding_window_size,
             page_size=self.page_size,
             allocation_limit=chunk_limit,
-            host_hit_length=_single_window_hit(window_host_hit_lengths),
+            host_hit_length=_single_window_tokens(window_host_hit_lengths),
         )
+
+    def _window_capacity(self) -> int:
+        size = self.allocator.size_swa
+        return from_cp_sharded(size) if is_cp_sharded_padded() else size
 
     def swa_never_fits(self, extend_input_len, max_new_tokens, **kwargs):
         needed = self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
-        size_swa = self.allocator.size_swa
-        if is_cp_sharded_padded():
-            size_swa = from_cp_sharded(size_swa)
+        size_swa = self._window_capacity()
         return needed > size_swa if self.req_ring else needed >= size_swa
 
     def _chunk_cap(
@@ -548,6 +706,7 @@ class SWAPrefillBudget(PrefillBudget):
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> tuple[bool, int | None]:
+        self.block_unschedulable = False
         if not self._future_fits(total_tokens, state_slots, decode_projection):
             return False, None
         prefix_tokens = input_tokens - extend_input_len
@@ -582,6 +741,17 @@ class SWAPrefillBudget(PrefillBudget):
                 max_new_tokens,
                 window_host_hit_lengths,
                 prefix_tokens=prefix_tokens,
+            )
+            # A retry can change a match, release pages, or restore a
+            # smaller host prefix. Only a fresh request at full capacity
+            # has already seen the largest possible cut.
+            self.block_unschedulable = (
+                cap == 0
+                and chunk_limit is not None
+                and not self.req_ring
+                and prefix_tokens == 0
+                and not _single_window_tokens(window_host_hit_lengths)
+                and self.remaining_window_tokens == self._window_capacity()
             )
             if chunk_align:
                 # A cap below the truncation alignment would cut the chunk
@@ -618,86 +788,63 @@ class SWAPrefillBudget(PrefillBudget):
             )
         return available if available > 0 else None
 
-    def can_allocate_prefill(
-        self,
-        *,
-        paged_input: int,
-        extend_input_len: int,
-        max_new_tokens: int,
-        chunk_limit: int | None,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        window_host_hit_lengths: Optional[Mapping[str, int]] = None,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-    ) -> bool:
-        # The window estimate reads the limit only through min(extend, limit),
-        # and the extend is already cut to the admitted limit: keep ``chunk_limit``.
+    def price(self, write: PrefillWrite) -> PrefillCost:
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        # A ring travels with the row. Other windows commit at most one
+        # more chunk's peak, including in the total of a pure window pool.
+        full = super().price(
+            msgspec.structs.replace(write, commit_unfinished=False)
+            if self.all_swa and write.commit_unfinished
+            else write
+        )
+        storage = self._write_storage_tokens(write)
+        window = (
+            0
+            if self.req_ring and write.is_chunked_continuation
+            else self.swa_tokens(
+                storage, write.max_new_tokens, chunk_limit=write.chunk_limit
+            )
+        )
+        rest = 0
+        if write.commit_unfinished and not self.req_ring:
+            rest = self.swa_tokens(
+                self.ceil_paged_tokens(write.unfinished_input_len),
+                write.deferred_max_new_tokens,
+                chunk_limit=write.chunk_limit,
+            )
+        check = self.swa_tokens(
+            write.extend_input_len,
+            write.decode_to_check,
+            chunk_limit=write.chunk_limit,
+            window_host_hit_lengths=write.window_host_hit_lengths,
+        )
+
+        def with_window(demand, tokens, extra=0):
+            return KVDemand(
+                demand.full_tokens + extra,
+                MappingProxyType({BaseSWAKVPool.WINDOW_SUB_POOL: tokens}),
+                demand.state_slots,
+            )
+
+        return PrefillCost(
+            step=with_window(full.step, window),
+            committed=with_window(
+                full.committed, window + rest, rest if self.all_swa else 0
+            ),
+            required=with_window(full.required, check),
+        )
+
+    def can_allocate_prefill(self, cost: PrefillCost) -> bool:
         return (
-            super().can_allocate_prefill(
-                paged_input=paged_input,
-                extend_input_len=extend_input_len,
-                max_new_tokens=max_new_tokens,
-                chunk_limit=chunk_limit,
-                state_slots=state_slots,
-            )
-            and self.swa_tokens(
-                extend_input_len,
-                max_new_tokens,
-                chunk_limit=chunk_limit,
-                window_host_hit_lengths=window_host_hit_lengths,
-            )
+            super().can_allocate_prefill(cost)
+            and _single_window_tokens(cost.required.window_tokens)
             <= self.remaining_window_tokens
         )
 
-    def reserve(
-        self,
-        extend_input_len: int,
-        max_new_tokens: int,
-        *,
-        extra_tokens: int = 0,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        chunk_limit: int | None = None,
-        is_chunked_continuation: bool = False,
-        unfinished_input_len: int = 0,
-        deferred_max_new_tokens: int = 0,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-        commit_unfinished: bool = False,
-        raw_extend_input_len: int | None = None,
-    ) -> None:
-        # Charges only this chunk, already cut to the admitted limit; the
-        # static estimate keeps ``chunk_limit`` (see `can_allocate_prefill`).
-        # A committed rest goes whole to the FULL pool; a window pool, and the
-        # total of a pure-SWA pool, take one more chunk's peak (`swa_tokens`).
-        super().reserve(
-            extend_input_len,
-            max_new_tokens,
-            extra_tokens=extra_tokens,
-            state_slots=state_slots,
-            unfinished_input_len=unfinished_input_len,
-            deferred_max_new_tokens=deferred_max_new_tokens,
-            commit_unfinished=commit_unfinished and not self.all_swa,
-        )
-        # A continuation already owns its ring slot.
-        if not (self.req_ring and is_chunked_continuation):
-            self.swa_offset += self.swa_tokens(
-                self.ceil_paged_tokens(extend_input_len),
-                max_new_tokens,
-                chunk_limit=chunk_limit,
-            )
-        if commit_unfinished and not self.req_ring:
-            window_rest = self.swa_tokens(
-                self.ceil_paged_tokens(unfinished_input_len),
-                deferred_max_new_tokens,
-                chunk_limit=chunk_limit,
-            )
-            self.swa_offset += window_rest
-            if self.all_swa:
-                self.total_offset += window_rest
+    def reserve(self, cost: PrefillCost) -> None:
+        super().reserve(cost)
+        self.swa_offset += _single_window_tokens(cost.committed.window_tokens)
 
 
 class ChainPrefillBudget(PrefillBudget):
@@ -758,6 +905,11 @@ class ChainPrefillBudget(PrefillBudget):
         self._demands: Dict[tuple, KVDemand] = {}
         # The allocator's answers in this pass, by question and memory state.
         self._answers: Dict[tuple, bool] = {}
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        super()._adjust_decode_reserve(tokens)
+        for name in self.window_offsets:
+            self.window_offsets[name] += tokens
 
     def _available_and_evictable(self):
         # Sub-pools share bytes, so no token count says whether a demand fits;
@@ -859,13 +1011,47 @@ class ChainPrefillBudget(PrefillBudget):
             ).window_tokens
         )
 
+    def credited_window_tokens(self, req, prefix_len: int) -> Optional[Dict[str, int]]:
+        # A borrowed record that checkpoints into the session only owns the
+        # suffix past each eviction cursor. Its tree lock stays in the session.
+        if not self.windows:
+            return None
+        session = self.tree_cache.session
+        if self._private_hit is not None and self._private_hit.req is req:
+            if self._private_hit.checkpoints_into_tree():
+                return None
+        elif (
+            session is None
+            or session.borrowed_slot(req) is None
+            or session.checkpoints_into_tree(req)
+        ):
+            return None
+        kv = req.kv
+        dead_lo = kv.window_dead_lo(self.page_size)
+        return {
+            name: max(0, prefix_len - max(dead_lo, kv.get_evicted_seqlen(name)))
+            for name, _ in self.windows
+        }
+
+    def prepare_block_for_pricing(self, req) -> None:
+        if (
+            self.tree_cache.supports_swa()
+            and not self.tree_cache.supports_prefix_sharing()
+        ):
+            # Extend retires these rows before allocating. Price the same holdings.
+            retire_window(req, req.prefix_len, self.tree_cache)
+
     def request_state_slots(self, req) -> int:
+        if not self.has_state_slots:
+            return 0
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
         # A chain is unified memory: its storage is the pool's own.
         return kv_storage_of(None, self.allocator).pending_state_slots(req)
 
     def request_held_state_slots(self, req) -> int:
+        if not self.has_state_slots:
+            return 0
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
         return kv_storage_of(None, self.allocator).held_state_slots(req)
@@ -890,12 +1076,7 @@ class ChainPrefillBudget(PrefillBudget):
             or self.pending_request_rows > 0
         ):
             return True
-        steps = self.allocator.forward_steps
-        if steps is not None and steps.in_flight():
-            return True
-        if self.tree_cache.transfers_in_flight():
-            return True
-        return self._others_hold_memory(None)
+        return self.block_release_pending() or self._others_hold_memory(None)
 
     def _refuse(self) -> tuple[bool, None]:
         """Refuse a request no chunk of which fits now: it waits while waiting
@@ -942,6 +1123,12 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
         evictable = None if empty_pool else self._evictable()
+        if evictable is not None and self._private_hit is not None:
+            owner, windows, _ = self.allocator.sub_pool_roles()
+            evictable = evictable.copy()
+            evictable[owner] += self._tail_credit()
+            for name in windows:
+                evictable[name] += self._tail_credit(name)
         # The allocator's answer depends only on the question and its pricing
         # key (`ChainAllocator.pricing_key`), so it is priced once per memory state.
         key = (
@@ -1014,27 +1201,32 @@ class ChainPrefillBudget(PrefillBudget):
             granule=granule,
         )
 
-    def largest_block_tokens(
-        self,
-        max_tokens: int,
-        *,
-        prefix_tokens: int,
-        extra_tokens: int = 0,
-        now: bool = False,
-        granule: int = 1,
-    ) -> int:
-        """The most tokens, up to ``max_tokens`` and on ``granule``, a block that
-        extends ``prefix_tokens`` held rows can run beside pending work (and
-        this pass's writes, with ``now``): it takes exactly the pages past those
-        the prefix fills, in the token sub-pool and every window."""
-        page = self.page_size
+    def _block_demand(
+        self, prefix_tokens: int, tokens: int, extra_tokens: int
+    ) -> KVDemand:
+        # The prefix can already own part of the last page.
+        rows = self.ceil_paged_tokens(prefix_tokens + tokens) - self.ceil_paged_tokens(
+            prefix_tokens
+        )
+        return KVDemand.same_tokens(self.allocator, rows + extra_tokens)
+
+    def can_fit_block(self, req, *, width: int, check_current: bool = False) -> bool:
+        demand = self._block_demand(
+            req.prefix_len, width, self.request_slot_reserve(req)
+        )
+        return self._admits(demand) and (
+            not check_current or self._admits(demand, now=True)
+        )
+
+    def max_extend_tokens(self, req, *, limit: int) -> int:
+        """Find the largest extend that fits both committed and current demand."""
+        extra = self.request_slot_reserve(req)
 
         def fits(tokens):
-            pages_end = -(-(prefix_tokens + tokens) // page) * page
-            rows = pages_end - -(-prefix_tokens // page) * page + extra_tokens
-            return self._admits(KVDemand.same_tokens(self.allocator, rows), now=now)
+            demand = self._block_demand(req.prefix_len, tokens, extra)
+            return self._admits(demand) and self._admits(demand, now=True)
 
-        return largest_fitting_chunk(fits, max_tokens, granule)
+        return largest_fitting_chunk(fits, limit, granule=1)
 
     def _decode_peak_fits(
         self,
@@ -1312,95 +1504,72 @@ class ChainPrefillBudget(PrefillBudget):
         )
         return min(chunk_limit, cap) if cap else None
 
-    def can_allocate_prefill(
-        self,
-        *,
-        paged_input: int,
-        extend_input_len: int,
-        max_new_tokens: int,
-        chunk_limit: int | None,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        window_host_hit_lengths: Optional[Mapping[str, int]] = None,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-    ) -> bool:
-        """Whether the selected shape fits, priced at ``admitted_chunk_limit`` as
-        admission priced it, with ``paged_input`` as the token sub-pool's charge."""
-        return self._admits(
-            self.request_demand(
-                extend_input_len,
-                max_new_tokens,
-                chunk_limit=(
-                    chunk_limit
-                    if admitted_chunk_limit is None
-                    else admitted_chunk_limit
-                ),
-                host_hit_lengths=dict(window_host_hit_lengths or {}),
-                state_slots=state_slots,
-                request_rows=request_rows,
-                extra_tokens=paged_input
-                - self.ceil_paged_tokens(extend_input_len)
-                - self.page_size,
-                cached_tokens=cached_tokens,
-                credited_window_tokens=credited_window_tokens,
-            )
-        )
-
-    def reserve(
-        self,
-        extend_input_len: int,
-        max_new_tokens: int,
-        *,
-        extra_tokens: int = 0,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        chunk_limit: int | None = None,
-        is_chunked_continuation: bool = False,
-        unfinished_input_len: int = 0,
-        deferred_max_new_tokens: int = 0,
-        admitted_chunk_limit: int | None = None,
-        cached_tokens: int = 0,
-        credited_window_tokens: Optional[Mapping[str, int]] = None,
-        commit_unfinished: bool = False,
-        raw_extend_input_len: int | None = None,
-    ) -> None:
-        """Charge an admitted chunk now and commit its whole request (the rest of
-        the prompt and its decode stay pending), priced as admission priced it;
-        ``commit_unfinished`` changes nothing here."""
-        if admitted_chunk_limit is not None:
-            chunk_limit = admitted_chunk_limit
-        extend_input_len = self.ceil_paged_tokens(extend_input_len)
-        if raw_extend_input_len is None:
-            raw_extend_input_len = extend_input_len
-        # Price on admission's unrounded length: a rounded one counts a prompt
-        # page the tree never locks. `extra_tokens` keeps the page-ceiled charge.
-        prompt_tokens = raw_extend_input_len + unfinished_input_len
+    def price(self, write: PrefillWrite) -> PrefillCost:
+        limit = write.admitted_chunk_limit
+        if limit is None:
+            limit = write.chunk_limit
+        raw = write.extend_input_len
+        storage = self._write_storage_tokens(write)
+        prompt = raw + write.unfinished_input_len
+        # Only complete prompt pages lock. Two chunks can still consume
+        # separate partial pages at their boundary.
         committed = self.request_demand(
-            prompt_tokens,
-            max_new_tokens + deferred_max_new_tokens,
-            chunk_limit=chunk_limit,
-            extra_tokens=extra_tokens
-            + extend_input_len
-            + self.ceil_paged_tokens(unfinished_input_len)
-            - self.ceil_paged_tokens(prompt_tokens),
-            cached_tokens=cached_tokens,
-            credited_window_tokens=credited_window_tokens,
+            prompt,
+            write.max_new_tokens + write.deferred_max_new_tokens,
+            chunk_limit=limit,
+            extra_tokens=write.extra_tokens
+            + storage
+            + self.ceil_paged_tokens(write.unfinished_input_len)
+            - self.ceil_paged_tokens(prompt),
+            cached_tokens=write.cached_tokens,
+            credited_window_tokens=write.credited_window_tokens,
+            state_slots=write.state_slots,
+            request_rows=write.request_rows,
         )
-        now = self.request_demand(
-            extend_input_len,
+        step = self.request_demand(
+            storage,
             0,
-            chunk_limit=chunk_limit,
-            extra_tokens=extra_tokens,
+            chunk_limit=limit,
+            extra_tokens=write.extra_tokens,
+            state_slots=write.state_slots,
+            request_rows=write.request_rows,
         )
-        self.total_offset += committed.full_tokens
-        self.current_offset += now.full_tokens
-        self.pending_state_slots += state_slots
-        self.pending_request_rows += request_rows if self.has_request_rows else 0
+        required = committed
+        if (
+            write.unfinished_input_len
+            or write.deferred_max_new_tokens
+            or write.checked_input_tokens is not None
+            or write.window_host_hit_lengths
+            or write.decode_to_check != write.max_new_tokens
+            or write.storage_tokens is not None
+        ):
+            required = self.request_demand(
+                raw,
+                write.decode_to_check,
+                chunk_limit=limit,
+                host_hit_lengths=write.window_host_hit_lengths,
+                state_slots=write.state_slots,
+                request_rows=write.request_rows,
+                extra_tokens=(
+                    write.extra_tokens
+                    if write.checked_input_tokens is None
+                    else write.checked_input_tokens
+                    - self.ceil_paged_tokens(raw)
+                    - self.page_size
+                ),
+                cached_tokens=write.cached_tokens,
+                credited_window_tokens=write.credited_window_tokens,
+            )
+        return PrefillCost(step=step, committed=committed, required=required)
+
+    def can_allocate_prefill(self, cost: PrefillCost) -> bool:
+        return self._admits(cost.required)
+
+    def reserve(self, cost: PrefillCost) -> None:
+        super().reserve(cost)
         for name, _ in self.windows:
-            self.window_offsets[name] += committed.window_tokens[name]
-            self.window_current_offsets[name] += now.window_tokens[name]
+            self.window_offsets[name] += cost.committed.window_tokens[name]
+            self.window_current_offsets[name] += cost.step.window_tokens[name]
 
     def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
         for name in window_tokens:
