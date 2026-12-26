@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use dynamo_renderer::RenderedPrompt;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
+use super::models::{continues_final_message, split_continuation, template_tools};
 use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
 };
@@ -92,36 +92,8 @@ impl ChatFormatter {
 /// The tools Python's Jinja path hands the template: the request's (only the
 /// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
 fn jinja_tools(body: &Value) -> Option<Value> {
-    let tools = body["tools"].as_array()?;
-    let named = match &body["tool_choice"] {
-        Value::String(choice) if choice == "none" => return None,
-        choice => choice["function"]["name"].as_str(),
-    };
-    let tools: Vec<Value> = tools
-        .iter()
-        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
-        // A tool Python's validation rejects never reaches its template.
-        .filter_map(tool_model_dump)
-        .collect();
-    (!tools.is_empty()).then_some(Value::Array(tools))
-}
-
-/// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
-/// `Tool._serialize` drops an unset `defer_loading`, null included.
-fn tool_model_dump(tool: &Value) -> Option<Value> {
-    let defer = match &tool["defer_loading"] {
-        Value::Null => None,
-        defer => Some(pydantic_bool(defer).ok()?),
-    };
-    let kind = tool
-        .get("type")
-        .cloned()
-        .unwrap_or_else(|| "function".into());
-    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
-    if let Some(defer) = defer {
-        dump["defer_loading"] = defer.into();
-    }
-    Some(dump)
+    // The typed request was validated before `TemplateArgs` is built.
+    template_tools(body).ok().flatten().map(Value::Array)
 }
 
 /// [`split_continuation`] over the request's messages when the last is an
