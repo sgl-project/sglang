@@ -299,6 +299,11 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.dp_attn import (
     DRAIN_STATE_NO_LISTENER,
     MLP_SYNC_CARRIES_DRAIN_STATE,
+    PREFILL_ALIGN_DECODING,
+    PREFILL_ALIGN_PARTIAL,
+    PREFILL_ALIGN_PREFILLABLE,
+    PREFILL_ALIGN_URGENT,
+    DPPrefillAligner,
     SchedulerDPAttnAdapter,
     should_skip_scheduler_all_gather,
 )
@@ -3302,6 +3307,25 @@ class Scheduler(
         )
 
     def init_dp_attn_adapter(self) -> None:
+        self.dp_prefill_aligner: Optional[DPPrefillAligner] = (
+            DPPrefillAligner()
+            if (
+                self.require_mlp_sync
+                and get_parallel().num_dp_ranks > 1
+                and not should_skip_scheduler_all_gather(get_parallel().num_dp_ranks)
+                and self.prefill_delayer is None
+                and self.spec_algorithm.is_none()
+                and self.chunked_prefill_size is not None
+                and self.chunked_prefill_size > 0
+                and self.dllm_config is None
+                and not self.enable_priority_preemption
+                and not get_schedule().disable_overlap_schedule
+                and not get_exec().deterministic.enable_deterministic_inference
+                and get_disagg().disaggregation_mode != "prefill"
+            )
+            else None
+        )
+        self._align_running_batch: Optional[ScheduleBatch] = None
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
             model_runner=self.tp_worker.model_runner,
             req_to_token_pool=self.req_to_token_pool,
@@ -3316,7 +3340,83 @@ class Scheduler(
             **self.gc_controller.full_gc_vote_callbacks(),
             **self.profiler_manager.dp_decode_hold_callbacks(),
             **self._dp_drain_column_callbacks(),
+            **self._dp_prefill_align_callbacks(),
         )
+
+    def _dp_prefill_align_callbacks(self) -> dict:
+        if self.dp_prefill_aligner is None:
+            return {}
+        return dict(
+            get_prefill_align_state=self._get_dp_prefill_align_state,
+            on_prefill_align_rows=self._on_dp_prefill_align_rows,
+        )
+
+    def _has_alignable_prefill_work(self, running_batch: ScheduleBatch) -> bool:
+        if self.chunked_req is not None:
+            return True
+        if not self.waiting_queue:
+            return False
+        if running_batch.batch_is_full:
+            return False
+        waiting_held_rows = self._count_waiting_held_rows()
+        running_bs = len(running_batch.reqs)
+        if (
+            self.min_free_slots_delayer is not None
+            and self.min_free_slots_delayer.should_delay(
+                running_bs=running_bs,
+                num_allocatable_reqs=self.get_num_allocatable_reqs(
+                    running_bs,
+                    running_batch=running_batch,
+                    num_held_rows=waiting_held_rows,
+                ),
+            )
+        ):
+            return False
+        return (
+            self.get_num_allocatable_reqs(
+                running_bs,
+                running_batch=running_batch,
+                num_held_rows=waiting_held_rows,
+            )
+            > 0
+        )
+
+    def _should_align_dp_prefill(self, running_batch: ScheduleBatch) -> bool:
+        aligner = getattr(self, "dp_prefill_aligner", None)
+        if aligner is None or not aligner.should_hold():
+            return False
+        if not self._has_alignable_prefill_work(running_batch):
+            return False
+        if self.waiting_queue and is_health_check_generate_req(self.waiting_queue[0]):
+            return False
+        return True
+
+    def _get_dp_prefill_align_state(self) -> int:
+        rb = (
+            self._align_running_batch
+            if self._align_running_batch is not None
+            else self.running_batch
+        )
+        word = 0
+        if rb is not None and not rb.is_empty() and not rb.is_prefill_only:
+            word |= PREFILL_ALIGN_DECODING
+        if self.chunked_req is not None:
+            word |= PREFILL_ALIGN_PARTIAL
+        if rb is not None and self._has_alignable_prefill_work(rb):
+            word |= PREFILL_ALIGN_PREFILLABLE
+        if self.waiting_queue and is_health_check_generate_req(self.waiting_queue[0]):
+            word |= PREFILL_ALIGN_URGENT
+        elif (
+            (word & PREFILL_ALIGN_PREFILLABLE)
+            and getattr(self, "pool_stats_observer", None) is not None
+            and self.pool_stats_observer.get_pool_stats().get_max_pool_usage() >= 0.9
+        ):
+            word |= PREFILL_ALIGN_URGENT
+        return word
+
+    def _on_dp_prefill_align_rows(self, rows: list[int], was_extend: bool) -> None:
+        if self.dp_prefill_aligner is not None:
+            self.dp_prefill_aligner.observe(rows, was_extend=was_extend)
 
     def _dp_drain_column_callbacks(self) -> dict:
         """The listener drain state this rank gathers (``DPDrainColumn``), and
@@ -5407,6 +5507,8 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
+        elif self._should_align_dp_prefill(running_batch):
+            new_batch = None
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
@@ -5441,9 +5543,13 @@ class Scheduler(
                 ret = None
 
         # Handle DP attention and log stats
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
-            ret, need_sync=need_mlp_sync
-        )
+        self._align_running_batch = running_batch
+        try:
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                ret, need_sync=need_mlp_sync
+            )
+        finally:
+            self._align_running_batch = None
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
@@ -7415,6 +7521,8 @@ class Scheduler(
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
         self.dp_attn_adapter.drop_sync_wait_carry()
+        if getattr(self, "dp_prefill_aligner", None) is not None:
+            self.dp_prefill_aligner.reset()
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
         self.maybe_send_health_check_signal()

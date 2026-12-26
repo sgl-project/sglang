@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
@@ -65,6 +65,13 @@ MLP_SYNC_CARRIES_DRAIN_STATE = True
 # The drain-state value of a gathered row with no listener behind it: an
 # inactive slot, or a rank that hosts no listener.
 DRAIN_STATE_NO_LISTENER = 8
+
+# Packed per-rank prefill-alignment flags piggybacked on MLPSyncBatchInfo
+# so attention-DP ranks can align prefill waves with zero extra collectives.
+PREFILL_ALIGN_PREFILLABLE = 1 << 0
+PREFILL_ALIGN_PARTIAL = 1 << 1
+PREFILL_ALIGN_DECODING = 1 << 2
+PREFILL_ALIGN_URGENT = 1 << 3
 
 
 def exchange_sync_rows(
@@ -186,6 +193,8 @@ class MLPSyncBatchInfo:
     profiler_decode_hold: bool = False
     # A scheduler extension's word for this rank (see DPExtensionWord).
     extension_word: int = 0
+    # This rank's packed prefill-alignment state (see DPPrefillAlignColumn).
+    prefill_align_word: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -227,6 +236,7 @@ class MLPSyncBatchInfo:
                 int(self.full_gc_vote),
                 int(self.profiler_decode_hold),
                 self.extension_word,
+                self.prefill_align_word,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -254,6 +264,7 @@ class MLPSyncBatchInfo:
                 0,  # full_gc_vote
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
+                0,  # prefill_align_word
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -726,6 +737,144 @@ class DPShutdownVoteSent:
         self.value = False
 
 
+class DPPrefillAlignColumn:
+    """Carries each attention-DP group's packed prefill-alignment flags through
+    the existing MLP-sync gather with no extra collective."""
+
+    __slots__ = ("local", "rows", "was_extend")
+
+    def __init__(self, local: int) -> None:
+        self.local = local
+        self.rows: Optional[list[int]] = None
+        self.was_extend: bool = False
+
+
+class DPPrefillAligner:
+    """Deterministic short-window DP prefill wave aligner.
+
+    Driven purely by the per-DP-group packed flag words gathered on the existing
+    MLP-sync collective, so every rank advances identically with zero extra
+    synchronization. When at least two DP ranks are actively decoding and only
+    a strict subset of them has pending prefill work, holds prefill admission
+    for up to ``max_hold_ticks`` (or ``partial_hold_ticks`` once any rank has
+    an in-flight chunked request) so peer ranks coalesce into one lockstep
+    prefill wave instead of serializing single-rank extend stalls across all
+    ranks.
+    """
+
+    __slots__ = (
+        "max_hold_ticks",
+        "partial_hold_ticks",
+        "stall_ticks",
+        "hold_ticks",
+        "stall",
+        "prev_num_prefillable",
+        "observed_busy_decode_ranks",
+        "release_prefill",
+    )
+
+    def __init__(
+        self,
+        *,
+        max_hold_ticks: int = 16,
+        partial_hold_ticks: int = 8,
+        stall_ticks: int = 4,
+    ) -> None:
+        self.max_hold_ticks = max_hold_ticks
+        self.partial_hold_ticks = partial_hold_ticks
+        self.stall_ticks = stall_ticks
+        self.hold_ticks = 0
+        self.stall = 0
+        self.prev_num_prefillable = 0
+        self.observed_busy_decode_ranks = 0
+        self.release_prefill = True
+
+    def reset(self) -> None:
+        self.hold_ticks = 0
+        self.stall = 0
+        self.prev_num_prefillable = 0
+        self.observed_busy_decode_ranks = 0
+        self.release_prefill = True
+
+    def should_hold(self) -> bool:
+        return not self.release_prefill and self.observed_busy_decode_ranks >= 2
+
+    def observe(self, rows: Sequence[int], *, was_extend: bool) -> bool:
+        num_prefillable = 0
+        any_partial = False
+        any_urgent = False
+        busy_decode_ranks = 0
+        idle_non_prefill = 0
+        for w in rows:
+            prefillable = bool(w & PREFILL_ALIGN_PREFILLABLE)
+            decoding = bool(w & PREFILL_ALIGN_DECODING)
+            if prefillable:
+                num_prefillable += 1
+            if w & PREFILL_ALIGN_PARTIAL:
+                any_partial = True
+            if w & PREFILL_ALIGN_URGENT:
+                any_urgent = True
+            if decoding:
+                busy_decode_ranks += 1
+            elif not prefillable:
+                idle_non_prefill += 1
+
+        self.observed_busy_decode_ranks = busy_decode_ranks
+
+        if was_extend:
+            self.hold_ticks = 0
+            self.stall = 0
+            self.prev_num_prefillable = num_prefillable
+            self.release_prefill = (
+                busy_decode_ranks < 2
+                or any_urgent
+                or (num_prefillable > 0 and num_prefillable >= busy_decode_ranks)
+            )
+            return self.release_prefill
+
+        if busy_decode_ranks < 2 or any_urgent:
+            self.hold_ticks = 0
+            self.stall = 0
+            self.prev_num_prefillable = num_prefillable
+            self.release_prefill = True
+            return True
+
+        if num_prefillable == 0:
+            self.hold_ticks = 0
+            self.stall = 0
+            self.prev_num_prefillable = 0
+            self.release_prefill = False
+            return False
+
+        if num_prefillable >= busy_decode_ranks:
+            self.hold_ticks = 0
+            self.stall = 0
+            self.prev_num_prefillable = num_prefillable
+            self.release_prefill = True
+            return True
+
+        self.hold_ticks += 1
+        if num_prefillable != self.prev_num_prefillable:
+            self.stall = 0
+        else:
+            self.stall += 1
+        self.prev_num_prefillable = num_prefillable
+
+        if (
+            self.hold_ticks >= self.max_hold_ticks
+            or (any_partial and self.hold_ticks >= self.partial_hold_ticks)
+            or (4 * num_prefillable >= 3 * busy_decode_ranks and self.hold_ticks >= 2)
+            or (idle_non_prefill > 0 and self.stall >= self.stall_ticks)
+        ):
+            self.hold_ticks = 0
+            self.stall = 0
+            self.release_prefill = True
+            return True
+
+        self.release_prefill = False
+        return False
+
+
 class DPStepCounter:
     """Numbers the steps that every attention-DP rank launches together.
 
@@ -772,6 +921,7 @@ def prepare_mlp_sync_batch_raw(
     full_gc_vote: Optional[DPFullGCVote] = None,
     profiler_decode_hold: Optional[DPProfilerDecodeHold] = None,
     extension_word: Optional[DPExtensionWord] = None,
+    prefill_align_column: Optional[DPPrefillAlignColumn] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -900,6 +1050,9 @@ def prepare_mlp_sync_batch_raw(
             profiler_decode_hold is not None and profiler_decode_hold.local
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
+        prefill_align_word=(
+            prefill_align_column.local if prefill_align_column is not None else 0
+        ),
     )
 
     if num_dp_ranks == 1:
@@ -918,6 +1071,9 @@ def prepare_mlp_sync_batch_raw(
         shutdown_vote.any = mlp_sync_info.any_shutting_down
     if drain_column is not None and metadata_ready:
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
+    if prefill_align_column is not None and metadata_ready:
+        prefill_align_column.rows = mlp_sync_info.tp0_info_cpu[:, 17].tolist()
+        prefill_align_column.was_extend = bool(mlp_sync_info.is_extend_in_batch)
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
     if metadata_ready:
@@ -1062,6 +1218,8 @@ class SchedulerDPAttnAdapter:
     # rank's after each gather (see DPExtensionWord).
     get_extension_word: Callable[[Optional[ScheduleBatch]], int] = lambda batch: 0
     on_extension_word: Optional[Callable[[DPExtensionWord], None]] = None
+    get_prefill_align_state: Callable[[], int] = lambda: 0
+    on_prefill_align_rows: Optional[Callable[[list[int], bool], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -1106,6 +1264,11 @@ class SchedulerDPAttnAdapter:
             if self.on_extension_word is not None
             else None
         )
+        prefill_align_column = (
+            DPPrefillAlignColumn(self.get_prefill_align_state())
+            if self.on_prefill_align_rows is not None
+            else None
+        )
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -1122,6 +1285,7 @@ class SchedulerDPAttnAdapter:
             full_gc_vote=full_gc_vote,
             profiler_decode_hold=decode_hold,
             extension_word=extension_word,
+            prefill_align_column=prefill_align_column,
         )
         if extension_word is not None:
             self.on_extension_word(extension_word)
@@ -1129,6 +1293,14 @@ class SchedulerDPAttnAdapter:
             self.on_profiler_decode_hold(batch.dp_step_id, decode_hold.any)
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
+        if (
+            prefill_align_column is not None
+            and prefill_align_column.rows is not None
+            and self.on_prefill_align_rows is not None
+        ):
+            self.on_prefill_align_rows(
+                prefill_align_column.rows, prefill_align_column.was_extend
+            )
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
         if shutdown_vote.local:
