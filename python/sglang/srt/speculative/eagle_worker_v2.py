@@ -198,6 +198,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    # Stacked draft probs [max_bs, steps, vocab], shared by the draft graphs of every
+    # captured batch size; see _stack_draft_probs.
+    _draft_probs_out: Optional[torch.Tensor] = None
+    # Whether the last build wrote into that buffer, so the caller copies out only
+    # a result the next draft would overwrite, not one that owns its memory.
+    _draft_probs_aliased: bool = False
 
     def __init__(
         self,
@@ -881,6 +887,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         greedy=forward_batch.sampling_info.facts.all_greedy,
                     )
                 )
+                if draft_probs is not None and self._draft_probs_aliased:
+                    # The stack wrote into the buffer it shares across drafts, and
+                    # the next draft overwrites it. Copy out at the boundary the
+                    # graph path above copies at. A batch over the captured cap,
+                    # and the vocab scatter, already own what they return.
+                    draft_probs = draft_probs.clone()
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -1117,11 +1129,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         row ``step - 1`` for slot ``step``. None means the proposal distribution
         was not collected: rejection sampling is off, or the batch is all-greedy.
         """
+        self._draft_probs_aliased = False
         if draft_probs_list is None:
             return None
-        draft_probs = torch.stack(draft_probs_list, dim=1)
         if not self.draft_probs_need_vocab_scatter:
-            return draft_probs
+            return self._stack_draft_probs(draft_probs_list)
+        draft_probs = torch.stack(draft_probs_list, dim=1)
         draft_probs = scatter_draft_probs_to_target_vocab(
             draft_probs, self.hot_token_id, self.target_vocab_size
         )
@@ -1138,6 +1151,54 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 "are misaligned with the chain slots or the d2t scatter is wrong",
             )
         return draft_probs
+
+    def _stack_draft_probs(self, draft_probs_list: List[torch.Tensor]) -> torch.Tensor:
+        """``torch.stack(draft_probs_list, dim=1)`` written into one buffer sized for the
+        largest captured batch, so the draft graph of each captured batch size does not
+        keep its own [bs, steps, vocab] output alive. Sharing it is safe because verify
+        consumes the probs on the same stream before the next draft overwrites them.
+
+        The caller copies the eager path's result out at the verify boundary, the
+        same place the graph path copies its own output out: a view handed to an
+        eager draft would outlive the rule above, since with a PP>1 tail draft
+        another micro-batch drafts before this one verifies.
+        """
+        first = draft_probs_list[0]
+        bs = first.shape[0]
+        shape = (len(draft_probs_list), first.shape[-1])
+        out = self._draft_probs_out
+        if out is None or out.shape[1:] != shape or out.dtype != first.dtype:
+            max_bs = self._draft_probs_max_bs()
+            # Allocating inside a capture would place the buffer in that graph's pool.
+            if max_bs == 0 or torch.cuda.is_current_stream_capturing():
+                return torch.stack(draft_probs_list, dim=1)
+            out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
+            self._draft_probs_out = out
+        if bs > out.shape[0]:
+            return torch.stack(draft_probs_list, dim=1)
+        self._draft_probs_aliased = True
+        return torch.stack(draft_probs_list, dim=1, out=out[:bs])
+
+    def _draft_probs_max_bs(self) -> int:
+        """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
+
+        Only a captured decode graph takes it, so the decode graph's largest batch
+        bounds it -- not max_running_requests, which it used to inherit from the
+        topk=1 preallocs. Reads nothing before those exist, so a worker built
+        without them stays off this path.
+        """
+        if self._topk1_parents_prealloc is None:
+            return 0
+        # Shared with the graph page tables, and validated on the same hardware;
+        # zero rows here means every draft stacks into its own tensor.
+        if not _is_hip:
+            return 0
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
+        graph_config = get_exec().graph.cuda_graph_config
+        if graph_config is None or graph_config.decode.backend == Backend.DISABLED:
+            return 0
+        return graph_config.decode.max_bs
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput

@@ -4,12 +4,42 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional
 
 from sglang.srt.layers.cp.utils import cp_gather_after_forward, is_cp_active
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    has_forward_context,
+)
 
 if TYPE_CHECKING:
     import torch
 
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+def _adopt_carried_topk_indices(
+    forward_batch: ForwardBatch, topk_indices: torch.Tensor
+) -> None:
+    """Let the backend serving this forward rebuild what the skipped indexer fills.
+
+    The MTP draft enters this from two levels. The outer one is its own context,
+    whose attn_backend is the multi-step wrapper: it runs no forward itself and is
+    not an AttentionBackend, so it has no resolve(). The adopt that matters comes
+    from the draft model's own call, under the per-step context that carries the
+    real backend.
+    """
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+
+    if not has_forward_context():
+        return
+    backend = get_attn_backend()
+    if not isinstance(backend, AttentionBackend):
+        return
+    adopt = getattr(
+        backend.resolve(forward_batch.forward_mode),
+        "adopt_carried_topk_indices",
+        None,
+    )
+    if adopt is not None:
+        adopt(topk_indices)
 
 
 class IndexTopKShareState:
@@ -28,6 +58,8 @@ class IndexTopKShareState:
             if forward_batch.reuse_dsa_topk_indices
             else None
         )
+        if topk_indices is not None:
+            _adopt_carried_topk_indices(forward_batch, topk_indices)
         return cls(forward_batch, topk_indices)
 
     @property

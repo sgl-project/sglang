@@ -31,11 +31,16 @@ def sharded_index_k_ctx_lens(
     seqlens_expanded: torch.Tensor,
     bs: int,
 ) -> Optional[torch.Tensor]:
-    """The paged_mqa_ctx_lens_2d of a decode or target-verify batch on a sharded
-    index-K: this rank's index-K lengths, without DeepGEMM's schedule; else None."""
+    """The paged_mqa_ctx_lens_2d of a decode, target-verify or draft-extend batch on a
+    sharded index-K: this rank's index-K lengths, without DeepGEMM's schedule; else
+    None."""
     if not (
         backend.dsa_shards_index_k
-        and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        and (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or backend._dcp_local_draft_extend(forward_mode)
+        )
     ):
         return None
     return backend._build_paged_mqa_schedule_2d_ctx_lens(
@@ -51,8 +56,8 @@ def forward_triton_dcp_partial(
     page_table_1: torch.Tensor,
     layer: RadixAttention,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """A decode or target-verify layer over this rank's KV shard: (o [T, H, D],
-    natural-log lse [T, H]) for the merge, as _forward_flashmla_kv's
+    """A decode, target-verify or draft-extend layer over this rank's KV shard:
+    (o [T, H, D], natural-log lse [T, H]) for the merge, as _forward_flashmla_kv's
     dcp_partial returns."""
     # the indexer's local slots (dcp_local_topk) and their counts
     topk_length = backend.forward_metadata.dcp_topk_length

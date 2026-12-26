@@ -386,6 +386,7 @@ class TestDSADeterministicPrefillPath(CustomTestCase):
                     hf_config=SimpleNamespace(),
                     attn_dcp_size=dcp,
                     shards_index_k=shards,
+                    kv_cache_fp8=True,
                     kv_shard_pool=pool,
                 )
                 self.assertFalse(_supports_mha_one_shot(**kwargs, deterministic=True))

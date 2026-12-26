@@ -26,6 +26,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
+from sglang.srt.configs.model_config import get_dsa_index_kpool
 from sglang.srt.distributed import (
     get_pp_indices,
 )
@@ -38,6 +39,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
 from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
@@ -90,7 +92,13 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import configure_eagle3_capture
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_stream,
+    is_pure_pd_decode,
+)
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -1269,8 +1277,68 @@ class Glm4MoeForCausalLM(nn.Module):
         configure_eagle3_capture(self, layer_ids)
 
 
+def _dsa_index_k_shard_layout(config: PretrainedConfig) -> bool:
+    """Whether this deployment has the layout a sharded index-K reads through.
+
+    Sharding is not a preference. The gathered-prefix read, the rank-local top-k
+    and the cross-rank merge exist on the gfx950 preshuffled path, and a draft
+    extend only gets partials back from a decode impl that returns them. The
+    conditions below are those paths; anything outside them keeps the keys
+    replicated, which is what every other layout already expects.
+    """
+    from sglang.srt.layers.attention.dsa.utils import (
+        aiter_can_use_preshuffle_paged_mqa,
+    )
+    from sglang.srt.utils.device import is_gfx95_supported
+
+    if not _is_hip:
+        return False
+    if get_parallel().attn_dcp_size <= 1:
+        return False
+    # Measured as the decode half of a PD pair, where the prefill holds the full
+    # keys and this worker only ever reads its own rows. A combined server also
+    # prefills through the gathered path, which is a second layout to carry.
+    if not is_pure_pd_decode():
+        return False
+    if not (is_gfx95_supported() and aiter_can_use_preshuffle_paged_mqa()):
+        return False
+    # ROCm leaves triton as the only DSA backend with a DCP path, so it is also
+    # the only one here whose draft extend returns partials for the merge.
+    if get_exec().kernel.dsa_decode_backend != "triton":
+        return False
+    # The kpool tail resolves its own page table per batch; a sharded index-K
+    # has no story for it (and the backend refuses the pair outright).
+    if get_dsa_index_kpool(config) > 1:
+        return False
+    # The closing broadcast would hand every rank rank 0's slots while each kept
+    # its own counts.
+    if envs.SGLANG_DSA_TOPK_BROADCAST.get():
+        return False
+    # The unfused RAGGED extend leaves the sharded page table unassigned.
+    if not envs.SGLANG_DSA_FUSE_TOPK.get():
+        return False
+    # A MIXED batch takes the PAGED transform, over a request-ordered buffer.
+    if get_schedule().enable_mixed_chunk:
+        return False
+    return True
+
+
+def _maybe_shard_dsa_index_k(config: PretrainedConfig) -> None:
+    # Before the KV pool is sized: a sharded index-K holds 1/DCP of the keys per rank
+    # instead of every rank holding all of them. What it frees is handed to KV tokens,
+    # so the decode then runs closer to the edge: at AgentX c96 it also wants
+    # SGLANG_ROCM_RUNTIME_RESERVE_GB=6 and
+    # PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.95, or HSA scratch starves.
+    if _dsa_index_k_shard_layout(config):
+        set_dsa_shards_index_k(local_draft_extend=True)
+
+
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
+
+    def __init__(self, config: PretrainedConfig, *args, **kwargs) -> None:
+        _maybe_shard_dsa_index_k(config)
+        super().__init__(config, *args, **kwargs)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
@@ -1296,6 +1364,10 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
     hf_to_sglang_mapper = WeightsMapper()
 
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
+
+    def __init__(self, config: PretrainedConfig, *args, **kwargs) -> None:
+        _maybe_shard_dsa_index_k(config)
+        super().__init__(config, *args, **kwargs)
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
