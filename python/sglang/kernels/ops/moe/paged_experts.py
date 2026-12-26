@@ -2,6 +2,12 @@
 
 Used by ``sglang.srt.layers.moe.paged_experts`` so a decode step pages experts without a host
 sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU.
+
+``_backend`` picks the implementation by device type: the JIT CUDA kernels
+(``moe/paged_experts.cuh``, CUDA and ROCm), the Ascend ones (``paged_experts_npu``), and on
+Intel XPU, the only path there, Triton ports of decide and gather (``paged_experts_triton``).
+The pre-copy plan and the disk tier's kernels (rows_to_slots, tiered_plan, await_rows) exist
+for CUDA only: pre-copy and the tier are off or refused elsewhere.
 """
 
 from __future__ import annotations
@@ -34,8 +40,12 @@ def _backend(device_type: str):
         from sglang.kernels.ops.moe import paged_experts_npu
 
         return paged_experts_npu
+    if device_type == "xpu":
+        from sglang.kernels.ops.moe import paged_experts_triton
+
+        return paged_experts_triton
     raise NotImplementedError(
-        f"Paged-experts kernels support 'cuda' and 'npu', got {device_type!r}"
+        f"Paged-experts kernels support 'cuda', 'npu' and 'xpu', got {device_type!r}"
     )
 
 
