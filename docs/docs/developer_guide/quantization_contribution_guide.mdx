@@ -51,7 +51,7 @@ Keep shared method selection in the quantization package and keep backend import
 4. Move GPU (CUDA/HIP/XPU), NPU, or other hardware kernel calls into backend kernel modules.
 5. Keep Linear, MoE, embedding, and non-linear module handling explicit. Do not assign a Linear quantization method to a module type that needs different semantics.
 6. Preserve compatibility for existing quantized checkpoints and runtime flags.
-7. Add tests that cover both config parsing and execution paths touched by the change.
+7. Validate both config parsing and execution paths touched by the change using existing tests or model launches; add a new unit test only if it meets [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md), and register hardware-specific tests on their own backend suite rather than `base-a-test-cpu`.
 
 For examples, see the AWQ and GPTQ refactors:
 
