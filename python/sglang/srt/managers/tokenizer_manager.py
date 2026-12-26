@@ -156,6 +156,7 @@ from sglang.srt.managers.io_struct import (
     build_flat_top_logprobs_arrays,
     decode_object_fields,
     flat_top_logprobs_layout,
+    num_input_tokens,
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
@@ -1529,14 +1530,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
         toward the DP rank each names, when this process counts them, with
-        the input ids each carries now: a token-in request's, media
-        placeholders included, or none for text, which has none until it is
-        tokenized."""
+        the input ids (including media placeholders) or embedding rows
+        already available. Text has no token count until tokenization."""
         if self.unsent_to_ranks is None:
             return
         for state in states:
-            input_ids = state.obj.input_ids
-            num_tokens = 0 if input_ids is None else len(input_ids)
+            num_tokens = num_input_tokens(state.obj)
             state.unsent_dp_rank = self.unsent_to_ranks.add(
                 getattr(state.obj, "routed_dp_rank", None), num_tokens
             )

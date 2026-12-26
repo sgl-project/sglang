@@ -1886,11 +1886,14 @@ def tokenized_requests(obj: Any) -> tuple:
 
 
 def num_input_tokens(req: Any) -> int:
-    """A tokenized request's input length: its input ids or, for a generation
-    given as embeddings, its embedding rows."""
+    """Input length of one request before or after tokenization.
+    A generation given as embeddings has one row per input token."""
     if req.input_ids is not None:
         return len(req.input_ids)
-    if isinstance(req, TokenizedGenerateReqInput) and req.input_embeds is not None:
+    if (
+        isinstance(req, (GenerateReqInput, TokenizedGenerateReqInput))
+        and req.input_embeds is not None
+    ):
         return len(req.input_embeds)
     return 0
 
