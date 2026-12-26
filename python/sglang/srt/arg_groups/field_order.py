@@ -619,6 +619,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_decode_slots",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
+    "eplb_by_model",
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",

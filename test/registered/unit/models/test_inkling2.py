@@ -2,10 +2,16 @@
 
 import base64
 import copy
+import hashlib
 import io
+import itertools
+import json
 import sys
 from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -15,16 +21,21 @@ from safetensors.torch import load, save
 from torch import nn
 
 from sglang.srt.configs.inkling2 import Inkling2ModelConfig
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models.inkling2 import (
     Inkling2ForConditionalGeneration,
     Inkling2LogitsProcessor,
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
+from sglang.srt.models.inkling_common import inkling2_expert_placement as placement
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_attn import (
     SLICED_QKVR_MIN_TOKENS,
@@ -35,7 +46,12 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
-from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_context,
+    override_platform,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -179,6 +195,7 @@ def _target(
     precision=("mxfp8", "mxfp8"),
     ep_size=1,
     ep_rank=0,
+    expert_slots=None,
 ):
     monkeypatch.setattr(
         moe,
@@ -214,13 +231,18 @@ def _target(
     target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
     nn.Module.__init__(target)
     target.visual, target.quant_config = None, precision
+    target.eplb_by_model, target.expert_placement = False, None
     target.llm = nn.Module()
     layer = nn.Module()
     layer.mlp = nn.Module()
     target.llm.layers = nn.ModuleList([layer])
     with set_default_torch_dtype(torch.bfloat16):
         layer.mlp.experts = moe.Inkling2Experts(
-            config, 4, "model.llm.layers.0.mlp.experts.", precision
+            config,
+            4,
+            "model.llm.layers.0.mlp.experts.",
+            precision,
+            expert_slots=expert_slots,
         )
     return target
 
@@ -278,7 +300,9 @@ def _weights(target):
 def test_packed_checkpoint_loads_bitwise_without_requantizing(
     monkeypatch, tp_size, ep_size, scales_first, precision
 ):
-    for rank in range(max(tp_size, ep_size)):
+    # Under EP, also load a placement that moves every expert to another slot.
+    placements = [None] if ep_size == 1 else [None, torch.tensor([2, 0, 3, 1])]
+    for slots, rank in itertools.product(placements, range(max(tp_size, ep_size))):
         target = _target(
             monkeypatch,
             tp_size=tp_size,
@@ -286,6 +310,7 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             ep_size=ep_size,
             ep_rank=rank if ep_size > 1 else 0,
             precision=precision,
+            expert_slots=slots,
         )
         weights = load(save(_weights(target)))
         weights = sorted(
@@ -298,7 +323,11 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             actual = getattr(target.llm.layers[0].mlp.experts, leaf)
             expected = value
             if ep_size > 1 and not leaf.endswith("outer_scale_denominator"):
-                expected = value.chunk(ep_size, dim=0)[rank]
+                expected = (
+                    value.chunk(ep_size, dim=0)[rank]
+                    if slots is None
+                    else value[slots.chunk(ep_size)[rank]]
+                )
             if tp_size > 1 and value.ndim == 3:
                 expected = value.chunk(tp_size, dim=1 if leaf.startswith("w13") else 2)[
                     rank
@@ -685,6 +714,7 @@ def _qkvr_target(
         )
         nn.Module.__init__(target)
         target.visual, target.quant_config = None, None
+        target.eplb_by_model, target.expert_placement = False, None
         target.llm = nn.Module()
         layer = nn.Module()
         layer.attn = nn.Module()
@@ -1514,6 +1544,677 @@ def test_rocm_prepare_loop_stacks_qkv_norms(pre_affine):
             base.data_ptr() + i * 4 * base.element_size() for i in range(3)
         ]
     assert local._qkv_norm_weight is None
+
+
+# ===== Static expert placement =====
+PLACE_EXPERTS, PLACE_EP, PLACE_HIDDEN, PLACE_TOPK = 16, 4, 8, 2
+
+
+@pytest.fixture
+def placement_cache():
+    placement._load_placement.cache_clear()
+    yield
+    placement._load_placement.cache_clear()
+
+
+# The model's experts in slot order: every rank's loaded rows, concatenated.
+def _placement_experts(full, slots):
+    rows = []
+    for rank in range(PLACE_EP):
+        shard = SimpleNamespace(
+            expert_slots=slots,
+            num_global_experts=PLACE_EXPERTS,
+            ep_size=PLACE_EP,
+            ep_rank=rank,
+        )
+        rows.append(moe.Inkling2Experts._local_expert_rows(shard, full))
+    return torch.cat(rows)
+
+
+# Reference routed MoE: top-k over biased gate scores, weighted sum of expert outputs.
+def _placement_moe(gate_weight, gate_bias, experts, x):
+    scores = x @ gate_weight.T + gate_bias
+    weights, ids = scores.softmax(-1).topk(PLACE_TOPK, dim=-1)
+    return torch.einsum(
+        "tk,tkd->td", weights, torch.einsum("tkdh,th->tkd", experts[ids], x)
+    )
+
+
+def test_placement_preserves_routed_output():
+    """Slot s must hold logical expert slots[s] in the gate weight, the gate bias,
+    and the expert shards; the inverse permutation anywhere routes to the wrong expert.
+    Loads through the loaders the gate attaches, so an unattached loader also fails."""
+    torch.manual_seed(0)
+    gate_weight = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN)
+    gate_bias = torch.randn(PLACE_EXPERTS)
+    experts = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN, PLACE_HIDDEN)
+    x = torch.randn(32, PLACE_HIDDEN)
+    slots = torch.randperm(PLACE_EXPERTS)
+
+    config = SimpleNamespace(
+        num_experts_per_tok=PLACE_TOPK,
+        route_scale=1.0,
+        n_routed_experts=PLACE_EXPERTS,
+        hidden_size=PLACE_HIDDEN,
+        use_gate_bias=True,
+    )
+    gate = moe.Inkling2Gate(config, expert_slots=slots)
+    gate.weight.weight_loader(gate.weight, gate_weight)
+    gate.bias.weight_loader(gate.bias, gate_bias)
+
+    placed = _placement_moe(
+        gate.weight.data, gate.bias.data, _placement_experts(experts, slots), x
+    )
+    torch.testing.assert_close(
+        placed, _placement_moe(gate_weight, gate_bias, experts, x)
+    )
+
+
+def test_contiguous_when_unset(placement_cache):
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(None):
+        assert (
+            placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+            is None
+        )
+
+
+def test_rejects_non_permutation(tmp_path, placement_cache):
+    """A slot list that repeats or drops an expert would load silently and misroute."""
+    path = tmp_path / "placement.json"
+    order = list(range(PLACE_EXPERTS))
+    order[-1] = 0
+    path.write_text(json.dumps({"slots": {"0": order}}))
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        with pytest.raises(ValueError, match="not a permutation"):
+            placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+
+
+def _peer_digest_group(monkeypatch, peer_digest):
+    """Make the placement load see an EP group whose other rank contributes peer_digest."""
+    joined = []
+
+    def fake_all_reduce(tensor, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        joined.append(tensor.clone())
+        peer = torch.tensor(
+            [peer_digest, -peer_digest], dtype=torch.int64, device="cpu"
+        )
+        tensor.copy_(torch.maximum(tensor, peer))
+
+    monkeypatch.setattr(placement, "_ep_cpu_group", lambda: object())
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    return joined
+
+
+def _write_identity_placement(tmp_path):
+    path = tmp_path / "placement.json"
+    path.write_text(json.dumps({"slots": {"0": list(range(PLACE_EXPERTS))}}))
+    return path
+
+
+def _file_digest(path):
+    return int.from_bytes(hashlib.sha256(path.read_bytes()).digest()[:8], "big") >> 1
+
+
+def test_placement_ranks_must_read_the_same_file(
+    tmp_path, placement_cache, monkeypatch
+):
+    """Ranks that read different contents at one path would route tokens to slots holding
+    other experts without any error, so every rank compares digests and raises."""
+    path = _write_identity_placement(tmp_path)
+    load = lambda: placement.expert_slots_for_layer(
+        layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+    )
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        joined = _peer_digest_group(monkeypatch, _file_digest(path))
+        assert load().tolist() == list(range(PLACE_EXPERTS))
+        assert len(joined) == 1
+
+        placement._load_placement.cache_clear()
+        _peer_digest_group(monkeypatch, _file_digest(path) + 1)
+        with pytest.raises(RuntimeError, match="different contents"):
+            load()
+
+
+def test_placement_unreadable_file_fails_every_rank(
+    tmp_path, placement_cache, monkeypatch
+):
+    """A rank that cannot read the file still joins the collective, so its peers raise
+    instead of waiting for it, and it raises its own read error."""
+    path = tmp_path / "missing.json"
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        joined = _peer_digest_group(monkeypatch, 12345)
+        with pytest.raises(FileNotFoundError):
+            placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+        assert joined[0].tolist() == [-1, 1]
+
+
+def test_placement_loads_under_meta_device(tmp_path, placement_cache, monkeypatch):
+    """The presharded loader builds the model under torch.device("meta") for its cache key,
+    where the slots and the digest check still need real tensors."""
+    path = _write_identity_placement(tmp_path)
+    joined = _peer_digest_group(monkeypatch, _file_digest(path))
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        with torch.device("meta"):
+            slots = placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+    assert slots.tolist() == list(range(PLACE_EXPERTS))
+    assert len(joined) == 1
+
+
+def _placement_rank(rank: int, init_file: str, path: str):
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    load = lambda: placement.expert_slots_for_layer(
+        layer_id=0, num_experts=PLACE_EXPERTS, ep_size=2
+    )
+    env = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE
+    try:
+        with patch.object(
+            placement, "_ep_cpu_group", return_value=torch.distributed.group.WORLD
+        ):
+            with env.override(None):
+                assert load() is None
+            placement._load_placement.cache_clear()
+            # Only rank 0 has the variable, as when a single node exports it.
+            with env.override(path if rank == 0 else None):
+                with pytest.raises(RuntimeError, match="different contents"):
+                    load()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_placement_variable_on_some_ranks_fails_every_rank(tmp_path):
+    """A rank without the variable still joins the digest check,
+    so the ranks that have it raise instead of waiting; unset everywhere stays off."""
+    path = _write_identity_placement(tmp_path)
+    torch.multiprocessing.spawn(
+        _placement_rank,
+        args=(str(tmp_path / "gloo-init"), str(path)),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_moe_gives_gate_and_experts_the_same_placement(
+    tmp_path, placement_cache, monkeypatch
+):
+    """Gate rows and expert shards are permuted by separate loaders:
+    a layer that places only one of them routes tokens to other experts' weights."""
+    order = [2, 0, 3, 1]
+    path = tmp_path / "placement.json"
+    path.write_text(json.dumps({"slots": {"0": order}}))
+    parallel = SimpleNamespace(
+        moe_dp_size=1, moe_tp_rank=0, moe_tp_size=1, moe_ep_rank=0, moe_ep_size=2
+    )
+    monkeypatch.setattr(moe, "get_parallel", lambda: parallel)
+    config = SimpleNamespace(
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        hidden_size=64,
+        intermediate_size=128,
+        mlp_gate_softcap=0,
+        mlp_up_softcap=0,
+        route_scale=8.0,
+        use_gate_bias=True,
+    )
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        layer = moe.Inkling2MoE(
+            config=config, layer_id=0, prefix="llm.layers.0.mlp", quant_config=None
+        )
+    assert layer.gate.expert_slots.tolist() == order
+    assert layer.experts.expert_slots.tolist() == order
+
+
+def test_presharded_cache_key_follows_the_placement_file(tmp_path, monkeypatch):
+    """Presharded dumps hold expert rows in slot order: another placement must not reuse them,
+    and a launch without one keeps its key."""
+    loader = PreshardedModelLoader(LoadConfig(load_format="presharded"))
+    monkeypatch.setattr(loader, "_compute_structural_signature", lambda _: "sig")
+    model_config = SimpleNamespace(quantization=None, dtype=torch.bfloat16)
+    path = tmp_path / "placement.json"
+
+    def key():
+        config = loader._collect_shard_config(model_config)
+        return loader._build_subfolder_name(config), config
+
+    with get_context().override_server_args(model_path="dummy", tp_size=4, ep_size=4):
+        with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(None):
+            unset_key, unset_config = key()
+        with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+            path.write_text(json.dumps({"slots": {"0": [0, 1, 2, 3]}}))
+            first_key, _ = key()
+            path.write_text(json.dumps({"slots": {"0": [2, 0, 3, 1]}}))
+            second_key, _ = key()
+    assert "inkling2_expert_placement" not in unset_config
+    assert len({unset_key, first_key, second_key}) == 3
+
+
+def test_balance_keeps_shard_size_and_lowers_max_load():
+    """Kernels assume E/ep experts per rank; balancing must hold that while it
+    lowers the most loaded rank of an index-correlated popularity."""
+    counts = [1000 // (e + 1) for e in range(PLACE_EXPERTS)]
+    slots = placement.balance_slots(counts, PLACE_EP)
+    per_rank = PLACE_EXPERTS // PLACE_EP
+    assert sorted(slots) == list(range(PLACE_EXPERTS))
+
+    def max_load(order):
+        return max(
+            sum(counts[e] for e in order[r * per_rank : (r + 1) * per_rank])
+            for r in range(PLACE_EP)
+        )
+
+    assert max_load(slots) < max_load(list(range(PLACE_EXPERTS)))
+
+
+def _placement_stub(monkeypatch, num_experts=4):
+    """An expert-placement controller without devices or process groups: its moves and plans recorded."""
+    import threading
+
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    # No staging, pinned buffer, side stream or communicator on CPU; the log line reads the staging size.
+    monkeypatch.setattr(
+        eplb.InklingExpertPlacement,
+        "_open_transfers",
+        lambda self: setattr(self, "staging", torch.empty(0, dtype=torch.uint8)),
+    )
+    num_local = 2
+    gate = SimpleNamespace(weight=torch.empty(num_experts, 1))
+    experts = SimpleNamespace(
+        w13_weight=torch.empty(num_local, 1), num_global_experts=num_experts
+    )
+    p = eplb.InklingExpertPlacement(
+        moes=[SimpleNamespace(gate=gate, experts=experts)],
+        group=SimpleNamespace(rank_in_group=0, world_size=2, device_group=None),
+    )
+    gate.eplb_counts.fill_(1)  # rows counted during graph capture and warm-up
+    p.events = []
+
+    def finish():
+        p.events.append("finish")
+        p.inflight = None
+
+    def launch(moe, src):
+        p.events.append(("launch", src))
+        p.inflight = (moe, src)
+
+    def start():
+        p.events.append("plan")
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        p.planning = (thread, {}, p.passes + eplb.APPLY_DELAY)
+
+    def collect():
+        p.events.append("collect")
+        p.planning = None
+        p.pending = [(p.moes[0], [1, 0, 2, 3]), (p.moes[0], [0, 1, 3, 2])]
+
+    p._finish_layer, p._launch_layer, p._start_plan, p._collect_plan = (
+        finish,
+        launch,
+        start,
+        collect,
+    )
+    return p
+
+
+def test_eplb_forward_end_schedule(monkeypatch):
+    """The placement's per-forward schedule: the first forward drops counts of graph capture and warm-up; only
+    prefill-carrying steps (EXTEND, MIXED) of at least COUNT_MIN_TOKENS count toward REFIT_TOKENS; the plan is collected APPLY_DELAY forwards
+    after its trigger; then one layer moves per forward, each finished on the next."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb, "COUNT_MIN_TOKENS", 8)
+    monkeypatch.setattr(eplb, "REFIT_TOKENS", 16)
+    monkeypatch.setattr(eplb, "APPLY_DELAY", 3)
+    p = _placement_stub(monkeypatch)
+
+    def step(tokens, mode=ForwardMode.EXTEND):
+        p.on_forward_end(
+            SimpleNamespace(forward_mode=mode, input_ids=torch.empty(tokens))
+        )
+
+    step(8)
+    assert int(p.moes[0].gate.eplb_counts.sum()) == 0 and p.events == []
+    step(7)  # under COUNT_MIN_TOKENS
+    step(64, ForwardMode.DECODE)
+    step(8, ForwardMode.MIXED)  # a mixed chunk carries prefill rows the gate counted
+    assert p.events == [] and p.tokens == 8
+    step(8)
+    assert p.events == ["plan"] and p.tokens == 0
+    step(8)
+    step(8)
+    assert p.events == ["plan"]  # nothing counted or planned while a plan is open
+    step(1, ForwardMode.DECODE)
+    assert p.events == ["plan", "collect", ("launch", [1, 0, 2, 3])]
+    step(1, ForwardMode.DECODE)
+    assert p.events[3:] == ["finish", ("launch", [0, 1, 3, 2])]
+    step(1, ForwardMode.DECODE)
+    assert p.events[5:] == ["finish"] and p.inflight is None and not p.pending
+
+
+@pytest.mark.parametrize("from_cap", [-1, 0])
+def test_eplb_stops_refitting_after_max_refits(monkeypatch, from_cap):
+    """REFIT_TOKENS counted tokens start a plan until MAX_REFITS refits are done; after that they start none, so no
+    expert moves again."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb, "COUNT_MIN_TOKENS", 8)
+    monkeypatch.setattr(eplb, "REFIT_TOKENS", 16)
+    p = _placement_stub(monkeypatch)
+    p.started, p.refits = True, eplb.MAX_REFITS + from_cap
+    for _ in range(2):
+        p.on_forward_end(
+            SimpleNamespace(forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(8))
+        )
+    assert p.events == (["plan"] if from_cap < 0 else [])
+    assert p.tokens == 0
+
+
+def test_eplb_quiesce_before_a_reload(monkeypatch):
+    """Before a reload rewrites the experts in place, the layer in flight is finished and the open plan and moves
+    not started are dropped, so nothing moves stale bytes over the reloaded experts."""
+    p = _placement_stub(monkeypatch)
+    p._start_plan()
+    p.inflight = (p.moes[0], [1, 0, 2, 3])
+    p.pending = [(p.moes[0], [0, 1, 3, 2])]
+    p.quiesce()
+    assert p.events == ["plan", "finish"]
+    assert p.inflight is None and p.planning is None and p.pending == []
+
+
+def test_eplb_refuses_plans_that_differ_across_ranks(monkeypatch):
+    """Every rank must apply the same plan (the P2P pairs and the renumbering depend on it). Under the real MAX
+    all-reduce, a peer with a larger digest and one with a smaller digest are each caught by one half of the check;
+    a rank whose planner failed makes every rank raise instead of hanging; equal digests queue the changed layers."""
+    import threading
+
+    import numpy as np
+
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    def planned(p, result):
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        p.planning = (thread, result, 0)
+
+    def plan():
+        # loads as _start_plan's planner returns them: [layers, slots]
+        return {"loads": np.array([[4, 1, 1, 4]]), "srcs": [[0, 3, 2, 1]]}
+
+    def peer(offset=None, digest=None):
+        # MAX all-reduce with one peer holding (d, -d): d = ours + offset, or a fixed digest
+        def all_reduce(t, **kw):
+            d = int(t[0]) + offset if digest is None else digest
+            t.copy_(torch.maximum(t, torch.tensor([d, -d])))
+
+        return all_reduce
+
+    p = _placement_stub(monkeypatch)
+    del p._collect_plan
+    for offset in (1, -1):
+        planned(p, plan())
+        monkeypatch.setattr(eplb.dist, "all_reduce", peer(offset))
+        with pytest.raises(RuntimeError, match="different placements"):
+            p._collect_plan()
+        assert p.pending == []
+    planned(p, {"error": MemoryError()})
+    monkeypatch.setattr(eplb.dist, "all_reduce", peer(digest=12345))
+    with pytest.raises(RuntimeError, match="planning failed"):
+        p._collect_plan()
+    planned(p, plan())
+    monkeypatch.setattr(
+        eplb.dist, "all_reduce", peer(digest=-1)
+    )  # the peer's planner failed
+    with pytest.raises(RuntimeError, match="different placements"):
+        p._collect_plan()
+    planned(p, plan())
+    monkeypatch.setattr(eplb.dist, "all_reduce", peer(offset=0))
+    p._collect_plan()
+    assert p.pending == [(p.moes[0], [0, 3, 2, 1])] and p.refits == 1
+
+
+EPLB_EXPERTS, EPLB_TOPK, EPLB_HIDDEN, EPLB_WORLD = 16, 8, 32, 8
+
+
+def _counting_gate(monkeypatch, rank):
+    """An Inkling2Gate as InklingExpertPlacement leaves it on group rank `rank`, routed on CPU by route_topk's
+    counts contract (+1 per routed (row, expert); with count_rows, only the rows below it and only when it reaches
+    count_min_rows; the kernel's own checks are test_route_topk_counts_routed_rows and _only_real_rows)."""
+
+    def route_topk(
+        partials,
+        bias,
+        topk,
+        route_scale,
+        global_scale,
+        counts=None,
+        count_rows=None,
+        count_min_rows=0,
+    ):
+        logits = partials.sum(0)
+        ids = (logits.sigmoid() + bias).topk(topk, dim=1).indices.to(torch.int32)
+        if counts is not None:
+            live = ids
+            if count_rows is not None:
+                real = int(count_rows)
+                live = ids[:real] if real >= count_min_rows else ids[:0]
+            counts += torch.bincount(live.flatten(), minlength=counts.numel()).int()
+        return logits, ids, torch.full(ids.shape, 1.0 / topk)
+
+    monkeypatch.setattr(moe, "route_topk", route_topk)
+    config = SimpleNamespace(
+        num_experts_per_tok=EPLB_TOPK,
+        route_scale=1.0,
+        n_routed_experts=EPLB_EXPERTS,
+        hidden_size=EPLB_HIDDEN,
+        use_gate_bias=True,
+    )
+    gate = moe.Inkling2Gate(config)
+    gate.eplb_counts = torch.zeros(EPLB_EXPERTS, dtype=torch.int32)
+    gate.eplb_counting = rank == 0
+    return gate
+
+
+@pytest.mark.parametrize(
+    "rank, sp, below_min, counted",
+    [
+        (0, False, False, True),
+        (0, False, True, False),
+        (3, False, False, False),
+        (0, True, False, True),
+        (3, True, False, True),
+        (3, True, True, False),
+    ],
+)
+def test_eplb_gate_counts_sequence_parallel_blocks(
+    monkeypatch, rank, sp, below_min, counted
+):
+    """Without SP every rank routes every row of the step and group rank 0 alone counts them, in steps of at least
+    COUNT_MIN_TOKENS tokens. Under sequence-parallel prefill a rank routes only its block, about 1/world of the
+    step, so every rank counts its block when the step (not the block) reaches COUNT_MIN_TOKENS; the refit's
+    all-reduce sums the ranks."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    gate = _counting_gate(monkeypatch, rank)
+    tokens = eplb.COUNT_MIN_TOKENS - below_min
+    rows = -(-tokens // EPLB_WORLD) if sp else tokens
+    x = torch.randn(rows, EPLB_HIDDEN)
+    if sp:
+        gate(x, sp_tokens=tokens)
+    else:
+        gate(x)
+    assert int(gate.eplb_counts.sum()) == (rows * EPLB_TOPK if counted else 0)
+
+
+@contextmanager
+def _forward_with_real_rows(real):
+    """The forward context of a captured prefill graph: num_token_non_padded is the step's real row count (a device
+    scalar), or None where the forward carries none."""
+    bound = None if real is None else torch.tensor(real, dtype=torch.int32)
+    ctx = ForwardContext(attn_backend=None, moe_num_token_non_padded=lambda: bound)
+    with forward_context(ctx):
+        yield
+
+
+@pytest.mark.parametrize(
+    "bucket_extra, real_offset",
+    [
+        (0, 0),  # a full bucket at the minimum
+        (512, 108),  # real rows, then padding up to the next bucket
+        (512, 0),  # exactly the minimum, padded
+        (512, -1),  # one row under it: not counted
+        (0, -492),  # a smaller step in the minimum's own bucket: not counted
+        (512, None),  # a forward with no row bound counts every row
+    ],
+)
+def test_eplb_gate_counts_only_real_rows(monkeypatch, bucket_extra, real_offset):
+    """A captured prefill graph routes its whole bucket, padding rows included. The gate counts only the step's real
+    rows, and only when they reach COUNT_MIN_TOKENS: the router counts exactly what on_forward_end adds to the refit's
+    tokens, near the boundary and away from it."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    minimum = eplb.COUNT_MIN_TOKENS
+    bucket = minimum + bucket_extra
+    real = bucket if real_offset is None else minimum + real_offset
+    gate = _counting_gate(monkeypatch, rank=0)
+    with _forward_with_real_rows(None if real_offset is None else real):
+        gate(torch.randn(bucket, EPLB_HIDDEN))
+    counted = int(gate.eplb_counts.sum()) // EPLB_TOPK
+    assert counted == (real if real >= minimum else 0)
+
+    p = _placement_stub(monkeypatch)
+    p.started = True
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(real)
+    )
+    p.on_forward_end(batch)
+    assert p.tokens == counted
+
+
+def test_eplb_warm_counting_covers_the_real_rows_variant(monkeypatch):
+    """The warm-up runs the counting router for a forward that carries the step's real rows and one that does not,
+    at both row residues, so neither compiles on a request; the gate's counts are left as they were."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    gate = _counting_gate(monkeypatch, rank=3)
+    counts = gate.eplb_counts
+    route_topk, seen = moe.route_topk, []
+
+    def spy(partials, *args, **kwargs):
+        seen.append((partials.shape[1], kwargs.get("count_rows") is not None))
+        return route_topk(partials, *args, **kwargs)
+
+    monkeypatch.setattr(moe, "route_topk", spy)
+    placement = SimpleNamespace(moes=[SimpleNamespace(gate=gate)], device="cpu")
+    eplb.InklingExpertPlacement._warm_counting(placement)
+    minimum = eplb.COUNT_MIN_TOKENS
+    assert sorted(seen) == [
+        (minimum, False),
+        (minimum, True),
+        (minimum + 1, False),
+        (minimum + 1, True),
+    ]
+    assert gate.eplb_counts is counts and not gate.eplb_counting
+    assert int(counts.sum()) == 0
+
+
+def _eplb_model(encoder_only=False):
+    """Inkling2ForConditionalGeneration built through its constructor under --enable-eplb, its LLM and vision
+    tower stand-ins without parameters (unpatched afterwards, so post_load_weights skips them)."""
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.test.test_utils import published_topology
+
+    config = SimpleNamespace(
+        text_config=SimpleNamespace(hidden_size=64, num_layer_visits=1),
+        vision_config=SimpleNamespace(),
+    )
+    with (
+        published_topology(device="cpu", eplb_by_model=True, encoder_only=encoder_only),
+        get_parallel().override(pp_group=SimpleNamespace(world_size=1)),
+        patch("sglang.srt.models.inkling2.Inkling2CausalLLM", nn.Identity),
+        patch("sglang.srt.models.inkling2_vision.Inkling2VisionEncoder", nn.Identity),
+    ):
+        target = Inkling2ForConditionalGeneration(config)
+    assert target.eplb_by_model and target.expert_placement is None
+    assert (target.llm is None) == encoder_only
+    return target
+
+
+def test_eplb_load_weights_quiesces_before_reading_a_tensor():
+    """A reload first settles the expert placement (finishes the move in flight, drops plans), before any tensor
+    is read or written."""
+    events = []
+    target = _eplb_model()
+    target.expert_placement = SimpleNamespace(quiesce=lambda: events.append("quiesce"))
+
+    def weights():
+        events.append("read")
+        yield from ()
+
+    target.load_weights(weights())
+    assert events == ["quiesce", "read"]
+
+
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_eplb_controller_only_where_there_are_moe_layers(monkeypatch, encoder_only):
+    """An encoder-only (EPD) server has no MoE layers to place: no controller; a language server builds one, once."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    calls = []
+    monkeypatch.setattr(eplb, "create", lambda moes: calls.append(moes) or "placement")
+    target = _eplb_model(encoder_only=encoder_only)
+    target.post_load_weights()
+    target.post_load_weights()  # a reload keeps the controller
+    assert calls == ([] if encoder_only else [[]])
+    assert target.expert_placement == (None if encoder_only else "placement")
+
+
+def test_eplb_create_names_what_it_needs(monkeypatch):
+    """--enable-eplb never silently does nothing: create() raises naming each unmet condition."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb, "InklingExpertPlacement", lambda moes, group: "placement")
+    monkeypatch.setattr(eplb.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(eplb.dist, "get_world_size", lambda: 2)
+    aiter = [SimpleNamespace(experts=SimpleNamespace(aiter_moe=object()))]
+
+    def create(moes=aiter, moe_tp=1, ep=2, tp=2):
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=tp),
+            moe_tp_size=moe_tp,
+            moe_ep_size=ep,
+            tp_size=tp,
+        )
+        monkeypatch.setattr(eplb, "get_parallel", lambda: parallel)
+        return eplb.create(moes)
+
+    assert create() == "placement"
+    for kwargs, need in (
+        (dict(moes=[]), "MoE layers"),
+        (
+            dict(moes=[SimpleNamespace(experts=SimpleNamespace(aiter_moe=None))]),
+            "AITER path",
+        ),
+        (dict(moe_tp=2, ep=1), "pure expert parallelism"),
+        (dict(ep=1, tp=1), "two expert-parallel ranks"),
+        (dict(tp=4, ep=4), "whole world"),
+    ):
+        with pytest.raises(ValueError, match=need):
+            create(**kwargs)
 
 
 if __name__ == "__main__":
