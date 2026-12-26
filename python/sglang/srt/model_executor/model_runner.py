@@ -423,6 +423,8 @@ class ModelRunner:
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
+    # Keep every decode graph input out of the shared buffer pool.
+    private_graph_inputs: bool = False
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
@@ -521,6 +523,7 @@ class ModelRunner:
             get_spec().speculative_algorithm
         )
         self.capture_tail_hooks = []
+        self.dflash_verify_epilogue = None
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
         # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
