@@ -358,6 +358,12 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def weight_update_runners(self):
         return [*super().weight_update_runners(), ("mtp", self._mtp.draft_runner)]
 
+    def draft_model_runners(self):
+        return (*super().draft_model_runners(), self._mtp.draft_runner)
+
+    def cuda_graph_runners(self) -> list:
+        return [*super().cuda_graph_runners(), *self._mtp.cuda_graph_runners()]
+
     def alloc_memory_pool(
         self,
         memory_pool_config=None,
