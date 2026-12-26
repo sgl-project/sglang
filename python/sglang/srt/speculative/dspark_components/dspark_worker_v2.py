@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, runtime_checkable
 
 import torch
 
@@ -19,6 +21,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -37,7 +40,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     build_draft_kv_ring,
@@ -198,7 +201,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _runtime = None
 
-    def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
+    def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
 
     def refresh_weight_copies(self) -> None:
@@ -963,17 +966,25 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         self._verify_planner.set_forced_budget_frac(frac)
 
-    def dump_info_records(self) -> Optional[dict]:
-        if not self._hosts_draft:
-            return None
-        return self._observers.dump_info_records()
-
     def clear_info_records(self) -> None:
         if not self._hosts_draft:
             return
         self._observers.clear_info_records()
 
-    def block_accept_estimate_log_suffix(self) -> Optional[str]:
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
+        if self.draft_worker is None:
+            return ()
+        return (self.draft_worker.model_runner,)
+
+    def extra_internal_state(self) -> dict[str, Any]:
+        if not self._hosts_draft:
+            return {}
+        info_record = self._observers.dump_info_records()
+        if info_record is None:
+            return {}
+        return {"dspark_info_record": info_record}
+
+    def spec_metrics_log_suffix(self) -> Optional[str]:
         if not self._hosts_draft:
             return None
         return self._observers.block_accept_estimate_log_suffix()
