@@ -1869,6 +1869,7 @@ STANDALONE_FILES = {
         "../single_test_file/test_cosmos3_action_sp_2_gpu.py",
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py",
         "../unit/test_async_output_save.py",
+        "../unit/test_kandinsky_s2v_sequence_parallel.py",
         "../unit/test_qwen3_encoder_graph_cuda.py",
         "../unit/test_qwen3vl_srt_text.py",
         "../unit/test_qwen_image21_distributed.py",
@@ -1898,6 +1899,7 @@ TWO_GPU_UNIT_NODES = {
     "../unit/test_async_output_save.py": [
         "test_finalize_materializes_pixels_on_nonzero_worker_device"
     ],
+    "../unit/test_kandinsky_s2v_sequence_parallel.py": ["test_two_gpus_match_one_gpu"],
     "../unit/test_qwen3_encoder_graph_cuda.py": [
         "test_tensor_parallel_encoder_replays_bitwise_like_eager"
     ],
@@ -1969,6 +1971,9 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py": 30.0,
         # the unit/ suite runs on one GPU; these files carry its 2-GPU cases
         "../unit/test_async_output_save.py": 20.0,
+        # H100: 111-122 s, three spawned launches (1 GPU, Ulysses 2, TP 2) on a
+        # tiny random-init transformer
+        "../unit/test_kandinsky_s2v_sequence_parallel.py": 130.0,
         # 2x B300: 63 s, two spawned TP2 cases
         "../unit/test_qwen3_encoder_graph_cuda.py": 70.0,
         # 4x B200: 6 s for the two spawned TP2 cases, plus process startup
