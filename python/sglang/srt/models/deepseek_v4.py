@@ -184,6 +184,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.deepseek_v4_names import (
     remap_weight_name_to_dpsk_hf_format,
 )
+from sglang.srt.model_loader.post_load import defer_post_load_weights
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
@@ -6175,7 +6176,8 @@ class DeepseekV4ForCausalLM(
                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
             )
 
-        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        if not defer_post_load_weights(self, weight_names):
+            self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         if not is_nextn:
             for i, layer in enumerate(self.model.layers):

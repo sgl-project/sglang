@@ -27,8 +27,12 @@ from sglang.srt.model_loader.loader import (
     ShardedStateLoader,
     _modules_with_quant_method,
     device_loading_context,
+    flush_deferred_post_load,
     get_model_loader,
-    post_load_weights,
+)
+from sglang.srt.model_loader.post_load import (
+    begin_deferred_post_load,
+    discard_deferred_post_load,
 )
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.model_loader.weight_utils import (
@@ -276,6 +280,7 @@ class WeightUpdater:
             # A half held by an earlier load (a failed one, say) must not pair
             # with this load's other half.
             _discard_pending_weight_halves(model)
+            discard_deferred_post_load(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
             with _model_source_scope(self.model_config, original_model_path):
@@ -438,13 +443,13 @@ class WeightUpdater:
         # A load outside a session (startup, update from disk) may have left a
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
+        begin_deferred_post_load(model)
 
     @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
-        if run_post_load:
-            post_load_weights(model)
+        flush_deferred_post_load(model, force_root=run_post_load)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         err = _unpaired_weight_halves_error(model)
         if err is None:
@@ -579,21 +584,26 @@ class WeightUpdater:
             # left after.
             model = self.get_model()
             _discard_pending_weight_halves(model)
+            begin_deferred_post_load(model)
             # Create a worker extension that integrates with SGLang's model
             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
-            if stageable := [
-                (m, qm)
-                for m, qm in _modules_with_quant_method(model)
-                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
-            ]:
-                with _partial_weight_update_scope():
-                    loaded = self._update_ipc_with_staged_scales(
-                        worker, recv_req, model, stageable
-                    )
-            else:
-                with _partial_weight_update_scope():
-                    worker.update_weights_from_ipc(recv_req.zmq_handles)
-                loaded = True
+            try:
+                if stageable := [
+                    (m, qm)
+                    for m, qm in _modules_with_quant_method(model)
+                    if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+                ]:
+                    with _partial_weight_update_scope():
+                        loaded = self._update_ipc_with_staged_scales(
+                            worker, recv_req, model, stageable
+                        )
+                else:
+                    with _partial_weight_update_scope():
+                        worker.update_weights_from_ipc(recv_req.zmq_handles)
+                    flush_deferred_post_load(model, force_root=False)
+                    loaded = True
+            finally:
+                discard_deferred_post_load(model)
             error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)
@@ -635,8 +645,8 @@ class WeightUpdater:
             nonlocal post_ran, post_err
             post_ran = True
             try:
+                flush_deferred_post_load(model, force_root=True)
                 DefaultModelLoader.postprocess_weights(model, dev)
-                post_load_weights(model)
                 staged.clear()
             except Exception as exc:
                 post_err = exc
