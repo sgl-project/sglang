@@ -365,8 +365,8 @@ class TestParseLoopConfig(CustomTestCase):
                 parse_loop_config(raw)
 
     def test_windows(self):
-        block = TrainingFreeLoop(config=LoopConfig(start=2, end=5, mode="block"))
-        layer = TrainingFreeLoop(config=LoopConfig(start=2, end=5, mode="layer"))
+        block = LoopConfig(start=2, end=5, mode="block")
+        layer = LoopConfig(start=2, end=5, mode="layer")
         self.assertEqual(block.windows(), [(2, 5)])
         self.assertEqual(layer.windows(), [(2, 3), (3, 4), (4, 5)])
 
@@ -623,7 +623,7 @@ class TestLayerList(CustomTestCase):
 
     def test_prebound_policy_traverses_only_the_configured_core_twice(self):
         plan = build_loop_plan(4, 1, 3, 2)
-        bound = BoundLoop(plan=plan, execution=SequentialLoopExecution())
+        bound = BoundLoop(plan)
         layers = LoopedLayerList(self._layers(), [bound])
         self.assertEqual(layers.extra_repr(), "loop core: [1, 3), passes=2")
         trace = layers.run_loop(
@@ -726,7 +726,7 @@ class TestLayerList(CustomTestCase):
 
 class TestPlanLocalWindows(CustomTestCase):
     def test_windows_and_pp_handoff(self):
-        windows = TrainingFreeLoop(config=_config(mode="layer")).windows()
+        windows = _config(mode="layer").windows()
         planned = plan_local_windows(
             windows, num_hidden_layers=N_LAYERS, start_layer=0, end_layer=5
         )

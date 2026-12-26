@@ -92,6 +92,13 @@ class LoopConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_field
         if self.start >= self.end:
             raise ValueError(f"need start < end, got [{self.start}, {self.end})")
 
+    def windows(self) -> List[Tuple[int, int]]:
+        """One window for ``mode="block"``, one per layer for ``mode="layer"``."""
+
+        if self.mode == "block":
+            return [(self.start, self.end)]
+        return [(i, i + 1) for i in range(self.start, self.end)]
+
 
 def parse_loop_config(raw: Optional[str]) -> Optional[LoopConfig]:
     """The loop ``--training-free-loop`` asks for; None when it is unset or
@@ -116,7 +123,7 @@ def check_loop_placement(
 
     from sglang.srt.distributed.utils import get_pp_indices
 
-    windows = TrainingFreeLoop(config=config).windows()
+    windows = config.windows()
     for pp_rank in range(pp_size):
         start_layer, end_layer = get_pp_indices(num_hidden_layers, pp_rank, pp_size)
         plan_local_windows(
@@ -179,19 +186,14 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
     """Bind an Euler execution to each local window of the configured stack."""
 
     config: LoopConfig
-    contract: LayerCallContract = LayerCallContract()
+    contract: LayerCallContract
     hands_off_to_pp: bool = False
 
     def bind_window(self, window: LoopWindow) -> TrainingFreeLoop:
         return msgspec.structs.replace(self, hands_off_to_pp=window.hands_off_to_pp)
 
     def windows(self) -> List[Tuple[int, int]]:
-        """One window for ``mode="block"``, one per layer for ``mode="layer"``."""
-
-        config = self.config
-        if config.mode == "block":
-            return [(config.start, config.end)]
-        return [(i, i + 1) for i in range(config.start, config.end)]
+        return self.config.windows()
 
     def should_loop(self, forward_batch: ForwardBatch) -> bool:
         mode = forward_batch.forward_mode
