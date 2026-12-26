@@ -52,6 +52,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
@@ -793,9 +794,14 @@ class HiCacheFastFile(HiCacheFile):
         return self._batch_io_v2(transfers, read=False)
 
     def clear(self) -> bool:
-        success = self._evictor.clear_storage()
-        if self.metadata_cache is not None:
-            self.metadata_cache.clear()
+        # Writers hold one stripe through rename and accounting commit.
+        # Drain them before deleting pages and resetting their reservations.
+        with ExitStack() as write_locks:
+            for lock in self._write_locks:
+                write_locks.enter_context(lock)
+            success = self._evictor.clear_storage()
+            if self.metadata_cache is not None:
+                self.metadata_cache.clear()
         if success:
             logger.info("Cleared HiCacheFastFile namespace %s.", self.file_path)
         else:
