@@ -222,6 +222,24 @@ def _pack_weight(weight, tile):
     )
 
 
+def _select_winograd_tile(out_h: int, out_w: int) -> int:
+    """Choose F(4,3) over F(2,3) when it reduces GEMM work without under-filling M-tiles.
+
+    F(4,3) executes 36 * ceil(H/4) * ceil(W/4) batched GEMM rows versus F(2,3)'s
+    16 * ceil(H/2) * ceil(W/2) rows. The Triton pack/unpack kernels already mask
+    partial border tiles, so standard 16:9 stages whose height is not a multiple
+    of 4 (e.g., 30x52, 45x80, 90x160, 135x240, 270x480) benefit from F(4,3) as
+    long as there are at least 64 tiles to avoid Tensor Core M-tile padding waste.
+    """
+    if out_h % 4 == 0 and out_w % 4 == 0:
+        return 4
+    th4, tw4 = triton.cdiv(out_h, 4), triton.cdiv(out_w, 4)
+    th2, tw2 = triton.cdiv(out_h, 2), triton.cdiv(out_w, 2)
+    if th4 * tw4 >= 64 and 9 * th4 * tw4 < 4 * th2 * tw2:
+        return 4
+    return 2
+
+
 def try_winograd_conv3d(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -279,7 +297,7 @@ def try_winograd_conv3d(
     ):
         return None
     out_d, out_h, out_w = depth - 2, height - 2, width - 2
-    tile = 4 if out_h % 4 == 0 and out_w % 4 == 0 else 2
+    tile = _select_winograd_tile(out_h, out_w)
     reuse = depth == 6
     th, tw = triton.cdiv(out_h, tile), triton.cdiv(out_w, tile)
     modes = (tile + 2) ** 2
