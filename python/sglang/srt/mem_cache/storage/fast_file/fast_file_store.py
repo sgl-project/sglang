@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
     setting,
+    temp_suffix_alias,
 )
 
 if TYPE_CHECKING:
@@ -151,6 +152,7 @@ class HiCacheFastFile(HiCacheFile):
         self._evictor = LRUFileEvictor(
             self.file_path,
             self.config_suffix,
+            self.tp_config_suffix,
             tp_rank=storage_config.tp_rank,
             is_mla_model=storage_config.is_mla_model,
             extra_config=extra_config,
@@ -483,7 +485,18 @@ class HiCacheFastFile(HiCacheFile):
         self, key: str, suffixed: str, tensor_path: str, buffers: list[memoryview]
     ) -> tuple[bool, int]:
         value_bytes = sum(len(buffer) for buffer in buffers)
-        tmp_path = f"{tensor_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
+        decorations = f".tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
+        tmp_path = f"{tensor_path}{decorations}"
+        if len(os.path.basename(tmp_path).encode("utf-8")) > 255:
+            suffix = (
+                self.tp_config_suffix
+                if suffixed.endswith(self.tp_config_suffix)
+                else self.config_suffix
+            )
+            # Preserve a namespace alias used by startup temp cleanup, but do
+            # not inherit an oversized page/sidecar/config filename.
+            stem = f"{hashlib.sha256(suffixed.encode('utf-8')).hexdigest()}{temp_suffix_alias(suffix)}"
+            tmp_path = os.path.join(self.file_path, f"{stem}.bin{decorations}")
         reserved = False
         fd = -1
         try:

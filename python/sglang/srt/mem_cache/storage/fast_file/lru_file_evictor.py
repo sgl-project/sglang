@@ -12,6 +12,7 @@ admits and every other call is a no-op.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
 import threading
@@ -28,6 +29,11 @@ _DEFAULT_EVICT_LOW_WATERMARK = 0.85
 _DEFAULT_PREEVICT_INTERVAL_MS = 10
 _DEFAULT_EVICT_BATCH_SIZE = 128
 _DEFAULT_STALE_TEMP_AGE_S = 3600.0
+
+
+def temp_suffix_alias(suffix: str) -> str:
+    """Short namespace alias used only by oversized temporary filenames."""
+    return f"_tmp_{hashlib.sha256(suffix.encode('utf-8')).hexdigest()[:16]}"
 
 
 def setting(extra_config: dict, key: str, default: Any) -> Any:
@@ -101,6 +107,7 @@ class LRUFileEvictor:
         self,
         file_path: str,
         config_suffix: str,
+        tp_config_suffix: Optional[str] = None,
         *,
         tp_rank: int,
         is_mla_model: bool,
@@ -109,6 +116,12 @@ class LRUFileEvictor:
     ) -> None:
         self.file_path = file_path
         self.config_suffix = config_suffix
+        self.tp_config_suffix = tp_config_suffix or config_suffix
+        self._matching_suffixes = (self.config_suffix, self.tp_config_suffix)
+        self._matching_temp_suffixes = (
+            *self._matching_suffixes,
+            *(temp_suffix_alias(suffix) for suffix in self._matching_suffixes),
+        )
         self._tp_rank = tp_rank
         self._on_evict = on_evict
         # MLA ranks share one namespace, so rank 0 owns the bookkeeping.
@@ -404,11 +417,11 @@ class LRUFileEvictor:
         if not filename.endswith(".bin"):
             return None
         stem = filename[:-4]
-        return stem if stem.endswith(self.config_suffix) else None
+        return stem if stem.endswith(self._matching_suffixes) else None
 
     def _is_matching_temp(self, filename: str) -> bool:
         stem, marker, _ = filename.partition(".bin.tmp.")
-        return bool(marker) and stem.endswith(self.config_suffix)
+        return bool(marker) and stem.endswith(self._matching_temp_suffixes)
 
     def _fs_stats(self) -> Optional[tuple[int, int]]:
         """(total, available) bytes of the filesystem; None if unavailable."""

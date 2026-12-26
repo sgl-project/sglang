@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import random
@@ -23,6 +24,24 @@ logger = logging.getLogger(__name__)
 
 # Max pages per batched storage IO call.
 STORAGE_BATCH_SIZE = 128
+# Keep "64-byte page hash + suffix + .bin" within the common 255-byte limit.
+_FILE_SUFFIX_MAX_BYTES = 255 - 64 - len(".bin")
+
+
+def _bounded_file_suffix(suffix: str) -> str:
+    encoded = suffix.encode("utf-8")
+    if len(encoded) <= _FILE_SUFFIX_MAX_BYTES:
+        return suffix
+    # Keep scanning stable across restarts; only previously unwritable names change.
+    return f"_{hashlib.sha256(encoded).hexdigest()[:32]}"
+
+
+def _bounded_suffixed_key(key: str, suffix: str) -> str:
+    candidate = key + suffix
+    if len(candidate.encode("utf-8")) <= 255 - len(".bin"):
+        return candidate
+    # Keep the suffix for restart scans and eviction; sidecar names are hashed too.
+    return f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}{suffix}"
 
 
 @dataclass
@@ -1040,6 +1059,8 @@ class HiCacheFile(HiCacheStorage):
             )
             self.config_suffix += dcp_suffix
             self.tp_config_suffix += dcp_suffix
+        self.config_suffix = _bounded_file_suffix(self.config_suffix)
+        self.tp_config_suffix = _bounded_file_suffix(self.tp_config_suffix)
 
     def _init_pool_plans(self, storage_config: HiCacheStorageConfig) -> None:
         if storage_config.dcp_size != 1:
@@ -1192,9 +1213,12 @@ class HiCacheFile(HiCacheStorage):
 
     def _get_suffixed_key(self, key: str) -> str:
         # Mamba state is TP-sharded even when the model's MLA KV is replicated.
-        if key.endswith(f".{PoolName.MAMBA.value}"):
-            return key + self.tp_config_suffix
-        return key + self.config_suffix
+        suffix = (
+            self.tp_config_suffix
+            if key.endswith(f".{PoolName.MAMBA.value}")
+            else self.config_suffix
+        )
+        return _bounded_suffixed_key(key, suffix)
 
     def _get_component_key(self, key: str, component_name: Optional[str] = None) -> str:
         if component_name is None or component_name in ("__default__", PoolName.KV):
