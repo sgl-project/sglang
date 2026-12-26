@@ -946,7 +946,13 @@ class Req(ReqDllmMixin):
         # Report only the prompt prefix so thinking + answer fall into the
         # overallocated range and are reclaimed by release_kv_cache. #22373.
         if get_serving().strip_thinking_cache and self.reasoning_tokens > 0:
-            return min(self.kv.kv_committed_len, len(self.origin_input_ids))
+            # Never below cache_protected_len: after a retraction the tree can
+            # hold the earlier output (the re-prefill inserts or matches it),
+            # and those slots are the tree's, not overallocated ones to free.
+            return min(
+                self.kv.kv_committed_len,
+                max(len(self.origin_input_ids), self.kv.cache_protected_len),
+            )
         # A prompt-only PD decode radix cache keeps just the KV prefill sent. The
         # KV decode computed for output tokens (e.g. written by a verify step with
         # its own quantization scales) is freed as overallocated, so a later turn
