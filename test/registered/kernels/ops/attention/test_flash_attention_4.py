@@ -1645,10 +1645,7 @@ def _fp8_kv_reference(inputs, q_lens, window=None, q=None, images=()):
 
 
 def _assert_fp8_kv_close(out, ref, fp8_mma):
-    """The fp16 cast matches the fp32 reference to 1e-2. FP8 MMA (hd 512, page 64,
-    intra-WG overlap) rounds Q and P to e4m3 pairs and sums QK in FP8 WGMMA, which
-    accumulates below fp32, so a few outputs land further out: bound the worst
-    and the mean error instead (observed on Gemma-4 shapes: 0.048 and 1.5e-3)."""
+    """Bound both peak and mean error for the lower-precision FP8 WGMMA sums."""
     if not fp8_mma:
         torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
         return
@@ -1719,13 +1716,12 @@ class TestFlashAttention4SM90(CustomTestCase):
                 )
 
     def test_fp8_kv_cache_fp16_q(self):
-        """fp16 Q on both hd 512 paths: FP8 MMA (page 64) keeps 8 of its 11
-        significant bits in the e4m3 + e5m2 pair, the cast (page 1) all of them."""
+        """FP16 Q keeps the cast path's accuracy for both TMA and cp.async pages."""
         for page_size in (64, 1):
             with self.subTest(page=page_size):
                 inputs = _gemma4_fp8_kv_inputs((2100, 3000), 2048, page_size, seed=2)
-                q = inputs["q"].half()
-                out, _ = _flash_attn_fwd(
+                q = torch.randn_like(inputs["q"], dtype=torch.float16) * 0.3
+                out, *_ = _flash_attn_fwd(
                     q,
                     inputs["k"],
                     inputs["v"],
@@ -1735,12 +1731,13 @@ class TestFlashAttention4SM90(CustomTestCase):
                     page_table=inputs["page_table"],
                     softmax_scale=1.0,
                     causal=True,
-                    k_descale=inputs["k_descale"],
-                    v_descale=inputs["v_descale"],
+                    scales=TensorwiseScales(
+                        k=inputs["k_descale"], v=inputs["v_descale"]
+                    ),
                 )
                 self.assertEqual(out.dtype, torch.float16)
                 _assert_fp8_kv_close(
-                    out, _fp8_kv_reference(inputs, 2048, q=q), fp8_mma=page_size == 64
+                    out, _fp8_kv_reference(inputs, 2048, q=q), fp8_mma=False
                 )
 
     def test_fp8_kv_cache_rejects_smem_pv(self):
@@ -1831,7 +1828,7 @@ class TestFlashAttention4SM90(CustomTestCase):
                 v.copy_(one.expand_as(v))
                 if newest_v == 0.0:
                     v[newest[0], newest[1]] = 0
-                out, _ = _flash_attn_fwd(
+                out, *_ = _flash_attn_fwd(
                     q,
                     inputs["k"],
                     inputs["v"],
@@ -1841,8 +1838,9 @@ class TestFlashAttention4SM90(CustomTestCase):
                     page_table=inputs["page_table"],
                     softmax_scale=1.0,
                     causal=True,
-                    k_descale=inputs["k_descale"],
-                    v_descale=inputs["v_descale"],
+                    scales=TensorwiseScales(
+                        k=inputs["k_descale"], v=inputs["v_descale"]
+                    ),
                     num_splits=1,
                 )
                 ref = _fp8_kv_reference(inputs, 1)
@@ -1867,7 +1865,7 @@ class TestFlashAttention4SM90(CustomTestCase):
                     q = inputs["q"].sign()
                     pick = torch.randint(len(mags), q.shape, device="cuda")
                     q = q * torch.tensor(mags, device="cuda", dtype=q.dtype)[pick]
-                    out, _ = _flash_attn_fwd(
+                    out, *_ = _flash_attn_fwd(
                         q,
                         inputs["k"],
                         inputs["v"],
@@ -1877,8 +1875,9 @@ class TestFlashAttention4SM90(CustomTestCase):
                         page_table=inputs["page_table"],
                         softmax_scale=softmax_scale,
                         causal=True,
-                        k_descale=inputs["k_descale"],
-                        v_descale=inputs["v_descale"],
+                        scales=TensorwiseScales(
+                            k=inputs["k_descale"], v=inputs["v_descale"]
+                        ),
                         num_splits=1,
                     )
                     ref = _fp8_kv_reference(inputs, q_len, q=q.float() * softmax_scale)
@@ -1901,7 +1900,7 @@ class TestFlashAttention4SM90(CustomTestCase):
         return inputs
 
     def _two_key_weight(self, inputs):
-        out, _ = _flash_attn_fwd(
+        out, *_ = _flash_attn_fwd(
             inputs["q"],
             inputs["k"],
             inputs["v"],
@@ -1911,25 +1910,24 @@ class TestFlashAttention4SM90(CustomTestCase):
             page_table=inputs["page_table"],
             softmax_scale=1.0,
             causal=True,
-            k_descale=inputs["k_descale"],
-            v_descale=inputs["v_descale"],
+            scales=TensorwiseScales(k=inputs["k_descale"], v=inputs["v_descale"]),
             num_splits=1,
         )
         return out.float()
 
     def test_fp8_kv_cache_adjacent_q_values(self):
-        """FP8 MMA keeps neighbouring bf16 Q values distinct: its e4m3 + e5m2
-        pair is exact for bf16. Q holds a value and the next one below it in
-        dims 0 and 1 against keys (16, -16) and (-16, 16), descaled so the two
-        scores are +1 and -1: a Q pair that merged them would tie the keys at
-        0.5. One request per binade from 2^-6 to 2^8, one mantissa and sign
-        per head. On the cast (page 1) the same holds for fp16."""
+        """Adjacent Q values must give scores of +1 and -1 instead of a tie.
+        Cover bf16 FP8 MMA and both page sizes of the fp16 cast path."""
         k0 = torch.zeros(512, device="cuda")
         k0[0], k0[1] = 16.0, -16.0
         binades = torch.arange(-6, 9, device="cuda", dtype=torch.float32)
         heads = torch.arange(32, device="cuda", dtype=torch.float32)
-        for dtype, bits, page_size in ((torch.bfloat16, 7, 64), (torch.float16, 10, 1)):
-            with self.subTest(dtype=dtype):
+        for dtype, bits, page_size in (
+            (torch.bfloat16, 7, 64),
+            (torch.float16, 10, 64),
+            (torch.float16, 10, 1),
+        ):
+            with self.subTest(dtype=dtype, page=page_size):
                 inputs = self._two_key_fp8_kv_inputs(len(binades), k0, dtype, page_size)
                 ulp = torch.exp2(binades - bits)[:, None]
                 # Odd mantissas below 1.5, so the top binade stays under 448.

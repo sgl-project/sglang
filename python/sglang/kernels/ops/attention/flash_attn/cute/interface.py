@@ -1434,15 +1434,18 @@ def _flash_attn_fwd(
     if batch_invariant:
         compile_key += ("batch_invariant",)
 
+    # The e4m3 + e5m2 pair can round distinct fp16 values to the same Q.
+    # The cast path preserves all 11 significant bits for cancellation in QK.
     fp8_kv_mma = (
         fp8_kv_dequant
+        and q_dtype == torch.bfloat16
         and head_dim == 512
         and config.tile_m == config.tile_n == 64
         and config.intra_wg_overlap
         and paged_kv_tma
     )
     if fp8_kv_dequant:
-        # dtype is the MMA dtype; FP8-KV also varies the Q/O and K/V tensor dtypes.
+        # FP8-KV uses the same nominal dtype for both kernel variants.
         compile_key += ("fp8_kv_dequant", q_dtype, v.dtype, fp8_kv_mma)
 
     if qk_blockscaled:
@@ -1563,7 +1566,7 @@ def _flash_attn_fwd(
                 tile_m=config.tile_m,
                 tile_n=config.tile_n,
                 # One K/V stage at hdim 512 (shared memory).
-                # FP8-KV casts into slot 0 of sK/sV behind one fp8 staging slot.
+                # FP8 MMA has a separate two-slot K pipeline.
                 num_stages=1 if max(head_dim, head_dim_v) > 256 or fp8_kv_dequant else 2,
                 Q_in_regs=False,
                 intra_wg_overlap=config.intra_wg_overlap,
