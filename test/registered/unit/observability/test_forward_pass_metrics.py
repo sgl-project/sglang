@@ -395,6 +395,43 @@ class TestForwardPassMetrics(unittest.TestCase):
         self.assertEqual(window.add(hit_tokens=80, total_tokens=100, now=10.0), 0.5)
         self.assertEqual(window.add(hit_tokens=90, total_tokens=100, now=15.0), 0.85)
 
+    def test_load_hit_rate_expires_without_another_prefill(self):
+        self.scheduler.forward_ct = 1
+        self.scheduler.enable_priority_scheduling = False
+        self.scheduler.pool_stats_observer = Mock()
+        pool = self.scheduler.pool_stats_observer.get_pool_stats.return_value
+        pool.get_prefill_usage_msg_parts.return_value = []
+        self.scheduler.kv_events_publisher.publish_kv_events = Mock()
+        self.scheduler.request_lists = lambda: {
+            ListKind.WAITING: [],
+            ListKind.GRAMMAR: [],
+        }
+        self.scheduler.get_max_running_requests = lambda: 10
+        self.reporter.current_scheduler_metrics_enabled = True
+        self.reporter.metrics_collector = Mock()
+        module = "sglang.srt.managers.scheduler_components.metrics_reporter"
+        with (
+            patch(f"{module}.time.perf_counter") as now,
+            patch(f"{module}.CACHE_HIT_RATE_WINDOW_SECONDS", 15),
+            patch.object(self.reporter, "_update_lora_metrics"),
+            patch.object(self.reporter, "_log_hicache_stats"),
+        ):
+            for timestamp, hits in [(0, 75), (10, 50)]:
+                now.return_value = timestamp
+                stats = PrefillStats(
+                    log_input_tokens=100 - hits,
+                    log_hit_tokens=hits,
+                    new_token_ratio=1.0,
+                    num_running_reqs=QueueCount(total=0),
+                    num_new_seqs=1,
+                )
+                self.reporter.report_prefill_stats(None, stats, False)
+
+            for timestamp, expected in [(14, 0.625), (15, 0.5), (25, 0.0)]:
+                now.return_value = timestamp
+                self.assertEqual(self.reporter.recent_cache_hit_rate, expected)
+                self.assertEqual(self.reporter.stats.cache_hit_rate, 0.5)
+
     def _make_batch(self, **overrides):
         defaults = dict(
             forward_mode=_FakeForwardMode(),
