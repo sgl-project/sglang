@@ -104,8 +104,8 @@ class DualGemm:
             if self._use_quack_swiglu_gemm(gate_up_proj)
             else self._select_mode(gate_up_proj, hidden_size)
         )
-        # SM100 / SM90: QuACK takes prefill-sized EXTEND / MIXED batches; the rest keep
-        # self.mode. None turns it off.
+        # SM100 / SM90: QuACK takes prefill-sized batches in the modes
+        # ForwardMode.is_prefill_cuda_graph() covers; the rest keep self.mode. None turns it off.
         self.quack_prefill_min_tokens: Optional[int] = (
             max(
                 QUACK_PREFILL_MIN_TOKENS,

@@ -82,7 +82,8 @@ def quack_swiglu_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 def quack_swiglu_gemm_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """SM100 / SM90 prefill path: quack's default config (no runtime autotuning, so it is
     safe under CUDA-graph capture). It only wins at prefill sizes; DualGemm gates
-    it by ``QUACK_PREFILL_MIN_TOKENS`` and to EXTEND / MIXED batches."""
+    it by ``QUACK_PREFILL_MIN_TOKENS`` and to the modes ``ForwardMode.is_prefill_cuda_graph()``
+    covers."""
     from quack.gemm_interface import gemm_act
 
     # concat_layout=("B",): weight rows are [gate; up], as MergedColumnParallelLinear stores them.
