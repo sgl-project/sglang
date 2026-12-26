@@ -370,7 +370,10 @@ def _reduce_lists_kernel(
     tl.store(out_i_ptr + o, best_i, mask=r_ok)
 
 
-@triton.jit
+# Ragged chunks vary in both token count and batch size. These scalars
+# index rows, never the contiguous candidate axis. Share aligned and
+# unaligned variants while keeping the fast path for a single request.
+@triton.jit(do_not_specialize_on_alignment=["total_q", "n_rows", "batch_size"])
 def _index_topk_merge_kernel(
     part_s_ptr,  # [num_heads * total_q, nc]
     part_i_ptr,
