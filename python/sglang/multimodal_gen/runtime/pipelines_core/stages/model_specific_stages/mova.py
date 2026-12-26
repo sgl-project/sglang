@@ -786,11 +786,12 @@ class MOVADenoisingStage(PipelineStage):
         audio_context = context.to(device=device, dtype=model_dtype)
 
         # See [Note] Use temporary_module_fp32_dtype for the upcast on CPU.
+        # XPU autocast also rejects fp32 and silently disables itself.
         autocast_ctx = (
             torch.autocast(
                 device_type=current_platform.device_type, dtype=torch.float32
             )
-            if current_platform.device_type != "cpu"
+            if current_platform.device_type not in ("cpu", "xpu")
             else temporary_modules_fp32_dtype(
                 [
                     visual_dit.time_embedding,

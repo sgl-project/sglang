@@ -229,11 +229,7 @@ class Platform:
 
     @lru_cache(maxsize=1)
     def is_xpu(self) -> bool:
-        return (
-            not self.is_out_of_tree()
-            and hasattr(torch, "xpu")
-            and torch.xpu.is_available()
-        )
+        return self._enum == PlatformEnum.XPU
 
     @lru_cache(maxsize=1)
     def is_npu(self) -> bool:

@@ -1083,6 +1083,12 @@ class _NormScaleShift(CustomOp):
                 + shift
             ).flatten(1, 2)
         else:
+            # [B, C] modulation is per sample, so broadcast it over the sequence
+            # the way fuse_scale_shift_kernel does.
+            if scale.dim() == 2:
+                scale = scale.unsqueeze(1)
+            if shift.dim() == 2:
+                shift = shift.unsqueeze(1)
             modulated = normalized * (1 + scale) + shift
         return modulated.to(x.dtype)
 

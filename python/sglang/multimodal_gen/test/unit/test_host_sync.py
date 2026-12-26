@@ -39,6 +39,7 @@ from sglang.multimodal_gen.test.unit.host_sync_guard import (
     assert_no_cuda_sync,
     forbid_host_syncs,
     no_cuda_sync,
+    reference_custom_ops,
 )
 
 
@@ -542,8 +543,10 @@ class TestRopePositions(unittest.TestCase):
         q = torch.randn(2, 6, 2, 8)
         k = torch.randn(2, 6, 2, 8)
         cos_sin_cache = torch.randn(16, 8)
-        q_norm = layernorm.RMSNorm(8)
-        k_norm = layernorm.RMSNorm(8)
+        # the inputs are CPU tensors, which the XPU RMSNorm kernel rejects
+        with reference_custom_ops():
+            q_norm = layernorm.RMSNorm(8)
+            k_norm = layernorm.RMSNorm(8)
         expected = layernorm.apply_qk_norm_rope(
             q.clone(),
             k.clone(),

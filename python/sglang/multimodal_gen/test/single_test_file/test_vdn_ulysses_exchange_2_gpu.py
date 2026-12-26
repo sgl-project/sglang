@@ -5,6 +5,7 @@ inverse plus the head merge, checked against plain slicing on 2 GPUs."""
 import torch
 import torch.distributed as dist
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.test.test_utils import run_distributed_test
 
 
@@ -16,7 +17,7 @@ def _check(rank: int) -> None:
     )
 
     world = dist.get_world_size()
-    device = torch.device("cuda", rank)
+    device = torch.device(current_platform.device_type, rank)
     heads, head_dim, local_rows = 6, 32, 24
     local_heads = heads // world
     seq = local_rows * world
@@ -44,11 +45,15 @@ def _check(rank: int) -> None:
         )
         work.wait()
         assert torch.equal(_vdn_merge_heads(back), q[rows] * 2)
-    torch.cuda.synchronize()
+    torch.get_device_module(device).synchronize()
 
 
 def test_exchange_round_trip_two_ranks() -> None:
-    run_distributed_test(_check, world_size=2)
+    run_distributed_test(
+        _check,
+        world_size=2,
+        backend=current_platform.get_torch_distributed_backend_str(),
+    )
 
 
 if __name__ == "__main__":
