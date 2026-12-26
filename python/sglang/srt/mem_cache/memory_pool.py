@@ -4790,6 +4790,7 @@ class HybridLinearKVPool(KVCache):
     """KV cache with separate pools for full and linear attention layers."""
 
     cpu_copy_carries_mamba = True
+    ling_csa_cache = None
 
     def __init__(
         self,
@@ -5041,8 +5042,31 @@ class HybridLinearKVPool(KVCache):
         return self.full_kv_pool.get_contiguous_buf_infos()
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
-        # Pools owned beside full_kv_pool, which describes the full KV itself.
-        return ()
+        # The MLA child numbers its full layers compactly. A whole KV page
+        # always ends on a block boundary, so radix hits need no pending rows.
+        cache = self.ling_csa_cache
+        if cache is None:
+            return ()
+        from sglang.srt.mem_cache.device_pool_info import (
+            DevicePoolInfo,
+            IndexKeyBufferInfo,
+            IndexKeyLayout,
+        )
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        return (
+            DevicePoolInfo(
+                pool_name=PoolName.INDEXER,
+                indices_from_pool=PoolName.KV,
+                layer_ids=self.full_kv_pool.model_layer_ids,
+                buffer_info=IndexKeyBufferInfo(
+                    page_size=self.page_size,
+                    compress_ratio=cache.compress_ratio,
+                    key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+                    buffers=tuple(cache.buffer.values()),
+                ),
+            ),
+        )
 
     def get_kv_layer_ids(self):
         """Global layer ids aligned with the full-attention KV buffers."""
@@ -5262,12 +5286,34 @@ class HybridLinearKVPool(KVCache):
             if mamba_indices is not None
             else None
         )
+        if (cache := self.ling_csa_cache) is not None:
+            if req_pool_index is None:
+                raise ValueError("Ling CSA retraction requires a request slot")
+            pages = indices[:: self.page_size] // self.page_size
+            kv_cpu = (
+                kv_cpu,
+                [buf[pages].cpu() for buf in cache.buffer.values()],
+                [
+                    buf[req_pool_index].to("cpu", copy=True)
+                    for _, buf in cache.pending_rows()
+                ],
+            )
         return kv_cpu, mamba_cpu
 
     def load_cpu_copy(
         self, cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         kv_cpu, mamba_cpu = cache_cpu
+        if (cache := self.ling_csa_cache) is not None:
+            if req_pool_index is None:
+                raise ValueError("Ling CSA retraction requires a request slot")
+            kv_cpu, index_cpu, tail_cpu = kv_cpu
+            pages = indices[:: self.page_size] // self.page_size
+            for buf, saved in zip(cache.buffer.values(), index_cpu, strict=True):
+                buf[pages] = saved.to(buf.device)
+            for (_, buf), saved in zip(cache.pending_rows(), tail_cpu, strict=True):
+                buf[req_pool_index].copy_(saved)
+            cache.bind_received_tail(req_pool_index)
         self.full_kv_pool.load_cpu_copy(kv_cpu, indices, req_pool_index=req_pool_index)
         if mamba_cpu is not None and mamba_indices is not None:
             self.mamba_pool.load_cpu_copy(

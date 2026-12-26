@@ -1259,6 +1259,21 @@ def _static_state_entries(
                     add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            if (csa := getattr(token_to_kv_pool, "ling_csa_cache", None)) is not None:
+                # DSA sends only pages past decode's cached prefix. QSA_PENDING
+                # pairs independently allocated request rows, even on a full hit.
+                for kind, rows in (
+                    (StateType.DSA, csa.buffer.items()),
+                    (StateType.QSA_PENDING, csa.pending_rows()),
+                ):
+                    layers, buffers = zip(*rows)
+                    add(
+                        kind,
+                        [buf.data_ptr() for buf in buffers],
+                        [buf.nbytes for buf in buffers],
+                        [buf[0].nbytes for buf in buffers],
+                        layer_ids=layers,
+                    )
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
