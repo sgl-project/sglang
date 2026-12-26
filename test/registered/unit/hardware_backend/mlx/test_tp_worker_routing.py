@@ -94,6 +94,7 @@ class _FakeRunner:
         needs_logits=True,
         logit_edit_row=None,
         logprob_spec=None,
+        prompt_logprob_spec=None,
     ):
         import mlx.core as mx
 
@@ -105,6 +106,7 @@ class _FakeRunner:
             cache=self._req_caches[req_id],
             req_id=req_id,
             lazy_logprobs=None,
+            prompt_logprobs=None,
         )
 
     def prefill_start(
@@ -119,6 +121,7 @@ class _FakeRunner:
         needs_logits=True,
         logit_edit_row=None,
         logprob_spec=None,
+        prompt_logprob_spec=None,
     ):
         import mlx.core as mx
 
@@ -130,6 +133,7 @@ class _FakeRunner:
             cache=[self._fake_cache_layer()],
             req_id=req_id,
             lazy_logprobs=None,
+            prompt_logprobs=None,
         )
 
     def decode_batch_start(

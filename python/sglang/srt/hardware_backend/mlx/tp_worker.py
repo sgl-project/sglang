@@ -26,6 +26,8 @@ from sglang.srt.hardware_backend.mlx.model_runner import (
 )
 from sglang.srt.hardware_backend.mlx.sampling import (
     MlxLogprobSpec,
+    MlxPromptLogprobRows,
+    MlxPromptLogprobSpec,
     MlxStepLogprobs,
     lazy_logprob_arrays,
 )
@@ -65,6 +67,9 @@ class MlxLaunch:
     extends: list[MlxPendingExtend]
     decode: Optional[MlxPendingDecode]
     mode: str
+    # Per batch row, the prompt positions the scheduler reads logprobs for;
+    # empty when it reads none.
+    prompt_logprob_lens: tuple[int, ...] = ()
 
 
 class MlxTpModelWorker(TpModelWorker):
@@ -294,6 +299,76 @@ class MlxTpModelWorker(TpModelWorker):
             token_ids=tuple(rows.get(rid, (0, None))[1] for rid in rids),
         )
 
+    @staticmethod
+    def _prompt_logprob_specs(
+        batch: ScheduleBatch,
+    ) -> tuple[dict[str, MlxPromptLogprobSpec], tuple[int, ...]]:
+        """Prompt logprob specs by rid, and every row's scored position count.
+
+        The counts follow the scheduler's input logprob cursor, which also
+        steps over mixed-in decode rows; those rows have no target ids.
+        """
+        if not batch.return_logprob:
+            return {}, ()
+        lens = tuple(
+            extend_len - start
+            for extend_len, start in zip(
+                batch.extend_lens, batch.extend_logprob_start_lens
+            )
+        )
+        if not any(lens):
+            return {}, ()
+        targets = (
+            batch.extend_input_logprob_token_ids.tolist()
+            if batch.extend_input_logprob_token_ids is not None
+            else []
+        )
+        decoding_rids = {r.rid for r in (batch.decoding_reqs or [])}
+        tops = batch.top_logprobs_nums or [0] * len(batch.reqs)
+        tids = batch.token_ids_logprobs or [None] * len(batch.reqs)
+        specs = {}
+        offset = 0
+        for req, n, top_k, token_ids in zip(batch.reqs, lens, tops, tids):
+            if req.rid in decoding_rids:
+                continue
+            if n > 0 and req.return_logprob:
+                specs[req.rid] = MlxPromptLogprobSpec(
+                    target_ids=tuple(targets[offset : offset + n]),
+                    top_k=int(top_k or 0),
+                    token_ids=tuple(token_ids) if token_ids else None,
+                )
+            offset += n
+        return specs, lens
+
+    @staticmethod
+    def _attach_prompt_logprobs(
+        output,
+        rows: dict[str, MlxPromptLogprobRows],
+        reqs: list,
+        lens: tuple[int, ...],
+    ) -> None:
+        """Set the input logprob fields the scheduler reads after a prefill.
+
+        ``input_token_logprobs`` is flat over the batch, ``lens[i]`` values per
+        row; the other fields hold one list of per-position rows per request.
+        Rows the runner did not score get zeros the scheduler skips.
+        """
+        flat = []
+        top_val, top_idx, tid_val, tid_idx = [], [], [], []
+        for req, n in zip(reqs, lens):
+            row = rows.get(req.rid, MlxPromptLogprobRows())
+            flat += row.target or [0.0] * n
+            top_val.append(row.top_val)
+            top_idx.append(row.top_idx)
+            tid_val.append(row.token_ids_val)
+            token_ids = req.logprob.token_ids_logprob if row.token_ids_val else None
+            tid_idx.append([list(token_ids) for _ in range(n)] if token_ids else [])
+        output.input_token_logprobs = torch.tensor(flat, dtype=torch.float32)
+        output.input_top_logprobs_val = top_val
+        output.input_top_logprobs_idx = top_idx
+        output.input_token_ids_logprobs_val = tid_val
+        output.input_token_ids_logprobs_idx = tid_idx
+
     def _custom_logits_hook(self, batch: ScheduleBatch):
         """CPU edit hook for custom logit processors, or None.
 
@@ -458,6 +533,7 @@ class MlxTpModelWorker(TpModelWorker):
         extend_seq_lens = batch.extend_lens
         edit_rows = self._build_logit_edit_rows(batch)
         logprob_rows = self._logprob_rows(batch)
+        prompt_specs, prompt_logprob_lens = self._prompt_logprob_specs(batch)
 
         offset = 0
         slot_offset = 0
@@ -488,6 +564,7 @@ class MlxTpModelWorker(TpModelWorker):
                         needs_logits=self._chunk_needs_logits(req),
                         logit_edit_row=edit_rows[req.rid] if edit_rows else None,
                         logprob_spec=self._logprob_spec_for(logprob_rows, [req.rid]),
+                        prompt_logprob_spec=prompt_specs.get(req.rid),
                     )
                 )
             elif route == "decode":
@@ -514,6 +591,7 @@ class MlxTpModelWorker(TpModelWorker):
                         needs_logits=self._chunk_needs_logits(req),
                         logit_edit_row=edit_rows[req.rid] if edit_rows else None,
                         logprob_spec=self._logprob_spec_for(logprob_rows, [req.rid]),
+                        prompt_logprob_spec=prompt_specs.get(req.rid),
                     )
                 )
 
@@ -559,6 +637,7 @@ class MlxTpModelWorker(TpModelWorker):
             extends=pending_extends,
             decode=pending_mixed_decode,
             mode="extend",
+            prompt_logprob_lens=prompt_logprob_lens,
         )
 
     def async_chained_decode_mlx(self, prev_pending: MlxPendingDecode) -> MlxLaunch:
@@ -615,6 +694,7 @@ class MlxTpModelWorker(TpModelWorker):
             )
 
         step_logprob_rows: dict[str, tuple] = {}
+        prompt_logprob_rows: dict[str, MlxPromptLogprobRows] = {}
 
         if launch.mode == "decode":
             assert decode is not None
@@ -632,6 +712,8 @@ class MlxTpModelWorker(TpModelWorker):
                 self._collect_step_logprobs(
                     step_logprob_rows, pending_p.lazy_logprobs, [pending_p.req_id]
                 )
+                if pending_p.prompt_logprobs is not None:
+                    prompt_logprob_rows[pending_p.req_id] = pending_p.prompt_logprobs
 
             extend_map: dict[str, int] = {}
             for pending_e in launch.extends:
@@ -641,6 +723,8 @@ class MlxTpModelWorker(TpModelWorker):
                 self._collect_step_logprobs(
                     step_logprob_rows, pending_e.lazy_logprobs, [pending_e.req_id]
                 )
+                if pending_e.prompt_logprobs is not None:
+                    prompt_logprob_rows[pending_e.req_id] = pending_e.prompt_logprobs
 
             decode_map: dict[str, int] = {}
             if decode is not None:
@@ -670,6 +754,10 @@ class MlxTpModelWorker(TpModelWorker):
             if step_logprob_rows
             else LogitsProcessorOutput(next_token_logits=None)
         )
+        if launch.prompt_logprob_lens:
+            self._attach_prompt_logprobs(
+                logits_output, prompt_logprob_rows, reqs, launch.prompt_logprob_lens
+            )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=next_token_ids,
