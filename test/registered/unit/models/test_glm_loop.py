@@ -12,6 +12,7 @@ from torch import nn
 from sglang.srt.configs.glm_loop import (
     GlmLoopConfig,
     GlmLoopTextConfig,
+    expand_glm_loop_config,
     glm_loop_window_slots,
     is_glm_loop_config,
     resolve_glm_loop_layout,
@@ -493,6 +494,32 @@ class TestGlmLoopNextNAndLanguageModelOnly(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "language-model-only checkpoint"):
                 asyncio.run(_TMStub()._tokenize_one_request(req))
+
+
+class TestGlmLoopExpertLocation(CustomTestCase):
+    def test_every_later_cycle_slot_shares_its_cycle_zero_placement(self):
+        """Expert placement is per effective slot, but a later-cycle slot routes
+        through its cycle-0 slot's expert weights; an unlisted pair would let a
+        recorded placement send its tokens to the wrong experts."""
+        config = make_config()
+        expand_glm_loop_config(config)
+        layout = resolve_glm_loop_layout(config)
+        expert_config = (
+            GlmLoopForConditionalGeneration.get_model_config_for_expert_location(config)
+        )
+        later_cycle_slots = [
+            slot
+            for slot in range(layout.first_cycle_start, layout.first_coda_slot)
+            if layout.cycle_index(slot) > 0
+        ]
+        self.assertEqual(
+            sorted(expert_config.shared_layers),
+            [
+                (slot, layout.first_cycle_start + layout.loop_offset(slot))
+                for slot in later_cycle_slots
+            ],
+        )
+        self.assertEqual(expert_config.num_layers, layout.effective_layers)
 
 
 if __name__ == "__main__":

@@ -252,7 +252,11 @@ class _MoeRunnerBackendPredicates:
         return self.value in (
             MoeRunnerBackend.FLASHINFER_TRTLLM.value,
             MoeRunnerBackend.EXPERIMENTAL_SGL_TRTLLM.value,
+            MoeRunnerBackend.FLASHINFER_TRTLLM_MXFP8_DECODE.value,
         )
+
+    def is_flashinfer_trtllm_mxfp8_decode(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_TRTLLM_MXFP8_DECODE.value
 
     def is_experimental_sgl_trtllm(self):
         return self.value == MoeRunnerBackend.EXPERIMENTAL_SGL_TRTLLM.value
@@ -324,6 +328,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     EXPERIMENTAL_SGL_TRTLLM = "experimental_sgl_trtllm"
     FLASHINFER_TRTLLM_ROUTED = "flashinfer_trtllm_routed"
+    FLASHINFER_TRTLLM_MXFP8_DECODE = "flashinfer_trtllm_mxfp8_decode"
     FLASHINFER_CUTLASS = "flashinfer_cutlass"
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"

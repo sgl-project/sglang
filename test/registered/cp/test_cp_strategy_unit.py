@@ -9,7 +9,10 @@ import torch
 from sglang.srt.layers.cp.base import (
     init_cp_strategy,
 )
-from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
+from sglang.srt.layers.cp.bcg.interleave_bcg import (
+    InterleaveCPBCGInput,
+    _indexer_with_kv,
+)
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
@@ -115,6 +118,100 @@ class TestPrefillCPBCGReplay(CustomTestCase):
         with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
             batch.extend_prefix_lens_cpu = [0, 1, 0]
             self.assertTrue(runner.can_run_graph(batch))
+
+    def test_short_prompt_below_cp_size_falls_back_to_eager(self):
+        """A prompt shorter than cp_size cannot activate CP and must not replay CP BCG."""
+        init_cp_strategy(enable_prefill_cp=True, cp_size=8, cp_strategy="interleave")
+        runner = self._make_runner()
+        runner.capture_num_tokens = [32, 64]
+        runner.max_num_tokens = 64
+        runner.prefill_cp_bcg_input = InterleaveCPBCGInput(
+            input_embeds=torch.empty(0),
+            positions=torch.empty(0),
+            bucket_local_tokens={32: 8, 64: 8},
+        )
+        batch = self._make_forward_batch()
+        batch.batch_size = 1
+        batch.input_ids = torch.zeros(1, dtype=torch.int64)
+        batch.extend_seq_lens_cpu = [1]
+        batch.extend_prefix_lens_cpu = [0]
+        batch.seq_lens_cpu = torch.tensor([1], dtype=torch.int64)
+        with get_parallel().override(attn_cp_rank=0, attn_cp_size=8):
+            self.assertFalse(runner.can_run_graph(batch))
+
+    def test_indexer_with_kv_narrows_padded_out_cache_loc_to_live_tokens(self):
+        """Bucket-padded out_cache_loc must narrow to live tokens without touching slot 0."""
+        cp_size = 8
+        init_cp_strategy(
+            enable_prefill_cp=True, cp_size=cp_size, cp_strategy="interleave"
+        )
+        for live_tokens, bucket_tokens in ((26, 32), (32, 32)):
+            strategy = InterleaveCPStrategy(cp_size=cp_size)
+            captured_local = 8
+            with get_parallel().override(attn_cp_rank=0, attn_cp_size=cp_size):
+                meta = strategy.build_metadata(
+                    num_tokens=live_tokens,
+                    seqs_len=[live_tokens],
+                    extend_seqs_len=[live_tokens],
+                )
+                pad_logical_token_to_physical(meta)
+                meta.per_rank_actual_token = [captured_local] * cp_size
+                meta.max_rank_len = [captured_local] * cp_size
+                expected_logical = meta.per_rank_logical_token[0]
+                out_cache_loc = torch.zeros(bucket_tokens, dtype=torch.int64)
+                out_cache_loc[:live_tokens] = torch.arange(100, 100 + live_tokens)
+                global_positions = torch.zeros(bucket_tokens, dtype=torch.int64)
+                fb = SimpleNamespace(
+                    extend_seq_lens_cpu=[live_tokens],
+                    attn_cp_metadata=meta,
+                    out_cache_loc=out_cache_loc,
+                    positions=global_positions,
+                )
+                output = torch.full((captured_local, 3), 99, dtype=torch.int32)
+                kv_output = torch.full((bucket_tokens, 6), 7.0)
+                observed = {}
+
+                def _fake_gather(_idx, _x, _q, _p, batch_in, _l, _kv):
+                    observed["loc"] = batch_in.out_cache_loc.clone()
+                    return (
+                        torch.full((expected_logical, 3), 5, dtype=torch.int32),
+                        torch.full((live_tokens, 6), 2.0),
+                    )
+
+                with (
+                    patch(
+                        "sglang.srt.layers.cp.bcg.interleave_bcg.get_tc_piecewise_forward_context",
+                        return_value=SimpleNamespace(forward_batch=fb),
+                    ),
+                    patch(
+                        "sglang.srt.layers.cp.bcg.interleave_bcg.run_indexer_with_kv_gather",
+                        side_effect=_fake_gather,
+                    ),
+                ):
+                    _indexer_with_kv(
+                        object(),
+                        torch.zeros(8, 4),
+                        torch.zeros(8, 4),
+                        torch.zeros(8, dtype=torch.int64),
+                        output,
+                        0,
+                        torch.zeros(8, 6),
+                        kv_output,
+                    )
+                self.assertTrue(
+                    torch.equal(observed["loc"], out_cache_loc[:live_tokens])
+                )
+                self.assertIs(fb.out_cache_loc, out_cache_loc)
+                self.assertTrue(
+                    torch.equal(
+                        output[expected_logical:],
+                        torch.full(
+                            (captured_local - expected_logical, 3),
+                            -1,
+                            dtype=torch.int32,
+                        ),
+                    )
+                )
 
     def test_breakable_replay_ignores_the_attention_state_of_other_buckets(self):
         """Each replayed break restores the state its own graph captured, so

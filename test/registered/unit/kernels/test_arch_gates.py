@@ -39,6 +39,7 @@ def _hip_arch(gcn_arch: str) -> HipArch:
 _ARCHS = {
     "sm90": (_cuda_arch(9, 0), (9, 0)),
     "sm100": (_cuda_arch(10, 0), (10, 0)),
+    "sm103": (_cuda_arch(10, 3), (10, 3)),
     "sm120": (_cuda_arch(12, 0), (12, 0)),
     "sm121": (_cuda_arch(12, 1), (12, 1)),
     "sm122": (_cuda_arch(12, 2), (12, 2)),
@@ -178,5 +179,62 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
 
 
+@pytest.mark.parametrize(
+    "arch,expected_sm90,expected_sm10x",
+    [
+        ("sm90", True, False),
+        ("sm100", False, True),
+        ("sm103", False, True),
+        ("sm120", False, False),
+        ("gfx950", False, False),
+        ("cpu", False, False),
+    ],
+)
+def test_glm_moe_and_norm_arch_gates(
+    fake_arch, monkeypatch, arch, expected_sm90, expected_sm10x
+):
+    from sglang.kernels.ops.layernorm import norm as norm_mod
+    from sglang.kernels.ops.moe import fp8_block_decode_moe
+    from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe
+
+    fake_arch(arch)
+    is_hip = arch == "gfx950"
+    is_avail = arch != "cpu"
+    monkeypatch.setattr(
+        torch.version, "cuda", None if (is_hip or not is_avail) else "13.0"
+    )
+    monkeypatch.setattr(
+        torch.version, "hip", "6.3.0" if is_hip else None, raising=False
+    )
+    monkeypatch.setattr(fused_moe, "is_batch_invariant_mode_enabled", lambda: False)
+    assert (
+        fused_moe._use_sm90_fused_silu_quant(
+            fuse_swiglu_interleaved=False,
+            filter_expert=False,
+            activation="silu",
+            is_gated=True,
+            gemm1_alpha=None,
+            gemm1_limit=None,
+            swiglu_limit=None,
+            hooks=None,
+            dtype=torch.bfloat16,
+            use_fp8_w8a8=True,
+            down_block_shape=[128, 128],
+            a2_scale=None,
+            intermediate_size=256,
+        )
+        is expected_sm90
+    )
+
+    monkeypatch.setattr(norm_mod, "is_hip_runtime", lambda: is_hip)
+    monkeypatch.setattr(norm_mod, "is_musa_runtime", lambda: False)
+    monkeypatch.setattr(
+        norm_mod, "_schedule_rmsnorm", norm_mod._schedule_rmsnorm.__wrapped__
+    )
+    assert norm_mod.can_use_rmsnorm_mega_g32(6144, torch.bfloat16) is (not is_hip)
+    assert not norm_mod.can_use_rmsnorm_mega_g32(256, torch.bfloat16)
+    assert fp8_block_decode_moe.is_supported_arch() is expected_sm10x
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))

@@ -112,6 +112,54 @@ _use_aiter = use_aiter()
 _deferred_finalize_info_logged = False
 
 
+def _nvfp4_hidden_size_is_aligned(
+    quant_method, *, hidden_size: int, is_gated: bool
+) -> bool:
+    """Whether TRT-LLM NVFP4 weights avoid hidden-dim padding (required for deferral)."""
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        trtllm_nvfp4_hidden_alignment,
+    )
+
+    use_per_token = bool(
+        getattr(
+            getattr(quant_method, "quant_config", None),
+            "use_per_token_activation",
+            False,
+        )
+    )
+    alignment = trtllm_nvfp4_hidden_alignment(
+        use_per_token_activation=use_per_token,
+        is_gated=is_gated,
+    )
+    return hidden_size % alignment == 0
+
+
+def _supports_routed_deferred_finalize(
+    *,
+    quant_method,
+    runner_backend,
+    fp8_block: bool,
+    a2a_is_none: bool,
+    hidden_size: int,
+    is_gated: bool,
+) -> bool:
+    """Whether pre-routed (STANDARD/PACKED TopK) MoE execution can defer finalize."""
+    if not a2a_is_none or runner_backend is None:
+        return False
+    on_trtllm = runner_backend.is_flashinfer_trtllm()
+    nvfp4_deferred = isinstance(
+        quant_method, ModelOptNvFp4FusedMoEMethod
+    ) and _nvfp4_hidden_size_is_aligned(
+        quant_method, hidden_size=hidden_size, is_gated=is_gated
+    )
+    backend_supported = (
+        (runner_backend.is_flashinfer_trtllm_routed() or on_trtllm) and nvfp4_deferred
+    ) or (on_trtllm and fp8_block)
+    return backend_supported and _fuses_routed_scaling_factor_in_topk(
+        quant_method, runner_backend
+    )
+
+
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
     # The LoRA MoE runner applies routed scaling in its own finalize.
     if runner_backend is not None and runner_backend.is_lora():
@@ -666,12 +714,18 @@ class FusedMoE(torch.nn.Module):
             self.moe_runner_config.silu_mul_keep_fp32 = model_requires_fp32_silu_mul(
                 process_model_config().hf_config
             )
-        nvfp4_deferred = isinstance(self.quant_method, ModelOptNvFp4FusedMoEMethod)
-        qwen35_fp8_deferred = (
-            enable_qwen35_fp8_deferred_finalize
-            and isinstance(self.quant_method, Fp8MoEMethod)
+        nvfp4_deferred = isinstance(
+            self.quant_method, ModelOptNvFp4FusedMoEMethod
+        ) and _nvfp4_hidden_size_is_aligned(
+            self.quant_method,
+            hidden_size=hidden_size,
+            is_gated=self.moe_runner_config.is_gated,
+        )
+        fp8_block = (
+            isinstance(self.quant_method, Fp8MoEMethod)
             and self.quant_method.block_quant
         )
+        qwen35_fp8_deferred = enable_qwen35_fp8_deferred_finalize and fp8_block
         # Packed NVFP4 experts on the routed TRT-LLM runner also return the
         # do_finalize=False triple; their compressed-tensors method holds the scheme.
         packed_nvfp4_routed_deferred = (
@@ -725,22 +779,34 @@ class FusedMoE(torch.nn.Module):
         self.runner_backend = self.quant_method.get_moe_runner_backend(self)
         self.moe_runner_config.runner_backend = self.runner_backend
         self._set_runner_flags()
-        self.supports_deferred_finalize = (
+        on_trtllm = (
             self.runner_backend is not None
             and self.runner_backend.is_flashinfer_trtllm()
-            and (nvfp4_deferred or qwen35_fp8_deferred or qwen4_bf16_deferred)
+        )
+        fp8_block_mxfp8_deferred = (
+            fp8_block
+            and self.runner_backend is not None
+            and self.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            and get_moe_a2a_backend().is_none()
+        )
+        self.supports_deferred_finalize = (
+            on_trtllm
+            and (
+                nvfp4_deferred
+                or qwen35_fp8_deferred
+                or qwen4_bf16_deferred
+                or fp8_block_mxfp8_deferred
+            )
         ) or packed_nvfp4_routed_deferred
         # The routed kernel defers the same way; the standard dispatcher passes
         # the deferred triple through, an A2A combine cannot.
-        self.supports_routed_deferred_finalize = (
-            self.runner_backend is not None
-            and self.runner_backend.is_flashinfer_trtllm_routed()
-            and nvfp4_deferred
-            and get_moe_a2a_backend().is_none()
-            # No deferred consumer rescales, so the top-k weights must carry it.
-            and _fuses_routed_scaling_factor_in_topk(
-                self.quant_method, self.runner_backend
-            )
+        self.supports_routed_deferred_finalize = _supports_routed_deferred_finalize(
+            quant_method=self.quant_method,
+            runner_backend=self.runner_backend,
+            fp8_block=fp8_block,
+            a2a_is_none=get_moe_a2a_backend().is_none(),
+            hidden_size=hidden_size,
+            is_gated=self.moe_runner_config.is_gated,
         )
         global _deferred_finalize_info_logged
         if not _deferred_finalize_info_logged:
@@ -2125,6 +2191,9 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        shared_mxfp8: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None,
     ):
         assert self.quant_method is not None
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -2135,7 +2204,7 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_output, pre_quant_input
         )
 
-        with flashinfer_trtllm_deferred_finalize_context():
+        with flashinfer_trtllm_deferred_finalize_context(shared_mxfp8=shared_mxfp8):
             combine_input = self.run_moe_core(dispatch_output=dispatch_output)
 
         return self.dispatcher.combine(combine_input=combine_input)

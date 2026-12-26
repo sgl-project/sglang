@@ -7,6 +7,7 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
+    draft_topk1_commit_tokens,
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
@@ -1077,13 +1078,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             vocab_shard,
                             get_parallel().tp_group,
                         )
-                        topk_index = tokens.unsqueeze(-1)
-                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
-                        draft_tokens_topk1[:, i + 1] = tokens
-                        forward_batch.positions.add_(1)
-                        if mrope_commit is not None:
-                            mrope_commit.add_(1)
-                            mrope_updated = True
+                        topk_p, topk_index = draft_topk1_commit_tokens(
+                            tokens,
+                            forward_batch.positions,
+                            draft_tokens_topk1,
+                            i + 1,
+                            mrope_positions=mrope_commit,
+                        )
+                        mrope_updated = mrope_commit is not None
                     elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
@@ -2152,6 +2154,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.global_num_tokens_for_logprob = (
                 batch.global_num_tokens_for_logprob
             )
+            draft_batch.dp_all_num_tokens = batch.dp_all_num_tokens
         if draft_batch.spec_info is None:
             hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 self.draft_worker.draft_runner

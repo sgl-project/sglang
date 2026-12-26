@@ -744,6 +744,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
+    dp_all_num_tokens_cpu: Optional[List[int]] = None
     _original_batch_size: Optional[int] = None
     _original_forward_mode: Optional[ForwardMode] = None
     # Not a field: dataclasses.replace() drops it, so also set it on the final batch.
@@ -1052,6 +1053,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
+        self.dp_all_num_tokens_cpu = batch.dp_all_num_tokens
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
         self.global_num_tokens_gpu = None

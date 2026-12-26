@@ -28,7 +28,6 @@ appears in both banks as a distinct key, exactly as in training).
 from __future__ import annotations
 
 import functools
-import inspect
 import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Optional
@@ -49,6 +48,107 @@ if TYPE_CHECKING:
 # FlashMLA sparse instantiates its index width at a 2 * B_TOPK granularity.
 SPARSE_TOPK_GRANULARITY = 128
 
+# Decode-phase row bounds below which split-K beats the backend sparse kernel:
+# FlashMLA sparse prefill has a ~40 us floor up to 64 rows; trtllm-gen scales
+# across KV CTAs and overtakes split-K past 16 rows.
+SPLIT_DECODE_MAX_ROWS = 64
+# SM90 in-place packed-FP8 decode avoids dequant_selected's [rows, topk, 576] BF16
+# workspace and beats FlashMLA prefill up to 512 rows (H<=16) / 128 rows (H=64 dual-bank).
+SM90_PACKED_FP8_LOW_HEAD_MAX_ROWS = 512
+SM90_PACKED_FP8_DUAL_BANK_MAX_ROWS = 128
+TRTLLM_SPLIT_DECODE_MAX_ROWS = 16
+
+
+def _sm90_packed_fp8_max_rows(layer: RadixAttention, kv_cache: torch.Tensor) -> int:
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        packed_fp8_decode_supported,
+    )
+
+    if not packed_fp8_decode_supported(kv_cache):
+        return SPLIT_DECODE_MAX_ROWS
+    if layer.tp_q_head_num <= 16:
+        return SM90_PACKED_FP8_LOW_HEAD_MAX_ROWS
+    if layer.loop_prefix_layer_id is not None:
+        return SM90_PACKED_FP8_DUAL_BANK_MAX_ROWS
+    return SPLIT_DECODE_MAX_ROWS
+
+
+def split_decode_workspace_entries(num_heads: int) -> int:
+    """Split-partial entries the largest split-decode call of ``num_heads`` uses."""
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        max_workspace_entries,
+    )
+
+    return max(
+        max_workspace_entries(rows=rows, num_heads=num_heads)
+        for rows in range(1, SPLIT_DECODE_MAX_ROWS + 1)
+    )
+
+
+def packed_fp8_workspace_entries(num_heads: int) -> int:
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        sm90_packed_fp8_reserved_entries,
+    )
+
+    if not current_arch().is_sm(9, 0):
+        return 0
+    return sm90_packed_fp8_reserved_entries(num_heads)
+
+
+def _sm90_packed_fp8_workspace(backend):
+    packed_workspace = getattr(backend, "loop_packed_fp8_decode_workspace", None)
+    if packed_workspace is None:
+        return None
+    if packed_workspace is getattr(backend, "loop_split_decode_workspace", None):
+        return None
+    return packed_workspace
+
+
+def _sm90_packed_fp8_applies(
+    backend,
+    *,
+    layer: RadixAttention,
+    rows: int,
+    kv_cache: torch.Tensor,
+    prefix_slots: Optional[torch.Tensor] = None,
+) -> bool:
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        packed_fp8_decode_plan_supported,
+        packed_fp8_decode_supported,
+    )
+
+    packed_workspace = _sm90_packed_fp8_workspace(backend)
+    if packed_workspace is None:
+        return False
+    kv_a = (
+        backend.kv_layers.read(layer.loop_prefix_layer_id).key()
+        if layer.loop_prefix_layer_id is not None
+        else kv_cache
+    )
+    kv_b = kv_cache if layer.loop_prefix_layer_id is not None else None
+    if not packed_fp8_decode_supported(kv_a, kv_b):
+        return False
+    topk_a = (
+        prefix_slots.shape[1]
+        if prefix_slots is not None
+        else getattr(backend, "dsa_index_topk", None)
+    )
+    topk_b = (
+        getattr(layer, "loop_window", None)
+        if layer.loop_prefix_layer_id is not None
+        else 0
+    )
+    if topk_a is None or topk_b is None:
+        return False
+    return packed_fp8_decode_plan_supported(
+        rows=rows,
+        num_heads=layer.tp_q_head_num,
+        topk_a=topk_a,
+        topk_b=topk_b,
+        workspace=packed_workspace,
+    )
+
 
 def split_decode_applies(
     backend,
@@ -61,21 +161,32 @@ def split_decode_applies(
     prefix_slots: Optional[torch.Tensor] = None,
 ) -> bool:
     """Whether this flashmla_sparse decode-phase call runs ``forward_split_decode``."""
-    del backend, layer, forward_batch, q_all, kv_cache, attn_sink, prefix_slots
-    return False
+    rows = q_all.shape[0]
+    packed = is_packed_kv(backend, kv_cache)
+    max_rows = SPLIT_DECODE_MAX_ROWS
+    if packed and rows > SPLIT_DECODE_MAX_ROWS:
+        candidate = _sm90_packed_fp8_max_rows(layer, kv_cache)
+        if rows <= candidate and _sm90_packed_fp8_applies(
+            backend,
+            layer=layer,
+            rows=rows,
+            kv_cache=kv_cache,
+            prefix_slots=prefix_slots,
+        ):
+            max_rows = candidate
+    return (
+        _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
+        and attn_sink is None
+        and 0 < rows <= max_rows
+        and q_all.dtype == torch.bfloat16
+        and q_all.shape[-1] == 576
+        and (packed or (kv_cache.dtype == torch.bfloat16 and kv_cache.shape[-1] == 576))
+    )
 
 
 def is_packed_kv(backend, kv_cache: torch.Tensor) -> bool:
     """Whether the DSA KV rows contain a block-scaled latent and a BF16 RoPE tail."""
     return kv_cache.dtype == torch.float8_e4m3fn and backend.dsa_kv_cache_store_fp8
-
-
-@functools.cache
-def _dequant_accepts_negative_slots(fn) -> bool:
-    try:
-        return "allow_negative_slots" in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
 
 
 def gather_packed_kv(
@@ -86,14 +197,9 @@ def gather_packed_kv(
         dequantize_k_cache_paged_dsa,
     )
 
-    if _dequant_accepts_negative_slots(dequantize_k_cache_paged_dsa):
-        return dequantize_k_cache_paged_dsa(
-            kv_cache, slots.contiguous(), allow_negative_slots=allow_negative_slots
-        )
-    slot_arg = (
-        slots.clamp(min=0).contiguous() if allow_negative_slots else slots.contiguous()
+    return dequantize_k_cache_paged_dsa(
+        kv_cache, slots.contiguous(), allow_negative_slots=allow_negative_slots
     )
-    return dequantize_k_cache_paged_dsa(kv_cache, slot_arg)
 
 
 def dequant_selected(kv_cache: torch.Tensor, slots: torch.Tensor):
@@ -116,9 +222,464 @@ def trtllm_split_decode_applies(
     cos_sin_cache,
     k_scale: float,
 ) -> bool:
-    """Whether this trtllm decode-phase call runs ``forward_split_decode``."""
-    del backend, layer, forward_batch, q_nope, q_rope, cos_sin_cache, k_scale
-    return False
+    """Whether this trtllm decode-phase call runs ``forward_split_decode`` on the
+    bf16 query instead of trtllm-gen, which reads the query and the softmax
+    weights in the KV cache dtype: up to TRTLLM_SPLIT_DECODE_MAX_ROWS rows.
+
+    The query must arrive rotated (no ``cos_sin_cache``) and the cache at unit scale.
+    """
+    rows = q_nope.shape[0]
+    return (
+        _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
+        and q_rope is not None
+        and cos_sin_cache is None
+        and 0 < rows <= TRTLLM_SPLIT_DECODE_MAX_ROWS
+        and q_nope.dtype == q_rope.dtype == torch.bfloat16
+        and q_nope.shape[-1] == 512
+        and q_rope.shape[-1] == 64
+        and backend.kv_cache_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and backend.kv_cache_dim == 576
+        and k_scale == 1.0
+    )
+
+
+# (max rows, CTAs per row, keys per tile, tiles in flight). Up to 32 rows keep the
+# multi-CTA wave configs; 33..72 rows use 2 splits (1 wave on 148/152 SMs); above 72
+# rows both single- and dual-bank stay on this kernel with coalesced single-split drain
+# and fused MRoPE+FP8 prep with PDL overlap.
+FUSED_H64_SPLITS = (
+    (12, 9, 128, 2),
+    (16, 6, 128, 2),
+    (24, 5, 64, 4),
+    (32, 4, 64, 4),
+    (72, 2, 128, 2),
+    (152, 1, 128, 2),
+    (224, 2, 128, 2),
+    (256, 1, 128, 2),
+)
+FUSED_H64_SINGLE_BANK_MAX_ROWS = 256
+FUSED_H64_HEADS = 64
+
+
+def fused_h64_decode_applies(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    rows: int,
+    k_scale: float,
+) -> bool:
+    """Whether this trtllm decode-phase call runs ``forward_fused_h64_decode`` on the
+    fp8 query instead of the split-K decode or trtllm-gen."""
+    max_rows = (
+        FUSED_H64_SPLITS[-1][0]
+        if layer.loop_prefix_layer_id is not None
+        else FUSED_H64_SINGLE_BANK_MAX_ROWS
+    )
+    return (
+        bool(getattr(backend, "loop_fused_h64_decode", False))
+        and _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
+        and layer.tp_q_head_num == FUSED_H64_HEADS
+        and 0 < rows <= max_rows
+        and backend.device_sm_major == 10
+        and backend.kv_cache_dtype == torch.float8_e4m3fn
+        and backend.kv_cache_dim == 576
+        and k_scale == 1.0
+    )
+
+
+def fused_h64_prep_applies(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    rows: int,
+    positions: torch.Tensor,
+    rotary_emb,
+) -> bool:
+    """Whether forward_mla hands this decode call its q_pe and k_pe unrotated, for
+    ``FusedH64Prep`` to rotate, cast and store right before the fused 64-head decode."""
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+    k_scale = getattr(layer, "k_scale_float", None)
+    return (
+        isinstance(backend, DeepseekSparseAttnBackend)
+        and backend.dsa_decode_impl == "trtllm"
+        and backend.hisparse_coordinator is None
+        and positions.ndim == 2
+        and getattr(rotary_emb, "axis_map", None) is not None
+        and not rotary_emb.is_neox_style
+        and rotary_emb.rotary_dim == rotary_emb.head_size == 64
+        and fused_h64_decode_applies(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            rows=rows,
+            k_scale=1.0 if k_scale is None else k_scale,
+        )
+    )
+
+
+def split_prep_applies(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    rotary_emb,
+    positions: torch.Tensor,
+) -> bool:
+    """Whether forward_mla may run ``run_split_prep`` on a GLM LoopLM decode call: the
+    trtllm-route split-K decode of an fp8 KV cache at 16 / 8 heads, MRoPE on adjacent
+    pairs."""
+    from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+
+    k_scale = getattr(layer, "k_scale_float", None)
+    return (
+        isinstance(backend, DeepseekSparseAttnBackend)
+        and positions.ndim == 2
+        and getattr(rotary_emb, "axis_map", None) is not None
+        and not rotary_emb.is_neox_style
+        and rotary_emb.rotary_dim == rotary_emb.head_size == 64
+        and q_pe.dtype == k_nope.dtype == k_pe.dtype == torch.bfloat16
+        # trtllm_split_decode_applies' row bound at these head counts
+        and 0 < q_pe.shape[0] <= TRTLLM_SPLIT_DECODE_MAX_ROWS
+        and _split_decode_call(backend, layer=layer, forward_batch=forward_batch)
+        and backend.loop_padded_query_is_split(forward_batch)
+        and layer.tp_q_head_num in (8, 16)
+        and backend.device_sm_major >= 9
+        and backend.kv_cache_dtype == torch.float8_e4m3fn
+        and backend.kv_cache_dim == 576
+        and (k_scale is None or k_scale == 1.0)
+    )
+
+
+def run_split_prep(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    rotary_emb,
+    positions: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """``q_pe`` rotated (bf16), with the layer's KV rows stored (rotated, e4m3) by the
+    same kernel; None when the layer's KV store does not resolve to one plain e4m3 row
+    scatter (then nothing is written)."""
+    from sglang.kernels.ops.attention.glm_loop_decode_prep import glm_loop_decode_prep
+
+    rows = k_nope.shape[0]
+    w = _plain_row_write(
+        backend,
+        layer=layer,
+        forward_batch=forward_batch,
+        rows=rows,
+        nope_dim=512,
+        rope_dim=64,
+        device=k_nope.device,
+    )
+    if w is None or w.kv_buffer.shape[-1] < 576:
+        return None
+    q_pe_rotated = torch.empty(q_pe.shape, dtype=q_pe.dtype, device=q_pe.device)
+    glm_loop_decode_prep(
+        w.kv_buffer,
+        w.loc,
+        k_nope.reshape(rows, -1),
+        k_pe.reshape(rows, -1),
+        q_pe,
+        q_pe_rotated,
+        rotary_emb,
+        positions,
+        skip_loc=w.reserved_skip_index,
+    )
+    return q_pe_rotated
+
+
+def run_split_prep_with_wuk_bmm(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    rotary_emb,
+    positions: torch.Tensor,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Run W_UK small-M BF16 BMM and GLM LoopLM decode prep in one fused launch.
+
+    Returns ``(q_nope_out, q_pe_rotated)``, or None when the KV store does not resolve
+    to one plain e4m3 row scatter (leaving nothing written).
+    """
+    from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
+        bf16_bmm_small_m_with_decode_prep,
+    )
+
+    rows = k_nope.shape[0]
+    w = _plain_row_write(
+        backend,
+        layer=layer,
+        forward_batch=forward_batch,
+        rows=rows,
+        nope_dim=512,
+        rope_dim=64,
+        device=k_nope.device,
+    )
+    if w is None or w.kv_buffer.shape[-1] < 576:
+        return None
+    q_pe_rotated = torch.empty(q_pe.shape, dtype=q_pe.dtype, device=q_pe.device)
+    q_nope_out = bf16_bmm_small_m_with_decode_prep(
+        q_nope,
+        w_kc,
+        kv_buffer=w.kv_buffer,
+        loc=w.loc,
+        k_nope=k_nope.reshape(rows, -1),
+        k_rope=k_pe.reshape(rows, -1),
+        q_rope=q_pe,
+        q_out=q_pe_rotated,
+        rotary_emb=rotary_emb,
+        positions=positions,
+        skip_loc=w.reserved_skip_index,
+    )
+    return q_nope_out, q_pe_rotated
+
+
+@functools.cache
+def _row_write_probes(rows: int, nope_dim: int, rope_dim: int, device: torch.device):
+    """e4m3 stand-ins for one call's KV rows, compared by address only: their contents
+    never matter, so one pair per shape serves every layer and CUDA graph."""
+    fp8 = torch.float8_e4m3fn
+    return (
+        torch.empty((rows, nope_dim), dtype=fp8, device=device),
+        torch.empty((rows, rope_dim), dtype=fp8, device=device),
+    )
+
+
+def _plain_row_write(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    rows: int,
+    nope_dim: int,
+    rope_dim: int,
+    device: torch.device,
+):
+    """The ``MLARowWrite`` the layer's store_mla resolves ``rows`` e4m3 rows to, when it
+    is one plain row scatter into a flat e4m3 buffer, else None."""
+    from sglang.kernels.ops.kvcache.mla_buffer import capture_mla_row_writes
+    from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+
+    nope, rope = _row_write_probes(rows, nope_dim, rope_dim, device)
+    with capture_mla_row_writes() as writes:
+        backend.kv_layers.layer(layer.layer_id).store_mla(
+            layer,
+            kv_write_loc(
+                backend, layer=layer, loc=KVWriteLoc.for_layer(forward_batch, layer)
+            ),
+            nope,
+            rope,
+        )
+    w = writes[0] if len(writes) == 1 else None
+    if (
+        w is not None
+        and w.cache_k_nope.data_ptr() == nope.data_ptr()
+        and w.cache_k_rope.data_ptr() == rope.data_ptr()
+        and w.kv_buffer.element_size() == 1
+        and w.kv_buffer.dim() <= 3
+        and paged_layout(w.kv_buffer) is None
+    ):
+        return w
+    return None
+
+
+def rotate_deferred_mrope(loop_mrope, q_rope, k_rope):
+    """``(q_rope, k_rope)`` rotated by the MRoPE forward_mla deferred, on a call that
+    does not run ``FusedH64Prep``."""
+    if loop_mrope is None:
+        return q_rope, k_rope
+    rotary_emb, positions = loop_mrope
+    return rotary_emb.forward_triton(positions, q_rope, k_rope)
+
+
+class FusedH64Prep:
+    """A decode call's query and latent KV with their MRoPE still to apply: one kernel
+    rotates both, casts them to e4m3 and stores the KV rows at the ids the layer's
+    store_mla resolves, launched by ``forward_fused_h64_decode`` right before the
+    decode so the decode can overlap it (PDL). ``q`` is that kernel's e4m3 output."""
+
+    def __init__(
+        self,
+        backend,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+        loop_mrope,
+    ):
+        fp8 = torch.float8_e4m3fn
+        rows, heads, nope_dim = q_nope.shape
+        rope_dim = q_pe.shape[-1]
+        self.q_nope, self.q_pe, self.k_nope, self.k_pe = q_nope, q_pe, k_nope, k_pe
+        self.mrope = loop_mrope
+        self.q = torch.empty(
+            (rows, heads, nope_dim + rope_dim), dtype=fp8, device=q_nope.device
+        )
+        w = _plain_row_write(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            rows=rows,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            device=q_nope.device,
+        )
+        if w is None or w.kv_buffer.shape[-1] != nope_dim + rope_dim:
+            raise RuntimeError(
+                f"layer {layer.layer_id}: the KV store did not resolve to one plain "
+                "e4m3 row scatter, which the fused 64-head decode prep writes"
+            )
+        self.write = w
+
+    @classmethod
+    def try_create(
+        cls,
+        backend,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+        loop_mrope,
+    ) -> Optional[FusedH64Prep]:
+        from sglang.kernels.ops.attention.set_mla_kv_concat_q import (
+            covered_fp8 as set_mla_kv_concat_q_fp8_covered,
+        )
+
+        rows, _, nope_dim = q_nope.shape
+        rope_dim = q_pe.shape[-1]
+        w = _plain_row_write(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            rows=rows,
+            nope_dim=nope_dim,
+            rope_dim=rope_dim,
+            device=q_nope.device,
+        )
+        if w is None or w.kv_buffer.shape[-1] != nope_dim + rope_dim:
+            return None
+        if not set_mla_kv_concat_q_fp8_covered(
+            w.kv_buffer.view(w.kv_buffer.shape[0], -1),
+            w.loc,
+            k_nope,
+            k_pe,
+            q_nope,
+            q_pe,
+        ):
+            return None
+        prep = cls.__new__(cls)
+        prep.q_nope, prep.q_pe, prep.k_nope, prep.k_pe = q_nope, q_pe, k_nope, k_pe
+        prep.mrope = loop_mrope
+        prep.q = torch.empty(
+            (rows, q_nope.shape[1], nope_dim + rope_dim),
+            dtype=torch.float8_e4m3fn,
+            device=q_nope.device,
+        )
+        prep.write = w
+        return prep
+
+    def run(self) -> None:
+        from sglang.kernels.ops.attention.set_mla_kv_concat_q import (
+            set_mla_kv_concat_q_fp8,
+        )
+
+        set_mla_kv_concat_q_fp8(
+            self.write.kv_buffer,
+            self.write.loc,
+            self.k_nope,
+            self.k_pe,
+            self.q_nope,
+            self.q_pe,
+            mrope=self.mrope,
+            skip_loc=self.write.reserved_skip_index,
+            q_out=self.q,
+            trigger_first=True,
+        )
+
+
+def forward_fused_h64_decode(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    prefix_slots: torch.Tensor,
+    sm_scale: float,
+    prep: Optional[FusedH64Prep] = None,
+) -> torch.Tensor:
+    """``[rows, 1, 64, 512]`` bf16 from the e4m3 ``query`` ``[rows, 1, 64, 576]``: the
+    slot's Top-K bank (``prefix_slots``, -1 masked) over ``kv_cache``, or on a later
+    cycle that bank of the prefix layer plus the current layer's window, in one
+    launch and one softmax. With ``prep``, its kernel writes ``query`` and the
+    current KV rows first, right before the decode, so every index the decode reads
+    is older than its immediate predecessor (what its PDL prologue relies on)."""
+    from sglang.kernels.ops.attention.glm_loop_fp8_dual_bank_decode_h64 import (
+        sparse_mla_dual_bank_decode_fp8_h64,
+    )
+
+    num_rows = query.shape[0]
+    _, splits, tile_keys, stages = next(c for c in FUSED_H64_SPLITS if num_rows <= c[0])
+    kv_a, kv_b, idx_b, valid_rows = kv_cache, None, None, None
+    if layer.loop_prefix_layer_id is not None:
+        idx_b, valid_rows, _ = _current_bank_window(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            num_rows=num_rows,
+            dtype=prefix_slots.dtype,
+            leading_in_range=True,
+        )
+        kv_a = backend.kv_layers.read(layer.loop_prefix_layer_id).key()
+        kv_b = backend.kv_layers.read(layer.layer_id).key()
+    else:
+        # The kernel skips padding rows, whose Top-K may read the reserved slot 0.
+        valid_rows = valid_query_rows(forward_batch, num_rows)
+    kv_a_2d = kv_a.reshape(-1, kv_a.shape[-1])
+    idx_a = prefix_slots
+    kv_b_2d = kv_b.reshape(-1, kv_b.shape[-1]) if kv_b is not None else None
+    if prep is not None:
+        if query.data_ptr() != prep.q.data_ptr():
+            raise RuntimeError(
+                "the fused 64-head decode query was copied before its prep kernel ran"
+            )
+        prep.run()
+    out = sparse_mla_dual_bank_decode_fp8_h64(
+        q=query.view(num_rows, FUSED_H64_HEADS, -1),
+        kv_a=kv_a_2d,
+        idx_a=idx_a,
+        kv_b=kv_b_2d,
+        idx_b=idx_b,
+        sm_scale=sm_scale,
+        valid_rows=valid_rows,
+        splits=splits,
+        tile_keys=tile_keys,
+        stages=stages,
+        use_pdl=prep is not None,
+    )
+    return out.view(num_rows, 1, FUSED_H64_HEADS, -1)
 
 
 def _split_decode_call(
@@ -144,9 +705,75 @@ def forward_split_decode(
     sm_scale: float,
     q_rope=None,
 ) -> torch.Tensor:
-    del backend, layer, forward_batch, q, prefix_slots, sm_scale, q_rope
-    raise NotImplementedError(
-        "GLM LoopLM split-K sparse decode requires custom kernel support."
+    """``[rows, heads, 512]``: the slot's Top-K bank, plus its current-bank window
+    on a later cycle, in one split-K launch and one fp32 reduce.
+
+    ``q`` holds ``layer.tp_q_head_num`` real heads, alone or leading a query
+    padded for FlashMLA: the whole 576-dim query, or its latent 512 dims with
+    the RoPE part in ``q_rope``.
+    """
+    from sglang.kernels.ops.attention.glm_loop_sparse_decode import (
+        packed_fp8_decode_plan_supported,
+        packed_fp8_decode_supported,
+        sparse_mla_decode,
+    )
+
+    num_rows = q.shape[0]
+    current_kv = backend.kv_layers.read(layer.layer_id).key()
+    packed = is_packed_kv(backend, current_kv)
+    kv_a, idx_a = current_kv, prefix_slots
+    kv_b = idx_b = valid_rows = None
+    if layer.loop_prefix_layer_id is not None:
+        idx_b, valid_rows, _ = _current_bank_window(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            num_rows=num_rows,
+            dtype=prefix_slots.dtype,
+            leading_in_range=False,
+        )
+        kv_a = backend.kv_layers.read(layer.loop_prefix_layer_id).key()
+        kv_b = current_kv
+    packed_workspace = _sm90_packed_fp8_workspace(backend)
+    in_place_packed_fp8 = (
+        packed
+        and packed_workspace is not None
+        and packed_fp8_decode_supported(kv_a, kv_b)
+        and packed_fp8_decode_plan_supported(
+            rows=num_rows,
+            num_heads=layer.tp_q_head_num,
+            topk_a=idx_a.shape[1],
+            topk_b=0 if idx_b is None else idx_b.shape[1],
+            workspace=packed_workspace,
+        )
+    )
+    if packed and not in_place_packed_fp8:
+        kv_a, idx_a = dequant_selected(kv_a, idx_a)
+        if kv_b is not None:
+            kv_b, idx_b = dequant_selected(kv_b, idx_b)
+    elif not packed:
+        if kv_a.dim() == 4:
+            kv_a = kv_a.reshape(-1, kv_a.shape[-1])
+        if kv_b is not None and kv_b.dim() == 4:
+            kv_b = kv_b.reshape(-1, kv_b.shape[-1])
+    return sparse_mla_decode(
+        q=q,
+        q_rope=q_rope,
+        num_heads=layer.tp_q_head_num,
+        kv_a=kv_a,
+        idx_a=idx_a,
+        kv_b=kv_b,
+        idx_b=idx_b,
+        sm_scale=sm_scale,
+        d_v=layer.v_head_dim,
+        workspace=(
+            packed_workspace
+            if in_place_packed_fp8
+            else backend.loop_split_decode_workspace
+        ),
+        valid_rows=valid_rows,
+        fused_fp8=backend.loop_fused_fp8_decode,
+        packed_fp8=in_place_packed_fp8,
     )
 
 
@@ -431,6 +1058,56 @@ def _current_bank_window(
     ):
         return shared.slots, shared.valid_rows, shared.lengths
     window = layer.loop_window
+    mode = forward_batch.forward_mode
+    runner_ids = backend.runner_ids
+    if (
+        (mode.is_decode_or_idle() or mode.is_target_verify())
+        and not is_cp_active(forward_batch)
+        and (runner_ids is None or not runner_ids.is_translating)
+    ):
+        tokens_per_req = (
+            forward_batch.spec_info.draft_token_num if mode.is_target_verify() else 1
+        )
+        in_window = _in_window_pool(backend, layer)
+        full_to_swa_map = (
+            getattr(backend.token_to_kv_pool, "full_to_swa_index_mapping", None)
+            if in_window
+            else None
+        )
+        if tokens_per_req > 0 and (not in_window or full_to_swa_map is not None):
+            from sglang.kernels.ops.attention.glm_loop_swa_window import (
+                build_glm_loop_swa_window,
+                can_use_glm_loop_swa_window,
+            )
+
+            if can_use_glm_loop_swa_window(
+                req_to_token=backend.req_to_token_pool.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices,
+                positions=forward_batch.positions,
+                out_cache_loc=forward_batch.out_cache_loc,
+                dtype=dtype,
+                full_to_swa_map=full_to_swa_map,
+            ):
+                slots, valid_rows, lengths = build_glm_loop_swa_window(
+                    req_to_token=backend.req_to_token_pool.req_to_token,
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    positions=forward_batch.positions,
+                    out_cache_loc=forward_batch.out_cache_loc,
+                    num_rows=num_rows,
+                    window=window,
+                    tokens_per_req=tokens_per_req,
+                    dtype=dtype,
+                    leading_in_range=leading_in_range,
+                    full_to_swa_map=full_to_swa_map,
+                )
+                if shared is not None:
+                    shared.slots, shared.valid_rows, shared.lengths = (
+                        slots,
+                        valid_rows,
+                        lengths,
+                    )
+                    shared.leading_in_range = leading_in_range
+                return slots, valid_rows, lengths
     valid_rows = valid_query_rows(forward_batch, num_rows)
     positions = _padded_positions(
         local_query_rows(forward_batch, forward_batch.positions), num_rows
@@ -736,23 +1413,38 @@ def _merge_banks(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """One softmax over both banks' ``(out, lse)`` real heads, as a contiguous
-    ``[rows, num_heads, dim]``; ``lse * lse_scale`` must be natural-log."""
+    ``[rows, num_heads, dim]``; ``lse * lse_scale`` must be natural-log.
+
+    Padding rows read slot 0 in both banks and their logits are dropped.
+    Caller-supplied ``out`` is supported on SM100+ only.
+    """
+    from sglang.kernels.ops.attention.merge_state import merge_attn_banks
     from sglang.srt.layers.attention.merge_state import merge_state
 
     (prefix_out, prefix_lse), (current_out, current_lse) = prefix, current
     prefix_out, current_out = prefix_out[:, :num_heads], current_out[:, :num_heads]
     prefix_lse, current_lse = prefix_lse[:, :num_heads], current_lse[:, :num_heads]
-    merged, _ = merge_state(
+    if backend.device_sm_major >= 10:
+        return merge_attn_banks(
+            prefix_out,
+            prefix_lse,
+            current_out,
+            current_lse,
+            lse_scale=lse_scale,
+            valid_rows=valid_rows,
+            out=out,
+        )
+    if out is not None:
+        raise ValueError("caller-supplied merge output requires SM100+")
+    # sgl-kernel's SM90 merge_state is built with fast math, which the fused
+    # merge does not reproduce; keep that kernel's rounding on Hopper.
+    out, _ = merge_state(
         prefix_out.contiguous(),
         (prefix_lse * lse_scale).contiguous(),
         current_out.contiguous(),
         (current_lse * lse_scale).contiguous(),
     )
-    merged = torch.where(valid_rows.reshape(-1, 1, 1), merged, 0)
-    if out is not None:
-        out.copy_(merged)
-        return out
-    return merged
+    return torch.where(valid_rows.reshape(-1, 1, 1), out, 0)
 
 
 def _trtllm_sparse_with_lse(

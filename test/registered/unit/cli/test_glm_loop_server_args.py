@@ -9,7 +9,10 @@ from sglang.srt.arg_groups.glm_loop_hook import (
     apply_glm_loop_defaults,
     validate_glm_loop_server_args,
 )
+from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.arg_groups.overrides import (
+    _deepseek_moe_quant_resolution,
+    _moe_runner_backend_quant_constraints,
     collect_model_override_declarations,
     resolution_result,
 )
@@ -175,7 +178,7 @@ class TestGlmLoopServerArgs(CustomTestCase):
                     enable_kv_cache_sharding=True,
                 ),
                 dict(speculative_eagle_topk=2),
-                dict(dsa_decode_backend="flashmla_kv"),
+                dict(dsa_decode_backend="flashmla"),
                 dict(
                     kv_cache_dtype="fp8_e4m3",
                     dsa_prefill_backend="trtllm",
@@ -305,6 +308,86 @@ class TestGlmLoopServerArgs(CustomTestCase):
             else:
                 with self.assertRaises(ValueError):
                     handle_encoder_disaggregation(epd)
+
+    def test_sm100_ep1_mxfp8_backend_resolution(self):
+        mxfp8_cfg = {
+            "quant_method": "mxfp8",
+            "scale_fmt": "ue8m0",
+            "weight_block_size": [1, 32],
+        }
+        fp8_cfg = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+
+        def make_view(
+            *,
+            quant_cfg=mxfp8_cfg,
+            tp_size=8,
+            ep_size=1,
+            moe_a2a_backend="none",
+            moe_runner_backend="auto",
+        ):
+            hf = NS(
+                architectures=["GlmLoopForConditionalGeneration"],
+                quantization_config=quant_cfg,
+            )
+            return ResolvedView(
+                NS(
+                    quantization=None,
+                    _quantization_explicitly_unset=False,
+                    tp_size=tp_size,
+                    ep_size=ep_size,
+                    moe_a2a_backend=moe_a2a_backend,
+                    moe_runner_backend=moe_runner_backend,
+                    _model_config=NS(hf_config=hf),
+                )
+            )
+
+        with _cuda_platform(device_sm=100):
+            self.assertEqual(
+                _deepseek_moe_quant_resolution(make_view(quant_cfg=fp8_cfg)),
+                {"quantization": "fp8", "moe_runner_backend": "flashinfer_trtllm"},
+            )
+            self.assertEqual(
+                _deepseek_moe_quant_resolution(
+                    make_view(
+                        quant_cfg=fp8_cfg,
+                        moe_runner_backend="flashinfer_trtllm_mxfp8_decode",
+                    )
+                ),
+                {"quantization": "fp8"},
+            )
+            for cfg in (mxfp8_cfg, {"quant_method": "mxfp8", "scale_fmt": "ue8m0"}):
+                self.assertEqual(
+                    _deepseek_moe_quant_resolution(make_view(quant_cfg=cfg)),
+                    {
+                        "quantization": "mxfp8",
+                        "moe_runner_backend": "flashinfer_trtllm_mxfp8_decode",
+                    },
+                )
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(
+                    NS(
+                        quantization="mxfp8",
+                        moe_a2a_backend="none",
+                        moe_runner_backend="flashinfer_trtllm_mxfp8_decode",
+                    )
+                ),
+                {},
+            )
+            for kwargs in (
+                dict(ep_size=8),
+                dict(tp_size=1),
+                dict(quant_cfg={"quant_method": "mxfp8", "weight_block_size": [1, 64]}),
+            ):
+                self.assertEqual(
+                    _deepseek_moe_quant_resolution(make_view(**kwargs)).get(
+                        "moe_runner_backend"
+                    ),
+                    "flashinfer_trtllm",
+                )
+            self.assertNotIn(
+                "moe_runner_backend",
+                _deepseek_moe_quant_resolution(make_view(moe_a2a_backend="megamoe")),
+            )
 
 
 if __name__ == "__main__":

@@ -53,6 +53,7 @@ from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
 )
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -306,7 +307,9 @@ def blend_cycle_output(
 
 
 def attach_padded_query_buffer(attn: nn.Module, buffer: PaddedQueryBuffer) -> None:
-    """Configure an MLA slot for in-place head-padded queries and split-K decode."""
+    """Let an MLA slot assemble its query in ``buffer`` whenever its sparse
+    kernel reads a head-padded query; other kernels keep the split q_nope/q_pe.
+    Its decode-phase rows run the split-K sparse decode on flashmla_sparse."""
     attn.loop_query_buffer = buffer
     attn.attn_mqa.loop_padded_query = True
     attn.attn_mqa.loop_split_decode = True
@@ -505,7 +508,65 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
         becomes the next region's written residual.
         """
         layout, state = self.loop_layout, self.loop_state
-        hidden_states = residual_batch.fold(hidden_states, forward_batch)
+        stream = residual_batch.stream_of(forward_batch)
+        mode = forward_batch.forward_mode
+        if (
+            (stream.pending is None or stream.pending.update.is_plain_add)
+            and get_parallel().attn_dp_size == 1
+            and (mode.is_decode_or_idle() or mode.is_target_verify())
+        ):
+            from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+                is_batch_invariant_mode_enabled,
+            )
+            from sglang.srt.layers.communication import ar_fusion
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+            from sglang.srt.layers.layer_boundary.output import complete_owed
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                can_fuse_all_reduce,
+            )
+            from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+                is_in_breakable_cuda_graph,
+            )
+
+            exported_hidden, residual = stream.export(hidden_states, takes_handoff=True)
+            if isinstance(exported_hidden, MoeDeferredFinalize):
+                tp = get_parallel().tp_size
+                hidden_dim = int(exported_hidden.routed_output.shape[-1])
+                if (
+                    tp > 1
+                    and exported_hidden.m <= 16
+                    and exported_hidden.routed_output.dtype == torch.bfloat16
+                    and (
+                        exported_hidden.gated_shared_output is None
+                        or exported_hidden.gated_shared_output.dtype == torch.bfloat16
+                    )
+                    and not is_in_breakable_cuda_graph()
+                    and not is_batch_invariant_mode_enabled()
+                    and ar_fusion.get_registered_comm(tp) is not None
+                    and not ar_fusion.uses_two_shot(tp, exported_hidden.m)
+                    and can_fuse_all_reduce(exported_hidden.m, hidden_dim)
+                ):
+                    exported_hidden = ar_fusion.moe_finalize_all_reduce(
+                        world_size=tp,
+                        gemm2_out=exported_hidden.routed_output,
+                        expanded_idx_to_permuted_idx=exported_hidden.permuted_indices.reshape(
+                            -1
+                        ),
+                        expert_weights=exported_hidden.expert_weights,
+                        shared_output=exported_hidden.gated_shared_output,
+                        prefetch_metadata=exported_hidden.prefetch_metadata,
+                    )
+                else:
+                    exported_hidden = complete_owed(exported_hidden)
+            else:
+                exported_hidden = complete_owed(exported_hidden)
+            if residual is not None:
+                exported_hidden = exported_hidden + residual
+            hidden_states = stream.write(exported_hidden)
+        else:
+            hidden_states = residual_batch.fold(hidden_states, forward_batch)
 
         if self.layer_id != layout.first_cycle_start:
             hidden_states = blend_cycle_output(
@@ -699,9 +760,8 @@ class GlmLoopModel(Glm5NextModel):
 
 
 class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
-    """GLM-5 LoopLM, with the GLM-5-Next vision tower."""
-
     supports_pd_decode_metadata_only_mm_inputs = True
+    """GLM-5 LoopLM, with the GLM-5-Next vision tower."""
 
     def __init__(
         self,
@@ -766,8 +826,138 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
         result = super().load_weights(remapped(), is_nextn=False)
         self._check_damp_gates(gate_names)
         if self.model is not None:
+            # The loader's quantization postprocess runs next.
             self.model.shared_slots.snapshot_sources()
         return result
+
+    def precompile_kernels_after_loading(self) -> None:
+        super().precompile_kernels_after_loading()
+        if self.model is None or not get_platform().is_sm100 or self.config.mhc:
+            return
+        from sglang.kernels.ops.gemm.fused_a_gemm import (
+            fused_a_gemm_weight_eligible,
+        )
+        from sglang.kernels.ops.layernorm.norm import (
+            RMSNormMode,
+            can_use_dual_rmsnorm_mxfp8_g32,
+            can_use_rmsnorm_mega_g32,
+            precompile_dual_rmsnorm_mxfp8_g32,
+            precompile_rmsnorm,
+            precompile_rmsnorm_mega_g32,
+        )
+        from sglang.srt.layers.layernorm import RMSNorm
+        from sglang.srt.layers.moe.mega_moe import (
+            _is_lora_enabled,
+            is_mega_moe_experts_ready,
+            make_mega_prequant_provider,
+        )
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+        from sglang.srt.utils.log_utils import log_info_on_rank0
+
+        lora_enabled = _is_lora_enabled()
+        can_mega_norm = can_use_rmsnorm_mega_g32(
+            self.config.hidden_size, torch.bfloat16
+        )
+        skip_input_layers = skip_q_layers = mega_prequant_layers = 0
+        for layer_id in range(self.start_layer, self.end_layer):
+            layer = self.model.layers[layer_id]
+            attn = layer.self_attn
+            if (
+                not lora_enabled
+                and not layer.is_linear_attn
+                and getattr(attn, "skip_topk", False)
+                and not getattr(attn, "is_nextn", False)
+                and getattr(attn, "q_lora_rank", None) is not None
+                and getattr(attn, "attn_output_gate", None) is None
+                and not getattr(attn, "is_packed_weight", False)
+            ):
+                qkv_proj = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
+                if (
+                    layer.input_layernorm._attach_mxfp8_g32
+                    and _attn_boundary_passes_norm_directly(layer)
+                    and qkv_proj is not None
+                    and not hasattr(attn, "q_a_proj")
+                    and not isinstance(qkv_proj, BaseLayerWithLoRA)
+                    and not fused_a_gemm_weight_eligible(
+                        qkv_proj, backend=getattr(attn, "fused_a_gemm_backend", None)
+                    )
+                ):
+                    layer.input_layernorm._skip_bf16_out = True
+                    skip_input_layers += 1
+                q_b_proj = getattr(attn, "q_b_proj", None)
+                if (
+                    getattr(attn, "q_a_norm_mxfp8", False)
+                    and q_b_proj is not None
+                    and not isinstance(q_b_proj, BaseLayerWithLoRA)
+                    and getattr(attn, "dcp_size", 1) == 1
+                    and getattr(attn, "q_b_proj_qrep", None) is None
+                    and getattr(attn, "q_b_proj_qrep_weight", None) is None
+                    and not fused_a_gemm_weight_eligible(
+                        q_b_proj, backend=getattr(attn, "fused_a_gemm_backend", None)
+                    )
+                ):
+                    attn._skip_q_bf16_out = True
+                    skip_q_layers += 1
+            if (
+                can_mega_norm
+                and layer.is_layer_sparse
+                and isinstance(layer.mlp, DeepseekV2MoE)
+                and type(layer.post_attention_layernorm) is RMSNorm
+                and not layer.post_attention_layernorm._attach_mxfp8_g32
+                and layer.mlp.moe_a2a_backend.is_megamoe()
+                and is_mega_moe_experts_ready(layer.mlp.experts)
+            ):
+                layer.post_attention_layernorm._mega_prequant_provider = (
+                    make_mega_prequant_provider(layer.mlp)
+                )
+                mega_prequant_layers += 1
+
+        if skip_input_layers or skip_q_layers or mega_prequant_layers:
+            log_info_on_rank0(
+                logger,
+                "GLM LoopLM MXFP8 norm opts: "
+                f"skip_input_bf16={skip_input_layers}, "
+                f"skip_q_bf16={skip_q_layers}, "
+                f"mega_prequant={mega_prequant_layers}",
+            )
+        if skip_input_layers:
+            precompile_rmsnorm(
+                self.config.hidden_size,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+                skip_bf16_out=True,
+            )
+            precompile_rmsnorm(
+                self.config.hidden_size,
+                torch.bfloat16,
+                RMSNormMode.FUSED_ADD,
+                False,
+                mxfp8_g32=True,
+                skip_bf16_out=True,
+            )
+        if skip_q_layers:
+            precompile_rmsnorm(
+                self.config.q_lora_rank,
+                torch.bfloat16,
+                RMSNormMode.PLAIN,
+                False,
+                mxfp8_g32=True,
+                skip_bf16_out=True,
+            )
+            if can_use_dual_rmsnorm_mxfp8_g32(
+                self.config.q_lora_rank, self.config.kv_lora_rank, torch.bfloat16
+            ):
+                precompile_dual_rmsnorm_mxfp8_g32(
+                    self.config.q_lora_rank,
+                    self.config.kv_lora_rank,
+                    torch.bfloat16,
+                    skip_q_out=True,
+                )
+        if mega_prequant_layers:
+            precompile_rmsnorm_mega_g32(self.config.hidden_size)
 
     def _check_damp_gates(self, weight_names: Iterable[str]) -> None:
         if self.loop_layout.cycles <= 1:
@@ -783,11 +973,33 @@ class GlmLoopForConditionalGeneration(Glm5NextForConditionalGeneration):
     @classmethod
     def get_model_config_for_expert_location(cls, config):
         text_config = getattr(config, "text_config", config)
+        layout = resolve_glm_loop_layout(config)
         return ModelConfigForExpertLocation(
             num_layers=text_config.num_hidden_layers,
             num_logical_experts=text_config.n_routed_experts,
             num_groups=None,
+            # A later-cycle slot routes through its cycle-0 slot's experts.
+            shared_layers=layout.alias_pairs if layout is not None else (),
         )
+
+
+def _attn_boundary_passes_norm_directly(layer) -> bool:
+    """Whether every entry path on ``layer.attn_boundary`` delivers the norm's
+    returned tensor directly to the QKV projection with no intervening BF16 move
+    or gather."""
+    from sglang.srt.layers.layer_boundary.prepare import reads_quantized
+
+    boundary = layer.__dict__.get("attn_boundary")
+    plan = getattr(boundary, "plan", None)
+    paths = getattr(plan, "paths", None)
+    declaration = getattr(boundary, "declaration", None)
+    if (
+        not paths
+        or getattr(plan, "qkv_latent_func", None) is None
+        or getattr(declaration, "row_transport", None) is not None
+    ):
+        return False
+    return all(reads_quantized(path.entry) for path in paths.values())
 
 
 EntryClass = [GlmLoopForConditionalGeneration]

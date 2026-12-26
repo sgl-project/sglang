@@ -7,12 +7,28 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import torch
 
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
+from sglang.kernels.ops.gemm.bf16_bmm_small_m import (
+    bf16_bmm_small_m,
+    bf16_bmm_small_m_mxfp8,
+    can_use_bf16_bmm_small_m,
+    can_use_bf16_bmm_small_m_mxfp8,
+)
+from sglang.kernels.ops.layernorm.norm import (
+    can_use_dual_rmsnorm,
+    can_use_dual_rmsnorm_mxfp8_g32,
+    can_use_rmsnorm_mxfp8_g32,
+    fused_dual_rmsnorm,
+    fused_dual_rmsnorm_mxfp8_g32,
+    rmsnorm_mxfp8_g32,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
@@ -38,7 +54,9 @@ from sglang.srt.layers.dcp.layout import (
     is_mla_dcp_lse_base_on_e,
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm
 from sglang.srt.layers.rotary_embedding.mrope import (
     MRotaryEmbedding,
@@ -239,7 +257,18 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
         )
-    output, _ = module.o_proj(attn_bmm_output)
+    push = getattr(module, "o_proj_push", None)
+    if push is not None and (
+        (
+            isinstance(attn_bmm_output, torch.Tensor)
+            and attn_bmm_output.dtype == torch.bfloat16
+        )
+        or isinstance(attn_bmm_output, Mxfp8SwizzledInput)
+    ):
+        module.o_proj_push = None
+        output = push(attn_bmm_output)
+    else:
+        output, _ = module.o_proj(attn_bmm_output)
     if module.loop_return_topk:
         return output, topk_indices
     if module.next_skip_topk is None:
@@ -263,6 +292,175 @@ class DeepseekMLAForwardMixin:
     # Deferred BMM+attention fusion for q_lora_rank=None layers; only these
     # prepare through prepare_q_latent_and_absorb_without_q_lora.
     fuse_bmm_without_q_lora = False
+
+    q_a_norm_mxfp8: bool = False
+    _skip_q_bf16_out: bool = False
+
+    def enable_q_a_norm_mxfp8(self) -> bool:
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            accepts_mxfp8_swizzled_input,
+        )
+
+        norm = getattr(self, "q_a_layernorm", None)
+        q_b = getattr(self, "q_b_proj", None)
+        if (
+            type(norm) is RMSNorm
+            and not norm.cast_x_before_out_mul
+            and norm.variance_size_override is None
+            and can_use_rmsnorm_mxfp8_g32(norm.weight.shape[0], norm.weight.dtype)
+            and accepts_mxfp8_swizzled_input(q_b)
+        ):
+            self.q_a_norm_mxfp8 = True
+        return self.q_a_norm_mxfp8
+
+    def _can_skip_q_bf16_out(self) -> bool:
+        return (
+            self._skip_q_bf16_out
+            and self.skip_topk
+            and not self.is_nextn
+            and self.dcp_size == 1
+            and getattr(self, "q_b_proj_qrep", None) is None
+            and getattr(self, "q_b_proj_qrep_weight", None) is None
+            and not getattr(self, "_use_min_latency_q_b_gemm", False)
+            and not torch.compiler.is_compiling()
+        )
+
+    def _q_a_norm(self, q: torch.Tensor) -> torch.Tensor:
+        if (
+            self.q_a_norm_mxfp8
+            and q.shape[0] > 0
+            and q.dtype == torch.bfloat16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                Mxfp8SwizzledInput,
+                attach_mxfp8_input,
+            )
+
+            norm = self.q_a_layernorm
+            if self._can_skip_q_bf16_out():
+                out = torch.empty((1, 1), dtype=q.dtype, device=q.device).expand(
+                    q.shape
+                )
+                fp8, sf = rmsnorm_mxfp8_g32(
+                    q, norm.weight, None, norm.variance_epsilon, skip_bf16_out=True
+                )
+            else:
+                out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+                fp8, sf = rmsnorm_mxfp8_g32(q, norm.weight, out, norm.variance_epsilon)
+            attach_mxfp8_input(out, Mxfp8SwizzledInput(fp8, sf))
+            return out
+        return self.q_a_layernorm(q)
+
+    def _qk_a_norm(
+        self, q: torch.Tensor, k_nope: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.q_a_norm_mxfp8
+            and q.shape[0] > 0
+            and q.dtype == torch.bfloat16
+            and k_nope.dtype == torch.bfloat16
+            and not is_batch_invariant_mode_enabled()
+            and type(self.kv_a_layernorm) is RMSNorm
+            and not self.kv_a_layernorm.cast_x_before_out_mul
+            and self.kv_a_layernorm.variance_size_override is None
+            and can_use_dual_rmsnorm_mxfp8_g32(q.shape[-1], k_nope.shape[-1], q.dtype)
+        ):
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                Mxfp8SwizzledInput,
+                attach_mxfp8_input,
+            )
+
+            k_out = torch.empty(k_nope.shape, dtype=k_nope.dtype, device=k_nope.device)
+            q_norm = self.q_a_layernorm
+            k_norm = self.kv_a_layernorm
+            if self._can_skip_q_bf16_out():
+                q_out = torch.empty((1, 1), dtype=q.dtype, device=q.device).expand(
+                    q.shape
+                )
+                q_fp8, q_sf = fused_dual_rmsnorm_mxfp8_g32(
+                    q,
+                    q_norm.weight,
+                    None,
+                    q_norm.variance_epsilon,
+                    k_nope,
+                    k_norm.weight,
+                    k_out,
+                    k_norm.variance_epsilon,
+                    skip_q_out=True,
+                )
+            else:
+                q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+                q_fp8, q_sf = fused_dual_rmsnorm_mxfp8_g32(
+                    q,
+                    q_norm.weight,
+                    q_out,
+                    q_norm.variance_epsilon,
+                    k_nope,
+                    k_norm.weight,
+                    k_out,
+                    k_norm.variance_epsilon,
+                )
+            attach_mxfp8_input(q_out, Mxfp8SwizzledInput(q_fp8, q_sf))
+            return q_out, k_out
+        if (
+            not self.q_a_norm_mxfp8
+            and 0 < q.shape[0] <= 256
+            and not is_batch_invariant_mode_enabled()
+            and type(self.q_a_layernorm) is RMSNorm
+            and self.q_a_layernorm.use_jit_rmsnorm
+            and not self.q_a_layernorm.cast_x_before_out_mul
+            and self.q_a_layernorm.variance_size_override is None
+            and type(self.kv_a_layernorm) is RMSNorm
+            and self.kv_a_layernorm.use_jit_rmsnorm
+            and not self.kv_a_layernorm.cast_x_before_out_mul
+            and self.kv_a_layernorm.variance_size_override is None
+            and can_use_dual_rmsnorm(
+                q,
+                k_nope,
+                self.q_a_layernorm.weight,
+                self.kv_a_layernorm.weight,
+            )
+        ):
+            q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            k_out = torch.empty(k_nope.shape, dtype=k_nope.dtype, device=k_nope.device)
+            fused_dual_rmsnorm(
+                q,
+                self.q_a_layernorm.weight,
+                q_out,
+                self.q_a_layernorm.variance_epsilon,
+                k_nope,
+                self.kv_a_layernorm.weight,
+                k_out,
+                self.kv_a_layernorm.variance_epsilon,
+            )
+            return q_out, k_out
+        if not self.q_a_norm_mxfp8 and _can_fuse_mla_qka_rmsnorm(self, q, k_nope):
+            from sglang.kernels.ops.attention.mla_fused_prep import (
+                fused_mla_qka_rmsnorm,
+            )
+
+            return fused_mla_qka_rmsnorm(
+                q,
+                k_nope,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                self.q_a_layernorm.variance_epsilon,
+                self.kv_a_layernorm.variance_epsilon,
+            )
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        if self.alt_stream is not None and get_is_capture_mode():
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            q = self._q_a_norm(q)
+            with torch.cuda.stream(self.alt_stream):
+                k_nope = self.kv_a_layernorm(k_nope)
+            current_stream.wait_stream(self.alt_stream)
+            return q, k_nope
+        return self._q_a_norm(q), self.kv_a_layernorm(k_nope)
 
     def _prepare_dcp_v_weights(self, group):
         weights = group.all_gather(self.w_vc.contiguous(), dim=0)
@@ -660,6 +858,9 @@ class DeepseekMLAForwardMixin:
         # True between the alt-stream fork and its consumption in the born
         # block; also suppresses the duplicate split/rope on that path.
         self._q8kv8_qprep_overlap_pending = False
+        # The fused 64-head decode prep applies this layer's MRoPE (forward_absorb_core
+        # hands it over).
+        self._loop_mrope_deferred = False
         self._kv_cache_saved_early = False
         attention_output_gate = (
             self.prepare_attention_output_gate(hidden_states)
@@ -697,7 +898,9 @@ class DeepseekMLAForwardMixin:
         q_pe = None
         k_pe = None
         q_nope_out_alt = None
+        cp_early_kv = False
         fusion_plan: Optional[MlaBmmFusionPlan] = None
+        fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
         if self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
@@ -709,30 +912,7 @@ class DeepseekMLAForwardMixin:
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
-            # overlap qk norm
-            if _can_fuse_mla_qka_rmsnorm(self, q, k_nope):
-                from sglang.kernels.ops.attention.mla_fused_prep import (
-                    fused_mla_qka_rmsnorm,
-                )
-
-                q, k_nope = fused_mla_qka_rmsnorm(
-                    q,
-                    k_nope,
-                    self.q_a_layernorm.weight.data,
-                    self.kv_a_layernorm.weight.data,
-                    self.q_a_layernorm.variance_epsilon,
-                    self.kv_a_layernorm.variance_epsilon,
-                )
-            elif self.alt_stream is not None and get_is_capture_mode():
-                current_stream = torch.cuda.current_stream()
-                self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
-                with torch.cuda.stream(self.alt_stream):
-                    k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
-            else:
-                q = self.q_a_layernorm(q)
-                k_nope = self.kv_a_layernorm(k_nope)
+            q, k_nope = self._qk_a_norm(q, k_nope)
 
             # q_lora needed by indexer
             if self.use_dsa:
@@ -795,6 +975,34 @@ class DeepseekMLAForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
+
+                # Eager interleave-CP extend on skip_topk layers: rotate
+                # k_pe alone, pre-pack local KV to FP8 when raw-FP8 backend, and
+                # launch async PCP KV all-gather on dsa_cp_kv immediately so it
+                # overlaps with MLA Q-prep (q_b_proj + W_UK + q_pe RoPE) with zero
+                # concurrent NCCL collectives on cp_group (safe under --enable-symm-mem).
+                k_pe_early = None
+                if (
+                    cp_overlap is not None
+                    and not self.should_run_indexer(prev_topk_indices)
+                    and cp_overlap.can_early_kv_gather(
+                        defer_materialization=fuse_rope_for_trtllm_mla
+                    )
+                    and isinstance(self.rotary_emb, MRotaryEmbedding)
+                    and positions.ndim == 2
+                    and self.rotary_emb.mrope_section
+                    and not self.needs_unfused_mla_qkv
+                    and getattr(self.prepare_mla_qkv, "__func__", None)
+                    is DeepseekMLAForwardMixin.prepare_mla_qkv
+                    and k_nope.shape[0] > 0
+                ):
+                    k_pe_local = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
+                    k_pe_early = self.rotary_emb.forward_single_triton(
+                        positions, k_pe_local
+                    )
+                    cp_overlap.start_kv_gather(k_nope, k_pe_early)
+                    cp_early_kv = True
+
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)
                     q = self.q_b_proj_replicated_forward(q)
@@ -870,6 +1078,9 @@ class DeepseekMLAForwardMixin:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
                         )
+                if cp_early_kv:
+                    # k_pe was already rotated before launching early CP KV gather.
+                    k_pe = k_pe_early
         elif self.fuse_bmm_without_q_lora:
             (
                 q,
@@ -901,7 +1112,9 @@ class DeepseekMLAForwardMixin:
             )
 
         if q_nope is None:
-            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            q_nope, q_pe, k_pe_split = self._split_q_nope_pe(q, latent_cache)
+            if not cp_early_kv:
+                k_pe = k_pe_split
 
         _kvb_q = None
         born_q_backend = None
@@ -926,6 +1139,7 @@ class DeepseekMLAForwardMixin:
             ),
             llama_4_scaling=llama_4_scaling,
         )
+        _fused_split_prep = False
         if q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
@@ -955,11 +1169,21 @@ class DeepseekMLAForwardMixin:
             q_nope_out = None
         elif padded_query is not None:
             out_view = padded_query[:, : self.num_local_heads, : self.kv_lora_rank]
-            torch.bmm(
-                q_nope.transpose(0, 1),
-                self.w_kc,
-                out=out_view.transpose(0, 1),
-            )
+            if (
+                get_is_capture_mode()
+                and not is_batch_invariant_mode_enabled()
+                and can_use_bf16_bmm_small_m(q_nope, self.w_kc)
+                and (out_view.stride(0) * 2) % 16 == 0
+                and (out_view.stride(1) * 2) % 16 == 0
+                and out_view.data_ptr() % 16 == 0
+            ):
+                bf16_bmm_small_m(q_nope, self.w_kc, out=out_view)
+            else:
+                torch.bmm(
+                    q_nope.transpose(0, 1),
+                    self.w_kc,
+                    out=out_view.transpose(0, 1),
+                )
             q_nope_out = padded_query
         else:
             kv_b_lora = kv_b_lora_correction(self)
@@ -1020,7 +1244,72 @@ class DeepseekMLAForwardMixin:
                         self.w_scale,
                         torch.bfloat16,
                     )
+            elif (
+                get_is_capture_mode()
+                and not is_batch_invariant_mode_enabled()
+                and can_use_bf16_bmm_small_m(q_nope, self.w_kc)
+            ):
+                _fused_split_prep = False
+                if (
+                    padded_query is None
+                    and self.rotary_emb is not None
+                    and not self._fuse_rope_for_trtllm_mla(forward_batch)
+                    and not self._q8kv8_qprep_overlap_pending
+                    and not self.needs_unfused_mla_qkv
+                    and not self._kv_cache_saved_early
+                    and k_nope is not None
+                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and kv_b_lora is None
+                    and not (
+                        self.current_attention_backend
+                        in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+                        and cp_overlap is None
+                        and born_q_backend is None
+                        and fusion_plan is None
+                        and llama_4_scaling is None
+                        and q_pe.dtype == k_nope.dtype == k_pe.dtype == torch.bfloat16
+                        and dsa_loop.fused_h64_prep_applies(
+                            get_attn_backend(),
+                            layer=self.attn_mqa,
+                            forward_batch=forward_batch,
+                            rows=q_pe.shape[0],
+                            positions=positions,
+                            rotary_emb=self.rotary_emb,
+                        )
+                    )
+                    and dsa_loop.split_prep_applies(
+                        get_attn_backend(),
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        q_pe=q_pe,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        rotary_emb=self.rotary_emb,
+                        positions=positions,
+                    )
+                ):
+                    fused_res = dsa_loop.run_split_prep_with_wuk_bmm(
+                        get_attn_backend(),
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        q_nope=q_nope,
+                        w_kc=self.w_kc,
+                        q_pe=q_pe,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        rotary_emb=self.rotary_emb,
+                        positions=positions,
+                    )
+                    if fused_res is not None:
+                        q_nope_out_fused, q_pe_rotated = fused_res
+                        q_nope_out = q_nope_out_fused.transpose(0, 1)
+                        q_pe = q_pe_rotated
+                        self._kv_cache_saved_early = True
+                        _fused_split_prep = True
+                if not _fused_split_prep:
+                    q_nope_out = bf16_bmm_small_m(q_nope, self.w_kc).transpose(0, 1)
             else:
+                _fused_split_prep = False
                 q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
 
             q_nope_out = q_nope_out.transpose(0, 1)
@@ -1039,8 +1328,35 @@ class DeepseekMLAForwardMixin:
                     self, q_nope, q_nope_out
                 )
 
-        fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
-        if padded_query is not None:
+        if (
+            self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+            and not self.needs_unfused_mla_qkv
+            and not self._kv_cache_saved_early
+            and not self._q8kv8_qprep_overlap_pending
+            and cp_overlap is None
+            and born_q_backend is None
+            and fusion_plan is None
+            and llama_4_scaling is None
+            and k_nope is not None
+            and q_nope_out is not None
+            and q_nope_out.dtype
+            == q_pe.dtype
+            == k_nope.dtype
+            == k_pe.dtype
+            == torch.bfloat16
+            and dsa_loop.fused_h64_prep_applies(
+                get_attn_backend(),
+                layer=self.attn_mqa,
+                forward_batch=forward_batch,
+                rows=q_pe.shape[0],
+                positions=positions,
+                rotary_emb=self.rotary_emb,
+            )
+        ):
+            self._loop_mrope_deferred = True
+            if padded_query is not None:
+                q_nope_out = padded_query[..., : self.kv_lora_rank]
+        elif padded_query is not None:
             k_pe = self.rotary_emb.forward_into(
                 positions,
                 q_pe,
@@ -1056,40 +1372,77 @@ class DeepseekMLAForwardMixin:
         elif (
             self.rotary_emb is not None
             and not fuse_rope_for_trtllm_mla
-            # Already applied at the q-prep/indexer overlap fork.
+            # Already applied at the q-prep/indexer overlap fork or fused W_UK+prep.
             and not self._q8kv8_qprep_overlap_pending
+            and not _fused_split_prep
         ):
-            fused_qkv_done = False
-            if (
-                _is_cuda
-                and not _is_hip
-                and born_q_backend is None
-                and fusion_plan is None
-                and llama_4_scaling is None
-                and cp_overlap is None
-                and not self.needs_unfused_mla_qkv
-                and self.dcp_size == 1
-                and self.current_attention_backend == "dsa"
-                and getattr(self.prepare_mla_qkv, "__func__", None)
-                is DeepseekMLAForwardMixin.prepare_mla_qkv
-            ):
-                backend = get_attn_backend().resolve(forward_batch.forward_mode)
-                try_fn = getattr(backend, "try_fused_mla_rope_kv_qpad", None)
-                if try_fn is not None:
-                    fused_qkv_done = try_fn(
-                        self,
-                        positions,
-                        q_nope_out,
-                        q_pe,
-                        k_nope,
-                        k_pe,
-                        forward_batch,
-                        topk_indices,
+            if cp_early_kv:
+                # k_pe was already rotated before launching early CP KV gather.
+                q_pe = self.rotary_emb.forward_single_triton(positions, q_pe)
+            else:
+                q_pe_rotated = None
+                if (
+                    not self.needs_unfused_mla_qkv
+                    and not self._kv_cache_saved_early
+                    and k_nope is not None
+                    and dsa_loop.split_prep_applies(
+                        get_attn_backend(),
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        q_pe=q_pe,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        rotary_emb=self.rotary_emb,
+                        positions=positions,
                     )
-            if not fused_qkv_done:
-                q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
-                    positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
-                )
+                ):
+                    q_pe_rotated = dsa_loop.run_split_prep(
+                        get_attn_backend(),
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        q_pe=q_pe,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        rotary_emb=self.rotary_emb,
+                        positions=positions,
+                    )
+                if q_pe_rotated is None:
+                    fused_qkv_done = False
+                    if (
+                        _is_cuda
+                        and not _is_hip
+                        and born_q_backend is None
+                        and fusion_plan is None
+                        and llama_4_scaling is None
+                        and cp_overlap is None
+                        and not self.needs_unfused_mla_qkv
+                        and not self._kv_cache_saved_early
+                        and self.dcp_size == 1
+                        and self.current_attention_backend == "dsa"
+                        and getattr(self.prepare_mla_qkv, "__func__", None)
+                        is DeepseekMLAForwardMixin.prepare_mla_qkv
+                    ):
+                        backend = get_attn_backend().resolve(forward_batch.forward_mode)
+                        try_fn = getattr(backend, "try_fused_mla_rope_kv_qpad", None)
+                        if try_fn is not None:
+                            fused_qkv_done = try_fn(
+                                self,
+                                positions,
+                                q_nope_out,
+                                q_pe,
+                                k_nope,
+                                k_pe,
+                                forward_batch,
+                                topk_indices,
+                            )
+                    if not fused_qkv_done:
+                        q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
+                            positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
+                        )
+                else:
+                    # The KV rows are stored (rotated, e4m3); the backend skips its store.
+                    q_pe = q_pe_rotated
+                    self._kv_cache_saved_early = True
 
         if born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
@@ -1206,6 +1559,8 @@ class DeepseekMLAForwardMixin:
             extra_args = {}
             if getattr(self, "learnable_sink_param", None) is not None:
                 extra_args["attn_sink"] = self.learnable_sink_param
+            if getattr(self, "_loop_mrope_deferred", False):
+                extra_args["loop_mrope"] = (self.rotary_emb, positions)
             if q_pe is not None and self._fuse_rope_for_trtllm_mla(forward_batch):
                 extra_args.update(
                     cos_sin_cache=self.rotary_emb.cos_sin_cache,
@@ -1398,6 +1753,35 @@ class DeepseekMLAForwardMixin:
 
             _kvb_v = mla_correction.prepare_v_correction(self, attn_output)
 
+        use_o_proj_mxfp8 = (
+            attention_output_gate is None
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and kv_b_lora is None
+            and not getattr(self, "_kimi_split_gguf_kv_b", False)
+            and not self.use_deep_gemm_bmm
+            and not _is_musa
+            and self.w_vc.dtype == torch.bfloat16
+        )
+        if use_o_proj_mxfp8:
+            from sglang.srt.layers.quantization.mxfp8_input import (
+                Mxfp8SwizzledInput,
+                accepts_mxfp8_swizzled_input,
+            )
+            from sglang.srt.model_executor.runner import get_is_capture_mode
+
+            if (
+                get_is_capture_mode()
+                and not is_batch_invariant_mode_enabled()
+                and accepts_mxfp8_swizzled_input(self.o_proj)
+                and can_use_bf16_bmm_small_m_mxfp8(attn_output, self.w_vc)
+            ):
+                attn_bmm_output = Mxfp8SwizzledInput(
+                    *bf16_bmm_small_m_mxfp8(attn_output, self.w_vc)
+                )
+                return _finish_absorb_output(
+                    self, attn_bmm_output, attention_output_gate, topk_indices
+                )
+
         attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
@@ -1496,18 +1880,26 @@ class DeepseekMLAForwardMixin:
             )
             attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
         else:
+            from sglang.srt.model_executor.runner import get_is_capture_mode
+
             attn_bmm_output = torch.empty(
                 (attn_output.shape[0], self.num_local_heads * self.v_head_dim),
                 dtype=attn_output.dtype,
                 device=attn_output.device,
             )
-            torch.bmm(
-                attn_output.transpose(0, 1),
-                self.w_vc,
-                out=attn_bmm_output.view(
-                    -1, self.num_local_heads, self.v_head_dim
-                ).transpose(0, 1),
-            )
+            out_view = attn_bmm_output.view(-1, self.num_local_heads, self.v_head_dim)
+            if (
+                get_is_capture_mode()
+                and not is_batch_invariant_mode_enabled()
+                and can_use_bf16_bmm_small_m(attn_output, self.w_vc)
+            ):
+                bf16_bmm_small_m(attn_output, self.w_vc, out=out_view)
+            else:
+                torch.bmm(
+                    attn_output.transpose(0, 1),
+                    self.w_vc,
+                    out=out_view.transpose(0, 1),
+                )
         return attn_bmm_output
 
     def _fuse_rope_for_trtllm_mla(

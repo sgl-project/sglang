@@ -22,21 +22,34 @@ if TYPE_CHECKING:
 
 _COMMS = CommRegistry("ar_fusion")
 
-# 2-shot from this many rows; measured on GB300 at hidden 6144.
-_TWO_SHOT_MIN_TOKENS = {4: 44, 8: 17}
+# 2-shot from this many rows; measured on B300/GB300 at hidden 6144.
+_TWO_SHOT_MIN_TOKENS = {4: 44, 8: 25}
 _TWO_SHOT_MIN_TOKENS_DEFAULT = 44
+_two_shot_min_tokens_registered: dict[int, int] = {}
 
 _MAX_CLUSTER_SIZE = 8  # portable cluster size limit
 
 
-def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
+def register_comm(
+    provider: Callable[[], Communicator],
+    *,
+    world_size: int,
+    two_shot_min_tokens: Optional[int] = None,
+) -> None:
     """Register the provider of the communicator the ops launch over; it runs on
-    the first launch (see ``CommRegistry``)."""
+    the first launch (see ``CommRegistry``). ``two_shot_min_tokens`` replaces the
+    measured 2-shot threshold at this world size."""
     _COMMS.register(provider, world_size=world_size)
+    if two_shot_min_tokens is not None:
+        _two_shot_min_tokens_registered[world_size] = two_shot_min_tokens
 
 
 def is_registered(world_size: int) -> bool:
     return world_size in _COMMS
+
+
+def get_registered_comm(world_size: int) -> Optional[Communicator]:
+    return _COMMS.get_optional(world_size)
 
 
 def fits_push_slot(max_push_size: int, num_tokens: int, hidden_size: int) -> bool:
@@ -67,9 +80,16 @@ def get_cluster_size(hidden_size: int) -> int:
 
 
 def _two_shot(world_size: int, num_tokens: int) -> bool:
+    if world_size in _two_shot_min_tokens_registered:
+        return num_tokens >= _two_shot_min_tokens_registered[world_size]
     return num_tokens >= _TWO_SHOT_MIN_TOKENS.get(
         world_size, _TWO_SHOT_MIN_TOKENS_DEFAULT
     )
+
+
+def uses_two_shot(world_size: int, num_tokens: int) -> bool:
+    """Whether :func:`all_reduce_residual_norm` uses the 2-shot push algorithm at this row count."""
+    return _two_shot(world_size, num_tokens)
 
 
 # Residual + RMSNorm epilogue (MiniMax M3). The fakes mirror their op's signature,
@@ -89,8 +109,24 @@ def _moe_residual_norm_fake(
     residual,
     norm_weight,
     eps,
+    prefetch_metadata=False,
 ):
     return torch.empty_like(residual), torch.empty_like(residual)
+
+
+def _moe_store_fake(
+    world_size,
+    gemm2_out,
+    expanded_idx_to_permuted_idx,
+    expert_weights,
+    shared_output,
+    prefetch_metadata=False,
+):
+    return torch.empty(
+        (expert_weights.shape[0], gemm2_out.shape[1]),
+        dtype=gemm2_out.dtype,
+        device=gemm2_out.device,
+    )
 
 
 @register_custom_op(
@@ -130,6 +166,7 @@ def moe_finalize_all_reduce_residual_norm(
     residual: torch.Tensor,
     norm_weight: torch.Tensor,
     eps: float,
+    prefetch_metadata: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`all_reduce_residual_norm` of the deferred MoE finalize, plus
     ``shared_output`` when given."""
@@ -146,6 +183,173 @@ def moe_finalize_all_reduce_residual_norm(
         cluster_size=get_cluster_size(hidden_size),
         two_shot=_two_shot(world_size, num_tokens),
         residual_out=torch.empty_like(residual),
+        prefetch_metadata=prefetch_metadata,
+    )
+
+
+@register_custom_op(
+    op_name="push_moe_finalize_all_reduce",
+    fake_impl=_moe_store_fake,
+)
+def moe_finalize_all_reduce(
+    world_size: int,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    prefetch_metadata: bool = False,
+) -> torch.Tensor:
+    """1-shot deferred MoE finalize + all-reduce without residual or norm."""
+    return fused_all_reduce.push.moe_finalize_all_reduce(
+        _COMMS.get(world_size),
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        shared_output,
+        cluster_size=get_cluster_size(gemm2_out.shape[1]),
+        prefetch_metadata=prefetch_metadata,
+    )
+
+
+def _flat(result):
+    out, residual_out, (quantized, scales) = result
+    return out, residual_out, quantized, scales
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_prepushed", fake_impl=_residual_norm_fake
+)
+def all_reduce_residual_norm_prepushed(
+    world_size: int,
+    pushed: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """1-shot or 2-shot :func:`all_reduce_residual_norm` of a producer-pushed partial;
+    ``pushed`` is its output, used for the shape only."""
+    return fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+        _COMMS.get(world_size),
+        pushed,
+        residual,
+        norm_weight,
+        eps,
+        cluster_size=get_cluster_size(pushed.shape[1]),
+        two_shot=_two_shot(world_size, pushed.shape[0]),
+        residual_out=torch.empty_like(residual),
+    )
+
+
+def _mxfp8_outputs(residual):
+    return (
+        torch.empty_like(residual),
+        torch.empty_like(residual),
+        *fused_all_reduce.push.mxfp8_g32_outputs(*residual.shape, residual.device),
+    )
+
+
+def _residual_norm_mxfp8_fake(world_size, partial, residual, norm_weight, eps):
+    return _mxfp8_outputs(residual)
+
+
+def _moe_residual_norm_mxfp8_fake(
+    world_size,
+    gemm2_out,
+    expanded_idx_to_permuted_idx,
+    expert_weights,
+    shared_output,
+    residual,
+    norm_weight,
+    eps,
+    prefetch_metadata=False,
+):
+    return _mxfp8_outputs(residual)
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_mxfp8", fake_impl=_residual_norm_mxfp8_fake
+)
+def all_reduce_residual_norm_mxfp8(
+    world_size: int,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = partial.shape
+    return _flat(
+        fused_all_reduce.push.all_reduce_residual_norm(
+            _COMMS.get(world_size),
+            partial,
+            residual,
+            norm_weight,
+            eps,
+            cluster_size=get_cluster_size(hidden_size),
+            two_shot=_two_shot(world_size, num_tokens),
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+        )
+    )
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_prepushed_mxfp8",
+    fake_impl=_residual_norm_mxfp8_fake,
+)
+def all_reduce_residual_norm_prepushed_mxfp8(
+    world_size: int,
+    pushed: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _flat(
+        fused_all_reduce.push.all_reduce_residual_norm_prepushed(
+            _COMMS.get(world_size),
+            pushed,
+            residual,
+            norm_weight,
+            eps,
+            cluster_size=get_cluster_size(pushed.shape[1]),
+            two_shot=_two_shot(world_size, pushed.shape[0]),
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+        )
+    )
+
+
+@register_custom_op(
+    op_name="push_moe_finalize_all_reduce_residual_norm_mxfp8",
+    fake_impl=_moe_residual_norm_mxfp8_fake,
+)
+def moe_finalize_all_reduce_residual_norm_mxfp8(
+    world_size: int,
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    expert_weights: torch.Tensor,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    prefetch_metadata: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_tokens, hidden_size = residual.shape
+    return _flat(
+        fused_all_reduce.push.moe_finalize_all_reduce_residual_norm(
+            _COMMS.get(world_size),
+            gemm2_out,
+            expanded_idx_to_permuted_idx,
+            expert_weights,
+            shared_output,
+            residual,
+            norm_weight,
+            eps,
+            cluster_size=get_cluster_size(hidden_size),
+            two_shot=_two_shot(world_size, num_tokens),
+            residual_out=torch.empty_like(residual),
+            mxfp8_quant=True,
+            **({"prefetch_metadata": True} if prefetch_metadata else {}),
+        )
     )
 
 

@@ -11,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.layers.attention.graph_utils import real_rows_scope
 from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
 from sglang.srt.layers.cp.interleave import run_indexer_with_kv_gather
 from sglang.srt.layers.cp.utils import cp_interleave_input_ids
@@ -36,11 +37,30 @@ def _indexer_with_kv(
         <= min(x.shape[0], q_lora.shape[0], positions.shape[0], kv_local.shape[0])
     ):
         raise ValueError("Invalid CP indexer input token counts")
-    topk, kv = run_indexer_with_kv_gather(
-        indexer, x[:n], q_lora[:n], positions[:n], forward_batch, layer_id, kv_local[:n]
-    )
     kv_rows = sum(forward_batch.extend_seq_lens_cpu)
-    if kv.shape[0] != kv_rows or kv_rows > kv_output.shape[0]:
+    if not 0 <= kv_rows <= kv_output.shape[0]:
+        raise ValueError("CP KV gather returned an unexpected token count")
+    out_cache_loc = forward_batch.out_cache_loc
+    if out_cache_loc is None or out_cache_loc.shape[0] < kv_rows:
+        cp_rank = get_parallel().attn_cp_rank
+        actual_rows = None if out_cache_loc is None else out_cache_loc.shape[0]
+        raise ValueError(
+            f"CP indexer out_cache_loc has {actual_rows} rows, "
+            f"expected at least {kv_rows} (cp_rank={cp_rank})"
+        )
+    # Narrow bucket-padded out_cache_loc/positions to live tokens so index-K
+    # writes match gathered K length and never touch zero-padded slot 0.
+    with real_rows_scope(forward_batch, kv_rows):
+        topk, kv = run_indexer_with_kv_gather(
+            indexer,
+            x[:n],
+            q_lora[:n],
+            positions[:n],
+            forward_batch,
+            layer_id,
+            kv_local[:n],
+        )
+    if kv.shape[0] != kv_rows:
         raise ValueError("CP KV gather returned an unexpected token count")
     if (
         topk is None
@@ -81,11 +101,12 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
         return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
 
-    # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids) and the dense-DSA GLM MoE
-    # family (GLM-5.2 / GLM-5.3 and their fine-tunes) share the interleave BCG
-    # path.
+    # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids), GLM LoopLM and the dense-DSA
+    # GLM MoE family (GLM-5.2 / GLM-5.3 and their fine-tunes) share the
+    # interleave BCG path.
     _SUPPORTED_ARCHITECTURES = (
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "KimiK31ForConditionalGeneration",
     )

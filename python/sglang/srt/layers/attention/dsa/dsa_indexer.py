@@ -11,6 +11,7 @@ import torch
 from einops import rearrange
 from torch import nn
 
+from sglang.kernels.arch.cuda_guard import is_cuda_sm_at_least
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
     flashindexer_select_heads_fused,
@@ -24,6 +25,7 @@ from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
 )
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
+    fp8_indexer_exact_topk,
     fp8_indexer_topk,
     halops_fp8_indexer_topk,
     is_fp8_indexer_supported,
@@ -214,8 +216,7 @@ def _wk_weights_tiny_gemm_max_m(n: int, k: int) -> int:
     if (
         not _is_cuda
         or (n, k) not in _WK_WEIGHTS_TINY_GEMM_SHAPES
-        or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability()[0] < 9
+        or not is_cuda_sm_at_least(9)
     ):
         return -1
     return _WK_WEIGHTS_TINY_GEMM_MAX_M if can_use_tiny_gemm(n, k) else -1
@@ -631,6 +632,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if enable_flashindexer:
             self._init_flashindexer_gate()
         self.sampled_prefill_topk = self._choose_sampled_prefill_topk(config)
+        self.use_exact_fused_indexer_topk = self._choose_exact_fused_indexer_topk()
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "
@@ -809,6 +811,42 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ):
             return SampledPrefillTopk.HALOPS
         return None
+
+    def _choose_exact_fused_indexer_topk(self) -> bool:
+        """Exact fused FP8 indexer top-k only supports 32 or 64 active query heads."""
+        num_heads = (
+            self.n_heads if self.linear_gate is None else FLASHINDEXER_TOPK_HEADS
+        )
+        return (
+            envs.SGLANG_OPT_USE_EXACT_FUSED_INDEXER_TOPK.get()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and self._INDEX_K_DTYPE == "fp8"
+            and not self.fp4_index_k
+            and is_fp8_indexer_supported()
+            and num_heads in (32, 64)
+            and self.index_topk in (512, 1024, 2048)
+            and self.num_init_tokens == 0
+            and self.num_local_tokens == 0
+        )
+
+    def _should_use_exact_fused_indexer_topk(
+        self,
+        *,
+        num_heads: int,
+        max_seq_len: int,
+        mx_logits: bool,
+        metadata: BaseIndexerMetadata,
+    ) -> bool:
+        return (
+            self.use_exact_fused_indexer_topk
+            and not self.fp4_index_k
+            and num_heads in (32, 64)
+            and not use_bf16_indexer_logits()
+            and max_seq_len >= (393216 if mx_logits else 196608)
+            and isinstance(metadata, DSAIndexerMetadata)
+            and not metadata.force_unfused_topk
+            and not _is_real_capture_mode()
+        )
 
     def _init_flashindexer_gate(self) -> None:
         """The checkpoint supplies linear_gate.weight and flashindexer_bias."""
@@ -2709,6 +2747,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     row_lo=row_lo,
                 )
                 return topk_result
+        if getattr(
+            self, "use_exact_fused_indexer_topk", False
+        ) and self._should_use_exact_fused_indexer_topk(
+            num_heads=q_fp8.shape[1],
+            max_seq_len=max_seq_len,
+            mx_logits=mx_logits,
+            metadata=metadata,
+        ):
+            self._prefill_exact_fused_topk(
+                q_fp8[:q_offset],
+                weights[:q_offset],
+                k_fp8,
+                k_scale,
+                ks,
+                ke,
+                metadata,
+                topk_result[:q_offset],
+            )
+            return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
@@ -3195,6 +3252,57 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             out_offsets=out_offsets,
             out=out,
         )
+
+    _EXACT_FUSED_MAX_Q_CHUNK = 8192
+
+    def _prefill_exact_fused_topk(
+        self,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        k_fp8: torch.Tensor,
+        k_scale: torch.Tensor,
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        metadata: DSAIndexerMetadata,
+        out: torch.Tensor,
+    ) -> None:
+        num_rows = out.shape[0]
+        if num_rows == 0:
+            return
+        offsets = metadata.attn_metadata.topk_indices_offset
+        if num_rows <= self._EXACT_FUSED_MAX_Q_CHUNK:
+            fp8_indexer_exact_topk(
+                q_fp8,
+                weights,
+                k_fp8,
+                k_scale,
+                ks,
+                ke,
+                self.index_topk,
+                out_offsets=None if offsets is None else offsets[:num_rows],
+                out=out,
+            )
+        else:
+            for start in range(0, num_rows, self._EXACT_FUSED_MAX_Q_CHUNK):
+                end = min(start + self._EXACT_FUSED_MAX_Q_CHUNK, num_rows)
+                fp8_indexer_exact_topk(
+                    q_fp8[start:end],
+                    weights[start:end],
+                    k_fp8,
+                    k_scale,
+                    ks[start:end],
+                    ke[start:end],
+                    self.index_topk,
+                    out_offsets=None if offsets is None else offsets[start:end],
+                    out=out[start:end],
+                )
+        if metadata.topk_transform_method == TopkTransformMethod.PAGED:
+            topk_page_table_transform_(
+                out,
+                metadata.get_page_table_64(),
+                metadata.get_token_to_batch_idx()[:num_rows],
+                metadata.attn_metadata.page_size,
+            )
 
     @staticmethod
     def _dcp_gather_index_k(

@@ -223,10 +223,16 @@ class DeepseekModelNextN(nn.Module):
                     zero_allocator,
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
+            if forward_batch.forward_mode.is_idle():
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
+                )
+            else:
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    finalize_norm=getattr(self, "finalize_norm", None),
                 )
 
             index_topk_share.update(topk_indices)

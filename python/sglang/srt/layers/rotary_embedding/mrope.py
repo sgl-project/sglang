@@ -398,6 +398,21 @@ class MRotaryEmbedding(RotaryEmbedding):
         query_out.copy_(query)
         return key
 
+    def forward_single_triton(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotate a single ``[tokens, heads, head_size]`` tensor (q_pe or k_pe alone)."""
+        assert self.mrope_section
+        if x.shape[0] == 0:
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        empty = torch.empty(
+            (x.shape[0], 0, self.head_size), dtype=x.dtype, device=x.device
+        )
+        x_copy = x.clone() if x.is_contiguous() else x.contiguous()
+        return self(positions, x_copy, empty)[0]
+
     def forward_npu(
         self,
         positions: torch.Tensor,

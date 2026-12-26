@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Callable, List
+from typing import TYPE_CHECKING, Any, Callable, List, Tuple
 
 import torch.cuda
 import torch.distributed as dist
@@ -55,6 +55,13 @@ class EPLBManager:
             get_exec().moe.eplb_rebalance_layers_per_chunk
         )
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
+        expert_location_config = ModelConfigForExpertLocation.from_model_config(
+            model_config
+        )
+        # Later-cycle layer -> the layer whose expert weight storage it shares.
+        self._owner_of_shared_layer = (
+            dict(expert_location_config.shared_layers) if expert_location_config else {}
+        )
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
 
@@ -310,6 +317,7 @@ class EPLBManager:
             init_lplb_solvers_callable=lambda: init_lplb_solvers(
                 model_config=self._model_config
             ),
+            sharing_layer_ids=self._sharing_layer_ids(layer_ids),
         )
 
     @staticmethod
@@ -425,11 +433,25 @@ class EPLBManager:
         return True
 
     def _compute_update_layer_ids_chunks(self) -> List[List[int]]:
+        # A layer sharing another's expert weights is updated with its owner:
+        # moving its weights again would permute the owner's storage twice.
         all_layer_ids = sorted(
-            list(self._get_model().routed_experts_weights_of_layer.keys())
+            layer_id
+            for layer_id in self._get_model().routed_experts_weights_of_layer
+            if layer_id not in self._owner_of_shared_layer
         )
         chunk_size = self._rebalance_layers_per_chunk or 1000000
         return list(_chunk_list(all_layer_ids, chunk_size=chunk_size))
+
+    def _sharing_layer_ids(self, owner_layer_ids: List[int]) -> Tuple[int, ...]:
+        owners = set(owner_layer_ids)
+        return tuple(
+            sorted(
+                layer_id
+                for layer_id, owner in self._owner_of_shared_layer.items()
+                if owner in owners
+            )
+        )
 
     def _should_log_expert_location_metadata(self) -> bool:
         return (
@@ -530,6 +552,7 @@ def update_expert_location_with_recovery(
     update_weights_from_disk_callable,
     ep_dispatch_algorithm: str,
     init_lplb_solvers_callable,
+    sharing_layer_ids: Tuple[int, ...] = (),
 ):
     p2p_missing_logical_experts = expert_location_updater.update(
         model.routed_experts_weights_of_layer,
@@ -538,6 +561,7 @@ def update_expert_location_with_recovery(
         nnodes=get_parallel().nnodes,
         rank=tp_rank,
         use_flat_topology=use_flat_topology,
+        sharing_layer_ids=sharing_layer_ids,
     )
 
     reload_missing_expert_weights(

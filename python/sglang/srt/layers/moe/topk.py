@@ -58,6 +58,7 @@ from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     is_moe_input_scattered_across_dp_ranks,
+    route_quant_handoff,
 )
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
@@ -322,6 +323,8 @@ class TopKConfig:
     scoring_func: str = "softmax"
     # sqrtsoftplus through log1p with NaNs ranked first (DeepSeek-V4.1 routing).
     sqrtsoftplus_log1p: bool = False
+    # Single-group sigmoid routing with sgl-kernel's AOT moe_fused_gate numerics.
+    aot_gate_numerics: bool = False
     # Let the fused router also emit FlashInfer routed-MoE packed ids.
     fused_gate_packed_ids: bool = False
     # Draft-side MoE blocks set this False so they never write the target's
@@ -695,6 +698,7 @@ def _can_bypass_trtllm_routing(config: TopKConfig) -> bool:
         method is None
         or method == RoutingMethodType.Unspecified
         or config.sqrtsoftplus_log1p
+        or config.aot_gate_numerics
         or config.num_shared_topk_slots != 0
     ):
         return False
@@ -788,6 +792,7 @@ class TopK(BaseFusedOp):
         allow_routed_experts_capture: bool = True,
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
+        aot_gate_numerics: bool = False,
         shared_experts: Optional[SharedExpertsConfig] = None,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
@@ -830,6 +835,7 @@ class TopK(BaseFusedOp):
             scoring_func=scoring_func,
             sqrtsoftplus_log1p=sqrtsoftplus_log1p,
             fused_gate_packed_ids=fused_gate_packed_ids,
+            aot_gate_numerics=aot_gate_numerics,
             allow_routed_experts_capture=allow_routed_experts_capture
             and not self.is_draft,
         )
@@ -2505,8 +2511,6 @@ def biased_grouped_topk_gpu(
             # activations (route_quant_handoff), the radix route, the trtllm id
             # pack and the mxfp8 quant run as one launch. Bit-identical
             # (weights, ids); a miss falls through to the unfused router.
-            from sglang.srt.layers.moe import route_quant_handoff
-
             fused = None
             if dp_pad_rows is None:
                 fused = route_quant_handoff.try_route_quant_fused(
@@ -2640,6 +2644,55 @@ def biased_grouped_topk_gpu(
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             )
+
+
+def biased_topk_aot_gate_numerics(
+    *,
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    num_expert_group: int,
+    num_fused_shared_experts: int,
+    routed_scaling_factor: Optional[float],
+    apply_routed_scaling_factor_on_output: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Single-group biased sigmoid routing, bit-exact with sgl-kernel's AOT
+    ``moe_fused_gate`` (the gate a reference deployment routes through)."""
+    if not _is_cuda or num_expert_group != 1 or correction_bias.ndim != 1:
+        raise ValueError(
+            "aot_gate_numerics covers CUDA single-group routing with one shared "
+            f"bias vector; got num_expert_group={num_expert_group}, "
+            f"bias ndim={correction_bias.ndim}"
+        )
+    from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate as jit_gate
+
+    bias = correction_bias.to(torch.float32)
+    if routed_scaling_factor is None:
+        routed_scaling_factor = 1.0
+    apply_scale = bool(apply_routed_scaling_factor_on_output)
+    fused = route_quant_handoff.try_sigmoid_topk_nvfp4_quant(
+        gating_output,
+        bias,
+        topk,
+        num_fused_shared_experts=num_fused_shared_experts,
+        renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+        apply_routed_scaling_factor_on_output=apply_scale,
+    )
+    if fused is not None:
+        return fused
+    return jit_gate(
+        gating_output,
+        bias,
+        topk,
+        scoring_func="sigmoid",
+        num_fused_shared_experts=num_fused_shared_experts,
+        renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+        apply_routed_scaling_factor_on_output=apply_scale,
+        aot_gate_numerics=True,
+    )
 
 
 def biased_grouped_topk_cpu(
@@ -3331,9 +3384,18 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 scoring_func=scoring_func,
             )
+        elif topk_config.aot_gate_numerics:
+            topk_weights, topk_ids = biased_topk_aot_gate_numerics(
+                gating_output=router_logits,
+                correction_bias=correction_bias,
+                topk=top_k_for_gate,
+                renormalize=renormalize,
+                num_expert_group=num_expert_group,
+                num_fused_shared_experts=num_shared_topk_slots_for_gate,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            )
         else:
-            from sglang.srt.layers.moe import route_quant_handoff
-
             route_quant_handoff.bind_select_experts(
                 num_token_non_padded,
                 fused_routing_ok=(

@@ -324,8 +324,16 @@ class ExitPolicy:
             not steps.output.may_defer_to_next
             and not (self.plan.terminal and defer_moe_finalize)
         ):
+            # A complete output on this rank's rows may still hand the next
+            # input its finalize; it owes no sum, so the exit completes nothing.
+            hands_finalize = (
+                defer_moe_finalize
+                and not steps.writes_at_handoff
+                and steps.output.group is None
+                and dp_step is None
+            )
             return ExitDecision(
-                defer_moe_finalize=False,
+                defer_moe_finalize=hands_finalize,
                 sum_in_reduce_scatter=sum_in_reduce_scatter,
                 complete=complete_now,
             )

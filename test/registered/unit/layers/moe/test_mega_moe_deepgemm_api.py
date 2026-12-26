@@ -164,6 +164,41 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             mega_moe._mega_moe_max_num_sms.cache_clear()
             self._max_num_sms_patcher.start()
 
+    def test_sm90_keeps_residency_margin(self):
+        """SM90 MegaMoE has a whole-grid barrier; a full-grid launch deadlocks
+        against a concurrent NCCL kernel (PP + MTP). An outer budget below one
+        2-SM cluster is rejected instead of launching on 0 SMs."""
+        deep_gemm = self.deep_gemm
+        deep_gemm.set_num_sms(132)
+        self._max_num_sms_patcher.stop()
+        mega_moe._mega_moe_max_num_sms.cache_clear()
+        try:
+            with (
+                patch.object(mega_moe, "_device_sm", 90),
+                patch.object(
+                    mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS,
+                    "get",
+                    return_value=2,
+                ),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=132),
+                ),
+            ):
+                with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                    self.assertEqual(deep_gemm.get_num_sms(), 130)
+                self.assertEqual(deep_gemm.get_num_sms(), 132)
+
+                deep_gemm.set_num_sms(1)
+                with self.assertRaises(RuntimeError):
+                    with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+                        pass
+                self.assertEqual(deep_gemm.get_num_sms(), 1)
+        finally:
+            mega_moe._mega_moe_max_num_sms.cache_clear()
+            self._max_num_sms_patcher.start()
+
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):
         """Image rows must retain their router bias after attention-TP sharding.
 
@@ -192,6 +227,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             2, dtype=torch.int32
                         ),
                         moe_dp_real_rows=lambda: None,
+                        forward_mode=None,
                     )
 
                     def run_experts(_experts, x, topk_ids, weights, **kwargs):
@@ -745,6 +781,35 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             with patch.dict("os.environ", {"DG_USE_FP8_COMBINE": val}):
                 self.assertEqual(mega_moe.mega_moe_uses_fp8_combine(), expected)
         mega_moe.mega_moe_uses_fp8_combine.cache_clear()
+
+    def test_derived_weight_cache_error_blocks_online_weight_update(self):
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        model = torch.nn.Module()
+        moe = torch.nn.Module()
+        moe._derived_weight_cache_error = mega_moe.mega_moe_online_update_error()
+        moe.weight = torch.nn.Parameter(torch.ones((4, 4)), requires_grad=False)
+        model.add_module("moe", moe)
+        updater = weight_updater.WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: model,
+            update_model_fields=lambda *a, **kw: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+        with patch.object(
+            weight_updater, "assert_weight_cache_inactive", lambda op: None
+        ):
+            ok, msg = updater.update_weights_from_tensor(
+                [("moe.weight", torch.zeros((4, 4)))], load_format="direct"
+            )
+        self.assertFalse(ok)
+        self.assertEqual(msg, mega_moe.mega_moe_online_update_error())
+        self.assertTrue(torch.equal(moe.weight, torch.ones((4, 4))))
 
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):

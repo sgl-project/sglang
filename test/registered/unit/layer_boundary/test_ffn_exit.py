@@ -1,5 +1,4 @@
 import types
-import unittest
 from functools import partial
 from unittest.mock import MagicMock
 
@@ -222,6 +221,40 @@ class TestFfnExit(CustomTestCase):
             )
         self.assertIsInstance(hidden_states, UnreducedOutput)
 
+    def test_a_complete_output_may_hand_its_finalize_to_the_next_input(self):
+        """An output that owes no sum (attention DP, an MoE that combines itself)
+        still hands a finalize to the next input when the fusion takes it; a
+        tensor from the same exit completes as before."""
+        for accepts in (True, False):
+            with self.subTest(accepts=accepts):
+                fusions = types.SimpleNamespace(
+                    can_defer_finalize=lambda layer, fb, a=accepts: a
+                )
+                communicator = make_communicator(
+                    fuse=False, reduce_scatter=False, fusions=fusions
+                )
+                communicator.paths[BatchVariant.ORDINARY] = ordinary_steps(
+                    OutputContract(Layout(frozenset()))
+                )
+                handoff = object()
+                with communicator.output.ffn_exit(
+                    self.forward_batch, stream=ResidualStream()
+                ) as ffn_exit:
+                    seen = get_forward().defer_moe_finalize
+                self.assertEqual(seen, accepts)
+                if accepts:
+                    self.assertEqual(
+                        finish_exit(ffn_exit, handoff, self.residual),
+                        (handoff, self.residual),
+                    )
+                with communicator.output.ffn_exit(
+                    self.forward_batch, stream=ResidualStream()
+                ) as tensor_exit:
+                    hidden_states, _ = finish_exit(
+                        tensor_exit, self.hidden_states * 2, self.residual
+                    )
+                torch.testing.assert_close(hidden_states, self.hidden_states * 2 + 1)
+
 
 class TestReduceOutput(CustomTestCase):
     def setUp(self):
@@ -277,5 +310,29 @@ class TestReduceOutput(CustomTestCase):
                 torch.testing.assert_close(hidden_states, torch.full((3, 4), expected))
 
 
+class TestDpAddNormDeferFinalize(CustomTestCase):
+    def test_dp_add_norm_defers_finalize_only_on_complete_local_rows(self):
+        from sglang.srt.layers.layer_boundary.fusions.dp_add_norm import DpAddNormFusion
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        fusion = DpAddNormFusion(hidden_size=6144)
+        fusion.supported = True
+        fb = types.SimpleNamespace(forward_mode=ForwardMode.DECODE, can_run_tbo=False)
+        plan = lambda group=None, returns_over_dp=False: types.SimpleNamespace(
+            terminal=False,
+            path_for=lambda _: types.SimpleNamespace(
+                output=types.SimpleNamespace(group=group),
+                returns_over_dp=returns_over_dp,
+            ),
+        )
+        self.assertTrue(fusion.can_defer_finalize(plan(), fb))
+        self.assertFalse(fusion.can_defer_finalize(plan(group=SumGroup.TP), fb))
+        self.assertFalse(fusion.can_defer_finalize(plan(returns_over_dp=True), fb))
+
+
 if __name__ == "__main__":
-    unittest.main()
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__]))

@@ -70,6 +70,7 @@ def _extend_runner(raw_bs, *, keep_hidden_in_place=False):
         seq_lens_cpu=torch.zeros(2, dtype=torch.int64),
     )
     runner.require_mlp_tp_gather = runner.require_gathered_buffer = False
+    runner.require_mlp_sync = False
     runner.keep_hidden_in_place = keep_hidden_in_place
     runner._prepared_next_draft = runner._copy_plans = False
     runner.in_graph_metadata_prep_done = None
@@ -105,6 +106,8 @@ def _extend_runner(raw_bs, *, keep_hidden_in_place=False):
         out_cache_loc_virtual=None,
         iteration_ids=None,
         iteration_cols=None,
+        dp_all_num_tokens_cpu=None,
+        original_global_num_tokens_cpu=None,
         spec_info=SimpleNamespace(
             num_correct_drafts=torch.zeros(raw_bs, dtype=torch.int32),
             num_accept_tokens=torch.ones(raw_bs, dtype=torch.int32),
@@ -153,26 +156,36 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 topk_index=torch.zeros((4, 1), dtype=torch.int64),
                 topk_p=torch.ones((4, 1)),
                 hidden_states=torch.zeros((4, 8)),
+                dsa_seed_topk=torch.zeros((4, 8), dtype=torch.int32),
             )
             return draft_graph.EagleDraftInputBuffers(**values)
 
-        with (
-            patch.object(input_buffers, "_forward_input_buffer_pool", {}),
-            patch.object(draft_graph, "spec_relay_bypass_enabled", return_value=True),
-            patch.object(
-                draft_graph, "get_parallel", return_value=SimpleNamespace(moe_ep_size=1)
-            ),
+        for ep_size, expected_private in (
+            (1, ("topk_index", "topk_p", "hidden_states", "dsa_seed_topk")),
+            (4, ("dsa_seed_topk",)),
         ):
-            relay = buffers()
-            relay.share_buffers(exclude=draft_graph._relay_private_inputs())
-            other = buffers()
-            other.share_buffers()
-            for name in ("topk_index", "topk_p", "hidden_states"):
-                source, target = getattr(relay, name), getattr(other, name)
-                source.fill_(7)
-                target.zero_()
-                self.assertTrue(torch.all(source == 7), name)
-                self.assertNotEqual(source.data_ptr(), target.data_ptr(), name)
+            with (
+                self.subTest(moe_ep_size=ep_size),
+                patch.object(input_buffers, "_forward_input_buffer_pool", {}),
+                patch.object(
+                    draft_graph, "spec_relay_bypass_enabled", return_value=True
+                ),
+                patch.object(
+                    draft_graph,
+                    "get_parallel",
+                    return_value=SimpleNamespace(moe_ep_size=ep_size),
+                ),
+            ):
+                relay = buffers()
+                relay.share_buffers(exclude=draft_graph._relay_private_inputs())
+                other = buffers()
+                other.share_buffers()
+                for name in expected_private:
+                    source, target = getattr(relay, name), getattr(other, name)
+                    source.fill_(7)
+                    target.zero_()
+                    self.assertTrue(torch.all(source == 7), name)
+                    self.assertNotEqual(source.data_ptr(), target.data_ptr(), name)
 
     def setUp(self):
         # The code under test reads its config from the bags.
@@ -189,6 +202,8 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             positions=torch.empty(CAPTURE_BS, dtype=torch.int64),
             rids_int=None,
             bootstrap_room_ids_int=None,
+            dp_all_num_tokens_cpu=None,
+            original_global_num_tokens_cpu=None,
             topk_p=torch.empty(CAPTURE_BS, 1, dtype=torch.float32),
             topk_index=torch.empty(CAPTURE_BS, 1, dtype=torch.int64),
             draft_probs=None,
@@ -203,6 +218,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         runner.seq_len_fill_value = SEQ_LEN_FILL_VALUE
         runner.require_mlp_tp_gather = False
         runner.require_gathered_buffer = False
+        runner.require_mlp_sync = False
         runner.model_runner = SimpleNamespace(
             model_config=SimpleNamespace(vocab_size=8, model_is_mrope=False),
             server_args=SimpleNamespace(speculative_use_rejection_sampling=False),
@@ -232,12 +248,15 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             req_pool_indices=torch.arange(raw_bs, dtype=torch.int32),
             rids_int=None,
             bootstrap_room_ids_int=None,
+            dp_all_num_tokens_cpu=None,
+            original_global_num_tokens_cpu=None,
             sampling_info=None,
             spec_info=SimpleNamespace(
                 topk_p=torch.ones(raw_bs, 1, dtype=torch.float32),
                 topk_index=torch.zeros(raw_bs, 1, dtype=torch.int64),
                 draft_probs=None,
                 hidden_states=torch.zeros(raw_bs, 2, dtype=torch.float32),
+                dsa_topk_indices=None,
             ),
         )
 
@@ -347,6 +366,52 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         # The raw batch shape is restored once replay finishes.
         self.assertEqual(forward_batch.batch_size, len(raw_seq_lens))
         self.assertEqual(forward_batch.seq_lens_sum, sum(raw_seq_lens))
+
+    def test_padded_replay_preserves_in_place_dsa_seed_topk(self):
+        # draft_extend writes dsa_seed_topk in place when spec_relay_bypass is on;
+        # padded replay (raw_bs < bs) must zero only [raw_bs:] and keep [:raw_bs].
+        raw_bs, seed_width = 2, 4
+        expected_live = torch.tensor(
+            [[11, 22, 33, 44], [55, 66, 77, 88]], dtype=torch.int32
+        )
+        zeros_pad = torch.zeros((CAPTURE_BS - raw_bs, seed_width), dtype=torch.int32)
+
+        for mode in ("in_place", "detached", "none"):
+            with self.subTest(mode=mode):
+                backend = _RecordingDraftBackend()
+                runner = self._build_runner(backend)
+                runner.buffers.dsa_seed_topk = torch.full(
+                    (CAPTURE_BS, seed_width), 99, dtype=torch.int32
+                )
+                seen_seeds = []
+                orig_replay = runner._replay_graph
+
+                def capture_replay(shape_key, fb):
+                    seen_seeds.append(runner.buffers.dsa_seed_topk.clone())
+                    return orig_replay(shape_key, fb)
+
+                runner._replay_graph = capture_replay
+                forward_batch = self._build_forward_batch([10, 11], 21)
+                if mode == "in_place":
+                    runner.buffers.dsa_seed_topk[:raw_bs].copy_(expected_live)
+                    forward_batch.spec_info.dsa_topk_indices = (
+                        runner.buffers.dsa_seed_topk[:raw_bs]
+                    )
+                elif mode == "detached":
+                    forward_batch.spec_info.dsa_topk_indices = expected_live.clone()
+                else:
+                    forward_batch.spec_info.dsa_topk_indices = None
+
+                runner.execute(forward_batch)
+
+                self.assertEqual(len(seen_seeds), 1)
+                observed = seen_seeds[0]
+                if mode == "none":
+                    self.assertTrue(torch.equal(observed, torch.zeros_like(observed)))
+                else:
+                    self.assertTrue(torch.equal(observed[:raw_bs], expected_live))
+                    self.assertTrue(torch.equal(observed[raw_bs:], zeros_pad))
+                self.assertIsNone(forward_batch.spec_info.dsa_topk_indices)
 
     def test_execute_leaves_graph_output_ownership_to_caller(self):
         backend = _RecordingDraftBackend()

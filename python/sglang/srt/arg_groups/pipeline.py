@@ -385,6 +385,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_speculative_decoding, server_args)
     run_post_process_pass(server_args, resolve_ascend_ops_speculative_draft)
+    from sglang.srt.arg_groups.mega_moe_hook import resolve_mega_moe_speculative_draft
+
+    run_post_process_pass(server_args, resolve_mega_moe_speculative_draft)
 
     from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 

@@ -107,6 +107,7 @@ from sglang.srt.layers.quantization.mxfp8_block_convert import (
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     batch_invariant_or_deterministic,
+    take_mxfp8_input,
 )
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
@@ -118,6 +119,7 @@ from sglang.srt.layers.quantization.utils import (
     is_layer_skipped,
     per_tensor_dequantize,
     requantize_with_max_scale,
+    swizzle_blockscale,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -1289,9 +1291,15 @@ class Fp8LinearMethod(LinearMethodBase):
                     value=0,
                 )
 
+            # Absorbed MLA also reads the canonical rows of kv_b_proj.
+            weight_name = (
+                "weight_mxfp8_shuffled"
+                if getattr(layer, "keep_plain_weight_layout", False)
+                else "weight"
+            )
             copy_or_rebind_param(
                 layer,
-                "weight",
+                weight_name,
                 shuffle_matrix_a(
                     weight.contiguous().view(torch.uint8), epilogue_tile_m
                 ).view(torch.float8_e4m3fn),
@@ -1690,6 +1698,7 @@ class Fp8LinearMethod(LinearMethodBase):
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
 
+        x = take_mxfp8_input(x, layer)
         mxfp8_view = self.use_mxfp8 or (
             self.block_fp8_as_mxfp8 and layer.block_fp8_mxfp8_ready
         )
@@ -1720,6 +1729,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
+            weight = layer.weight
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
@@ -1730,6 +1740,7 @@ class Fp8LinearMethod(LinearMethodBase):
             if backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl():
                 weight_scale = layer.weight_scale_inv_swizzled
             elif backend.is_flashinfer_trtllm():
+                weight = getattr(layer, "weight_mxfp8_shuffled", weight)
                 weight_scale = layer.weight_scale_inv_shuffled
             elif backend.is_deep_gemm():
                 weight_scale = layer.weight_scale_inv_deepgemm
@@ -1745,7 +1756,7 @@ class Fp8LinearMethod(LinearMethodBase):
             if isinstance(x, tuple):
                 return self.w8a8_mxfp8_linear(
                     input=x[0],
-                    weight=layer.weight,
+                    weight=weight,
                     weight_scale=weight_scale,
                     input_scale=x[1],
                     bias=bias,
@@ -1753,7 +1764,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
             out = self.w8a8_mxfp8_linear(
                 input=x,
-                weight=layer.weight,
+                weight=weight,
                 weight_scale=weight_scale,
                 input_scale=None,
                 bias=bias,
@@ -3297,7 +3308,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             else:
                 raise _unsupported_runner_backend()
         else:
-            if (
+            if get_moe_runner_backend().is_cutlass():
+                w13_q = layer.w13_weight.data
+                w2_q = layer.w2_weight.data
+                w13_s = layer.w13_weight_scale_inv.data
+                w2_s = layer.w2_weight_scale_inv.data
+                # Serialized UE8M0 is row-major. The SM100 ES GEMMs read 128x4
+                # scale atoms. Keep canonical scales for subsequent weight reloads.
+                copy_or_rebind_param(
+                    layer, "w13_cutlass_scale", swizzle_blockscale(w13_s)
+                )
+                copy_or_rebind_param(
+                    layer, "w2_cutlass_scale", swizzle_blockscale(w2_s)
+                )
+            elif (
                 _is_hip
                 or _is_xpu
                 or get_moe_a2a_backend().is_megamoe()
@@ -3361,7 +3385,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w13_input_scale = None
         layer.w2_input_scale = None
 
-        if uses_trtllm_gen_layout:
+        if uses_trtllm_gen_layout and not get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_mxfp8_moe_weights_for_flashinfer_trtllm,
             )
@@ -3575,6 +3599,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
         ) and self._owns_moe_runner:
             self._prepare_flashinfer_trtllm_activation_params(layer)
+
+        if (
+            get_moe_runner_backend().is_flashinfer_trtllm_mxfp8_decode()
+            and self.use_mxfp8
+            and self._owns_moe_runner
+        ):
+            layer.w13_weight.mxfp8_trtllm_layout = True
 
         if get_moe_runner_backend().is_hpc_ops():
             self._prepare_hpc_ops_weights(layer)
@@ -4222,12 +4253,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
+            w13_scale = getattr(layer, "w13_cutlass_scale", layer.w13_weight_scale_inv)
+            w2_scale = getattr(layer, "w2_cutlass_scale", layer.w2_weight_scale_inv)
             output = cutlass_fused_experts_fp8(
                 x,
                 layer.w13_weight.transpose(1, 2),
                 layer.w2_weight.transpose(1, 2),
-                layer.w13_weight_scale_inv.transpose(1, 2),
-                layer.w2_weight_scale_inv.transpose(1, 2),
+                w13_scale.transpose(1, 2),
+                w2_scale.transpose(1, 2),
                 topk_weights,
                 topk_ids,
                 self.ab_strides1,

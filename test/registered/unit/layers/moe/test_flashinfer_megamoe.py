@@ -745,5 +745,44 @@ def test_megamoe_binding_preserves_kernel_stride_for_square_weights(monkeypatch)
     assert torch.equal(weight.float(), reloaded.float())
 
 
+def test_nvfp4_routed_deferred_finalize_alignment_gates():
+    from unittest.mock import Mock
+
+    from sglang.srt.layers.moe.fused_moe_triton.layer import (
+        _nvfp4_hidden_size_is_aligned,
+        _supports_routed_deferred_finalize,
+    )
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+
+    qm = Mock(spec=ModelOptNvFp4FusedMoEMethod)
+    qm.quant_config = types.SimpleNamespace(use_per_token_activation=False)
+    assert _nvfp4_hidden_size_is_aligned(qm, hidden_size=6144, is_gated=True)
+    assert not _nvfp4_hidden_size_is_aligned(qm, hidden_size=6128, is_gated=True)
+    backend = types.SimpleNamespace(
+        is_flashinfer_trtllm=lambda: True,
+        is_flashinfer_trtllm_routed=lambda: False,
+        is_lora=lambda: False,
+        is_marlin=lambda: False,
+    )
+    assert _supports_routed_deferred_finalize(
+        quant_method=qm,
+        runner_backend=backend,
+        fp8_block=False,
+        a2a_is_none=True,
+        hidden_size=6144,
+        is_gated=True,
+    )
+    assert not _supports_routed_deferred_finalize(
+        quant_method=qm,
+        runner_backend=backend,
+        fp8_block=False,
+        a2a_is_none=False,
+        hidden_size=6144,
+        is_gated=True,
+    )
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))

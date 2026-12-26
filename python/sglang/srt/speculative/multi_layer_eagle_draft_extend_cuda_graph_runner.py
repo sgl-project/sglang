@@ -27,10 +27,12 @@ from sglang.kernels.ops.sampling import softmax_sample as sampling_softmax_sampl
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    dp_ranks_can_run_decode_graph,
     require_attn_tp_gather,
     require_gathered_buffer,
     require_mlp_sync,
     require_mlp_tp_gather,
+    require_uniform_dp_decode_graph,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -161,6 +163,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
         self.require_mlp_sync = require_mlp_sync()
+        self.require_uniform_dp_decode_graph = require_uniform_dp_decode_graph()
         self.require_attn_tp_gather = require_attn_tp_gather()
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
@@ -253,8 +256,22 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         )
 
         if self.require_mlp_sync:
+            dp_num_tokens_cpu = (
+                forward_batch.dp_all_num_tokens_cpu
+                or forward_batch.original_global_num_tokens_cpu
+            )
             is_bs_supported = (
-                is_bs_supported and forward_batch.can_run_decode_cuda_graph
+                is_bs_supported
+                and forward_batch.can_run_decode_cuda_graph
+                and dp_ranks_can_run_decode_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    require_uniform_dp_decode_graph=self.require_uniform_dp_decode_graph,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    dp_num_tokens_cpu=dp_num_tokens_cpu,
+                )
             )
 
         return is_bs_supported
@@ -622,6 +639,9 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
                 self.require_gathered_buffer = runner.require_gathered_buffer
                 self.require_mlp_tp_gather = runner.require_mlp_tp_gather
                 self.require_mlp_sync = runner.require_mlp_sync
+                self.require_uniform_dp_decode_graph = (
+                    runner.require_uniform_dp_decode_graph
+                )
                 self.disable_padding = runner.disable_padding
                 self.prune_draft_extend_logits = runner.prune_draft_extend_logits
             else:

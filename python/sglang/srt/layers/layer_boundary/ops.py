@@ -38,6 +38,7 @@ from sglang.srt.layers.dp_attention import (
     attn_tp_reduce_scatter_tensor,
     dp_gather_partial,
     dp_gather_replicate,
+    dp_reduce_scatter_rank_invariant,
     dp_reduce_scatter_tensor,
     dp_scatter,
     get_dp_global_num_tokens,
@@ -320,10 +321,12 @@ def dp_reduce_scatterv(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
 ) -> None:
-    get_parallel().tp_group.reduce_scatterv(
+    dp_reduce_scatter_rank_invariant(
+        get_parallel().tp_group,
+        local_hidden_states,
         hidden_states,
-        output=local_hidden_states,
         sizes=get_dp_global_num_tokens(),
+        use_scatterv=True,
     )
 
 

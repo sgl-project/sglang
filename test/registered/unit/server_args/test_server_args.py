@@ -944,6 +944,55 @@ class TestPrepareServerArgs(CustomTestCase):
         self.assertTrue(
             mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, "modelopt_fp4")
         )
+        with override_platform(is_sm100=True):
+            self.assertTrue(
+                mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, "mxfp8")
+            )
+            self.assertTrue(
+                mega_moe_needs_token_budget(
+                    "GlmLoopForConditionalGeneration",
+                    {"quant_method": "mxfp8", "weight_block_size": [1, 32]},
+                    "mxfp8",
+                )
+            )
+
+    def test_mxfp8_megamoe_and_deepep_resolve_to_deep_gemm_not_trtllm(self):
+        from sglang.srt.arg_groups.overrides import (
+            _moe_runner_backend_quant_constraints,
+        )
+
+        def make_view(moe_a2a_backend: str, moe_runner_backend: str = "auto"):
+            return SimpleNamespace(
+                quantization="mxfp8",
+                moe_a2a_backend=moe_a2a_backend,
+                moe_runner_backend=moe_runner_backend,
+            )
+
+        with override_platform(is_cuda=True, is_sm100=True, is_hip=False, is_npu=False):
+            for a2a in ("megamoe", "deepep", "deepep_v2"):
+                with self.subTest(a2a=a2a):
+                    self.assertEqual(
+                        _moe_runner_backend_quant_constraints(make_view(a2a)),
+                        {"moe_runner_backend": "deep_gemm"},
+                    )
+                    for bad_runner in (
+                        "flashinfer_trtllm",
+                        "flashinfer_trtllm_routed",
+                        "flashinfer_trtllm_mxfp8_decode",
+                    ):
+                        with self.assertRaises(ValueError):
+                            _moe_runner_backend_quant_constraints(
+                                make_view(a2a, bad_runner)
+                            )
+
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(make_view("none")),
+                {"moe_runner_backend": "flashinfer_trtllm"},
+            )
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(make_view("flashinfer_megamoe")),
+                {"moe_runner_backend": "flashinfer_megamoe"},
+            )
 
     def test_megamoe_decode_tokens_per_rank_follows_graph_bs_and_draft_tokens(self):
         # cuda_graph_config only exists on a GPU host; use a stand-in view.
@@ -2919,6 +2968,7 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
             "DeepseekV32ForCausalLM",
             "DeepseekV4ForCausalLM",
             "Glm4MoeForCausalLM",
+            "GlmLoopForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "KimiK3ForConditionalGeneration",
             "KimiK3LinearForCausalLM",
@@ -4693,6 +4743,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
             "Qwen3VLMoeForConditionalGeneration",
             "Gemma4ForConditionalGeneration",
             "Gemma4UnifiedForConditionalGeneration",
+            "GlmLoopForConditionalGeneration",
         ):
             with self.subTest(arch=arch):
                 self.assertTrue(is_multimodal_breakable_cuda_graph_supported([arch]))
