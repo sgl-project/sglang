@@ -136,7 +136,9 @@ class TestUnifiedTreeCoreLoadBackPending(
         self.assertEqual(anchor_b.load_back_pending_id, anchor_b.id)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestUnifiedTreeCoreLoadBackOwnershipBackends(CustomTestCase):
     """Run Full load-back ownership semantics through either TreeCore backend."""
 

@@ -225,7 +225,9 @@ class TestUnifiedTreeNodeGetPrefixHashValues(CustomTestCase):
         self.assertEqual(n4.get_prefix_hash_values(n3), ["h1", "h2", "h3"])
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
+@unittest.skipUnless(
+    torch.accelerator.is_available(), "cache fixtures need an accelerator"
+)
 class TestUnifiedRadixAllocationEvictionRealComponents(
     UnifiedRadixAllocationEvictionRealComponentsFixtures, CustomTestCase
 ):

@@ -73,7 +73,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
 )
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
-from sglang.srt.utils.device import async_d2h
+from sglang.srt.utils.device import async_d2h, create_device_event
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -196,7 +196,7 @@ class _OwnershipCheck(msgspec.Struct):
     at the load-back's ack."""
 
     mismatch: torch.Tensor
-    copied: torch.cuda.Event
+    copied: torch.Event
     violation: str
 
 
@@ -2235,14 +2235,14 @@ class BufferModePipeline:
         device_indices: torch.Tensor,
         violation: str,
     ) -> None:
-        """Compare the published rows with the H2D destinations, on CUDA with
-        pinned memory without waiting: the load-back's ack reads the result."""
-        if not device_indices.is_cuda:
+        """Compare the published rows with the H2D destinations, on the device
+        with pinned memory without waiting: the load-back's ack reads the result."""
+        if device_indices.device.type == "cpu":
             if not torch.equal(canonical, device_indices):
                 raise RuntimeError(violation)
             return
         mismatch = async_d2h((canonical != device_indices).any())
-        copied = torch.cuda.Event()
+        copied = create_device_event(device_indices.device)
         # The H2D waits on start_loading's start_event, recorded later on this stream.
         copied.record()
         self._ownership_checks[load_back_id] = _OwnershipCheck(
