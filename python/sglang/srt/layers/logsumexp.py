@@ -71,6 +71,13 @@ def _combine_lse(m_a, l_a, m_b, l_b):
     l_new = l_a * tl.exp(tl.where(m_a == m_new, 0.0, m_a - m_new)) + l_b * tl.exp(
         tl.where(m_b == m_new, 0.0, m_b - m_new)
     )
+    # An infinite merged max pins sum_exp to 1.0 for the whole row. Every block
+    # attaining that max contributes l_blk = 1.0 with exp(0) = 1, so without
+    # this the normalizer grows with the number of 16384-column blocks and
+    # log_sum becomes ln(k) instead of the 0.0 that compute_row_log_normalizer
+    # returns. m_new is NaN (not inf) when an input is NaN, so NaN still
+    # propagates.
+    l_new = tl.where((m_new == float("inf")) | (m_new == float("-inf")), 1.0, l_new)
     return m_new, l_new
 
 

@@ -516,6 +516,48 @@ class TestFastInputLogprobs(CustomTestCase):
             atol=1e-4,
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_multi_block_infinite_rows_match_cpu_reference(self):
+        """Rows whose overall max is +/-inf across several 16384-column blocks.
+
+        Only the single-block path handled an infinite row max: a second block
+        attaining it added another 1.0 to the running sum_exp, so log_sum
+        became ln(number of blocks) instead of the 0.0 that both the CPU
+        reference and the single-block GPU path return.
+        """
+        from sglang.srt.layers.logsumexp import row_logsumexp, row_logsumexp_topk
+
+        for dtype in (torch.bfloat16, torch.float32):
+            for cols in (16384, 32768, 131072):
+                logits = torch.full(
+                    (2, cols), float("-inf"), dtype=dtype, device="cuda"
+                )
+                if cols > 16384:
+                    # +/-inf row max attained in two different blocks.
+                    logits[1, 0] = float("inf")
+                    logits[1, 16384] = float("inf")
+                ref_max, ref_log_sum = compute_row_log_normalizer(logits.cpu())
+                got_max, got_log_sum = row_logsumexp(logits)
+                self.assertTrue(torch.equal(got_max.cpu(), ref_max), (dtype, cols))
+                self.assertTrue(
+                    torch.equal(got_log_sum.cpu(), ref_log_sum), (dtype, cols)
+                )
+                for k in (2, 4):
+                    tk_max, tk_log_sum, _, _ = row_logsumexp_topk(logits, k)
+                    self.assertTrue(torch.equal(tk_max, got_max), (dtype, cols, k))
+                    self.assertTrue(
+                        torch.equal(tk_log_sum, got_log_sum), (dtype, cols, k)
+                    )
+
+        # A NaN in a later block must still propagate through the pinned
+        # normalizer instead of being masked by the infinite row max.
+        nan_row = torch.full((1, 32768), float("-inf"), device="cuda")
+        nan_row[0, 0] = float("inf")
+        nan_row[0, 16384] = float("nan")
+        got_max, got_log_sum = row_logsumexp(nan_row)
+        self.assertTrue(got_max.isnan().item())
+        self.assertTrue(got_log_sum.isnan().item())
+
     @unittest.skipUnless(torch.cuda.is_available(), "sync detection needs CUDA")
     def test_token_ids_index_does_not_synchronize(self):
         """Indexing by a Python token-id list must not synchronize the CUDA stream."""
