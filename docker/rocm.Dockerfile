@@ -1380,6 +1380,12 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
 # (triton-rocm on rocm724), so pip cannot resolve anything that depends on torch.
 RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
 
+# AMD's ROCm 10 index has no triton-kernels wheel, which the gfx942 MXFP4 MoE needs.
+RUN if [ "${GPU_ARCH}" = "gfx942-rocm1000" ]; then \
+        v="$(python3 -c "from importlib.metadata import version; print(version('triton').split('+')[0])")" \
+        && pip install --no-cache-dir --no-deps "git+https://github.com/triton-lang/triton.git@v${v}#subdirectory=python/triton_kernels"; \
+    fi
+
 # -----------------------
 # uTLX (standalone TLX) for sglang's TLX kernels, built with BUILD_UTLX=1 on
 # gfx950-rocm1000 and gfx1250-rocm1010. The Triton step above builds its Triton
