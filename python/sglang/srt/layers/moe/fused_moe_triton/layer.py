@@ -1587,7 +1587,8 @@ class FusedMoE(torch.nn.Module):
                     "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
-            and "zero" not in weight_name
+            # Zero points are stored N-first like the packed weights and
+            # scales ([N / pack_factor, groups]), so they are flipped too.
             else loaded_weight
         )
 
