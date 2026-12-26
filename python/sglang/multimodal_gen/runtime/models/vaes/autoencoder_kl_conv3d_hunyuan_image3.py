@@ -19,6 +19,13 @@ from einops import rearrange
 from torch import Tensor, nn
 
 from sglang.multimodal_gen.runtime.models.vaes.common import blend_tile_overlap
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
+from sglang.multimodal_gen.runtime.models.vaes.hunyuan_image3_vae_cuda_opt import (
+    run_hunyuan_image3_decoder_fast,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -469,6 +476,8 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         self.tile_overlap_factor = 0.125
 
         self.use_compile = False
+        self._fast_path_gate = VaeFastPathGate()
+        register_vae_fast_path_gate(self, self._fast_path_gate)
 
     def _set_gradient_checkpointing(self, module, value=False):
         if isinstance(module, (Encoder, Decoder)):
@@ -571,7 +580,19 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         moments = torch.cat(result_row, dim=-3)
         return moments
 
-    def spatial_tiled_decode(self, z: torch.Tensor):
+    def _run_decoder(self, z: Tensor, *, last_frame_only: bool = False) -> Tensor:
+        if (
+            self._fast_path_gate.enabled
+            and z.is_cuda
+            and not self.training
+            and not torch.is_grad_enabled()
+        ):
+            return run_hunyuan_image3_decoder_fast(
+                self.decoder, z, last_frame_only=last_frame_only
+            )
+        return self.decoder(z)
+
+    def spatial_tiled_decode(self, z: torch.Tensor, *, last_frame_only: bool = False):
         B, C, T, H, W = z.shape
         overlap_size = int(self.tile_latent_min_size * (1 - self.tile_overlap_factor))
         blend_extent = int(self.tile_sample_min_size * self.tile_overlap_factor)
@@ -588,7 +609,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
                     i : i + self.tile_latent_min_size,
                     j : j + self.tile_latent_min_size,
                 ]
-                decoded = self.decoder(tile)
+                decoded = self._run_decoder(tile, last_frame_only=last_frame_only)
                 row.append(decoded)
             rows.append(row)
 
@@ -621,7 +642,7 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
             ):
                 decoded = self.spatial_tiled_decode(tile)
             else:
-                decoded = self.decoder(tile)
+                decoded = self._run_decoder(tile)
             row.append(decoded)
 
         result_row = []
@@ -678,6 +699,8 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         return AutoencoderKLOutput(latent_dist=posterior)
 
     def decode(self, z: Tensor, return_dict: bool = True, generator=None):
+        single_frame = z.shape[-3] == 1
+
         def _decode(z):
             if self.use_temporal_tiling and z.shape[-3] > self.tile_latent_min_tsize:
                 return self.temporal_tiled_decode(z)
@@ -685,8 +708,8 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
                 z.shape[-1] > self.tile_latent_min_size
                 or z.shape[-2] > self.tile_latent_min_size
             ):
-                return self.spatial_tiled_decode(z)
-            return self.decoder(z)
+                return self.spatial_tiled_decode(z, last_frame_only=single_frame)
+            return self._run_decoder(z, last_frame_only=single_frame)
 
         if self.use_slicing and z.shape[0] > 1:
             decoded_slices = [_decode(z_slice) for z_slice in z.split(1)]
