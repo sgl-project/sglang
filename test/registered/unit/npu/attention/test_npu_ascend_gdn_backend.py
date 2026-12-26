@@ -12,7 +12,7 @@ import torch
 import sglang.srt.hf_transformers  # noqa: F401
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_npu_ci(est_time=9, suite="extra-a-test-npu")
 
@@ -310,6 +310,37 @@ class TestGetConvWeightsT(CustomTestCase):
         self.assertIs(first, second)
         self.assertEqual(first.shape, (4, 24))
         self.assertTrue(torch.equal(first, layer.conv_weights.transpose(0, 1)))
+
+    def test_qwen_gdn_reload_updates_captured_weights(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+        from sglang.srt.models import qwen3_5
+
+        config = qwen3_5.Qwen3_5TextConfig(
+            hidden_size=128,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_conv_kernel_dim=4,
+        )
+        with published_topology(device="cpu"), patch.object(qwen3_5, "_is_npu", True):
+            gdn = qwen3_5.Qwen3_5GatedDeltaNet(config, layer_id=0)
+
+        backend = _make_backend()
+        weight = gdn.conv1d.weight
+        weight.weight_loader(weight, torch.zeros_like(weight))
+        with torch.inference_mode():
+            captured = backend._get_conv_weights_t(gdn.attn)
+
+        # A captured graph keeps reading the original [width, channels] buffer.
+        updated = torch.arange(weight.numel(), dtype=weight.dtype).view_as(weight)
+        weight.weight_loader(weight, updated)
+        torch.testing.assert_close(captured, updated.squeeze(1).T)
+
+        _model_load_weights_direct(gdn, [("conv1d.weight", -updated)])
+        torch.testing.assert_close(captured, -updated.squeeze(1).T)
 
 
 class TestForwardDecode(CustomTestCase):

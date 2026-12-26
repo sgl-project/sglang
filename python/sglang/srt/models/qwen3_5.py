@@ -517,6 +517,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
         )
+        if _is_npu:
+            # The NPU backend fills this buffer on the first convolution.
+            self.attn.register_buffer("_conv_weights_t", None, persistent=False)
+            conv_loader = self.conv1d.weight.weight_loader
+
+            def load_conv_weight(param, loaded_weight):
+                conv_loader(param, loaded_weight)
+                self._refresh_npu_conv_weights()
+
+            self._override_weight_loader(self.conv1d.weight, load_conv_weight)
+            # Direct updates bypass the parameter's weight loader.
+            self._refresh_after_direct_weight_update = self._refresh_npu_conv_weights
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -563,6 +575,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and all(d % 256 == 0 for d in proj.weight.shape)
                 ):
                     proj.quant_method = AiterMxfp4OnlineLinearMethod()
+
+    @torch.inference_mode()
+    def _refresh_npu_conv_weights(self) -> None:
+        # Captured graphs keep the address of the [width, channels] copy.
+        cached = self.attn._conv_weights_t
+        if cached is not None:
+            cached.copy_(self.attn.conv_weights.transpose(0, 1))
 
     @staticmethod
     def _override_weight_loader(param, loader):
