@@ -302,13 +302,10 @@ class Model:
 
         def convert(param):
             if strip_module_prefix:
-                return {
-                    k.replace("module.", ""): v
-                    for k, v in param.items()
-                    if "module." in k
-                }
-            else:
-                return {k: v for k, v in param.items() if "module." not in k}
+                # Keep keys that already have no wrapper prefix; checkpoints
+                # saved from a single-process model do not carry "module.".
+                return {k.removeprefix("module."): v for k, v in param.items()}
+            return {k: v for k, v in param.items() if "module." not in k}
 
         state = torch.load(flownet_path, map_location="cpu", weights_only=True)
         self.flownet.load_state_dict(convert(state), strict=False)
