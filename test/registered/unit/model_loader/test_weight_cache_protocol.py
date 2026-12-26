@@ -19,7 +19,6 @@ in any of these branches before it reaches the expensive GPU path.
 
 import contextlib
 import copy
-import inspect
 import json
 import os
 import socket
@@ -1587,19 +1586,6 @@ class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
         self.assertNotEqual(prepare("/tokenizers/a"), prepare("/tokenizers/b"))
         self.assertIsNone(prepare("/tokenizers/a", layer_ids=()))
 
-    def test_the_engine_and_the_daemon_prepare_before_identifying(self):
-        from sglang.srt.model_executor.model_runner_components import load_model_utils
-
-        call = "prepare_model_config_for_construction("
-        engine = inspect.getsource(load_model_utils.load_model_with_memory_saver)
-        self.assertLess(engine.index(call), engine.index("load_model("))
-        daemon = inspect.getsource(WeightCacheDaemon)
-        self.assertLess(daemon.index(call), daemon.index("build_load_spec("))
-        # It refuses a host-memory PLE table after preparing, before identifying.
-        refusal = daemon.index("_builds_host_ple_table(model_config)")
-        self.assertLess(daemon.index(call), refusal)
-        self.assertLess(refusal, daemon.index("build_load_spec("))
-
 
 class TestTheEngineAndTheDaemonComputeOneSpec(CustomTestCase):
     """Start a daemon (WeightCacheDaemon.load) and an engine
@@ -1711,6 +1697,13 @@ class TestTheEngineAndTheDaemonComputeOneSpec(CustomTestCase):
         hf_config = PretrainedConfig(architectures=["Qwen4ExpForConditionalGeneration"])
         loaded, served = self._load_both(hf_config, ple_offload_embedding=False)
         self.assertIs(loaded, served)
+
+    def test_daemon_rejects_a_host_memory_ple_table_at_startup(self):
+        hf_config = PretrainedConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"], ple_layer_ids=[1]
+        )
+        with self.assertRaisesRegex(RuntimeError, "PLE table in host memory"):
+            self._load_both(hf_config, ple_offload_embedding=True)
 
     def test_an_engram_engine_attaches_with_its_tokenizer(self):
         hf_config = PretrainedConfig(
