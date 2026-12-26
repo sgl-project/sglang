@@ -10,6 +10,7 @@ import torch
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_schedule,
 )
@@ -124,6 +125,7 @@ def decide_coalesce(
     queue: Sequence[int],
     partial: Sequence[int],
     kv_high: Sequence[int],
+    standalone_prefill: bool = False,
 ) -> Tuple[CoalesceState, bool, str]:
     """One coalesce tick from the DP-gathered per-rank state; identical on every rank.
 
@@ -162,7 +164,12 @@ def decide_coalesce(
     if remaining > 0 and running_decode > 0:
         return hold("interval", count=False)
     if running_decode == 0:
-        return fire("no_decode")
+        # Standalone prefill never has decode work. Let fresh arrivals
+        # coalesce, but never hold a chunk continuation or an empty queue.
+        if not standalone_prefill or not group_queue:
+            return fire("no_decode")
+        if any(partial):
+            return fire("partial")
     if any(k and f for k, f in zip(kv_high, prefillable)):
         return fire("kv_high")
     if state.hold_ticks >= params.ttft_ticks:
@@ -176,7 +183,12 @@ def decide_coalesce(
         return hold("align")
     if group_pending >= params.fill_ratio * params.chunk * num_prefillable:
         return fire("fill")
-    if stall >= params.stall_ticks:
+    stall_limit = params.stall_ticks
+    if standalone_prefill and running_decode == 0 and group_queue == 1:
+        # Give a lone arrival half the stall budget to find a peer. Queue
+        # growth resets the stall counter and restores the full burst budget.
+        stall_limit = (stall_limit + 1) // 2
+    if stall >= stall_limit:
         return fire("stall")
     return hold("fill_wait")
 
@@ -190,6 +202,7 @@ class PrefillDelayer:
         debug_log_enabled: bool = True,
         chunk_tokens: Optional[int] = None,
         decode_interval: int = 0,
+        allow_standalone_prefill: bool = False,
     ):
         self._max_delay_passes = max_delay_passes
         self._token_usage_low_watermark = token_usage_low_watermark
@@ -249,6 +262,17 @@ class PrefillDelayer:
         if self.coalesce:
             assert chunk_tokens is not None and chunk_tokens > 0, (
                 "--prefill-delayer-mode coalesce needs a chunked prefill size"
+            )
+            # Only a single scheduling group with completed bootstraps can
+            # defer a fresh batch without waiting on peers or reservations.
+            disagg = get_disagg() if allow_standalone_prefill else None
+            self._standalone_prefill = (
+                disagg is not None
+                and disagg.disaggregation_mode == "prefill"
+                and parallel.pp_size == 1
+                and dp_size_dim == 1
+                and disagg.optimistic_prefill_attempts == 0
+                and disagg.disaggregation_decode_allocation_policy == "early"
             )
             self._coalesce_params = CoalesceParams(
                 dp_size=dp_size_dim,
@@ -540,7 +564,15 @@ class PrefillDelayer:
         all_gather_single(
             self._coalesce_buffer.flatten(), local_info, group=self._gather_group
         )
-        cols = self._coalesce_buffer[:, 0, :].T.tolist()
+        standalone_prefill = self._standalone_prefill
+        if standalone_prefill:
+            # Use the existing gather to require agreement across TP/CP
+            # peers, including the KV watermark, before introducing a hold.
+            peers = self._coalesce_buffer[0].tolist()
+            standalone_prefill = all(row == peers[0] for row in peers)
+            cols = [[value] for value in peers[0]]
+        else:
+            cols = self._coalesce_buffer[:, 0, :].T.tolist()
         prev = self._coalesce_state
         self._coalesce_state, allow, reason = decide_coalesce(
             prev,
@@ -552,6 +584,7 @@ class PrefillDelayer:
             queue=cols[3],
             partial=cols[4],
             kv_high=cols[5],
+            standalone_prefill=standalone_prefill,
         )
         self._coalesce_armed = False
         return _NegotiateOutput(
