@@ -401,6 +401,32 @@ def _helpers(old, new, left, right, changed, aliases, issues):
     return helpers, added
 
 
+def graph_output_diff(path, old, new, diff):
+    """Recognize the output marker contract. Activation still needs a vote from every rank."""
+    name = "LogitsProcessor.forward"
+    if (
+        path != "srt/layers/logits_processor.py"
+        or diff.symbols != (name,)
+        or diff.issues != (("LU_PERSISTENT_EFFECT", name),)
+    ):
+        return diff
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_LIVE_UPDATE_CUDA_GRAPH.get():
+        return diff
+    from sglang.srt.live_update.cuda_graph.forward import _post_edit
+    from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused
+
+    try:
+        # Checks the entire file, including the producer and the original marker.
+        _post_edit(old, new)
+    except GraphUpdateRefused:
+        return diff
+    return msgspec.structs.replace(
+        diff, changed=(name,), issues=(), refused=(), refused_functions=()
+    )
+
+
 @lru_cache(maxsize=EDIT_CACHE_SIZE)
 def diff_source(old_src: str | bytes | None, new_src: str | bytes | None) -> FileDiff:
     """Compare complete module skeletons and retain symbols even on refusal."""

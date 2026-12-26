@@ -107,8 +107,12 @@ def _validate(fn, old, new):
             raise Refused("Mutable default")
 
 
-def apply(module: ModuleType, old_src: str, new_src: str) -> SwapReport:
+def apply(
+    module: ModuleType, old_src: str, new_src: str, *, verified_path=None
+) -> SwapReport:
     diff = differ.diff_source(old_src, new_src)
+    if verified_path and diff.refused:
+        diff = differ.graph_output_diff(verified_path, old_src, new_src, diff)
     if diff.refused:
         raise Refused(diff.refused)
     before, after = _codes(module, old_src), _codes(module, new_src)

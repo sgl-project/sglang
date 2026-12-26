@@ -28,7 +28,7 @@ from sglang.srt.live_update.dependencies import (
     producer,
 )
 from sglang.srt.live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
-from sglang.srt.live_update.differ import diff_source
+from sglang.srt.live_update.differ import diff_source, graph_output_diff
 from sglang.srt.live_update.edit_guard import CONSTRUCTORS
 from sglang.srt.live_update.kernels import KernelAdapter
 from sglang.srt.live_update.recorder import (
@@ -121,6 +121,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     live_eligible: bool = False
     fallback_level: Level | None = None
     reset_slots: tuple[str, ...] = ()
+    requires_graph_mapping: bool = False
 
 
 class Obligations(msgspec.Struct):
@@ -237,6 +238,7 @@ _TOKENIZER_INIT = (
     "srt/managers/tokenizer_manager.py::TokenizerManager.init_tokenizer_and_processor"
 )
 _MM_INIT = "srt/managers/multimodal_processor.py::import_processors"
+_GRAPH_RPC = "srt/live_update/cuda_graph/rpc.py"
 
 
 def _observed_keys(record):
@@ -247,6 +249,21 @@ def _observed_keys(record):
         record.code_as_data,
         chain.from_iterable(callers),
     )
+
+
+def _dormant_graph_rpc(records):
+    # Direct RPC is disabled by the Scheduler. Also check load, grant and caller evidence.
+    if not any(r.role == ProcessRole.HTTP for r in records):
+        return False
+    for r in records:
+        if not r.loaded_files or _GRAPH_RPC in r.loaded_files:
+            return False
+        if any(
+            k.partition("::")[0] == _GRAPH_RPC
+            for k in chain(_observed_keys(r), r.live_entries or ())
+        ):
+            return False
+    return True
 
 
 def _inactive_processors(tree, changes, records):
@@ -280,6 +297,7 @@ class _Evidence:
     """Shared by capabilities and check. Never take a majority vote over ranks."""
 
     def __init__(self, records, expected, backend, runtime, paths=None):
+        self.records = records
         self.native_only = bool(paths) and all(
             p.endswith((".cu", ".cuh")) for p in paths
         )
@@ -393,6 +411,15 @@ class _Evidence:
             ob.require(Level.FULL_RESTART)
             reasons.append("LU_PARENT_CONSUMER")
         init = name == INIT
+        if (
+            init
+            and not local
+            and path == _GRAPH_RPC
+            and self.native_only
+            and not self.errors
+        ):
+            # Retain the edge in the impact set so undo rechecks fresh records.
+            init = not _dormant_graph_rpc(self.records)
         # A graph replay cannot rebuild a worker-owned product. Apply the
         # same floor to direct edits, transitive inputs and inverse checks.
         if (
@@ -475,6 +502,7 @@ class _Planner:
         self.functions = []
         self.families = set()
         self.slots = set()
+        self.requires_graph_mapping = False
         self.resolved = {}
         for role, rank, error in evidence.errors:
             self.reject(
@@ -570,6 +598,12 @@ class _Planner:
             self.reject("LU_RESTART_REQUIRED", path)
             return
         diff = diff_source(change.old, change.new) if path.endswith(".py") else None
+        if diff and diff.refused:
+            checked = graph_output_diff(path, change.old, change.new, diff)
+            if checked is not diff:
+                self.requires_graph_mapping = True
+                self.ob.require(Level.MODEL_FORWARD)
+                diff = checked
         if diff and not (
             diff.symbols
             or diff.issues
@@ -735,6 +769,7 @@ class _Planner:
         return Plan(
             level=level,
             reset_slots=slots,
+            requires_graph_mapping=self.requires_graph_mapping,
             rerun=rerun,
             functions=tuple(self.functions),
             kernel_paths=tuple(sorted({p for p, _ in self.families})),

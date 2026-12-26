@@ -7900,6 +7900,14 @@ class Scheduler(
                     f"{recv_req.method!r} is not an RPC method; allowed: "
                     f"{', '.join(RPC_METHODS)}"
                 )
+            # Keep graph changes in the same undo journal as the source edits.
+            if (
+                recv_req.method == "live_update_cuda_graph"
+                and getattr(self, "live_update_adapter", None) is not None
+            ):
+                raise ValueError(
+                    "Use /live_update while --enable-live-update is active"
+                )
             getattr(self.weight_updater, recv_req.method)(recv_req.parameters or {})
         except Exception as e:
             error = str(e)

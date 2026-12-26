@@ -52,6 +52,9 @@ class RankStep(str, enum.Enum):
     SNAPSHOT = "snapshot"
     QUIESCE = "quiesce"
     ABORT = "abort"
+    GRAPH_PLAN = "graph_plan"
+    GRAPH_APPLY = "graph_apply"
+    GRAPH_UNDO = "graph_undo"
     SWAP_AND_FLUSH = "swap_and_flush"
     REBUILD_AND_VERIFY = "rebuild_and_verify"
     RECOVERY_VOTE = "recovery_vote"
@@ -70,6 +73,7 @@ class RankStepReply(
     step: RankStep
     ok: bool = True
     busy: bool = False
+    graph_action: str = ""
     can_stash_graphs: bool = False
     stashed_graph_epoch: str = ""
     free_bytes: int = 0
@@ -138,6 +142,8 @@ class _RankTxn:
     reversing: bool = False
     noop: bool = False
     resource_generation: int = 0
+    graph_edit: object = None
+    graph_payload: tuple | None = None
 
     def check_bindings(self, resolve):
         for path, report in self.swaps:
@@ -231,9 +237,16 @@ class RankUpdater:
             self._tx.invariants = (
                 stages.capture_scheduler_invariants(self.raw) if self.raw else None
             )
+        action = ""
+        if graph and getattr(sc, "graph_reuse_enabled", lambda: False)():
+            if not restore_epoch:
+                action = "ready"
+            elif self._last.graph_edit and self._last.graph_edit.current(sc.runner):
+                action = "undo"
         return self._reply(
             tx_id,
             RankStep.QUIESCE,
+            graph_action=action,
             record=self._snapshot(),
             can_stash_graphs=graph
             and not restore_epoch
@@ -260,7 +273,10 @@ class RankUpdater:
                 raise RuntimeError(f"Missing live module: {path}")
             if b := triton.get(path):
                 self.adapters[b.family].verify_baseline(module, old[path], b.symbols)
-            report = swap.apply(module, old[path], files[path])
+            if tx.plan.requires_graph_mapping and not tx.graph_edit:
+                raise RuntimeError("Missing verified graph edit")
+            verified = path if tx.plan.requires_graph_mapping else None
+            report = swap.apply(module, old[path], files[path], verified_path=verified)
             tx.swaps.append((path, report))
         for family in sorted(families):
             adapter = self.adapters[family]
@@ -276,14 +292,26 @@ class RankUpdater:
         if not _live_plan(plan):
             raise RuntimeError("Invalid live plan")
         tx.plan = plan
-        tx.reversing = step in (RankStep.UNDO, RankStep.FAST_UNDO)
+        tx.reversing = step in (RankStep.UNDO, RankStep.GRAPH_UNDO, RankStep.FAST_UNDO)
         if tx.signature is None:
             raise RuntimeError("Missing pre-mutation rank signature")
         graph = plan.level == Level.MODEL_FORWARD
-        if graph:
+        reuse = step in (RankStep.GRAPH_APPLY, RankStep.GRAPH_UNDO)
+        if not reuse:
+            # One peer may have refused a locally valid proposal.
+            tx.graph_edit = tx.graph_payload = None
+        if graph and not reuse:
+            if self._last and self._last.graph_edit:
+                self._last.graph_edit.step.retire()
+                self._last.graph_edit = None
             self._retire_graphs(tx, epoch)
+        elif reuse:
+            if not graph or epoch:
+                raise RuntimeError("Invalid graph reuse request")
+            if plan.invalidate_graph_archive:
+                sc.invalidate_cuda_graph_archive()
         if tx.reversing:
-            self._undo(tx, step, epoch, builds)
+            self._undo(tx, step, epoch, reuse, builds)
         else:
             self._swap(tx, old, files, builds)
         tx.resource_generation = self.resets.run_resets(
@@ -292,22 +320,26 @@ class RankUpdater:
         if not sc.flush_cache():
             raise RuntimeError("Scheduler refused cache flush")
         tx.phase = step
-        if not tx.reversing or graph and not epoch:
+        if not tx.reversing or graph and not (epoch or reuse):
             # All ranks vote before any of them starts capturing a new graph.
             if graph and self.raw:
                 stages.verify_serving_headroom(self.raw, before_capture=True)
             return {}
-        if graph:
+        if graph and not reuse:
             baseline = sc.restore_stashed_cuda_graphs(epoch)
             if baseline != tx.signature:
                 raise stages.WeightCorruptedError("Stash does not match active model")
         return self._verified(tx)
 
-    def _undo(self, tx, step, epoch, late_builds):
+    def _undo(self, tx, step, epoch, reuse, late_builds):
         # On a rejected commit the inverse is in the open transaction.
         journal = tx if step == RankStep.FAST_UNDO else self._last
         if not journal or journal.plan != tx.plan or epoch and epoch != journal.id:
             raise RuntimeError("Lost rank undo journal")
+        if reuse:
+            if journal.graph_edit is None:
+                raise RuntimeError("Missing graph undo receipt")
+            journal.graph_edit.undo(self._scheduler.runner)
         journal.undo()
         if late_builds:
             self.adapters["cuda_jit"].restore_late(late_builds)
@@ -384,7 +416,13 @@ class RankUpdater:
                 self._scheduler.evict_stashed_cuda_graphs()
             if budget:
                 stages.refresh_deepgemm_budget(budget)
+            if self._last and self._last.graph_edit and not tx.reversing:
+                self._last.graph_edit.step.retire(keep=int(tx.graph_edit is not None))
             self._last = None if tx.noop or tx.reversing else tx
+            if (graph_step := getattr(self._scheduler, "graph_step", None)) is not None:
+                from sglang.srt.live_update.cuda_jit_adapter import retire_libraries
+
+                retire_libraries(graph_step, self._last.kernels if self._last else ())
             if tx.plan and tx.plan.reenter_event_loop:
                 self._scheduler.request_event_loop_reentry()
         self._tx = None
@@ -399,6 +437,7 @@ class RankUpdater:
             if (
                 tx.phase == RankStep.REBUILD_AND_VERIFY
                 and not tx.reversing
+                and tx.graph_edit is None
                 and tx.plan.level == Level.MODEL_FORWARD
                 and self._scheduler.is_fully_idle()
                 and self._scheduler.matching_graph_epoch(tx.signature) == tx.id
@@ -409,15 +448,51 @@ class RankUpdater:
             return {}
         if step == RankStep.FAST_UNDO and tx.phase == RankStep.RECOVERY_VOTE:
             return self._mutate(tx, step, tx.plan, {}, {}, (), tx.id)
-        if tx.phase == RankStep.QUIESCE and step == RankStep.UNDO:
+        if step == RankStep.GRAPH_PLAN and tx.phase == RankStep.QUIESCE:
+            from sglang.srt.live_update.graph_bridge import prepare
+
+            plan, old, files, builds, _ = payload
+            if not (
+                plan.level == Level.MODEL_FORWARD
+                and _live_plan(plan)
+                and self._scheduler.graph_reuse_enabled()
+            ):
+                raise RuntimeError("Unexpected graph proposal")
+            validate_kernel_builds(builds)
+            tx.graph_edit = prepare(self._scheduler, plan, old, files, builds)
+            tx.phase = step
+            if tx.graph_edit:
+                tx.graph_payload = payload
+                return {"graph_action": tx.graph_edit.decision.action.value}
+            return {"graph_action": "recapture"}
+        if (
+            step == RankStep.GRAPH_APPLY
+            and tx.phase == RankStep.GRAPH_PLAN
+            and tx.graph_edit
+        ):
+            # Execute exactly the bytes and builds that this rank voted on.
+            accepted, tx.graph_payload = tx.graph_payload, None
+            return self._mutate(tx, step, *accepted)
+        if tx.phase == RankStep.QUIESCE and step in (
+            RankStep.UNDO,
+            RankStep.GRAPH_UNDO,
+        ):
             return self._mutate(tx, step, *payload)
-        if step == RankStep.SWAP_AND_FLUSH and tx.phase == RankStep.QUIESCE:
+        if step == RankStep.SWAP_AND_FLUSH and tx.phase in (
+            RankStep.QUIESCE,
+            RankStep.GRAPH_PLAN,
+        ):
             return self._mutate(tx, step, *payload)
         if step == RankStep.REBUILD_AND_VERIFY and tx.phase in (
             RankStep.SWAP_AND_FLUSH,
             RankStep.UNDO,
+            RankStep.GRAPH_APPLY,
         ):
-            stages.rebuild(self._scheduler, tx.plan.rerun, tx.signature, self.resets)
+            rerun = tx.plan.rerun
+            if tx.graph_edit:
+                tx.graph_edit.apply(self._scheduler.runner)
+                rerun = tx.graph_edit.step.stage_rerun(tx.plan)
+            stages.rebuild(self._scheduler, rerun, tx.signature, self.resets)
             tx.phase = step
             return self._verified(tx)
         raise RuntimeError(f"Unexpected {step} after {tx.phase}")
@@ -679,7 +754,13 @@ class LiveUpdateManager:
             # Before REBUILD, a successful peer has not yet proved that
             # graph teardown and the candidate left shared weights intact.
             uncertain = (
-                step in (RankStep.SWAP_AND_FLUSH, RankStep.UNDO)
+                step
+                in (
+                    RankStep.SWAP_AND_FLUSH,
+                    RankStep.UNDO,
+                    RankStep.GRAPH_APPLY,
+                    RankStep.GRAPH_UNDO,
+                )
                 and change.prepared.plan.level == Level.MODEL_FORWARD
                 and any(r.ok for r in replies)
             )
@@ -753,32 +834,63 @@ class LiveUpdateManager:
         ):
             raise _Failure("stale_prepare", "Stage or kernel inventory changed")
 
-    def _run_live(self, change, votes, end):
+    def _graph_vote(self, change, votes, end):
+        u = change.prepared
+        if change.restart or change.undo_id or u.plan.level != Level.MODEL_FORWARD:
+            return ""
+        if all(r.graph_action == "ready" for r in votes):
+            decisions = self._step(
+                change, RankStep.GRAPH_PLAN, end, **_rank_payload(change)
+            )
+            actions = {r.graph_action for r in decisions}
+            if (
+                actions == {"keep"}
+                and u.kernel_builds
+                and all(b.family == "cuda_jit" for b in u.kernel_builds)
+                and not u.plan.functions
+                and not u.plan.requires_graph_mapping
+            ):
+                return "keep"
+            if actions <= {"patch", "reinstantiate"}:
+                return "reinstantiate" if "reinstantiate" in actions else "patch"
+        if u.plan.requires_graph_mapping:
+            raise _Failure(
+                "reject", "No verified graph mapping on every rank. Use warm restart."
+            )
+        return ""
+
+    def _run_live(self, change, votes, end, graph_action):
         u = change.prepared
         graph = u.plan.level == Level.MODEL_FORWARD
         payload = _rank_payload(change)
         step = RankStep.UNDO if change.undo_id else RankStep.SWAP_AND_FLUSH
         action = "recapture"
         if graph and change.undo_id:
-            if change.stash and all(
+            if all(r.graph_action == "undo" for r in votes):
+                step, action = RankStep.GRAPH_UNDO, "undo"
+            elif change.stash and all(
                 r.stashed_graph_epoch == change.stash for r in votes
             ):
                 payload["stash_epoch"] = change.stash
                 action = "restore"
+        elif graph and graph_action:
+            action, step, payload = graph_action, RankStep.GRAPH_APPLY, {}
         elif graph and all(r.can_stash_graphs for r in votes):
             change.stash = payload["stash_epoch"] = u.tx_id
         results = self._step(change, step, end, **payload)
         if not change.undo_id or graph and action == "recapture":
             results = self._step(change, RankStep.REBUILD_AND_VERIFY, end)
-        self._finalize(change, end, results)
+        self._finalize(change, end, results, reused=step == RankStep.GRAPH_APPLY)
         if graph:
             return action
         return "undo" if change.undo_id else "keep"
 
-    def _finalize(self, change, end, results=()):
+    def _finalize(self, change, end, results=(), *, reused=False):
         # Only FINALIZE replaces the single undo record. ABORT must preserve it.
         retire = ""
-        if self.previous and change.prepared.plan.level != Level.MODEL_FORWARD:
+        if self.previous and (
+            reused or change.prepared.plan.level != Level.MODEL_FORWARD
+        ):
             retire = self.previous[0].stash
         budget = (
             min(r.free_bytes for r in results)
@@ -885,6 +997,7 @@ class LiveUpdateManager:
                 change, RankStep.QUIESCE, end, plan=u.plan, stash_epoch=epoch
             )
             self._recheck(change, votes, end)
+            graph_action = self._graph_vote(change, votes, end)
             _remaining(end)
             self._publish(change.new, self.digest, u.candidate_digest)
         except SourceRollbackFailedError as exc:
@@ -916,7 +1029,7 @@ class LiveUpdateManager:
                 self._finalize(change, end)
                 action = "noop"
             else:
-                action = self._run_live(change, votes, end)
+                action = self._run_live(change, votes, end, graph_action)
         except Exception as exc:  # noqa: BLE001 - restore the last verified tree
             self._recover(change, exc)
         self._record(change)

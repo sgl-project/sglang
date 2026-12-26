@@ -43,6 +43,7 @@ class _Slot:
     tables: dict
     pins: list
     backup_bytes: int
+    graph_step: object = None
 
 
 def _bind_pool(handle, borrow=None):
@@ -79,7 +80,12 @@ def _dispose(state):
 
 
 def _collect_retired_graphs():
+    # A backend rebuild may never query the graph planner. Reclaim templates
+    # when the owning runners retire, preserving any live rollback slot.
+    from sglang.srt.live_update.cuda_graph.registry import prune_retired_graphs
+
     gc.collect()
+    prune_retired_graphs()
     torch.cuda.empty_cache()
 
 
@@ -92,6 +98,15 @@ class SchedulerAdapter:
         self._spare_stream = None
         self._backup_bytes = 0
         self._pins = []
+        self.graph_step = None
+
+    def graph_reuse_enabled(self):
+        from sglang.srt.live_update.cuda_graph.registry import enabled
+
+        return (
+            enabled()
+            and len(getattr(self.scheduler.tp_worker, "model_runner_list", ())) <= 1
+        )
 
     @property
     def runner(self):
@@ -275,6 +290,7 @@ class SchedulerAdapter:
         for name in (*_RUNNERS, "graph_shared_output", "attn_backend", "eager_runner"):
             setattr(self.runner, name, None)
         self._pins = []
+        self.graph_step = None
         _bind_pool(None)
         stages.rounding_tables().clear()
 
@@ -299,6 +315,7 @@ class SchedulerAdapter:
             stages.rounding_tables().copy(),
             pins,
             self._backup_bytes,
+            self.graph_step,
         )
         self._detach()
         if slot.tag is not None:
@@ -346,6 +363,7 @@ class SchedulerAdapter:
             setattr(self.runner, name, value)
         stages.rounding_tables().update(slot.tables)
         self._pins = slot.pins
+        self.graph_step = slot.graph_step
         self._stash = None
         self._prewarm()
         return slot.signature
@@ -370,7 +388,16 @@ class SchedulerAdapter:
         # recapture must also start with a fresh owner, with or without a spare.
         if getattr(self.runner, "attn_backend", ...) is None:
             self.init_all_attention_backends()
-        with pool.recapture_scope(self.runner):
+        from contextlib import nullcontext
+
+        from sglang.srt.live_update.cuda_graph.registry import enabled
+
+        policy = nullcontext()
+        if enabled():
+            from sglang.srt.live_update.graph_bridge import recapture_policy
+
+            policy = recapture_policy()
+        with pool.recapture_scope(self.runner), policy:
             self.scheduler.init_all_cuda_graphs()
         self._prewarm()
 

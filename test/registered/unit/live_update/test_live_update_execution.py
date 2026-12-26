@@ -1634,6 +1634,292 @@ def test_real_deepseek_layer_recomputes_and_recovers(tmp_path, monkeypatch):
     assert manager.check({path: new}).plan.reload_weights
 
 
+@pytest.fixture
+def graph_votes(engine, monkeypatch):
+    from sglang.srt.live_update import graph_bridge
+
+    tree, group, mgr = engine
+    events = []
+
+    class Proposal:
+        def __init__(self, rank):
+            self.rank = rank
+            self.decision = SimpleNamespace(action=SimpleNamespace(value=rank.vote))
+            self.step = SimpleNamespace(
+                stage_rerun=lambda plan: (),
+                retire=lambda **kw: events.append(("retire", rank.record.rank)),
+            )
+
+        def current(self, runner):
+            return self.rank.valid
+
+        def apply(self, runner):
+            events.append(("apply", self.rank.record.rank))
+            if self.rank.fail:
+                raise RuntimeError("injected patch failure")
+
+        def undo(self, runner):
+            events.append(("undo", self.rank.record.rank))
+
+    def prepare(rank, plan, old, files, builds):
+        events.append(("plan", rank.record.rank))
+        return Proposal(rank) if rank.vote else None
+
+    monkeypatch.setattr(graph_bridge, "prepare", prepare)
+    for rank in group.ranks:
+        rank.runner, rank.valid, rank.vote = object(), True, "patch"
+        rank.graph_reuse_enabled = lambda: True
+    return tree, group, mgr, events
+
+
+@pytest.mark.parametrize("second", ["patch", "reinstantiate", ""])
+def test_graph_votes_precede_mutation_and_undo(graph_votes, second):
+    tree, group, mgr, events = graph_votes
+    initial = tree.digest()
+    group.ranks[1].vote = second
+    result = mgr.commit(initial, files={MODEL: OLD.replace("+1", "*3")})
+    assert result.success and result.graph_action == (second or "recapture")
+    assert events[:2] == [("plan", 0), ("plan", 1)]
+    assert [r.modules[MODEL].Model().forward(3) for r in group.ranks] == [9, 9]
+    if second:
+        assert events[2:] == [("apply", 0), ("apply", 1)]
+        assert "graph_apply" in result.seconds
+    else:
+        assert len(events) == 2
+    inverse = mgr.rollback()
+    assert inverse.success and inverse.tree_digest == initial
+    assert inverse.graph_action == ("undo" if second else "restore")
+    assert [r.modules[MODEL].Model().forward(3) for r in group.ranks] == [4, 4]
+    assert all(r.flushes == 2 and r.captures == int(not second) for r in group.ranks)
+    if second:
+        assert events[-2:] == [("undo", 0), ("undo", 1)]
+
+
+def test_stale_graph_receipt_forces_group_recapture(graph_votes):
+    tree, group, mgr, events = graph_votes
+    assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "*3")}).success
+    group.ranks[1].valid = False
+    assert mgr.rollback().graph_action == "recapture"
+    assert all(r.captures == 1 for r in group.ranks)
+    assert not any(kind == "undo" for kind, _ in events)
+
+
+def test_failing_patch_never_commits_a_mixed_group(graph_votes):
+    tree, group, mgr, events = graph_votes
+    initial = tree.digest()
+    group.ranks[1].fail = True
+    result = mgr.commit(initial, files={MODEL: OLD.replace("+1", "*3")})
+    assert result.error_code == "recovered_via_warm_restart"
+    assert tree.digest() == initial and len(group.restarts) == 1
+
+
+def test_patch_retires_previous_stash_on_all_ranks(graph_votes):
+    tree, group, mgr, events = graph_votes
+    group.ranks[1].vote = ""
+    first = mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "*3")})
+    assert first.graph_action == "recapture"
+    group.ranks[1].vote = "patch"
+    assert mgr.commit(tree.digest(), files={MODEL: OLD}).graph_action == "patch"
+    assert all(not r.stashed_graph_epoch and r.evictions == 1 for r in group.ranks)
+    assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "*4")}).success
+    assert events[-2:] == [("retire", 0), ("retire", 1)]
+
+
+def test_graph_view_excludes_stashed_and_unrecognized_graphs():
+    from sglang.srt.live_update.graph_bridge import serving_ids
+
+    def wrap(graph):
+        return SimpleNamespace(backend=SimpleNamespace(_graphs={0: graph}))
+
+    a, b, c = object(), object(), object()
+    runner = SimpleNamespace(
+        eager_runner=None,
+        decode_cuda_graph_runner=wrap(a),
+        prefill_cuda_graph_runner=wrap(SimpleNamespace(_segments=[b, c])),
+    )
+    assert serving_ids(runner) == {id(a), id(b), id(c)}
+    runner.prefill_cuda_graph_runner = object()
+    assert not serving_ids(runner)
+
+
+def test_only_one_live_update_control_plane(monkeypatch):
+    from sglang.srt.managers import scheduler
+
+    calls = []
+    updater = SimpleNamespace(live_update_cuda_graph=calls.append)
+    sc = SimpleNamespace(weight_updater=updater, live_update_adapter=object())
+    req = SimpleNamespace(method="live_update_cuda_graph", parameters={"op": "status"})
+    monkeypatch.setattr(
+        scheduler, "control_request_all_gather_object", lambda error: [error]
+    )
+    dispatch = scheduler.Scheduler.handle_rpc_request
+    assert not dispatch(sc, req).success and not calls
+    sc.live_update_adapter = None
+    assert dispatch(sc, req).success and calls == [req.parameters]
+
+
+def test_native_reuse_requires_verified_sites(monkeypatch):
+    from sglang.srt.live_update import graph_bridge, graph_op_policies
+    from sglang.srt.live_update.cuda_graph import driver, route_warp
+    from sglang.srt.live_update.cuda_graph.spec import (
+        GraphUpdateRefused,
+        KernelRef,
+        KernelSwap,
+    )
+
+    binding = SimpleNamespace(manifest=object(), module=object())
+    adapter = SimpleNamespace(graph_bindings=lambda build: (binding, binding))
+    entry = SimpleNamespace(sites=[], record_errors={})
+    builds = [SimpleNamespace(name="cuda_jit:test")]
+    ref = KernelRef(name="activation", func=1)
+    swap = KernelSwap(
+        old=ref, new=KernelRef(name="activation", func=2), canary_verified=True
+    )
+    monkeypatch.setattr(driver, "is_kernel_node", lambda n: True)
+    monkeypatch.setattr(driver, "kernel_node_at", lambda n: ref)
+    monkeypatch.setattr(driver, "func_module", lambda f: 7)
+    monkeypatch.setattr(route_warp, "is_local_route_warp", lambda mf: False)
+    monkeypatch.setattr(
+        graph_op_policies, "build_cuda_jit_graph_swaps", lambda **kw: ([swap], {})
+    )
+    with pytest.raises(GraphUpdateRefused):
+        graph_bridge._native(adapter, builds, [entry])
+    binding.manifest = SimpleNamespace(
+        exports=("run_activation",),
+        deps=(("kernels/jit/csrc/elementwise/activation.cuh", "old"),),
+    )
+    entry.sites = [SimpleNamespace(op="cuda_jit/test/run_activation", nodes=(1,))]
+    swaps, _, _ = graph_bridge._native(adapter, builds, [entry])
+    assert swaps[0].source_modules == (7,)
+    swap = msgspec.structs.replace(swap, canary_verified=False)
+    with pytest.raises(GraphUpdateRefused):
+        graph_bridge._native(adapter, builds, [entry])
+
+
+def test_library_retirement_requires_all_graphs_and_no_inverse(monkeypatch):
+    from collections import Counter
+
+    from sglang.kernels.jit.utils.compile import loader
+    from sglang.srt.live_update.cuda_graph import driver
+    from sglang.srt.live_update.cuda_graph.step import GraphStep
+
+    runtime = cuda._Bindings()
+    monkeypatch.setattr(cuda, "_RUNTIME", runtime)
+    released = []
+    monkeypatch.setattr(
+        loader, "unload_jit", lambda module: released.append(module.index)
+    )
+    monkeypatch.setattr(driver, "func_module", lambda handle: handle)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def binding(i):
+        b = KernelBuild(
+            name="cuda_jit:example",
+            family="cuda_jit",
+            path=f"/test/a2-module-{i}.so",
+            digest=str(i),
+            is_baseline=i == 1,
+        )
+        module = SimpleNamespace(index=i, _lu_query_module_function=lambda: i)
+        return SimpleNamespace(module=module, build=b)
+
+    base, old, new = map(binding, [1, 2, 3])
+    runtime.active["example"] = new
+    runtime.resident = {
+        ("example", item.build.digest): item for item in (base, old, new)
+    }
+    runtime.extra_loads = 2
+    active, stashed = object(), object()
+    view = SimpleNamespace(
+        all_live_entries=lambda: [active, stashed],
+        entries=lambda: [active],
+        unpatchable=lambda: (),
+    )
+    refs = Counter()
+    step = GraphStep(SimpleNamespace(registry=view, references=lambda receipts: refs))
+    cuda.retire_libraries(step, ())
+    assert not released
+    view.all_live_entries = view.entries
+    cuda.retire_libraries(step, [(cuda.CudaJitKernelAdapter, [old.build], [new.build])])
+    assert not released
+    refs[2] = 1
+    cuda.retire_libraries(step, ())
+    assert not released
+    refs.clear()
+    query = new.module._lu_query_module_function
+    new.module._lu_query_module_function = None
+    cuda.retire_libraries(step, ())
+    assert not released
+    new.module._lu_query_module_function = query
+    cuda.retire_libraries(step, ())
+    cuda.retire_libraries(step, ())
+    assert released == [2] and runtime.extra_loads == 1
+    assert set(runtime.resident) == {("example", "1"), ("example", "3")}
+
+
+@pytest.mark.parametrize("target", ["x.neg()", "x.tanh()"])
+def test_unproven_tensor_ownership_still_restarts(tmp_path, monkeypatch, target):
+    monkeypatch.setenv("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+    body = "class Model:\n    def forward(self, x):\n        y = x.neg()\n        return y\n"
+    stmt = "y.add_(3)" if target == "x.neg()" else "y.neg_()"
+    candidate = body.replace("x.neg()", target).replace(
+        "return y", stmt + "\n        return y"
+    )
+    tree = SourceTree(str(tmp_path))
+    tree.write({MODEL: body, SAMPLER: SAMPLE})
+    mgr = LiveUpdateManager(tree, Group(tree), **FLAGS)
+    result = mgr.prepare({MODEL: candidate}, tree.digest())
+    assert any("LU_PERSISTENT_EFFECT" in r for r in result.plan.refused)
+    assert not result.success and tree.read(MODEL) == body
+
+
+def test_post_logits_needs_every_graph_vote_before_publication(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from sglang.srt.live_update import differ, graph_bridge
+    from sglang.srt.live_update.cuda_graph import forward
+
+    path = forward.LOGITS_PATH
+    old = (Path(forward.__file__).parents[3] / path).read_text()
+    producer = "                logits = self._get_logits(pruned_states, lm_head, logits_metadata)"
+    assert old.count(producer) == 1
+    new = old.replace(producer, producer + "\n                logits.mul_(-1.0)")
+    diff = differ.diff_source(old, new)
+    monkeypatch.setenv("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "0")
+    assert differ.graph_output_diff(path, old, new, diff) is diff
+    monkeypatch.setenv("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
+    assert differ.graph_output_diff(MODEL, old, new, diff) is diff
+    assert differ.graph_output_diff(path, old, new, diff).changed == (
+        "LogitsProcessor.forward",
+    )
+    for bad in (
+        new.replace("logits.mul_(-1.0)", "self.pool.clear()"),
+        new + "\nother_global = 1\n",
+        new.replace("logits.mul_(-1.0)", "logits.mul_(self.scale)"),
+    ):
+        rejected = differ.diff_source(old, bad)
+        assert differ.graph_output_diff(path, old, bad, rejected) is rejected
+
+    tree = SourceTree(str(tmp_path))
+    tree.write({MODEL: OLD, SAMPLER: SAMPLE, path: old})
+    group = Group(tree)
+    for rank in group.ranks:
+        rank.record = msgspec.structs.replace(
+            rank.record,
+            loaded_files=(path,),
+            functions={forward.FORWARD: {Stage.GRAPHS: ()}},
+        )
+        rank.graph_reuse_enabled = lambda: True
+    monkeypatch.setattr(graph_bridge, "prepare", lambda *args: None)
+    mgr = LiveUpdateManager(tree, group, **FLAGS)
+    initial = tree.digest()
+    result = mgr.commit(initial, files={path: new})
+    assert result.error_code == "reject" and result.plan.requires_graph_mapping
+    assert group.steps[-2:] == [RankStep.GRAPH_PLAN, RankStep.ABORT]
+    assert not group.restarts and not any(rank.closed for rank in group.ranks)
+    assert tree.digest() == initial and tree.read(path) == old
+
+
 def _replace_workers(group, tree, monkeypatch):
     """A restarted worker has new evidence and no in-process undo journal."""
 
@@ -1977,6 +2263,22 @@ def test_runtime_abort_requires_every_rank_to_flush(engine, monkeypatch):
     monkeypatch.setattr(last, "flush_cache", lambda: False)
     assert mgr.commit(original, files=patch).error_code == "unhealthy"
     assert not mgr.status().ready and tree.digest() == original
+
+
+def test_corrupt_graph_plan_keeps_gates_closed(graph_votes, monkeypatch):
+    from sglang.srt.live_update import graph_bridge
+
+    tree, group, mgr, _ = graph_votes
+    initial = mgr.digest
+
+    def bad_probe(*args):
+        raise stages.WeightCorruptedError("probe damaged model")
+
+    monkeypatch.setattr(graph_bridge, "prepare", bad_probe)
+    resp = mgr.commit(initial, files={MODEL: OLD.replace("+1", "+2")})
+    assert resp.error_code == "unhealthy" and not mgr.status().ready
+    assert tree.digest() == initial and all(r.closed for r in group.ranks)
+    assert mgr.restart().success and group.restarts[-1]["reload_weights"]
 
 
 def test_lost_observation_cannot_finalize_or_use_stash(engine, monkeypatch):
