@@ -193,13 +193,11 @@ class Hf3fsUsrBioClient(Hf3fsClient):
             [
                 len(offsets) > self.entries,
                 len(offsets) != len(sizes),
-                all(
-                    [
-                        offset < 0 or offset + size > self.size
-                        for offset, size in zip(offsets, sizes)
-                    ]
+                any(
+                    offset < 0 or offset + size > self.size
+                    for offset, size in zip(offsets, sizes)
                 ),
-                all([size > self.bytes_per_page for size in sizes]),
+                any(size > self.bytes_per_page for size in sizes),
             ]
         ):
             self.close()
