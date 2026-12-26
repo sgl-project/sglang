@@ -8,6 +8,8 @@ GPU / distributed init (the fold group is monkeypatched).
 
 from types import SimpleNamespace
 
+import pytest
+
 from sglang.multimodal_gen.configs.models.encoders import (
     EncoderConfig,
     ImageEncoderConfig,
@@ -15,6 +17,7 @@ from sglang.multimodal_gen.configs.models.encoders import (
 )
 from sglang.multimodal_gen.configs.models.encoders.t5 import T5Config
 from sglang.multimodal_gen.configs.pipeline_configs import PipelineConfig
+from sglang.multimodal_gen.runtime.distributed.utils import RankGenerator
 from sglang.multimodal_gen.runtime.models.encoders import base as _base_mod
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     FOLD_MIN_HIDDEN_SIZE,
@@ -274,7 +277,9 @@ def _finalize(
         lambda config: SimpleNamespace(world_size=group_size),
     )
     monkeypatch.setattr(
-        _base_mod, "group_has_measured_topology", lambda group: measured
+        _base_mod,
+        "group_has_measured_topology",
+        lambda group, workers_per_node: measured,
     )
     enc = _enc(hidden, heads, inter)
     enc.parallel_folding_mode = mode
@@ -318,6 +323,39 @@ def test_finalize_fold_ignores_size_but_needs_divisible(monkeypatch):
 def test_finalize_mode_none_is_noop(monkeypatch):
     # nothing proposed -> stays replicated regardless of policy.
     assert _finalize(monkeypatch, 5120, 32, 32768, "auto", mode=None) is None
+
+
+@pytest.mark.parametrize(
+    ("torchrun", "local_size", "expected"),
+    [
+        (True, "3", ["sp", None, "sp"]),
+        (True, "", [None, None, None]),
+        (False, "3", [None, None, None]),
+    ],
+)
+def test_auto_folds_only_node_local_sp_groups(
+    monkeypatch, torchrun, local_size, expected
+):
+    # Two nodes with three workers each, even though each can see eight GPUs.
+    groups = RankGenerator(1, 2, 1, 1, 3, "tp-sp-pp-cfg-dp").get_ranks("sp")
+    if torchrun:
+        monkeypatch.setenv("TORCHELASTIC_RUN_ID", "test")
+    else:
+        monkeypatch.delenv("TORCHELASTIC_RUN_ID", raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", local_size)
+    monkeypatch.setattr(_base_mod.torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(
+        _base_mod.torch.cuda, "can_device_access_peer", lambda a, b: True
+    )
+    decisions = []
+    for ranks in groups:
+        group = SimpleNamespace(world_size=len(ranks), ranks=ranks)
+        monkeypatch.setattr(_base_mod, "get_folding_tp_group", lambda config: group)
+        enc = _enc(5120, 64, 25600)
+        enc.parallel_folding_mode = "sp"
+        finalize_encoder_folding(enc)
+        decisions.append(enc.parallel_folding_mode)
+    assert decisions == expected
 
 
 # --- config defaults ---------------------------------------------------------
