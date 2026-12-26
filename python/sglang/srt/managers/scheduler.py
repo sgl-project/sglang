@@ -1221,9 +1221,17 @@ class Scheduler(
             if selectable_tokens:
                 selectable_sequences = []
                 for end_token in selectable_tokens:
-                    token_ids = self.tokenizer.encode(
-                        end_token, add_special_tokens=False
-                    )
+                    # Native id avoids encode() splitting special tokens.
+                    native_id = self.tokenizer.convert_tokens_to_ids(end_token)
+                    if (
+                        native_id is not None
+                        and native_id != self.tokenizer.unk_token_id
+                    ):
+                        token_ids = [native_id]
+                    else:
+                        token_ids = self.tokenizer.encode(
+                            end_token, add_special_tokens=False
+                        )
                     if not token_ids:
                         raise ValueError(
                             f"Request-selectable reasoning terminator {end_token!r} "
