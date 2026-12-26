@@ -1226,8 +1226,18 @@ def chunk_kda(
         scale = k.shape[-1] ** -0.5
 
     if use_qk_l2norm_in_kernel:
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
+        from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
+            kda_qkv_pack,
+            supports_kda_qkv_pack,
+        )
+
+        if supports_kda_qkv_pack(q, k, v):
+            # Read the conv output's strided Q/K/V directly. Preserve the
+            # l2norm reduction/division, but omit temporary Q/K copies.
+            q, k, v = kda_qkv_pack(q, k, v)
+        else:
+            q = l2norm_fwd(q.contiguous())
+            k = l2norm_fwd(k.contiguous())
 
     # Returns o [B, T, H, V] when output_intermediate_states=False, or (o, h [B, NT, H, V, K]) when output_intermediate_states=True.
     return chunk_kda_fwd(
