@@ -1,15 +1,17 @@
 """Check GGUF decode, Q8_1 offsets and partial MMA tiles against independent FP32 math."""
 
 import unittest
+from functools import partial
 
 import gguf
 import torch
 from gguf import GGMLQuantizationType as Q
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import get_ci_test_range
+from sglang.kernels.jit.utils import get_ci_test_range, parallel_compile
 from sglang.kernels.ops.gemm.gguf_mmq_few import (
     FORMATS,
+    _jit_gguf_mmq_few_module,
     _min_rows,
     _whole_stages,
     can_use_gguf_mmq_few,
@@ -18,7 +20,7 @@ from sglang.kernels.ops.gemm.gguf_mmq_few import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.gguf import packed_weight
 
-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 class TestMMQFewPolicy(unittest.TestCase):
@@ -54,6 +56,16 @@ class TestMMQFewPolicy(unittest.TestCase):
     "Ampere through Blackwell required",
 )
 class TestGGUFMMQFew(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.activation_formats = get_ci_test_range(list(FORMATS), [Q.Q4_K])
+        parallel_compile(
+            partial(_jit_gguf_mmq_few_module, int(q), dtype)
+            for q in FORMATS
+            for dtype in (torch.bfloat16, torch.float16, torch.float32)
+            if dtype == torch.bfloat16 or q in cls.activation_formats
+        )
+
     @torch.inference_mode()
     def test_layout_guards(self):
         x = torch.ones((8, 2048), dtype=torch.float16, device="cuda")
@@ -76,7 +88,7 @@ class TestGGUFMMQFew(unittest.TestCase):
 
     @torch.inference_mode()
     def test_activation_dtypes(self):
-        for q in get_ci_test_range(list(FORMATS), [Q.Q4_K]):
+        for q in self.activation_formats:
             raw = packed_weight(q, 128, 2048, 34)
             weight = torch.from_numpy(raw).cuda()
             ref = torch.from_numpy(gguf.dequantize(raw, q))

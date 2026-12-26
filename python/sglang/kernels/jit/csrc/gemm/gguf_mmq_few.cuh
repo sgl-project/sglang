@@ -58,6 +58,9 @@ SGL_DEVICE Accumulator mma_m16n8k16_s8(const int (&a)[2], int b) {
       : "r"(a[0]), "r"(a[1]), "r"(b));
   return d;
 }
+SGL_DEVICE void prefetch_global_l2(uintptr_t address) {
+  asm volatile("prefetch.global.L2 [%0];" : : "l"(address));
+}
 SGL_DEVICE void cp_async_commit_group() {
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -666,7 +669,7 @@ __launch_bounds__(128, 1) static __global__ void mul_mat_q_few(
   const auto begin = reinterpret_cast<uintptr_t>(x + int64_t(row0) * stride_row_x);
   const auto end = begin + min(nrows, nrows_x - row0) * stride_row_x;
   for (uintptr_t p = (begin & ~uintptr_t(127)) + 128 * tid; p < end; p += 128 * nwarps * warp_size) {
-    asm volatile("prefetch.global.L2 [%0];" : : "l"(p));
+    device::gguf::ptx::prefetch_global_l2(p);
   }
 #endif
 
@@ -845,6 +848,7 @@ void gguf_mmq_few(
   const int64_t units = k / QK_K;
   auto n = SymbolicSize{"rows"};
   TensorMatcher({n, units * bytes}).with_dtype<uint8_t>().with_device(device).verify(weight);
+  // Only the buffer ends must align. Individual rows may start inside a 16-byte chunk.
   CHECK_HOST(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0);
   const auto width = n.unwrap();
   CHECK_HOST(width > 0 && width <= INT32_MAX - rows && weight.numel() % 16 == 0);
