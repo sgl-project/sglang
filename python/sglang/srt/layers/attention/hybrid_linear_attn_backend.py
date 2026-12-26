@@ -1635,6 +1635,7 @@ def _recon_kernel(
     BV: tl.constexpr,
     BK: tl.constexpr,
     NVB: tl.constexpr,
+    K_HEAD_GROUP: tl.constexpr,
     USE_PTX: tl.constexpr,
     HAS_TRACK: tl.constexpr,
     s_l,
@@ -1661,6 +1662,7 @@ def _recon_kernel(
     pid_r = tl.program_id(1)
     pid2 = tl.program_id(2)
     hv = pid2 // NVB
+    hk = hv // K_HEAD_GROUP
     vb = pid2 % NVB
     pool = tl.load(pool_ptr + pid_r).to(tl.int64)
     cache = tl.load(cache_ptr + pid_r).to(tl.int64)
@@ -1724,7 +1726,7 @@ def _recon_kernel(
                 + pid_l * ck_l
                 + cache * ck_slot
                 + t * ck_t
-                + hv * ck_hv
+                + hk * ck_hv
                 + o_k * ck_k,
                 mask=mk,
                 other=0.0,
@@ -1789,6 +1791,11 @@ def _reconstruct_ssm_from_tuples(
     block = u_cache.shape[2]
     if R == 0 or block == 0:
         return
+    ck_heads = int(k_cache.shape[3])
+    assert HV % ck_heads == 0, (
+        f"k_cache heads ({ck_heads}) must divide HV ({HV})"
+    )
+    k_head_group = HV // ck_heads
     BV = 32
     BK = triton.next_power_of_2(K)
     NVB = triton.cdiv(V, BV)
@@ -1816,6 +1823,7 @@ def _reconstruct_ssm_from_tuples(
         BV,
         BK,
         NVB,
+        k_head_group,
         _REPLAY_USE_PTX if use_ptx is None else use_ptx,
         has_track,
         *ssm_states.stride(),

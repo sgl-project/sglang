@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.gemm.sm120_router_gemv import can_use_sm120_router_gemv
 from sglang.kernels.ops.moe.smallm_router_gfx950 import glm_moe_topk_output
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -29,6 +31,17 @@ class TestSmallMRouterBatchInvariant(CustomTestCase):
         ):
             with self.assertRaises(AttributeError):
                 glm_moe_topk_output(layer, hidden)
+
+    def test_sm120_router_gemv_respects_batch_invariant_mode(self):
+        hidden = torch.zeros(4, 2048, dtype=torch.bfloat16)
+        weight = torch.zeros(256, 2048, dtype=torch.bfloat16)
+        layer = SimpleNamespace(is_moe_router=True)
+        with envs.SGLANG_SM120_ROUTER_NOSPLITK.override(True):
+            with patch(
+                "sglang.kernels.ops.gemm.sm120_router_gemv.is_batch_invariant_mode_enabled",
+                return_value=True,
+            ):
+                self.assertFalse(can_use_sm120_router_gemv(hidden, weight, None, layer))
 
 
 if __name__ == "__main__":
