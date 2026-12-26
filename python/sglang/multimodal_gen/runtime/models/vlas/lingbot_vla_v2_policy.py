@@ -32,6 +32,9 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     ActionModel,
     ExpertConfig,
     PrefixModel,
+    _PackedKVCache,
+    is_sm100_or_sm103_device,
+    lingbot_vla_prefix_runtime,
 )
 
 
@@ -178,6 +181,8 @@ class LingbotVlaV2Policy(nn.Module):
         self.action_dim = expert.action_dim
         self.action_graph = None
         self.grouped_action_graph = None
+        self.prefix_graph = None
+        self.grouped_prefix_graph = None
 
     @classmethod
     def from_pretrained(
@@ -236,6 +241,17 @@ class LingbotVlaV2Policy(nn.Module):
                 model.grouped_action_graph = VLATensorGraphRunner(
                     "LingBot grouped action", enabled=True, max_entries=2
                 )
+                if (
+                    not robotwin
+                    and dtype == torch.bfloat16
+                    and is_sm100_or_sm103_device(device)
+                ):
+                    model.prefix_graph = VLATensorGraphRunner(
+                        "LingBot prefix", enabled=True, max_entries=1
+                    )
+                    model.grouped_prefix_graph = VLATensorGraphRunner(
+                        "LingBot grouped prefix", enabled=True, max_entries=2
+                    )
         return model.requires_grad_(False).eval()
 
     def _denoise_ten_steps(
@@ -244,6 +260,19 @@ class LingbotVlaV2Policy(nn.Module):
         kv = zip(cache[::2], cache[1::2], strict=True)
         return (
             self.action_model(state, noise, (tuple(kv), mask, offset), 10, quality),
+        )
+
+    def _denoise_ten_steps_packed(
+        self, state, noise, mask, offset, k_all, v_all, quality="lossless"
+    ):
+        return (
+            self.action_model(
+                state,
+                noise,
+                (_PackedKVCache(k_all, v_all), mask, offset),
+                10,
+                quality,
+            ),
         )
 
     @torch.inference_mode()
@@ -263,6 +292,7 @@ class LingbotVlaV2Policy(nn.Module):
             num_steps,
             quality,
             self.action_graph if enable_cuda_graph else None,
+            self.prefix_graph if enable_cuda_graph else None,
         )[0]
 
     @torch.inference_mode()
@@ -288,7 +318,14 @@ class LingbotVlaV2Policy(nn.Module):
             if enable_cuda_graph and len(seeds) in (2, 4)
             else None
         )
-        return self._predict(observation, noise, num_steps, quality, graph)
+        prefix_graph = (
+            self.grouped_prefix_graph
+            if enable_cuda_graph and len(seeds) in (2, 4)
+            else None
+        )
+        return self._predict(
+            observation, noise, num_steps, quality, graph, prefix_graph
+        )
 
     def _noise(self, noise, seed):
         dtype = self.action_model.state_proj.weight.dtype
@@ -310,11 +347,20 @@ class LingbotVlaV2Policy(nn.Module):
             noise = noise.to(self.device)
         return noise
 
-    def _predict(self, observation, noise, num_steps, quality, graph):
+    def _predict(
+        self, observation, noise, num_steps, quality, graph, prefix_graph=None
+    ):
         if type(num_steps) is not int or num_steps < 1:
             raise ValueError("num_steps must be a positive integer")
         quality = normalize_quality(quality)
         dtype = noise.dtype
+        grid_thw_raw = observation.get("image_grid_thw")
+        grid_thw_key = (
+            tuple(int(v) for v in grid_thw_raw.reshape(-1).tolist())
+            if isinstance(grid_thw_raw, torch.Tensor)
+            and grid_thw_raw.device.type == "cpu"
+            else None
+        )
         with torch.autocast(self.device.type, enabled=False):
             obs = {
                 k: v.to(
@@ -324,17 +370,22 @@ class LingbotVlaV2Policy(nn.Module):
                 for k, v in observation.items()
             }
             state = obs.pop("state")
-            prefix = self.prefix_model(**obs, quality=quality)
+            with lingbot_vla_prefix_runtime(prefix_graph, grid_thw_key):
+                prefix = self.prefix_model(**obs, quality=quality)
             if graph is not None and num_steps == 10:
                 kv, mask, offset = prefix
-                inputs = (
-                    state,
-                    noise,
-                    mask,
-                    offset,
-                    *(t for pair in kv for t in pair),
-                )
-                denoise = partial(self._denoise_ten_steps, quality=quality)
+                if isinstance(kv, _PackedKVCache):
+                    inputs = (state, noise, mask, offset, kv.k_all, kv.v_all)
+                    denoise = partial(self._denoise_ten_steps_packed, quality=quality)
+                else:
+                    inputs = (
+                        state,
+                        noise,
+                        mask,
+                        offset,
+                        *(t for pair in kv for t in pair),
+                    )
+                    denoise = partial(self._denoise_ten_steps, quality=quality)
                 # Graph replay overwrites its output. Own the returned action chunk.
                 actions = graph.run(denoise, inputs, key=quality)[0].clone()
             else:
