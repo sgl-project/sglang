@@ -1931,7 +1931,10 @@ class LogitsProcessor(nn.Module):
                 lm_head.weight.shape[0],
             ):
                 out = None
-            use_mm_out_dtype = _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
+            use_mm_out_dtype = (
+                not (_is_npu or _is_cpu)
+                and _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
+            )
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
             if use_mm_out_dtype and (

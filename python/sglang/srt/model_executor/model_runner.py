@@ -933,7 +933,7 @@ class ModelRunner:
         self.expert_location_updater = ExpertLocationUpdater()
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
-        self.sampler = create_sampler()
+        self.sampler = create_sampler(model_type=self.model_config.hf_config.model_type)
         self.load_model()
         self._prepare_loaded_model()
 

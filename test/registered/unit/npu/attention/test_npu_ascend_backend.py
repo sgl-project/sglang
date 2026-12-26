@@ -1272,5 +1272,127 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
 
 
+class TestForwardMixedReturnLse(CustomTestCase):
+    def test_mixed_batch_forwards_return_lse(self):
+        """forward_mixed must carry the return_lse keyword into forward_extend.
+
+        The dispatcher routes MIXED batches to forward_mixed; dropping the
+        keyword there raised TypeError for models (IQuest-Q1) that always ask
+        for LSE, before forward_extend could serve the request.
+        """
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        seen = []
+
+        def fake_forward_extend(*args, **kwargs):
+            seen.append(kwargs)
+            return "attn_out"
+
+        backend.forward_extend = fake_forward_extend
+        q = torch.zeros(3, dtype=torch.bfloat16)
+        out = backend.forward_mixed(
+            q,
+            q,
+            q,
+            SimpleNamespace(),
+            SimpleNamespace(forward_mode=ForwardMode.MIXED),
+            return_lse=True,
+        )
+        self.assertEqual(out, "attn_out")
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0]["return_lse"], True)
+
+
+class TestMhaLseWindowedGather(CustomTestCase):
+    def _run(self, *, seq_lens, query_lens, sliding_window_size):
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+        head_dim, kv_heads, heads = 8, 1, 2
+        pool_size = max(seq_lens)
+        key_cache = torch.arange(
+            pool_size * kv_heads * head_dim, dtype=torch.bfloat16
+        ).view(pool_size, kv_heads, head_dim)
+        pool = SimpleNamespace(
+            get_key_buffer=lambda _layer_id: key_cache,
+            get_value_buffer=lambda _layer_id: key_cache,
+        )
+        req_to_token = torch.arange(pool_size, dtype=torch.int32).view(1, -1)
+
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.use_mla = False
+        backend.graph_mode = False
+        backend.use_quant_flash_attn = False
+        backend.use_alibi = False
+        backend.attn_cp_size = 1
+        backend.dcp_size = 1
+        backend.is_hybrid_swa = False
+        backend.fia_mask = torch.zeros(8, 8, dtype=torch.bool)
+        backend.token_to_kv_pool = pool
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+        backend.forward_metadata = SimpleNamespace()
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            is_cross_attention=False,
+            attn_type=None,
+            logit_cap=0,
+            tp_q_head_num=heads,
+            tp_k_head_num=kv_heads,
+            tp_v_head_num=kv_heads,
+            qk_head_dim=head_dim,
+            v_head_dim=head_dim,
+            sliding_window_size=sliding_window_size,
+            scaling=head_dim**-0.5,
+        )
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(sum(query_lens), dtype=torch.int64),
+            req_pool_indices=torch.zeros(1, dtype=torch.int64),
+            seq_lens=torch.tensor(seq_lens),
+            seq_lens_cpu=torch.tensor(seq_lens),
+            seq_lens_sum=sum(seq_lens),
+            out_cache_loc=torch.arange(sum(query_lens)),
+            extend_num_tokens=sum(query_lens),
+            extend_seq_lens_cpu=query_lens,
+        )
+        q = torch.zeros(sum(query_lens), heads, head_dim, dtype=torch.bfloat16)
+
+        calls = []
+
+        def fake_fia(query, key, value, **kwargs):
+            calls.append(SimpleNamespace(query=query, key=key, **kwargs))
+            lse = torch.zeros(1, heads, query.shape[1], 1)
+            return torch.zeros_like(query), lse
+
+        with patch(
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+            ".torch_npu.npu_fused_infer_attention_score",
+            side_effect=fake_fia,
+        ):
+            _output, lse = backend._forward_mha_with_lse(
+                q, None, None, layer, batch, save_kv_cache=False
+            )
+        return calls, lse
+
+    def test_prefix_past_the_window_gathers_only_the_window(self):
+        calls, lse = self._run(
+            seq_lens=[5000], query_lens=[100], sliding_window_size=4096
+        )
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        # prefix=4900, window=4096: keys come from [804, 5000).
+        self.assertEqual(call.key.shape[1], 4196)
+        self.assertEqual(call.sparse_mode, 4)
+        self.assertEqual(call.pre_tokens, 4096)
+        self.assertEqual(call.next_tokens, 0)
+        self.assertEqual(tuple(lse.shape), (100, 2))
+
+    def test_full_attention_keeps_the_whole_prefix(self):
+        calls, _ = self._run(seq_lens=[500], query_lens=[100], sliding_window_size=-1)
+        self.assertEqual(calls[0].key.shape[1], 500)
+        self.assertEqual(calls[0].sparse_mode, 3)
+        self.assertEqual(calls[0].next_tokens, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

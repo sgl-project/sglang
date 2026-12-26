@@ -125,7 +125,7 @@ def softmax_sample(
     return softmax_jit.softmax_sample(logits, temperatures, top_ks=top_ks, out=out)
 
 
-def argmax(logits: torch.Tensor) -> torch.Tensor:
+def argmax(logits: torch.Tensor, *, npu_torch_native: bool = False) -> torch.Tensor:
     """Row-wise int64 argmax of ``[rows, vocab]``; a value tie takes the lowest index.
 
     The CUDA JIT kernel never picks a NaN; the NPU kernel and torch fallback
@@ -146,6 +146,8 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
         ):
             from sgl_kernel_npu.operators.sample import row_argmax
 
+            if npu_torch_native:
+                return row_argmax(logits, impl="torch_native")
             return row_argmax(logits)
         return torch.argmax(logits, dim=-1)
 
