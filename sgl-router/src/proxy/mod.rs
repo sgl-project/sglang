@@ -559,7 +559,28 @@ impl Proxy {
                 }
                 BreakerOutcome::Success => {
                     let breaker_for_hook = Arc::clone(breaker);
+                    let log_worker = worker.to_owned();
+                    let log_engine_rid = abort_rid.map(str::to_owned);
+                    let idle_timeout = self.stream_idle_timeout;
                     Some(Box::new(move |end| {
+                        match end.reason {
+                            sse::StreamEndReason::IdleTimeout => {
+                                tracing::warn!(
+                                    worker = log_worker.as_str(),
+                                    engine_rid = log_engine_rid.as_deref().unwrap_or(""),
+                                    idle_timeout = ?idle_timeout,
+                                    "upstream stream idle timeout",
+                                );
+                            }
+                            sse::StreamEndReason::UpstreamError => {
+                                tracing::warn!(
+                                    worker = log_worker.as_str(),
+                                    engine_rid = log_engine_rid.as_deref().unwrap_or(""),
+                                    "upstream stream error",
+                                );
+                            }
+                            _ => {}
+                        }
                         if end.reason == sse::StreamEndReason::Completed {
                             abort.disarm();
                         }

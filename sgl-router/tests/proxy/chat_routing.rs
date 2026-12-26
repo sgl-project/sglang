@@ -69,6 +69,10 @@ fn config_for(_worker_url: &str) -> Config {
 }
 
 fn build_ctx_with_worker(url: &str) -> Arc<AppContext> {
+    build_ctx_with_worker_and_proxy(url, Proxy::new(TEST_TIMEOUT).unwrap())
+}
+
+fn build_ctx_with_worker_and_proxy(url: &str, proxy: Proxy) -> Arc<AppContext> {
     let cfg = config_for(url);
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
     let registry = Arc::new(WorkerRegistry::default());
@@ -83,8 +87,13 @@ fn build_ctx_with_worker(url: &str) -> Arc<AppContext> {
     let policies = Arc::new(build_policy_registry(&cfg).unwrap());
     // Per-request worker URLs flow from the registry through
     // `forward_*_to(&worker.url, ...)`; the proxy itself is URL-less.
-    let proxy = Arc::new(Proxy::new(TEST_TIMEOUT).unwrap());
-    Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
+    Arc::new(AppContext::new(
+        cfg,
+        tokenizers,
+        Arc::new(proxy),
+        registry,
+        policies,
+    ))
 }
 
 /// Expire requests after 50ms; keep the janitor handle alive during the test.
@@ -1983,6 +1992,14 @@ async fn streaming_clean_completion_records_ok() {
 
 #[tokio::test]
 async fn streaming_error_event_then_transport_failure_records_upstream_error() {
+    prime_tracing_callsites();
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(VecWriter(buf.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
     let worker = crate::common::mock_worker::MockWorker::start_returning_partial_body(
         StatusCode::OK,
         b"data: {\"error\": {\"code\": 503}}\n\n",
@@ -1995,4 +2012,101 @@ async fn streaming_error_event_then_transport_failure_records_upstream_error() {
         worker.url,
     );
     wait_for_metric(&ctx, &expected).await;
+
+    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let error_line = logs
+        .lines()
+        .find(|line| line.contains("upstream stream error"))
+        .unwrap_or_else(|| panic!("no upstream-error log line; captured:\n{logs}"));
+    assert!(
+        error_line.contains("WARN") && error_line.contains("sgl_router::proxy"),
+        "upstream stream error must emit a proxy WARN line: {error_line}",
+    );
+    let engine_rid = error_line
+        .split("engine_rid=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("");
+    assert!(
+        error_line.contains(&format!(r#"worker="{}""#, worker.url))
+            && engine_rid.len() == 32
+            && engine_rid.chars().all(|c| c.is_ascii_hexdigit()),
+        "the upstream-error WARN line must name the worker and engine_rid: {error_line}",
+    );
+    assert!(
+        !error_line.contains("idle_timeout="),
+        "upstream stream errors must not log an idle timeout value: {error_line}",
+    );
+}
+
+#[tokio::test]
+async fn streaming_idle_timeout_records_its_own_outcome_and_logs_it() {
+    prime_tracing_callsites();
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(VecWriter(buf.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let worker = crate::common::mock_worker::MockWorker::start_slow_stream(
+        vec!["data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"],
+        Duration::from_millis(200),
+    )
+    .await;
+    let proxy = Proxy::new(TEST_TIMEOUT)
+        .unwrap()
+        .with_stream_idle_timeout(Duration::from_millis(50));
+    let ctx = build_ctx_with_worker_and_proxy(&worker.url, proxy);
+    let app = build_router(ctx.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "model": "tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let err = res.into_body().collect().await.unwrap_err();
+    assert!(
+        err.to_string().contains("idle timeout"),
+        "the stream must end with the idle-timeout error: {err}",
+    );
+    let expected = format!(
+        r#"sgl_router_stream_outcome_total{{worker_url="{}",model_id="tiny",outcome="idle_timeout"}} 1"#,
+        worker.url,
+    );
+    wait_for_metric(&ctx, &expected).await;
+
+    let logs = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let timeout_line = logs
+        .lines()
+        .find(|line| line.contains("upstream stream idle timeout"))
+        .unwrap_or_else(|| panic!("no idle-timeout log line; captured:\n{logs}"));
+    assert!(
+        timeout_line.contains("WARN") && timeout_line.contains("sgl_router::proxy"),
+        "idle timeout must emit a proxy WARN line: {timeout_line}",
+    );
+    let forwarded: serde_json::Value =
+        serde_json::from_slice(worker.captured.lock().unwrap().last_body.as_ref().unwrap())
+            .unwrap();
+    let engine_rid = forwarded["rid"].as_str().expect("forwarded request rid");
+    assert!(
+        timeout_line.contains(&format!(r#"worker="{}""#, worker.url))
+            && timeout_line.contains(&format!(r#"engine_rid="{engine_rid}""#))
+            && timeout_line.contains("idle_timeout=Some(50ms)"),
+        "the idle-timeout WARN line must name the worker, engine_rid, and timeout: {timeout_line}",
+    );
+    assert!(
+        !timeout_line.contains("path="),
+        "the idle-timeout WARN line must use engine_rid instead of path: {timeout_line}",
+    );
 }
