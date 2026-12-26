@@ -212,6 +212,56 @@ class TestSamplerLogprobs(unittest.TestCase):
             )
         )
 
+    def _sample_mixed(self, logits, *, capture):
+        info = _make_sampling_info(2)
+        info.facts = SamplingFacts.from_top_ks(1, 2, need_top_p=False, need_min_p=False)
+        info.top_ks = torch.tensor([1, 2], dtype=torch.int32)
+        info.top_ps = torch.ones(2)
+        info.min_ps = torch.zeros(2)
+        if capture:
+            info.sampling_mask_batch_indices = torch.tensor([0, 1])
+            info.sampling_support_logprobs_capture_indices = torch.tensor([0, 1])
+        sampler = _make_sampler()
+        sampler.sampling_mask_max_tokens = 2
+        output = LogitsProcessorOutput(next_token_logits=logits.clone())
+        with (
+            mock.patch.object(sampler_module, "get_exec") as get_exec,
+            torch.random.fork_rng(devices=[]),
+        ):
+            get_exec.return_value.kernel.sampling_backend = "pytorch"
+            tokens = sampler.forward(
+                output,
+                info,
+                return_logprob=True,
+                top_logprobs_nums=[0, 0],
+                token_ids_logprobs=[None, None],
+                positions=torch.zeros(2, dtype=torch.int64),
+            )
+        return tokens, output
+
+    def test_mixed_greedy_with_bounded_top_k(self):
+        # topk may return a different member of a tie from argmax.
+        logits = torch.zeros(2, 32)
+        tokens, _ = self._sample_mixed(logits, capture=False)
+        self.assertEqual(tokens[0].item(), 0)
+
+    def test_mixed_greedy_uses_original_argmax(self):
+        # The first row has a unique winner before softmax but a tie after it.
+        logits = torch.tensor([[0.0, 1e-9], [1.0, 2.0]])
+        expected = logits.log_softmax(-1)
+        tokens, output = self._sample_mixed(logits, capture=True)
+        self.assertEqual(tokens[0].item(), logits[0].argmax().item())
+        torch.testing.assert_close(
+            output.next_token_logprobs, expected[torch.arange(2), tokens.long()]
+        )
+        mask = output.sampling_mask_output
+        self.assertEqual(mask.lengths.tolist(), [1, 2])
+        self.assertEqual(mask.token_ids[0, 0].item(), tokens[0].item())
+        self.assertEqual(mask.selected_logprobs[0].item(), 0.0)
+        torch.testing.assert_close(
+            mask.support_logprobs[1], expected[1, mask.token_ids[1].long()]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
