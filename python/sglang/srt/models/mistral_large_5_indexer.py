@@ -34,6 +34,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
 )
+from sglang.srt.utils import is_npu
 
 # DeepGEMM's MQA-logits kernels take 32 or 64 query heads.
 _DEEP_GEMM_HEADS = (32, 64)
@@ -74,8 +75,10 @@ class MistralLarge5Indexer(nn.Module):
             bias=False,
             prefix=add_prefix("wk_weights", prefix),
         )
-        self.tiny_kw = torch.cuda.is_available() and can_use_tiny_gemm(
-            self.head_dim + self.padded_heads, hidden
+        self.tiny_kw = (
+            not is_npu()
+            and torch.cuda.is_available()
+            and can_use_tiny_gemm(self.head_dim + self.padded_heads, hidden)
         )
         self.k_norm = nn.LayerNorm(self.head_dim, eps=eps)
 
@@ -90,7 +93,7 @@ class MistralLarge5Indexer(nn.Module):
         if (
             self.tiny_kw
             and 16 < num_tokens <= 128
-            and hidden_states.is_cuda
+            and hidden_states.device.type == "cuda"
             and hidden_states.dtype == self.wk_weights.weight.dtype == torch.bfloat16
             and not batch_invariant_or_deterministic()
         ):

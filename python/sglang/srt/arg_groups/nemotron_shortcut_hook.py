@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -33,18 +34,34 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
         if quantization is not None:
             defaults["quantization"] = quantization
     moe_runner_backend = cfg.moe_runner_backend
+    device = getattr(cfg, "device", None)
+    on_npu = (device.startswith("npu") if isinstance(device, str) else False) or (
+        device is None and hasattr(cfg, "device") and is_npu()
+    )
+    if on_npu and quantization in _CUTEDSL_QUANTIZATIONS:
+        raise NotImplementedError(
+            f"Quantization {quantization!r} requires flashinfer_cutedsl and is not "
+            "supported on Ascend NPU; use an unquantized BF16 checkpoint."
+        )
     if moe_runner_backend == "auto":
         # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
         # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
         moe_runner_backend = (
-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
+            "flashinfer_cutedsl"
+            if quantization in _CUTEDSL_QUANTIZATIONS
+            else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
     if is_mistral_large_5:
-        defaults.update(_mistral_large_5_defaults(cfg, text_config))
+        defaults.update(_mistral_large_5_defaults(cfg, text_config, on_npu=on_npu))
     if cfg.speculative_algorithm is not None:
         defaults.update(
-            _mtp_defaults(cfg, text_config, is_mistral_large_5=is_mistral_large_5)
+            _mtp_defaults(
+                cfg,
+                text_config,
+                is_mistral_large_5=is_mistral_large_5,
+                on_npu=on_npu,
+            )
         )
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
@@ -52,7 +69,7 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     _default_per_token_activation(moe_runner_backend, quantization)
 
 
-def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
+def _mistral_large_5_defaults(cfg: Any, text_config: Any, *, on_npu: bool = False) -> dict:
     defaults = {}
     for flag, backend in (
         ("--attention-backend", cfg.attention_backend),
@@ -68,7 +85,7 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     if text_config.lm_head_in_fp32 and not cfg.enable_fp32_lm_head:
         # The checkpoint computes its unembedding logits in FP32.
         defaults["enable_fp32_lm_head"] = True
-    if cfg.kv_cache_dtype == "auto" and text_config.dsa_fp8_kv_cache:
+    if cfg.kv_cache_dtype == "auto" and text_config.dsa_fp8_kv_cache and not on_npu:
         # Sparse MQA reads the checkpoint's fp8_ds_mla rows.
         defaults["kv_cache_dtype"] = "fp8_e4m3"
     if cfg.reasoning_parser is None:
@@ -85,7 +102,9 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     return defaults
 
 
-def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> dict:
+def _mtp_defaults(
+    cfg: Any, text_config: Any, *, is_mistral_large_5: bool, on_npu: bool = False
+) -> dict:
     defaults = {}
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
@@ -97,7 +116,7 @@ def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> di
         defaults["speculative_draft_kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_moe_runner_backend is None:
         defaults["speculative_moe_runner_backend"] = (
-            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
+            "flashinfer_cutedsl" if (is_mistral_large_5 and not on_npu) else "triton"
         )
     if (
         cfg.speculative_num_steps is None

@@ -18,14 +18,20 @@ def _rmsnorm_store_row(
     mask,
     eps,
     HIDDEN_SIZE: tl.constexpr,
+    USE_CUDA_LIBDEVICE: tl.constexpr = True,
 ) -> None:
     w = tl.load(norm_weight_ptr + cols, mask=mask, other=0.0)
     # Match eager path: wide-residual read casts to norm dtype before RMSNorm.
     x = tl.where(mask, mix.to(w.dtype).to(tl.float32), 0.0)
-    var = tl.extra.cuda.libdevice.div_rn(
-        tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32)
-    )
-    out = (x * tl.extra.cuda.libdevice.rsqrt(var + eps) * w.to(tl.float32)).to(w.dtype)
+    if USE_CUDA_LIBDEVICE:
+        var = tl.extra.cuda.libdevice.div_rn(
+            tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32)
+        )
+        rstd = tl.extra.cuda.libdevice.rsqrt(var + eps)
+    else:
+        var = tl.sum(x * x, axis=0) / HIDDEN_SIZE
+        rstd = tl.rsqrt(var + eps)
+    out = (x * rstd * w.to(tl.float32)).to(w.dtype)
     tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
 
 
@@ -39,11 +45,16 @@ def _normalize_tiles(
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
     TILES: tl.constexpr,
+    USE_CUDA_LIBDEVICE: tl.constexpr = True,
 ):
-    var = tl.extra.cuda.libdevice.div_rn(
-        tl.sum(squares, axis=0), tl.full([], HIDDEN, tl.float32)
-    )
-    rstd = tl.extra.cuda.libdevice.rsqrt(var + eps)
+    if USE_CUDA_LIBDEVICE:
+        var = tl.extra.cuda.libdevice.div_rn(
+            tl.sum(squares, axis=0), tl.full([], HIDDEN, tl.float32)
+        )
+        rstd = tl.extra.cuda.libdevice.rsqrt(var + eps)
+    else:
+        var = tl.sum(squares, axis=0) / HIDDEN
+        rstd = tl.rsqrt(var + eps)
     for tile in tl.static_range(TILES):
         cols = tile * BLOCK + offsets
         value = tl.load(out + cols).to(tl.float32)
@@ -80,6 +91,7 @@ def _wide_residual_write_read_rmsnorm_kernel(
     HAS_EXTRA: tl.constexpr,
     DO_READ2: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    USE_CUDA_LIBDEVICE: tl.constexpr = True,
 ) -> None:
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -125,6 +137,7 @@ def _wide_residual_write_read_rmsnorm_kernel(
                 mask,
                 eps1,
                 HIDDEN_SIZE,
+                USE_CUDA_LIBDEVICE,
             )
             if DO_READ2:
                 _rmsnorm_store_row(
@@ -137,6 +150,7 @@ def _wide_residual_write_read_rmsnorm_kernel(
                     mask,
                     eps2,
                     HIDDEN_SIZE,
+                    USE_CUDA_LIBDEVICE,
                 )
         else:
             # Stage the rounded reads in the output buffers to bound register use.
@@ -159,6 +173,7 @@ def _wide_residual_write_read_rmsnorm_kernel(
             HIDDEN_SIZE,
             BLOCK_SIZE,
             TILES,
+            USE_CUDA_LIBDEVICE,
         )
         if DO_READ2:
             _normalize_tiles(
@@ -170,6 +185,7 @@ def _wide_residual_write_read_rmsnorm_kernel(
                 HIDDEN_SIZE,
                 BLOCK_SIZE,
                 TILES,
+                USE_CUDA_LIBDEVICE,
             )
 
 
@@ -192,9 +208,11 @@ def wide_residual_norm(
     hidden = norm.numel()
     out = norm.new_empty((tokens, hidden))
     second = torch.empty_like(out) if read2 is not None else None
-    tiled = tokens > 512 and hidden >= 2048 and hidden % 512 == 0
+    is_npu_dev = streams.device.type == "npu"
+    tiled = (tokens > 512 or is_npu_dev) and hidden >= 2048 and hidden % 512 == 0
     block = 512 if tiled else triton.next_power_of_2(hidden)
     warps = (2 if tokens >= 2048 else 4) if tiled else (8 if block >= 4096 else 4)
+    use_pdl = (streams.device.type == "cuda") and is_arch_support_pdl()
     _wide_residual_write_read_rmsnorm_kernel[(tokens,)](
         streams,
         streams,
@@ -223,7 +241,8 @@ def wide_residual_norm(
         update is not None,
         extra is not None,
         second is not None,
+        USE_CUDA_LIBDEVICE=not is_npu_dev,
         num_warps=warps,
-        **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
+        **({"USE_PDL": True, "launch_pdl": True} if use_pdl else {}),
     )
     return out, second

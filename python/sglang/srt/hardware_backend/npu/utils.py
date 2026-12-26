@@ -167,22 +167,27 @@ def set_default_server_args(args: "ServerArgs"):
 
     cfg = resolving_view(args)
 
-    # NPU only works with "ascend" attention backend for now
-    declare_resolution(
-        args,
-        "set_default_server_args",
-        attention_backend="ascend",
+    # Preserve sparse_mqa resolved for Mistral 5; other NPU models default to ascend.
+    default_attn_backend = (
+        "sparse_mqa" if cfg.attention_backend == "sparse_mqa" else "ascend"
     )
     declare_resolution(
         args,
         "set_default_server_args",
-        prefill_attention_backend="ascend",
+        attention_backend=default_attn_backend,
     )
-    declare_resolution(
-        args,
-        "set_default_server_args",
-        decode_attention_backend="ascend",
-    )
+    if cfg.prefill_attention_backend != "sparse_mqa":
+        declare_resolution(
+            args,
+            "set_default_server_args",
+            prefill_attention_backend=default_attn_backend,
+        )
+    if cfg.decode_attention_backend != "sparse_mqa":
+        declare_resolution(
+            args,
+            "set_default_server_args",
+            decode_attention_backend=default_attn_backend,
+        )
     if cfg.page_size is None:
         declare_resolution(
             args,
