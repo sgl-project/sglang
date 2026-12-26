@@ -80,6 +80,17 @@ def _apply_deepseek_ocr_overrides(config, model):
     config._name_or_path = model
 
 
+def _restore_paddleocr_vl_tie_word_embeddings(config, config_dict):
+    # Transformers >= 5.16 PaddleOCRVLConfig forwards its text config's default
+    # tie_word_embeddings=True to the root (a pre-v5 BC shim), overriding the
+    # flat config.json's explicit false. The checkpoints ship their own lm_head.
+    tie = config_dict.get("tie_word_embeddings")
+    if tie is None:
+        return
+    config.tie_word_embeddings = tie
+    config.get_text_config().tie_word_embeddings = tie
+
+
 _GEMMA4_MODEL_TYPES = (
     "gemma4",
     "gemma4_text",
@@ -323,6 +334,9 @@ class HfModelConfigParser(ModelConfigParserBase):
             ["LongcatFlashNgramForCausalLM"],
         ]:
             config.model_type = "longcat_flash"
+
+        if config.model_type == "paddleocr_vl":
+            _restore_paddleocr_vl_tie_word_embeddings(config, config_dict)
 
         text_config = get_hf_text_config(config=config)
 
