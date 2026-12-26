@@ -75,9 +75,13 @@ impl AbortResult {
 /// every registered worker and report a per-worker breakdown.
 ///
 /// The router does not track which worker owns a given `rid`, so the abort
-/// is sent to the whole fleet; engines that do not hold the request ignore
-/// it. Like `/flush_cache`, this deliberately bypasses the circuit breaker
-/// and forwards the caller's `Authorization` header. The whole fan-out is
+/// is sent to the whole fleet. An engine that does not hold the `rid`
+/// remembers it for a short time (30 s at the time of writing) in case the
+/// abort overtook its request, so reusing an aborted `rid` within that
+/// window can abort the new request on any worker. Engine schedulers match
+/// `rid` by prefix, so callers should not use a `rid` that is a prefix of
+/// another. Like `/flush_cache`, this deliberately bypasses the circuit
+/// breaker and forwards the caller's `Authorization` header. The whole fan-out is
 /// bounded by one `request_timeout` window: workers that have not
 /// acknowledged by that deadline (including ones still queued behind the
 /// concurrency cap) are reported as failed rather than extending the call
