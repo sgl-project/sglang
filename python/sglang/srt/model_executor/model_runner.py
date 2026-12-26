@@ -1507,6 +1507,12 @@ class ModelRunner:
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
         check_verify_scratch_writers(self)
 
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            configure_gdn_prefill_model,
+        )
+
+        configure_gdn_prefill_model(self.model, attn_backend=self.attn_backend)
+
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
         if get_parallel().dcp_enabled:

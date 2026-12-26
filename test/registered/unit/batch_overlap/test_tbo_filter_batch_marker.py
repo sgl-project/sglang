@@ -141,6 +141,17 @@ class TestTboFilterBatchMarker(CustomTestCase):
         child = _filter(parent, lo=0, hi=4)
         self.assertIsNone(child.aux_hidden_states_buffer)
 
+    def test_filter_batch_resets_dp_prefill_padding_checked(self):
+        """DP prefill padding checks the parent's full token count; TBO
+        children must reset the marker instead of tripping completeness or
+        inheriting the parent's verdict."""
+        for checked in (False, True):
+            with self.subTest(checked=checked):
+                parent = _make_target_verify_batch(8)
+                parent._dp_prefill_padding_checked = checked
+                child = _filter(parent, lo=0, hi=4)
+                self.assertFalse(child._dp_prefill_padding_checked)
+
 
 def _make_valued_batch(bs: int) -> ForwardBatch:
     # Distinct per-position values so a filtered slice is unambiguous.
