@@ -948,10 +948,6 @@ class MultimodalInputs:
 
         set_mm_item_pad_values(mm_items)
 
-        from sglang.srt.mem_cache.events import register_mm_routing_labels
-
-        register_mm_routing_labels(mm_items)
-
         if envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0:
             for item in mm_items:
                 if isinstance(item.feature, torch.Tensor):
