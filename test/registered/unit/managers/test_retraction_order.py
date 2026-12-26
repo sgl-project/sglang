@@ -2,6 +2,13 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.managers.schedule_batch import decode_retraction_order
+from sglang.srt.managers.scheduler_components.retraction_shadow import (
+    Candidate,
+    PressureSnapshot,
+    choose_candidate,
+    logger,
+    summarize,
+)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -52,6 +59,55 @@ class TestRetractionOrder(CustomTestCase):
     def test_priority_ties_fall_back_to_length(self):
         reqs = [_req(1, priority=1), _req(5, priority=1)]
         self.assertEqual(_order(reqs, _args("priority", low_first=True)), [1, 0])
+
+
+class TestRetractionShadow(CustomTestCase):
+    def test_switch_respects_priority_and_includes_avoided_page(self):
+        baseline = Candidate(2, 0, 16, 16, 16, True)
+        protected = Candidate(0, 48, 0, 47, 0, False)
+        alternative = Candidate(1, 16, 16, 32, 16, True)
+        candidates = [baseline, protected, alternative]
+        self.assertIs(choose_candidate(candidates, 16), baseline)
+        self.assertIs(choose_candidate(candidates, 32), alternative)
+        self.assertIs(choose_candidate(candidates, 48), baseline)
+
+    def test_replay_uses_committed_suffix_of_requeued_victims(self):
+        snapshot = PressureSnapshot(
+            free_tokens=0,
+            deficit=32,
+            candidates=[
+                Candidate(2, 16, 0, 19, 16, True),
+                Candidate(0, 16, 16, 32, 16, True),
+                Candidate(1, 0, 16, 64, 64, True),
+            ],
+        )
+        with self.assertLogs(logger, level="INFO") as logs:
+            snapshot.report([1], abort_count=0, final_free_tokens=32)
+        summary = summarize(logs.output)
+        self.assertEqual(summary["actual_suffix_token_proxy_on_switches"], 19)
+        self.assertEqual(summary["proposed_suffix_token_proxy_on_switches"], 16)
+        self.assertEqual(summary["potential_victims_saved"], 1)
+
+    def test_abort_is_counted_but_excluded_from_replay_comparison(self):
+        """An OOM abort ends the last request without replaying its suffix."""
+        snapshot = PressureSnapshot(
+            free_tokens=0,
+            deficit=32,
+            candidates=[
+                Candidate(1, 0, 16, 16, 16, True),
+                Candidate(0, 16, 16, 128, 112, True),
+            ],
+        )
+        with self.assertLogs(logger, level="INFO") as logs:
+            snapshot.report([], abort_count=1, final_free_tokens=128)
+        summary = summarize(logs.output)
+        self.assertEqual(summary["actual_victims"], 2)
+        self.assertEqual(summary["actual_aborts"], 1)
+        self.assertEqual(summary["proposed_switches"], 1)
+        self.assertEqual(summary["switches_with_aborts"], 1)
+        self.assertEqual(summary["actual_suffix_token_proxy_on_switches"], 0)
+        self.assertEqual(summary["proposed_suffix_token_proxy_on_switches"], 0)
+        self.assertEqual(summary["potential_victims_saved"], 0)
 
 
 if __name__ == "__main__":
