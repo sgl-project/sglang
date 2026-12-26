@@ -688,6 +688,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             intermediate_size_per_partition_after_pad = round_up(
                 intermediate_size_per_partition, dequant_padding_alignment
             )
+        else:
+            # A CPU rank's slice is whole mxfp4 blocks too: gpt_oss.py cuts it that
+            # way, and FusedMoE's loader takes its CPU windows from this buffer.
+            intermediate_size_per_partition_after_pad = round_up(
+                intermediate_size_per_partition, mxfp4_block
+            )
 
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
 
