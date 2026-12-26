@@ -3,7 +3,8 @@
 Turns red if the rejection loses OpenAI's context-length sentence, which
 OpenAI-compatible clients use to tell a context overflow from other 400s, if
 the auto-truncate and in-range paths change, if a multimodal prompt gets
-truncated, or if the tokenizer-side check breaks on an embedding request.
+truncated, if a zero-token prompt is accepted, or if the tokenizer-side check
+breaks on an embedding request.
 """
 
 import unittest
@@ -15,7 +16,10 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.utils import validate_input_length  # noqa: E402
+from sglang.srt.managers.utils import (  # noqa: E402
+    validate_input_length,
+    validate_nonempty_input,
+)
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -27,6 +31,22 @@ def _req(num_tokens):
 
 
 class TestValidateInputLength(CustomTestCase):
+    def test_zero_token_prompt_is_rejected_except_for_embeds_or_sessions(self):
+        """A prompt tokenizing to nothing must fail before scheduler admission."""
+        with self.assertRaisesRegex(ValueError, "input is empty"):
+            validate_nonempty_input([])
+        validate_nonempty_input(None)
+        validate_nonempty_input([0])
+        validate_nonempty_input(None, input_embeds=[[0.1, 0.2]])
+        validate_nonempty_input([], session_params={"id": "session-1"})
+
+    def test_embedding_empty_input_ids_is_rejected_before_batching(self):
+        """Empty token IDs must return a validation error, not index input_ids[0]."""
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        with self.assertRaisesRegex(ValueError, "input_ids cannot be empty"):
+            EmbeddingReqInput(input_ids=[]).normalize_batch_and_arguments()
+
     def test_rejection_uses_openai_context_length_wording(self):
         req = _req(1500)
         msg = validate_input_length(
