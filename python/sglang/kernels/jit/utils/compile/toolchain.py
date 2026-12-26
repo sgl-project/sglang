@@ -17,7 +17,9 @@ import importlib.util
 import logging
 import os
 import pathlib
+import re
 import shutil
+import subprocess
 from typing import List, Tuple
 
 import torch
@@ -49,28 +51,64 @@ _SAIL_GPU_ARCHS = (
 _DEFAULT_CUDA_HOME = "/usr/local/cuda"
 
 
+def _probe_nvcc_major(cuda_root: str) -> int | None:
+    """Return the CUDA major version reported by ``<cuda_root>/bin/nvcc``."""
+    nvcc = os.path.join(cuda_root, "bin", "nvcc")
+    try:
+        output = subprocess.check_output([nvcc, "--version"], text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"release (\d+)\.(\d+)", output)
+    return int(match.group(1)) if match is not None else None
+
+
 @cache_once
 def cuda_home() -> str:
-    """CUDA install root: a system toolkit first, then the pip CUDA wheels.
+    """CUDA install root: explicit env var, then a matching toolkit (system or pip).
 
     The system part is resolved the way tvm-ffi resolves it (`CUDA_HOME` /
-    `CUDA_PATH`, nvcc on PATH, `/usr/local/cuda`). Without one, the toolkit is
-    the ``nvidia/cu<major>`` root that sglang's own dependencies install
-    (`cuda-toolkit[nvcc]`, version-locked to torch's runtime). With neither,
-    the default root is still returned so modules without device code keep
-    building on CPU hosts.
+    `CUDA_PATH`, nvcc on PATH, `/usr/local/cuda`). When no explicit env var is
+    set and sglang's own pip CUDA wheels (`nvidia/cu<major>`, version-locked to
+    torch's runtime) are installed, the pip toolkit is preferred if the system
+    toolkit's CUDA major version does not match `torch.version.cuda` (for
+    example, a host `/usr/local/cuda` on CUDA 12.x alongside a `cu13` wheel).
+    With neither, the default root is still returned so modules without device
+    code keep building on CPU hosts.
 
     `arch._jit_cuda_version` probes this nvcc to pick the compile target.
     """
     configured = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     if configured is not None:
         return configured
+
+    system_root: str | None = None
     nvcc_path = shutil.which("nvcc")
     if nvcc_path is not None:
-        return os.path.dirname(os.path.dirname(nvcc_path))
-    if os.path.isfile(os.path.join(_DEFAULT_CUDA_HOME, "bin", "nvcc")):
-        return _DEFAULT_CUDA_HOME
+        system_root = os.path.dirname(os.path.dirname(nvcc_path))
+    elif os.path.isfile(os.path.join(_DEFAULT_CUDA_HOME, "bin", "nvcc")):
+        system_root = _DEFAULT_CUDA_HOME
+
     pip_root = _pip_cuda_home()
+    if system_root is not None:
+        if (
+            pip_root is not None
+            and os.path.realpath(system_root) != os.path.realpath(pip_root)
+            and torch.version.cuda is not None
+        ):
+            torch_major = int(torch.version.cuda.split(".")[0])
+            system_major = _probe_nvcc_major(system_root)
+            if system_major is not None and system_major != torch_major:
+                logger.warning(
+                    "System CUDA toolkit at %s (CUDA %d.x) does not match "
+                    "PyTorch CUDA %s; JIT builds use the pip toolkit at %s",
+                    system_root,
+                    system_major,
+                    torch.version.cuda,
+                    pip_root,
+                )
+                return pip_root
+        return system_root
+
     if pip_root is not None:
         logger.info(
             "No system CUDA toolkit; JIT builds use the pip one at %s", pip_root
