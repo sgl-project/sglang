@@ -628,6 +628,8 @@ class TestNextnCompat(CustomTestCase):
         method = "sglang.srt.layers.moe.paged_experts.method."
         moe = SimpleNamespace(
             enable_eplb=False,
+            paged_experts_enable_disk=flags.get("disk", False),
+            paged_experts_host_memory_gb=None,
             paged_experts_num_resident=num_resident,
             enable_fused_moe_sum_all_reduce=False,
         )
@@ -639,7 +641,11 @@ class TestNextnCompat(CustomTestCase):
         )
         lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
         layer = SimpleNamespace(
-            top_k=TOP_K, num_fused_shared_experts=0, num_local_experts=E
+            top_k=TOP_K,
+            num_fused_shared_experts=0,
+            num_local_experts=E,
+            moe_tp_size=flags.get("tp_size", 1),
+            params_dtype=flags.get("dtype", torch.bfloat16),
         )
         decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
         graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
@@ -647,7 +653,7 @@ class TestNextnCompat(CustomTestCase):
             patch(
                 method + "get_parallel",
                 return_value=SimpleNamespace(
-                    tp_size=1, ep_size=1, pp_size=1, dp_size=1
+                    tp_size=flags.get("tp_size", 1), ep_size=1, pp_size=1, dp_size=1
                 ),
             ),
             patch(
@@ -655,6 +661,13 @@ class TestNextnCompat(CustomTestCase):
                 return_value=SimpleNamespace(
                     moe=moe, features=features, kernel=kernel, graph=graph
                 ),
+            ),
+            patch(
+                method + "accelerator_type", return_value=flags.get("device", "cuda")
+            ),
+            patch(
+                method + "get_moe_runner_backend",
+                return_value=SimpleNamespace(is_ascend=lambda: True),
             ),
             patch(method + "get_lora", return_value=lora),
             patch(
@@ -697,7 +710,27 @@ class TestNextnCompat(CustomTestCase):
             if construct:
                 make_for_layer(layer, _LinearMoE())
                 return decode.bs
-            check_paged_experts_compat(layer=layer, expert_format=object())
+            fmt = object() if flags.get("quantized") else UnquantizedFormat()
+            check_paged_experts_compat(layer=layer, expert_format=fmt)
+
+    def test_ascend_tp2_eager_only(self):
+        cfg = dict(tp_size=2, device="npu", full=False)
+        self._check(**cfg)
+        for override in [
+            dict(full=True),
+            dict(device="cuda"),
+            dict(dtype=torch.float16),
+            dict(tp_size=4),
+            dict(quantized=True),
+            dict(speculative_algorithm="EAGLE"),
+            dict(disk=True),
+            dict(num_resident="auto"),
+        ]:
+            with (
+                self.subTest(override=override),
+                self.assertRaisesRegex(RuntimeError, "--tp-size"),
+            ):
+                self._check(**{**cfg, **override})
 
     def test_nextn_bounds_verify_and_draft_extend_capture(self):
         # Six routed entries per request, even when the request might hit
