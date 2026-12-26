@@ -3775,6 +3775,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         k_cur: Optional[torch.Tensor] = None,
         v_cur: Optional[torch.Tensor] = None,
         layer_id_override: Optional[int] = None,
+        window: Optional[int] = None,
+        index_map: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the FlashInfer FP8 KV view for a quantized KV cache.
 
@@ -3809,6 +3811,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 page_size,
                 k_cur_fp8=k_cur_fp8,
                 v_cur_fp8=v_cur_fp8,
+                window=window,
+                index_map=index_map,
             )
 
         k_buffer_dq, v_buffer_dq = self.get_dequant_workspace()
@@ -3863,6 +3867,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         page_size: int,
         k_cur_fp8: Optional[torch.Tensor] = None,
         v_cur_fp8: Optional[torch.Tensor] = None,
+        window: Optional[int] = None,
+        index_map: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build the shared FP8 workspace used by FlashInfer extend attention.
 
@@ -3881,9 +3887,19 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             req_idx = int(req_pool_indices_cpu[i])
             prev_len = int(extend_prefix_lens_cpu[i])
             extend_len = int(extend_seq_lens_cpu[i])
+            prefix_start = 0
+            if window is not None and prev_len > window:
+                # A sliding-window layer only reads the prefix's last window
+                # tokens; the workspace region mirrors that tail.
+                prefix_start = prev_len - window
+                prev_len = window
 
             if prev_len > 0:
-                prev_indices = req_to_token[req_idx, :prev_len]
+                prev_indices = req_to_token[
+                    req_idx, prefix_start : prefix_start + prev_len
+                ]
+                if index_map is not None:
+                    prev_indices = index_map[prev_indices]
                 k_prev_fp8, v_prev_fp8 = self.quant_method.dequantize_prev_kv(
                     k_fp4[prev_indices],
                     k_scales[prev_indices],
