@@ -718,6 +718,75 @@ class TestPrepareServerArgs(CustomTestCase):
             with self.subTest(mode=mode):
                 handle_eplb_and_dispatch(make_args(mode))
 
+    def test_eplb_pure_bijection_allows_static_dispatch_without_a2a(self):
+        # Pure bijection (no redundant experts, non-elastic) under moe_a2a_backend=none
+        # maps each logical expert to a single physical slot across all ranks, so static
+        # dispatch is rank-invariant and chosen by default.
+        args_auto = ServerArgs(
+            model_path="dummy",
+            tp_size=8,
+            ep_size=8,
+            moe_a2a_backend="none",
+            init_expert_location="/tmp/placement.pt",
+            ep_num_redundant_experts=0,
+        )
+        handle_eplb_and_dispatch(args_auto)
+        self.assertEqual(
+            resolution_result(args_auto, "ep_dispatch_algorithm"), "static"
+        )
+
+        args_explicit_static = ServerArgs(
+            model_path="dummy",
+            tp_size=8,
+            ep_size=8,
+            moe_a2a_backend="none",
+            init_expert_location="/tmp/placement.pt",
+            ep_num_redundant_experts=0,
+            ep_dispatch_algorithm="static",
+        )
+        handle_eplb_and_dispatch(args_explicit_static)
+        self.assertEqual(args_explicit_static.ep_dispatch_algorithm, "static")
+
+        # LP still requires a2a even without redundant experts.
+        args_lp = ServerArgs(
+            model_path="dummy",
+            tp_size=8,
+            ep_size=8,
+            moe_a2a_backend="none",
+            init_expert_location="/tmp/placement.pt",
+            ep_num_redundant_experts=0,
+            ep_dispatch_algorithm="lp",
+        )
+        with self.assertRaisesRegex(ValueError, "Use --ep-dispatch-algorithm dynamic"):
+            handle_eplb_and_dispatch(args_lp)
+
+        # With redundant experts, moe_a2a_backend=none must still default to dynamic
+        # and reject static.
+        args_redundant = ServerArgs(
+            model_path="dummy",
+            tp_size=8,
+            ep_size=8,
+            moe_a2a_backend="none",
+            init_expert_location="/tmp/placement.pt",
+            ep_num_redundant_experts=8,
+        )
+        handle_eplb_and_dispatch(args_redundant)
+        self.assertEqual(
+            resolution_result(args_redundant, "ep_dispatch_algorithm"), "dynamic"
+        )
+
+        args_redundant_static = ServerArgs(
+            model_path="dummy",
+            tp_size=8,
+            ep_size=8,
+            moe_a2a_backend="none",
+            init_expert_location="/tmp/placement.pt",
+            ep_num_redundant_experts=8,
+            ep_dispatch_algorithm="static",
+        )
+        with self.assertRaisesRegex(ValueError, "Use --ep-dispatch-algorithm dynamic"):
+            handle_eplb_and_dispatch(args_redundant_static)
+
     def test_instanttensor_requires_cuda_device(self):
         for device in ("cpu", "xpu", "npu", "musa", "hpu", "mps"):
             with (

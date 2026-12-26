@@ -1728,6 +1728,7 @@ def biased_topk_jit_kernel_impl(
     dp_real_rows: Optional[torch.Tensor] = None,
     padded_id: Optional[int] = None,
     mask_padded_rows: Optional[bool] = None,
+    expert_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """num_shared_append is only workable when router_logits_partials is not None
     and it is only used by rocm_router_gate. padded_id also takes the aiter gate to
@@ -1829,6 +1830,7 @@ def biased_topk_jit_kernel_impl(
             packed_out=packed_out,
             sqrtsoftplus_log1p=sqrtsoftplus_log1p,
             dp_real_rows=dp_real_rows,
+            expert_map=expert_map,
         )
         topk_weights, topk_ids = (
             topk_weights.to(torch.float32),
@@ -2075,19 +2077,58 @@ def _sigmoid_gate_masks_padded_rows(
     )
 
 
+def _static_expert_map_for_fused_gate(
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
+    topk_config: TopKConfig,
+    num_experts: int,
+    num_shared_topk_slots: int,
+    routing_overridden: bool,
+) -> Optional[torch.Tensor]:
+    """Return the static logical->physical dispatch table when it can be fused
+    directly into CUDA ``moe_fused_gate`` (avoiding a separate post-process
+    gather and keeping packed topk output active)."""
+    if (
+        not _is_cuda
+        or _use_aiter
+        or expert_location_dispatch_info is None
+        or expert_location_dispatch_info.ep_dispatch_algorithm != "static"
+        or num_shared_topk_slots != 0
+        or routing_overridden
+    ):
+        return None
+    if (
+        topk_config.allow_routed_experts_capture
+        and get_global_experts_capturer() is not None
+    ):
+        return None
+    expert_map = (
+        expert_location_dispatch_info.partial_logical_to_rank_dispatch_physical_map
+    )
+    if (
+        expert_map is None
+        or not expert_map.is_cuda
+        or expert_map.ndim != 1
+        or expert_map.shape[0] != num_experts
+        or expert_map.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    return expert_map
+
+
 def _fused_gate_emits_packed_ids(
     scoring_func: str,
     num_shared_topk_slots: int,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
     routing_overridden: bool,
     enabled: bool,
+    static_map_in_gate: bool = False,
 ) -> bool:
     # The pack is taken from the router's final values, so every condition past
     # the caller's opt-in rules out a later rewrite of ids or weights.
     return (
         enabled
         and _fused_gate_masks_padded_rows(scoring_func)
-        and expert_location_dispatch_info is None
+        and (expert_location_dispatch_info is None or static_map_in_gate)
         and num_shared_topk_slots == 0
         and not routing_overridden
     )
@@ -3229,6 +3270,7 @@ def select_experts(
 
     # Set by the fused-gating+pack branches below; None everywhere else.
     packed_topk = None
+    remapped_in_gate = False
     # True when the router itself masked rows >= num_token_non_padded.
     padded_rows_masked = False
     # The padding rows of a MAX_LEN DP gather (CUDA), routed to no expert by the
@@ -3378,19 +3420,34 @@ def select_experts(
         ):
             _biased_topk = biased_topk_xpu if _is_xpu else biased_topk_jit_kernel_impl
             _packed_kwargs = {}
+            static_expert_map = (
+                _static_expert_map_for_fused_gate(
+                    expert_location_dispatch_info=expert_location_dispatch_info,
+                    topk_config=topk_config,
+                    num_experts=router_logits.shape[1],
+                    num_shared_topk_slots=num_shared_topk_slots,
+                    routing_overridden=routing_overridden,
+                )
+                if _biased_topk is biased_topk_jit_kernel_impl
+                else None
+            )
+            if static_expert_map is not None:
+                _packed_kwargs["expert_map"] = static_expert_map
+                remapped_in_gate = True
             if _fused_gate_emits_packed_ids(
                 scoring_func,
                 num_shared_topk_slots,
                 expert_location_dispatch_info,
                 routing_overridden,
                 topk_config.fused_gate_packed_ids,
+                static_map_in_gate=remapped_in_gate,
             ):
                 packed_topk = torch.empty(
                     (hidden_states.shape[0], top_k),
                     dtype=torch.int32,
                     device=hidden_states.device,
                 )
-                _packed_kwargs = dict(packed_out=packed_topk)
+                _packed_kwargs["packed_out"] = packed_topk
             if topk_config.sqrtsoftplus_log1p:
                 _packed_kwargs["sqrtsoftplus_log1p"] = True
             if _biased_topk is biased_topk_jit_kernel_impl:
@@ -3555,7 +3612,9 @@ def select_experts(
         router_logits=router_logits,
         num_token_non_padded=num_token_non_padded,
         layer_id=layer_id,
-        expert_location_dispatch_info=expert_location_dispatch_info,
+        expert_location_dispatch_info=(
+            None if remapped_in_gate else expert_location_dispatch_info
+        ),
         padded_rows_masked=padded_rows_masked,
         dp_real_rows=dp_real_rows,
         dp_rows_masked=dp_pad_rows is not None and dp_pad_rows.masked,

@@ -600,5 +600,54 @@ def test_moe_fused_gate_accepts_non_fp32_bias(
     )
 
 
+@pytest.mark.parametrize("num_experts", [64, 384])
+@pytest.mark.parametrize("map_dtype", [torch.int32, torch.int64])
+def test_moe_fused_gate_expert_map(num_experts: int, map_dtype: torch.dtype) -> None:
+    # num_experts=64 exercises the Triton fallback; 384 exercises moe_route_warp.
+    M, topk = 64, 6
+    g = torch.Generator(device=DEVICE).manual_seed(101 + num_experts)
+    scores = torch.randn(
+        M, num_experts, dtype=torch.float32, device=DEVICE, generator=g
+    )
+    bias = torch.randn(num_experts, dtype=torch.bfloat16, device=DEVICE, generator=g)
+    expert_map = torch.randperm(num_experts, device=DEVICE, generator=g).to(map_dtype)
+    num_non_padded = torch.tensor([53], dtype=torch.int32, device=DEVICE)
+
+    w_ref, i_ref = moe_fused_gate(
+        scores,
+        bias,
+        topk=topk,
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        routed_scaling_factor=1.5,
+        apply_routed_scaling_factor_on_output=True,
+        num_token_non_padded=num_non_padded,
+        sqrtsoftplus_log1p=True,
+    )
+    expected_i = torch.where(
+        i_ref >= 0, expert_map[i_ref.clamp(min=0)].to(torch.int32), -1
+    )
+    w_bits = w_ref.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+    expected_packed = (expected_i << 16) | w_bits
+
+    packed = torch.empty((M, topk), dtype=torch.int32, device=DEVICE)
+    w, i = moe_fused_gate(
+        scores,
+        bias,
+        topk=topk,
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        routed_scaling_factor=1.5,
+        apply_routed_scaling_factor_on_output=True,
+        num_token_non_padded=num_non_padded,
+        packed_out=packed,
+        sqrtsoftplus_log1p=True,
+        expert_map=expert_map,
+    )
+    assert torch.equal(w, w_ref)
+    assert torch.equal(i, expected_i)
+    assert torch.equal(packed, expected_packed)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

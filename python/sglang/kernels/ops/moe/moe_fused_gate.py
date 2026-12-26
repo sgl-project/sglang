@@ -31,6 +31,7 @@ def _router_triton_kernel(
     out_weights_ptr,  # [M, K] fp32
     out_indices_ptr,  # [M, K] int32
     out_packed_ptr,  # [M, K] int32 (HAS_PACKED)
+    expert_map_ptr,  # [N] int32/int64 (HAS_EXPERT_MAP)
     M,
     dp_rows_per_rank,
     routed_scaling_factor,
@@ -56,6 +57,7 @@ def _router_triton_kernel(
     HAS_PADDING: tl.constexpr,
     HAS_DP_ROWS: tl.constexpr,  # rows form a MAX_LEN DP gather, real rows first
     HAS_PACKED: tl.constexpr,
+    HAS_EXPERT_MAP: tl.constexpr,
     RENORMALIZE_EPSILON: tl.constexpr,
     USE_PDL: tl.constexpr,
     stride_bias,
@@ -69,6 +71,7 @@ def _router_triton_kernel(
     stride_ik,
     stride_pm,
     stride_pk,
+    stride_em,
 ) -> None:
     # Row-tiled: each program handles BLOCK_M rows; all reductions run along the
     # expert (N) axis. Tiling rows keeps CTAs large enough to stay occupancy-bound
@@ -236,6 +239,13 @@ def _router_triton_kernel(
         shared_idx = (N + (offs_k - K_ROUTED)).to(tl.int32)[None, :]
         selected_vals = tl.where(is_shared, shared_weight, selected_vals)
         selected_idx = tl.where(is_shared, shared_idx, selected_idx)
+    if HAS_EXPERT_MAP:
+        is_routed = (offs_k[None, :] < K_ROUTED) & live_m[:, None]
+        safe_idx = tl.where(is_routed, selected_idx, 0)
+        mapped = tl.load(
+            expert_map_ptr + safe_idx * stride_em, mask=is_routed, other=0
+        ).to(tl.int32)
+        selected_idx = tl.where(is_routed, mapped, selected_idx)
     if HAS_PADDING or HAS_DP_ROWS:
         selected_vals = tl.where(live_m[:, None], selected_vals, 0.0)
         selected_idx = tl.where(live_m[:, None], selected_idx, -1)
@@ -303,6 +313,7 @@ def moe_fused_gate(
     renormalize_epsilon: float = 0.0,
     packed_out: Optional[torch.Tensor] = None,
     sqrtsoftplus_log1p: bool = False,
+    expert_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -356,6 +367,14 @@ def moe_fused_gate(
             scores.size(0),
             topk,
         ), "packed_out must be [M, topk]"
+    if expert_map is not None:
+        assert expert_map.ndim == 1, "expert_map must be 1D"
+        assert expert_map.size(0) == scores.size(1), (
+            "expert_map must have length num_experts"
+        )
+        assert expert_map.dtype in (torch.int32, torch.int64), (
+            "expert_map must be int32 or int64"
+        )
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
 
@@ -377,6 +396,7 @@ def moe_fused_gate(
         and num_token_non_padded is None
         and renormalize_epsilon == 0.0
         and packed_out is None
+        and expert_map is None
         and bias.stride(0) == 1
     ):
         radix_args = (
@@ -406,6 +426,7 @@ def moe_fused_gate(
             topk_group,
         )
         and moe_route_warp.bias_layout_ok(bias, bias_alt)
+        and (expert_map is None or expert_map.is_contiguous())
     ):
         return moe_route_warp.moe_route_warp(
             scores,
@@ -425,6 +446,7 @@ def moe_fused_gate(
             bias_alt=bias_alt,
             bias_alt_token_id=bias_alt_token_id,
             dp_real_rows=dp_real_rows,
+            expert_map=expert_map,
         )
 
     M, N = scores.shape
@@ -475,6 +497,7 @@ def moe_fused_gate(
         weights,
         indices,
         packed_out if packed_out is not None else _unused_i32,
+        expert_map if expert_map is not None else _unused_i32,
         M,
         M // dp_real_rows.numel() if dp_real_rows is not None else 1,
         float(routed_scaling_factor),
@@ -500,6 +523,7 @@ def moe_fused_gate(
         HAS_PADDING=num_token_non_padded is not None,
         HAS_DP_ROWS=dp_real_rows is not None,
         HAS_PACKED=packed_out is not None,
+        HAS_EXPERT_MAP=expert_map is not None,
         RENORMALIZE_EPSILON=renormalize_epsilon,
         USE_PDL=use_pdl,
         stride_bias=bias.stride(0) if bias is not None else 0,
@@ -513,6 +537,7 @@ def moe_fused_gate(
         stride_ik=indices.stride(1),
         stride_pm=packed_out.stride(0) if packed_out is not None else 0,
         stride_pk=packed_out.stride(1) if packed_out is not None else 0,
+        stride_em=expert_map.stride(0) if expert_map is not None else 0,
         num_warps=num_warps,
         **extra,
     )
