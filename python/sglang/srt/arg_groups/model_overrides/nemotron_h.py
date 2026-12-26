@@ -59,13 +59,15 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
             quantization = model_config.quantization
         overrides["quantization"] = quantization
 
+    puzzle_layout = _puzzle_layout(model_config, hf_config, model_arch)
     uses_expert_remap = (
         cfg.enable_eplb
         or cfg.ep_num_redundant_experts > 0
         or cfg.init_expert_location != "trivial"
     )
     if uses_expert_remap:
-        _validate_expert_remap(cfg, hf_config, model_arch)
+        _validate_expert_remap(cfg, hf_config, model_arch, puzzle_layout)
+    _validate_puzzle_modes(cfg, puzzle_layout)
 
     has_w4a16_moe_layers = False
     if is_modelopt and quantization == "modelopt_mixed":
@@ -183,7 +185,46 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
-def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
+def _puzzle_layout(model_config: Any, hf_config: Any, model_arch: str) -> Any:
+    """The Puzzle layout a launch builds, direct or inside an omni wrapper.
+
+    The omni wrapper stores its language config under ``llm_config``; the
+    established ``model_config.hf_text_config`` resolution returns that inner
+    object. A config of the Puzzle class is gated under any architecture name,
+    since a checkpoint whose ``architectures`` list was overridden still builds
+    the same per-block layout. A wrapper whose language config is a plain
+    NemotronHConfig has no block layout and is not gated here.
+    """
+    from sglang.srt.configs.nemotron_h import NemotronHPuzzleConfig
+
+    if model_arch == "NemotronHPuzzleForCausalLM" or isinstance(
+        hf_config, NemotronHPuzzleConfig
+    ):
+        return hf_config
+    if model_arch in _OMNI_ARCHS:
+        text_config = model_config.hf_text_config
+        if isinstance(text_config, NemotronHPuzzleConfig):
+            return text_config
+    return None
+
+
+def _expert_weight_shape(puzzle_layout: Any, layer_idx: int) -> tuple:
+    """The (hidden, intermediate) shape of one MoE layer's routed expert weights."""
+    layer_config = puzzle_layout.get_nemotron_h_config_for_layer(layer_idx)
+    hidden = getattr(layer_config, "moe_latent_size", None) or layer_config.hidden_size
+    return hidden, layer_config.moe_intermediate_size
+
+
+def _pp_stage_layer_ranges(num_layers: int, pp_size: int) -> list:
+    """The layer range each pipeline stage builds, by the model's own split rule."""
+    from sglang.srt.distributed import get_pp_indices
+
+    return [get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)]
+
+
+def _validate_expert_remap(
+    cfg: Any, hf_config: Any, model_arch: str, puzzle_layout: Any = None
+) -> None:
     if cfg.moe_runner_backend == "flashinfer_trtllm":
         raise ValueError(
             "flashinfer_trtllm routes inside the kernel and does not support EPLB or "
@@ -200,10 +241,12 @@ def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
             "scales on EPLB rebalance; use --moe-runner-backend "
             "flashinfer_trtllm_routed or set --moe-a2a-backend."
         )
-    if model_arch == "NemotronHPuzzleForCausalLM":
+    if puzzle_layout is None and model_arch == "NemotronHPuzzleForCausalLM":
+        puzzle_layout = hf_config
+    if puzzle_layout is not None:
         num_routed_experts = {
-            block["n_routed_experts"]
-            for block in hf_config.block_configs
+            puzzle_layout.n_routed_experts_for_block(block, layer_idx)
+            for layer_idx, block in enumerate(puzzle_layout.block_configs)
             if block["block_type"] == "moe"
         }
         if len(num_routed_experts) > 1:
@@ -212,3 +255,105 @@ def _validate_expert_remap(cfg: Any, hf_config: Any, model_arch: str) -> None:
                 "every MoE layer, got "
                 f"{sorted(num_routed_experts)}."
             )
+        if cfg.enable_eplb:
+            # A rebalance copies through scratch sized from the first layer of
+            # its chunk (eplb/expert_location_updater.create_temp_buffers), and
+            # each pipeline stage chunks only the layers it builds, so the
+            # chunk boundaries follow the model's own split.
+            moe_layer_ids = [
+                layer_idx
+                for layer_idx, block in enumerate(puzzle_layout.block_configs)
+                if block["block_type"] == "moe"
+            ]
+            chunk = cfg.eplb_rebalance_layers_per_chunk or len(moe_layer_ids)
+            for stage_start, stage_end in _pp_stage_layer_ranges(
+                len(puzzle_layout.block_configs), cfg.pp_size
+            ):
+                stage_layer_ids = [
+                    layer_idx
+                    for layer_idx in moe_layer_ids
+                    if stage_start <= layer_idx < stage_end
+                ]
+                for start in range(0, len(stage_layer_ids), chunk):
+                    chunk_layer_ids = stage_layer_ids[start : start + chunk]
+                    shapes = {
+                        _expert_weight_shape(puzzle_layout, layer_idx)
+                        for layer_idx in chunk_layer_ids
+                    }
+                    if len(shapes) > 1:
+                        raise ValueError(
+                            "EPLB sizes each rebalance chunk's expert-weight scratch "
+                            "from the chunk's first layer, so the layers of one "
+                            f"chunk must share one expert weight shape; layers "
+                            f"{chunk_layer_ids} resolve {sorted(shapes)}. Set "
+                            "--eplb-rebalance-layers-per-chunk 1, or disable "
+                            "--enable-eplb."
+                        )
+
+
+# The per-token expert-distribution recorder
+# (eplb/expert_distribution._DetailSinglePassGatherer) stores this many top-k
+# columns per token.
+_PER_TOKEN_RECORDER_TOP_K_COLUMNS = 8
+
+
+def _declared_lora_targets(cfg: Any) -> Any:
+    """The normalized targets --lora-target-modules names, else None.
+
+    Without the flag the pool's targets come from the adapters' own PEFT configs,
+    which LoRAManager.init_state resolves and checks there.
+    """
+    if cfg.enable_lora is False:
+        # check_lora_server_args ignores lora_paths when LoRA is explicitly off.
+        return None
+    if not (cfg.enable_lora or cfg.lora_paths):
+        return None
+    targets = cfg.lora_target_modules
+    if not targets:
+        return None
+    if isinstance(targets, str):
+        targets = {targets}
+    from sglang.srt.lora.lora_config import get_normalized_target_modules
+
+    return get_normalized_target_modules(targets)
+
+
+def _validate_puzzle_modes(cfg: Any, puzzle_layout: Any) -> None:
+    """Reject launch modes the Puzzle layout's per-layer expert shapes cannot serve."""
+    if puzzle_layout is None:
+        return
+    from sglang.srt.configs.nemotron_h import (
+        check_puzzle_lora_targets,
+        puzzle_moe_layer_configs,
+    )
+
+    declared_targets = _declared_lora_targets(cfg)
+    if declared_targets is not None:
+        check_puzzle_lora_targets(puzzle_layout, declared_targets)
+    return_routed = cfg.enable_return_routed_experts
+    per_token = cfg.expert_distribution_recorder_mode == "per_token"
+    if not (return_routed or per_token):
+        return
+    moe_layers = puzzle_moe_layer_configs(puzzle_layout)
+    if not moe_layers:
+        return
+
+    top_ks = {layer.num_experts_per_tok for layer in moe_layers}
+    if return_routed and top_ks != {puzzle_layout.num_experts_per_tok}:
+        raise ValueError(
+            "--enable-return-routed-experts captures one top-k width for every layer "
+            "from the top-level num_experts_per_tok "
+            f"({puzzle_layout.num_experts_per_tok}), but this Puzzle layout's MoE layers "
+            f"select {sorted(top_ks)} experts. Disable "
+            "--enable-return-routed-experts, or set num_experts_per_tok at the top "
+            "level to the value every MoE block selects."
+        )
+
+    if per_token and max(top_ks) > _PER_TOKEN_RECORDER_TOP_K_COLUMNS:
+        raise ValueError(
+            "--expert-distribution-recorder-mode per_token stores "
+            f"{_PER_TOKEN_RECORDER_TOP_K_COLUMNS} top-k columns per token, but this "
+            f"Puzzle layout's MoE layers select up to {max(top_ks)} experts. Use "
+            "--expert-distribution-recorder-mode stat or stat_approx, or disable the "
+            "per-token recorder."
+        )
