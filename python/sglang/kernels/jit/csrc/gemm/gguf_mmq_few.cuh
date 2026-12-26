@@ -837,7 +837,7 @@ void gguf_mmq_few(
   static_assert(tiles == 1 || (tiles == 2 && groups == 2));
   static_assert(bytes > 0 && shared <= 68 * 1024);
   auto device = SymbolicDevice{};
-  TensorMatcher({-1, -1}).with_dtype<T>().with_device<kDLGPU>(device).verify(x);
+  TensorMatcher({-1, -1}).with_dtype<T>().template with_device<kDLGPU>(device).verify(x);
   const int64_t m = x.size(0), k = x.size(1);
   CHECK_HOST(
       m >= 2 && (m + 7) / 8 == groups && k >= 2048 && k <= 65535 * 512 &&
