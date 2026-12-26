@@ -1993,6 +1993,56 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
+    def test_tlx_page_constraint(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _tlx_page_constraint
+
+        for backend, decode_backend, page_size, expected in (
+            ("tlx", None, 1, {"page_size": 16}),
+            (None, "tlx", 64, {}),
+            ("aiter", None, 1, {}),
+        ):
+            with self.subTest(backend=backend, decode_backend=decode_backend):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        attention_backend=backend,
+                        decode_attention_backend=decode_backend,
+                        prefill_attention_backend=None,
+                        speculative_draft_attention_backend=None,
+                        page_size=page_size,
+                    )
+                )
+                self.assertEqual(_tlx_page_constraint(view), expected)
+
+    def test_tlx_rejects_branching_target_verify(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.speculative_hook import _tlx_tree_verify_reason
+
+        # (base, prefill, decode, verify mode, topk, rejected): verify runs on the
+        # decode backend in "decode" mode and on the prefill backend otherwise.
+        for base, prefill, decode, mode, topk, rejected in (
+            ("triton", None, "tlx", "decode", 2, True),
+            ("triton", "tlx", None, "prefill", 2, True),
+            ("tlx", None, None, "prefill", 2, True),
+            ("triton", None, "tlx", "prefill", 2, False),
+            ("triton", "tlx", None, "decode", 2, False),
+            ("triton", None, "tlx", "decode", 1, False),
+            ("triton", "tlx", None, "prefill", 1, False),
+        ):
+            with self.subTest(prefill=prefill, decode=decode, mode=mode, topk=topk):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        attention_backend=base,
+                        prefill_attention_backend=prefill,
+                        decode_attention_backend=decode,
+                        speculative_attention_mode=mode,
+                    )
+                )
+                reason = _tlx_tree_verify_reason(view, topk)
+                self.assertEqual(reason is not None, rejected)
+                if rejected:
+                    self.assertIn("tree-masked target verify", reason)
+
     def test_deterministic_bf16_moe_runner_selection_and_guards(self):
         """Under --enable-deterministic-inference on SM100/103/107, unquantized
         BF16 MoE models resolve auto -> flashinfer_batch_invariant (and disable
