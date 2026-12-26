@@ -65,10 +65,8 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
 )
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
-    dp_gather_replicate,
-    dp_scatter,
-    get_global_dp_buffer,
-    get_local_dp_buffer,
+    get_global_dp_buffer_len,
+    get_local_dp_buffer_len,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.linear import (
@@ -79,7 +77,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.layers.muse_spark import muse_spark_sp_experts
+from sglang.srt.layers.muse_spark import muse_spark_dp_comm, muse_spark_sp_experts
 from sglang.srt.layers.muse_spark.fused import glue
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import (
     MuseSpark1xBf16Experts,
@@ -991,7 +989,9 @@ class MuseSpark1xMoE(nn.Module):
             and is_dp_attention_enabled()
             and get_parallel().attn_dp_size > 1
         ):
-            return self._forward_dp_attention(hidden_states, forward_batch)
+            return self._forward_dp_attention(
+                hidden_states, forward_batch, router_input=router_input
+            )
         return self._forward_tp(hidden_states, router_input, forward_batch)
 
     def _forward_tp(
@@ -1089,24 +1089,86 @@ class MuseSpark1xMoE(nn.Module):
         )
 
     def _forward_dp_attention(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        router_input: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # Every rank runs the experts on the same DP-replicated global batch,
-        # so the full-TP all-reduce below stays correct.
-        tp_group = get_parallel().tp_group
-        global_hidden = get_global_dp_buffer(tp_group)
-        dp_gather_replicate(global_hidden, hidden_states, forward_batch)
-        output = self._forward_experts(global_hidden)
-        if self.tp_size > 1 and (not _is_cpu or self.moe_tp_size == 1):
-            output = tensor_model_parallel_all_reduce(output)
-        if self.post_expert_proj is not None:
-            if _is_cpu:
-                output, _ = self.post_expert_proj(output)
-            else:
-                output = self.post_expert_proj(output)
-        local_output = get_local_dp_buffer(tp_group)
-        dp_scatter(local_output, output, forward_batch)
-        return local_output
+        parallel = get_parallel()
+        global_len = get_global_dp_buffer_len()
+        local_len = get_local_dp_buffer_len()
+        if global_len == 0:
+            return hidden_states.new_empty((local_len, self.hidden_size))
+        dp_spec = muse_spark_dp_comm.build_dp_gather_spec(
+            self,
+            hidden_states,
+            forward_batch,
+            parallel=parallel,
+            global_len=global_len,
+            local_len=local_len,
+            capturer_active=get_global_experts_capturer() is not None,
+        )
+        if hidden_states.shape[0] == 0:
+            output = self._dp_gather_and_run_experts(
+                dp_spec,
+                hidden_states.new_empty((0, self.expert_hidden_size)),
+                None,
+                None,
+                None,
+                None,
+            )
+        else:
+            output = self._forward_experts(hidden_states, router_input, dp_spec=dp_spec)
+        local_out = muse_spark_dp_comm.dp_reduce_scatter_expert_output(
+            output,
+            dp_spec,
+            parallel=parallel,
+            local_len=local_len,
+            needs_reduce=self.tp_size > 1 and (not _is_cpu or self.moe_tp_size == 1),
+        )
+        if self.post_expert_proj is None:
+            return local_out
+        if local_out.shape[0] == 0:
+            return local_out.new_empty((0, self.hidden_size))
+        if _is_cpu:
+            return self.post_expert_proj(local_out)[0]
+        return bf16_gemm_dispatch(local_out, self.post_expert_proj.weight, None)
+
+    def _dp_gather_and_run_experts(
+        self,
+        dp_spec: muse_spark_dp_comm.DpGatherSpec,
+        expert_input: torch.Tensor,
+        prepared_input,
+        topk_scores: Optional[torch.Tensor],
+        topk_ids: Optional[torch.Tensor],
+        packed_topk_ids: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Gather local activations and routing across DP ranks, then run experts."""
+        (
+            expert_input,
+            prepared_input,
+            topk_scores,
+            topk_ids,
+            packed_topk_ids,
+        ) = muse_spark_dp_comm.dp_gather_expert_inputs(
+            dp_spec,
+            expert_input,
+            prepared_input,
+            topk_scores,
+            topk_ids,
+            packed_topk_ids,
+        )
+        capturer = get_global_experts_capturer()
+        if not dp_spec.packed_only and capturer is not None:
+            capturer.capture(layer_id=self.layer_idx, topk_indices=topk_ids)
+        return self._run_local_experts(
+            expert_input,
+            topk_scores,
+            topk_ids,
+            prepared_input=prepared_input,
+            packed_topk_ids=packed_topk_ids,
+            pre_normed=dp_spec.gather_nvfp4 or dp_spec.apply_bf16_norm,
+        )
 
     def _routing_metadata(self, packed_topk_ids: Optional[torch.Tensor]):
         if not (
@@ -1126,17 +1188,26 @@ class MuseSpark1xMoE(nn.Module):
         router_input: Optional[torch.Tensor] = None,
         *,
         ar_workspace=None,
+        dp_spec: Optional[muse_spark_dp_comm.DpGatherSpec] = None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states.new_zeros((0, self.expert_hidden_size))
         use_split2, router_input = self.router_input(hidden_states, router_input)
-        sp_active = getattr(get_forward(), "sp_active", False)
+        sp_active = (
+            False
+            if dp_spec is not None
+            else getattr(get_forward(), "sp_active", False)
+        )
         prepare_early = (
-            self.nvfp4_checkpoint
-            # Measured to help up to 128 tokens (decode c<=128); untested above.
-            and hidden_states.shape[0] <= 128
-            and not sp_active
-            and not getattr(self.experts, "use_marlin", False)
+            dp_spec.gather_nvfp4
+            if dp_spec is not None
+            else (
+                self.nvfp4_checkpoint
+                # Measured to help up to 128 tokens (decode c<=128); untested above.
+                and hidden_states.shape[0] <= 128
+                and not sp_active
+                and not getattr(self.experts, "use_marlin", False)
+            )
         )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
@@ -1153,7 +1224,16 @@ class MuseSpark1xMoE(nn.Module):
         )
         if use_side_stream:
             side_stream.wait_stream(main_stream)
-        if (
+        if dp_spec is not None:
+            if self.pre_expert_proj is None:
+                expert_input = hidden_states
+            elif _is_cpu:
+                expert_input, _ = self.pre_expert_proj(hidden_states)
+            else:
+                expert_input = bf16_gemm_dispatch(
+                    hidden_states, self.pre_expert_proj.weight, None
+                )
+        elif (
             not _is_cpu
             and self.pre_expert_proj is not None
             and _gathers_expert_projection(
@@ -1183,13 +1263,17 @@ class MuseSpark1xMoE(nn.Module):
                 expert_input, self.pre_expert_norm
             )
         early_norm = (
-            not sp_active
-            and self.pre_expert_norm is not None
-            and _hopper_kernels_enabled()
-            and (
-                getattr(self.experts, "use_marlin", False)
-                if self.nvfp4_checkpoint
-                else is_cuda()
+            dp_spec.apply_bf16_norm
+            if dp_spec is not None
+            else (
+                not sp_active
+                and self.pre_expert_norm is not None
+                and _hopper_kernels_enabled()
+                and (
+                    getattr(self.experts, "use_marlin", False)
+                    if self.nvfp4_checkpoint
+                    else is_cuda()
+                )
             )
         )
         if early_norm:
@@ -1206,7 +1290,9 @@ class MuseSpark1xMoE(nn.Module):
                 router_logits=router_logits,
             )
             routing_metadata = (
-                None if sp_active else self._routing_metadata(packed_topk_ids)
+                None
+                if sp_active or dp_spec is not None
+                else self._routing_metadata(packed_topk_ids)
             )
         if use_side_stream:
             main_stream.wait_stream(side_stream)
@@ -1219,6 +1305,15 @@ class MuseSpark1xMoE(nn.Module):
             for tensor in cross_stream_tensors:
                 if tensor is not None:
                     tensor.record_stream(main_stream)
+        if dp_spec is not None:
+            return self._dp_gather_and_run_experts(
+                dp_spec,
+                expert_input,
+                prepared_input,
+                topk_scores,
+                topk_ids,
+                packed_topk_ids,
+            )
 
         rows = expert_input.shape[0]
         fits = self.sp_buffers is not None and rows <= self.sp_buffers.rows
