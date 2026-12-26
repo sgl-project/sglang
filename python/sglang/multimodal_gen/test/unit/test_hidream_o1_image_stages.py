@@ -245,7 +245,27 @@ class TestHiDreamO1GraphInputs(unittest.TestCase):
             self.assertIs(runner.call_args.kwargs["position_ids"], call["position_ids"])
             self.assertEqual(runner.call_args.kwargs["image_grid"], (3, 2))
 
-            for quality, batch_size in (("exact", 1), ("high", 1), ("lossless", 2)):
+            batch.height, batch.width = 64, 96
+            call["position_ids"] = build_hidream_o1_position_ids(
+                text_len=2, h_patches=2, w_patches=3, device=CPU
+            )
+            batch.sampling_params.quality = "high"
+            runner.reset_mock()
+            model.reset_mock()
+            stage._bcg_run(runner, call, model)
+            runner.assert_called_once()
+            model.assert_not_called()
+
+            # Compact attention_mask=None replay under quality="high" also uses BCG.
+            compact_call = dict(call, attention_mask=None)
+            runner.reset_mock()
+            model.reset_mock()
+            stage._bcg_run(runner, compact_call, model)
+            runner.assert_called_once()
+            self.assertIsNone(runner.call_args.kwargs["attention_mask"])
+            model.assert_not_called()
+
+            for quality, batch_size in (("exact", 1), ("lossless", 2), ("high", 2)):
                 with self.subTest(quality=quality, batch_size=batch_size):
                     batch.sampling_params.quality = quality
                     call["input_ids"] = call["input_ids"].expand(batch_size, -1)
@@ -327,8 +347,9 @@ class TestHiDreamO1MaskedGQA(unittest.TestCase):
         self.assertEqual(static.shape, actual.shape)
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
-        "requires SM100",
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() in ((9, 0), (10, 0)),
+        "requires SM90 or SM100",
     )
     def test_explicit_backend_and_other_requests_keep_the_original_path(self):
         module = hidream_dit.HiDreamO1Attention.__new__(hidream_dit.HiDreamO1Attention)
@@ -343,7 +364,7 @@ class TestHiDreamO1MaskedGQA(unittest.TestCase):
         for quality, override, skip, batch, native in [
             ("lossless", None, None, 1, True),
             ("exact", None, None, 1, False),
-            ("high", None, None, 1, False),
+            ("high", None, None, 1, True),
             ("lossless", "torch_sdpa", None, 1, False),
             ("lossless", None, object(), 1, False),
             ("lossless", None, None, 2, False),
@@ -672,6 +693,105 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     ).transpose(1, 2)
                     actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
                     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+
+
+class TestHiDreamO1HopperSM90Optimizations(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_fused_qkv_qknorm_rope_bitexact_matches_reference(self) -> None:
+        from sglang.kernels.ops.diffusion import (
+            fused_qkv_qknorm_rope_bitexact,
+            fused_rope_rotate_half_bitexact,
+        )
+        from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+        torch.manual_seed(0)
+        hq, hkv, head_dim, eps = 32, 8, 128, 1e-6
+        q_norm = RMSNorm(head_dim, eps=eps).cuda().to(torch.bfloat16)
+        k_norm = RMSNorm(head_dim, eps=eps).cuda().to(torch.bfloat16)
+        q_norm.weight.data.normal_(1.0, 0.2)
+        k_norm.weight.data.normal_(1.0, 0.2)
+
+        for seq_len in (1049, 4121):
+            with self.subTest(seq_len=seq_len):
+                qkv = torch.randn(
+                    1,
+                    seq_len,
+                    (hq + 2 * hkv) * head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                cos = torch.randn(
+                    1, seq_len, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+                sin = torch.randn(
+                    1, seq_len, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+
+                q_in, k_in, _ = qkv.split(
+                    [hq * head_dim, hkv * head_dim, hkv * head_dim], dim=-1
+                )
+                q_ref = fused_rope_rotate_half_bitexact(
+                    q_norm(q_in.reshape(1, seq_len, hq, head_dim)),
+                    cos.unsqueeze(2),
+                    sin.unsqueeze(2),
+                )
+                k_ref = fused_rope_rotate_half_bitexact(
+                    k_norm(k_in.reshape(1, seq_len, hkv, head_dim)),
+                    cos.unsqueeze(2),
+                    sin.unsqueeze(2),
+                )
+                q_act, k_act = fused_qkv_qknorm_rope_bitexact(
+                    qkv, q_norm.weight.data, k_norm.weight.data, cos, sin, hq, hkv, eps
+                )
+                self.assertTrue(torch.equal(q_act, q_ref))
+                self.assertTrue(torch.equal(k_act, k_ref))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
+        "requires Hopper SM90",
+    )
+    def test_sm90_fa3_mixed_attention_matches_fp64_reference_and_cuda_graph(
+        self,
+    ) -> None:
+        torch.manual_seed(1)
+        seq_len, hq, hkv, head_dim = 512, 32, 8, 128
+        scale = head_dim**-0.5
+        q = torch.randn(1, seq_len, hq, head_dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(1, seq_len, hkv, head_dim, device="cuda", dtype=torch.bfloat16)
+        v = torch.randn(1, seq_len, hkv, head_dim, device="cuda", dtype=torch.bfloat16)
+
+        for num_causal in (0, 24):
+            with self.subTest(num_causal=num_causal):
+                out_fa3 = _mixed_attention(q, k, v, num_causal, scale)
+                mask = build_hidream_o1_attention_mask(
+                    text_len=num_causal + 1,
+                    image_len=seq_len - (num_causal + 1),
+                    dtype=torch.float64,
+                    device=q.device,
+                )
+                ref64 = torch.nn.functional.scaled_dot_product_attention(
+                    q.double().transpose(1, 2),
+                    k.double().transpose(1, 2),
+                    v.double().transpose(1, 2),
+                    attn_mask=mask,
+                    scale=scale,
+                    enable_gqa=True,
+                ).transpose(1, 2)
+                rmse = ((out_fa3.double() - ref64) ** 2).mean().sqrt().item()
+                self.assertLess(rmse, 2e-3)
+
+        # Verify CUDA Graph capture and replay safety
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            eager = _mixed_attention(q, k, v, 24, scale)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = _mixed_attention(q, k, v, 24, scale)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(captured, eager))
 
 
 if __name__ == "__main__":

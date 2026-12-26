@@ -17,6 +17,7 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    fused_qkv_qknorm_rope_bitexact,
     fused_rope_rotate_half_bitexact,
     tensors_equal,
 )
@@ -50,6 +51,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _HIDREAM_ROPE = BitExactFusionGate("HiDream fused RoPE")
+_HIDREAM_QKV_NORM_ROPE = BitExactFusionGate("HiDream fused QK-RMSNorm+RoPE")
 _HIDREAM_MASKED_GQA = BitExactFusionGate(
     "HiDream dense grouped attention", per_signature=True
 )
@@ -153,6 +155,35 @@ class HiDreamO1MLP(nn.Module):
         return x
 
 
+try:
+    import sgl_fa3 as _sgl_fa3
+except ImportError:
+    _sgl_fa3 = None
+
+
+def _can_use_sm90_fa3_mixed_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_causal_tokens: int,
+) -> bool:
+    return (
+        _sgl_fa3 is not None
+        and q.is_cuda
+        and torch.version.hip is None
+        and q.dtype is torch.bfloat16
+        and k.dtype is torch.bfloat16
+        and v.dtype is torch.bfloat16
+        and q.size(0) == 1
+        and q.size(-1) == 128
+        and q.stride(-1) == 1
+        and k.stride(-1) == 1
+        and v.stride(-1) == 1
+        and 0 <= num_causal_tokens <= q.size(1)
+        and torch.cuda.get_device_capability(q.device) == (9, 0)
+    )
+
+
 def _mixed_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -162,6 +193,27 @@ def _mixed_attention(
 ) -> torch.Tensor:
     # The timestep token is the last prompt token. It sees the full sequence,
     # just like the image patches. The preceding text rows see a causal prefix.
+    if _can_use_sm90_fa3_mixed_attention(q, k, v, num_causal_tokens):
+        out = torch.empty_like(q)
+        if num_causal_tokens < q.size(1):
+            _sgl_fa3.flash_attn_with_kvcache(
+                q[:, num_causal_tokens:],
+                k,
+                v,
+                softmax_scale=scale,
+                causal=False,
+                out=out[:, num_causal_tokens:],
+            )
+        if num_causal_tokens:
+            _sgl_fa3.flash_attn_with_kvcache(
+                q[:, :num_causal_tokens],
+                k[:, :num_causal_tokens],
+                v[:, :num_causal_tokens],
+                softmax_scale=scale,
+                causal=True,
+                out=out[:, :num_causal_tokens],
+            )
+        return out
     q, k, v = (t.transpose(1, 2) for t in (q, k, v))
     enable_gqa = q.size(1) != k.size(1)
     suffix = torch.nn.functional.scaled_dot_product_attention(
@@ -258,7 +310,7 @@ class HiDreamO1Attention(nn.Module):
             or mask.dtype != q.dtype
             or self.attn.allow_cudnn_sdp
             or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(q.device) != (10, 0)
+            or torch.cuda.get_device_capability(q.device) not in ((9, 0), (10, 0))
             or not torch.backends.cuda.mem_efficient_sdp_enabled()
             or torch.backends.cuda.cudnn_sdp_enabled()
         ):
@@ -267,7 +319,7 @@ class HiDreamO1Attention(nn.Module):
         params = getattr(getattr(ctx, "forward_batch", None), "sampling_params", None)
         if (
             params is None
-            or params.quality != "lossless"
+            or params.quality not in ("lossless", "high")
             or params.attention_backend_override is not None
             or params.skip_softmax_params is not None
         ):
@@ -305,34 +357,80 @@ class HiDreamO1Attention(nn.Module):
     ) -> torch.Tensor:
         batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        q = self.q_norm(q.reshape(batch_size, seq_len, self.num_heads, self.head_dim))
-        k = self.k_norm(
-            k.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+        def _unfused_qknorm_rope() -> tuple[torch.Tensor, torch.Tensor]:
+            q_in, k_in, _ = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q_n = self.q_norm(
+                q_in.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+            )
+            k_n = self.k_norm(
+                k_in.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+            )
+            # cos/sin are [B, S, D]; broadcast over the head axis of [B, S, H, D].
+            cos_b, sin_b = cos.unsqueeze(2), sin.unsqueeze(2)
+            if (
+                q_n.is_cuda
+                and q_n.dtype is torch.bfloat16
+                and q_n.is_contiguous()
+                and k_n.is_contiguous()
+            ):
+                # Keep the BF16 rounding after each product in the eager RoPE.
+                return _HIDREAM_ROPE.run(
+                    lambda: (
+                        fused_rope_rotate_half_bitexact(q_n, cos_b, sin_b),
+                        fused_rope_rotate_half_bitexact(k_n, cos_b, sin_b),
+                    ),
+                    lambda: qwen3_apply_rotary_pos_emb(q_n, k_n, cos_b, sin_b),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+            return qwen3_apply_rotary_pos_emb(q_n, k_n, cos_b, sin_b)
+
+        v = qkv[..., self.q_size + self.kv_size :].reshape(
+            batch_size, seq_len, self.num_kv_heads, self.head_dim
         )
-        v = v.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-
-        # cos/sin are [B, S, D]; broadcast over the head axis of [B, S, H, D].
-        cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
         if (
-            q.is_cuda
-            and q.dtype is torch.bfloat16
-            and q.is_contiguous()
-            and k.is_contiguous()
+            qkv.is_cuda
+            and torch.version.hip is None
+            and qkv.dtype is torch.bfloat16
+            and self.head_dim == 128
+            and qkv.stride(-1) == 1
+            and (batch_size == 1 or qkv.stride(0) == seq_len * qkv.stride(1))
+            and isinstance(self.q_norm, nn.Module)
+            and isinstance(self.k_norm, nn.Module)
+            and hasattr(self.q_norm, "weight")
+            and hasattr(self.k_norm, "weight")
+            and getattr(self.q_norm, "variance_size_override", False) is None
+            and getattr(self.k_norm, "variance_size_override", False) is None
+            and not getattr(self.q_norm, "cast_x_before_out_mul", True)
+            and not getattr(self.k_norm, "cast_x_before_out_mul", True)
+            and hasattr(self.q_norm, "variance_epsilon")
+            and hasattr(self.k_norm, "variance_epsilon")
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+            and cos.dtype is torch.bfloat16
+            and sin.dtype is torch.bfloat16
+            and cos.shape[-1] == self.head_dim
+            and sin.shape[-1] == self.head_dim
         ):
-            # Keep the BF16 rounding after each product in the eager RoPE.
-            q, k = _HIDREAM_ROPE.run(
-                lambda: (
-                    fused_rope_rotate_half_bitexact(q, cos, sin),
-                    fused_rope_rotate_half_bitexact(k, cos, sin),
+            q, k = _HIDREAM_QKV_NORM_ROPE.run(
+                lambda: fused_qkv_qknorm_rope_bitexact(
+                    qkv,
+                    self.q_norm.weight.data,
+                    self.k_norm.weight.data,
+                    cos,
+                    sin,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.q_norm.variance_epsilon,
                 ),
-                lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
+                _unfused_qknorm_rope,
                 equal=tensors_equal,
                 logger=logger,
             )
         else:
-            q, k = qwen3_apply_rotary_pos_emb(q, k, cos, sin)
+            q, k = _unfused_qknorm_rope()
 
         if attention_mask is None:
             attn_output = _mixed_attention(q, k, v, num_causal_tokens, self.scaling)
