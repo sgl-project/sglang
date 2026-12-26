@@ -30,8 +30,6 @@ class IQuestQ1Detector(Glm47MoeDetector):
             if value < 0 or text.find("</arg_value>", value, end) >= 0:
                 return end
 
-            # A union or an unspecified type can still admit a string. Only
-            # fall back immediately when the schema fixes a non-string type.
             key_start = text.rfind("<arg_key>", search, value)
             if key_start < 0:
                 return end
@@ -43,7 +41,9 @@ class IQuestQ1Detector(Glm47MoeDetector):
             arg_type = get_argument_type(
                 func_name=name, arg_key=key, defined_tools=tools
             )
-            if arg_type not in (None, "string"):
+            # Arrays and objects can contain strings, and an ambiguous schema
+            # can still allow a string value.
+            if arg_type not in (None, "string", "array", "object"):
                 return end
             close = text.find("</arg_value>", end)
             if self._call_header.search(text, end, close if close >= 0 else len(text)):

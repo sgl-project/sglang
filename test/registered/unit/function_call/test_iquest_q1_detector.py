@@ -84,17 +84,22 @@ class TestIQuestQ1Detector(CustomTestCase):
                         self.assertEqual("".join(normal), expected_text)
                         self.assertEqual(streamed, calls)
 
-    def test_literal_call_end_in_string_argument(self):
-        """A quoted end tag must survive chunk boundaries and subsequent calls."""
-        self.tools[0].function.parameters["properties"]["note"] = {
-            "type": ["string", "null"]
-        }
+    def test_literal_call_end_in_arguments(self):
+        """Literal end tags in plain and nested strings must survive every split."""
+        properties = self.tools[0].function.parameters["properties"]
+        properties["note"] = {"type": ["string", "null"]}
+        properties["payload"] = {"type": "object"}
         code = "print('</iquest_tool_call>', '<iquest_tool_call>')"
         note = "The end tag is </iquest_tool_call>."
+        items = [note]
+        payload = {"text": note}
         wire = (
             "<iquest_tool_call>run<arg_key>count</arg_key><arg_value>2</arg_value>"
             f"<arg_key>code</arg_key><arg_value>{code}</arg_value>"
-            f"<arg_key>note</arg_key><arg_value>{note}</arg_value></iquest_tool_call>"
+            f"<arg_key>note</arg_key><arg_value>{note}</arg_value>"
+            f"<arg_key>items</arg_key><arg_value>{json.dumps(items)}</arg_value>"
+            f"<arg_key>payload</arg_key><arg_value>{json.dumps(payload)}</arg_value>"
+            "</iquest_tool_call>"
             "between<iquest_tool_call>run</iquest_tool_call>"
         )
         parser = FunctionCallParser(self.tools, "iquest_q1")
@@ -102,7 +107,16 @@ class TestIQuestQ1Detector(CustomTestCase):
         self.assertEqual(text, "between")
         self.assertEqual(
             [json.loads(call.parameters) for call in calls],
-            [{"count": 2, "code": code, "note": note}, {}],
+            [
+                {
+                    "count": 2,
+                    "code": code,
+                    "note": note,
+                    "items": items,
+                    "payload": payload,
+                },
+                {},
+            ],
         )
         for split in range(len(wire) + 1):
             with self.subTest(split=split):
