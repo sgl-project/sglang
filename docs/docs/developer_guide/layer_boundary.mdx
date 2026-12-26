@@ -213,6 +213,14 @@ A terminal FFN normally completes its output before the final norm. The exceptio
 
 In the operation-scheduled TBO path, the FFN runs without an `exit()` scope and returns its partial output. `boundary.complete_now(hidden_states, forward_batch)` completes the sum it owes, applies any output transform, moves that output back to the layer's exit rows (a plain scatter under attention DP), and leaves nothing owed.
 
+### Stages that write the full residual
+
+Use `declare_stream_stage(StageKind.ATTENTION)` or `declare_stream_stage(StageKind.FFN, sparse=True)` when a kernel writes the complete residual on the input rows. Set `sparse=True` only for a sparse FFN. Register each declaration with `append_stages` and use `None` for the norm when the kernel already supplies the normalized operand.
+
+If the embedding path already established the residual rows, call `residual_batch.set_written(stream, forward_batch)` after the cast and any sharding. This keeps the first attention boundary from scattering the rows again. Pass the same stream to `prepare`. Supply a precomputed operand separately through `read_context` when its width or dtype differs from the residual, as in Muse Spark and Nemotron Shortcut. Omitting the operand lets compute read the stream directly.
+
+For an attention or FFN stage that writes its own stream, call `boundary.sum_part(partial, forward_batch, group)` once for each outstanding sum before applying a nonlinear operation to that part. Use the group that produced the partial, such as `SumGroup.ATTN_TP` for a head-sharded projection. Skip this call when a fused kernel or a reduce-scatter already completed the sum. Pass the complete updated residual to `finish` and carry its return value to the next stage. At stack exit, `residual_batch.take_output(stream, forward_batch)` releases a fully written stream.
+
 ### Auxiliary capture and extra contributions
 
 Choose the access method according to what the consumer needs:

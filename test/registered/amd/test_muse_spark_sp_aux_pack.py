@@ -50,6 +50,8 @@ class _Layer(nn.Module):
             stream * (1.0 + 0.0123 * (self.index + 1))
             + torch.sin(attn_input.float()) * 0.37
         )
+        assert forward_batch.residual_stream.residual is stream
+        forward_batch.residual_stream.write(new)
         return new, _row_norm(new), None
 
 

@@ -2116,13 +2116,14 @@ class MuseSpark1xModel(nn.Module):
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
         stream = hidden_states.to(self.residual_dtype)
-        residual_batch.start(forward_batch)
+        if sp is not None and input_embeds is not None:
+            stream = sp_shard(stream, sp)
+        # Native SP already chose the residual rows, including for supplied embeddings.
+        residual_batch.set_written(stream, forward_batch)
         # DFLASH draft context: the residual stream after each listed layer, read
         # in operator dtype (bf16) like the CUDA model does.
         aux_hidden_states: list[torch.Tensor] = []
         if self._ffn_boundaries is not None and stream.shape[0] > 0:
-            if sp is not None and input_embeds is not None:
-                stream = sp_shard(stream, sp)
             final_pre_norm_dtype = torch.bfloat16
             attn_input = self.layers[0].self_attn_input_norm(stream)
             attn_input_fp8 = None
