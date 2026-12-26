@@ -168,6 +168,8 @@ sglang_service! {
     health_check(HealthCheckRequest) -> HealthCheckResponse;
     get_model_info(GetModelInfoRequest) -> GetModelInfoResponse;
     get_server_info(GetServerInfoRequest) -> GetServerInfoResponse;
+    get_load(GetLoadRequest) -> GetLoadResponse;
+    get_request_status(GetRequestStatusRequest) -> GetRequestStatusResponse;
     get_hi_cache_storage(GetHiCacheStorageRequest) -> HiCacheStatus;
     attach_hi_cache_storage(AttachHiCacheStorageRequest) -> HiCacheStorageResponse;
     detach_hi_cache_storage(DetachHiCacheStorageRequest) -> HiCacheStorageResponse;
