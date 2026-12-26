@@ -5449,6 +5449,9 @@ class OpenAIServingChat(OpenAIServingBase):
         if not self.reasoning_parser:
             return False
 
+        if self.chat_encoding_spec in ("dsv4", "dsv41"):
+            return self._thinking_requested(request)
+
         if (
             self.chat_encoding_spec == "ergo"
             and chat_encoding.continues_final_assistant(

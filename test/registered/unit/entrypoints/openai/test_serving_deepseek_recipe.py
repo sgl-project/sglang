@@ -279,6 +279,29 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(logprob.bytes, [0xF0])
 
+    def test_default_thinking_sets_the_grammar_gate(self):
+        """The prompt's thinking opener must agree with the scheduler's grammar gate."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        for kwargs, expected in (
+            (None, True),
+            ({"thinking": False}, False),
+        ):
+            with (
+                self.subTest(kwargs=kwargs),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=kwargs,
+                )
+                processed = chat._process_messages(request, False)
+                token = "<think>" if expected else "</think>"
+                self.assertEqual(processed.prompt_ids[-1], self._token(token))
+                self.assertEqual(processed.require_reasoning, expected)
+
     def test_reasoning_effort_matches_across_endpoints(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,
