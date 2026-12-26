@@ -1,4 +1,4 @@
-"""HIP fused M-RoPE for 1-D text positions vs forward_native."""
+"""Fused M-RoPE for 1-D text positions (CUDA and ROCm) vs forward_native."""
 
 import unittest
 
@@ -8,14 +8,15 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils import is_hip
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
-@unittest.skipUnless(is_hip() and torch.cuda.is_available(), "ROCm-only path")
-class TestMRope1DTextHip(CustomTestCase):
+@unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA or ROCm device")
+class TestMRope1DText(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
@@ -36,7 +37,7 @@ class TestMRope1DTextHip(CustomTestCase):
             mrope_section=mrope_section,
         ).to(device)
         tokens = 16
-        # Q/K as [tokens, num_heads * head_size] 2-D layout the HIP branch requires.
+        # Q/K as [tokens, num_heads * head_size], the 2-D layout the fused branch requires.
         num_heads = 4
         q = torch.randn(
             tokens, num_heads * head_size, dtype=torch.bfloat16, device=device
@@ -103,16 +104,28 @@ class TestMRope1DTextHip(CustomTestCase):
                 q_rows, k_rows = rope(positions.repeat(3, 1), q.clone(), k.clone())
                 # The kernel computes in FP32 and rounds once to BF16.
                 q_ref, k_ref = rope.forward_native(positions, q.float(), k.float())
+                q_bf16, k_bf16 = rope.forward_native(positions, q.clone(), k.clone())
 
-                for out, rows, ref, x, heads in (
-                    (q_text, q_rows, q_ref, q, num_q_heads),
-                    (k_text, k_rows, k_ref, k, num_kv_heads),
+                for out, rows, ref, native, x, heads in (
+                    (q_text, q_rows, q_ref, q_bf16, q, num_q_heads),
+                    (k_text, k_rows, k_ref, k_bf16, k, num_kv_heads),
                 ):
                     # Text positions are M-RoPE positions with three equal rows.
                     self.assertTrue(torch.equal(out, rows))
-                    # Rounding once from FP32 is off by at most half a BF16
-                    # ulp, which is at most 2**-8 of the value.
-                    torch.testing.assert_close(out.float(), ref, rtol=2**-8, atol=1e-5)
+                    if is_hip():
+                        # HIP keeps cos_sin_cache in FP32: rounding once from
+                        # FP32 is off by at most half a BF16 ulp, which is at
+                        # most 2**-8 of the value.
+                        torch.testing.assert_close(
+                            out.float(), ref, rtol=2**-8, atol=1e-5
+                        )
+                    else:
+                        # CUDA casts cos_sin_cache to the activation dtype, so
+                        # neither path is within half a BF16 ulp of FP32; the
+                        # fused one must be no farther from it than native.
+                        fused_err = (out.float() - ref).abs().max()
+                        native_err = (native.float() - ref).abs().max()
+                        self.assertLessEqual(fused_err.item(), native_err.item())
                     out = out.view(tokens, heads, head_size)
                     x = x.view(tokens, heads, head_size)
                     self.assertTrue(
