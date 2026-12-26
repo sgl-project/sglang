@@ -712,8 +712,10 @@ def _compact_accept_to_front(
     trailing unaccepted slots stay and are freed as overshoot.
     """
     nd = num_draft_tokens
-    s1 = accept_index.shape[1]  # spec_steps + 1
-    safe = accept_index.to(torch.int64).clamp(min=0).reshape(-1)
+    # spec_steps + 1, but a path holds at most nd nodes: a tree budget below
+    # spec_steps + 1 leaves only padding past nd.
+    s1 = min(accept_index.shape[1], nd)
+    safe = accept_index[:, :s1].to(torch.int64).clamp(min=0).reshape(-1)
     gathered = x[safe]
     out = x.clone()
     out.view(bs, nd, *x.shape[1:])[:, :s1] = gathered.view(bs, s1, *x.shape[1:])
