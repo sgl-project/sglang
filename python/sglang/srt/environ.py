@@ -213,6 +213,14 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvPositiveInt(EnvInt):
+    def parse(self, value: str) -> int:
+        parsed = super().parse(value)
+        if parsed <= 0:
+            raise ValueError(f'"{value}" must be a positive integer value')
+        return parsed
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -409,6 +417,10 @@ class Envs:
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
+    # In seconds. Timeout for the post-weight-load barrier waiting on slower
+    # peer ranks (e.g., cold-start vs warm-cache multi-node loading). Unset:
+    # max(480, --dist-timeout).
+    SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S = EnvPositiveInt(None)
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)

@@ -9,6 +9,9 @@ from unittest.mock import Mock, patch
 
 import torch.distributed as dist
 
+from sglang.srt.environ import envs, validate_env_values
+from sglang.srt.runtime_context import get_context
+from sglang.srt.weight_cache import coordinator
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
@@ -88,6 +91,25 @@ def _run_rank(rank, init_method):
 
 
 class TestWeightCacheCoordinator(CustomTestCase):
+    def setUp(self):
+        timeout_override = envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override("")
+        timeout_override.__enter__()
+        self.addCleanup(timeout_override.__exit__, None, None, None)
+
+    def _run_barrier_sync(self, *, dist_timeout=None, timeout=None, side_effect=None):
+        group = Mock(world_size=2, ranks=[0, 1])
+        message = RankMessage()
+        group.all_gather_object.return_value = [message, message]
+        with (
+            get_context().override_server_args(dist_timeout=dist_timeout),
+            patch.object(dist, "get_backend", return_value="gloo"),
+            patch.object(
+                dist, "monitored_barrier", side_effect=side_effect
+            ) as mock_barrier,
+        ):
+            result = sync_ranks(group=group, message=message, timeout=timeout)
+            return result, mock_barrier, group
+
     def test_subgroup_agrees_or_reports_the_same_global_ranks(self):
         with TemporaryDirectory() as directory:
             init_method = (Path(directory) / "gloo-init").as_uri()
@@ -118,6 +140,100 @@ class TestWeightCacheCoordinator(CustomTestCase):
             group=group.cpu_group, timeout=timedelta(seconds=480), wait_all_ranks=True
         )
         group.all_gather_object.assert_not_called()
+
+    def test_load_timeout_resolution_precedence(self):
+        self.assertIsNone(envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.get())
+        cases = (
+            ("", None, coordinator._LOAD_TIMEOUT_S),
+            ("", 3600, 3600),
+            ("", 120, coordinator._LOAD_TIMEOUT_S),
+            (3600, 1800, 3600),
+            (120, 3600, 120),
+        )
+        for env_val, dist_timeout, expected_s in cases:
+            with (
+                self.subTest(env_val=env_val, dist_timeout=dist_timeout),
+                envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(env_val),
+                get_context().override_server_args(dist_timeout=dist_timeout),
+            ):
+                self.assertEqual(
+                    coordinator._resolve_load_timeout(), timedelta(seconds=expected_s)
+                )
+
+        with envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(3600):
+            result, mock_barrier, group = self._run_barrier_sync(
+                dist_timeout=1800, timeout=timedelta(seconds=90)
+            )
+        self.assertEqual(result, [RankMessage(), RankMessage()])
+        mock_barrier.assert_called_once_with(
+            group=group.cpu_group, timeout=timedelta(seconds=90), wait_all_ranks=True
+        )
+
+    def test_invalid_timeout_env_var_rejected_before_and_during_sync(self):
+        for bad_value in (0, -10):
+            with (
+                self.subTest(value=bad_value),
+                envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(bad_value),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Invalid value for SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: .*positive integer",
+                ):
+                    validate_env_values()
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Invalid value for SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: .*positive integer",
+                ):
+                    self._run_barrier_sync()
+
+    def test_immediate_barrier_failure_omits_timeout_tuning_hint(self):
+        error = RuntimeError("Connection closed by peer")
+        with (
+            envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(2400),
+            patch.object(coordinator.time, "monotonic", side_effect=[100.0, 100.2]),
+            self.assertLogs(coordinator.logger, level="ERROR") as logs,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            self._run_barrier_sync(side_effect=error)
+
+        self.assertIs(raised.exception, error)
+        output = "\n".join(logs.output)
+        self.assertRegex(
+            output,
+            r"Post-load barrier failed after 0\.2s \(configured timeout: 2400s\)",
+        )
+        self.assertNotIn("timed out", output.lower())
+        self.assertNotIn("SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S", output)
+
+    def test_timeout_error_logs_tuning_hint_and_preserves_error(self):
+        cases = (
+            (
+                "elapsed_deadline",
+                RuntimeError("Rank 1 failed to pass monitoredBarrier"),
+                [100.0, 2500.1],
+            ),
+            (
+                "timeout_message",
+                RuntimeError("Timed out waiting for rank 0"),
+                [100.0, 100.1],
+            ),
+        )
+        for name, error, ticks in cases:
+            with (
+                self.subTest(case=name),
+                envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(2400),
+                patch.object(coordinator.time, "monotonic", side_effect=ticks),
+                self.assertLogs(coordinator.logger, level="ERROR") as logs,
+                self.assertRaises(RuntimeError) as raised,
+            ):
+                self._run_barrier_sync(side_effect=error)
+
+            self.assertIs(raised.exception, error)
+            self.assertRegex(
+                "\n".join(logs.output),
+                r"Post-load barrier failed.*configured timeout: 2400s.*"
+                r"SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.*if the environment variable is unset",
+            )
 
 
 if __name__ == "__main__":
