@@ -101,6 +101,17 @@ pub trait Policy: Send + Sync + Debug {
         request: &'a PickRequest<'a>,
     ) -> BoxFuture<'a, Result<Pick, PickError>>;
 
+    /// A tentative prefill may need to delay accounting until decode accepts.
+    /// Other policies keep their usual selection and admission behavior.
+    fn pick_for_pair<'p: 'a, 'a>(
+        &'p self,
+        engines: &'a [Arc<Worker>],
+        request: &'a PickRequest<'a>,
+        _pending: &'a mut Option<load_based::DeferredPrefill<'p>>,
+    ) -> BoxFuture<'a, Result<Pick, PickError>> {
+        self.pick(engines, request)
+    }
+
     /// Whether this policy may serve `stage`; checked when a resolver is built.
     fn supports(&self, _stage: Stage) -> bool {
         true

@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use sgl_kv_indexer::PrefixOutcome;
 
-use crate::state::kv_events::PrefixLookupResult;
+use crate::state::kv_events::{CacheNamespace, PrefixLookupResult};
 use crate::state::load_monitor::engine_ranking::CandidateLoads;
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use crate::workers::Worker;
@@ -162,6 +162,31 @@ impl LoadBasedPolicy {
     }
 }
 
+/// A provisional estimate borrows the policy, without cloning request tokens.
+pub struct DeferredPrefill<'p> {
+    policy: &'p LoadBasedPolicy,
+    compute_tokens: u64,
+    l3_tokens: u64,
+    has_l3: bool,
+}
+
+impl DeferredPrefill<'_> {
+    pub(crate) fn commit(self, url: &str, ids: Option<&[u32]>, namespace: &CacheNamespace) {
+        let now = Instant::now();
+        self.policy
+            .record_dispatch(url, now, self.compute_tokens, self.l3_tokens);
+        if self.has_l3 {
+            if let Some(ids) = ids {
+                self.policy
+                    .l3_shadow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(ids, namespace, now);
+            }
+        }
+    }
+}
+
 impl Policy for LoadBasedPolicy {
     fn supports(&self, stage: Stage) -> bool {
         matches!(stage, Stage::Plain | Stage::Prefill)
@@ -175,6 +200,26 @@ impl Policy for LoadBasedPolicy {
         &'a self,
         engines: &'a [Arc<Worker>],
         request: &'a PickRequest<'a>,
+    ) -> BoxFuture<'a, Result<Pick, PickError>> {
+        self.select(engines, request, None)
+    }
+
+    fn pick_for_pair<'p: 'a, 'a>(
+        &'p self,
+        engines: &'a [Arc<Worker>],
+        request: &'a PickRequest<'a>,
+        pending: &'a mut Option<DeferredPrefill<'p>>,
+    ) -> BoxFuture<'a, Result<Pick, PickError>> {
+        self.select(engines, request, Some(pending))
+    }
+}
+
+impl LoadBasedPolicy {
+    fn select<'p: 'a, 'a>(
+        &'p self,
+        engines: &'a [Arc<Worker>],
+        request: &'a PickRequest<'a>,
+        pending: Option<&'a mut Option<DeferredPrefill<'p>>>,
     ) -> BoxFuture<'a, Result<Pick, PickError>> {
         Box::pin(async move {
             if !self.supports(request.stage) {
@@ -391,14 +436,20 @@ impl Policy for LoadBasedPolicy {
             }
 
             let chosen = best.ok_or(PickError::NoCandidates)?;
-            self.record_dispatch(&chosen.worker.url, now, chosen.req_compute, chosen.req_l3);
-            if has_l3 {
-                if let Some(ids) = request.token_ids {
-                    self.l3_shadow
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record(ids, request.cache_namespace, now);
-                }
+            let plan = DeferredPrefill {
+                policy: self,
+                compute_tokens: chosen.req_compute,
+                l3_tokens: chosen.req_l3,
+                has_l3,
+            };
+            if let Some(slot) = pending {
+                *slot = Some(plan);
+            } else {
+                plan.commit(
+                    &chosen.worker.url,
+                    request.token_ids,
+                    request.cache_namespace,
+                );
             }
             tracing::debug!(
                 target: "sgl_router::ttft_pred",
@@ -475,6 +526,105 @@ mod tests {
                 total_prefill_busy_us: prefill_us,
             }),
             telemetry: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_paired_prefills_update_dispatches_and_l3() {
+        use crate::buckets_reorg::{Bucket, BucketGroups, BucketRequest, EngineGroup};
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::kv_events::CacheNamespace;
+        use crate::state::load_monitor::engine_reported_load::RankTelemetry;
+        use crate::workers::WorkerRegistry;
+
+        let workers = WorkerRegistry::default();
+        let model = ModelId("model".into());
+        for (id, mode, version) in [
+            ("p0", Stage::Prefill, "v0"),
+            ("d0", Stage::Decode, "v0"),
+            ("p1", Stage::Prefill, "v1"),
+            ("d1", Stage::Decode, "v1"),
+        ] {
+            workers
+                .add(WorkerSpec {
+                    id: WorkerId(id.into()),
+                    url: format!("http://{id}:30000"),
+                    mode,
+                    model_ids: vec![model.clone()],
+                    bootstrap_port: Some(8998),
+                    version_group: Some(version.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let table = EngineReportedLoadTable::new();
+        let policy = Arc::new(LoadBasedPolicy::new(table.clone(), None));
+        let mut decode = PowerOfTwoPolicy::new(table.clone());
+        decode.admission = Arc::new(AdmissionLimits {
+            max_waiting_requests: Some(1),
+            ..Default::default()
+        });
+        let bucket = Bucket::new(
+            "pd",
+            BucketGroups::Pd {
+                prefill: EngineGroup::new(policy.clone()),
+                decode: EngineGroup::new(Arc::new(decode)),
+            },
+        );
+        let ids = [7; 512];
+        let request = BucketRequest {
+            model: &model,
+            input_tokens: 512,
+            total_input_tokens: 512,
+            expected_peak_tokens: None,
+            prefix: None,
+            token_ids: Some(&ids),
+            cache_namespace: CacheNamespace::NONE,
+            session_key: None,
+            routing_key: None,
+            excluded: &[],
+        };
+        let now = Instant::now();
+        let mut load = make_load(0, 10_000, 500_000);
+        load.telemetry = Some(RankTelemetry {
+            total_prefetch_tokens: 1,
+            ..Default::default()
+        });
+        // p0 always scores best, but its matching decode is full.
+        table.set("http://p0:30000", 0, load.clone(), now);
+        load.native_cache
+            .as_mut()
+            .unwrap()
+            .num_waiting_uncached_tokens = 128;
+        table.set("http://p1:30000", 0, load, now);
+        table.set("http://d0:30000", 0, make_load(1, 0, 0), now);
+        for (waiting, expected) in [(1, 0), (0, 1)] {
+            table.set(
+                "http://d1:30000",
+                0,
+                make_load(waiting, 0, 0),
+                Instant::now(),
+            );
+            let pick = bucket.pick_engines(&workers, &request).await;
+            if expected == 0 {
+                assert!(matches!(
+                    pick,
+                    Err((Stage::Decode, PickError::NoAdmissibleEngine(_)))
+                ));
+            } else {
+                assert_eq!(pick.unwrap().prefill.engine.id.0, "p1");
+            }
+            let pending = |url| policy.inflight_since(url, now, Instant::now());
+            let ready = Instant::now() + Duration::from_secs(3);
+            let hit = policy
+                .l3_shadow
+                .lock()
+                .unwrap()
+                .lookup(&ids, CacheNamespace::NONE, ready);
+            assert_eq!(
+                (pending("http://p0:30000"), pending("http://p1:30000"), hit),
+                ((0, 0, 0), (expected, 512 * expected, 0), expected * 512)
+            );
         }
     }
 
