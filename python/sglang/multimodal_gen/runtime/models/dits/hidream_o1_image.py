@@ -396,10 +396,16 @@ class HiDreamO1Attention(nn.Module):
             and self.head_dim == 128
             and qkv.stride(-1) == 1
             and (batch_size == 1 or qkv.stride(0) == seq_len * qkv.stride(1))
-            and self.q_norm.variance_size_override is None
-            and self.k_norm.variance_size_override is None
-            and not self.q_norm.cast_x_before_out_mul
-            and not self.k_norm.cast_x_before_out_mul
+            and isinstance(self.q_norm, nn.Module)
+            and isinstance(self.k_norm, nn.Module)
+            and hasattr(self.q_norm, "weight")
+            and hasattr(self.k_norm, "weight")
+            and getattr(self.q_norm, "variance_size_override", False) is None
+            and getattr(self.k_norm, "variance_size_override", False) is None
+            and not getattr(self.q_norm, "cast_x_before_out_mul", True)
+            and not getattr(self.k_norm, "cast_x_before_out_mul", True)
+            and hasattr(self.q_norm, "variance_epsilon")
+            and hasattr(self.k_norm, "variance_epsilon")
             and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
             and cos.is_contiguous()
             and sin.is_contiguous()
