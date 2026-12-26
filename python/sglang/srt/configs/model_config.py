@@ -2674,6 +2674,78 @@ class ModelConfig:
             "Step 2: Deploy the exported model."
         )
 
+    def _is_online_mxfp4_moe_draft(
+        self, checkpoint_quant_method: str, quant_cfg: Optional[dict]
+    ) -> bool:
+        """An explicit mxfp4 draft over a quark checkpoint whose MTP layer ships
+        BF16 experts (GLM-5.2 MXFP4): Mxfp4Config quantizes the draft's FusedMoE
+        experts online and keeps every linear layer BF16 on HIP. A checkpoint that
+        already quantizes them (GLM-5.3 MXFP4) keeps its quark draft. Only gfx95
+        registers mxfp4 on ROCm, so other archs keep the quark draft too."""
+        if not (
+            self.is_draft_model
+            and self.is_draft_quantization_explicit
+            and is_gfx95_supported()
+            and self.quantization == "mxfp4"
+            and checkpoint_quant_method == "quark"
+        ):
+            return False
+        # The draft shares the target's checkpoint config, so exclude covers
+        # every layer; only the MTP depths, appended after the trunk as
+        # model.layers.<num_hidden_layers + i>, describe the draft itself.
+        draft_prefixes = tuple(
+            f"model.layers.{self.hf_text_config.num_hidden_layers + i}."
+            for i in range(
+                getattr(self.hf_text_config, "num_nextn_predict_layers", None) or 1
+            )
+        )
+        draft_excluded = [
+            name
+            for name in (quant_cfg or {}).get("exclude") or ()
+            if name.startswith(draft_prefixes)
+        ]
+        bf16_experts = [name for name in draft_excluded if ".mlp.experts." in name]
+        # mxfp4 unquantizes every draft linear, so a projection the checkpoint
+        # quantized would lose its scale. A BF16 draft MoE comes with a BF16
+        # q_b_proj; GLM-5.3 excludes only indexer.weights_proj there.
+        bf16_q_b_proj = any(
+            name.endswith(".self_attn.q_b_proj") for name in draft_excluded
+        )
+
+        def names_a_draft_layer(pattern: str) -> bool:
+            # layer_quant_config keys may be fnmatch patterns. Compare the text
+            # before the first wildcard: a pattern can only reach a draft layer
+            # when that text and a draft prefix are prefixes of each other.
+            literal = pattern
+            for wildcard in "*?[":
+                literal = literal.split(wildcard, 1)[0]
+            return any(
+                literal.startswith(prefix) or prefix.startswith(literal)
+                for prefix in draft_prefixes
+            )
+
+        # A module can also carry a quark scheme through layer_quant_config
+        # instead of being absent from exclude.
+        quark_draft_module = any(
+            names_a_draft_layer(name)
+            for name in (quant_cfg or {}).get("layer_quant_config") or ()
+        )
+        if bf16_experts and bf16_q_b_proj and not quark_draft_module:
+            logger.info_once(
+                "Draft mxfp4 over quark: the checkpoint excludes the draft's MoE "
+                f"experts from quantization ({bf16_experts[:3]}), so they are "
+                "quantized to MXFP4 online."
+            )
+        else:
+            logger.info_once(
+                f"Draft mxfp4 over quark: the exclude entries under {draft_prefixes} "
+                f"cover the MoE experts: {bool(bf16_experts)}, the Q projection: "
+                f"{bf16_q_b_proj}; a quark layer_quant_config entry names the "
+                f"draft: {quark_draft_module}. The draft keeps the checkpoint's "
+                "quark schemes unless its whole layer is BF16."
+            )
+        return bool(bf16_experts and bf16_q_b_proj and not quark_draft_module)
+
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
@@ -2826,9 +2898,14 @@ class ModelConfig:
                     )
                 elif self.is_draft_model and not (
                     self.is_draft_quantization_explicit
-                    and self.quantization in REQUANTIZATION_METHODS
                     and is_hip()
-                    and is_qwen3_5_mtp_draft(self.hf_config)
+                    and (
+                        (
+                            self.quantization in REQUANTIZATION_METHODS
+                            and is_qwen3_5_mtp_draft(self.hf_config)
+                        )
+                        or self._is_online_mxfp4_moe_draft(quant_method, quant_cfg)
+                    )
                 ):
                     # Allow auto-detection of quantization from checkpoint for draft model
                     # only if the CLI quantization is not compatible. An explicit
@@ -2840,6 +2917,12 @@ class ModelConfig:
                         f"Using draft model's detected quantization: {quant_method}"
                     )
                     self.quantization = quant_method
+                elif self._is_online_mxfp4_moe_draft(quant_method, quant_cfg):
+                    logger.info(
+                        "Draft model: quantizing its BF16 MoE experts to MXFP4 online "
+                        f"(--speculative-draft-model-quantization mxfp4 over a "
+                        f"{quant_method} checkpoint); dense layers stay BF16."
+                    )
                 elif self.quantization in REQUANTIZATION_METHODS:
                     logger.info_once(
                         f"Requantizing from quant_method='{quant_method}' to the requested online quantization='{self.quantization}'. Beware that requantization may incur a loss in accuracy, the requantized model should be re-validated/re-evaluated. More details at https://docs.sglang.io/advanced_features/quantization.html#online-quantization."

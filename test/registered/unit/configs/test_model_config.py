@@ -42,6 +42,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _bare_model_config() -> ModelConfig:
+    """A ModelConfig whose fields the test sets; __init__ wants a checkpoint."""
+    return object.__new__(ModelConfig)
+
+
 class TestHybridLayerIds(CustomTestCase):
     def test_layer_type_architectures(self):
         config = SimpleNamespace(
@@ -147,7 +152,7 @@ class TestDraftModelConfig(CustomTestCase):
         ]
         for architecture, is_draft_model, hybrid, layer_types_hybrid in cases:
             with self.subTest(architecture=architecture, is_draft_model=is_draft_model):
-                config = object.__new__(ModelConfig)
+                config = _bare_model_config()
                 config.is_draft_model = is_draft_model
                 config.disable_hybrid_swa_memory = False
                 config.hf_config = SimpleNamespace(architectures=[architecture])
@@ -185,7 +190,7 @@ class TestDraftModelConfig(CustomTestCase):
     def test_native_ling_dspark_draft_drops_inherited_quantization(self):
         for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
             with self.subTest(arch=arch):
-                config = object.__new__(ModelConfig)
+                config = _bare_model_config()
                 config.is_draft_model = True
                 config.speculative_algorithm = "DSPARK"
                 config.is_draft_quantization_explicit = False
@@ -214,6 +219,138 @@ class TestDraftModelConfig(CustomTestCase):
                     config.hf_config.quantization_config,
                     None if native else {"quant_method": "fp8"},
                 )
+
+    @staticmethod
+    def _mxfp4_draft_config():
+        """A GLM-5.x draft: one MTP depth appended after a 78-layer trunk."""
+        config = _bare_model_config()
+        config.is_draft_model = True
+        config.is_draft_quantization_explicit = True
+        config.quantization = "mxfp4"
+        config.hf_text_config = SimpleNamespace(
+            num_hidden_layers=78, num_nextn_predict_layers=1
+        )
+        return config
+
+    def test_online_mxfp4_moe_draft_only_on_gfx95(self):
+        config = self._mxfp4_draft_config()
+        quant_cfg = {
+            "exclude": [
+                "model.layers.78.mlp.experts.0.gate_proj",
+                "model.layers.78.self_attn.q_b_proj",
+            ]
+        }
+        for gfx95, expected in ((True, True), (False, False)):
+            with (
+                self.subTest(gfx95=gfx95),
+                mock.patch(
+                    "sglang.srt.configs.model_config.is_gfx95_supported",
+                    return_value=gfx95,
+                ),
+            ):
+                self.assertEqual(
+                    config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
+                )
+
+    def test_online_mxfp4_moe_draft_needs_a_bf16_q_projection(self):
+        """mxfp4 unquantizes every draft linear, so a draft that keeps a quark
+        Q projection must keep its quark schemes. The shapes below are the
+        layer-78 entries of the two shipped checkpoints."""
+        config = self._mxfp4_draft_config()
+        glm52 = [  # the whole MTP layer is BF16
+            "model.layers.78.eh_proj",
+            "model.layers.78.mlp.experts.0.gate_proj",
+            "model.layers.78.mlp.gate",
+            "model.layers.78.mlp.shared_experts.up_proj",
+            "model.layers.78.self_attn.indexer.weights_proj",
+            "model.layers.78.self_attn.o_proj",
+            "model.layers.78.self_attn.q_b_proj",
+        ]
+        glm53 = [  # MXFP4 experts, block-FP8 attention
+            "model.layers.78.eh_proj",
+            "model.layers.78.mlp.gate",
+            "model.layers.78.self_attn.indexer.weights_proj",
+        ]
+        cases = [
+            (glm52, True),
+            (glm53, False),
+            # Experts excluded, Q projection still quark: the bf16 online loader
+            # would drop its scale.
+            ([n for n in glm52 if not n.endswith(".self_attn.q_b_proj")], False),
+            # Q projection excluded, experts still quark: nothing to requantize.
+            ([n for n in glm52 if ".mlp.experts." not in n], False),
+        ]
+        with mock.patch(
+            "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
+        ):
+            for exclude, expected in cases:
+                with self.subTest(exclude=exclude[:2]):
+                    self.assertEqual(
+                        config._is_online_mxfp4_moe_draft(
+                            "quark", {"exclude": exclude}
+                        ),
+                        expected,
+                    )
+
+    def test_online_mxfp4_moe_draft_rejects_a_quark_layer_quant_config(self):
+        """quark can also quantize a module through layer_quant_config, which
+        the exclude list does not show. GLM-5.2 MXFP4 ships an empty one;
+        GLM-5.3 MXFP4 names seven layer-78 projections there."""
+        config = self._mxfp4_draft_config()
+        bf16_layer = [
+            "model.layers.78.mlp.experts.0.gate_proj",
+            "model.layers.78.self_attn.q_b_proj",
+        ]
+        cases = [
+            ({}, True),
+            (None, True),
+            ({"model.layers.23.self_attn.o_proj": {}}, True),
+            ({"model.layers.78.self_attn.o_proj": {}}, False),
+            # Patterns count only when they can reach the draft layer.
+            ({"*.self_attn.o_proj": {}}, False),
+            ({"model.layers.7?.self_attn.o_proj": {}}, False),
+            ({"model.layers.23.self_attn.o_*": {}}, True),
+            ({"model.layers.2[0-9].self_attn.o_proj": {}}, True),
+        ]
+        with mock.patch(
+            "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
+        ):
+            for layer_quant_config, expected in cases:
+                with self.subTest(layer_quant_config=layer_quant_config):
+                    self.assertEqual(
+                        config._is_online_mxfp4_moe_draft(
+                            "quark",
+                            {
+                                "exclude": bf16_layer,
+                                "layer_quant_config": layer_quant_config,
+                            },
+                        ),
+                        expected,
+                    )
+
+    def test_online_mxfp4_moe_draft_reads_only_the_draft_layers(self):
+        """The draft shares the target's checkpoint config, so a target-layer
+        expert exclusion must not route an already-quantized draft into the
+        online loader."""
+        config = self._mxfp4_draft_config()
+        q_b_proj = "model.layers.78.self_attn.q_b_proj"
+        cases = [
+            (["model.layers.78.mlp.experts.0.gate_proj", q_b_proj], True),
+            (["model.layers.5.mlp.experts.0.gate_proj", q_b_proj], False),
+            (["model.layers.780.mlp.experts.0.gate_proj", q_b_proj], False),
+            (["model.layers.78.self_attn.q_proj", q_b_proj], False),
+            ([], False),
+            (None, False),
+        ]
+        with mock.patch(
+            "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
+        ):
+            for exclude, expected in cases:
+                with self.subTest(exclude=exclude):
+                    quant_cfg = None if exclude is None else {"exclude": exclude}
+                    self.assertEqual(
+                        config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
+                    )
 
 
 class TestExternalModelConfig(CustomTestCase):
