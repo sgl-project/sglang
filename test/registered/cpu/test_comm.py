@@ -220,6 +220,30 @@ def group_all_to_all_fn(rank, world_size):
         torch.testing.assert_close(output_tensor, output_shm)
 
 
+def reject_mismatched_output_fn(rank, world_size):
+    data = torch.ones(4, 4)
+    ops = [
+        (torch.ops.sgl_kernel.shm_allgather_into_tensor, world_size * data.numel()),
+        (torch.ops.sgl_kernel.shm_alltoall, data.numel()),
+    ]
+    for op, numel in ops:
+        buffer = torch.zeros(2 * numel)
+        half_buffer = torch.zeros(numel, dtype=torch.float16)
+        for output, source, message in [
+            (buffer[: numel - 1], data, "output numel"),
+            (half_buffer, data, "same dtype"),
+            (buffer[::2], data, "contiguous"),
+            (buffer[:numel], data.T, "contiguous"),
+        ]:
+            try:
+                op(output, source, -1)
+            except RuntimeError as e:
+                assert message in str(e), e
+            else:
+                raise AssertionError(f"{op} accepted a bad call: {message}")
+            assert not buffer.any() and not half_buffer.any(), f"{op} wrote: {message}"
+
+
 class TestComm(CustomTestCase):
     def _spawn_and_check(self, fn, world_size=2, init_legacy_shm=True):
         mp.set_start_method("spawn", force=True)
@@ -264,6 +288,10 @@ class TestComm(CustomTestCase):
 
     def test_reduce_scatter_tensor(self):
         self._spawn_and_check(reduce_scatter_tensor_fn, init_legacy_shm=True)
+
+    def test_reject_mismatched_output(self):
+        """A bad output or input must raise before anything is written."""
+        self._spawn_and_check(reject_mismatched_output_fn, init_legacy_shm=True)
 
     def test_group_all_reduce(self):
         self._spawn_and_check(group_all_reduce_fn, world_size=4, init_legacy_shm=False)
