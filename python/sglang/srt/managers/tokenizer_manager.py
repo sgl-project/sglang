@@ -550,6 +550,11 @@ def _build_flat_top_logprobs_fields(
     }
 
 
+def _encode_flat_array(values: np.ndarray) -> str:
+    # Encode the buffer directly, keeping tobytes()'s C order for strided views.
+    return pybase64.b64encode_as_string(np.ascontiguousarray(values))
+
+
 def _build_flat_top_logprobs_fields_from_arrays(
     side: str,
     val_arr: np.ndarray,
@@ -561,12 +566,8 @@ def _build_flat_top_logprobs_fields_from_arrays(
     `_build_flat_top_logprobs_fields` for the field semantics)."""
     fields: Dict[str, Any] = {}
     if return_b64:
-        fields[f"{side}_top_logprobs_val_flat_b64"] = pybase64.b64encode(
-            val_arr.tobytes()
-        ).decode("utf-8")
-        fields[f"{side}_top_logprobs_idx_flat_b64"] = pybase64.b64encode(
-            idx_arr.tobytes()
-        ).decode("utf-8")
+        fields[f"{side}_top_logprobs_val_flat_b64"] = _encode_flat_array(val_arr)
+        fields[f"{side}_top_logprobs_idx_flat_b64"] = _encode_flat_array(idx_arr)
         fields[f"{side}_top_logprobs_val_flat_b64_dtype"] = "float32"
         fields[f"{side}_top_logprobs_idx_flat_b64_dtype"] = "int32"
     else:
@@ -593,7 +594,7 @@ def _build_flat_sampling_mask_fields(
             [np.empty(0, dtype)] + [getattr(c, attr) for c in chunks]
         )
         if return_b64:
-            fields[f"{name}_b64"] = pybase64.b64encode(values.tobytes()).decode("utf-8")
+            fields[f"{name}_b64"] = _encode_flat_array(values)
             fields[f"{name}_b64_dtype"] = values.dtype.name
         else:
             fields[name] = values.tolist()
@@ -647,9 +648,7 @@ def _build_top_logprobs_weights_fields(
         return {"input_top_logprobs_weights": [None] + weights.tolist()}
     if return_b64:
         return {
-            "input_top_logprobs_weights_flat_b64": pybase64.b64encode(
-                weights.tobytes()
-            ).decode("utf-8"),
+            "input_top_logprobs_weights_flat_b64": _encode_flat_array(weights),
             "input_top_logprobs_weights_flat_b64_dtype": "float32",
         }
     return {"input_top_logprobs_weights_flat": weights.reshape(-1).tolist()}

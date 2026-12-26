@@ -659,6 +659,19 @@ class TestFromArraysMatchesFromRows(CustomTestCase):
         from_rows, from_arrays = self._both(return_b64=True)
         self.assertEqual(from_rows, from_arrays)
 
+    def test_b64_preserves_c_order_for_views(self):
+        ids = np.arange(12, dtype=np.int32).reshape(3, 4)
+        vals = ids.astype(np.float32)
+        for view in (np.s_[:, ::-2], np.s_[:0]):
+            with self.subTest(view=view):
+                fields = _build_flat_top_logprobs_fields_from_arrays(
+                    "input", vals[view], ids[view], 1, return_b64=True
+                )
+                for key, arr in (("val", vals), ("idx", ids)):
+                    encoded = fields[f"input_top_logprobs_{key}_flat_b64"]
+                    self.assertIsInstance(encoded, str)
+                    self.assertEqual(base64.b64decode(encoded), arr[view].tobytes())
+
 
 class TestMetaInfoFromSchedulerArrays(CustomTestCase):
     """add_logprob_to_meta_info consumes scheduler-flat arrays directly."""
