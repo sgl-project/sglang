@@ -67,6 +67,8 @@ _H86_LOGGED = [False]
 # gate_up path only), so the BF16 draft step does not launch a fill kernel ahead of the embedding. Same zeros, same
 # consumers: bit-exact.
 _H86_LAZY_ZERO = os.environ.get("SGLANG_OPT_H86_LAZY_ZERO", "0") == "1"
+# H98: SGLANG_OPT_H98_HOP=1 runs the draft step boundary (top-1 + embed + eh_norm + eh_proj) in one kernel
+_H98_HOP = os.environ.get("SGLANG_OPT_H98_HOP", "0") == "1"
 
 
 class _H86LazyZeroAllocator(BumpAllocator):
@@ -291,11 +293,21 @@ class DeepseekModelNextN(nn.Module):
             )
 
             eh_input = None
-            if input_embeds is None:
+            h98_hidden = None
+            if input_embeds is None and _H98_HOP:
+                from sglang.srt.speculative import h98_hop
+
+                # H98: the eh_proj output of the hop kernel (top-1 of the previous step + embed + eh_norm + eh_proj)
+                h98_hidden = h98_hop.take(self, input_ids, forward_batch)
+            if h98_hidden is not None:
+                hidden_states = h98_hidden
+            elif input_embeds is None:
                 eh_input = self._h86_embed_eh_norm(input_ids, forward_batch)
                 if eh_input is None:
                     input_embeds = self.embed_input_ids(input_ids, forward_batch)
-            if eh_input is not None:
+            if h98_hidden is not None:
+                pass
+            elif eh_input is not None:
                 # H86: embedding gather folded into the eh_norm kernel (bit-exact).
                 hidden_states = self._eh_project(eh_input)
             else:

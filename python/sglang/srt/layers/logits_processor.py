@@ -94,6 +94,8 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.trie_output_head import BeamTrieOutputHead
 
+import os as _h98_os
+_H98_HOP = _h98_os.environ.get("SGLANG_OPT_H98_HOP", "0") == "1"
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
@@ -867,6 +869,14 @@ class LogitsProcessor(nn.Module):
                     if self.can_exchange_argmax_dp
                     else self._get_argmax_partials(pruned_states, lm_head)
                 )
+                if _H98_HOP and partials is not None and not isinstance(partials, torch.Tensor):
+                    # H98: this step's top-1 runs in the next step's hop kernel (the sink is filled).
+                    return LogitsProcessorOutput(
+                        next_token_logits=None,
+                        hidden_states=hidden_states_to_store,
+                        last_hidden_states=last_hidden_states_to_store,
+                        mm_input_embeds=logits_metadata.mm_input_embeds,
+                    )
                 if partials is not None:
                     return LogitsProcessorOutput(
                         next_token_logits=None,
@@ -1578,6 +1588,11 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
         assert logits.shape == (num_rows, local_width), logits.shape
+        if _H98_HOP:
+            from sglang.srt.speculative import h98_hop
+
+            if h98_hop.try_park(logits):
+                return h98_hop.DEFERRED
         draft_topk1_shard_partials(
             logits,
             tp_rank=group.rank_in_group,
