@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import msgspec
 import torch
@@ -304,6 +305,16 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
     waiting on its own state forever."""
 
     PREFIX, CHUNK, ALIGN, NEW = 1024, 256, 64, 4
+
+    def setUp(self):
+        # The swept prompt sizes sit on the pool's exact fit boundary, which moves if the
+        # gfx115x KV entry pad (SGLANG_GFX115_KV_ROW_PAD) widens the entry.
+        patcher = patch(
+            "sglang.srt.mem_cache.kv.layout.mha.gfx115_kv_row_pad_allowed",
+            return_value=False,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _admission(self, extend):
         storage = _build_token_heavy()

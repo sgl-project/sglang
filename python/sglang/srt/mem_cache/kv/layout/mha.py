@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
     _set_kv_buffer_impl,
     _set_mha_kv_buffer_prefix_valid,
+    gfx115_kv_row_pad_allowed,
     masked_set_kv_buffer_kernel,
     unwrap_write_loc,
     write_loc_is_physical,
@@ -45,6 +46,10 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.async_probe import maybe_detect_oob
+
+# A slot stride that is a multiple of 2 KiB aliases on gfx115x; one 128 B line spreads it.
+_GFX115_ALIASING_ENTRY_BYTES = 2048
+_GFX115_ENTRY_PAD_BYTES = 128
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
@@ -135,10 +140,25 @@ class MHASubPoolSpec(SubPoolSpec):
                 0
             ].entry_bytes
         if self.draft_part is None:
-            return align_entry_bytes(self.host_entry_bytes())
-        return align_entry_bytes(
-            self.draft_offset_in_entry() + draft_rows_bytes(self.draft_part)
-        )
+            base = align_entry_bytes(self.host_entry_bytes())
+        else:
+            base = align_entry_bytes(
+                self.draft_offset_in_entry() + draft_rows_bytes(self.draft_part)
+            )
+        return base + self._gfx115_entry_pad_bytes(base)
+
+    def _gfx115_entry_pad_bytes(self, base: int) -> int:
+        """Tail pad that moves a 2 KiB-multiple slot stride off the L2/MALL channel
+        alias on gfx115x (see ``MHATokenToKVPool._gfx115_kv_row_pad_elems``). Every
+        layer's K and V row shares this stride, so one pad covers them all."""
+        if (
+            self.is_mxfp8
+            or self.store_dtype not in (torch.bfloat16, torch.float16)
+            or base % _GFX115_ALIASING_ENTRY_BYTES != 0
+            or not gfx115_kv_row_pad_allowed()
+        ):
+            return 0
+        return _GFX115_ENTRY_PAD_BYTES
 
     def page_bytes(self, page_size: int) -> int:
         return page_size * self.entry_bytes()

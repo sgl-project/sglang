@@ -1252,6 +1252,10 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # Pad each NHD K/V token row by 128 B on gfx115x when the row is a multiple of 2 KiB
+    # (L2/MALL channel aliasing in decode attention). Skipped for PD disaggregation,
+    # HiCache, HND and other layouts.
+    SGLANG_GFX115_KV_ROW_PAD = EnvBool(True)
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
