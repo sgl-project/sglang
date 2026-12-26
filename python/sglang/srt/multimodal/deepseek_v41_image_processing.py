@@ -22,14 +22,19 @@ IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 GPU_PLAN_KEY = "dsv41_gpu_plan"
 PACKED_PATCHES_KEY = "dsv41_packed_patches"
 
-# exact 256-entry bf16 table matching patchify_image and the Rust LUT so GPU
-# unpacking stays bit-identical across CUDA and CPU
-_PACKED_PATCH_LUT_CPU = (
-    torch.arange(256, dtype=torch.float32)
-    .div_(255)
-    .sub_(0.5)
-    .div_(0.5)
-    .to(torch.bfloat16)
+_IMAGE_PAD_VALUE = 127  # Mid-gray padding used by the checkpoint.
+_UINT8_MAX = torch.iinfo(torch.uint8).max
+
+
+def _normalize_patches(patches: torch.Tensor) -> torch.Tensor:
+    """Normalize byte values in FP32 before rounding to BF16."""
+    midpoint = _UINT8_MAX / 2
+    return patches.float().sub_(midpoint).div_(midpoint).bfloat16()
+
+
+# Use the same rounding for fresh PIL patches and unpacked cache entries.
+_PACKED_PATCH_LUT_CPU = _normalize_patches(
+    torch.arange(_UINT8_MAX + 1, dtype=torch.uint8)
 )
 _PACKED_PATCH_LUT_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
@@ -117,32 +122,37 @@ def plan_image_grid(width: int, height: int, args):
 
 
 def to_rgb(image: Image.Image) -> Image.Image:
-    """The same RGB conversion for every preprocessing backend."""
-    return image.convert("RGB")
+    """Borrow RGB inputs for reading. Pillow copies even on a same-mode convert."""
+    return image if image.mode == "RGB" else image.convert("RGB")
 
 
-def patchify_image(image, args):
-    p = args.vision_patch_size
+def _pack_rgb_patches(pixels: np.ndarray, plan: dict) -> torch.Tensor:
+    """Pad resized RGB pixels and pack CHW patches in grid order."""
+    height, width, p = plan["height"], plan["width"], plan["patch_size"]
+    h, w, channels = pixels.shape
+    if (h, w) != (height, width):
+        top, left = plan["top"], plan["left"]
+        canvas = np.full((height, width, channels), _IMAGE_PAD_VALUE, dtype=np.uint8)
+        canvas[top : top + h, left : left + w] = pixels
+        pixels = canvas
+
+    grid = pixels.reshape(height // p, p, width // p, p, channels)
+    # PIL's array may be read-only. Copy once, directly into writable patch order.
+    patches = grid.transpose(0, 2, 4, 1, 3).copy(order="C")
+    return torch.from_numpy(patches.reshape(-1, channels, p, p))
+
+
+def patchify_image(image, args, *, defer_normalization: bool = False):
+    plan, lh, lw = _plan_image_resize(image.width, image.height, args)
     image = to_rgb(image)
-    plan, n_llm_h, n_llm_w = _plan_image_resize(image.width, image.height, args)
-    best_height, best_width = plan["height"], plan["width"]
-    n_vit_h, n_vit_w = best_height // p, best_width // p
-    resized = image.resize(
-        (plan["resize_w"], plan["resize_h"]), resample=Image.Resampling.BICUBIC
-    )
-    if resized.size == (best_width, best_height):
-        image = resized
-    else:
-        image = Image.new("RGB", (best_width, best_height), (127, 127, 127))
-        image.paste(resized, (plan["left"], plan["top"]))
-    x = torch.from_numpy(np.asarray(image, dtype=np.float32)).permute(2, 0, 1) / 255
-    x = ((x - 0.5) / 0.5).to(torch.bfloat16)
-    patches = (
-        x.reshape(3, n_vit_h, p, n_vit_w, p)
-        .permute(1, 3, 0, 2, 4)
-        .reshape(n_vit_h * n_vit_w, 3, p, p)
-    )
-    return patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w
+    target = (plan["resize_w"], plan["resize_h"])
+    if image.size != target:
+        image = image.resize(target, resample=Image.Resampling.BICUBIC)
+    patches = _pack_rgb_patches(np.asarray(image), plan)
+    if not defer_normalization:
+        patches = _normalize_patches(patches)
+    p = plan["patch_size"]
+    return patches, plan["height"] // p, plan["width"] // p, lh, lw
 
 
 def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
@@ -182,17 +192,26 @@ def prepare_image(image, args):
     return np.array(image, dtype=np.uint8), plan, lh, lw
 
 
-def patchify_image_rust(image, args, *, resize_patchify):
+def patchify_image_rust(
+    image, args, *, resize_patchify, resize_rgb=None, defer_normalization: bool = False
+):
     pixels, plan, lh, lw = prepare_image(image, args)
+    p = plan["patch_size"]
+    h, w = plan["height"] // p, plan["width"] // p
+    rh, rw = plan["resize_h"], plan["resize_w"]
+    if defer_normalization and resize_rgb is not None:
+        # Use the same bicubic filter as resize_patchify, before its BF16 lookup.
+        if pixels.shape[:2] != (rh, rw):
+            pixels = resize_rgb(pixels, rw, rh, "pil_bicubic").reshape(rh, rw, 3)
+        return _pack_rgb_patches(pixels, plan), h, w, lh, lw
+
     bits = resize_patchify(
         pixels,
         (plan["height"], plan["width"]),
-        (plan["resize_h"], plan["resize_w"]),
+        (rh, rw),
         (plan["top"], plan["left"]),
-        plan["patch_size"],
+        p,
     )
-    p = plan["patch_size"]
-    h, w = plan["height"] // p, plan["width"] // p
     patches = torch.from_numpy(bits).view(torch.bfloat16).view(h * w, 3, p, p)
     return patches, h, w, lh, lw
 
@@ -225,7 +244,7 @@ def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
     x = F.pad(
         x,
         (left, plan["width"] - target[1] - left, top, plan["height"] - target[0] - top),
-        value=127,
+        value=_IMAGE_PAD_VALUE,
     )
     x = ((x / 255 - 0.5) / 0.5).to(torch.bfloat16)
     p = plan["patch_size"]
