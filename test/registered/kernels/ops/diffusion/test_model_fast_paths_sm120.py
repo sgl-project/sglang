@@ -140,6 +140,110 @@ def test_sana_video_depthwise_reference_fallback(monkeypatch, grad_enabled):
     assert not gate.verified and not gate.disabled
 
 
+@pytest.mark.parametrize("shape", [(2, 80, 5, 7), (3, 160, 9, 13), (2, 2240, 7, 50)])
+@torch.no_grad()
+def test_sana_video_glumb_inverted_bias_silu_matches_reference(shape):
+    """Fold the GLUMB 1x1 inversion into one GEMM with a bias-SiLU epilogue."""
+    from sglang.multimodal_gen.runtime.models.dits import sana_video
+
+    torch.manual_seed(607)
+    channels, height, width = shape[1], shape[2], shape[3]
+    # A non-tile-multiple channel count masks the GEMM's partial output tile.
+    conv = nn.Conv2d(channels, channels * 2 + 3, 1).cuda().bfloat16()
+    conv.weight.data.normal_(std=0.02)
+    conv.bias.data.normal_(std=0.02)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16).to(
+        memory_format=torch.channels_last
+    )
+    expected = sana.sana_conv_bias_silu(conv, x, allow_eager=True)
+    actual = sana_video._glumb_inverted_bias_silu(conv, x)
+    assert torch.equal(actual, expected)
+    assert actual.is_contiguous(memory_format=torch.channels_last)
+    # The verified replay path must read the new operands.
+    x.add_(0.25)
+    conv.bias.mul_(0.75)
+    assert torch.equal(
+        sana_video._glumb_inverted_bias_silu(conv, x),
+        sana.sana_conv_bias_silu(conv, x, allow_eager=True),
+    )
+
+
+@torch.no_grad()
+def test_sana_video_glumb_inverted_gate_capture_and_changed_inputs(monkeypatch):
+    """Capture cannot verify; warmed replay must read current inputs and bias."""
+    from sglang.multimodal_gen.runtime.models.dits import sana_video
+
+    gate = BitExactFusionGate("test glumb inverted", per_signature=True)
+    monkeypatch.setattr(sana_video, "_SANA_VIDEO_GLUMB_INVERTED", gate)
+    torch.manual_seed(607)
+    conv = nn.Conv2d(64, 160, 1).cuda().bfloat16()
+    conv.weight.data.normal_(std=0.02)
+    conv.bias.data.normal_(std=0.02)
+    x = torch.randn(2, 64, 7, 11, device="cuda", dtype=torch.bfloat16).to(
+        memory_format=torch.channels_last
+    )
+    expected = sana.sana_conv_bias_silu(conv, x, allow_eager=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unverified = sana_video._glumb_inverted_bias_silu(conv, x)
+    graph.replay()
+    assert torch.equal(unverified, expected)
+    assert not gate.verified and not gate.disabled
+    assert torch.equal(sana_video._glumb_inverted_bias_silu(conv, x), expected)
+    assert gate.verified and not gate.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = sana_video._glumb_inverted_bias_silu(conv, x)
+    x.add_(0.125)
+    conv.bias.mul_(0.75)
+    graph.replay()
+    assert torch.equal(actual, sana.sana_conv_bias_silu(conv, x, allow_eager=True))
+    gate = BitExactFusionGate("test glumb inverted mismatch", per_signature=True)
+    monkeypatch.setattr(sana_video, "_SANA_VIDEO_GLUMB_INVERTED", gate)
+    expected = sana.sana_conv_bias_silu(conv, x, allow_eager=True)
+    with monkeypatch.context() as context:
+        context.setattr(
+            sana_video,
+            "_glumb_inverted_bias_silu_gemm",
+            lambda x_rows, weight, bias: torch.zeros(
+                (x_rows.shape[0], weight.shape[0]),
+                dtype=x_rows.dtype,
+                device=x_rows.device,
+            ),
+        )
+        assert torch.equal(sana_video._glumb_inverted_bias_silu(conv, x), expected)
+    assert gate.disabled
+    x.mul_(0.5)
+    assert torch.equal(
+        sana_video._glumb_inverted_bias_silu(conv, x),
+        sana.sana_conv_bias_silu(conv, x, allow_eager=True),
+    )
+
+
+@torch.no_grad()
+def test_sana_video_glumb_inverted_reference_fallback(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import sana_video
+
+    gate = BitExactFusionGate("test glumb inverted fallback", per_signature=True)
+    monkeypatch.setattr(sana_video, "_SANA_VIDEO_GLUMB_INVERTED", gate)
+    torch.manual_seed(607)
+    conv = nn.Conv2d(48, 128, 1).cuda().bfloat16()
+    # Channels-first input is outside the fast-path layout contract.
+    nchw = torch.randn(2, 48, 9, 13, device="cuda", dtype=torch.bfloat16)
+    assert torch.equal(
+        sana_video._glumb_inverted_bias_silu(conv, nchw),
+        sana.sana_conv_bias_silu(conv, nchw, allow_eager=True),
+    )
+    # Gradients also take the eager reference.
+    with torch.enable_grad():
+        x = nchw.to(memory_format=torch.channels_last).requires_grad_(True)
+        assert torch.equal(
+            sana_video._glumb_inverted_bias_silu(conv, x),
+            sana.sana_conv_bias_silu(conv, x, allow_eager=True),
+        )
+    assert not gate.verified and not gate.disabled
+
+
 # -------------------------------------------------------------------------
 # Joy -- high-mode image MLP epilogue on SM120
 # -------------------------------------------------------------------------
