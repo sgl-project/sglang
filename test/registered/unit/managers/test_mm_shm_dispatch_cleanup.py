@@ -1096,6 +1096,49 @@ def _router(receive_from_worker, send_to_scheduler):
     return router
 
 
+@pytest.mark.parametrize("track_waiter", [False, True])
+def test_idle_router_releases_forwarded_request(track_waiter):
+    async def run():
+        pending = asyncio.Queue()
+        idle = asyncio.Event()
+        received = []
+        router = _router(None, None)
+        router._shm_waiter_workers = {"request": "worker"} if track_waiter else None
+
+        async def recv(_):
+            if pending.empty():
+                idle.set()
+            return await pending.get()
+
+        def send(_, request):
+            received.append(request.rid)
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(None)
+            return future
+
+        feature = torch.arange(4)
+        reference = weakref.ref(feature)
+        pending.put_nowait(_request(feature))
+        del feature
+        with (
+            patch.object(multi_tokenizer_mixin, "async_sock_recv", recv),
+            patch.object(multi_tokenizer_mixin, "sock_send", send),
+        ):
+            task = asyncio.create_task(router.router_worker_obj())
+            try:
+                await asyncio.wait_for(idle.wait(), 5)
+                assert received == ["request"]
+                assert reference() is None
+                if track_waiter:
+                    assert not router._shm_waiter_workers
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("feature_kind", ["tensor", "list", "tuple"])
 @pytest.mark.parametrize("pickle_ipc", [False, True])
 @pytest.mark.parametrize("batched", [False, True])

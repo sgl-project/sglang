@@ -612,8 +612,7 @@ class MultiTokenizerRouter:
                             for ipc_name in target_ipcs:
                                 self.socket_mapping.send_output(ipc_name, broadcast)
             if self._shm_waiter_workers:
-                for req in tokenized_requests(recv_obj):
-                    self._shm_waiter_workers.pop(req.rid, None)
+                self._forget_forwarded_waiters(recv_obj)
             replay_rids = self._take_pending_aborts(recv_obj)
             forwarded = False
 
@@ -629,10 +628,16 @@ class MultiTokenizerRouter:
                 finally:
                     if not forwarded:
                         discard_shm_features(recv_obj)
+            # Do not hold this request's features while idle on the next receive.
+            del recv_obj
             for rid in replay_rids:
                 # Same socket as the generate, so the scheduler sees it after.
                 logger.debug(f"Replaying an abort that preceded its generate. {rid=}")
                 await async_sock_send(self.send_to_scheduler, AbortReq(rid=rid))
+
+    def _forget_forwarded_waiters(self, recv_obj):
+        for req in tokenized_requests(recv_obj):
+            self._shm_waiter_workers.pop(req.rid, None)
 
     def _take_pending_aborts(self, recv_obj) -> List[str]:
         if not self.pending_aborts:
