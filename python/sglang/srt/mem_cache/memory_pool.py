@@ -4214,6 +4214,9 @@ class MHATokenToKVPoolFP4(MHATokenToKVPool):
                     )
                     for _ in range(self.layer_num)
                 ]
+        # This override replaces the base allocation, so the PD-transfer
+        # descriptors for the packed data buffers are built here too.
+        self._kv_buffer_descs = self._build_kv_buffer_descs()
 
     def _clear_buffers(self):
         del self.k_buffer
@@ -6372,6 +6375,23 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
     def _clear_buffers(self):
         del self.kv_buffer
         del self.kv_scale_buffer
+
+    def get_contiguous_buf_infos(self):
+        # Two FP4 values are packed per uint8 byte, so each row is k // 2 bytes.
+        row_bytes = (self.kv_cache_dim // 2) * self.store_dtype.itemsize
+        kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in range(self.layer_num)]
+        kv_data_lens = [
+            self.layer_buffer_rows(i) * row_bytes for i in range(self.layer_num)
+        ]
+        kv_item_lens = [row_bytes * self.page_size for _ in range(self.layer_num)]
+        return kv_data_ptrs, kv_data_lens, kv_item_lens
+
+    def get_kv_scale_buf_infos(self):
+        """(ptrs, lens, item_lens) for per-token FP4 KV scale buffers."""
+        ptrs = [t.data_ptr() for t in self.kv_scale_buffer]
+        lens = [t.nbytes for t in self.kv_scale_buffer]
+        item_lens = [t[0].nbytes * self.page_size for t in self.kv_scale_buffer]
+        return ptrs, lens, item_lens
 
     def get_key_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:

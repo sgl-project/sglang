@@ -985,11 +985,16 @@ def _is_dsv4_npu(pool) -> bool:
 
 
 def has_per_token_kv_scales(kv_cache) -> bool:
-    """Whether an MHA pool keeps its KV scales in the per token (FP4) or
+    """Whether a pool keeps its KV scales in the per token (FP4) or
     paged per-token, per-head (MLU int8) layout."""
     from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
-    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import (
+        MHATokenToKVPool,
+        MLATokenToKVPoolFP4,
+    )
 
+    if isinstance(kv_cache, MLATokenToKVPoolFP4):
+        return kv_cache.kv_scale_buffer is not None
     if not isinstance(kv_cache, MHATokenToKVPool):
         return False
     # Read the layout the host pool validates; a subclass such as the NPU
@@ -1002,11 +1007,19 @@ def has_per_token_kv_scales(kv_cache) -> bool:
 
 
 def registers_plain_block_scales(token_to_kv_pool) -> bool:
-    """Whether a plain MHA pool registers its scales as one BLOCK_SCALE entry,
-    sent and checksummed as the pages past the decode prefix."""
-    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
+    """Whether a plain MHA or MLA pool registers its scales as one BLOCK_SCALE
+    entry, sent and checksummed as the pages past the decode prefix."""
+    from sglang.srt.mem_cache.memory_pool import (
+        MHATokenToKVPool,
+        MHATokenToKVPoolFP4,
+        MHATokenToKVPoolMXFP8,
+        MLATokenToKVPoolFP4,
+    )
 
-    return isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
+    return isinstance(
+        token_to_kv_pool,
+        (MHATokenToKVPoolMXFP8, MHATokenToKVPoolFP4, MLATokenToKVPoolFP4),
+    ) or (
         type(token_to_kv_pool) is MHATokenToKVPool
         and token_to_kv_pool.k_scale_buffer is not None
     )
