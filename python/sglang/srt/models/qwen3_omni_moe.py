@@ -14,6 +14,7 @@
 # ==============================================================================
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 
+from copy import copy
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -37,6 +38,13 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.managers.req_types import MultimodalDataItem
@@ -187,7 +195,12 @@ class SinusoidsPositionEmbedding(nn.Module):
 class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
     config: Qwen3OmniMoeAudioEncoderConfig
 
-    def __init__(self, config: Qwen3OmniMoeAudioEncoderConfig, quant_config=None):
+    def __init__(
+        self,
+        config: Qwen3OmniMoeAudioEncoderConfig,
+        quant_config=None,
+        prefix: str = "",
+    ):
         super().__init__(config)
 
         embed_dim = config.d_model
@@ -227,13 +240,20 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
             config.d_model,
             bias=False,
             quant_config=quant_config,
+            prefix=add_prefix("conv_out", prefix),
         )
         self.proj1 = ReplicatedLinear(
-            config.d_model, config.d_model, quant_config=quant_config
+            config.d_model,
+            config.d_model,
+            quant_config=quant_config,
+            prefix=add_prefix("proj1", prefix),
         )
         self.act = ACT2FN[config.activation_function]
         self.proj2 = ReplicatedLinear(
-            config.d_model, config.output_dim, quant_config=quant_config
+            config.d_model,
+            config.output_dim,
+            quant_config=quant_config,
+            prefix=add_prefix("proj2", prefix),
         )
         self.n_window_infer = self.config.n_window_infer
         self.conv_chunksize = self.config.conv_chunksize
@@ -390,6 +410,11 @@ class Qwen3OmniMoeVisionPatchMerger(nn.Module):
         return hidden
 
 
+def _vision_checkpoint_name(name: str) -> str:
+    # The vision checkpoint stores one fused QKV, unlike text attention.
+    return name.removesuffix("_proj") if name.endswith(".attn.qkv_proj") else name
+
+
 class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
     config: Qwen3OmniMoeVisionEncoderConfig
 
@@ -397,15 +422,29 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
         self,
         config: Qwen3OmniMoeVisionEncoderConfig,
         quant_config: Optional[QuantizationConfig] = None,
-        prefix: str = None,
+        prefix: str = "",
         **kwargs,
     ):
+        if isinstance(quant_config, CompressedTensorsConfig):
+            # Match both exact names and regexes in checkpoint space. Leave
+            # the language model's lookup and shared ignore list unchanged.
+            quant_config = copy(quant_config)
+            quant_config.checkpoint_layer_name = _vision_checkpoint_name
+        else:
+            quant_config = resolve_vision_quant_config(
+                quant_config,
+                allow_serialized_fp8=True,
+                pass_through_other=True,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            )
         super().__init__(
             vision_config=config,
+            prefix=prefix,
             quant_config=quant_config,
             norm_eps=getattr(config, "rms_norm_eps", 1e-6),
         )
 
+    def _init_mergers(self, config, norm_layer, head_dim, quant_config, prefix):
         self.merger = Qwen3OmniMoeVisionPatchMerger(
             dim=config.out_hidden_size,
             context_dim=config.hidden_size,
@@ -422,12 +461,11 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
                     spatial_merge_size=config.spatial_merge_size,
                     use_postshuffle_norm=True,
                     quant_config=quant_config,
-                    prefix=add_prefix("merger_list", prefix),
+                    prefix=add_prefix(f"merger_list.{i}", prefix),
                 )
-                for _ in range(len(config.deepstack_visual_indexes))
+                for i in range(len(config.deepstack_visual_indexes))
             ]
         )
-        del self.deepstack_merger_list
 
     @property
     def deepstack_merger_list(self):
@@ -457,17 +495,19 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         )
         if should_skip_vision_tower(config):
             self.audio_tower = None
-            self.visual = None
         else:
             self.audio_tower = Qwen3OmniMoeAudioEncoder(
-                config.audio_config, quant_config
+                config.audio_config,
+                quant_config,
+                prefix=add_prefix("thinker.audio_tower", prefix),
             )
-            self.visual = Qwen3OmniMoeVisionEncoder(
-                config.vision_config,
-                quant_config=quant_config,
-                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                prefix=add_prefix("visual", prefix),
-            )
+
+    def _build_vision_encoder(self, config, quant_config, prefix):
+        return Qwen3OmniMoeVisionEncoder(
+            config.vision_config,
+            quant_config=quant_config,
+            prefix=add_prefix("thinker.visual", prefix),
+        )
 
     def get_audio_feature(self, items: List[MultimodalDataItem]):
         audio_tower = require_vision_tower(self.audio_tower, type(self).__name__)
