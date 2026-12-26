@@ -885,6 +885,7 @@ class TestTriFactorySizing(_PoolTestCase):
                             forward_stream=None,
                             # Spec off: no draft region to fuse.
                             _fused_draft_decision=lambda: None,
+                            _unified_cache_factory=lambda: None,
                             _fused_draft_for_pool_factory=lambda decision: None,
                             _unified_pre_alloc_rows=lambda *, has_state: (
                                 cfg.KVCacheConfigurator._unified_pre_alloc_rows(

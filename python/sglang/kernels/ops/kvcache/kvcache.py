@@ -22,22 +22,34 @@ logger = logging.getLogger(__name__)
 _WARP_THREADS = 32
 
 
+def _resolve_kvcache_threads(
+    k_row_bytes: int, v_row_bytes: int, num_threads: int
+) -> int:
+    if num_threads != 0:
+        return num_threads
+    num_threads = 32
+    # rare case. just don't optimize it
+    if k_row_bytes % num_threads != 0 or v_row_bytes % num_threads != 0:
+        return num_threads
+    k_bytes = k_row_bytes / num_threads
+    v_bytes = v_row_bytes / num_threads
+    # increase threads if row is too large
+    while k_bytes % 8 == 0 and v_bytes % 8 == 0 and (k_bytes + v_bytes) >= 64:
+        num_threads *= 2
+        k_bytes /= 2
+        v_bytes /= 2
+    logger.debug(f"Heuristic {num_threads = } for {k_row_bytes = }, {v_row_bytes}")
+    return num_threads
+
+
 @cache_once
 def _jit_kvcache_module(k_row_bytes: int, v_row_bytes: int, num_threads: int) -> Module:
     if num_threads == 0:
-        num_threads = 32
-        # rare case. just don't optimize it
-        if k_row_bytes % num_threads != 0 or v_row_bytes % num_threads != 0:
-            return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
-        k_bytes = k_row_bytes / num_threads
-        v_bytes = v_row_bytes / num_threads
-        # increase threads if row is too large
-        while k_bytes % 8 == 0 and v_bytes % 8 == 0 and (k_bytes + v_bytes) >= 64:
-            num_threads *= 2
-            k_bytes /= 2
-            v_bytes /= 2
-        logger.debug(f"Heuristic {num_threads = } for {k_row_bytes = }, {v_row_bytes}")
-        return _jit_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
+        return _jit_kvcache_module(
+            k_row_bytes,
+            v_row_bytes,
+            _resolve_kvcache_threads(k_row_bytes, v_row_bytes, num_threads),
+        )
 
     args = make_cpp_args(k_row_bytes, v_row_bytes, num_threads, is_arch_support_pdl())
     return load_jit(
@@ -45,6 +57,28 @@ def _jit_kvcache_module(k_row_bytes: int, v_row_bytes: int, num_threads: int) ->
         *args,
         cuda_files=["elementwise/kvcache.cuh"],
         cuda_wrappers=[("store_cache", f"StoreKVCacheKernel<{args}>::run")],
+    )
+
+
+@cache_once
+def _jit_paged_kvcache_module(
+    k_row_bytes: int, v_row_bytes: int, num_threads: int
+) -> Module:
+    if num_threads == 0:
+        return _jit_paged_kvcache_module(
+            k_row_bytes,
+            v_row_bytes,
+            _resolve_kvcache_threads(k_row_bytes, v_row_bytes, num_threads),
+        )
+
+    args = make_cpp_args(k_row_bytes, v_row_bytes, num_threads, is_arch_support_pdl())
+    return load_jit(
+        "kvcache_paged",
+        *args,
+        cuda_files=["elementwise/kvcache.cuh"],
+        cuda_wrappers=[
+            ("store_paged_cache", f"StorePagedKVCacheKernel<{args}>::run"),
+        ],
     )
 
 
@@ -61,6 +95,23 @@ def can_use_store_cache(
     except Exception as e:
         logger.warning(
             f"Failed to load JIT KV-Cache kernel with "
+            f"k_row_bytes={k_row_bytes} v_row_bytes={v_row_bytes}: {e}"
+        )
+        return False
+
+
+@cache_once
+def can_use_store_paged_cache(
+    k_row_bytes: int, v_row_bytes: int = 0, num_threads: int = 0
+) -> bool:
+    """Whether the JIT store_paged_cache kernel can serve these row widths."""
+    v_row_bytes = v_row_bytes or k_row_bytes
+    try:
+        _jit_paged_kvcache_module(k_row_bytes, v_row_bytes, num_threads)
+        return True
+    except Exception as e:
+        logger.warning(
+            f"Failed to load JIT paged KV-Cache kernel with "
             f"k_row_bytes={k_row_bytes} v_row_bytes={v_row_bytes}: {e}"
         )
         return False
@@ -110,6 +161,47 @@ def store_cache(
     if size_limit <= 0:
         size_limit = k_cache.shape[0]
     module.store_cache(
+        k,
+        v,
+        k_cache,
+        v_cache,
+        indices,
+        size_limit,
+        reserved_skip_index,
+    )
+
+
+@register_custom_op(mutates_args=["k_cache", "v_cache"])
+def store_paged_cache(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    row_bytes: int = 0,
+    v_row_bytes: int = 0,
+    num_split: int = 0,
+    size_limit: int = 0,
+    reserved_skip_index: int = -1,
+) -> None:
+    """Store dense K/V rows into page-strided caches at physical token indices.
+
+    Sources have shape ``(N, DK)`` / ``(N, DV)``; caches have shape
+    ``(P, PS, DK)`` / ``(P, PS, DV)`` with independent page and slot strides.
+    Row widths are inferred in bytes when zero. ``num_split`` selects warps
+    per row, with the flat store's heuristic when zero. ``size_limit`` defaults
+    to ``P * PS``. Slot zero is written unless explicitly reserved by the caller.
+    The JIT launcher validates dtype, device, row layout and vector alignment.
+    """
+    row_bytes = row_bytes or k.shape[-1] * k.element_size()
+    v_row_bytes = v_row_bytes or v.shape[-1] * v.element_size()
+    module = _jit_paged_kvcache_module(
+        row_bytes, v_row_bytes, num_split * _WARP_THREADS
+    )
+    if size_limit <= 0:
+        size_limit = k_cache.shape[0] * k_cache.shape[1]
+    module.store_paged_cache(
         k,
         v,
         k_cache,

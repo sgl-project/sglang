@@ -10,6 +10,7 @@ from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.attention.qsa.kernel import full_kv_layout
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -186,9 +187,13 @@ def _sparse_gqa_chunk_prefill(
     sq_m: tl.constexpr,
     sq_h: tl.constexpr,
     sq_d: tl.constexpr,
+    pk: tl.constexpr,
+    sk_p: tl.constexpr,
     sk_n: tl.constexpr,
     sk_h: tl.constexpr,
     sk_d: tl.constexpr,
+    pv: tl.constexpr,
+    sv_p: tl.constexpr,
     sv_n: tl.constexpr,
     sv_h: tl.constexpr,
     sv_d: tl.constexpr,
@@ -238,8 +243,8 @@ def _sparse_gqa_chunk_prefill(
         other=0.0,
     )
     q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
-    k_base = k + k_start * sk_n + group * sk_h
-    v_base = v + k_start * sv_n + group * sv_h
+    k_base = k + group * sk_h
+    v_base = v + group * sv_h
     idx_row = indices + query * si_m + group * si_g
     max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
     normalizer = tl.zeros([BLOCK_M], tl.float32)
@@ -249,16 +254,20 @@ def _sparse_gqa_chunk_prefill(
         current = start + offs_n
         token = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
         valid = token >= 0
-        if SLOT_INDICES:
-            # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
-            token = token.to(tl.int64)
+        token = token.to(tl.int64) + k_start
         keys = tl.load(
-            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+            k_base
+            + (token[None, :] // pk) * sk_p
+            + (token[None, :] % pk) * sk_n
+            + offs_d[:, None] * sk_d,
             mask=valid[None, :],
             other=0.0,
         )
         values = tl.load(
-            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+            v_base
+            + (token[:, None] // pv) * sv_p
+            + (token[:, None] % pv) * sv_n
+            + offs_d[None, :] * sv_d,
             mask=valid[:, None],
             other=0.0,
         )
@@ -298,9 +307,13 @@ def _pack_qsa_prefill_kv(
     req_to_token,
     req_indices,
     cu_k,
+    PK: tl.constexpr,
+    SKP: tl.constexpr,
     SK0: tl.constexpr,
     SK1: tl.constexpr,
     SK2: tl.constexpr,
+    PV: tl.constexpr,
+    SVP: tl.constexpr,
     SV0: tl.constexpr,
     SV1: tl.constexpr,
     SV2: tl.constexpr,
@@ -356,8 +369,16 @@ def _pack_qsa_prefill_kv(
             tl.load(v_scales + sf, valid, 0),
         )
     else:
-        keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0.0)
-        values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0.0)
+        keys = tl.load(
+            k + (slot // PK) * SKP + (slot % PK) * SK0 + head * SK1 + dim * SK2,
+            valid,
+            0.0,
+        )
+        values = tl.load(
+            v + (slot // PV) * SVP + (slot % PV) * SV0 + head * SV1 + dim * SV2,
+            valid,
+            0.0,
+        )
     tl.store(packed_k + dst, keys.to(packed_k.dtype.element_ty), valid)
     tl.store(packed_v + dst, values.to(packed_v.dtype.element_ty), valid)
 
@@ -376,8 +397,9 @@ def pack_qsa_prefill_kv(
     v_scales=None,
 ):
     fp4 = k_scales is not None
-    heads, dim = k.shape[1:]
+    heads, dim = k.shape[-2:]
     if fp4:
+        assert k.ndim == 3 and v.ndim == 3, "FP4 QSA KV requires static 3D pools"
         assert output_dtype is not None
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
         dim *= 2
@@ -407,8 +429,8 @@ def pack_qsa_prefill_kv(
         req_to_token,
         req_indices,
         cu_k,
-        *k.stride(),
-        *v.stride(),
+        *full_kv_layout(k),
+        *full_kv_layout(v),
         *req_to_token.stride(),
         HEADS=heads,
         DIM=dim,
@@ -424,9 +446,8 @@ def pack_qsa_prefill_kv(
 def sparse_gqa_fwd_interface_triton_ck(
     q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
 ):
-    k, v = k.contiguous(), v.contiguous()
     total_q, num_q_heads, head_dim = q.shape
-    num_kv_heads = k.shape[1]
+    num_kv_heads = k.shape[-2]
     group_size = num_q_heads // num_kv_heads
     if max_q is None:
         # Host sync; callers that know the longest entry pass it instead.
@@ -448,12 +469,8 @@ def sparse_gqa_fwd_interface_triton_ck(
         q.stride(0),
         q.stride(1),
         q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
+        *full_kv_layout(k),
+        *full_kv_layout(v),
         out.stride(0),
         out.stride(1),
         out.stride(2),
@@ -501,12 +518,8 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         q.stride(0),
         q.stride(1),
         q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
+        *full_kv_layout(k),
+        *full_kv_layout(v),
         out.stride(0),
         out.stride(1),
         out.stride(2),
@@ -810,7 +823,7 @@ def sparse_gqa_paged_prefill_triton(
     attention loop puts a second dependent load in front of every K/V load and
     made the kernel 1.5x slower."""
     total_q, num_q_heads, head_dim = q.shape
-    num_kv_heads = k_cache.shape[1]
+    num_kv_heads = k_cache.shape[-2]
     group_size = num_q_heads // num_kv_heads
     num_entries = cu_q.shape[0] - 1
     out = torch.empty_like(q)
@@ -850,12 +863,8 @@ def sparse_gqa_paged_prefill_triton(
         q.stride(0),
         q.stride(1),
         q.stride(2),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        k_cache.stride(2),
-        v_cache.stride(0),
-        v_cache.stride(1),
-        v_cache.stride(2),
+        *full_kv_layout(k_cache),
+        *full_kv_layout(v_cache),
         out.stride(0),
         out.stride(1),
         out.stride(2),
@@ -930,7 +939,8 @@ def qwen_sparse_fa2_cu_seqlens_triton(
     )
 
 
-@triton.jit
+# req_stride varies per batch for translated unified-memory slot tables; do not recompile on it.
+@triton.jit(do_not_specialize=["req_stride"])
 def _compact_kv(
     k,
     v,
@@ -946,8 +956,18 @@ def _compact_kv(
     topk: tl.constexpr,
     heads: tl.constexpr,
     dim: tl.constexpr,
-    req_stride: tl.constexpr,
+    req_stride,
     idx_stride: tl.constexpr,
+    pk: tl.constexpr,
+    k_page_stride: tl.constexpr,
+    k_row_stride: tl.constexpr,
+    k_head_stride: tl.constexpr,
+    k_dim_stride: tl.constexpr,
+    pv: tl.constexpr,
+    v_page_stride: tl.constexpr,
+    v_row_stride: tl.constexpr,
+    v_head_stride: tl.constexpr,
+    v_dim_stride: tl.constexpr,
     pad_cols,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -964,14 +984,26 @@ def _compact_kv(
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
     valid = (cols < valid_count) & (positions >= 0) & (positions < length)
     slots = tl.load(
-        req_to_token + req * req_stride + tl.where(valid, positions, 0),
+        req_to_token + req.to(tl.int64) * req_stride + tl.where(valid, positions, 0),
         mask=valid,
         other=0,
     )
-    # 64-bit element offsets: slot * heads * dim exceeds int32 once the pool holds
+    # 64-bit element offsets: slot * row_stride exceeds int32 once the pool holds
     # more than 2^31 / (heads * dim) tokens (~4.2M for 2 x 256), which an FP8 pool
-    # on one GPU does reach.
-    src = slots.to(tl.int64)[:, None] * heads * dim + head * dim + dims[None, :]
+    # on one GPU does reach. Unified K/V rows are also strided across tokens.
+    slots = slots.to(tl.int64)[:, None]
+    src_k = (
+        (slots // pk) * k_page_stride
+        + (slots % pk) * k_row_stride
+        + head * k_head_stride
+        + dims[None, :] * k_dim_stride
+    )
+    src_v = (
+        (slots // pv) * v_page_stride
+        + (slots % pv) * v_row_stride
+        + head * v_head_stride
+        + dims[None, :] * v_dim_stride
+    )
     dst = (
         (pack_start + cols).to(tl.int64)[:, None] * heads * dim
         + head * dim
@@ -992,7 +1024,7 @@ def _compact_kv(
     # qwen_sparse_attn_backend.py), so no scale is applied here either.
     out_dtype = out_k.dtype.element_ty
     if FP4:
-        row = slots.to(tl.int64)[:, None] * heads + head
+        row = slots * heads + head
         code = row * (dim // 2) + dims[None, :] // 2
         sf = row * (dim // 16) + dims[None, :] // 16
         high = dims[None, :] % 2 == 1
@@ -1007,8 +1039,8 @@ def _compact_kv(
             tl.load(v_scales + sf, mask=load_mask, other=0),
         )
     else:
-        keys = tl.load(k + src, mask=load_mask, other=0.0)
-        values = tl.load(v + src, mask=load_mask, other=0.0)
+        keys = tl.load(k + src_k, mask=load_mask, other=0.0)
+        values = tl.load(v + src_v, mask=load_mask, other=0.0)
     tl.store(out_k + dst, keys.to(out_dtype), mask=store_mask)
     tl.store(out_v + dst, values.to(out_dtype), mask=store_mask)
 
@@ -1059,8 +1091,9 @@ def qwen_sparse_kv_extraction_compact_triton(
     count, not a mask, so a ``-1`` in the middle of a row would shift the packing.
     """
     fp4 = k_scales is not None
-    _, heads, dim = k.shape
+    heads, dim = k.shape[-2:]
     if fp4:
+        assert k.ndim == 3 and v.ndim == 3, "FP4 QSA KV requires static 3D pools"
         assert k.is_contiguous() and v.is_contiguous()
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
         dim *= 2
@@ -1084,6 +1117,8 @@ def qwen_sparse_kv_extraction_compact_triton(
         dim,
         req_to_token.stride(0),
         indices.stride(0),
+        *full_kv_layout(k),
+        *full_kv_layout(v),
         num_cols,
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),

@@ -79,13 +79,14 @@ class TestSailQSA(CustomTestCase):
 
         def execute(q_kernel, k_kernel, pages, lens, output, scale):
             self.assertEqual(q_kernel.shape, (2, 1, padded, 128))
+            self.assertEqual(k_kernel.shape, (4, 8, 128))
             torch.testing.assert_close(q_kernel[:, 0, :heads], q)
             self.assertFalse(torch.count_nonzero(q_kernel[:, 0, heads:]).item())
             if heads == padded:
                 self.assertEqual(q_kernel.data_ptr(), q.data_ptr())
             output.copy_(
                 mqa.torch_qsa_mqa_decode(
-                    q_kernel[:, 0], k_kernel, pages, lens, 20, scale
+                    q_kernel[:, 0], k_kernel.unsqueeze(2), pages, lens, 20, scale
                 )
             )
 

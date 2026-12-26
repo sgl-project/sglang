@@ -94,9 +94,12 @@ def qsa_index_q_norm_rope_store(
     cos_sin_cache   : CUDA fp32 [capacity, rotary_dim] RoPE cache
     axis_map        : CUDA int32 [rotary_dim // 2] position-axis per pair index
     weight          : [head_dim] gemma norm weight (kernel applies 1 + w)
-    cache_loc       : CUDA int64 [tokens] state slots of each token
-    key_state_buffer : CUDA [slots, head_dim] raw-K state buffer (written)
-    rope_position_buffer : CUDA int64 [slots, 3] position buffer (written)
+    cache_loc       : CUDA int64 [tokens] linear slots (unit * ring_size + slot)
+    key_state_buffer : CUDA [units, ring_size, 1, head_dim] raw-K ring (written),
+                      with arbitrary unit/slot strides; flat [slots, head_dim]
+                      and [slots, 1, head_dim] buffers are also accepted
+    rope_position_buffer : CUDA int64 [units, ring_size, 3] position ring
+                      (written); flat [slots, 3] buffers are also accepted
     num_q_heads     : number of index query heads
     rotary_dim      : rotated prefix of each head row
     eps             : RMSNorm epsilon
@@ -118,6 +121,12 @@ def qsa_index_q_norm_rope_store(
         positions = positions.unsqueeze(0)
     if out_dtype is None:
         out_dtype = qk.dtype
+    if key_state_buffer.ndim == 4 and key_state_buffer.shape[-2] == 1:
+        key_state_buffer = key_state_buffer.squeeze(-2)
+    if key_state_buffer.ndim == 2:
+        key_state_buffer = key_state_buffer.unsqueeze(1)
+    if rope_position_buffer.ndim == 2:
+        rope_position_buffer = rope_position_buffer.unsqueeze(1)
     q_out = torch.empty(
         (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
     )
@@ -159,23 +168,42 @@ def qsa_index_k_compress_store(
 
     Parameters
     ----------
-    key_state_buffer : CUDA bf16/fp16 [slots, head_dim] raw-K state buffer
+    key_state_buffer : CUDA bf16/fp16 [units, ring_size, 1, head_dim] raw-K ring,
+                       with arbitrary unit/slot strides; flat [slots, head_dim]
+                       and [slots, 1, head_dim] buffers are also accepted
     group_locs       : CUDA int32 [groups, compress_ratio] state slots of each
                        completed group, group-start slot in column 0 (its RoPE
                        position rotates the group; other columns any order)
-    rope_position_buffer : CUDA int64 [slots, 3] per-slot RoPE coordinates
+    rope_position_buffer : CUDA int64 [units, ring_size, 3] RoPE ring,
+                       or flat [slots, 3] per-slot coordinates
     cos_sin_cache    : CUDA fp32 [capacity, rotary_dim] RoPE cache
     axis_map         : CUDA int32 [rotary_dim // 2] position-axis per pair index
     weight           : [head_dim] gemma norm weight (kernel applies 1 + w)
     write_locs       : CUDA int32 [groups] compressed-cache slots to write
-    compressed_k_buffer : CUDA [compressed_slots, head_dim] (written), ring dtype
-                       or fp8 e4m3
+    compressed_k_buffer : CUDA [slots, 1, head_dim] or
+                       [pages, page_size, 1, head_dim], with arbitrary page/slot
+                       strides (written), ring dtype or fp8 e4m3.
+                       Legacy [slots, head_dim] is also accepted.
     compress_ratio   : raw keys per compressed key
     rotary_dim       : rotated prefix of each head row
     eps              : RMSNorm epsilon
     is_neox_style    : NeoX (True) or GPT-J (False) RoPE pairing
     """
     head_dim = weight.shape[0]
+    if key_state_buffer.ndim == 4 and key_state_buffer.shape[-2] == 1:
+        key_state_buffer = key_state_buffer.squeeze(-2)
+    if key_state_buffer.ndim == 2:
+        key_state_buffer = key_state_buffer.unsqueeze(1)
+    if rope_position_buffer.ndim == 2:
+        rope_position_buffer = rope_position_buffer.unsqueeze(1)
+    if compressed_k_buffer.ndim in (3, 4):
+        if compressed_k_buffer.shape[-2] != 1:
+            raise ValueError("QSA compressed K requires one KV head")
+        compressed_k_buffer = compressed_k_buffer.squeeze(-2)
+    if compressed_k_buffer.ndim == 2:
+        compressed_k_buffer = compressed_k_buffer.unsqueeze(1)
+    elif compressed_k_buffer.ndim != 3:
+        raise ValueError("QSA compressed K must have rank 2, 3 or 4")
     module = _jit_qsa_indexer_module(
         key_state_buffer.dtype, compressed_k_buffer.dtype, head_dim, is_neox_style
     )
