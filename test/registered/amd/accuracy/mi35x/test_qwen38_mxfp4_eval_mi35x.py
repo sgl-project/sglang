@@ -178,6 +178,7 @@ class TestQwen38Mxfp4MI35x(CustomTestCase):
         finally:
             kill_process_tree(process.pid)
 
+    @unittest.skip("Dropped from the MI35x nightly to free 8-GPU runner time")
     def test_b_serving_perf(self):
         """Serving benchmark for the configuration the accuracy phase gated."""
         if not self.accuracy_passed:
