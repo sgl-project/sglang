@@ -1037,9 +1037,21 @@ class DeepseekV2MoE(nn.Module):
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
             if _is_cpu:
-                # shared_expert_cpu needs 2D W8A16 weights
-                self.shared_experts.gate_up_proj.cpu_w8a16_only = True
-                self.shared_experts.down_proj.cpu_w8a16_only = True
+                gate_up = self.shared_experts.gate_up_proj
+                down = self.shared_experts.down_proj
+                allow_fp8_w8a8 = (
+                    isinstance(gate_up.quant_method, Fp8LinearMethod)
+                    and isinstance(down.quant_method, Fp8LinearMethod)
+                    and gate_up.quant_method.weight_block_size == [128, 128]
+                    and down.quant_method.weight_block_size == [128, 128]
+                    and gate_up.params_dtype == torch.bfloat16
+                    and self.shared_experts.swiglu_limit is None
+                    and gate_up.output_size_per_partition % 256 == 0
+                    and down.input_size_per_partition % 128 == 0
+                    and config.hidden_size % 128 == 0
+                )
+                gate_up.cpu_w8a16_only = not allow_fp8_w8a8
+                down.cpu_w8a16_only = not allow_fp8_w8a8
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -1836,7 +1848,7 @@ class DeepseekV2MoE(nn.Module):
             self.routed_scaling_factor,
             True,  # inplace
             self.shared_experts_is_int8,  # use_int8_w8a8
-            self.shared_experts_is_fp8,  # use_fp8_w8a16
+            self.shared_experts_is_fp8,  # use_fp8
             (
                 self.shared_experts.gate_up_proj.weight_scale
                 if self.shared_experts_is_int8

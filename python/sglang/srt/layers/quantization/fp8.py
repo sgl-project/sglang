@@ -53,6 +53,7 @@ from sglang.srt.layers.moe.utils import (
     route_dropped_experts_to_local,
 )
 from sglang.srt.layers.parameter import (
+    BasevLLMParameter,
     BlockQuantScaleParameter,
     ModelWeightParameter,
     PerTensorScaleParameter,
@@ -200,6 +201,26 @@ def _require_fp4_dtype():
             "DeepSeek-V4 FP4 experts require torch.float4_e2m1fn_x2 support."
         )
     return fp4_dtype
+
+
+def _unpack_cpu_fp8_vnni4_weight(weight: torch.Tensor) -> torch.Tensor:
+    batch_shape = weight.shape[:-4]
+    nc, kc, bk, bn = weight.shape[-4:]
+    return (
+        weight.view(-1, nc, kc, bk // 4, bn, 4)
+        .permute(0, 1, 4, 2, 3, 5)
+        .reshape(*batch_shape, nc * bn, kc * bk)
+    )
+
+
+def _unpack_cpu_fp8_vnni4_scales(scales: torch.Tensor, block_n: int) -> torch.Tensor:
+    batch_shape = scales.shape[:-3]
+    nc, groups, bn = scales.shape[-3:]
+    return (
+        scales.transpose(-2, -1)
+        .reshape(*batch_shape, nc * bn, groups)[..., ::block_n, :]
+        .contiguous()
+    )
 
 
 def unshuffle_fp8_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -885,6 +906,7 @@ class Fp8LinearMethod(LinearMethodBase):
         # Models whose fused CPU kernels need 2D W8A16 weights set this to True.
         layer.cpu_w8a16_only = False
         layer.cpu_fp8_packed = False
+        layer.cpu_fp8_parameter_types = {}
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
@@ -1433,7 +1455,23 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         layer.weight.data = weight
         scale_param = layer.weight_scale_inv if block_size else layer.weight_scale
-        scale_param.data = packed_scales
+        # Inductor inlines scalar and small one-dimensional tensor constants.
+        scale_param.data = (
+            packed_scales.reshape(1, 1)
+            if not block_size and packed_scales.numel() == 1
+            else packed_scales
+        )
+        names = (
+            ("weight", "weight_scale_inv")
+            if block_size
+            else ("weight", "weight_scale", "input_scale")
+        )
+        # Inductor freezing cannot propagate real Parameter subclasses with FakeTensors.
+        for name in names:
+            param = getattr(layer, name)
+            if isinstance(param, BasevLLMParameter):
+                layer.cpu_fp8_parameter_types[name] = type(param)
+                param.__class__ = Parameter
         layer.cpu_fp8_packed = True
 
     def restore_weights_before_loading(self, layer: Module) -> None:
@@ -1443,16 +1481,11 @@ class Fp8LinearMethod(LinearMethodBase):
         # Filtered reloads also repack untouched layers, so invert both VNNI layouts.
         weight = layer.weight.data
         if weight.ndim == 4:
-            nc, kc, bk, bn = weight.shape
-            n, k = nc * bn, kc * bk
-            layer.weight.data = (
-                weight.view(nc, kc, bk // 4, bn, 4).permute(0, 3, 1, 2, 4).reshape(n, k)
-            )
+            layer.weight.data = _unpack_cpu_fp8_vnni4_weight(weight)
             if self.block_quant:
-                scales = layer.weight_scale_inv.data.transpose(1, 2).reshape(n, -1)
-                layer.weight_scale_inv.data = scales[
-                    :: self.weight_block_size[0]
-                ].contiguous()
+                layer.weight_scale_inv.data = _unpack_cpu_fp8_vnni4_scales(
+                    layer.weight_scale_inv.data, self.weight_block_size[0]
+                )
         else:
             n, k = weight.shape
             full = n // 32 * 32
@@ -1474,6 +1507,9 @@ class Fp8LinearMethod(LinearMethodBase):
         if not self.block_quant:
             layer.weight_scale.data = layer.cpu_weight_scales
             layer.input_scale.data = layer.cpu_input_scales
+        for name, param_type in layer.cpu_fp8_parameter_types.items():
+            getattr(layer, name).__class__ = param_type
+        layer.cpu_fp8_parameter_types.clear()
         layer.cpu_fp8_packed = False
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -1507,7 +1543,7 @@ class Fp8LinearMethod(LinearMethodBase):
             layer.cpu_input_scales = layer.input_scale.data
             layer.weight.data = weight
             self._pack_cpu_linear(layer, weight_scale, [])
-            layer.input_scale.data = layer.input_scale.max()
+            layer.input_scale.data = layer.input_scale.max().reshape(1, 1)
             return
         else:
             layer.weight = Parameter(layer.weight.data, requires_grad=False)
@@ -2449,6 +2485,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
+        self.with_bias = with_bias
         if self.use_marlin:
             check_lora_marlin_fp8_moe_layer(params_dtype, with_bias=with_bias)
         a2a_backend = get_moe_a2a_backend()
@@ -2950,7 +2987,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             assert _is_cpu_amx_available, (
                 "Fp8MoEMethod on CPU requires that CPU has AMX support"
             )
-            _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+            if not self._pack_cpu_fp8_w8a8_experts(layer):
+                _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
         else:
             # For fp8 moe run with deepgemm, the expert weights and scales need be requantized to ue8m0
             from sglang.srt.layers import deep_gemm_wrapper
@@ -3096,7 +3134,76 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         dg = get_moe_runner_backend().is_deep_gemm()
         return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
 
+    def _pack_cpu_fp8_w8a8_experts(self, layer: Module) -> bool:
+        config = layer.moe_runner_config
+        w13, w2 = layer.w13_weight, layer.w2_weight
+        if (
+            self.weight_block_size != [128, 128]
+            or self.w2_weight_block_size not in (None, [128, 128])
+            or self.use_mxfp8
+            or self.is_fp4_expert
+            or self.with_bias
+            or config.params_dtype != torch.bfloat16
+            or config.activation != "silu"
+            or not config.is_gated
+            or config.gemm1_alpha is not None
+            or config.gemm1_clamp_limit is not None
+            or config.swiglu_limit is not None
+            or w13.ndim != 3
+            or w2.ndim != 3
+            or w13.dtype != torch.float8_e4m3fn
+            or w2.dtype != torch.float8_e4m3fn
+            or w13.size(0) == 0
+            or w13.size(0) != w2.size(0)
+            or w13.size(1) != 2 * w2.size(2)
+            or w13.size(2) != w2.size(1)
+            or w2.size(1) == 0
+            or w2.size(2) == 0
+            or w2.size(1) % 128
+            or w2.size(2) % 128
+        ):
+            return False
+
+        import sgl_kernel  # noqa: F401
+
+        packed = []
+        for weight, scales in (
+            (w13, layer.w13_weight_scale_inv),
+            (w2, layer.w2_weight_scale_inv),
+        ):
+            if scales.shape != (
+                weight.size(0),
+                weight.size(1) // 128,
+                weight.size(2) // 128,
+            ):
+                return False
+            weights, scale_blocks = [], []
+            for expert, expert_scales in zip(weight, scales):
+                pw, ps = torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+                    expert, expert_scales, [128, 128], False
+                )
+                if pw.ndim != 4:
+                    return False
+                weights.append(pw)
+                scale_blocks.append(ps)
+            packed.append((torch.stack(weights), torch.stack(scale_blocks)))
+        w13.data, layer.w13_weight_scale_inv.data = packed[0]
+        w2.data, layer.w2_weight_scale_inv.data = packed[1]
+        layer.use_intel_amx_backend = True
+        return True
+
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if (
+            _is_cpu
+            and layer.w13_weight.ndim == 5
+            and layer.w13_weight.dtype == torch.float8_e4m3fn
+        ):
+            for prefix in ("w13", "w2"):
+                weight = getattr(layer, f"{prefix}_weight")
+                scales = getattr(layer, f"{prefix}_weight_scale_inv")
+                weight.data = _unpack_cpu_fp8_vnni4_weight(weight.data)
+                scales.data = _unpack_cpu_fp8_vnni4_scales(scales.data, 128)
+            return
         if not self._stages_deepgemm_scales():
             return
         for p in ("w13", "w2"):
@@ -4118,7 +4225,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 topk_weights,
                 topk_ids,
                 False,  # inplace See [Note] inplace should be False in fused_experts.
-                CPUQuantMethod.FP8_W8A16,
+                CPUQuantMethod.FP8,
                 layer.w13_weight_scale_inv,  # w1_scale
                 layer.w2_weight_scale_inv,  # w2_scale
                 None,  # w1_zp

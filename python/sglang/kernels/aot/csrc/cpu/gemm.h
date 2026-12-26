@@ -107,11 +107,24 @@ act_method_from_string(const std::optional<std::string>& activation, bool has_al
 enum class CPUQuantMethod : int64_t {
   BF16 = 0,
   INT8_W8A8 = 1,
-  FP8_W8A16 = 2,
+  FP8 = 2,
   INT4_W4A8 = 3,
   MXFP4_W4A16 = 4,
   MXFP4_W4A8_INT8 = 5
 };
+
+bool use_fp8_brgemm();
+template <typename scalar_t>
+void store_fp8_moe_result(const float* input, scalar_t* output, int64_t rows, int64_t stride, const float* scales);
+void fp8_moe_gemm_tile(
+    float* C,
+    const at::Float8_e4m3fn* A,
+    const at::Float8_e4m3fn* B,
+    const float* scales_b,
+    int64_t M,
+    int64_t K,
+    int64_t lda,
+    float* ukernel_buf);
 
 constexpr bool operator==(CPUQuantMethod a, int64_t b) {
   return static_cast<int64_t>(a) == b;
@@ -444,7 +457,7 @@ void fused_experts_int8_kernel_impl(
 
 // moe implementation for fp8 w8a16
 template <typename scalar_t>
-void fused_experts_fp8_kernel_impl(
+void fused_experts_fp8_w8a16_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
@@ -591,7 +604,7 @@ void fused_experts_int4_w4a8_kernel_impl(
     CPUActMethod activation);
 
 template <typename scalar_t>
-void shared_expert_fp8_kernel_impl(
+void shared_expert_fp8_w8a16_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic,
     scalar_t* __restrict__ B_tmp,

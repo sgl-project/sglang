@@ -591,7 +591,7 @@ at::Tensor shared_expert_cpu(
     const std::optional<double> routed_scaling_factor,
     bool inplace,
     bool use_int8_w8a8,
-    bool use_fp8_w8a16,
+    bool use_fp8,
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
@@ -1268,7 +1268,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // shared expert
   m.def(
       "shared_expert_cpu(Tensor hidden_states, Tensor w1, Tensor w2, Tensor? fused_experts_out, float? "
-      "routed_scaling_factor, bool inplace, bool use_int8_w8a8, bool use_fp8_w8a16, Tensor? w1_scale, Tensor? "
+      "routed_scaling_factor, bool inplace, bool use_int8_w8a8, bool use_fp8, Tensor? w1_scale, Tensor? "
       "w2_scale, int[]? block_size, bool is_vnni, float? limit=None) -> Tensor");
   m.impl("shared_expert_cpu", torch::kCPU, &shared_expert_cpu);
 
