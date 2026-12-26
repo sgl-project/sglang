@@ -21,6 +21,10 @@ from sglang_simulator.time_predictor.ml_features import (
     extract_ml_features_for_schema,
     extract_step_features,
 )
+from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+    fit_draft_profile_from_root,
+    load_rids_file,
+)
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
 
@@ -423,6 +427,32 @@ def parse_args(argv=None):
         default=None,
         help="Pipeline stage rank to train when a collection directory contains multiple PP stages.",
     )
+    parser.add_argument(
+        "--draft-profile-data-root",
+        nargs="+",
+        default=None,
+        help=(
+            "Optional file(s) or directory(ies) dedicated to fitting the speculative "
+            "draft acceptance profile (defaults to --data-root when decode modes are trained)."
+        ),
+    )
+    parser.add_argument(
+        "--draft-profile-rids-file",
+        default=None,
+        help=(
+            "Optional plain-text or JSONL file of allowed request IDs (e.g. fit-only wave) "
+            "to prevent mixing fit and dev waves when fitting the draft acceptance profile."
+        ),
+    )
+    parser.add_argument(
+        "--draft-profile-width",
+        type=int,
+        default=None,
+        help=(
+            "Optional explicit speculative verify width (>=2) for legacy traces "
+            "that do not record per-row verify_width."
+        ),
+    )
     args = parser.parse_args(argv)
     for phase in GRAPH_PHASES:
         sizes = getattr(args, f"cuda_graph_bs_{phase}")
@@ -494,7 +524,6 @@ def main(argv=None):
         )
     if len(train[0][1]) != len(test[0][1]):
         raise ValueError("training and evaluation cases use different feature schemas")
-    output.mkdir(parents=True, exist_ok=True)
     summary = {
         "seed": args.seed,
         "fit": fit,
@@ -511,6 +540,35 @@ def main(argv=None):
         summary["pp_rank"] = args.pp_rank
     for phase, sizes in graph_sizes.items():
         summary[f"cuda_graph_bs_{phase}"] = list(sizes)
+    if (
+        args.draft_profile_data_root
+        or not args.forward_modes
+        or any(m in (2, 5, 6) for m in args.forward_modes)
+    ):
+        draft_roots = args.draft_profile_data_root or args.data_root
+        allowed_rids = (
+            load_rids_file(args.draft_profile_rids_file)
+            if args.draft_profile_rids_file
+            else None
+        )
+        if allowed_rids is not None:
+            draft_scope = "filtered_rids"
+        elif args.draft_profile_data_root:
+            draft_scope = "explicit_roots"
+        elif args.test_data_root:
+            draft_scope = "train_data_root"
+        else:
+            draft_scope = "data_root_unsplit"
+        draft_fit = fit_draft_profile_from_root(
+            draft_roots,
+            allowed_rids=allowed_rids,
+            pp_rank=args.pp_rank,
+            width=args.draft_profile_width,
+            scope=draft_scope,
+        )
+        if draft_fit is not None:
+            summary["draft_profile"] = draft_fit.to_summary_dict()
+    output.mkdir(parents=True, exist_ok=True)
     options = dict(feature_names=feature_names, graph_sizes=graph_sizes)
     features, latency = as_arrays(test)
     losses = ("l2", "p50") if args.loss in (None, "both") else (args.loss,)

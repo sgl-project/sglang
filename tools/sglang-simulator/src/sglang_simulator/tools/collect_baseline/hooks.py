@@ -45,12 +45,16 @@ class CollectionState:
     active: bool = False
     requests: dict[str, RequestRecord] = field(default_factory=dict)
     schedule_batches: list[dict[str, Any]] = field(default_factory=list)
+    next_batch_seq: int = 0
+    pending_batches: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     def start(self) -> None:
         if self.active:
             raise RuntimeError("baseline collection is already active")
         self.requests.clear()
         self.schedule_batches.clear()
+        self.next_batch_seq = 0
+        self.pending_batches.clear()
         self.active = True
 
     def get_request(self, rid: str) -> RequestRecord:
@@ -99,6 +103,8 @@ class CollectionState:
         self.active = False
         self.requests.clear()
         self.schedule_batches.clear()
+        self.next_batch_seq = 0
+        self.pending_batches.clear()
         return paths
 
 
@@ -287,6 +293,51 @@ class TokenizerManagerCollectionHook(BaseHook):
         target._send_batch_request = send_batch
 
 
+def _resolve_verify_width(scheduler: Any, result: Any) -> int | None:
+    """Reserve 0 for plain decode. Unknown speculative widths stay unset."""
+    from sglang.srt.runtime_context import get_spec
+
+    algo = getattr(scheduler, "spec_algorithm", None)
+    if algo is not None and algo.is_none():
+        return 0
+    # A batch can use a different width from the current adaptive settings.
+    width = getattr(result, "speculative_num_draft_tokens", None)
+    if width is not None and int(width) >= 2:
+        return int(width)
+
+    # PP followers may have no width on the result. The resolved config
+    # includes automatic choices that are absent from raw ServerArgs.
+    spec = get_spec()
+    if algo is None and not spec.speculative_algorithm:
+        return 0
+    width = spec.speculative_num_draft_tokens
+    if width is not None and int(width) >= 2:
+        return int(width)
+    block_size = getattr(spec, "speculative_dspark_block_size", None)
+    if block_size is not None and int(block_size) >= 1:
+        return int(block_size) + 1
+    steps = getattr(spec, "speculative_num_steps", None)
+    if steps is not None and int(steps) >= 1:
+        return int(steps) + 1
+    return None
+
+
+def _pop_pending_batch(batch: Any, rids: list[str]) -> dict[str, Any] | None:
+    """Match a completed batch back to its forward row across PP interleaving."""
+    seq = getattr(batch, "_sim_collect_seq", None)
+    if seq is not None:
+        candidate = COLLECTION_STATE.pending_batches.get(seq)
+        if (
+            candidate is not None
+            and [info["rid"] for info in candidate["request_infos"]] == rids
+        ):
+            return COLLECTION_STATE.pending_batches.pop(seq)
+    for key, candidate in list(COLLECTION_STATE.pending_batches.items()):
+        if [info["rid"] for info in candidate["request_infos"]] == rids:
+            return COLLECTION_STATE.pending_batches.pop(key)
+    return None
+
+
 class SchedulerCollectionHook(BaseHook):
     HOOK_CLASS_NAME = "Scheduler"
     HOOK_MODULE_NAME = "sglang.srt.managers.scheduler"
@@ -370,9 +421,33 @@ class SchedulerCollectionHook(BaseHook):
                 )
 
             row.update(
-                start_timestamp=start, end_timestamp=end, iter_latency=end - start
+                start_timestamp=start,
+                end_timestamp=end,
+                iter_latency=end - start,
+                host_wall=scheduled_time,
             )
+            is_decode_mode = bool(
+                batch.forward_mode.is_decode() or int(batch.forward_mode) in (5, 6)
+            )
+            if requests and is_decode_mode:
+                width = _resolve_verify_width(self, result)
+                if width is not None:
+                    row["verify_width"] = width
+            accepted = getattr(result, "accept_lens", None)
+            if accepted is not None and requests and is_decode_mode:
+                values = (
+                    accepted.tolist() if hasattr(accepted, "tolist") else list(accepted)
+                )
+                row["accept_lens"] = [int(t) for t in values[: len(requests)]]
+            seq = COLLECTION_STATE.next_batch_seq
+            COLLECTION_STATE.next_batch_seq += 1
             COLLECTION_STATE.schedule_batches.append(row)
+            if requests:
+                COLLECTION_STATE.pending_batches[seq] = row
+                try:
+                    batch._sim_collect_seq = seq
+                except (AttributeError, TypeError):
+                    pass
             return result
 
         @wraps(original_result)
@@ -382,6 +457,21 @@ class SchedulerCollectionHook(BaseHook):
             requests = [(req, len(req.output_ids)) for req in (batch.reqs or ())]
             result = original_result(self, batch, *args, **kwargs)
             event_time = time.time()
+            if requests:
+                rids = [str(req.rid) for req, _ in requests]
+                step = _pop_pending_batch(batch, rids)
+                if step is not None:
+                    step["committed"] = [
+                        len(req.output_ids) - old for req, old in requests
+                    ]
+                    verify_cts = [
+                        int(getattr(req, "spec_verify_ct", 0)) for req, _ in requests
+                    ]
+                    if step.get("verify_width", 0) >= 2 or any(
+                        vc > 0 for vc in verify_cts
+                    ):
+                        step["verify_ct"] = verify_cts
+                    step["result_wall"] = event_time
             for req, previous_length in requests:
                 record = COLLECTION_STATE.requests.get(str(req.rid))
                 if record is None:

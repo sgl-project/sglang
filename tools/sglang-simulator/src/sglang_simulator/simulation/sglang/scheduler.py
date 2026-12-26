@@ -616,7 +616,15 @@ class C_SchedulerHook(BaseHook):
                 if not is_pp_rank_zero():
                     # PP0 already synchronized this output before relaying it
                     # around the ring; avoid re-sleeping on stale payloads.
-                    timing.synchronized = True
+                    # Under PP_PD_LOCAL_RESULT, the last PP stage owns its own
+                    # local result and must still synchronize its deadline.
+                    last_local_result = (
+                        mb_metadata is not None
+                        and getattr(mb_metadata, "pd_local_result", False)
+                        and self.pp_group.is_last_rank
+                    )
+                    if not last_local_result:
+                        timing.synchronized = True
                 output_result.simulation_timing = timing
                 if mb_metadata is not None:
                     mb_metadata._sim_pp_output_timing = timing
@@ -692,7 +700,34 @@ class C_SchedulerHook(BaseHook):
             # Simulator replaces Mooncake RDMA with FakeKVSender and has no GPU
             # stream/Event D2H pipeline on CPU.
             target._pp_pd_early_send_enabled = lambda self: False
+        original_send_kv = getattr(target, "_send_kv", None)
+        if original_send_kv is not None:
+
+            def wrapped_send_kv(self, req, end_idx, *args, **kwargs):
+                out = original_send_kv(self, req, end_idx, *args, **kwargs)
+                if self.pp_group.is_last_rank and end_idx == len(req.origin_input_ids):
+                    sender = getattr(req, "disagg_kv_sender", None)
+                    if sender is not None and hasattr(sender, "notify_last_stage_done"):
+                        sender.notify_last_stage_done()
+                return out
+
+            target._send_kv = wrapped_send_kv
         if not offline:
+            original_transfer = target.process_disagg_prefill_transfer_queue
+
+            def process_disagg_prefill_transfer_queue(self):
+                # PP0 waits for last_finish. Native PP only polls followers
+                # after PP0 has already decided to release the request.
+                if self.pp_group.is_last_rank and not self.pp_group.is_first_rank:
+                    for req in self.disagg_prefill_transfer_queue:
+                        flush = getattr(req.disagg_kv_sender, "flush_last_stage", None)
+                        if flush is not None:
+                            flush()
+                return original_transfer(self)
+
+            target.process_disagg_prefill_transfer_queue = (
+                process_disagg_prefill_transfer_queue
+            )
             return
 
         original_prefetch_kvcache = target._prefetch_kvcache
