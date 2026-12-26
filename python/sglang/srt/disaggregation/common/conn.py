@@ -3155,6 +3155,7 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    _kvserve_source_gate = None
     _speculative_zero_prefix: bool = False
 
     def __init__(
@@ -3416,6 +3417,8 @@ class CommonKVSender(BaseKVSender):
         extra_kwargs = (
             {"speculative_zero_prefix": True} if self._speculative_zero_prefix else {}
         )
+        if self._kvserve_source_gate is not None:
+            extra_kwargs["source_gate"] = self._kvserve_source_gate
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,

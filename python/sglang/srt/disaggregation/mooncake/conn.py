@@ -103,6 +103,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
     AuxData,
     DecodeInbound,
@@ -276,7 +277,19 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
     return (1 if mla_backend else 2) * num_layers
 
 
+def _valid_mamba_slots(source, destination, position: int) -> bool:
+    """Require exactly one live state row per peer before sending KV."""
+    try:
+        src, dst = source[position], destination[position]
+        return len(src) == len(dst) == 1 and int(src[0]) >= 0 and int(dst[0]) >= 0
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+    kvserve = None
+    kvserve_enabled = False
+    _kvserve_quiescing = False
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mooncake_v1.BODIES
@@ -299,6 +312,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _validate_efa_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
+        from sglang.srt.disaggregation.kvserve_runtime import is_enabled
+
+        self.kvserve_enabled = is_enabled()
+        if self.kvserve_enabled:
+            # Do not negotiate a raw fallback: a compressed peer owns restore slots.
+            self.supported_versions = mooncake_v2.VERSIONS
+            self.wire_bodies = mooncake_v2.BODIES
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self.transport = MooncakeTransport(engine=self.engine)
@@ -501,6 +521,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         The KV cache pool memory is owned by the scheduler and is NOT freed
         here; only mooncake-side registrations / sockets are released.
         """
+        # Codec/TX drain still needs the ACK/READY listeners and sockets. Never
+        # stop that control plane first. Failed drain deliberately leaves its
+        # registered arenas and owner alive rather than freeing unsettled work.
+        if self.kvserve is not None:
+            self.kvserve.assert_close_owner()
+            self._kvserve_quiescing = True
+            self.kvserve.close()
+            self.kvserve = None
         self._stopped = True
 
         # Stop the failed-session probe loop (PREFILL role) if running.
@@ -607,6 +635,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _new_staging_key(self) -> MooncakeBufferKey:
         return MooncakeBufferKey(BufferKind.STAGING, next(self._staging_key_indices))
+
+    def set_kv_buffer_tensors(
+        self,
+        k_buffers: list,
+        v_buffers: list,
+        page_size: int,
+        slot_layer_ids: Optional[List[int]] = None,
+    ):
+        super().set_kv_buffer_tensors(k_buffers, v_buffers, page_size, slot_layer_ids)
+        if self.kvserve_enabled:
+            from sglang.srt.disaggregation.mooncake.kvserve_optimized import (
+                OptimizedKVServeAdapter,
+            )
+
+            self.kvserve = OptimizedKVServeAdapter(
+                self, k_buffers, v_buffers, page_size, slot_layer_ids
+            )
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
         key = self._new_staging_key()
@@ -1123,6 +1168,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         return MooncakePeer(
             addr=registration.addr,
+            kvserve=registration.kvserve,
             session_id=registration.session_id,
             remote=remote,
             keys=registration.keys,
@@ -1138,6 +1184,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         kv_mismatch = self._kv_layout_mismatch(peer)
         fully_checked, state_mismatch = self._validate_peer_state_layout(peer)
         mismatch = kv_mismatch or state_mismatch
+        if self.kvserve_enabled != (peer.kvserve is not None):
+            mismatch = "Both peers must agree on KVServe compression"
         self.check_peer_aux_buffer_count(peer.session_id, len(peer.keys.aux))
         return msgspec.structs.replace(
             peer,
@@ -3629,6 +3677,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
+            staging_deferred = False
+            source_unsettled = False
             try:
                 kv_chunk = queue.get()
                 # teardown() pushes a None sentinel to unblock get() and stop
@@ -3784,11 +3834,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             layout
                         )
                         if (
+                            self.kvserve_enabled
+                            and kv_chunk.is_last_chunk
+                            and StateType.MAMBA in self.kv_args.state_types
+                        ):
+                            state_pos = self.kv_args.state_types.index(StateType.MAMBA)
+                            if skip_state or not _valid_mamba_slots(
+                                kv_chunk.state_indices, req.dst_state_indices, state_pos
+                            ):
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason="KVServe requires one valid Mamba state slot on each peer",
+                                )
+                                break
+                        if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
                         ):
                             ret = 0
+                        elif self.kvserve_enabled:
+                            try:
+                                if self._kvserve_quiescing:
+                                    raise RuntimeError("KVServe manager is quiescing")
+                                if self.kvserve is None:
+                                    raise RuntimeError(
+                                        "KVServe KV buffers were not bound"
+                                    )
+                                ret = self.kvserve.send(
+                                    kv_chunk.room,
+                                    req,
+                                    peer,
+                                    kv_chunk.prefill_kv_indices,
+                                    chunked_dst_kv_indice,
+                                    kv_chunk.num_kv_tokens,
+                                )
+                            except Exception as exc:
+                                logger.exception("KVServe transfer failed")
+                                self.record_failure(kv_chunk.room, str(exc))
+                                ret = -1
                         elif is_dcp_transfer:
                             pack_buffer = (
                                 self._dcp_pack_buffers[worker_index]
@@ -3910,6 +3994,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # send also marks the room Failed.
                                 if state_rc != 0:
                                     self._poison_unsettled_send(kv_chunk.room)
+                                    # A timed-out native state write may still read
+                                    # the Prefill request's Mamba state slot.
+                                    if self.kvserve_enabled:
+                                        source_unsettled = True
                                 if (
                                     self.request_status.get(
                                         kv_chunk.room, KVPoll.Failed
@@ -3955,6 +4043,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 # The aux write targets decode's metadata
                                 # slot, which the deferred release also frees.
                                 self._poison_unsettled_send(req.room)
+                                # It can still read Prefill's metadata buffer.
+                                if self.kvserve_enabled:
+                                    source_unsettled = True
                             polls.append(True if ret == 0 else False)
                             dst_ranks_infos.append((req.endpoint, req.dst_port))
 
@@ -4033,6 +4124,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
                 if kv_chunk is not None:
                     self.poison_deferred_ack_room(kv_chunk.room)
+                    # A worker crash may follow an unknown GPU/transport state.
+                    # Keep this source owner until process exit rather than
+                    # treating a crashed worker as a completed reader.
+                    source_unsettled = True
                     # The worker stops: fail its room so that no page move
                     # waits for a send it will never finish.
                     self.record_failure(kv_chunk.room, f"Transfer worker failed: {e}")
@@ -4040,6 +4135,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 raise RuntimeError(
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
+            finally:
+                # A queued chunk owns its source pages even before dequeue.
+                # Preserve that ownership if staging re-enqueued the chunk.
+                gate = kv_chunk.source_gate if kv_chunk is not None else None
+                if gate is not None and not staging_deferred and not source_unsettled:
+                    gate.release()
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
@@ -4123,6 +4224,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """A message to this prefill rank, as the handlers take it; None or
         ValueError when it is to be dropped. Notes the
         version the sending decode rank speaks, which replies to it use."""
+        if self.kvserve is not None and self.kvserve.handle_ack(msg):
+            return None
         if not has_wire_header(msg[0]):
             body = mooncake_legacy.parse_to_prefill(msg)
             self._note_sender_wire_version(body, LEGACY_WIRE)
@@ -4146,6 +4249,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         it; a decode rank's address stands in for its legacy session key."""
         body = inbound.body
         if isinstance(body, WireRegister):
+            if inbound.version.transport_ver == mooncake_v2.TRANSPORT_VER:
+                return mooncake_v2.parse_register(inbound)
             return mooncake_v1.parse_register(inbound)
         if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
             session_id = self._peer_sessions.get((body.host, body.port))
@@ -4160,6 +4265,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
         """A message to this decode rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
+        if self.kvserve is not None and self.kvserve.handle_ready(msg):
+            return None
         if has_wire_header(msg[0]):
             return self._from_versioned_to_decode(self.wire_codec.decode(msg))
         return mooncake_legacy.parse_to_decode(
@@ -4227,6 +4334,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         elif isinstance(body, AbortAck):
             self.on_abort_ack(body)
         elif isinstance(body, KvStatus):
+            if self.kvserve is not None:
+                body = msgspec.structs.replace(
+                    body, status=self.kvserve.check_success(body.room, body.status)
+                )
             self.apply_kv_status(body)
         else:
             logger.error("Dropping unexpected %s on a decode rank", type(body).__name__)
@@ -4329,6 +4440,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
         speculative_zero_prefix: bool = False,
+        source_gate=None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4337,6 +4449,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             or aux_index is not None
             or self.pp_rank < self.pp_size - 1
         )
+
+        if self._kvserve_quiescing:
+            self.conclude_failure(bootstrap_room, "KVServe manager is quiescing")
+            return
 
         if (
             bootstrap_room not in self.request_status
@@ -4363,6 +4479,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             indices_event=indices_event,
             speculative_zero_prefix=speculative_zero_prefix,
         )
+        if self.kvserve_enabled:
+            if source_gate is None:
+                raise RuntimeError(
+                    "KVServe transfer is missing its source ownership gate"
+                )
+            kv_chunk.source_gate = source_gate
         if self._hold_until_transfer_info(kv_chunk):
             return
 
@@ -4377,7 +4499,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        if self.enable_room_queue_sharding:
+        gate = kv_chunk.source_gate
+        if gate is not None:
+            # A held chunk dropped during bootstrap never acquires the source.
+            if not gate.acquire():
+                self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
+                return
+            shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
+        elif self.enable_room_queue_sharding:
             # DP attention routes a room to rank bootstrap_room % dp_size,
             # so rooms on one rank share a residue; mix all bits first.
             shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
@@ -4390,7 +4519,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 int(peer.session_id.rsplit(":", 1)[1]) for peer in dst_infos
             )
             shard_idx = session_port_sum % len(self.transfer_queues)
-        self.transfer_queues[shard_idx].put(kv_chunk)
+        try:
+            self.transfer_queues[shard_idx].put(kv_chunk)
+        except BaseException:
+            if gate is not None:
+                gate.release()
+            raise
 
     def get_session_id(self):
         return self.transport.session_id
@@ -4497,6 +4631,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return KVArgsRegisterInfo(
             endpoint=self.local_ip,
             dst_port=self.rank_port,
+            kvserve=self.kvserve.registration() if self.kvserve is not None else None,
             keys=self._local_keys,
             desc=self.transport.export_buffers(keys),
             layout=PeerLayout(
@@ -4530,12 +4665,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def build_receiver_registration_message(self) -> List[bytes]:
+        if self.kvserve_enabled:
+            raise ValueError("KVServe requires versioned Mooncake registration (tv2)")
         return mooncake_legacy.encode_register(self._registration())
 
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        codec = mooncake_v2 if self.kvserve_enabled else mooncake_v1
+        body, blobs = codec.encode_register(self._registration())
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(
@@ -4562,6 +4700,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         is_dummy: bool,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ) -> List[bytes]:
+        if self._kvserve_quiescing:
+            raise RuntimeError("KVServe manager is quiescing")
+        if self.kvserve is not None:
+            self.kvserve.expect_room(bootstrap_room, kv_indices, is_dummy)
         return mooncake_legacy.encode_transfer(
             room=bootstrap_room,
             host=self.local_ip,
@@ -4579,6 +4721,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+
+    def __init__(self, mgr, *args, **kwargs):
+        self._kvserve_source_gate = None
+        if getattr(mgr, "kvserve_enabled", False):
+            from sglang.srt.disaggregation.mooncake.kvserve_pipeline import (
+                SourceRoomGate,
+            )
+
+            self._kvserve_source_gate = SourceRoomGate()
+        super().__init__(mgr, *args, **kwargs)
+
+    def is_source_release_safe(self):
+        if not getattr(self.kv_mgr, "kvserve_enabled", False):
+            return True
+        if not self._kvserve_source_gate.close_and_is_idle():
+            return False
+        adapter = getattr(self.kv_mgr, "kvserve", None)
+        safe = getattr(adapter, "source_encode_release_safe", None)
+        return safe is None or safe(self.bootstrap_room)
+
+    def _poll_with_status(self, check_status):
+        # A failed session can still have a codec reading its source KV. Keep
+        # ownership on the scheduler until the native transfer worker drains;
+        # this is only a CPU query, never a CUDA wait on the scheduler thread.
+        status = super()._poll_with_status(check_status)
+        if (
+            status in (KVPoll.Success, KVPoll.Failed)
+            and not self.is_source_release_safe()
+        ):
+            return KVPoll.Transferring
+        return status
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
@@ -4599,7 +4772,38 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def _send_bootstrap_message(self, *, bootstrap_info, message, operation):
+        adapter = getattr(self.kv_mgr, "kvserve", None)
+        if adapter is not None:
+            try:
+                adapter.claim_prefill_peer(bootstrap_info)
+            except ValueError as error:
+                self.kv_mgr.record_failure(self.bootstrap_room, str(error))
+                self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+                self.conclude_state = KVPoll.Failed
+                return False
+        return super()._send_bootstrap_message(
+            bootstrap_info=bootstrap_info, message=message, operation=operation
+        )
+
+    def is_local_restore_release_safe(self):
+        adapter = getattr(self.kv_mgr, "kvserve", None)
+        return adapter is None or adapter.local_restore_release_safe(
+            self.bootstrap_room
+        )
+
+    def quarantine_unsettled_restore_transport(self):
+        adapter = getattr(self.kv_mgr, "kvserve", None)
+        if adapter is not None:
+            adapter.quarantine_remote_restore(self.bootstrap_room)
+
+    def clear(self) -> None:
+        adapter = getattr(self.kv_mgr, "kvserve", None)
+        if adapter is not None:
+            adapter.cancel_room(self.bootstrap_room)
+        super().clear()
+        if adapter is not None:
+            adapter.drop_room(self.bootstrap_room)
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):

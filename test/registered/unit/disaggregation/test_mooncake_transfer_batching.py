@@ -78,6 +78,8 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             disaggregation_mode=DisaggregationMode.PREFILL,
             request_status={room: KVPoll.WaitingForInput for room in rooms},
             transfer_infos={room: sessions for room in rooms},
+            kvserve_enabled=False,
+            _kvserve_quiescing=False,
             transfer_queues=queues,
             send_record=MagicMock(),
             _send_records={},
@@ -960,6 +962,8 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_indices=[10],
         )
         manager = SimpleNamespace(
+            kvserve_enabled=False,
+            _kvserve_quiescing=False,
             enable_trace=False,
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
