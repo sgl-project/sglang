@@ -57,11 +57,11 @@ def capture(fn, weights, q, x, samples, refs, stream):
     return (graph, y), max(errors)
 
 
-def measure(q, n, k, ops, stream, seed):
+def measure(q, n, k, ops, stream, seed, dtype):
     raw = packed_weight(q, n, k, seed)
     ref = torch.from_numpy(gguf.dequantize(raw, q))
     gen = torch.Generator().manual_seed(seed)
-    inputs = [torch.randn(24, k, generator=gen, dtype=torch.bfloat16) for _ in range(2)]
+    inputs = [torch.randn(24, k, generator=gen, dtype=dtype) for _ in range(2)]
     inputs[0][0, :32] = 0
     refs = [a.float() @ ref.T for a in inputs]
     inputs = [a.cuda() for a in inputs]
@@ -126,6 +126,9 @@ def main():
     parser.add_argument("--base", required=True, type=Path)
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--seed", type=int, default=31533)
+    parser.add_argument(
+        "--dtype", choices=["float16", "bfloat16", "float32"], default="bfloat16"
+    )
     args = parser.parse_args()
     ops = {
         "base": load_base(args.base),
@@ -139,6 +142,7 @@ def main():
                 kernel=version("sglang-kernel"),
                 gguf=version("gguf"),
                 seed=args.seed,
+                dtype=args.dtype,
                 dispatch=args.dispatch,
             )
         ),
@@ -149,7 +153,9 @@ def main():
     with torch.cuda.stream(stream):
         for q in FORMATS:
             for n, k in ((1024, 4096), (4096, 4096), (6144, 2048), (2048, 2560)):
-                for result in measure(q, n, k, ops, stream, args.seed):
+                for result in measure(
+                    q, n, k, ops, stream, args.seed, getattr(torch, args.dtype)
+                ):
                     print(json.dumps(result, allow_nan=False), flush=True)
     stream.synchronize()
 

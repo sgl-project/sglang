@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Adapted from ggml-org/llama.cpp b79696f1f556cb30b0c184838115007d929baca8
 // ggml/src/ggml-cuda/{mmq-few.cu,quantize.cu,mmq-load-tiles.cuh,vecdotq.cuh,mma.cuh}.
-// BF16 input/output, dense 2-D tensors, no allocation padding or PDL required.
+// FP16, BF16 or FP32 input/output, dense 2-D tensors, no allocation padding or PDL required.
 /*
 MIT License
 
@@ -597,11 +597,11 @@ SGL_DEVICE void mmq_few_vec_dot(const char* const (&x)[2], const mmq_few_y_frag 
   }
 }
 
-template <ggml_type type, int ncg, int nmt>
+template <typename T, ggml_type type, int ncg, int nmt>
 __launch_bounds__(128, 1) static __global__ void mul_mat_q_few(
     const char* __restrict__ x,
     const int4* __restrict__ y,
-    bf16_t* __restrict__ dst,
+    T* __restrict__ dst,
     int nunits,
     int nrows_x,
     int ncols_dst,
@@ -659,6 +659,16 @@ __launch_bounds__(128, 1) static __global__ void mul_mat_q_few(
       off_row[r] = (uintptr_t)(x + int64_t(row) * stride_row_x) % 16;
     }
   }
+
+#if __CUDA_ARCH__ == 1210
+  // DGX Spark benefits from fetching contiguous cache lines ahead of the short stage copies.
+  const int tid = threadIdx.y * warp_size + threadIdx.x;
+  const auto begin = reinterpret_cast<uintptr_t>(x + int64_t(row0) * stride_row_x);
+  const auto end = begin + min(nrows, nrows_x - row0) * stride_row_x;
+  for (uintptr_t p = (begin & ~uintptr_t(127)) + 128 * tid; p < end; p += 128 * nwarps * warp_size) {
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(p));
+  }
+#endif
 
   const int iu_step = nunits_stage * nwarps;
 
@@ -756,20 +766,23 @@ __launch_bounds__(128, 1) static __global__ void mul_mat_q_few(
         const int i = row0 + MMQ_FEW_NROWS * m + int(threadIdx.x) / 4 + 8 * (l / 2);
         const int j = c * MMQ_FEW_NCOLS + 2 * (threadIdx.x % 4) + l % 2;
         if (i < nrows_x && j < ncols_dst) {
-          dst[int64_t(j) * nrows_x + i] = __float2bfloat16_rn(sum[m][c][l]);
+          dst[int64_t(j) * nrows_x + i] = static_cast<T>(sum[m][c][l]);
         }
       }
     }
   }
 }
 
-template <mmq_q8_1_ds_layout ds_layout>
-static __global__ void quantize_mmq_few_q8_1(const bf16_t* __restrict__ x, int4* __restrict__ vy, int ne00, int ne1) {
+template <typename T, mmq_q8_1_ds_layout ds_layout>
+static __global__ void quantize_mmq_few_q8_1(const T* __restrict__ x, int4* __restrict__ vy, int ne00, int ne1) {
   const int i0 = (blockDim.x * blockIdx.y + threadIdx.x) * 4;
+  // K is a multiple of 256, so only whole warps exit.
+  if (i0 >= ne00) return;
   float4 xi = make_float4(0, 0, 0, 0);
   if (int(blockIdx.x) < ne1) {
     const auto* v = x + int64_t(blockIdx.x) * ne00 + i0;
-    xi = make_float4(__bfloat162float(v[0]), __bfloat162float(v[1]), __bfloat162float(v[2]), __bfloat162float(v[3]));
+    xi = make_float4(
+        static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]), static_cast<float>(v[3]));
   }
   // the 32 values of a sub-block are held by 8 threads
   float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
@@ -810,8 +823,8 @@ static __global__ void quantize_mmq_few_q8_1(const bf16_t* __restrict__ x, int4*
 
 }  // namespace gguf::few
 
-/// Project BF16 rows against a packed GGUF matrix using groups of eight MMA columns.
-template <int format, int groups, int tiles>
+/// Project activation rows against a packed GGUF matrix using groups of eight MMA columns.
+template <typename T, int format, int groups, int tiles>
 void gguf_mmq_few(
     tvm::ffi::TensorView x, tvm::ffi::TensorView weight, tvm::ffi::TensorView out, tvm::ffi::TensorView scratch) {
   using namespace host;
@@ -824,16 +837,18 @@ void gguf_mmq_few(
   static_assert(tiles == 1 || (tiles == 2 && groups == 2));
   static_assert(bytes > 0 && shared <= 68 * 1024);
   auto device = SymbolicDevice{};
-  TensorMatcher({-1, -1}).with_dtype<bf16_t>().with_device<kDLGPU>(device).verify(x);
+  TensorMatcher({-1, -1}).with_dtype<T>().with_device<kDLGPU>(device).verify(x);
   const int64_t m = x.size(0), k = x.size(1);
-  CHECK_HOST(m >= 2 && (m + 7) / 8 == groups && k >= 2048 && k <= 65535 * 512 && k % 512 == 0);
+  CHECK_HOST(
+      m >= 2 && (m + 7) / 8 == groups && k >= 2048 && k <= 65535 * 512 &&
+      k % (QK_K * mmq_few_nunits_stage(type, groups, tiles)) == 0);
   const int64_t units = k / QK_K;
   auto n = SymbolicSize{"rows"};
   TensorMatcher({n, units * bytes}).with_dtype<uint8_t>().with_device(device).verify(weight);
   CHECK_HOST(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0);
   const auto width = n.unwrap();
   CHECK_HOST(width > 0 && width <= INT32_MAX - rows && weight.numel() % 16 == 0);
-  TensorMatcher({m, width}).with_dtype<bf16_t>().with_device(device).verify(out);
+  TensorMatcher({m, width}).with_dtype<T>().with_device(device).verify(out);
   TensorMatcher({units * groups * MMQ_FEW_Q8_1_INT4 * 4})
       .with_dtype<int32_t>()
       .with_device(device)
@@ -844,21 +859,21 @@ void gguf_mmq_few(
   if constexpr (shared > 48 * 1024) {
     init_once(device.unwrap().device_id, [=] {
       CHECK_CUDA(cudaFuncSetAttribute(
-          mul_mat_q_few<type, groups, tiles>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+          mul_mat_q_few<T, type, groups, tiles>, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
     });
   }
   auto* q = static_cast<int4*>(scratch.data_ptr());
-  LaunchKernel(dim3(groups * 8, k / 512), 128, stream)(
-      quantize_mmq_few_q8_1<mmq_few_ds_layout(type)>,
-      static_cast<const bf16_t*>(x.data_ptr()),
+  LaunchKernel(dim3(groups * 8, (k + 511) / 512), 128, stream)(
+      quantize_mmq_few_q8_1<T, mmq_few_ds_layout(type)>,
+      static_cast<const T*>(x.data_ptr()),
       q,
       static_cast<int>(k),
       static_cast<int>(m));
   LaunchKernel((width + rows - 1) / rows, dim3(32, MMQ_FEW_NWARPS), stream, shared)(
-      mul_mat_q_few<type, groups, tiles>,
+      mul_mat_q_few<T, type, groups, tiles>,
       static_cast<const char*>(weight.data_ptr()),
       static_cast<const int4*>(q),
-      static_cast<bf16_t*>(out.data_ptr()),
+      static_cast<T*>(out.data_ptr()),
       static_cast<int>(units),
       static_cast<int>(width),
       static_cast<int>(m),
