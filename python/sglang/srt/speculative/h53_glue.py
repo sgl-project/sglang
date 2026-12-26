@@ -62,7 +62,26 @@ _NSLOT = _BASE + _MAX_NB * _PER
 assert len(_G) <= _BASE and len(_D) <= _PER
 
 _logged = set()
-_state = {"split": {}, "disabled": None, "calibrated": False}
+_state = {"split": {}, "disabled": None, "calibrated": False, "v2w": None}
+_V2_PROBE_ROWS = 1024
+
+
+def _v2_written(rows: int) -> Optional[bool]:
+    """Whether plan_topk_v2 writes a plan for `rows` lengths (the host gate depends on the row count only).
+    None: not probed yet and capturing (probing syncs)."""
+    if _state["v2w"] is None:
+        if _capturing():
+            return None
+        from sglang.kernels.ops.attention.dsv4.topk import topk_v2_plan_is_written
+
+        dev = torch.device("cuda", torch.cuda.current_device())
+        _state["v2w"] = [False] + [
+            topk_v2_plan_is_written(torch.ones(r, dtype=torch.int32, device=dev)) for r in range(1, _V2_PROBE_ROWS + 1)]
+        w = [r for r in range(1, _V2_PROBE_ROWS + 1) if _state["v2w"][r]]
+        _log_once("v2w", "top-k v2 plan written for rows %s", f"{w[0]}..{w[-1]}" if w else "none")
+    if rows > _V2_PROBE_ROWS:
+        return True
+    return _state["v2w"][rows]
 _stats = {MODE_DECODE: [0, 0], MODE_VERIFY: [0, 0], MODE_EXTEND: [0, 0]}  # host calls, declines
 _check = {}  # mode -> (checked device counter, mismatch device counter)
 _last_report = {}
@@ -205,6 +224,7 @@ class _Plan:
         self.key = key
         self.shadow = None
         self.shadow_slots = None
+        self.refresh = []
 
 
 _plans: Dict[tuple, _Plan] = {}
@@ -214,8 +234,6 @@ def _metadata_dsts(backend, md, mode: int, bs: int, n: int) -> Tuple[Optional[st
     """The destination buffers of one backend's metadata, with the element counts H53 writes."""
     if getattr(md, "flashmla_metadata", None) is not None:
         return "flashmla metadata", {}
-    if md.topk_v2_plan is not None or md.pooled_topk_v2_plan is not None:
-        return "top-k v2 plan", {}
     if getattr(md, "indexer_page_table", None) is not None:
         return "indexer page table", {}
     rows = bs if mode == MODE_DECODE else bs * n
@@ -292,8 +310,6 @@ def _metadata_dsts(backend, md, mode: int, bs: int, n: int) -> Tuple[Optional[st
     if plan is not None:
         if getattr(plan, "pool_context_lens_per_req", None) is not None:
             return "kpool pool_context_lens_per_req", {}
-        if plan.pool_topk_v2_plan is not None:
-            return "kpool pool top-k v2 plan", {}
         if plan.req.dtype != torch.int64 or plan.write_loc.dtype != torch.int64 or plan.write_loc.stride(1) != 1:
             return "kpool plan dtypes", {}
         if plan.write_loc.shape[0] != bs:
@@ -368,6 +384,34 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
         dsts.append(d)
     if any(set(d) != set(dsts[0]) for d in dsts):
         return "siblings expose different buffers", None
+    # Top-k v2 plans: plan_topk_v2 writes them only for some row counts (host gate on the count); otherwise the
+    # stock refresh launches nothing or copies an unwritten buffer that no consumer reads at that count. When it
+    # does write, rerun the stock refresh after the H53 launch (it reads the seqlens H53 wrote; same values).
+    refresh = []
+    for be, md in zip(backends, mds):
+        cands = [("dsa", md.topk_v2_plan, md.dsa_seqlens_expanded, None),
+                 ("pool", md.pooled_topk_v2_plan, md.pooled_cache_seqlens_int32, None)]
+        kp = md.kpool_write_plan
+        if kp is not None:
+            cands.append(("kplan", getattr(kp, "pool_topk_v2_plan", None), kp.pool_seqlens_per_q, None))
+        for kind, t, lens, _ in cands:
+            if t is None:
+                continue
+            if lens is None:
+                return f"top-k v2 plan ({kind}) without lengths", None
+            w = _v2_written(int(lens.shape[0]))
+            if w is None:
+                return "top-k v2 plan gate not probed yet (first call under capture)", None
+            if not w:
+                continue
+            if mode == MODE_DECODE:
+                return f"top-k v2 plan ({kind}) written at decode rows {int(lens.shape[0])}", None
+            if kind == "dsa":
+                refresh.append(lambda be=be, md=md: be._refresh_topk_v2_plan(md))
+            else:
+                from sglang.srt.layers.attention.dsa.kpool_fp8_index import refresh_kpool_topk_v2_plan
+
+                refresh.append(lambda t=t, lens=lens, f=refresh_kpool_topk_v2_plan: f(plan=t, pool_lens=lens))
     if mode == MODE_DECODE:
         pt = mds[0].page_table_1
         max_len = pt.shape[1] if pt is not None else b0.max_kv_len
@@ -424,7 +468,9 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
             s[base + _DI["k_wloc_s0"]] = d["k_wloc"][0].stride(0)
     slots = torch.tensor(s, dtype=torch.int64, device="cpu")
     page_spec = (rows, max_len, b0.real_page_span, b0.dsa_index_kpool, n, add, bs)
-    return None, _Plan(mode, slots, dsts, page_spec, None)
+    pl = _Plan(mode, slots, dsts, page_spec, None)
+    pl.refresh = refresh
+    return None, pl
 
 
 def _get_plan(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add):
@@ -632,6 +678,8 @@ def stage_meta_apply(backend, bs, req_pool_indices, seq_lens, forward_mode, spec
         return False  # caller runs the stock path, then calls stage_meta_apply_check
     backend.set_dsa_prefill_impl(forward_batch=None)
     _launch(pl.slots, seq_lens)
+    for f in pl.refresh:
+        f()
     backend.forward_metadata = md
     _log_once(f"on:{mode}", "%s on (one launch)", _MODE_NAME[mode])
     return True
