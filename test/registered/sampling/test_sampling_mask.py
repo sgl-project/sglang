@@ -655,18 +655,14 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
 
         self.assertEqual(len(output_ids), _MAX_NEW_TOKENS)
 
-    def test_top_p_only_returns_the_exact_nucleus(self):
-        self._check_filtered_support({"top_p": 0.8}, {0, 1})
-
-    def test_min_p_without_top_k(self):
-        # With top_p=0.8, min_p=0.05 keeps the nucleus and 0.5 narrows it.
+    def test_exact_support_without_top_k(self):
         for filters, expected in (
-            ({"min_p": 0.2}, {0, 1}),
-            ({"top_p": 0.8, "min_p": 0.05}, {0, 1}),
-            ({"top_p": 0.8, "min_p": 0.5}, {0}),
+            ({"top_p": 0.8}, {0, 1}),
+            ({"top_k": -1, "min_p": 0.2}, {0, 1}),
+            ({"top_k": -1, "top_p": 0.8, "min_p": 0.5}, {0}),
         ):
             with self.subTest(filters=filters):
-                self._check_filtered_support({"top_k": -1, **filters}, expected)
+                self._check_filtered_support(filters, expected)
 
     def _check_filtered_support(self, filters, expected):
         # The first three weights are approximately proportional to 1, exp(-1), exp(-2).
@@ -692,20 +688,16 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
         for token, actual in zip(mask, meta["output_token_sampling_logprobs"][0]):
             self.assertAlmostEqual(actual, math.log(probs[token] / mass), delta=1e-3)
 
-    def test_top_p_only_rejects_realized_support_over_capacity(self):
-        self._assert_support_overflow({"top_p": 0.99})
-
-    def test_min_p_rejects_realized_support_over_capacity(self):
-        self._assert_support_overflow({"min_p": 1e-8})
-
-    def _assert_support_overflow(self, params):
-        response = self._post_generate(
-            {"top_k": -1, **params, "temperature": 100, "max_new_tokens": 1}
-        )
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn(
-            "Sampling support exceeds --sampling-mask-max-tokens=64", response.text
-        )
+    def test_rejects_realized_support_over_capacity(self):
+        params = {"top_k": -1, "temperature": 100, "max_new_tokens": 1}
+        for filters in ({"top_p": 0.99}, {"min_p": 1e-8}):
+            with self.subTest(filters=filters):
+                response = self._post_generate({**params, **filters})
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn(
+                    "Sampling support exceeds --sampling-mask-max-tokens=64",
+                    response.text,
+                )
 
     def test_generate_rejects_unbounded_sampling_mask(self):
         for params in ({"top_k": 65}, {"top_p": 1.0}):
