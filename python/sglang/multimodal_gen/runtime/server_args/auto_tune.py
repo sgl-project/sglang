@@ -755,7 +755,8 @@ class ServerArgsAutoTuner:
                 "copies are disabled (pass --pin-cpu-memory true to override)."
             )
         if (
-            current_platform.device_shares_host_memory()
+            current_platform.is_cuda()
+            and current_platform.device_shares_host_memory()
             and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
         ):
             # Every byte the caching allocator keeps reserved is a byte the
@@ -769,7 +770,7 @@ class ServerArgsAutoTuner:
                 "expandable_segments:True so the allocator's reserve does not "
                 "crowd out the page cache."
             )
-        if current_platform.device_shares_host_memory():
+        if sys.platform == "linux" and current_platform.device_shares_host_memory():
             applied = apply_shared_pool_cpu_allocator_defaults(os.environ)
             if applied:
                 logger.info(
@@ -777,7 +778,6 @@ class ServerArgsAutoTuner:
                     "allocator returns freed weight copies to the pool.",
                     " ".join(f"{name}={os.environ[name]}" for name in applied),
                 )
-        if current_platform.device_shares_host_memory():
             try:
                 import psutil
 
