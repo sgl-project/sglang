@@ -28,6 +28,7 @@ from sglang.srt.layers.dp_attention import (
     dp_gather_is_variable,
     is_dp_attention_enabled,
     is_enable_moe_cp_allgather,
+    try_dp_decode_push,
 )
 from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
@@ -345,6 +346,9 @@ class ExitPolicy:
                 # this rank's tokens.
                 wrap = partial(
                     UnreducedOutput,
+                    # Identify an all-reduce then scatter to the fused reader.
+                    # A true reduce-scatter below carries no such group.
+                    group=group,
                     reduce_to_dp_local=partial(
                         all_reduce_to_dp_local, group, forward_batch
                     ),
@@ -394,7 +398,26 @@ class ExitPolicy:
         chosen: the sum the output owes, the move back to where the next layer
         reads it, then the write-back into the residual for a layer that does
         it itself."""
-        if owes_sum and steps.output.sum_impl is not None:
+        local = None
+        if (
+            owes_sum
+            and getattr(forward_batch, "dp_decode_slot_start", None) is not None
+            and steps.returns_over_dp
+            and dp_step is None
+            and steps.output.sum_impl is None
+            and steps.output.transform is None
+            and (
+                steps.output.group is SumGroup.TP
+                or (
+                    steps.output.group is SumGroup.MOE_OUTPUT
+                    and post_experts_sum_is_one_all_reduce()
+                )
+            )
+        ):
+            local = try_dp_decode_push(forward_batch, hidden_states)
+        if local is not None:
+            hidden_states = local
+        elif owes_sum and steps.output.sum_impl is not None:
             if steps.output_move_completes_sum or dp_step is not None:
                 raise NotImplementedError(
                     "custom output sums require their declared token rows"
@@ -409,9 +432,9 @@ class ExitPolicy:
             )
         if steps.output.transform is not None:
             hidden_states = steps.output.transform.apply(hidden_states)
-        if steps.returns_over_dp:
+        if steps.returns_over_dp and local is None:
             hidden_states = return_to_dp_local(hidden_states, forward_batch, dp_step)
-        else:
+        elif not steps.returns_over_dp:
             hidden_states, residual = output_move(
                 hidden_states=hidden_states,
                 residual=residual,

@@ -1268,6 +1268,10 @@ class Envs:
     # DeepSeek-V4.1 DP attention + TP MoE decode on MI355X). Off by default; the
     # DeepSeek-V4.1 MI355X DP-attention recipe sets it.
     SGLANG_AITER_CAPTURE_COPY_IN = EnvBool(False)
+    # gfx1250 TP8/DP4 and TP16/DP8: push only the owning DP slot during decode.
+    SGLANG_DP_DECODE_CARV2_PUSH = EnvBool(False)
+    # Optional plain BF16 RMSNorm epilogue: off, dispatch, combine or both.
+    SGLANG_DP_DECODE_CARV2_NORM = EnvStr("off")
     # MAX_LEN DP gather of the MoE input on HIP: write the local rows straight into the
     # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
     # in place of masked_fill on the rows plus the all-gather's own copy-in.

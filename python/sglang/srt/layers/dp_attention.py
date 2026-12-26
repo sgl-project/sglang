@@ -680,6 +680,31 @@ def get_dp_local_info(forward_batch: ForwardBatch) -> Tuple[torch.Tensor, torch.
     return forward_batch.dp_local_start_pos, forward_batch.dp_local_num_tokens
 
 
+def dp_decode_slot_start(batch: ForwardBatch) -> Optional[int]:
+    """Return the fixed offset only for uniform ROCm decode graph slots.
+
+    The decode registry fills each live slot with padded_num_tokens on
+    every replay. Eager SUM_LEN and elastic slots lack this invariant.
+    """
+    counts = batch.global_num_tokens_cpu
+    if (
+        not _is_hip
+        or batch.dp_padding_mode != DpPaddingMode.SUM_LEN
+        or not counts
+        or len(counts) != dp_gather_width()
+        or batch.batch_size <= 0
+        or any(n != batch.batch_size for n in counts)
+        or batch.global_dp_buffer_len != sum(counts)
+        or _USE_DP_GATHERV
+        or get_exec().moe.elastic_ep_backend is not None
+        or world_dp_gather_enabled()
+        or get_parallel().attn_cp_size != 1
+        or not _decode_sum_len_fits_custom_all_reduce(counts)
+    ):
+        return None
+    return dp_slot_in(counts) * batch.batch_size
+
+
 def get_dp_local_slice_cpu(
     forward_batch: ForwardBatch,
     can_run_graph: bool,
@@ -743,6 +768,126 @@ def _cp_shard_rows(
     cp_rank = get_parallel().attn_cp_rank
     dp_start = sum(forward_batch.global_num_tokens_cpu[: dp_gather_slot()])
     return dp_start + sum(cp_shard_counts[:cp_rank]), cp_shard_counts[cp_rank]
+
+
+def _dp_decode_push_comm(
+    batch: ForwardBatch,
+    tokens: torch.Tensor,
+    dispatch: bool,
+) -> Optional[CustomAllReduceV2]:
+    """The communicator to push one DP slot per peer on, or None to decline.
+
+    The size limit is the kernel's own 32 rows (448 KB per peer), not the
+    one-shot cutoff of the dense all-reduce, which sends every slot.
+
+    All ranks must agree on the operation and the fixed pair-to-slot mapping.
+    Never branch on live request counts, data values or pointer alignment.
+    """
+    start = getattr(batch, "dp_decode_slot_start", None)
+    if start is None or not envs.SGLANG_DP_DECODE_CARV2_PUSH.get():
+        return None
+    parallel = get_parallel()
+    ca = parallel.tp_group.ca_comm
+    rows = batch.batch_size
+    dp = get_flags().dp
+    if (
+        parallel.tp_size not in (8, 16)
+        or parallel.attn_dp_size != parallel.tp_size // 2
+        or parallel.attn_tp_size != 2
+        or start != (parallel.tp_rank // 2) * rows
+        or parallel.attn_tp_rank != parallel.tp_rank % 2
+        or not 0 < rows <= 32
+        or batch.global_dp_buffer_len != parallel.attn_dp_size * rows
+        or dp.buffer_dtype != torch.bfloat16
+        or dp.buffer_hidden_size != 7168
+        or tokens.dtype != dp.buffer_dtype
+        or tokens.shape != (rows if dispatch else parallel.attn_dp_size * rows, 7168)
+        or not tokens.is_contiguous()
+        or not isinstance(ca, CustomAllReduceV2)
+        or ca.rank != parallel.tp_rank
+        or not ca.fits_push_slot(rows * dp.buffer_hidden_size * tokens.element_size())
+    ):
+        return None
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return ca if is_gfx1250_supported() else None
+
+
+def try_dp_decode_push(
+    batch: ForwardBatch,
+    tokens: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Dispatch attention partials or combine global expert partials."""
+    ca = _dp_decode_push_comm(batch, tokens, dispatch=residual is not None)
+    if ca is None:
+        return None
+    if residual is not None and (
+        residual.shape != tokens.shape
+        or residual.dtype != tokens.dtype
+        or not residual.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.communication.all_reduce import dp_decode_push
+
+    return dp_decode_push(ca.obj, tokens, residual)
+
+
+def try_dp_decode_push_norm(
+    batch: ForwardBatch,
+    tokens: torch.Tensor,
+    residual: torch.Tensor,
+    norm: torch.nn.Module,
+    *,
+    dispatch: bool,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Fuse only an ordinary BF16 RMSNorm. Declining leaves the original
+    reduction, redistribution and read intact."""
+    if getattr(batch, "dp_decode_slot_start", None) is None:
+        return None
+    mode = "dispatch" if dispatch else "combine"
+    if envs.SGLANG_DP_DECODE_CARV2_NORM.get() not in (mode, "both"):
+        return None
+    ca = _dp_decode_push_comm(batch, tokens, dispatch)
+    if ca is None or ca._rmsnorm_partials is None:
+        return None
+    # One partial per 32-vector segment of every row the norm writes.
+    out_rows = batch.global_dp_buffer_len if dispatch else batch.batch_size
+    if out_rows * (7168 // 8 // 32) > ca._rmsnorm_partials.numel():
+        return None
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.layernorm import RMSNorm
+
+    if (
+        type(norm) is not RMSNorm
+        or norm._forward_method != norm.forward_aiter
+        or is_batch_invariant_mode_enabled()
+        or not norm.has_weight
+        or norm.variance_size_override is not None
+        or norm.cast_x_before_out_mul
+        or norm.fp32_residual
+        or norm.override_orig_dtype is not None
+        or norm._quant_linear is not None
+        or getattr(norm, "x_pad_to_multiple", 0)
+        or norm.weight.shape != (7168,)
+        or norm.weight.dtype != tokens.dtype
+        or not norm.weight.is_contiguous()
+        or residual.shape != (batch.batch_size, 7168)
+        or residual.dtype != tokens.dtype
+        or not residual.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.communication.all_reduce import dp_decode_push_norm
+
+    return dp_decode_push_norm(
+        ca.obj,
+        tokens,
+        residual,
+        norm.weight,
+        norm.variance_epsilon,
+        ca._rmsnorm_partials,
+        dispatch=dispatch,
+    )
 
 
 def _dp_gather_via_all_reduce(

@@ -46,6 +46,7 @@ from sglang.srt.layers.dp_attention import (
     get_moe_cp_rank,
     is_allocation_symmetric,
     moe_cp_all_gather_into_tensor,
+    try_dp_decode_push,
 )
 from sglang.srt.layers.layer_boundary.adapters.attention import (
     attn_tp_gather,
@@ -380,6 +381,13 @@ def return_to_dp_local(
 def all_reduce_to_dp_local(
     group: GroupCoordinator, forward_batch: ForwardBatch, hidden_states: torch.Tensor
 ) -> torch.Tensor:
+    if (
+        getattr(forward_batch, "dp_decode_slot_start", None) is not None
+        and group is get_parallel().tp_group
+    ):
+        local = try_dp_decode_push(forward_batch, hidden_states)
+        if local is not None:
+            return local
     return to_dp_local(_dp_scatter_step, forward_batch, group.all_reduce(hidden_states))
 
 
