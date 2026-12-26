@@ -1,6 +1,8 @@
 import json
 import unittest
+from unittest.mock import patch
 
+from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.minimax_m3 import MINIMAX_NS_TOKEN, MinimaxM3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -704,6 +706,82 @@ class TestMinimaxM3WithoutTools(CustomTestCase):
         text = '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>'
         parser = FunctionCallParser(tools=[], tool_call_parser="hermes")
         self.assertEqual(parser.parse_non_stream(text), (text, []))
+
+
+class TestMinimaxM3UndefinedTools(CustomTestCase):
+    """Streaming drops calls to undefined tools, as detect_and_parse does."""
+
+    _UNKNOWN = (
+        "<tool_call>",
+        '<invoke name="delete_all_files">',
+        "<path>x",
+        "</path>",
+        "</invoke>",
+        "</tool_call>",
+    )
+    _KNOWN = (
+        "<tool_call>",
+        '<invoke name="get_weather">',
+        "<city>Tokyo",
+        "</city>",
+        "</invoke>",
+        "</tool_call>",
+    )
+
+    def setUp(self):
+        self.tools = _make_tools()
+
+    def _stream(self, chunks, tools=None):
+        detector = MinimaxM3Detector()
+        all_calls = []
+        for chunk in chunks:
+            all_calls.extend(
+                detector.parse_streaming_increment(
+                    chunk, self.tools if tools is None else tools
+                ).calls
+            )
+        return all_calls
+
+    def test_undefined_tool_is_dropped_like_non_streaming(self):
+        """A call to a tool the request does not define must not reach a
+        streaming client while non-streaming drops it; the defined call after
+        it keeps tool_index 0."""
+        segments = self._UNKNOWN + self._KNOWN
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual([c["name"] for c in calls], ["get_weather"])
+
+        wire = _wire(*segments)
+        chunkings = (
+            _segments(*segments),
+            [wire],
+            [wire[i : i + 5] for i in range(0, len(wire), 5)],
+        )
+        for chunks in chunkings:
+            with self.subTest(chunks=len(chunks)):
+                collected = _collect_streamed_tool_calls(self._stream(chunks))
+                self.assertEqual([c["name"] for c in collected], ["get_weather"])
+                self.assertEqual(
+                    json.loads(collected[0]["parameters"]), {"city": "Tokyo"}
+                )
+
+    def test_dropped_call_leaves_no_stale_tool_index(self):
+        all_calls = self._stream(_segments(*self._UNKNOWN + self._KNOWN))
+        self.assertEqual(sorted({c.tool_index for c in all_calls}), [0])
+
+    def test_forward_unknown_tools_still_streams_the_call(self):
+        """SGLANG_FORWARD_UNKNOWN_TOOLS keeps forwarding undefined tools."""
+        with patch.object(envs.SGLANG_FORWARD_UNKNOWN_TOOLS, "get", return_value=True):
+            collected = _collect_streamed_tool_calls(
+                self._stream(_segments(*self._UNKNOWN))
+            )
+        self.assertEqual([c["name"] for c in collected], ["delete_all_files"])
+
+    def test_no_declared_tools_keeps_undeclared_call(self):
+        """With no tools declared the call is kept as sent, as non-streaming does."""
+        collected = _collect_streamed_tool_calls(
+            self._stream(_segments(*self._UNKNOWN), tools=[])
+        )
+        self.assertEqual([c["name"] for c in collected], ["delete_all_files"])
 
 
 if __name__ == "__main__":
