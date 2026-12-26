@@ -451,6 +451,17 @@ def test_mtp_masks_padding_after_softcap(softcap):
     assert torch.isfinite(logits[:, :6]).all()
 
 
+def test_mtp_post_load_weights_sets_fuse_alpha():
+    # The dummy and remote loaders call post_load_weights, never load_weights.
+    from sglang.srt.models.inkling2_mtp import Inkling2ForConditionalGenerationMTP
+
+    draft = SimpleNamespace(fuse_weight=torch.tensor([[0.0, 1.0]]), _fuse_alpha=None)
+    Inkling2ForConditionalGenerationMTP.post_load_weights(draft)
+    torch.testing.assert_close(
+        draft._fuse_alpha, torch.softmax(torch.tensor([[0.0, 1.0]]), dim=-1)
+    )
+
+
 @pytest.mark.parametrize(
     "token_id,expected", [(5, 5), (6, None), (7, None), (1000, None)]
 )
