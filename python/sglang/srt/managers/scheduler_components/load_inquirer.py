@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING, Callable
 
 from sglang.srt.disaggregation.mode import (
@@ -39,6 +40,9 @@ logger = logging.getLogger(__name__)
 
 # What an inquirer wired to no receiver reports: nothing.
 _NOTHING_RECEIVED = IntakeCounter()
+
+# A recompute can wait for the previous use of its room before bootstrapping.
+_PREFILL_BOOTSTRAP_QUEUES = (ListKind.PD_BOOTSTRAP, ListKind.PD_ROOM_WAITERS)
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -119,7 +123,8 @@ class SchedulerLoadInquirer:
                 uncached = int(req.seqlen * cache_miss_rate)
             num_tokens += uncached
         if mode == DisaggregationMode.PREFILL:
-            for req in self.get_request_lists()[ListKind.PD_BOOTSTRAP]:
+            lists = self.get_request_lists()
+            for req in chain.from_iterable(lists[k] for k in _PREFILL_BOOTSTRAP_QUEUES):
                 span = (
                     self.get_waiting_storage_span(req.cache_request_handle)
                     if self.get_waiting_storage_span is not None
@@ -147,14 +152,11 @@ class SchedulerLoadInquirer:
 
         lists = self.get_request_lists()
         waiting_queues = [self.get_waiting_queue()]
-        pending_token_queues = [self.get_waiting_queue()]
         awaiting_kv_tokens = 0
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.PREFILL:
-            prefill_bootstrap_queue = lists[ListKind.PD_BOOTSTRAP]
-            waiting_queues.append(prefill_bootstrap_queue)
-            pending_token_queues.append(prefill_bootstrap_queue)
-        elif mode == DisaggregationMode.DECODE:
+            waiting_queues.extend(lists[k] for k in _PREFILL_BOOTSTRAP_QUEUES)
+        if mode == DisaggregationMode.DECODE:
             decode_prealloc_queue = lists[ListKind.PD_PREALLOC]
             decode_transfer_queue = lists[ListKind.PD_RECEIVING]
             decode_retracted_queue = lists[ListKind.PD_RETRACTED]
@@ -171,6 +173,8 @@ class SchedulerLoadInquirer:
                 for queue in (decode_prealloc_queue, decode_transfer_queue)
                 for req in queue
             )
+        else:
+            pending_token_queues = waiting_queues
 
         num_waiting_reqs = sum(len(queue) for queue in waiting_queues)
         num_used_tokens, kv_token_usage = (
@@ -230,9 +234,7 @@ class SchedulerLoadInquirer:
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.PREFILL:
             mode_str = "prefill"
-            prefill_bootstrap = len(lists[ListKind.PD_BOOTSTRAP]) + len(
-                lists[ListKind.PD_ROOM_WAITERS]
-            )
+            prefill_bootstrap = sum(len(lists[k]) for k in _PREFILL_BOOTSTRAP_QUEUES)
             prefill_inflight = len(lists[ListKind.PD_SENDING])
             prefill_bootstrap_reserved = (
                 self.get_disagg_prefill_bootstrap_queue().num_reserved_reqs

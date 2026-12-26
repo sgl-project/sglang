@@ -190,6 +190,38 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         self.assertEqual(loads.disaggregation.prefill_bootstrap_queue_reqs, 3)
         self.assertEqual(loads.disaggregation.prefill_bootstrap_reserved_reqs, 2)
 
+    def test_prefill_load_is_stable_when_a_bootstrap_room_is_released(self):
+        """Waiting for room reuse must not hide a prompt from load-based routing."""
+        rooms = IndexedReqList(ListKind.PD_ROOM_WAITERS, req_of=lambda item: item[0])
+        bootstrap = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        req = FakeReq(
+            seqlen=4096,
+            num_matched_prefix_tokens=1024,
+            cache_request_handle=CacheRequestHandle("room", 0),
+        )
+        move([(req, 8)], rooms)
+        for stage in ("waiting", "released"):
+            if stage == "released":
+                move([req], bootstrap)
+            with self.subTest(stage=stage):
+                loads = self.get_full_loads(
+                    disaggregation_mode=DisaggregationMode.PREFILL,
+                    get_waiting_queue=lambda: [],
+                    get_chunked_req=lambda: None,
+                    get_request_lists=lambda: {
+                        ListKind.PD_BOOTSTRAP: bootstrap,
+                        ListKind.PD_ROOM_WAITERS: rooms,
+                        ListKind.PD_SENDING: [],
+                    },
+                    get_disagg_prefill_bootstrap_queue=lambda: SimpleNamespace(
+                        num_reserved_reqs=0
+                    ),
+                )
+                self.assertEqual(loads.disaggregation.prefill_bootstrap_queue_reqs, 1)
+                self.assertEqual(loads.num_waiting_reqs, 1)
+                self.assertEqual(loads.num_total_tokens, 4096)
+                self.assertEqual(loads.num_waiting_uncached_tokens, 3072)
+
     def decode_loads(self, host_pool_blocked=False, input_arrived=True):
         ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
         return self.get_full_loads(
@@ -331,7 +363,10 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             ),
             get_waiting_queue=lambda: [],
             get_chunked_req=lambda: None,
-            get_request_lists=lambda: {ListKind.PD_BOOTSTRAP: bootstrap_reqs},
+            get_request_lists=lambda: {
+                ListKind.PD_BOOTSTRAP: bootstrap_reqs,
+                ListKind.PD_ROOM_WAITERS: [],
+            },
             get_waiting_storage_span=lambda handle: spans.get(handle),
         )
         # (200 - 150) + (200 - 120) + int(200 * 0.25) = 50 + 80 + 50 = 180.
