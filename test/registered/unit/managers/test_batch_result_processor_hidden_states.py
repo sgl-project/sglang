@@ -328,6 +328,27 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                 self.assertEqual(middle.hidden_states, [])
                 self.assertEqual(last.hidden_states, [[22.0]])
 
+    def test_resumed_request_keeps_one_hidden_state_per_output_token(self):
+        """A retracted request re-prefills its prompt and kept output. Its
+        prompt block is already stored, so it gains one vector per new token,
+        as if it had never been retracted."""
+        fresh = _PrefillReq(rid="fresh", return_hidden_states=True)
+        resumed = _PrefillReq(rid="resumed", return_hidden_states=True)
+        resumed.output_ids = [5, 6]
+        resumed.hidden_states = [[[30.0]], [31.0]]
+        batch, result = _prefill_batch_and_result(
+            [fresh, resumed],
+            CaptureHiddenMode.FULL,
+            torch.tensor([[10.0], [11.0], [30.0], [31.0], [32.0]]),
+            chunked_req=None,
+            next_tokens=[0, 7],
+        )
+
+        _process_prefill(_make_processor(self), batch, result)
+
+        self.assertEqual(fresh.hidden_states, [[[10.0], [11.0]]])
+        self.assertEqual(resumed.hidden_states, [[[30.0]], [31.0], [32.0]])
+
 
 class TestRowsStillInBatch(CustomTestCase):
     def test_only_rows_still_in_batch_commit(self):
