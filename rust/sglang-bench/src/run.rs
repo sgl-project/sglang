@@ -12,7 +12,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use sglang_api_types::api::v1 as api;
 use tokio::sync::Semaphore;
 
-use crate::args::{Args, Protocol};
+use crate::args::{Args, Backend, Protocol};
 use crate::dataset::DatasetRow;
 use crate::request::{GrpcClient, RequestOutput, RequestTemplate};
 use crate::{dataset, hf, metrics, request};
@@ -150,9 +150,10 @@ async fn run(args: Args, worker_threads: usize) -> Result<serde_json::Value> {
                 &http,
                 &base_url,
                 &template.headers,
+                args.backend,
                 args.flush_cache_timeout,
             )
-            .await;
+            .await?;
         }
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -340,19 +341,39 @@ fn should_flush_cache(args: &Args) -> bool {
             .unwrap_or(false)
 }
 
-async fn flush_cache(http: &reqwest::Client, base_url: &str, headers: &HeaderMap, timeout_s: f64) {
-    let url = format!("{base_url}/flush_cache");
-    let result = http
+/// Python `flush_server_cache`'s target: vLLM resets its prefix cache at a
+/// different path, and only the SGLang route takes the server-side idle wait.
+fn flush_cache_url(base_url: &str, backend: Backend, timeout_s: f64) -> String {
+    match backend {
+        Backend::Vllm | Backend::VllmChat => format!("{base_url}/reset_prefix_cache"),
+        Backend::Sglang | Backend::SglangNative | Backend::SglangOai | Backend::SglangOaiChat => {
+            format!("{base_url}/flush_cache?timeout={timeout_s}")
+        }
+        Backend::Lmdeploy | Backend::LmdeployChat => format!("{base_url}/flush_cache"),
+    }
+}
+
+async fn flush_cache(
+    http: &reqwest::Client,
+    base_url: &str,
+    headers: &HeaderMap,
+    backend: Backend,
+    timeout_s: f64,
+) -> Result<()> {
+    let url = flush_cache_url(base_url, backend, timeout_s);
+    let response = http
         .post(&url)
         .headers(headers.clone())
-        .timeout(Duration::from_secs_f64(timeout_s))
         .send()
-        .await;
-    match result {
-        Ok(response) if response.status().is_success() => println!("Cache flushed."),
-        Ok(response) => eprintln!("flush_cache returned {}", response.status()),
-        Err(error) => eprintln!("flush_cache failed: {error}"),
+        .await
+        .with_context(|| format!("flush_cache request to {url} failed"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let detail = response.text().await.unwrap_or_default();
+        anyhow::bail!("flush_cache returned {status}: {}", detail.trim());
     }
+    println!("Cache flushed.");
+    Ok(())
 }
 
 async fn profile(http: &reqwest::Client, base_url: &str, headers: &HeaderMap, action: &str) {
@@ -725,5 +746,85 @@ mod tests {
         // SGLANG_IS_IN_CI is not set in this test process.
         assert!(!should_flush_cache(&plain));
         assert!(!should_flush_cache(&vllm));
+    }
+
+    /// Python `flush_server_cache` posts to the backend's own path and passes
+    /// the idle-wait timeout to SGLang only.
+    #[test]
+    fn cache_flush_targets_match_python_per_backend() {
+        let url = |backend, timeout_s| flush_cache_url("http://h:1", backend, timeout_s);
+        assert_eq!(
+            url(Backend::Sglang, 60.0),
+            "http://h:1/flush_cache?timeout=60"
+        );
+        assert_eq!(
+            url(Backend::SglangOaiChat, 2.5),
+            "http://h:1/flush_cache?timeout=2.5"
+        );
+        assert_eq!(url(Backend::Vllm, 60.0), "http://h:1/reset_prefix_cache");
+        assert_eq!(url(Backend::Lmdeploy, 60.0), "http://h:1/flush_cache");
+    }
+
+    /// One connection, one request: returns the request head and replies with
+    /// `status`.
+    async fn stub_flush_server(status: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "request head ended early");
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let response =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        (base_url, handle)
+    }
+
+    /// The server must receive the wait budget: without the query parameter
+    /// `/flush_cache` uses its default 0 and fails instead of waiting.
+    #[tokio::test]
+    async fn flush_cache_sends_the_timeout_to_the_server() {
+        let http = reqwest::Client::new();
+        let (base_url, server) = stub_flush_server("200 OK").await;
+        flush_cache(&http, &base_url, &HeaderMap::new(), Backend::Sglang, 60.0)
+            .await
+            .unwrap();
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("POST /flush_cache?timeout=60 HTTP/1.1"),
+            "{head}"
+        );
+
+        let (base_url, server) = stub_flush_server("200 OK").await;
+        flush_cache(&http, &base_url, &HeaderMap::new(), Backend::Vllm, 60.0)
+            .await
+            .unwrap();
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("POST /reset_prefix_cache HTTP/1.1"),
+            "{head}"
+        );
+    }
+
+    /// A flush the server refuses aborts the run instead of measuring a run
+    /// whose warmup prefixes were never cleared.
+    #[tokio::test]
+    async fn flush_cache_failure_is_an_error() {
+        let http = reqwest::Client::new();
+        let (base_url, server) = stub_flush_server("400 Bad Request").await;
+        let error = flush_cache(&http, &base_url, &HeaderMap::new(), Backend::Sglang, 60.0)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("400 Bad Request"), "{error}");
+        let _ = server.await;
     }
 }
