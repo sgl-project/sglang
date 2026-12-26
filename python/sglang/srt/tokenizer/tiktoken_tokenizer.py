@@ -45,6 +45,7 @@ class TiktokenTokenizer:
             "mergeable_ranks": mergeable_ranks,
             "special_tokens": special_tokens,
         }
+        default_allowed_special = None
         if "default_allowed_special" in xtok_dict:
             default_allowed_special = set(
                 [
@@ -56,7 +57,6 @@ class TiktokenTokenizer:
             kwargs["explicit_n_vocab"] = xtok_dict["vocab_size"]
 
         # Copy from train/xlm/tokenizers/tiktoken_wrapper.py::Encoding::__init__
-        default_allowed_special = None
         tokenizer = tiktoken.Encoding(**kwargs)
         tokenizer._default_allowed_special = default_allowed_special or set()
 
