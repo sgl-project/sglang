@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
@@ -15,6 +16,10 @@ from sglang.srt.batch_overlap.operations import (
 from sglang.srt.batch_overlap.operations_strategy import OperationsStrategy
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateAccumulator,
+    TboChildCapture,
+)
 from sglang.srt.layers.layer_boundary import (
     Layout,
     tbo_split_moves,
@@ -592,6 +597,9 @@ class TboForwardBatchPreparer:
                 child_b=child_b,
                 tbo_split_seq_index=batch.tbo_split_seq_index,
             )
+        elif child_b.extend_start_loc is not None:
+            # Offsets into child_b's own token buffers, which start at the split.
+            child_b.extend_start_loc = child_b.extend_start_loc - tbo_split_token_index
 
         assert batch.tbo_children is None
         batch.tbo_children = [child_a, child_b]
@@ -963,8 +971,14 @@ def model_forward_stages(
     forward_batch: ForwardBatch,
     hidden_states: torch.Tensor,
     zero_allocator: Optional[BumpAllocator] = None,
+    captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+    capture_layer_ids: Sequence[int] = (),
 ):
-    """Run stage operations with an independent residual stream per microbatch."""
+    """Run stage operations with an independent residual stream per microbatch.
+
+    Layers whose layer_id is in capture_layer_ids append their attention input to
+    captured_last_layer_outputs, in layer order, as the ordinary forward does.
+    """
     strategy = OperationsStrategy.init_new_tbo(
         layers, forward_batch.global_forward_mode
     )
@@ -974,8 +988,18 @@ def model_forward_stages(
         forward_batch=forward_batch,
         zero_allocator=zero_allocator,
     )
+    capture_layers = (
+        [layer for layer in layers if layer.layer_id in capture_layer_ids]
+        if captured_last_layer_outputs is not None and capture_layer_ids
+        else []
+    )
     if not enable_tbo:
-        return execute_operations(inputs, strategy.operations)["hidden_states"]
+        operations = strategy.operations
+        if capture_layers:
+            operations = _bind_aux_capture(
+                operations, capture_layers, captured_last_layer_outputs
+            )
+        return execute_operations(inputs, operations)["hidden_states"]
 
     stream = residual_batch.stream_of(forward_batch)
     pending = stream.pending
@@ -1003,10 +1027,21 @@ def model_forward_stages(
         if _is_hip
         else deep_gemm_wrapper.configure_deep_gemm_num_sms(strategy.deep_gemm_num_sms)
     )
+    operations_arr = [strategy.operations] * 2
+    if capture_layers:
+        operations_arr = _bind_tbo_aux_capture(
+            strategy.operations,
+            capture_layers,
+            captured_last_layer_outputs,
+            token_ranges=[
+                part["forward_batch"].tbo_parent_token_range for part in parts
+            ],
+            num_rows=original_len,
+        )
     with context:
         outputs = execute_overlapped_operations(
             inputs_arr=parts,
-            operations_arr=[strategy.operations] * 2,
+            operations_arr=operations_arr,
             delta_stages=[0, strategy.tbo_delta_stages],
         )
     for output in outputs:
@@ -1017,6 +1052,39 @@ def model_forward_stages(
     for output in outputs:
         output["forward_batch"].residual_stream = None
     return hidden_states
+
+
+def _bind_tbo_aux_capture(
+    operations, capture_layers, parent, *, token_ranges, num_rows
+):
+    slots = []
+    return [
+        _bind_aux_capture(
+            operations,
+            capture_layers,
+            TboChildCapture(
+                parent,
+                slots,
+                num_rows=num_rows,
+                token_range=token_range,
+                end_token=token_ranges[-1][1],
+            ),
+        )
+        for token_range in token_ranges
+    ]
+
+
+def _bind_aux_capture(operations, capture_layers, capture):
+    prepares = {
+        layer.op_comm_prepare_attn: functools.update_wrapper(
+            functools.partial(
+                layer.op_comm_prepare_attn, captured_last_layer_outputs=capture
+            ),
+            layer.op_comm_prepare_attn,
+        )
+        for layer in capture_layers
+    }
+    return [prepares.get(op, op) for op in operations]
 
 
 def _model_forward_tbo_split_inputs(
