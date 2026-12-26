@@ -48,6 +48,10 @@ class AgenticTraceDataset(BaseDataset):
     offset: int
     max_turns: Optional[int]
 
+    def __post_init__(self) -> None:
+        if self.max_turns is not None and self.max_turns < 0:
+            raise ValueError("--agentic-max-turns must be non-negative.")
+
     @classmethod
     def from_args(cls, args: Namespace) -> "AgenticTraceDataset":
         return cls(
