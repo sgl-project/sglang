@@ -2,11 +2,17 @@ import os
 from dataclasses import fields
 from typing import TYPE_CHECKING, Optional, Tuple
 
+import sgl_kernel_npu.operators.quant as npu_quant_ops
 import torch
 from sgl_kernel_npu.operators.matmul import batch_matmul_transpose
 from sgl_kernel_npu.operators.mem_cache import kv_rmsnorm_rope_cache
 from sgl_kernel_npu.operators.norm import fused_split_qk_norm
 from sgl_kernel_npu.operators.rope import interleave_rope
+
+try:
+    from sgl_kernel_npu.operators.rope import fused_rope_qk_mqa
+except ImportError:
+    fused_rope_qk_mqa = None
 
 import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
@@ -30,8 +36,17 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     dcp_extend_gathers_kv,
     dcp_issue_gather_chunks,
 )
+from sglang.srt.hardware_backend.npu.qb_wkc_stream import (
+    TokenShardedDsaQuery,
+    get_qb_wkc_prefetcher,
+    qb_wkc_stream_enabled,
+)
+from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+    _npu_w8a8_mxfp8_quant_matmul,
+)
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_gather_tokens,
     dsa_token_shard_redistribute_heads,
     dsa_token_shard_restore_tokens,
     dsa_token_shard_slice,
@@ -434,6 +449,31 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
+def _apply_local_qk_rope(rotary_emb, cos_sin, q_pe, k_pe):
+    """Rotate q_pe/k_pe with one fused QK RoPE call on explicit cos_sin rows.
+
+    ``cos_sin`` is the preselected per-row table (this rank's local slice, or
+    the full batch padded to ``num_tokens_pad``), so a token-sharded query is
+    rotated with its own rows instead of the persistent ``sin_cos_cache``,
+    which always spans the whole batch. ``positions`` arrive unpadded on this
+    stack while the activations are padded, so callers pad the table first.
+    """
+    if fused_rope_qk_mqa is not None and q_pe.shape[0] < 65535:
+        return fused_rope_qk_mqa(
+            q_pe, k_pe, cos_sin, rotary_emb.rotary_dim, rotary_emb.is_neox_style
+        )
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    q_rot = rotary_emb._apply_rotary_emb_wrapped(
+        q_pe[..., : rotary_emb.rotary_dim], cos, sin, rotary_emb.is_neox_style
+    )
+    k_rot = rotary_emb._apply_rotary_emb_wrapped(
+        k_pe[..., : rotary_emb.rotary_dim], cos, sin, rotary_emb.is_neox_style
+    )
+    q_pe = torch.cat([q_rot, q_pe[..., rotary_emb.rotary_dim :]], dim=-1)
+    k_pe = torch.cat([k_rot, k_pe[..., rotary_emb.rotary_dim :]], dim=-1)
+    return q_pe, k_pe
+
+
 def forward_dsa_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -445,7 +485,7 @@ def forward_dsa_prepare_npu(
 ):
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
-    get_dsa_token_shard_plan(forward_batch)
+    shard_plan = get_dsa_token_shard_plan(forward_batch)
     # Prime the first packed prefix before QKV and indexer work is issued.
     if _dsa_dcp_extend_gathers_kv(forward_batch):
         metadata = forward_batch.attn_dcp_metadata
@@ -471,6 +511,51 @@ def forward_dsa_prepare_npu(
             m, hidden_states, positions, forward_batch, zero_allocator
         )
     else:
+        stream_qb_wkc = qb_wkc_stream_enabled(m, shard_plan, forward_batch)
+        # When the previous MegaMoE layer left activations token-sharded, the
+        # boundary skipped its ATTN_TP hidden-states gather; q_lora is already
+        # local, and only the narrow KV latent is all-gathered below.
+        pre_sharded_by_tokens = (
+            stream_qb_wkc
+            and shard_plan is not None
+            and hidden_states.shape[0] == shard_plan.rows
+            and (
+                (m.skip_topk and not m.is_nextn)
+                or getattr(m.indexer, "supports_token_sharded_input", False)
+            )
+        )
+        w_qb = s_qb = w_kc = None
+        if stream_qb_wkc:
+            prefetcher = get_qb_wkc_prefetcher()
+            prefetcher.prime(m, forward_batch)
+            w_qb, s_qb, w_kc = prefetcher.take(m)
+
+        def _project_q_b(q_in: torch.Tensor) -> torch.Tensor:
+            if stream_qb_wkc:
+                if s_qb is not None:
+                    # MXFP8: quantize the local query rows and run the full-head
+                    # quantized matmul on the gathered native-layout weight.
+                    qx, input_scale = npu_quant_ops.dynamic_mx_quant(
+                        q_in.reshape(-1, q_in.shape[-1]),
+                        dst_type=torch.float8_e4m3fn,
+                    )
+                    out = _npu_w8a8_mxfp8_quant_matmul(
+                        qx, w_qb, s_qb, input_scale, torch.bfloat16
+                    )
+                    return out.view(-1, m.num_heads, m.qk_head_dim)
+                return torch.nn.functional.linear(q_in, w_qb).view(
+                    -1, m.num_heads, m.qk_head_dim
+                )
+            # Preserve the DCP q-replicate path when not streaming.
+            return _project_q(m, q_in, replicate)
+
+        def _q_b_input(q_lora: torch.Tensor) -> torch.Tensor:
+            if stream_qb_wkc:
+                if pre_sharded_by_tokens:
+                    return q_lora
+                return dsa_token_shard_slice(q_lora, shard_plan)
+            return q_lora
+
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
         # NoPE layers (skip_rope=True, rotary_emb=None; Kimi K2/K3, GLM-5.3
         # Flash) take the unfused split path, like the MLA prepare does.
@@ -489,10 +574,10 @@ def forward_dsa_prepare_npu(
             if m.alt_stream is not None:
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
-                    q = _project_q(m, q_lora, replicate)
+                    q = _project_q_b(_q_b_input(q_lora))
                     q_event = m.alt_stream.record_event()
             else:
-                q = _project_q(m, q_lora, replicate)
+                q = _project_q_b(_q_b_input(q_lora))
 
             k_nope, k_pe = latent_cache.unsqueeze(1).split(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
@@ -532,31 +617,110 @@ def forward_dsa_prepare_npu(
                     [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
                 )
                 k_nope = m.kv_a_layernorm(k_nope)
-            q = _project_q(m, q_lora, replicate)
+            q = _project_q_b(_q_b_input(q_lora))
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
-
-        w_kc = m.w_kc_qrep if replicate else m.w_kc
-        q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
+        if stream_qb_wkc:
+            q_nope_out = TokenShardedDsaQuery(
+                batch_matmul_transpose(q_nope.contiguous(), w_kc, impl="torch_npu")
+            )
+            prefetcher.release(m)
+        else:
+            w_kc = m.w_kc_qrep if replicate else m.w_kc
+            q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
 
         # NoPE layers (skip_rope=True, rotary_emb=None) skip rope entirely,
         # mirroring the None guard in forward_mla_prepare_npu.
+        rope_sharded = (
+            pre_sharded_by_tokens or stream_qb_wkc
+        ) and m.rotary_emb is not None
+        if rope_sharded:
+            # positions arrive unpadded on this stack while the activations are
+            # padded to num_tokens_pad. Build this batch's rope table at the full
+            # padded width (pad rows are masked downstream) and this rank's local
+            # slice, so a token-sharded query is rotated with its own rows rather
+            # than the persistent whole-batch sin_cos_cache.
+            if positions.shape[0] < shard_plan.num_tokens_pad:
+                positions_full = torch.cat(
+                    [
+                        positions,
+                        positions.new_zeros(
+                            shard_plan.num_tokens_pad - positions.shape[0]
+                        ),
+                    ]
+                )
+            else:
+                positions_full = positions
+            cos_sin_full = m.rotary_emb.cos_sin_cache.index_select(0, positions_full)
+            cos_sin_local = cos_sin_full[
+                shard_plan.local_start : shard_plan.local_end_with_pad
+            ]
         if (
             is_mla_preprocess_enabled()
             and m.rotary_emb is not None
             and not m.rotary_emb.is_neox_style
         ):
             # Match the half-layout RoPE outputs used by MLA preprocessing.
-            q_pe, k_pe = _apply_interleaved_rope_with_half_output(
-                m.rotary_emb, positions, q_pe, k_pe
-            )
+            if pre_sharded_by_tokens:
+                q_pe, k_pe = _apply_interleaved_rope_with_half_output(
+                    m.rotary_emb,
+                    dsa_token_shard_slice(positions, shard_plan),
+                    q_pe,
+                    k_pe,
+                )
+            elif stream_qb_wkc:
+                # q_pe is this rank's rows; k_pe is full width. Rotate each
+                # with its own rows.
+                q_pe = _apply_interleaved_rope_with_half_output(
+                    m.rotary_emb,
+                    dsa_token_shard_slice(positions, shard_plan),
+                    q_pe,
+                    q_pe,
+                )[0]
+                _, k_pe = _apply_interleaved_rope_with_half_output(
+                    m.rotary_emb, positions_full, k_pe, k_pe
+                )
+            else:
+                q_pe, k_pe = _apply_interleaved_rope_with_half_output(
+                    m.rotary_emb, positions, q_pe, k_pe
+                )
         else:
             if m.rotary_emb is not None:
                 if m.layer_id == get_token_to_kv_pool().start_layer:
+                    # This table is shared process-wide (get_rope cache) and
+                    # read via hasattr by base.forward_npu, which then ignores
+                    # the positions argument. Write it at the padded width so
+                    # token-sharded / padded consumers see matching rows.
                     m.rotary_emb.sin_cos_cache = (
-                        m.rotary_emb.cos_sin_cache.index_select(0, positions)
+                        m.rotary_emb.cos_sin_cache.index_select(
+                            0, positions_full if rope_sharded else positions
+                        )
                     )
-                q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
+                if pre_sharded_by_tokens:
+                    # q_pe and k_pe are both this rank's rows.
+                    q_pe, k_pe = _apply_local_qk_rope(
+                        m.rotary_emb, cos_sin_local, q_pe, k_pe
+                    )
+                elif stream_qb_wkc:
+                    # q_pe is this rank's rows; k_pe is full width.
+                    q_pe = _apply_local_qk_rope(
+                        m.rotary_emb, cos_sin_local, q_pe, q_pe
+                    )[0]
+                    _, k_pe = _apply_local_qk_rope(
+                        m.rotary_emb, cos_sin_full, k_pe, k_pe
+                    )
+                else:
+                    q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
+
+        if pre_sharded_by_tokens:
+            # k was computed on this rank's rows; gather it to full width now
+            # that rope is applied (only the narrow KV latent crosses the wire).
+            kv = dsa_token_shard_gather_tokens(
+                torch.cat((k_nope, k_pe), dim=-1).squeeze(1), shard_plan
+            )
+            k_nope, k_pe = kv.split((m.kv_lora_rank, m.qk_rope_head_dim), dim=-1)
+            k_nope = k_nope.unsqueeze(1)
+            k_pe = k_pe.unsqueeze(1)
 
         if dsa_use_prefill_cp(forward_batch):
             # support allgather+rerrange
@@ -913,6 +1077,15 @@ def forward_dsa_core_npu(
     # Under DCP, set only for an extend that gathers the KV: the plan refuses
     # the query gather, so a forward never takes both paths.
     dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
+    pre_sharded = isinstance(q_nope_out, TokenShardedDsaQuery)
+    if pre_sharded and dsa_token_shard_plan is None:
+        raise RuntimeError("NPU DSA sharded query lost its token plan")
+    if k_nope.shape[0] != forward_batch.out_cache_loc.shape[0]:
+        # The streaming path feeds activations padded to num_tokens_pad while
+        # out_cache_loc covers real tokens only; the KV save scatters per loc
+        # (the backend re-reads the pool for compute), so drop the pad tail.
+        k_nope = k_nope[: forward_batch.out_cache_loc.shape[0]]
+        k_pe = k_pe[: forward_batch.out_cache_loc.shape[0]]
     if dsa_token_shard_plan is None:
         attn_output = forward_mla_attention_npu(
             m,
@@ -932,11 +1105,17 @@ def forward_dsa_core_npu(
                 f"it: attn_mqa_for_dsa_token_shard={m.attn_mqa_for_dsa_token_shard is not None}, "
                 f"topk_indices={topk_indices is not None}"
             )
-        dsa_token_shard_rows = q_nope_out.shape[0]
-        q_nope_out = dsa_token_shard_redistribute_heads(
-            q_nope_out, dsa_token_shard_plan
-        )
-        q_pe = dsa_token_shard_redistribute_heads(q_pe, dsa_token_shard_plan)
+        if pre_sharded:
+            # q_nope_out is already [rows, all_heads, kv_lora_rank]; restore_tokens
+            # and the top-k width check need the pre-shard full batch width.
+            dsa_token_shard_rows = dsa_token_shard_plan.num_tokens_pad
+            q_nope_out = q_nope_out.query
+        else:
+            dsa_token_shard_rows = q_nope_out.shape[0]
+            q_nope_out = dsa_token_shard_redistribute_heads(
+                q_nope_out, dsa_token_shard_plan
+            )
+            q_pe = dsa_token_shard_redistribute_heads(q_pe, dsa_token_shard_plan)
         # A separate name is load-bearing: topk_indices is returned for the
         # next layer, and rebinding it would hand that a slice of a slice.
         topk_is_local = getattr(forward_batch, "npu_indexer_topk_is_local", None)

@@ -231,6 +231,28 @@ def dsa_token_shard_slice(x: torch.Tensor, plan: DsaTokenShardPlan) -> torch.Ten
     return torch.cat([sliced, sliced.new_zeros((missing, *x.shape[1:]))], dim=0)
 
 
+def dsa_token_shard_gather_tokens(
+    x: torch.Tensor, plan: DsaTokenShardPlan
+) -> torch.Tensor:
+    """All-gather ``[rows, ...]`` token slices into ``[num_tokens_pad, ...]``.
+
+    Used when attention input arrives already token-sharded (e.g. MegaMoE
+    local rows): only the narrow KV/index-K operands are exchanged instead of
+    the full-width hidden states.
+    """
+    assert x.shape[0] == plan.rows, (
+        f"token-shard gather got {x.shape[0]} rows, expected {plan.rows}"
+    )
+    send = x.contiguous()
+    full = torch.empty(
+        (plan.num_tokens_pad, *send.shape[1:]),
+        dtype=send.dtype,
+        device=send.device,
+    )
+    get_parallel().attn_tp_group.all_gather_into_tensor(full, send)
+    return full
+
+
 def dsa_token_shard_redistribute_heads(
     x: torch.Tensor, plan: DsaTokenShardPlan
 ) -> torch.Tensor:

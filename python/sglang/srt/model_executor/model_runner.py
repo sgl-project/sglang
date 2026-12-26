@@ -1509,6 +1509,14 @@ class ModelRunner:
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.qb_wkc_stream import (
+                prepare_qb_wkc_stream_shards,
+                qb_wkc_stream_requested,
+            )
+
+            if qb_wkc_stream_requested():
+                prepare_qb_wkc_stream_shards(self.model)
         if get_parallel().dcp_enabled:
             # The owned route reads the replicated buffers prepared above.
             init_dcp_prefill_crossover(
