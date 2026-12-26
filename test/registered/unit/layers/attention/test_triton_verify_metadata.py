@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.layers.attention.triton_backend import (
     ForwardMetadata,
     TritonAttnBackend,
@@ -12,7 +13,12 @@ from sglang.srt.layers.attention.triton_backend import (
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+from sglang.srt.speculative.spec_info import (
+    SpecInput,
+    SpecInputType,
+    SpeculativeAlgorithm,
+)
+from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -445,6 +451,257 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
     assert not abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
     ds_fwd.bidir_blocks = None
     assert abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
+
+
+def test_verify_reads_custom_mask_matrix():
+    from sglang.srt.layers.attention.triton_backend import _verify_reads_custom_mask
+
+    algo = SpeculativeAlgorithm
+    assert _verify_reads_custom_mask(None, 1)
+    assert _verify_reads_custom_mask(algo.NONE, 1)
+    assert _verify_reads_custom_mask(algo.NONE, 4)
+    for pure_causal_block in (algo.DFLASH, algo.DSPARK, algo.DFLY):
+        assert not _verify_reads_custom_mask(pure_causal_block, 1)
+        assert not _verify_reads_custom_mask(pure_causal_block, 4)
+    for chain_algo in (
+        algo.from_string("NEXTN"),
+        algo.EAGLE,
+        algo.EAGLE3,
+        algo.STANDALONE,
+    ):
+        assert not _verify_reads_custom_mask(chain_algo, 1)
+        assert _verify_reads_custom_mask(chain_algo, 0)
+        assert _verify_reads_custom_mask(chain_algo, 4)
+    assert not _verify_reads_custom_mask(algo.UNO, 0)
+    assert not _verify_reads_custom_mask(algo.UNO, 1)
+    assert _verify_reads_custom_mask(algo.UNO, 4)
+    assert _verify_reads_custom_mask(algo.FROZEN_KV_MTP, 1)
+    assert _verify_reads_custom_mask(algo.NGRAM, 1)
+    assert _verify_reads_custom_mask(algo.CLOVER, 1)
+
+    # Unknown plugins must stay on the custom-mask path even if uses_block_verify() is True.
+    class _PluginBlockVerifyAlgo(CustomSpecAlgo):
+        def uses_block_verify(self):
+            return True
+
+        def is_eagle(self):
+            return True
+
+    assert _verify_reads_custom_mask(CustomSpecAlgo("X", None), 1)
+    assert _verify_reads_custom_mask(_PluginBlockVerifyAlgo("Y", None), 1)
+    assert _verify_reads_custom_mask(_PluginBlockVerifyAlgo("Y", None), 4)
+
+    # Non-causal / encoder-decoder / dLLM models must stay on the custom-mask path.
+    assert _verify_reads_custom_mask(algo.EAGLE, 1, is_encoder_decoder=True)
+    assert _verify_reads_custom_mask(algo.EAGLE, 1, is_generation=False)
+    assert _verify_reads_custom_mask(algo.DFLASH, 1, is_dllm=True)
+    assert _verify_reads_custom_mask(algo.EAGLE3, 1, has_noncausal_attention=True)
+
+
+def test_none_spec_algorithm_preserves_custom_mask_on_target_verify():
+    from sglang.srt.layers.attention.triton_backend import _verify_reads_custom_mask
+
+    backend = _make_backend(2)
+    backend.verify_reads_custom_mask = _verify_reads_custom_mask(
+        SpeculativeAlgorithm.NONE, 1
+    )
+    assert backend.verify_reads_custom_mask is True
+    buf = torch.zeros(64, dtype=torch.uint8)
+    src_mask = torch.arange(1, 65, dtype=torch.uint8)
+    backend._verify_mask = SimpleNamespace(buffer=buf, mode=TreeMaskMode.FULL_MASK)
+    spec_info = SimpleNamespace(num_tokens_per_req=7, custom_mask=src_mask)
+
+    backend.init_forward_metadata(_make_forward_batch(2, spec_info))
+    assert backend.forward_metadata.custom_mask is src_mask
+    assert backend.forward_metadata.mask_indptr is not None
+
+    _, _, mask, indptr = backend._update_target_verify_buffers(
+        None, 2, torch.tensor([32, 64]), spec_info, torch.arange(2)
+    )
+    assert mask is buf
+    assert mask[:64].equal(src_mask)
+    assert torch.equal(indptr, torch.tensor([0, 273, 770], dtype=torch.int64))
+    meta = backend._build_cuda_graph_forward_metadata(
+        2, ForwardMode.TARGET_VERIFY, spec_info, {}
+    )
+    assert meta.custom_mask is buf and meta.mask_indptr is not None
+
+
+def test_causal_verify_skips_custom_mask_and_mask_indptr():
+    backend = _make_backend(2)
+    backend.verify_reads_custom_mask = False
+    backend._verify_mask = SimpleNamespace(
+        buffer=torch.ones(64, dtype=torch.uint8), mode=TreeMaskMode.QLEN_ONLY
+    )
+    spec_info = SimpleNamespace(
+        num_tokens_per_req=7, custom_mask=torch.ones(64, dtype=torch.uint8)
+    )
+    backend.init_forward_metadata(_make_forward_batch(2, spec_info))
+    assert backend.forward_metadata.custom_mask is None
+    assert backend.forward_metadata.mask_indptr is None
+
+    backend.mask_indptr.zero_()
+    _, _, mask, indptr = backend._update_target_verify_buffers(
+        None, 2, torch.tensor([32, 64]), spec_info, torch.arange(2)
+    )
+    assert mask is None and indptr is None
+    assert not backend.mask_indptr.any()
+    meta = backend._build_cuda_graph_forward_metadata(
+        2, ForwardMode.TARGET_VERIFY, spec_info, {}
+    )
+    assert meta.custom_mask is None and meta.mask_indptr is None
+
+
+def test_target_verify_nocopy_version_and_missing_dst_error():
+    backend = _make_backend(2)
+    backend.verify_reads_custom_mask = True
+    buf = torch.zeros(64, dtype=torch.uint8)
+    backend._verify_mask = SimpleNamespace(buffer=buf)
+    seq_lens = torch.tensor([32, 64])
+
+    # Same-address contiguous alias must skip the copy without bumping _version (1 -> 0).
+    alias = SimpleNamespace(num_tokens_per_req=7, custom_mask=buf)
+    version_before = buf._version
+    _, _, mask, indptr = backend._update_target_verify_buffers(
+        None, 2, seq_lens, alias, torch.arange(2)
+    )
+    assert mask is buf
+    assert buf._version == version_before
+    assert torch.equal(indptr, torch.tensor([0, 273, 770], dtype=torch.int64))
+
+    # Distinct source tensor must copy into _verify_mask.buffer (bumping _version).
+    distinct = torch.arange(64, dtype=torch.uint8)
+    spec = SimpleNamespace(num_tokens_per_req=7, custom_mask=distinct)
+    backend.mask_indptr.zero_()
+    _, _, mask, _ = backend._update_target_verify_buffers(
+        None, 2, seq_lens, spec, torch.arange(2)
+    )
+    assert buf._version == version_before + 1
+    assert mask[:64].equal(distinct)
+
+    # Explicit error when tree verify provides a source mask but _verify_mask is absent.
+    backend._verify_mask = None
+    with pytest.raises(RuntimeError, match="_verify_mask"):
+        backend._update_target_verify_buffers(None, 2, seq_lens, spec, torch.arange(2))
+    with pytest.raises(RuntimeError, match="_verify_mask"):
+        backend._build_cuda_graph_forward_metadata(
+            2, ForwardMode.TARGET_VERIFY, spec, {}
+        )
+
+
+def test_forward_extend_dcp_target_verify_full_attn_and_mla_window(monkeypatch):
+    import sglang.srt.layers.attention.triton_backend as tb
+
+    calls = []
+
+    def fake_extend_attn(
+        q,
+        k,
+        v,
+        out,
+        _k_buf,
+        _v_buf,
+        _qo_indptr,
+        _kv_indptr,
+        _kv_indices,
+        _custom_mask,
+        causal,
+        _mask_indptr,
+        _max_extend_len,
+        _k_descale,
+        _v_descale,
+        **kwargs,
+    ):
+        calls.append(
+            (
+                bool(causal),
+                bool(kwargs.get("skip_prefix", False)),
+                bool(kwargs.get("skip_extend", False)),
+                q.shape[1],
+            )
+        )
+        out.fill_(1.0)
+        kwargs["lse_extend"].fill_(0.0)
+
+    fake_group = SimpleNamespace(
+        rank_in_group=0,
+        world_size=2,
+        all_gather=lambda x, dim=1: torch.cat([x, x], dim=dim),
+    )
+    monkeypatch.setattr(
+        tb, "get_parallel", lambda: SimpleNamespace(dcp_group=fake_group)
+    )
+    monkeypatch.setattr(
+        tb,
+        "cp_lse_ag_out_rs_mha",
+        lambda out, lse, _group, return_lse=True: (out[:, :1], lse[:, :1]),
+    )
+
+    kv_pair = SimpleNamespace(
+        key=lambda: torch.zeros((4, 1, 4)), value=lambda: torch.zeros((4, 1, 4))
+    )
+    backend = SimpleNamespace(
+        forward_metadata=SimpleNamespace(
+            custom_mask=None,
+            qo_indptr=torch.tensor([0, 4], dtype=torch.int32),
+            kv_indptr=torch.tensor([0, 2], dtype=torch.int32),
+            kv_indices=torch.tensor([0, 1], dtype=torch.int64),
+            max_extend_len=4,
+        ),
+        mla_dcp_window_verify=None,
+        kv_layers=SimpleNamespace(read=lambda _lid: kv_pair),
+        extend_attention_fwd=fake_extend_attn,
+    )
+    layer = SimpleNamespace(
+        layer_id=0,
+        sliding_window_size=-1,
+        tp_q_head_num=1,
+        tp_k_head_num=1,
+        qk_head_dim=4,
+        v_head_dim=4,
+        k_scale=None,
+        v_scale=None,
+        scaling=0.5,
+        xai_temperature_len=None,
+    )
+    forward_batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+    q = torch.ones((4, 4), dtype=torch.float32)
+    k = torch.ones((4, 1, 4), dtype=torch.float32)
+    v = torch.ones((4, 1, 4), dtype=torch.float32)
+
+    # DCP=2 full-attention mask-free TARGET_VERIFY remains supported.
+    out = TritonAttnBackend._forward_extend_dcp(
+        backend, q, k, v, layer, forward_batch, True, 0.0, None
+    )
+    assert out.shape == (4, 4)
+    assert calls == [(True, True, False, 1), (False, False, True, 2)]
+
+    # DCP=2 with a non-None custom_mask still rejects unsupported tree masks.
+    backend.forward_metadata.custom_mask = torch.ones(8, dtype=torch.uint8)
+    with pytest.raises(NotImplementedError, match="custom masks"):
+        TritonAttnBackend._forward_extend_dcp(
+            backend, q, k, v, layer, forward_batch, True, 0.0, None
+        )
+    backend.forward_metadata.custom_mask = None
+
+    # DCP=2 MLA sliding-window TARGET_VERIFY dispatches to mla_dcp_window_verify.
+    layer.sliding_window_size = 512
+    with pytest.raises(NotImplementedError, match="sliding window"):
+        TritonAttnBackend._forward_extend_dcp(
+            backend, q, k, v, layer, forward_batch, True, 0.0, None
+        )
+    sentinel = object()
+    window_calls = []
+    backend.mla_dcp_window_verify = SimpleNamespace(
+        forward=lambda _q, _layer, _fb, causal: window_calls.append(causal) or sentinel
+    )
+    assert (
+        TritonAttnBackend._forward_extend_dcp(
+            backend, q, k, v, layer, forward_batch, True, 0.0, None
+        )
+        is sentinel
+    )
+    assert window_calls == [True]
 
 
 if __name__ == "__main__":
