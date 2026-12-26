@@ -170,7 +170,7 @@ class GraniteMoeHybridMambaDecoderLayer(nn.Module):
             hidden_states=hidden_states,
             output=output,
             forward_batch=forward_batch,
-            use_triton_causal_conv=True,
+            use_triton_causal_conv=GraniteMoeHybridForCausalLM.mamba2_prefill_triton_conv,
         )
 
         hidden_states = self.attn_boundary.finish(output, forward_batch)
@@ -453,6 +453,8 @@ class GraniteMoeHybridModel(nn.Module):
 class GraniteMoeHybridForCausalLM(
     nn.Module,
 ):
+    # Read by the Mamba2 layers' prefill and by the shared Mamba2 precompile.
+    mamba2_prefill_triton_conv = True
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
