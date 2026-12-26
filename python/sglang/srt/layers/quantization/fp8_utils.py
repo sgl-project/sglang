@@ -3512,9 +3512,24 @@ def apply_fp8_linear(
         torch.float8_e4m3fnuz,
     )
     if input_prequantized:
+        assert input_scale is not None and input_scale.numel() in (
+            1,
+            input_2d.shape[0],
+        )
         output_dtype = pre_quant_output_dtype or torch.bfloat16
     else:
         output_dtype = input.dtype
+
+    if input_2d.shape[0] == 0:
+        if input_2d.shape[1] != weight.shape[0]:
+            raise ValueError("FP8 linear input and weight have different K dimensions")
+        if bias is not None:
+            output_2d_shape = (0, weight.shape[1])
+            if torch.broadcast_shapes(output_2d_shape, bias.shape) != output_2d_shape:
+                raise ValueError("FP8 linear bias must broadcast to the output shape")
+        if not input_prequantized and input_scale is not None:
+            assert input_scale.numel() == 1
+        return input.new_empty(output_shape, dtype=output_dtype)
 
     channelwise_cutlass = (
         cutlass_fp8_supported and weight_scale.numel() == weight.shape[1]
@@ -3528,10 +3543,6 @@ def apply_fp8_linear(
     )
 
     if input_prequantized:
-        assert input_scale is not None and input_scale.numel() in (
-            1,
-            input_2d.shape[0],
-        )
         qinput = input_2d
         if (
             input_scale.numel() == 1
