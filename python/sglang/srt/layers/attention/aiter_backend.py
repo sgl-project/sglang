@@ -2414,10 +2414,15 @@ class AiterAttnBackend(AttentionBackend):
             k_buffer_flat[0].zero_()
         if (
             self.kv_cache_dtype == fp8_dtype
-            and self.mla_kernel_num_head_padded == 16
             and is_gfx95_supported()
-            and (kwargs.get("max_seqlen_q") or 1) > _MLA_ASM_PS_MAX_QLEN
             and q.dtype != fp8_dtype
+            and (
+                (kwargs.get("max_seqlen_q") or 1) > _MLA_ASM_PS_MAX_QLEN
+                if self.mla_kernel_num_head_padded == 16
+                # The metadata is built for an fp8 q, and aiter folds these head
+                # counts by the q dtype. Layers without rope get here with bf16.
+                else kwargs.get("work_meta_data") is not None
+            )
         ):
             q_flat = q.reshape(q.shape[0], -1).to(fp8_dtype)
             kwargs["q_scale"] = torch.ones((), dtype=torch.float32, device=q.device)

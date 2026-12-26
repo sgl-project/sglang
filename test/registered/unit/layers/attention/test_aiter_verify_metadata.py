@@ -1,5 +1,5 @@
 """AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard,
-the deterministic MLA decode startup check."""
+the deterministic MLA decode startup check, the q dtype given to mla_decode_fwd."""
 
 import unittest
 from types import SimpleNamespace
@@ -265,6 +265,55 @@ class TestDeterministicMlaDecodeCheck(CustomTestCase):
             with self.subTest(input_dtype=input_dtype, kv_dtype=kv_dtype):
                 with self.assertRaisesRegex(ValueError, "bf16 activations"):
                     self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
+
+
+class TestMlaDecodeQueryDtype(CustomTestCase):
+    """The persistent MLA metadata is built for an fp8 q on gfx950, so q has to be fp8
+    at the head counts aiter folds by dtype. Layers without rope hand over a bf16 q."""
+
+    def _query_dtype(
+        self, heads, *, gfx950=True, kv_dtype=aiter_backend.fp8_dtype, metadata=True
+    ):
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend.input_dtype = torch.bfloat16
+        backend.kv_cache_dtype = kv_dtype
+        backend.dcp_world_size = 1
+        backend.num_head = backend.num_head_padded = heads
+        backend.mla_kernel_num_head_padded = heads
+        backend.head_pad_mode = "none"
+        seen = []
+        with (
+            patch.object(aiter_backend, "is_gfx95_supported", lambda: gfx950),
+            patch.object(
+                aiter_backend,
+                "mla_decode_fwd",
+                lambda q, *_args, **_kwargs: seen.append(q.dtype),
+                create=True,
+            ),
+        ):
+            backend._mla_decode_fwd_with_head_pad(
+                torch.ones(2, heads, 576, dtype=torch.bfloat16),
+                torch.zeros(4, 1, 1, 576, dtype=kv_dtype),
+                SimpleNamespace(tp_q_head_num=heads, v_head_dim=512),
+                max_seqlen_q=1,
+                work_meta_data=torch.zeros(1) if metadata else None,
+            )
+        return seen[0]
+
+    def test_folded_head_counts_get_an_fp8_query(self):
+        for heads in (32, 64, 96, 128):
+            with self.subTest(heads=heads):
+                self.assertEqual(self._query_dtype(heads), aiter_backend.fp8_dtype)
+
+    def test_other_calls_keep_their_query(self):
+        for case in (
+            {"heads": 16},
+            {"heads": 128, "gfx950": False},
+            {"heads": 128, "kv_dtype": torch.bfloat16},
+            {"heads": 128, "metadata": False},
+        ):
+            with self.subTest(**case):
+                self.assertEqual(self._query_dtype(**case), torch.bfloat16)
 
 
 if __name__ == "__main__":
