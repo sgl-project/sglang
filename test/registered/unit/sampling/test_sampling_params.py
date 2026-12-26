@@ -58,6 +58,16 @@ class TestSamplingParamsInit(CustomTestCase):
         sp = SamplingParams(temperature=-1.0)
         self.assertEqual(sp.temperature, -1.0)
 
+    def test_non_integer_top_k_rejected(self):
+        for top_k in (1.5, 3.0, True, False, "3", float("nan"), float("inf")):
+            with self.subTest(top_k=top_k):
+                with self.assertRaisesRegex(ValueError, "top_k must be an integer"):
+                    SamplingParams(top_k=top_k)
+
+    def test_invalid_top_k_rejected_before_greedy_conversion(self):
+        with self.assertRaisesRegex(ValueError, "top_k must be an integer"):
+            SamplingParams(temperature=0.0, top_k=1.5)
+
     def test_top_k_minus_one_becomes_top_k_all(self):
         """Test that top_k=-1 is converted to TOP_K_ALL (whole vocabulary)."""
         sp = SamplingParams(top_k=-1)
