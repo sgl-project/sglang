@@ -1498,6 +1498,10 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+    # Fuse BF16 vision blocks on Ascend 910C and 950.
+    SGLANG_NPU_VIT_FUSION = EnvBool(False)
+    # Maximum local and TP-sharded vision graphs per rank. Zero disables capture.
+    SGLANG_NPU_VIT_GRAPH_CAPACITY = EnvInt(0)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

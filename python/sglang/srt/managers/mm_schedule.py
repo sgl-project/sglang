@@ -273,6 +273,8 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) -> 
         "get_video_feature",
     ):
         return False
+    if getattr(owner, "defer_mm_feature_move", False) is True:
+        return True
     return owner.__class__.__name__ in {
         "Qwen3VLForConditionalGeneration",
         "Qwen3VLMoeForConditionalGeneration",
@@ -589,6 +591,8 @@ def _batch_encode_per_image_misses(
     data_embedding_func: DataEmbeddingFunc,
     per_image_requests: List[PerImageRequestInfo],
     device: torch.device,
+    *,
+    encode_misses: Optional[DataEmbeddingFunc] = None,
 ) -> Dict[Tuple[bytes, int], torch.Tensor]:
     """
     Collect cache misses across ALL per-image requests, deduplicate by hash and
@@ -661,8 +665,11 @@ def _batch_encode_per_image_misses(
         miss_items = [unique_misses[key][0] for key in ordered_cache_keys]
         token_counts = [unique_misses[key][1] for key in ordered_cache_keys]
 
-        _move_items_to_device(miss_items, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_items)
+        if encode_misses is None:
+            _move_items_to_device(miss_items, device, data_embedding_func)
+            all_miss_embedding = data_embedding_func(miss_items)
+        else:
+            all_miss_embedding = encode_misses(miss_items)
 
         if isinstance(all_miss_embedding, list):
             # Per-item embeddings: no split needed, and each cache entry owns
@@ -688,6 +695,9 @@ def _batch_encode_per_image_misses(
                     emb = cached.embedding
             # Keep a local ref (no extra GPU memory) so assembly never fails due to LRU eviction.
             hash_to_embedding[cache_key] = emb
+    elif encode_misses is not None:
+        # A peer may still need this rank in the distributed image plan.
+        encode_misses([])
 
     return hash_to_embedding
 

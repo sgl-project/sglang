@@ -210,6 +210,7 @@ class MediaArtifactCacheMixin:
 
     artifact_modality: Optional[Modality] = None
     uses_preprocess_cache = True
+    uncached_media_batch_size: Optional[int] = None
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
     artifact_discard_alpha_channel: bool = True
     smart_rgb_conversion: bool = False
@@ -994,6 +995,32 @@ class MediaArtifactCacheMixin:
             content_hashes, len(media_data), modality
         )
 
+        # Bound decoded inputs as well as resize work. Validate hashes for
+        # the full request first and keep the original indices in errors.
+        limit = self.uncached_media_batch_size
+        if limit is None or len(media_data) <= limit:
+            return await self._prepare_uncached_batch(
+                media_data, content_hashes, modality
+            )
+
+        artifacts = []
+        for start in range(0, len(media_data), limit):
+            batch = slice(start, start + limit)
+            artifacts.extend(
+                await self._prepare_uncached_batch(
+                    media_data[batch], content_hashes[batch], modality, start=start
+                )
+            )
+        return artifacts
+
+    async def _prepare_uncached_batch(
+        self,
+        media_data: Sequence[Any],
+        content_hashes: Sequence[Optional[str]],
+        modality: Modality,
+        *,
+        start: int = 0,
+    ) -> list[MediaArtifact]:
         custom_hooks = (
             type(self).decode_media_snapshot
             is not MediaArtifactCacheMixin.decode_media_snapshot
@@ -1053,7 +1080,8 @@ class MediaArtifactCacheMixin:
                 snapshot_needed,
                 artifact_key,
             ) in enumerate(
-                zip(media_data, content_hashes, needs_snapshot, uncached_keys)
+                zip(media_data, content_hashes, needs_snapshot, uncached_keys),
+                start=start,
             ):
                 if snapshot_needed:
                     load_futures.append(
