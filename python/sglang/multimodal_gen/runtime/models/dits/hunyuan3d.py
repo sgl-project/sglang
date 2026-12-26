@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.ops.diffusion import (
+    fused_linear_gelu_tanh,
+    hunyuan3d_gelu_tanh_cat,
+)
 from sglang.multimodal_gen.configs.models.dits.hunyuan3d import (
     Hunyuan3DDiTArchConfig,
     Hunyuan3DDiTConfig,
@@ -30,8 +34,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.vaes.hunyuan3d_vae import (
+    is_hunyuan3d_sm100_fast_path_enabled,
+    is_sm100_or_sm103_device,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 
@@ -48,11 +57,18 @@ def _flux_timestep_embedding(
     """Create sinusoidal timestep embeddings for Flux-style model."""
     t = time_factor * t
     half = dim // 2
-    freqs = torch.exp(
-        -math.log(max_period)
-        * torch.arange(start=0, end=half, dtype=torch.float32)
-        / half
-    ).to(t.device)
+    if is_hunyuan3d_sm100_fast_path_enabled():
+        freqs = torch.exp(
+            -math.log(max_period)
+            * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device)
+            / half
+        )
+    else:
+        freqs = torch.exp(
+            -math.log(max_period)
+            * torch.arange(start=0, end=half, dtype=torch.float32)
+            / half
+        ).to(t.device)
 
     args = t[:, None].float() * freqs[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
@@ -195,6 +211,55 @@ class _FluxModulation(nn.Module):
         )
 
 
+def _run_flux_attn(
+    local_attn: LocalAttention, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    if (
+        is_hunyuan3d_sm100_fast_path_enabled()
+        and q.is_cuda
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and q.shape[-1] == 64
+        and get_tp_world_size() == 1
+    ):
+        with torch.nn.attention.sdpa_kernel(
+            torch.nn.attention.SDPBackend.CUDNN_ATTENTION
+        ):
+            return F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            ).transpose(1, 2)
+    return local_attn(q, k, v)
+
+
+def _run_flux_mlp(mlp: MLP, x: torch.Tensor) -> torch.Tensor:
+    if (
+        is_hunyuan3d_sm100_fast_path_enabled()
+        and x.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and get_tp_world_size() == 1
+        and hasattr(mlp, "fc_in")
+        and hasattr(mlp, "fc_out")
+        and getattr(mlp.fc_in, "quant_config", None) is None
+    ):
+        shape = x.shape
+        h = fused_linear_gelu_tanh(
+            x.reshape(-1, shape[-1]), mlp.fc_in.weight, mlp.fc_in.bias
+        ).reshape(*shape[:-1], -1)
+        out, _ = mlp.fc_out(h)
+        return out
+    return mlp(x)
+
+
+@dataclass
+class _Hunyuan3DDiTGraphEntry:
+    x_in: torch.Tensor
+    t_in: torch.Tensor
+    cond_in: torch.Tensor
+    guidance_in: torch.Tensor | None
+    out: torch.Tensor | None = None
+    graph: torch.cuda.CUDAGraph | None = None
+    warmed: bool = False
+
+
 class _FluxDoubleStreamBlock(nn.Module):
     def __init__(
         self,
@@ -259,7 +324,6 @@ class _FluxDoubleStreamBlock(nn.Module):
     def forward(
         self, img: torch.Tensor, txt: torch.Tensor, vec: torch.Tensor, pe: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-
         img_mod1, img_mod2 = self.img_mod(vec)
         txt_mod1, txt_mod2 = self.txt_mod(vec)
 
@@ -277,7 +341,7 @@ class _FluxDoubleStreamBlock(nn.Module):
         k = torch.cat((txt_k, img_k), dim=1)
         v = torch.cat((txt_v, img_v), dim=1)
 
-        attn = self.local_attn_joint(q, k, v)
+        attn = _run_flux_attn(self.local_attn_joint, q, k, v)
         attn = attn.flatten(2)
 
         txt_attn, img_attn = attn[:, :txt_L], attn[:, txt_L:]
@@ -290,7 +354,8 @@ class _FluxDoubleStreamBlock(nn.Module):
             shift=img_mod2.shift,
             scale=img_mod2.scale,
         )
-        img = _fused_add_gate(img, self.img_mlp(img_modulated), img_mod2.gate)
+        img_mlp_out = _run_flux_mlp(self.img_mlp, img_modulated)
+        img = _fused_add_gate(img, img_mlp_out, img_mod2.gate)
 
         txt_proj, _ = self.txt_attn.proj(txt_attn)
         txt_modulated, txt = self.txt_norm2(
@@ -300,7 +365,8 @@ class _FluxDoubleStreamBlock(nn.Module):
             shift=txt_mod2.shift,
             scale=txt_mod2.scale,
         )
-        txt = _fused_add_gate(txt, self.txt_mlp(txt_modulated), txt_mod2.gate)
+        txt_mlp_out = _run_flux_mlp(self.txt_mlp, txt_modulated)
+        txt = _fused_add_gate(txt, txt_mlp_out, txt_mod2.gate)
         return img, txt
 
 
@@ -378,10 +444,20 @@ class _FluxSingleStreamBlock(nn.Module):
 
         q, k, v = self.norm(qkv)
 
-        attn = self.local_attn(q, k, v)
+        attn = _run_flux_attn(self.local_attn, q, k, v)
         attn = attn.flatten(2)
 
-        output, _ = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
+        if (
+            is_hunyuan3d_sm100_fast_path_enabled()
+            and attn.is_cuda
+            and attn.stride(-1) == 1
+            and mlp.stride(-1) == 1
+            and attn.dtype in (torch.float16, torch.bfloat16)
+        ):
+            fused_in = hunyuan3d_gelu_tanh_cat(attn, mlp)
+        else:
+            fused_in = torch.cat((attn, self.mlp_act(mlp)), 2)
+        output, _ = self.linear2(fused_in)
         return _fused_add_gate(x, output, mod.gate)
 
 
@@ -514,18 +590,26 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         # LayerwiseOffloadableModuleMixin
         self.layer_names = ["double_blocks", "single_blocks"]
+        self._monolithic_graphs: dict[tuple, _Hunyuan3DDiTGraphEntry] = {}
+        self._monolithic_graph_pool: Any = None
+        self._monolithic_graph_failed = False
 
-    def forward(
+    def release_cuda_graphs(self, reason: str = "weights released") -> None:
+        if hasattr(self, "_monolithic_graphs"):
+            self._monolithic_graphs.clear()
+        if hasattr(self, "_monolithic_graph_pool"):
+            self._monolithic_graph_pool = None
+
+    def release_workspaces(self) -> None:
+        self.release_cuda_graphs("workspaces released")
+
+    def _forward_eager(
         self,
-        x,
-        t,
-        contexts,
-        **kwargs,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        cond: torch.Tensor,
+        guidance: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Forward pass for denoising."""
-
-        cond = contexts["main"]
-
         latent = self.latent_in(x)
 
         t_emb = _flux_timestep_embedding(t, 256, self.time_factor).to(
@@ -535,7 +619,6 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         vec = self.time_in(t_emb)
 
         if self.guidance_embed:
-            guidance = kwargs.get("guidance", None)
             if guidance is None:
                 raise ValueError(
                     "Didn't get guidance strength for guidance distilled model."
@@ -549,17 +632,121 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         pe = None
 
         # Double blocks
-        for i, block in enumerate(self.double_blocks):
+        for block in self.double_blocks:
             latent, cond = block(img=latent, txt=cond, vec=vec, pe=pe)
         latent = torch.cat((cond, latent), 1)
 
         # Single blocks
-        for i, block in enumerate(self.single_blocks):
+        for block in self.single_blocks:
             latent = block(latent, vec=vec, pe=pe)
 
         latent = latent[:, cond.shape[1] :, ...]
         latent = self.final_layer(latent, vec)
         return latent
+
+    def _try_monolithic_graph(
+        self,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        cond: torch.Tensor,
+        guidance: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if (
+            not is_hunyuan3d_sm100_fast_path_enabled()
+            or not hasattr(self, "_monolithic_graphs")
+            or self._monolithic_graph_failed
+            or not x.is_cuda
+            or not is_sm100_or_sm103_device(x.device)
+            or get_tp_world_size() != 1
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or is_device_stream_capturing(x.device)
+        ):
+            return None
+        key = (
+            tuple(x.shape),
+            x.dtype,
+            tuple(t.shape),
+            t.dtype,
+            tuple(cond.shape),
+            cond.dtype,
+            None if guidance is None else (tuple(guidance.shape), guidance.dtype),
+        )
+        entry = self._monolithic_graphs.get(key)
+        if entry is None:
+            with torch.inference_mode(False), torch.no_grad():
+                entry = _Hunyuan3DDiTGraphEntry(
+                    x_in=torch.empty(x.shape, device=x.device, dtype=x.dtype),
+                    t_in=torch.empty(t.shape, device=t.device, dtype=t.dtype),
+                    cond_in=torch.empty(
+                        cond.shape, device=cond.device, dtype=cond.dtype
+                    ),
+                    guidance_in=(
+                        None
+                        if guidance is None
+                        else torch.empty(
+                            guidance.shape,
+                            device=guidance.device,
+                            dtype=guidance.dtype,
+                        )
+                    ),
+                )
+            self._monolithic_graphs[key] = entry
+
+        entry.x_in.copy_(x)
+        entry.t_in.copy_(t)
+        entry.cond_in.copy_(cond)
+        if entry.guidance_in is not None and guidance is not None:
+            entry.guidance_in.copy_(guidance)
+
+        try:
+            if not entry.warmed:
+                out = self._forward_eager(
+                    entry.x_in, entry.t_in, entry.cond_in, entry.guidance_in
+                )
+                entry.warmed = True
+                return out
+            if entry.graph is None:
+                torch.cuda.current_stream(x.device).synchronize()
+                if self._monolithic_graph_pool is None:
+                    self._monolithic_graph_pool = torch.cuda.graph_pool_handle()
+                graph = torch.cuda.CUDAGraph()
+                with (
+                    torch.inference_mode(False),
+                    torch.no_grad(),
+                    torch.cuda.graph(
+                        graph,
+                        pool=self._monolithic_graph_pool,
+                        capture_error_mode="thread_local",
+                    ),
+                ):
+                    entry.out = self._forward_eager(
+                        entry.x_in, entry.t_in, entry.cond_in, entry.guidance_in
+                    )
+                entry.graph = graph
+            entry.graph.replay()
+            return entry.out
+        except Exception as exc:
+            self._monolithic_graph_failed = True
+            self.release_cuda_graphs("capture failed")
+            logger.warning("Disabling Hunyuan3D DiT monolithic CUDA graph: %s", exc)
+            return None
+
+    def forward(
+        self,
+        x,
+        t,
+        contexts,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Forward pass for denoising."""
+
+        cond = contexts["main"]
+        guidance = kwargs.get("guidance", None) if self.guidance_embed else None
+        graph_out = self._try_monolithic_graph(x, t, cond, guidance)
+        if graph_out is not None:
+            return graph_out
+        return self._forward_eager(x, t, cond, guidance)
 
 
 EntryClass = Hunyuan3D2DiT

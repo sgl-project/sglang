@@ -313,6 +313,11 @@ _EXPORTS: dict[str, str] = {
     "can_use_conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
+    "hunyuan3d_grid_embed_layernorm": "hunyuan3d.hunyuan3d_shape_triton",
+    "hunyuan3d_head_layernorm_64": "hunyuan3d.hunyuan3d_shape_triton",
+    "hunyuan3d_add_layernorm": "hunyuan3d.hunyuan3d_shape_triton",
+    "hunyuan3d_gelu_tanh_cat": "hunyuan3d.hunyuan3d_shape_triton",
+    "hunyuan3d_add_bias_layernorm_dot1": "hunyuan3d.hunyuan3d_shape_triton",
     "try_flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
     # Fusion-site policy: quality gate, first-sight verification, mount
     "BitExactFusionGate": "sites.bitexact_gate",
@@ -658,6 +663,14 @@ for _symbol in (
     "conv_bias_epilogue",
     "add_projection_bias",
     "nearest_upsample_nhwc",
+):
+    _register(_symbol, KernelBackend.TRITON)
+for _symbol in (
+    "hunyuan3d_grid_embed_layernorm",
+    "hunyuan3d_head_layernorm_64",
+    "hunyuan3d_add_layernorm",
+    "hunyuan3d_gelu_tanh_cat",
+    "hunyuan3d_add_bias_layernorm_dot1",
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
