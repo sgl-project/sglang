@@ -104,6 +104,7 @@ class DecodeStepRecord(msgspec.Struct, omit_defaults=True):
     verify_tokens_graph_key: int = -1
     predicted_step_ms: Optional[float] = None
     predicted_theta: Optional[float] = None
+    table_clamp_mode: Optional[str] = None
     step_cpu_ms: Optional[float] = None
     step_gpu_ms: Optional[float] = None
     draft_gpu_ms: Optional[float] = None
@@ -133,6 +134,9 @@ class DecodeStepObservation(msgspec.Struct):
     cap_trim_lens: torch.Tensor
     accept_lens: torch.Tensor
     rids: Optional[list[str]]
+    # Set when the SPS budget decision read the table outside its probed
+    # domain. Defaults so non-DSpark algorithms (DFlash) can omit it.
+    table_clamp_mode: Optional[str] = None
 
 
 class _PendingStep(msgspec.Struct):
@@ -147,6 +151,7 @@ class _PendingStep(msgspec.Struct):
     verify_tokens_graph_key: int
     predicted_step_ms: Optional[float]
     predicted_theta: Optional[float]
+    table_clamp_mode: Optional[str]
     step_cpu_ms: Optional[float]
     rids: Optional[list[str]]
     future: Optional[FutureTensors]
@@ -188,6 +193,8 @@ class DsparkInfoDumper:
         self.enabled = bool(self._components) and self.attn_tp_rank == 0
         self._sps_window: list[tuple[float, float]] = []
         self._sps_mismatched = 0
+        self._sps_clamped: int = 0
+        self._sps_clamp_modes: dict[str, int] = {}
 
         self._records: deque[DecodeStepRecord] = deque(maxlen=max_records)
         self._pending: Optional[_PendingStep] = None
@@ -252,6 +259,7 @@ class DsparkInfoDumper:
             verify_tokens_graph_key=int(obs.verify_tokens_graph_key),
             predicted_step_ms=obs.predicted_step_ms,
             predicted_theta=obs.predicted_theta,
+            table_clamp_mode=obs.table_clamp_mode,
             step_cpu_ms=step_cpu_ms,
             rids=obs.rids,
             future=future,
@@ -351,6 +359,7 @@ class DsparkInfoDumper:
             record.verify_tokens_graph_key = pending.verify_tokens_graph_key
             record.predicted_step_ms = pending.predicted_step_ms
             record.predicted_theta = pending.predicted_theta
+            record.table_clamp_mode = pending.table_clamp_mode
         if InfoComponent.STEP_CPU_TIME in self._components:
             record.step_cpu_ms = pending.step_cpu_ms
         if InfoComponent.STEP_GPU_TIME in self._components:
@@ -385,6 +394,10 @@ class DsparkInfoDumper:
         if not matched:
             self._sps_mismatched += 1
             return
+        if pending.table_clamp_mode is not None:
+            self._sps_clamped += 1
+            mode = pending.table_clamp_mode
+            self._sps_clamp_modes[mode] = self._sps_clamp_modes.get(mode, 0) + 1
         self._sps_window.append((predicted, step_gpu_ms))
         if len(self._sps_window) < self._sps_report_interval:
             return
@@ -408,8 +421,23 @@ class DsparkInfoDumper:
             self._sps_mismatched,
             total,
         )
+        if self._sps_clamped:
+            logger.warning(
+                "DSpark SPS table clamp: %d/%d matched steps read the table "
+                "outside its probed domain (%s); step predictions there are "
+                "clamped reads, and budgets chosen from them over-trim. "
+                "Re-profile with a wider sweep.",
+                self._sps_clamped,
+                len(self._sps_window),
+                ", ".join(
+                    f"{mode}={count}"
+                    for mode, count in sorted(self._sps_clamp_modes.items())
+                ),
+            )
         self._sps_window = []
         self._sps_mismatched = 0
+        self._sps_clamped = 0
+        self._sps_clamp_modes = {}
 
     def _step_cpu_ms(self, *, now: float) -> Optional[float]:
         prev = self._prev_stamp
@@ -913,6 +941,11 @@ class DsparkStepObservers:
                     verify_tokens_graph_key=num_verify_tokens,
                     predicted_step_ms=predicted_step_ms,
                     predicted_theta=predicted_theta,
+                    table_clamp_mode=(
+                        None
+                        if budget_decision is None
+                        else budget_decision.table_clamp_mode
+                    ),
                     verify_lens=layout.verify_lens if layout is not None else None,
                     confidence=confidence,
                     req_pool_indices=req_pool_indices,
