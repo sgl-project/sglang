@@ -24,6 +24,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     derive_parallel_sample_bootstrap_room,
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
+from sglang.srt.runtime_context import get_context  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -224,8 +225,7 @@ def _drive_batch_fanout(
 ):
     async def run():
         request.normalize_batch_and_arguments()
-        tm = TokenizerManager.__new__(TokenizerManager)
-        tm.disaggregation_mode = mode
+        tm = _make_tm(mode)
         tm.mm_processor = None
         tm.rid_to_state = {}
         sent = []
@@ -234,6 +234,7 @@ def _drive_batch_fanout(
             tm.rid_to_state[obj.rid] = SimpleNamespace(
                 time_stats=MagicMock(),
                 lora_released=False,
+                mm_shm_cache_gen=None,
                 unsent_dp_rank=None,
                 unsent_tokens=0,
             )
@@ -323,7 +324,7 @@ def test_hostless_prefill_retains_prefix_warmup():
 
 
 def test_parallel_sample_rooms_isolate_kv_handshake_status_lifecycle():
-    import threading
+    import torch
 
     prefill_req = GenerateReqInput(
         input_ids=[1, 2, 3],
@@ -346,76 +347,94 @@ def test_parallel_sample_rooms_isolate_kv_handshake_status_lifecycle():
     assert p_rooms == d_rooms
     assert len(set(p_rooms)) == 2
 
-    # Exercise real CommonKVSender bootstrap under follow_bootstrap_room (DP=2)
-    # and decode's _apply_metadata_gate across both parallel samples.
-    import torch
-
-    kv_mgr = CommonKVManager.__new__(CommonKVManager)
-    kv_mgr.session_lock = threading.Lock()
-    kv_mgr.request_status = {}
-    kv_mgr._deferred_ack_targets = {}
-    kv_mgr._deferred_ack_poisoned_rooms = set()
-    kv_mgr._staging_outstanding = {}
-    kv_mgr._send_records = {}
-    kv_mgr.failure_records = {}
-    kv_mgr.pp_size = 1
-    kv_mgr.deferred_bootstrap = None
-    kv_mgr.is_dummy_cp_rank = False
-    kv_mgr.attn_dp_rank = 0
-    kv_mgr.system_dp_size = 1
-    kv_mgr.sender_trace_module = None
-    kv_mgr._notify_bootstrap = lambda *_args, **_kwargs: None
-
-    parallel = SimpleNamespace(
-        num_dp_ranks=2,
-        load_balance_method="follow_bootstrap_room",
+    # Exercise real CommonKVManager + CommonKVSender bootstrap under
+    # follow_bootstrap_room (DP=2) and decode's _apply_metadata_gate.
+    kv_args = SimpleNamespace(
+        page_size=1,
+        engine_rank=0,
+        watermark_policy=None,
+        kv_cache_dtype_str="auto",
+        kv_layout=None,
+        kv_item_lens=[],
+        state_types=[],
+        system_dp_rank=0,
+        pp_rank=0,
     )
-    senders = []
-    with patch(
-        "sglang.srt.disaggregation.common.conn.get_parallel", return_value=parallel
+    with (
+        get_context().override_server_args(
+            disaggregation_transfer_backend="mooncake",
+            dp_size=2,
+            load_balance_method="follow_bootstrap_room",
+        ) as server_args,
+        get_context().parallel.override(
+            attn_tp_rank=0,
+            attn_cp_rank=0,
+            attn_dcp_rank=0,
+            attn_dp_rank=0,
+            pp_rank=0,
+            pp_group=None,
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+            return_value=(0, None),
+        ),
+        patch.object(CommonKVManager, "register_to_bootstrap"),
     ):
-        for room in p_rooms:
-            sender = CommonKVSender(
-                mgr=kv_mgr,
-                bootstrap_addr="10.0.0.1:8998",
-                bootstrap_room=room,
-                req_has_disagg_prefill_dp_rank=False,
+        kv_mgr = CommonKVManager(kv_args, DisaggregationMode.PREFILL, server_args)
+        try:
+            senders = []
+            for room in p_rooms:
+                sender = CommonKVSender(
+                    mgr=kv_mgr,
+                    bootstrap_addr="10.0.0.1:8998",
+                    bootstrap_room=room,
+                    req_has_disagg_prefill_dp_rank=False,
+                )
+                assert kv_mgr.check_status(room) == KVPoll.Bootstrapping
+                senders.append(sender)
+
+            room0, room1 = p_rooms
+            kv_mgr.update_status(room0, KVPoll.WaitingForInput)
+            kv_mgr.update_status(room1, KVPoll.WaitingForInput)
+            kv_mgr.update_status(room0, KVPoll.Success)
+            assert kv_mgr.check_status(room0) == KVPoll.Success
+            assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
+
+            # Decode metadata gate passes non-zero rooms without downgrading to Transferring.
+            metadata_buffers = SimpleNamespace(
+                bootstrap_room=torch.tensor([[room0], [room1]], dtype=torch.int64)
             )
-            assert kv_mgr.check_status(room) == KVPoll.Bootstrapping
-            senders.append(sender)
+            decode_reqs = [
+                SimpleNamespace(
+                    metadata_buffer_index=0,
+                    req=SimpleNamespace(
+                        bootstrap_host="10.0.0.1", kv_receiver=object()
+                    ),
+                ),
+                SimpleNamespace(
+                    metadata_buffer_index=1,
+                    req=SimpleNamespace(
+                        bootstrap_host="10.0.0.1", kv_receiver=object()
+                    ),
+                ),
+            ]
+            polls = [int(KVPoll.Success), int(KVPoll.WaitingForInput)]
+            _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+            assert polls == [int(KVPoll.Success), int(KVPoll.WaitingForInput)]
 
-    room0, room1 = p_rooms
-    kv_mgr.update_status(room0, KVPoll.WaitingForInput)
-    kv_mgr.update_status(room1, KVPoll.WaitingForInput)
-    kv_mgr.update_status(room0, KVPoll.Success)
-    assert kv_mgr.check_status(room0) == KVPoll.Success
-    assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
-
-    # Decode metadata gate passes non-zero rooms without downgrading to Transferring.
-    metadata_buffers = SimpleNamespace(
-        bootstrap_room=torch.tensor([[room0], [room1]], dtype=torch.int64)
-    )
-    decode_reqs = [
-        SimpleNamespace(
-            metadata_buffer_index=0,
-            req=SimpleNamespace(bootstrap_host="10.0.0.1", kv_receiver=object()),
-        ),
-        SimpleNamespace(
-            metadata_buffer_index=1,
-            req=SimpleNamespace(bootstrap_host="10.0.0.1", kv_receiver=object()),
-        ),
-    ]
-    polls = [int(KVPoll.Success), int(KVPoll.WaitingForInput)]
-    _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
-    assert polls == [int(KVPoll.Success), int(KVPoll.WaitingForInput)]
-
-    # Clearing room0 on conclusion must not disturb room1.
-    kv_mgr.request_status.pop(room0)
-    assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
-    kv_mgr.update_status(room1, KVPoll.Success)
-    polls = [int(KVPoll.Success)]
-    _apply_metadata_gate(polls, [decode_reqs[1]], metadata_buffers)
-    assert polls == [int(KVPoll.Success)]
+            # Clearing room0 on conclusion must not disturb room1.
+            kv_mgr.request_status.pop(room0)
+            assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
+            kv_mgr.update_status(room1, KVPoll.Success)
+            polls = [int(KVPoll.Success)]
+            _apply_metadata_gate(polls, [decode_reqs[1]], metadata_buffers)
+            assert polls == [int(KVPoll.Success)]
+        finally:
+            kv_mgr._zmq_ctx.term()
 
 
 if __name__ == "__main__":

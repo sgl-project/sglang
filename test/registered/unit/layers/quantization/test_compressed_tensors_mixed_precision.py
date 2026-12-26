@@ -29,7 +29,6 @@ from sglang.test.test_utils import CustomTestCase
 
 EXPERTS_LAYER = "model.language_model.layers.0.mlp.experts"
 GATE_PROJ = f"{EXPERTS_LAYER}.0.gate_proj"
-MLP_LAYER = "model.language_model.layers.0.mlp.gate_proj"
 
 # A vision tower whose ignore list is spelled against the CompressedLinear
 # wrapper. The names below are the prefixes the matcher actually receives:
@@ -39,8 +38,6 @@ MLP_LAYER = "model.language_model.layers.0.mlp.gate_proj"
 VISION_PREFIX = "model.vision_tower.encoder.layers"
 VISION_QKV_LAYER = f"{VISION_PREFIX}.0.self_attn.qkv_proj"
 VISION_GATE_UP_LAYER = f"{VISION_PREFIX}.0.mlp.gate_up_proj"
-VISION_O_PROJ_LAYER = f"{VISION_PREFIX}.0.self_attn.o_proj.linear"
-VISION_DOWN_PROJ_LAYER = f"{VISION_PREFIX}.0.mlp.down_proj.linear"
 VISION_FUSED_MAPPING = {
     "qkv_proj": ["q_proj", "k_proj", "v_proj"],
     "gate_up_proj": ["gate_proj", "up_proj"],
@@ -315,6 +312,28 @@ class TestMixedPrecisionFormat(CustomTestCase):
         self.assertEqual(expert_scheme["input_activations"].num_bits, 4)
 
 
+class TestMixedBlockLayout(CustomTestCase):
+    def test_global_block_size_requires_all_weighted_groups_blocked(self):
+        block = dict(
+            FP8_GROUP,
+            targets=["q_proj"],
+            weights=dict(
+                FP8_GROUP["weights"], strategy="block", block_structure=[128, 128]
+            ),
+            input_activations=dict(
+                FP8_GROUP["input_activations"], strategy="group", group_size=128
+            ),
+        )
+        for other, expected in [
+            (FP8_GROUP, None),
+            (dict(block, targets=["kv_b_proj"]), [128, 128]),
+        ]:
+            config = CompressedTensorsConfig.from_config(
+                _mixed_precision_config(block, other)
+            )
+            self.assertEqual(config.weight_block_size, expected)
+
+
 # Layer-0 excerpt of cyankiwi/GLM-4.5-Air-AWQ-4bit's ignore list. Glm4Moe declares
 # no packed_modules_mapping; AFMoE and DeepSeek-V3 AWQ repos use the same names.
 GLM_IGNORE = [
@@ -325,18 +344,6 @@ GLM_IGNORE = [
     "model.layers.0.mlp.gate_proj",
     "model.layers.0.mlp.up_proj",
     "model.layers.0.mlp.down_proj",
-]
-
-# Layer-0/2 excerpt of cyankiwi/LFM2-8B-A1B-AWQ-4bit's ignore list.
-LFM2_IGNORE = [
-    "model.layers.0.conv.in_proj",
-    "model.layers.0.feed_forward.w1",
-    "model.layers.0.feed_forward.w3",
-    "model.layers.0.feed_forward.w2",
-    "model.layers.2.self_attn.q_proj",
-    "model.layers.2.self_attn.k_proj",
-    "model.layers.2.self_attn.v_proj",
-    "model.layers.2.self_attn.out_proj",
 ]
 
 
@@ -390,40 +397,6 @@ class TestFusedIgnoreWithoutModelMapping(CustomTestCase):
                 "visual.blocks.0.attn.qkv_proj",
                 ignore=["visual.blocks.0.attn.qkv_proj", "re:.*v_proj$"],
             )
-        )
-
-    @staticmethod
-    def _lfm2_scheme(ignore):
-        """Scheme lookup with LFM2-MoE's class mapping and mapper, as the loader applies them."""
-        from sglang.srt.models.lfm2_moe import Lfm2MoeForCausalLM
-
-        quant_config = CompressedTensorsConfig.from_config(
-            {
-                "quant_method": "compressed-tensors",
-                "format": "pack-quantized",
-                "config_groups": {"group_0": {**WNA16_GROUP, "targets": ["Linear"]}},
-                "ignore": list(ignore),
-            }
-        )
-        quant_config.update_packed_modules_mapping(
-            Lfm2MoeForCausalLM.packed_modules_mapping
-        )
-        quant_config.apply_weight_name_mapper(Lfm2MoeForCausalLM.hf_to_sglang_mapper)
-        return lambda name: quant_config.get_scheme_dict(torch.nn.Linear(1, 1), name)
-
-    @staticmethod
-    def _lfm2_qkv_scheme(*groups, quant_format="mixed-precision"):
-        """Scheme of layer 2's qkv_proj with per-shard exact targets."""
-        from sglang.srt.models.lfm2_moe import Lfm2MoeForCausalLM
-
-        quant_config = CompressedTensorsConfig.from_config(
-            {**_mixed_precision_config(*groups), "format": quant_format}
-        )
-        quant_config.update_packed_modules_mapping(
-            Lfm2MoeForCausalLM.packed_modules_mapping
-        )
-        return quant_config.get_scheme_dict(
-            torch.nn.Linear(1, 1), "model.layers.2.self_attn.qkv_proj"
         )
 
 
@@ -538,6 +511,217 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
             )
             with self.assertRaisesRegex(ValueError, "same scheme"):
                 mixed.get_scheme_dict(linear, layer)
+
+
+class TestNestedConfigGroupsAndW4AFP8(CustomTestCase):
+    """Mixed-precision nested config_groups with FP8 block, W4AFP8 MoE, W4AFP8
+    linear, and block-FP8 ParallelLMHead."""
+
+    def test_repeated_child_names_preserve_target_order(self):
+        config = _mixed_precision_config(
+            dict(FP8_GROUP, proj=WNA16_GROUP),
+            dict(NVFP4_GROUP, proj=dict(WNA16_GROUP, targets=["lm_head"])),
+        )
+        qc = CompressedTensorsConfig.from_config(config)
+        self.assertEqual(
+            list(qc.target_scheme_map),
+            [FP8_TARGET, WNA16_TARGET, NVFP4_TARGET, "lm_head"],
+        )
+
+    def test_dynamic_int8_w4a8_does_not_select_fp8(self):
+        w4a8 = dict(
+            WNA16_GROUP,
+            targets=[NVFP4_TARGET],
+            input_activations=dict(FP8_GROUP["input_activations"], type="int"),
+        )
+        qc = CompressedTensorsConfig.from_config(
+            _mixed_precision_config(FP8_GROUP, w4a8)
+        )
+        with self.assertRaisesRegex(NotImplementedError, "W4A8Int8 Fused MoE"):
+            qc.get_moe_scheme(torch.nn.Module(), EXPERTS_LAYER)
+        with self.assertRaisesRegex(NotImplementedError, "No compressed-tensors"):
+            qc.get_linear_scheme(torch.nn.Linear(1, 1), GATE_PROJ)
+
+    def test_w4afp8_moe_rejects_unsupported_weights(self):
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW4AFP8MoE,
+        )
+
+        qc = CompressedTensorsConfig.from_config(self._nested_mixed_quant_config())
+        scheme = qc.target_scheme_map[NVFP4_TARGET]
+        for update, message in (
+            ({"actorder": "group"}, "weight_g_idx"),
+            ({"actorder": "dynamic"}, "weight_g_idx"),
+            ({"symmetric": False}, "symmetric"),
+        ):
+            with self.subTest(**update), self.assertRaisesRegex(ValueError, message):
+                CompressedTensorsW4AFP8MoE(
+                    qc,
+                    scheme["weights"].model_copy(update=update),
+                    scheme["input_activations"],
+                )
+
+    @staticmethod
+    def _nested_mixed_quant_config():
+        def fp8_blk(act_strategy, **act_kw):
+            return {
+                "format": "float-quantized",
+                "weights": {
+                    **FP8_GROUP["weights"],
+                    "strategy": "block",
+                    "block_structure": [128, 128],
+                },
+                "input_activations": {
+                    **FP8_GROUP["input_activations"],
+                    "strategy": act_strategy,
+                    **act_kw,
+                },
+            }
+
+        fp8_grp = fp8_blk("group", group_size=128)
+        w4a8 = {
+            **WNA16_GROUP,
+            "input_activations": dict(FP8_GROUP["input_activations"]),
+        }
+        return _mixed_precision_config(
+            {
+                **fp8_grp,
+                "targets": [
+                    r"re:.*model\.layers\.\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$"
+                ],
+            },
+            {**w4a8, "targets": [NVFP4_TARGET]},
+            {
+                **fp8_blk("tensor"),
+                "targets": [
+                    r"re:.*model\.draft_layers\.\d+\.mlp\.(?:down|gate|up)_proj$",
+                    r"re:.*model\.draft_layers\.\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$",
+                ],
+                "draft_private_lm_head": {
+                    **fp8_grp,
+                    "targets": [r"re:.*model\.draft_layers\.lm_head$"],
+                },
+                "draft_lc_proj": {
+                    **w4a8,
+                    "targets": [
+                        r"re:.*model\.draft_layers\.logit_correction\.(?:gate|up|down|out)_proj$"
+                    ],
+                },
+            },
+            ignore=[
+                r"re:^(?:language_model\.)?lm_head$",
+                r"re:.*model\.layers\.0\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$",
+                r"re:.*model\.draft_layers\.mtp_fusion\.eh_proj$",
+            ],
+        )
+
+    def test_nested_groups_w4afp8_moe_linear_and_block_lm_head(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.linear import (
+            ColumnParallelLinear,
+            MergedColumnParallelLinear,
+            RowParallelLinear,
+        )
+        from sglang.srt.layers.moe import MoeRunnerBackend, MoeRunnerConfig
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW4AFP8,
+            CompressedTensorsW4AFP8MoE,
+            CompressedTensorsW8A8Fp8,
+        )
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_parallel,
+            override_platform,
+        )
+
+        qc = CompressedTensorsConfig.from_config(self._nested_mixed_quant_config())
+        qc.update_packed_modules_mapping({"gate_up_proj": ["gate_proj", "up_proj"]})
+
+        moe_scheme = qc.get_moe_scheme(torch.nn.Module(), "model.layers.1.mlp.experts")
+        self.assertIsInstance(moe_scheme, CompressedTensorsW4AFP8MoE)
+
+        # Unaligned TP8/EP1 (K=192, group_size=128) fails closed; TP8/EP2 (K=384) passes.
+        unaligned, aligned = torch.nn.Module(), torch.nn.Module()
+        with self.assertRaisesRegex(ValueError, "--ep-size 2"):
+            moe_scheme.create_weights(unaligned, 2, 2048, 192, torch.bfloat16)
+        self.assertEqual(list(unaligned.named_parameters()), [])
+        moe_scheme.create_weights(aligned, 2, 2048, 384, torch.bfloat16)
+        self.assertEqual(aligned.w2_weight_scale.shape, (2, 2048, 3))
+
+        for is_sm100, expected_dtype in ((False, torch.int8), (True, torch.uint8)):
+            with override_platform(is_sm90=not is_sm100, is_sm100=is_sm100):
+                scheme = qc.get_moe_scheme(
+                    torch.nn.Module(), "model.layers.1.mlp.experts"
+                )
+                layer = torch.nn.Module()
+                scheme.create_weights(layer, 2, 256, 128, torch.bfloat16)
+                if is_sm100:
+                    scheme.create_moe_runner(layer, MoeRunnerConfig())
+                    self.assertEqual(
+                        scheme.get_moe_runner_backend(layer), MoeRunnerBackend.TRITON
+                    )
+                scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.w13_weight_packed.dtype, expected_dtype)
+                self.assertEqual(layer.w13_weight_packed.shape, (2, 256, 128))
+                if is_sm100:
+                    self.assertEqual(layer.w13_weight_scale.dtype, torch.bfloat16)
+
+        with (
+            patch.object(
+                CompressedTensorsConfig, "_check_scheme_supported", return_value=True
+            ),
+            get_context().override_server_args(model_path="dummy", device="cpu"),
+            get_parallel().override(
+                tp_size=1,
+                tp_rank=0,
+                tp_group=None,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_tp_group=None,
+            ),
+        ):
+            p = "model.draft_layers"
+            draft_down = RowParallelLinear(
+                256, 128, bias=False, quant_config=qc, prefix=f"{p}.0.mlp.down_proj"
+            )
+            self.assertIsInstance(draft_down.scheme, CompressedTensorsW8A8Fp8)
+            self.assertEqual(draft_down.scheme.weight_block_size, [128, 128])
+
+            lc_gu = MergedColumnParallelLinear(
+                256,
+                [128, 128],
+                bias=False,
+                quant_config=qc,
+                prefix=f"{p}.logit_correction.gate_up_proj",
+            )
+            lc_out = ColumnParallelLinear(
+                128,
+                256,
+                bias=False,
+                quant_config=qc,
+                prefix=f"{p}.logit_correction.out_proj",
+            )
+            self.assertIsInstance(lc_gu.scheme, CompressedTensorsW4AFP8)
+            self.assertIsInstance(lc_out.scheme, CompressedTensorsW4AFP8)
+            for scale_val, dtype in ((1.0, torch.bfloat16), (2.0, torch.float32)):
+                lc_out.weight_scale.weight_loader(
+                    lc_out.weight_scale, torch.full((256, 1), scale_val, dtype=dtype)
+                )
+            self.assertTrue(
+                torch.equal(lc_out.weight_scale.data, torch.full((256, 1), 2.0))
+            )
+
+            head = ParallelLMHead(512, 256, quant_config=qc, prefix=f"{p}.lm_head")
+            self.assertIsInstance(head.scheme, CompressedTensorsW8A8Fp8)
+            head.weight.weight_loader(
+                head.weight, torch.zeros((512, 256), dtype=torch.float8_e4m3fn)
+            )
+            head.weight_scale.weight_loader(
+                head.weight_scale, torch.ones((4, 2), dtype=torch.bfloat16)
+            )
+            self.assertEqual(tuple(head.weight_scale.shape), (4, 2))
 
 
 if __name__ == "__main__":

@@ -297,6 +297,80 @@ def test_fp4_marlin_shared_outer_decode_plan_matches_reference(
     )
 
 
+@pytest.mark.parametrize(
+    "phase,limit", [(Phase.PREFILL, 10.0), (Phase.DECODE, 10.0), (Phase.DECODE, 2.0)]
+)
+def test_mxfp4_marlin_clamped_swiglu(monkeypatch, phase, limit):
+    """Exercise fused B+activation in prefill and materialized deltas in decode."""
+    _skip_unless_supported()
+    device = torch.device("cuda")
+    tokens, rank = 8, 16
+
+    def zeros(*shape):
+        return torch.zeros(shape, device=device, dtype=torch.bfloat16)
+
+    # Exactly representable MXFP4 rows. A smaller second limit makes incorrectly
+    # clipping the negative gate visible even in the output norm. [4, 3] is
+    # sensitive to SiLU rounding. The last pair exceeds both limits on the
+    # base-only replay (hidden multiplied by -1/4).
+    base = torch.tensor(
+        [[8, 2], [12, 2], [-16, 4], [2, -16], [4, -8], [4, 8], [4, 3], [-48, -64]],
+        device=device,
+    )
+    # Move gate and up across the bounds in both directions using LoRA.
+    delta = torch.tensor(
+        [[4, 0], [-4, 0], [0, 0], [0, 8], [0, -8], [0, 8], [0, 0], [0, 0]],
+        device=device,
+    )
+    hidden = zeros(tokens, _H)
+    hidden[:, 0] = 1
+    w13 = zeros(_E, 2 * _I, _H)
+    w13.view(_E, 2, _I, _H)[:, :, : len(base), 0] = base.T
+    w2 = torch.eye(_H, _I, dtype=torch.bfloat16, device=device).repeat(_E, 1, 1)
+    quant_info, w13_eff, w2_eff = _marlin_quant_info("mxfp4", w13, w2, gated=True)
+    selected = resolve_plans(
+        architecture=architecture_for_capability(torch.cuda.get_device_capability()[0]),
+        is_shared_outer=False,
+        physical_rank=rank,
+        activation=ActivationFn.SILU,
+        hidden_size=_H,
+        num_local_experts=_E,
+        quant_family="mxfp4",
+        vendor="marlin",
+    )[phase]
+    provider = select_provider_cls(selected.base_gemm_rows, "mxfp4", "marlin")(
+        quant_info
+    )
+    batch = MoeLoraBatch(
+        gate_up_lora_a=zeros(1, _E, 2 * rank, _H),
+        gate_up_lora_b=zeros(1, _E, 2 * _I, rank),
+        down_lora_a=zeros(1, _E, rank, _I),
+        down_lora_b=zeros(1, _E, _H, rank),
+        token_lora_mapping=torch.tensor(
+            [0, -1] * (tokens // 2), device=device, dtype=torch.int32
+        ),
+        is_prefill=phase is Phase.PREFILL,
+    )
+    batch.gate_up_lora_a[:, :, ::rank, 0] = 1
+    batch.gate_up_lora_b.view(_E, 2, _I, rank)[:, :, : len(delta), 0] = delta.T
+    batch.down_lora_a[:, :, 0, 0] = 1
+    batch.down_lora_b[:, :, _I, 0] = 1
+    topk_ids = torch.arange(_TOPK, device=device, dtype=torch.int32).repeat(tokens, 1)
+    check_marlin_lora_replay(
+        monkeypatch,
+        selected,
+        provider,
+        hidden,
+        topk_ids,
+        batch,
+        w13_eff,
+        w2_eff,
+        tol=1e-2,
+        swiglu_limit=limit,
+        check_base_only=True,
+    )
+
+
 def test_single_token_align_matches_general_path_with_invalid_ids():
     """Both alignment paths exclude dropped expert-parallel routes."""
     _skip_unless_supported()

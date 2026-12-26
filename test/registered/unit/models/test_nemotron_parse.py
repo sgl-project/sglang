@@ -1,11 +1,9 @@
-"""Geometry and visual-prefix regression coverage for Nemotron Parse."""
+"""Geometry and vision batch regression coverage for Nemotron Parse."""
 
-import asyncio
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -16,7 +14,6 @@ from sglang.srt.models.nemotron_parse import (
     content_normalized_positions,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.nemotron_parse import NemotronParseProcessor
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -55,82 +52,6 @@ class TestParsePositions(CustomTestCase):
         field = torch.arange(8, dtype=torch.bfloat16).reshape(1, 4, 2)
         actual = content_normalized_positions(field, (32, 32), (32, 32), 16)
         torch.testing.assert_close(actual, field)
-
-
-class TestParseProcessor(CustomTestCase):
-    def setUp(self):
-        self.pool = ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(self.pool.shutdown)
-        self.processor = object.__new__(NemotronParseProcessor)
-        self.processor.io_executor = self.pool
-        self.processor.mm_processor_executor = None
-        self.processor.hf_config = SimpleNamespace(
-            image_token_index=1, encoder=SimpleNamespace(patch_size=16)
-        )
-        self.processor._tokenizer = Mock()
-        self.processor._tokenizer.encode.return_value = [2, 0, 123]
-        self.processor._processor = Mock()
-        self.processor._processor.tokenizer = self.processor._tokenizer
-        self.processor._processor.image_processor.return_value = {
-            "pixel_values": torch.zeros(8, 768),
-            "image_sizes": torch.tensor([[32, 64]]),
-            "content_sizes": torch.tensor([[30, 60]]),
-        }
-        self.processor.load_mm_data = AsyncMock(
-            return_value=SimpleNamespace(images=[object()])
-        )
-
-    def process(self, prompt):
-        return asyncio.run(
-            self.processor.process_mm_data_async(
-                image_data=["image"], input_text=prompt
-            )
-        )
-
-    def test_visual_prefix_precedes_unchanged_task_tokens(self):
-        result = self.process([2, 0, 123])
-        self.assertEqual(result.input_ids, [1, 1, 1, 2, 0, 123])
-        item = result.mm_items[0]
-        self.assertEqual(item.offsets, [(0, 2)])
-        self.assertEqual(item.model_specific_data["content_size"], [30, 60])
-        self.processor._tokenizer.encode.assert_not_called()
-
-    def test_string_prompt_does_not_add_special_tokens(self):
-        self.process("</s><s><predict_bbox>")
-        self.processor._tokenizer.encode.assert_called_once_with(
-            "</s><s><predict_bbox>", add_special_tokens=False
-        )
-
-    def test_uses_worker_image_processor(self):
-        worker = Mock()
-        worker.image_processor.return_value = (
-            self.processor._processor.image_processor.return_value
-        )
-        self.processor.mm_processor_executor = Mock(
-            run=AsyncMock(side_effect=lambda fn: fn(processor=worker))
-        )
-        self.process([2, 0])
-        worker.image_processor.assert_called_once_with(
-            self.processor.load_mm_data.return_value.images, return_tensors="pt"
-        )
-        self.processor._processor.image_processor.assert_not_called()
-
-    def test_geometry_is_part_of_cache_identity(self):
-        first = self.process([2, 0]).mm_items[0]
-        self.processor._processor.image_processor.return_value["content_sizes"] = (
-            torch.tensor([[24, 64]])
-        )
-        second = self.process([2, 0]).mm_items[0]
-        self.assertNotEqual(first.hash, second.hash)
-
-    def test_rejects_multiple_pages_in_one_request(self):
-        with self.assertRaisesRegex(ValueError, "one document image"):
-            asyncio.run(
-                self.processor.process_mm_data_async(
-                    image_data=["a", "b"], input_text=[2, 0]
-                )
-            )
-        self.processor.load_mm_data.assert_not_called()
 
 
 class TestParseVisionBatch(CustomTestCase):

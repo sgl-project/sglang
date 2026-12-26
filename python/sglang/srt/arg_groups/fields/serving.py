@@ -164,6 +164,51 @@ class Serving(msgspec.Struct):
         bool,
         "Enable automatic SSL certificate hot-reloading when cert/key files change on disk. Requires --ssl-certfile and --ssl-keyfile.",
     ] = False
+    ssl_port: A[
+        Optional[int],
+        "Serve every route over TLS on this port, beside --port, which stays "
+        "plaintext. Every --ssl-* flag configures this listener: --ssl-certfile "
+        "and --ssl-keyfile (which may name one PEM holding both), "
+        "--enable-ssl-refresh, and --ssl-client-auth with --ssl-ca-certs and "
+        "--ssl-allowed-client-identities. Like --port, a DP rank's listener adds "
+        "its port offset. Rust frontend (SGLANG_RUST_SERVER=1) only for now: the "
+        "Python frontend keeps its legacy TLS on --port from --ssl-certfile and "
+        "--ssl-keyfile, and the Rust frontend refuses those without --ssl-port.",
+    ] = None
+    ssl_client_auth: A[
+        str,
+        Arg(
+            help="The client certificate --ssl-port asks for. 'none': plain "
+            "HTTPS, no client certificate requested. 'required': every client "
+            "must present a certificate that chains to --ssl-ca-certs and "
+            "carries one of --ssl-allowed-client-identities. Rust frontend "
+            "only for now.",
+            choices=["none", "required"],
+        ),
+    ] = "none"
+    ssl_allowed_client_identities: A[
+        Optional[List[str]],
+        "The client identities --ssl-client-auth required accepts, compared "
+        "exactly, and needs. By default a client certificate's identities are "
+        "its URI SANs without their query; a model package may read them its "
+        "own way. Engines that call each other's TLS listeners present their "
+        "own --ssl-certfile, so list their identities too. The single value "
+        "'*' accepts any client certificate that chains to --ssl-ca-certs: use "
+        "it only with a private CA that signs nothing but your serving fleet, "
+        "since with a company-wide CA it admits any holder of a certificate.",
+    ] = None
+    plaintext_listener_routes: A[
+        str,
+        Arg(
+            help="What the plaintext --port listener serves to peers on other "
+            "hosts. 'all': every route. 'probe' (requires --ssl-port with "
+            "--ssl-client-auth required, refuses --grpc-port): only health "
+            "probes, /metrics, the PD bootstrap registry and the DP relay; "
+            "every other route answers 403 and is served on --ssl-port. Peers "
+            "on this host (loopback) get every route either way.",
+            choices=["all", "probe"],
+        ),
+    ] = "all"
 
     # -------------------------------------------------------------------------
     # API related
@@ -190,7 +235,7 @@ class Serving(msgspec.Struct):
     ] = None
     trust_request_chat_template: A[
         bool,
-        "Allow a request to override the server chat template via its chat_template_kwargs. Off by default for safety.",
+        "Allow a request to replace the server chat template via its chat_template_kwargs, on every route that renders one. The server then renders any Jinja template a client sends, so enable it only when every client is trusted. Off by default for safety.",
     ] = False
     hf_chat_template_name: A[
         Optional[str],
@@ -271,7 +316,7 @@ class Serving(msgspec.Struct):
     ] = None
     allow_auto_truncate: A[
         bool,
-        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error.",
+        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error. Not supported with PD disaggregation.",
     ] = False
 
     # -------------------------------------------------------------------------

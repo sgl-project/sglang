@@ -27,6 +27,11 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.attention.graph_utils import real_rows_scope
+from sglang.srt.layers.attention.trtllm_mla_backend import (
+    MlaPrefillGraphBreakLayer,
+    TRTLLMMLABackend,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -36,13 +41,16 @@ from sglang.srt.layers.layer_boundary import (
     declare_ffn,
     is_dense_ffn_fully_dp,
 )
+from sglang.srt.layers.layer_boundary.adapters.attention import (
+    AttentionInputs,
+    get_attn_tp_context,
+)
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearParallelGroup,
     MergedColumnParallelLinear,
-    QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
@@ -94,8 +102,21 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+    suspend_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+)
+from sglang.srt.models.bailing_moe_common import (
+    init_bailing_attention,
+    init_bailing_gate,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
@@ -979,28 +1000,7 @@ class BailingMoE(nn.Module):
         else:
             self.router_dtype = torch.bfloat16
 
-        self.num_expert_group = getattr(config, "n_group", 0)
-        self.topk_group = getattr(config, "topk_group", 0)
-        if self.num_expert_group > 0 or self.topk_group > 0:
-            assert (
-                self.num_expert_group > 0
-                and 0 < self.topk_group <= self.num_expert_group
-            )
-            self.use_grouped_topk = True
-        else:
-            self.num_expert_group = self.topk_group = None
-            self.use_grouped_topk = False
-
-        self.num_experts = config.num_experts
-
-        self.gate = BailingMoEGate(
-            config=config,
-            params_dtype=self.router_dtype,
-            prefix=add_prefix("gate", prefix),
-        )
-        self.correction_bias = (
-            self.gate.expert_bias.data if self.gate.expert_bias is not None else None
-        )
+        init_bailing_gate(self, config, prefix, BailingMoEGate)
 
         self.image_gate = None
         self.audio_gate = None
@@ -1734,60 +1734,7 @@ class BailingMoEAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.layer_id = layer_id
-        self.alt_stream = alt_stream
-
-        self.hidden_size = config.hidden_size
-        tp_size = get_parallel().attn_tp_size
-        self.total_num_heads = config.num_attention_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = config.num_key_value_heads
-        if self.total_num_kv_heads >= tp_size:
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
-        self.head_dim = getattr(config, "head_dim", None)
-        if self.head_dim is None:
-            self.head_dim = self.hidden_size // self.total_num_heads
-
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
-        self.scaling = self.head_dim**-0.5
-
-        self.split_qkv = getattr(config, "using_split_qkv_in_self_attention", False)
-        assert not self.split_qkv, "split_qkv is not supported for now"
-        self.use_qk_norm = getattr(config, "use_qk_norm", False)
-
-        self.query_key_value = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=(config.use_bias or config.use_qkv_bias),
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
-        if self.use_qk_norm:
-            self.query_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-            self.key_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-
-        self.dense = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            self.hidden_size,
-            bias=config.use_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
-            reduce_results=False,
-        )
-        if hasattr(config, "rotary_dim"):
-            self.rotary_dim = config.rotary_dim
-        elif hasattr(config, "partial_rotary_factor"):
-            self.rotary_dim = int(self.head_dim * config.partial_rotary_factor)
-        else:
-            self.rotary_dim = self.head_dim
-        self.max_position_embeddings = config.max_position_embeddings
+        init_bailing_attention(self, config, layer_id, alt_stream, quant_config, prefix)
         self.rotary_emb = get_rope(
             self.head_dim,
             rotary_dim=self.rotary_dim,
@@ -1830,7 +1777,7 @@ class BailingMoEAttention(nn.Module):
         return output
 
 
-class BailingMoELinearDecoderLayer(nn.Module):
+class BailingMoELinearDecoderLayer(nn.Module, MlaPrefillGraphBreakLayer):
     def __init__(
         self,
         config: PretrainedConfig,
@@ -1995,12 +1942,18 @@ class BailingMoELinearDecoderLayer(nn.Module):
                     zero_allocator=zero_allocator,
                 )
             elif self.use_mla:
-                hidden_states = self.attention(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    zero_allocator=zero_allocator,
-                )
+                if self._run_mla_as_prefill_graph_break(forward_batch):
+                    # Allocated before the break so the next graph segment reads it.
+                    output = hidden_states.new_empty(hidden_states.shape)
+                    self._eager_mla_attention(hidden_states, positions, output)
+                    hidden_states = output
+                else:
+                    hidden_states = self.attention(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        zero_allocator=zero_allocator,
+                    )
             else:
                 hidden_states = self.attention(
                     hidden_states=hidden_states,
@@ -2023,6 +1976,65 @@ class BailingMoELinearDecoderLayer(nn.Module):
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states
+
+    @staticmethod
+    def _run_mla_as_prefill_graph_break(forward_batch: ForwardBatch) -> bool:
+        """Whether this MLA layer runs as one eager break of a breakable prefill graph.
+
+        Under BCG, trtllm_mla pins absorbed MLA on its FlashInfer fallback, which
+        casts the layer's whole FP8 latent pool to BF16 on every call. As a break,
+        the layer keeps the eager TRT-LLM MHA chunked-prefix path, while KDA, MoE
+        and the collectives stay captured.
+        """
+        if not (
+            is_in_prefill_graph_scope()
+            and is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not get_attn_tp_context().input_scattered
+        ):
+            return False
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
+        # The backend skips the FlashInfer fallback by the same flag.
+        return (
+            isinstance(backend, TRTLLMMLABackend)
+            and backend.mla_runs_as_prefill_graph_break
+        )
+
+    @eager_on_graph
+    def _eager_mla_attention(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        forward_batch = get_forward_batch()
+        n = forward_batch.global_num_token_non_padded_cpu
+        if n == 0:
+            output.zero_()
+            return
+        hidden_states = hidden_states[:n]
+        attn_tp_context = get_attn_tp_context()
+        with suspend_breakable_cuda_graph(), real_rows_scope(forward_batch, n):
+            # The captured attn boundary registered the padded rows. Cleared on
+            # exit so the live batch is not held past this break.
+            attn_tp_context.set_attn_inputs(
+                AttentionInputs(
+                    hidden_states, forward_batch, self.attention.prepare_qkv_latent
+                )
+            )
+            try:
+                result = self.attention(
+                    # M-RoPE positions are [3, num_tokens].
+                    positions=positions[..., :n],
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    # The CUDA MHA_CHUNKED_KV path the gate selects never reads it.
+                    zero_allocator=None,
+                )
+            finally:
+                attn_tp_context.clear_attn_inputs()
+        output[:n].copy_(result)
+        output[n:].zero_()
 
 
 class BailingMoELinearModel(nn.Module):

@@ -10,15 +10,16 @@ use axum::Router;
 use super::generate_body_hook::GenerateBodyHook;
 use super::generate_hook::GenerateHook;
 use super::{
-    anthropic, auth, connections, corpus, hicache, info, loads, metrics, native_api, ollama,
-    openai, parsers, pre_generate, request_decompression, responses, weights, wrappers,
+    anthropic, auth, connections, corpus, hicache, info, listener_routes, loads, metrics,
+    native_api, ollama, openai, parsers, pre_generate, request_decompression, responses, tls,
+    weights, wrappers,
 };
 use crate::HttpLayer;
 use crate::api_server::core::{DrainEnd, FLUSH_INTERVAL};
 use crate::api_server::disaggregation::bootstrap as pd_bootstrap;
 use crate::api_server::handlers::{CoreHandle, HiCacheManager, VlmWarmup, VlmWarmupPrompt};
 use crate::api_server::log;
-use crate::message::config::ServerArgs;
+use crate::message::config::{PlaintextListenerRoutes, ServerArgs};
 use crate::message::multimodal::MmItem;
 use crate::message::request::GenerationPolicy;
 use crate::utils::environ;
@@ -155,6 +156,8 @@ fn warmup_timeout(configured_secs: f64, is_disaggregation: bool) -> Duration {
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: std::net::TcpListener,
+    // The `--ssl-port` listener and its TLS configuration (`tls::server_config`).
+    tls: Option<(std::net::TcpListener, Arc<rustls::ServerConfig>)>,
     core: CoreHandle,
     server_args: Arc<ServerArgs>,
     // Whether this listener serves the node's `/metrics`.
@@ -162,6 +165,8 @@ pub async fn serve(
     http_layer: Option<HttpLayer>,
     generate_hook: Option<Arc<dyn GenerateHook>>,
     generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
+    // Whether native `/generate` keeps the bodies the MM processor asks for.
+    keep_received_body: bool,
     // The runtime's shutdown signal, shared with every worker stage: it fires
     // (disconnects) when `Runtime::request_shutdown` drops the sender, at
     // which point `serve` stops accepting and its in-flight handlers are
@@ -232,19 +237,28 @@ pub async fn serve(
             }
         });
     }
+    // `--enable-ssl-refresh`: the TLS certificate reloads loaded before this
+    // runtime existed run on it from now on; they stop with the runtime.
+    if server_args.tls.as_ref().is_some_and(|tls| tls.refresh) {
+        tls::start_pending_reloads();
+    }
 
     // No body limit, matching the Python server.
     let core = state.core.clone();
+    let processing = super::multimodal_processing::MultimodalProcessing(state.clone());
     let responses_state = state.clone();
     let mut app = router
         .with_state(state)
         .merge(hicache::routes(hicache_manager))
         .layer(axum::extract::DefaultBodyLimit::disable());
     if let Some(http_layer) = http_layer {
-        app = pre_generate::apply(app, &http_layer, core);
+        app = pre_generate::apply(app, &http_layer, core.clone(), processing);
     }
     // Outside the embedding package's layers, so they read decompressed bodies.
     app = request_decompression::apply(app, &server_args);
+    if keep_received_body {
+        app = request_decompression::keep_received_bodies(app, core);
+    }
     // Python's generation wrappers (`/vertex_generate`, `/invocations`)
     // rewrite the request and send it back through everything above, so a
     // wrapped generate is relayed and parsed like a direct one.
@@ -269,11 +283,8 @@ pub async fn serve(
     }
     app = auth::guard_fallback(app, &server_args.api_keys);
 
-    // Apply logging and access log middleware.
-    let app = log::apply(app, &server_args);
-
-    // The listener was already bound synchronously in `runtime::start` (so a port
-    // conflict fails startup); adopt it into the tokio reactor here.
+    // The listeners were already bound synchronously in `runtime::start` (so a
+    // port conflict fails startup); adopt them into the tokio reactor here.
     let listener = match tokio::net::TcpListener::from_std(listener) {
         Ok(l) => l,
         Err(e) => {
@@ -281,6 +292,36 @@ pub async fn serve(
             return;
         }
     };
+    let tls = match tls
+        .map(|(listener, config)| {
+            tokio::net::TcpListener::from_std(listener)
+                .map(|listener| (listener, tokio_rustls::TlsAcceptor::from(config)))
+        })
+        .transpose()
+    {
+        Ok(tls) => tls,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to adopt the pre-bound TLS listener");
+            return;
+        }
+    };
+    if server_args.plaintext_listener_routes == PlaintextListenerRoutes::Probe {
+        // `ServerArgs::validate` refuses probe mode without the TLS listener;
+        // serve nothing rather than an unrestricted plaintext listener.
+        let tls_addr = tls.as_ref().map(|(listener, _)| listener.local_addr());
+        let Some(Ok(tls_addr)) = tls_addr else {
+            tracing::error!(
+                ?tls_addr,
+                "probe-only plaintext listener without a TLS listener"
+            );
+            return;
+        };
+        app = listener_routes::apply(app, tls_addr.port(), server_args.enable_pd_bootstrap());
+    }
+
+    // Apply logging and access log middleware.
+    let app = log::apply(app, &server_args);
+
     if let Some(http2) = &server_args.http2 {
         tracing::info!(
             max_concurrent_streams = http2.max_concurrent_streams,
@@ -291,12 +332,25 @@ pub async fn serve(
     // Once a drain ends, stop accepting, let the requests still on open
     // connections finish (the last bytes of the drained responses, or one
     // that raced the close), close idle keep-alive connections, and return.
-    let graceful = drain.clone();
-    let serve = connections::serve(listener, app, server_args.http2.as_ref(), async move {
-        if graceful.drain_ended().await == DrainEnd::Drained {
-            tracing::info!("drain: no request left in flight; closing the HTTP listener");
+    let drained = |name: &'static str| {
+        let core = drain.clone();
+        async move {
+            if core.drain_ended().await == DrainEnd::Drained {
+                tracing::info!("drain: no request left in flight; closing the {name} listener");
+            }
         }
-    });
+    };
+    let http2 = server_args.http2.as_ref();
+    let plaintext = connections::serve(listener, app.clone(), http2, None, drained("HTTP"));
+    let serve = async {
+        match tls {
+            Some((listener, acceptor)) => {
+                let tls = connections::serve(listener, app, http2, Some(acceptor), drained("TLS"));
+                tokio::join!(plaintext, tls);
+            }
+            None => plaintext.await,
+        }
+    };
     tokio::select! {
         () = serve => {}
         // Dropping `serve` closes the listener without waiting; the requests

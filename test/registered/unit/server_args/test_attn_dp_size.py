@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -54,6 +55,29 @@ class TestAttnDpSize(CustomTestCase):
     def layout(self, server_args):
         return tuple(
             resolution_result(server_args, name) for name in ("dp_size", "attn_dp_size")
+        )
+
+    def test_dp_attention_keeps_eager_prefill_headroom(self):
+        """Splitting a prefill chunk across attention ranks must not give its
+        activation memory to the KV cache."""
+        options = dict(
+            tp_size=8,
+            chunked_prefill_size=8192,
+            max_running_requests=512,
+            disable_decode_cuda_graph=True,
+            disable_prefill_cuda_graph=True,
+        )
+        with patch(
+            "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+            return_value=140 * 1024,
+        ):
+            unsharded = self.resolve(**options)
+            sharded = self.resolve(attn_dp_size=8, **options)
+
+        self.assertEqual(resolution_result(sharded, "chunked_prefill_size"), 1024)
+        self.assertLessEqual(
+            resolution_result(sharded, "mem_fraction_static"),
+            resolution_result(unsharded, "mem_fraction_static"),
         )
 
     def test_rejected_layouts(self):
