@@ -329,3 +329,9 @@ register_op(
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
+register_op(
+    "moe.fused_fp32_router_gate",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    module="fused_router_gate",
+)

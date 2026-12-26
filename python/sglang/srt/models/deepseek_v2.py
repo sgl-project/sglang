@@ -45,6 +45,10 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_contig_post_quant,
 )
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
+from sglang.kernels.ops.moe.fused_router_gate import (
+    can_use_fused_fp32_router_gate,
+    fused_fp32_router_gate,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
@@ -93,6 +97,7 @@ from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
 )
+from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
@@ -133,6 +138,8 @@ from sglang.srt.layers.moe.topk import (
     TopK,
     TopKOutput,
     TopKOutputFormat,
+    build_precomputed_topk_output,
+    can_postprocess_precomputed_topk,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
     is_routed_scaling_factor_fused_in_topk,
@@ -180,7 +187,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -1416,38 +1427,44 @@ class DeepseekV2MoE(nn.Module):
         )
 
         # router_logits: (num_tokens, n_experts)
-        if _is_hip:
-            router_logits, router_logits_partials = _hip_moe.forward_gate(
-                self,
-                hidden_states,
-                gemm_output_zero_allocator,
-                fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
-            )
-        else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            router_logits_partials = None
-        if use_flashinfer_trtllm_bypass:
-            topk_output = self.topk.forward_cuda(hidden_states, router_logits)
-        else:
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
+        topk_output = (
+            None
+            if _is_hip or use_flashinfer_trtllm_bypass or use_vision_topk
+            else self._try_fused_fp32_gate_topk(hidden_states)
+        )
+        if topk_output is None:
+            if _is_hip:
+                router_logits, router_logits_partials = _hip_moe.forward_gate(
                     self,
-                    router_logits,
-                    input_ids_global,
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
                 )
             else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                router_logits_partials = None
+            if use_flashinfer_trtllm_bypass:
+                topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         # Issued after the router so the main chain stays on the main stream at replay.
         routed_pre_quant_input = pre_quant_input
         if should_quant_routed_input_mxfp8:
@@ -1566,6 +1583,73 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def _try_fused_fp32_gate_topk(
+        self, hidden_states: torch.Tensor
+    ) -> Optional[TopKOutput]:
+        if (
+            not _is_cuda
+            or not torch.backends.cuda.matmul.allow_tf32
+            or get_exec().deterministic.enable_deterministic_inference
+            or getattr(self, "is_hash", False)
+            or not isinstance(self.topk, TopK)
+            or self.topk.enable_waterfill
+            or self.topk.waterfill_balancer is not None
+            or is_allocation_symmetric()
+        ):
+            return None
+        tc = self.topk.topk_config
+        if (
+            tc.output_format != TopKOutputFormat.STANDARD
+            or tc.scoring_func != "sigmoid"
+            or tc.correction_bias is None
+            or tc.custom_routing_function is not None
+            or tc.torch_native
+            or tc.fused_gate_packed_ids
+            or tc.sqrtsoftplus_log1p
+            or not can_postprocess_precomputed_topk(tc)
+        ):
+            return None
+        if has_forward_context() and get_forward_context().moe_dp_real_rows is not None:
+            return None
+        num_group = tc.num_expert_group if tc.use_grouped_topk else 1
+        topk_group = tc.topk_group if tc.use_grouped_topk else 1
+        if not can_use_fused_fp32_router_gate(
+            hidden_states,
+            self.gate.weight,
+            tc.correction_bias,
+            top_k=tc.top_k,
+            num_expert_group=num_group,
+            topk_group=topk_group,
+        ):
+            return None
+        num_token_non_padded, dispatch_info = self.topk.routing_inputs()
+        if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm == "fake":
+            return None
+        scale = (
+            float(tc.routed_scaling_factor)
+            if tc.apply_routed_scaling_factor_on_output
+            and tc.routed_scaling_factor is not None
+            else 1.0
+        )
+        topk_weights, topk_ids = fused_fp32_router_gate(
+            hidden_states,
+            self.gate.weight,
+            tc.correction_bias,
+            top_k=tc.top_k,
+            renormalize=tc.renormalize,
+            routed_scaling_factor=scale,
+            num_expert_group=num_group,
+            topk_group=topk_group,
+        )
+        return build_precomputed_topk_output(
+            topk_weights,
+            topk_ids,
+            tc,
+            self.topk.layer_id,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=dispatch_info,
+        )
+
     def gate_and_topk(
         self,
         hidden_states: torch.Tensor,
@@ -1573,6 +1657,10 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor],
         use_vision_topk: bool,
     ):
+        if not _is_hip and not use_vision_topk:
+            fused = self._try_fused_fp32_gate_topk(hidden_states)
+            if fused is not None:
+                return fused
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
             router_logits, router_logits_partials = _hip_moe.forward_gate(
@@ -1884,7 +1972,12 @@ class DeepseekV2MoE(nn.Module):
 
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+            topk_output = self._try_fused_fp32_gate_topk(hidden_states)
+            router_logits = (
+                None
+                if topk_output is not None
+                else self.gate(hidden_states, forward_batch=forward_batch)
+            )
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
@@ -1901,16 +1994,17 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if topk_output is None:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
+                )
+                topk_output = self.topk(
+                    hidden_states,
+                    router_logits,
+                    **topk_kwargs,
+                )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
