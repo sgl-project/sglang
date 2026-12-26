@@ -322,27 +322,9 @@ class WeightCacheDaemon:
         # A fresh leader nonce distinguishes successive exports of one spec.
         self.publication_id = self._sync_publication(message)[0].payload.hex()
 
-    def _load_weights(self):
-        # Zero-copy IPC weight sharing requires a platform whose tensors can be
-        # exported through multiprocessing reduction: CUDA-alike platforms
-        # (CUDA / ROCm) via _share_cuda_, and NPU via native torch_npu reduction.
-        # Fail loud here instead of dying deep inside the export with an opaque
-        # error on anything else.
-        if not current_platform.is_cuda_alike() and not current_platform.is_npu():
-            raise RuntimeError(
-                f"[WeightCacheDaemon] the weight cache daemon requires an "
-                f"IPC-capable platform (CUDA, ROCm, or NPU/Ascend) for zero-copy "
-                f"weight sharing, but the active platform device type is "
-                f"{current_platform.device_type!r}. Disable the weight cache "
-                f"(--weight-cache-mode off)."
-            )
-        # expandable_segments makes torch's caching allocator hand out memory
-        # that cannot be exported via _share_cuda_, so the IPC export below would
-        # die mid-way with an opaque CUDA error. Fail fast with an actionable
-        # message before touching the device. vmm_fd copies the weights into
-        # allocations of its own, so it works with either allocator setting.
-        if self.transport_name == TORCH_IPC_BACKEND:
-            self._assert_ipc_compatible_allocator()
+    def _prepare_load(self):
+        """Engine-equivalent setup shared by load() and the parity harness;
+        returns (model_config, load_config)."""
         current_platform.set_device(current_platform.get_device(self.gpu_id))
         # Pick the transport before loading, so an unusable one fails fast.
         self.transport_backend = create_daemon_transport_backend(
@@ -353,9 +335,7 @@ class WeightCacheDaemon:
         torch.set_num_threads(1)
 
         # Lazy imports to avoid circular dependencies and speed up startup
-        from sglang.srt.configs.device_config import DeviceConfig
         from sglang.srt.configs.model_config import ModelConfig
-        from sglang.srt.model_loader.loader import get_model_loader
 
         server_args = self.server_args
         publish(
@@ -373,8 +353,6 @@ class WeightCacheDaemon:
         from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
-
-        from .config import build_load_spec, path_checkpoint_id
 
         # Weight post-processing reads these process-wide kernel choices (such as
         # the AITER expert shuffle), so set them as the scheduler does before loading.
@@ -413,6 +391,41 @@ class WeightCacheDaemon:
         # avoids maintaining a second copy of the model-parallel hierarchy.
         self._init_distributed(server_args, model_config)
         self._initialize_eplb_expert_location_metadata(model_config)
+
+        # Build load config
+        load_config = LoadConfig(
+            load_format=self.load_format,
+            model_loader_extra_config=self.model_loader_extra_config,
+            tp_rank=self.tp_rank,
+        )
+        return model_config, load_config
+
+    def _load_weights(self):
+        # Zero-copy IPC weight sharing requires a platform whose tensors can be
+        # exported through multiprocessing reduction: CUDA-alike platforms
+        # (CUDA / ROCm) via _share_cuda_, and NPU via native torch_npu reduction.
+        # Fail loud here instead of dying deep inside the export with an opaque
+        # error on anything else.
+        if not current_platform.is_cuda_alike() and not current_platform.is_npu():
+            raise RuntimeError(
+                f"[WeightCacheDaemon] the weight cache daemon requires an "
+                f"IPC-capable platform (CUDA, ROCm, or NPU/Ascend) for zero-copy "
+                f"weight sharing, but the active platform device type is "
+                f"{current_platform.device_type!r}. Disable the weight cache "
+                f"(--weight-cache-mode off)."
+            )
+        # expandable_segments makes torch's caching allocator hand out memory
+        # that cannot be exported via _share_cuda_, so the IPC export below would
+        # die mid-way with an opaque CUDA error. Fail fast with an actionable
+        # message before touching the device. vmm_fd copies the weights into
+        # allocations of its own, so it works with either allocator setting.
+        if self.transport_name == TORCH_IPC_BACKEND:
+            self._assert_ipc_compatible_allocator()
+
+        model_config, load_config = self._prepare_load()
+
+        from .config import build_load_spec, path_checkpoint_id
+
         # Describe the weights before loading them. Loading may mutate
         # hf_config.quantization_config (e.g. via process_weights_after_loading),
         # which would produce a different hash than what the engine computes
@@ -438,13 +451,6 @@ class WeightCacheDaemon:
         current_platform.empty_cache()
         memory_before_load = torch.cuda.memory_reserved(self.gpu_id)
 
-        # Build load config
-        load_config = LoadConfig(
-            load_format=self.load_format,
-            model_loader_extra_config=self.model_loader_extra_config,
-            tp_rank=self.tp_rank,
-        )
-
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
             f"Loading model from disk: {self.model_path}"
@@ -452,7 +458,11 @@ class WeightCacheDaemon:
         tic = time.perf_counter()
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
-        from sglang.srt.model_loader.loader import resolve_model_shared_experts
+        from sglang.srt.configs.device_config import DeviceConfig
+        from sglang.srt.model_loader.loader import (
+            get_model_loader,
+            resolve_model_shared_experts,
+        )
         from sglang.srt.runtime_context import get_model
 
         # No runner selects this model's values: bind its layout for the build.
@@ -603,6 +613,11 @@ class WeightCacheDaemon:
             _ROPE_DICT.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        # Persistence must survive the round trip: without it the client
+        # registers non-persistent buffers (e.g. rotary cos_sin_cache) as
+        # persistent, changing the loaded model's state_dict shape.
+        for name, entry in self.state_entries.items():
+            entry["persistent"] = name in state_dict_names
         if preserve_aiter_shuffle:
             for name, entry in self.state_entries.items():
                 if param_flags.get(name):

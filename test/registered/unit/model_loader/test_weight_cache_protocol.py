@@ -45,11 +45,14 @@ from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 from sglang.srt.weight_cache.protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
+    UnsupportedQuantForIPCError,
+    check_ipc_quant_support,
     check_protocol_version,
     get_ready_path,
     get_socket_path,
     handshake_with_daemon,
     hash_quant_config,
+    is_ipc_quant_supported,
     load_spec_mismatches,
     recv_msg,
     send_msg,
@@ -1035,6 +1038,33 @@ class TestGlobalRankAndPaths(CustomTestCase):
         self.assertNotEqual(get_socket_path("gpu-aaa"), get_socket_path("gpu-bbb"))
         self.assertTrue(get_socket_path("gpu-aaa").endswith("gpu-aaa.sock"))
         self.assertTrue(get_ready_path("gpu-aaa").endswith("gpu-aaa.ready"))
+
+
+class TestIpcQuantAllowlist(CustomTestCase):
+    def test_block_fp8_rejected_when_ue8m0_repack_active(self):
+        # On SM100+ with DeepGEMM active, post-processing repacks
+        # weight_scale_inv to packed UE8M0 (shape/dtype change) that the
+        # meta-init client cannot reproduce; block-FP8 must be rejected there.
+        block_fp8 = {"weight_block_size": [128, 128]}
+        with mock.patch(
+            "sglang.srt.weight_cache.protocol._deepgemm_ue8m0_active",
+            return_value=True,
+        ):
+            self.assertFalse(is_ipc_quant_supported("fp8", block_fp8))
+        with mock.patch(
+            "sglang.srt.weight_cache.protocol._deepgemm_ue8m0_active",
+            return_value=False,
+        ):
+            self.assertTrue(is_ipc_quant_supported("fp8", block_fp8))
+
+    def test_fp4_experts_rejected_regardless_of_quant_method(self):
+        # MXFP4 routed experts are flagged on model_config, not in hf
+        # quantization_config, and must not bypass the gate (#39762).
+        fp4 = SimpleNamespace(is_fp4_experts=True)
+        with self.assertRaises(UnsupportedQuantForIPCError):
+            check_ipc_quant_support("", None, where="daemon", model_config=fp4)
+        no_fp4 = SimpleNamespace(is_fp4_experts=False)
+        check_ipc_quant_support("", None, where="daemon", model_config=no_fp4)
 
 
 class TestCleanupStaleDaemonFiles(CustomTestCase):

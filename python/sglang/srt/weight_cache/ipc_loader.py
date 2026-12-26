@@ -382,7 +382,9 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
     @staticmethod
-    def _set_module_tensor(model, name, tensor, is_param=True, *, aiter_shuffled=False):
+    def _set_module_tensor(
+        model, name, tensor, is_param=True, *, persistent=True, aiter_shuffled=False
+    ):
         """Replace or register a parameter/buffer in the model by its full dotted name.
 
         This is necessary because setting param.data on a meta-device tensor
@@ -416,7 +418,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 del obj._parameters[leaf_name]
             elif hasattr(obj, leaf_name) and leaf_name not in obj._buffers:
                 delattr(obj, leaf_name)
-            obj.register_buffer(leaf_name, tensor)
+            obj.register_buffer(leaf_name, tensor, persistent=persistent)
 
     def _bind_entries(self, model: nn.Module, entries) -> nn.Module:
         """Bind the daemon's tensors to a meta model and check every parameter and buffer."""
@@ -454,6 +456,9 @@ class WeightCacheModelLoader(BaseModelLoader):
         for name, entry in entries.items():
             imported_tensor = self._transport_backend.import_tensor(entry)
             is_param = entry.get("is_param", True)
+            # Default True keeps compatibility with daemons predating the
+            # persistence flag.
+            persistent = entry.get("persistent", True)
 
             if name in existing_names:
                 # Existing parameter/buffer — validate shape/dtype
@@ -478,6 +483,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 name,
                 imported_tensor,
                 is_param=is_param,
+                persistent=persistent,
                 aiter_shuffled=entry.get("aiter_shuffled") is True,
             )
             imported_refs.append(imported_tensor)
@@ -490,11 +496,12 @@ class WeightCacheModelLoader(BaseModelLoader):
             raise RuntimeError(
                 f"[WeightCacheModelLoader] {len(mismatched)} tensor(s) have "
                 f"shape/dtype mismatch between the IPC daemon and the "
-                f"meta-initialized model. The quantization method passed the "
-                f"IPC allowlist gate (check_ipc_quant_support), so this is NOT an "
-                f"unsupported-quant case — it indicates the daemon's weight "
-                f"fingerprint is incomplete or the daemon/client configs drifted "
-                f"(a bug to fix), not merely uninitialized weights:\n"
+                f"meta-initialized model. The model passed the IPC admission "
+                f"gate (check_ipc_quant_support), so either an unsupported "
+                f"post-load layout bypassed the gate (a gate gap to fix), the "
+                f"daemon's weight fingerprint is incomplete, or the "
+                f"daemon/client configs drifted — not merely uninitialized "
+                f"weights:\n"
                 + "\n".join(mismatched)
             )
 
