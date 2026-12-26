@@ -68,6 +68,7 @@ class K2V3Detector(BaseFormatDetector):
         r"<ifm\|arg_value>(.*?)</ifm\|arg_value>",
         re.DOTALL,
     )
+    _JSON_STRING_PATTERN = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
 
     def __init__(self) -> None:
         super().__init__()
@@ -213,7 +214,7 @@ class K2V3Detector(BaseFormatDetector):
 
             body_start = len(self._TOOL_CALL_START)
             end = self._find_end_outside_arg_value(
-                self._buffer, self._TOOL_CALL_END, body_start
+                self._buffer, self._TOOL_CALL_END, body_start, final=flush
             )
             if end == -1:
                 if flush:
@@ -233,24 +234,76 @@ class K2V3Detector(BaseFormatDetector):
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
-    def _find_end_outside_arg_value(self, text: str, token: str, start: int) -> int:
+    def _find_end_outside_arg_value(
+        self, text: str, token: str, start: int, *, final: bool = True
+    ) -> int:
         """Locate a closing tag, skipping literal occurrences inside argument
-        values: a value may quote the model's own tool-call framing.
+        values: an XML value may quote the model's own tool-call framing, and
+        a JSON string may quote any tag.
+
+        An XML value whose own closing tag never arrives before the next call
+        opener is malformed: its block must end at the first closing tag so
+        framing rejects it, rather than swallowing the next well-formed call.
+        While streaming (final=False), an open value with no next call opener
+        yet is ambiguous and holds the block until more text arrives.
         """
-        cursor = start
-        while True:
-            end = text.find(token, cursor)
+        i = start
+        block_is_json = self._body_looks_json(text, i)
+        while i < len(text):
+            if block_is_json:
+                end = text.find(token, i)
+                quote = text.find('"', i)
+                next_call = text.find(self._TOOL_CALL_START, i)
+                if (
+                    end != -1
+                    and (quote == -1 or end < quote)
+                    and (next_call == -1 or end < next_call)
+                ):
+                    return end
+                if next_call != -1 and (quote == -1 or next_call < quote):
+                    i = next_call + len(self._TOOL_CALL_START)
+                    block_is_json = self._body_looks_json(text, i)
+                    continue
+                if quote == -1:
+                    return -1
+                match = self._JSON_STRING_PATTERN.match(text, quote)
+                if match is None:
+                    return -1
+                i = match.end()
+                continue
+
+            end = text.find(token, i)
             if end == -1:
                 return -1
-            value_start = text.find(self._ARG_VALUE_START, cursor)
+            value_start = text.find(self._ARG_VALUE_START, i)
+            next_call = text.find(self._TOOL_CALL_START, i)
+            if (
+                next_call != -1
+                and next_call < end
+                and (value_start == -1 or next_call < value_start)
+            ):
+                i = next_call + len(self._TOOL_CALL_START)
+                block_is_json = self._body_looks_json(text, i)
+                continue
             if value_start == -1 or value_start > end:
                 return end
-            value_end = text.find(
-                self._ARG_VALUE_END, value_start + len(self._ARG_VALUE_START)
-            )
-            if value_end == -1:
+            value_body = value_start + len(self._ARG_VALUE_START)
+            value_end = text.find(self._ARG_VALUE_END, value_body)
+            next_call = text.find(self._TOOL_CALL_START, value_body)
+            if value_end != -1 and (next_call == -1 or value_end < next_call):
+                i = value_end + len(self._ARG_VALUE_END)
+                continue
+            if not final and next_call == -1:
                 return -1
-            cursor = value_end + len(self._ARG_VALUE_END)
+            return end
+        return -1
+
+    @staticmethod
+    def _body_looks_json(text: str, start: int) -> bool:
+        # Same self-describing framing rule as _parse_block.
+        while start < len(text) and text[start].isspace():
+            start += 1
+        return start < len(text) and text[start] in "{["
 
     def _parse_complete_region(
         self, text: str, tools: List[Tool]
