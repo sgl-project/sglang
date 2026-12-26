@@ -93,7 +93,7 @@ class TestShortNames(CustomTestCase):
                 "Muse-Glimmer-30B:nvfp4",
                 "NVIDIA B300",
                 1,
-                "RadixArk/Muse-Glimmer-NVFP4",
+                "nvidia/Muse-Glimmer-30B-NVFP4",
             ),
         )
         for name, device, gpus, expected in cases:
