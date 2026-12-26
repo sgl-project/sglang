@@ -7441,7 +7441,7 @@ class Scheduler(
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
-                    and self.tree_cache.linker.prefetches
+                    and self.tree_cache.linker.has_pending_prefetches()
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -7484,12 +7484,15 @@ class Scheduler(
         self.metrics_reporter.record_scheduler_idle()
 
     def process_paused_linker_io(self) -> None:
-        """Commit external-linker offload ACKs while the loop is paused."""
+        """Drain external-linker offloads and prefetches while the loop is paused."""
         # is_fully_idle waits for them, and only batch scheduling polls them otherwise.
         if (
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None
-            and self.tree_cache.linker.pending_offloads
+            and (
+                self.tree_cache.linker.pending_offloads
+                or self.tree_cache.linker.has_pending_prefetches()
+            )
         ):
             self.tree_cache.check_hicache_events()
 
@@ -7586,7 +7589,9 @@ class Scheduler(
             ):
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
-                idle &= not linker.prefetches and not linker.pending_offloads
+                idle &= (
+                    not linker.has_pending_prefetches() and not linker.pending_offloads
+                )
 
         return idle
 
