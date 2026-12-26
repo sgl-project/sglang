@@ -419,11 +419,13 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         from sglang.srt.managers.overlap_utils import RelayPayload
         from sglang.srt.managers.scheduler import Scheduler
         from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.runtime_context import get_context
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         scheduler = object.__new__(Scheduler)
         scheduler.device = "cpu"
         scheduler.draft_worker = None
+        scheduler.schedule_stream = None
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=None)
         )
@@ -443,7 +445,8 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         original_use_mlx = scheduler_module.use_mlx
         scheduler_module.use_mlx = lambda: True
         try:
-            Scheduler.init_overlap(scheduler)
+            with get_context().override_server_args():
+                Scheduler.init_overlap(scheduler)
         finally:
             scheduler_module.use_mlx = original_use_mlx
 
