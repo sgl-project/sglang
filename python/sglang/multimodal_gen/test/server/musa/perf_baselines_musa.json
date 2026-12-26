@@ -6,6 +6,7 @@
     },
     "scenarios": {
         "zimage_image_t2i_musa": {
+            "expected_load_ms": 37731.19,
             "stages_ms": {
                 "InputValidationStage": 0.08,
                 "TextEncodingStage": 3761.4,
@@ -28,6 +29,7 @@
             "estimated_full_test_time_s": 64.6
         },
         "qwen_image_layered_i2i_musa": {
+            "expected_load_ms": 52658.74,
             "stages_ms": {
                 "QwenImageLayeredBeforeDenoisingStage": 287.12,
                 "TimestepPreparationStage": 0.01,
@@ -92,6 +94,7 @@
             "estimated_full_test_time_s": 159.4
         },
         "fast_hunyuan_video_musa": {
+            "expected_load_ms": 45386.44,
             "stages_ms": {
                 "InputValidationStage": 0.08,
                 "TextEncodingStage": 4146.14,
@@ -181,6 +184,7 @@
             "estimated_full_test_time_s": 137.0
         },
         "qwen_image_2512_t2i_musa": {
+            "expected_load_ms": 41316.84,
             "stages_ms": {
                 "InputValidationStage": 0.07,
                 "TextEncodingStage": 849.1,
@@ -384,6 +388,7 @@
             "expected_median_denoise_ms": 2691.24
         },
         "qwen_image_edit_t2i_musa": {
+            "expected_load_ms": 42557.26,
             "stages_ms": {
                 "InputValidationStage": 35.9,
                 "ImageEncodingStage": 7483.38,
@@ -451,6 +456,7 @@
             "estimated_full_test_time_s": 217.0
         },
         "qwen_image_edit_2509_ti2i_musa": {
+            "expected_load_ms": 42628.46,
             "stages_ms": {
                 "InputValidationStage": 125.7,
                 "ImageEncodingStage": 1018.93,

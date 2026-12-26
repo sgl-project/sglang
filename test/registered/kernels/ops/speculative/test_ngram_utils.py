@@ -3,7 +3,9 @@ import sys
 import pytest
 import torch
 
-from sglang.kernels.ops.speculative.tree import reconstruct_indices_from_tree_mask
+from sglang.kernels.ops.speculative.reconstruct_tree import (
+    reconstruct_indices_from_tree_mask_func,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -49,7 +51,7 @@ def test_reconstruct_indices_from_tree_mask():
         dtype=torch.int32,
     ).to(torch.bool)
 
-    reconstruct_indices_from_tree_mask(
+    reconstruct_indices_from_tree_mask_func(
         tree_mask,
         seq_lens,
         positions,  # mutable

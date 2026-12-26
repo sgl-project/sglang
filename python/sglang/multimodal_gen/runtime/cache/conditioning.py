@@ -165,7 +165,8 @@ def _tensor_digest(tensor):
 
 
 def _gpu_tensor_digest(tensor):
-    if not tensor.is_cuda:
+    # TorchADA also reports is_cuda for MUSA, but this Triton kernel is CUDA-only.
+    if not tensor.is_cuda or (current_platform.is_musa() and tensor.is_musa):
         return _tensor_digest(tensor)
     from sglang.kernels.ops.memory.gpu_tensor_hash_blake3 import gpu_tensor_blake3
 
