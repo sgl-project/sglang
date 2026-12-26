@@ -34,9 +34,13 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 
 // Dual-half CTA: kHalfWarps warps normalize `embeds`, kHalfWarps warps
 // simultaneously normalize `previous_hidden`. Total block = 2 * kHalfWarps * 32.
-template <int kHalfWarps>
+// kGather (H86): half 0 reads row ids[row] of the embedding table (`embeds` = table base, `embeds_stride` = its
+// row stride) instead of a gathered [M, 4096] embeds tensor: the F.embedding gather (and its id cast) folded in.
+// The loaded values are the same bf16 table rows, so the output is bit-identical to gather + kernel.
+template <int kHalfWarps, int kGather>
 __global__ __launch_bounds__(kHalfWarps * 64) void eh_norm_sm103_bf16_kernel(
     const __nv_bfloat16* __restrict__ embeds,
+    const void* __restrict__ ids,
     const __nv_bfloat16* __restrict__ previous_hidden,
     const __nv_bfloat16* __restrict__ enorm_weight,
     const __nv_bfloat16* __restrict__ hnorm_weight,
@@ -57,8 +61,14 @@ __global__ __launch_bounds__(kHalfWarps * 64) void eh_norm_sm103_bf16_kernel(
   const int local_warp = local_tid >> 5;
   const int lane = local_tid & 31;
 
+  int64_t erow = row;
+  if constexpr (kGather == 1) {
+    erow = static_cast<int64_t>(reinterpret_cast<const int32_t*>(ids)[row]);
+  } else if constexpr (kGather == 2) {
+    erow = reinterpret_cast<const int64_t*>(ids)[row];
+  }
   const __nv_bfloat16* x_row = (half_id == 0)
-      ? (embeds + row * embeds_stride)
+      ? (embeds + erow * embeds_stride)
       : (previous_hidden + row * prev_stride);
   const __nv_bfloat16* w_ptr = (half_id == 0) ? enorm_weight : hnorm_weight;
   __nv_bfloat16* out_row = output + row * output_stride + half_id * kHidden;
@@ -118,6 +128,21 @@ __global__ __launch_bounds__(kHalfWarps * 64) void eh_norm_sm103_bf16_kernel(
   }
 }
 
+template <int kGather>
+void launch_eh_norm(int M, int64_t half_warps, cudaStream_t stream, const __nv_bfloat16* e_ptr, const void* ids,
+                    const __nv_bfloat16* p_ptr, const __nv_bfloat16* ew_ptr, const __nv_bfloat16* hw_ptr,
+                    __nv_bfloat16* o_ptr, int64_t se, int64_t sp, int64_t so, float eps_f) {
+  if (half_warps == 2) {
+    eh_norm_sm103_bf16_kernel<2, kGather><<<M, 128, 0, stream>>>(e_ptr, ids, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
+  } else if (half_warps == 4) {
+    eh_norm_sm103_bf16_kernel<4, kGather><<<M, 256, 0, stream>>>(e_ptr, ids, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
+  } else if (half_warps == 8) {
+    eh_norm_sm103_bf16_kernel<8, kGather><<<M, 512, 0, stream>>>(e_ptr, ids, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
+  } else {
+    TORCH_CHECK(false, "eh_norm_sm103: half_warps must be 2, 4, or 8");
+  }
+}
+
 }  // namespace
 
 void eh_norm_sm103_run(
@@ -156,17 +181,52 @@ void eh_norm_sm103_run(
   const int64_t so = output.stride(0);
   const float eps_f = static_cast<float>(eps);
 
-  if (half_warps == 2) {
-    eh_norm_sm103_bf16_kernel<2><<<M, 128, 0, stream>>>(e_ptr, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
-  } else if (half_warps == 4) {
-    eh_norm_sm103_bf16_kernel<4><<<M, 256, 0, stream>>>(e_ptr, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
-  } else if (half_warps == 8) {
-    eh_norm_sm103_bf16_kernel<8><<<M, 512, 0, stream>>>(e_ptr, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
+  launch_eh_norm<0>(M, half_warps, stream, e_ptr, nullptr, p_ptr, ew_ptr, hw_ptr, o_ptr, se, sp, so, eps_f);
+}
+
+void eh_norm_sm103_gather_run(
+    torch::Tensor ids,
+    torch::Tensor table,
+    torch::Tensor previous_hidden,
+    torch::Tensor enorm_weight,
+    torch::Tensor hnorm_weight,
+    torch::Tensor output,
+    double eps,
+    int64_t half_warps) {
+  TORCH_CHECK(ids.is_cuda() && ids.dim() == 1 && ids.is_contiguous(), "ids must be contiguous CUDA [M]");
+  TORCH_CHECK(ids.scalar_type() == torch::kInt32 || ids.scalar_type() == torch::kInt64, "ids must be int32/int64");
+  TORCH_CHECK(table.is_cuda() && table.scalar_type() == torch::kBFloat16 && table.dim() == 2 &&
+              table.size(1) == kHidden && table.stride(1) == 1, "table must be CUDA bf16 [V, 4096]");
+  TORCH_CHECK(previous_hidden.is_cuda() && previous_hidden.scalar_type() == torch::kBFloat16 &&
+              previous_hidden.dim() == 2 && previous_hidden.size(1) == kHidden && previous_hidden.stride(1) == 1,
+              "prev must be CUDA bf16 [M, 4096]");
+  TORCH_CHECK(previous_hidden.size(0) == ids.size(0), "ids / previous_hidden rows mismatch");
+  TORCH_CHECK(enorm_weight.scalar_type() == torch::kBFloat16 && hnorm_weight.scalar_type() == torch::kBFloat16,
+              "norm weights must be bf16");
+  TORCH_CHECK(output.scalar_type() == torch::kBFloat16 && output.size(0) == ids.size(0) &&
+              output.size(1) == kHidden * 2 && output.stride(1) == 1, "output must be bf16 [M, 8192]");
+  const int M = static_cast<int>(ids.size(0));
+  if (M == 0) {
+    return;
+  }
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(table.device().index());
+  const auto* t_ptr = reinterpret_cast<const __nv_bfloat16*>(table.data_ptr());
+  const auto* p_ptr = reinterpret_cast<const __nv_bfloat16*>(previous_hidden.data_ptr());
+  const auto* ew_ptr = reinterpret_cast<const __nv_bfloat16*>(enorm_weight.data_ptr());
+  const auto* hw_ptr = reinterpret_cast<const __nv_bfloat16*>(hnorm_weight.data_ptr());
+  auto* o_ptr = reinterpret_cast<__nv_bfloat16*>(output.data_ptr());
+  const float eps_f = static_cast<float>(eps);
+  if (ids.scalar_type() == torch::kInt32) {
+    launch_eh_norm<1>(M, half_warps, stream, t_ptr, ids.data_ptr(), p_ptr, ew_ptr, hw_ptr, o_ptr, table.stride(0),
+                      previous_hidden.stride(0), output.stride(0), eps_f);
   } else {
-    TORCH_CHECK(false, "eh_norm_sm103: half_warps must be 2, 4, or 8");
+    launch_eh_norm<2>(M, half_warps, stream, t_ptr, ids.data_ptr(), p_ptr, ew_ptr, hw_ptr, o_ptr, table.stride(0),
+                      previous_hidden.stride(0), output.stride(0), eps_f);
   }
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("eh_norm_sm103_run", &eh_norm_sm103_run, "SM103 dual-half parallel fused EH RMSNorm (H=4096 BF16)");
+  m.def("eh_norm_sm103_gather_run", &eh_norm_sm103_gather_run,
+        "H86: embedding gather (ids -> table rows) + SM103 dual-half fused EH RMSNorm (H=4096 BF16)");
 }

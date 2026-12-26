@@ -58,6 +58,11 @@ logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_H86_EMBED_EH_NORM = (
+    os.environ.get("SGLANG_OPT_H86_EMBED_EH_NORM", "0") == "1"
+    and os.environ.get("SGLANG_OPT_EH_NORM_SM103", "0") == "1"
+)
+_H86_LOGGED = [False]
 
 
 def _request_nextn_moe_defer_finalize(decoder: nn.Module) -> None:
@@ -242,14 +247,20 @@ class DeepseekModelNextN(nn.Module):
                 ),
             )
 
+            eh_input = None
             if input_embeds is None:
-                input_embeds = self.embed_input_ids(input_ids, forward_batch)
-            hidden_states = input_embeds
-
-            if hidden_states.shape[0] > 0:
-                hidden_states = self._project_with_target_hidden(
-                    hidden_states, forward_batch=forward_batch
-                )
+                eh_input = self._h86_embed_eh_norm(input_ids, forward_batch)
+                if eh_input is None:
+                    input_embeds = self.embed_input_ids(input_ids, forward_batch)
+            if eh_input is not None:
+                # H86: embedding gather folded into the eh_norm kernel (bit-exact).
+                hidden_states = self._eh_project(eh_input)
+            else:
+                hidden_states = input_embeds
+                if hidden_states.shape[0] > 0:
+                    hidden_states = self._project_with_target_hidden(
+                        hidden_states, forward_batch=forward_batch
+                    )
 
             residual_batch.start(forward_batch)
             index_topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
@@ -324,11 +335,61 @@ class DeepseekModelNextN(nn.Module):
                 ),
                 dim=-1,
             )
+        return self._eh_project(eh_input)
+
+    def _eh_project(self, eh_input: torch.Tensor) -> torch.Tensor:
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
         else:
             hidden_states = self.eh_proj(eh_input)
         return hidden_states
+
+    def _h86_embed_eh_norm(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_OPT_H86_EMBED_EH_NORM: ``eh_norm(embed_tokens(input_ids), prev_hidden)`` in one launch when the
+        embedding is a replicated, unquantized BF16 table (SGLANG_ENABLE_EMBED_REPLICATION=1) and no
+        multimodal embeddings are carried; else None (the stock gather + eh_norm path)."""
+        if not _H86_EMBED_EH_NORM or not _is_cuda or self.rot_weight is not None:
+            return None
+        if forward_batch.mm_input_embeds is not None:
+            return None
+        emb = self.embed_tokens
+        if getattr(emb, "tp_size", None) != 1 or getattr(emb, "output_dtype", None) is not None:
+            return None
+        from sglang.srt.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
+        if not isinstance(emb.quant_method, UnquantizedEmbeddingMethod):
+            return None
+        spec_info = forward_batch.spec_info
+        prev = getattr(spec_info, "hidden_states", None) if spec_info is not None else None
+        if prev is None or input_ids is None or input_ids.shape[0] == 0:
+            return None
+        from sglang.kernels.ops.layernorm.eh_norm_sm103 import (
+            embed_eh_norm_sm103_supported,
+            fused_embed_eh_norm_sm103,
+        )
+
+        if not embed_eh_norm_sm103_supported(
+            input_ids, emb.weight, prev, self.enorm.weight, self.hnorm.weight
+        ):
+            return None
+        from sglang.srt.utils.async_probe import maybe_detect_oob
+
+        maybe_detect_oob(input_ids, 0, emb.num_embeddings, "NextN H86 embed id")
+        if not _H86_LOGGED[0]:
+            _H86_LOGGED[0] = True
+            logger.info("H86 embed+eh_norm fused: in use (M=%d)", input_ids.shape[0])
+        return fused_embed_eh_norm_sm103(
+            input_ids,
+            emb.weight,
+            prev,
+            self.enorm.weight,
+            self.hnorm.weight,
+            self.enorm.variance_epsilon,
+        )
 
 
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):

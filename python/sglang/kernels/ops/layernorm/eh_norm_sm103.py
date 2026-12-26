@@ -131,3 +131,73 @@ def fused_eh_norm_sm103(
         hw,
     )
     return output
+
+
+def is_embed_eh_norm_fused_enabled() -> bool:
+    """SGLANG_OPT_H86_EMBED_EH_NORM=1 (needs SGLANG_OPT_EH_NORM_SM103=1): the NextN draft's embedding gather
+    (and its id cast) runs inside the eh_norm kernel. Bit-exact (same table rows, same kernel math)."""
+    return is_eh_norm_sm103_enabled() and os.environ.get("SGLANG_OPT_H86_EMBED_EH_NORM", "0") == "1"
+
+
+def embed_eh_norm_sm103_supported(
+    input_ids: torch.Tensor,
+    table: torch.Tensor,
+    previous_hidden: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+) -> bool:
+    return (
+        input_ids.is_cuda
+        and input_ids.dim() == 1
+        and input_ids.is_contiguous()
+        and input_ids.dtype in (torch.int32, torch.int64)
+        and table.is_cuda
+        and table.dtype == torch.bfloat16
+        and table.dim() == 2
+        and table.shape[1] == 4096
+        and table.stride(1) == 1
+        and previous_hidden.dtype == torch.bfloat16
+        and previous_hidden.dim() == 2
+        and previous_hidden.shape[0] == input_ids.shape[0]
+        and previous_hidden.shape[1] == 4096
+        and previous_hidden.stride(1) == 1
+        and enorm_weight.dtype == torch.bfloat16
+        and hnorm_weight.dtype == torch.bfloat16
+    )
+
+
+def fused_embed_eh_norm_sm103(
+    input_ids: torch.Tensor,
+    table: torch.Tensor,
+    previous_hidden: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float,
+    *,
+    output: Optional[torch.Tensor] = None,
+    half_warps: Optional[int] = None,
+) -> torch.Tensor:
+    """``fused_eh_norm_sm103(table[input_ids], previous_hidden, ...)`` in one launch (H86)."""
+    if output is None:
+        output = torch.empty(
+            (input_ids.shape[0], 8192), dtype=table.dtype, device=table.device
+        )
+    if input_ids.shape[0] == 0:
+        return output
+    ext = _load_extension()
+    hw = (
+        int(envs.SGLANG_OPT_EH_NORM_SM103_HALF_WARPS.get())
+        if half_warps is None
+        else int(half_warps)
+    )
+    ext.eh_norm_sm103_gather_run(
+        input_ids,
+        table,
+        previous_hidden,
+        enorm_weight,
+        hnorm_weight,
+        output,
+        float(eps),
+        hw,
+    )
+    return output
