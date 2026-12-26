@@ -95,6 +95,11 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
 
         return model_ops
 
+    def get_dots3_model_ops(self):
+        from sglang.srt.hardware_backend.npu.dots3 import model_ops
+
+        return model_ops
+
     def get_dispatch_key_name(self) -> str:
         return "npu"
 

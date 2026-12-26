@@ -153,6 +153,10 @@ class SRTPlatform(DeviceMixin):
         """Optional DeepSeek V4 model operations; None keeps the native model path."""
         return None
 
+    def get_dots3_model_ops(self):
+        """Optional Dots3 model operations; None keeps the native model path."""
+        return None
+
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
 

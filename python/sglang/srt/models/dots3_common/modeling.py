@@ -54,6 +54,13 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
+from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_enabled,
+    dsa_token_shard_redistribute_heads,
+    dsa_token_shard_restore_tokens,
+    dsa_token_shard_slice,
+    get_dsa_token_shard_plan,
+)
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -112,6 +119,7 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
 )
 from sglang.srt.models.dots3_common.fp8 import per_token_group_quant_einsum_fp8
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -122,6 +130,7 @@ from sglang.srt.utils import (
     LazyValue,
     ceil_align,
     ceil_div,
+    get_device_module,
     is_cuda,
     log_info_on_rank0,
 )
@@ -139,8 +148,8 @@ else:
 
 
 def _require_cuda() -> None:
-    if not _is_cuda:
-        raise RuntimeError("Dots3 model only supports CUDA backend.")
+    if not (_is_cuda or current_platform.get_dots3_model_ops() is not None):
+        raise RuntimeError("Dots3 model only supports CUDA or Ascend NPU backend.")
 
 
 logger = logging.getLogger(__name__)
@@ -248,7 +257,10 @@ class Dots3MoEGate(nn.Module):
 
     def forward(self, hidden_states):
         # Use the fused router only for its tuned shapes.
-        if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
+        if (
+            tiny_gemm_bf16 is not None
+            and hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens
+        ):
             logits = tiny_gemm_bf16(hidden_states, self.weight)
         else:
             logits = F.linear(hidden_states, self.weight, None)
@@ -309,6 +321,7 @@ class Dots3MoE(nn.Module):
             num_expert_group=config.n_group,
             topk_group=config.topk_group,
             correction_bias=self.gate.e_score_correction_bias,
+            scoring_func=config.scoring_func,
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
         )
@@ -399,7 +412,8 @@ class Dots3MoE(nn.Module):
 
         torch.add(final_hidden_states, shared_output, out=final_hidden_states_out)
         final_hidden_states = final_hidden_states_out
-        sm.tag(final_hidden_states)
+        if sm is not None and hasattr(sm, "tag"):
+            sm.tag(final_hidden_states)
         return final_hidden_states
 
     def forward_normal(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -418,7 +432,8 @@ class Dots3MoE(nn.Module):
                 final_hidden_states_out = torch.empty_like(final_hidden_states)
             torch.add(final_hidden_states, shared_output, out=final_hidden_states_out)
             final_hidden_states = final_hidden_states_out
-            sm.tag(final_hidden_states)
+            if sm is not None and hasattr(sm, "tag"):
+                sm.tag(final_hidden_states)
         return final_hidden_states
 
     def forward_deepep(
@@ -679,6 +694,23 @@ class Dots3AttentionMLA(nn.Module):
             prefix=add_prefix("attn_mqa", prefix),
             sliding_window_size=self.sliding_window_size,
         )
+        # DSA token-shard (Ascend NPU only, attn_tp > 1) gathers all Q heads onto
+        # each rank's token slice, so attention runs with full num_heads.
+        self.attn_mqa_for_dsa_token_shard = (
+            RadixAttention(
+                num_heads=self.num_heads,
+                head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+                scaling=self.scaling,
+                num_kv_heads=1,
+                layer_id=self.layer_id,
+                v_head_dim=self.kv_lora_rank,
+                quant_config=quant_config,
+                prefix=add_prefix("attn_mqa", prefix),
+                sliding_window_size=self.sliding_window_size,
+            )
+            if self.use_nsa and dsa_token_shard_enabled()
+            else None
+        )
 
         self.attn_mha = RadixAttention(
             num_heads=self.num_local_heads,
@@ -740,22 +772,38 @@ class Dots3AttentionMLA(nn.Module):
             backend = backend.selected_swa_backend(forward_batch)
         elif isinstance(backend, HybridAttnBackend):
             backend = backend._select_backend(forward_batch.forward_mode)
+        attention_backend = None
         if isinstance(backend, DotsSWAMLAAttnBackend):
-            backend = backend.selected_backend(forward_batch)
-        backend_name = type(backend).__name__.lower()
-        if "flashattention" in backend_name:
-            attention_backend = "fa3"
-        elif "flashmla" in backend_name:
-            attention_backend = "flashmla"
-        elif "triton" in backend_name:
-            attention_backend = "triton"
-        elif "sparse" in backend_name or self.use_nsa:
-            attention_backend = "nsa"
-        else:
-            raise NotImplementedError(
-                f"Unsupported Dots3 attention backend: {type(backend).__name__}"
-            )
+            if backend.uses_ascend_attention(forward_batch):
+                attention_backend = "ascend"
+            else:
+                backend = backend.selected_backend(forward_batch)
+        if attention_backend is None:
+            backend_name = type(backend).__name__.lower()
+            if "flashattention" in backend_name:
+                attention_backend = "fa3"
+            elif "flashmla" in backend_name:
+                attention_backend = "flashmla"
+            elif "triton" in backend_name:
+                attention_backend = "triton"
+            elif "sparse" in backend_name or self.use_nsa:
+                attention_backend = "nsa"
+            else:
+                raise NotImplementedError(
+                    f"Unsupported Dots3 attention backend: {type(backend).__name__}"
+                )
         self.current_attention_backend = attention_backend
+
+        if attention_backend == "ascend":
+            if self.use_swa:
+                return (
+                    Dots3AttnForwardMethod.MLA
+                    if forward_batch.forward_mode.is_decode_or_idle()
+                    or forward_batch.forward_mode.is_target_verify()
+                    or forward_batch.forward_mode.is_draft_extend_v2()
+                    else Dots3AttnForwardMethod.SWA_MHA
+                )
+            return Dots3AttnForwardMethod.MLA
 
         if attention_backend == "fa3":
             if self.use_swa:
@@ -1052,7 +1100,10 @@ class Dots3AttentionMLA(nn.Module):
                 isinstance(backend, DotsHybridAttnBackend)
                 or (
                     isinstance(backend, DotsSWAMLAAttnBackend)
-                    and backend.uses_flash_attention(forward_batch)
+                    and (
+                        backend.uses_flash_attention(forward_batch)
+                        or backend.uses_ascend_attention(forward_batch)
+                    )
                 )
             )
             and (
@@ -1071,7 +1122,7 @@ class Dots3AttentionMLA(nn.Module):
             attn_output = backend.forward_swa_mla_absorbed(
                 q_input, self.attn_mqa, forward_batch
             )
-        elif self.current_attention_backend in ("fa3", "nsa") or self.use_nsa:
+        elif self.current_attention_backend in ("fa3", "nsa", "ascend") or self.use_nsa:
             assert (
                 not self.use_nsa
                 or topk_indices is not None
@@ -1083,16 +1134,65 @@ class Dots3AttentionMLA(nn.Module):
                 k_nope,
                 k_pe,
             )
-            attn_output = self.attn_mqa(
-                q_nope_out,
-                k_nope,
-                k_nope,
-                forward_batch,
-                q_rope=q_pe,
-                k_rope=k_pe,
-                save_kv_cache=False,
-                **attn_kwargs,
+            dsa_token_shard_plan = (
+                get_dsa_token_shard_plan(forward_batch)
+                if self.attn_mqa_for_dsa_token_shard is not None
+                else None
             )
+            if dsa_token_shard_plan is not None:
+                assert topk_indices is not None, (
+                    "DSA token-shard requires topk_indices from indexer."
+                )
+                dsa_token_shard_rows = q_nope_out.shape[0]
+                q_nope_sharded = dsa_token_shard_redistribute_heads(
+                    q_nope_out, dsa_token_shard_plan
+                )
+                q_pe_sharded = dsa_token_shard_redistribute_heads(
+                    q_pe, dsa_token_shard_plan
+                )
+                topk_is_local = getattr(
+                    forward_batch, "npu_indexer_topk_is_local", False
+                )
+                if topk_is_local:
+                    if topk_indices.shape[0] != dsa_token_shard_plan.rows:
+                        raise RuntimeError(
+                            "top-k is marked local to this rank but carries "
+                            f"{topk_indices.shape[0]} rows, not the plan's "
+                            f"{dsa_token_shard_plan.rows}"
+                        )
+                    attn_topk_indices = topk_indices
+                else:
+                    attn_topk_indices = dsa_token_shard_slice(
+                        topk_indices, dsa_token_shard_plan
+                    )
+                attn_output = self.attn_mqa_for_dsa_token_shard(
+                    q_nope_sharded.contiguous(),
+                    k_nope.contiguous(),
+                    k_nope.contiguous(),
+                    forward_batch,
+                    q_rope=q_pe_sharded.contiguous(),
+                    k_rope=k_pe.contiguous(),
+                    save_kv_cache=False,
+                    topk_indices=attn_topk_indices,
+                )
+                attn_output = dsa_token_shard_restore_tokens(
+                    attn_output.reshape(
+                        dsa_token_shard_plan.rows, -1, self.kv_lora_rank
+                    ),
+                    dsa_token_shard_plan,
+                    dsa_token_shard_rows,
+                )
+            else:
+                attn_output = self.attn_mqa(
+                    q_nope_out,
+                    k_nope,
+                    k_nope,
+                    forward_batch,
+                    q_rope=q_pe,
+                    k_rope=k_pe,
+                    save_kv_cache=False,
+                    **attn_kwargs,
+                )
         elif self.current_attention_backend in {"triton", "flashmla"}:
             q_input = torch.cat([q_nope_out, q_pe], dim=-1)
             k_input = torch.cat([k_nope, k_pe], dim=-1)
@@ -2270,8 +2370,9 @@ class Dots3LanguageModelForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        device_module = get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()
 
     @staticmethod
     def sliding_layer_window_size(config):
