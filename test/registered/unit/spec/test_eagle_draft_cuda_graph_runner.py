@@ -189,6 +189,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             positions=torch.empty(CAPTURE_BS, dtype=torch.int64),
             rids_int=None,
             bootstrap_room_ids_int=None,
+            mamba_sr_keys=None,
             topk_p=torch.empty(CAPTURE_BS, 1, dtype=torch.float32),
             topk_index=torch.empty(CAPTURE_BS, 1, dtype=torch.int64),
             draft_probs=None,
@@ -232,6 +233,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             req_pool_indices=torch.arange(raw_bs, dtype=torch.int32),
             rids_int=None,
             bootstrap_room_ids_int=None,
+            mamba_sr_keys=None,
             sampling_info=None,
             spec_info=SimpleNamespace(
                 topk_p=torch.ones(raw_bs, 1, dtype=torch.float32),
@@ -347,6 +349,30 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         # The raw batch shape is restored once replay finishes.
         self.assertEqual(forward_batch.batch_size, len(raw_seq_lens))
         self.assertEqual(forward_batch.seq_lens_sum, sum(raw_seq_lens))
+
+    def test_padded_replay_pads_and_restores_mamba_sr_keys(self):
+        # The captured GDN rounding reads the keys buffer: real rows carry their
+        # keys, padding rows key 0 (not a stale key), and the raw view comes back.
+        runner = self._build_runner(_RecordingDraftBackend())
+        runner.buffers.mamba_sr_keys = torch.full((CAPTURE_BS,), -1, dtype=torch.int64)
+        seen = []
+
+        def replay_graph_stub(shape_key, forward_batch):
+            seen.append(
+                (
+                    runner.buffers.mamba_sr_keys.tolist(),
+                    forward_batch.mamba_sr_keys.tolist(),
+                )
+            )
+
+        runner._replay_graph = replay_graph_stub
+        forward_batch = self._build_forward_batch([10, 11], 21)
+        forward_batch.mamba_sr_keys = torch.tensor([31, 32], dtype=torch.int64)
+
+        runner.execute(forward_batch)
+
+        self.assertEqual(seen, [([31, 32, 0, 0], [31, 32, 0, 0])])
+        self.assertEqual(forward_batch.mamba_sr_keys.tolist(), [31, 32])
 
     def test_execute_leaves_graph_output_ownership_to_caller(self):
         backend = _RecordingDraftBackend()

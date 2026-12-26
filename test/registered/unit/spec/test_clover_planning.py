@@ -34,6 +34,7 @@ def attention_exec_config():
     return SimpleNamespace(
         features=SimpleNamespace(enable_mis=False),
         deterministic=SimpleNamespace(enable_deterministic_inference=False),
+        mamba=SimpleNamespace(enable_mamba_cache_stochastic_rounding=False),
     )
 
 

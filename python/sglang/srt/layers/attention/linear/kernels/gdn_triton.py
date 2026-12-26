@@ -59,7 +59,15 @@ def _gdn_packed_decode(
     initial_state: torch.Tensor,
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
+    sr_key: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    layer_id: int = 0,
+    sr_seed: int = 0,
+    sr_rounds: int = 0,
+    hv_offset: int = 0,
 ) -> None:
+    # The sr_* arguments select the stochastic-rounding state store (see
+    # GDNStateStochasticRounding.kwargs); sr_key=None keeps round-to-nearest.
     fused_recurrent_gated_delta_rule_packed_decode(
         mixed_qkv=mixed_qkv,
         a=a,
@@ -71,6 +79,12 @@ def _gdn_packed_decode(
         out=out,
         ssm_state_indices=ssm_state_indices,
         use_qk_l2norm_in_kernel=True,
+        sr_key=sr_key,
+        positions=positions,
+        layer_id=layer_id,
+        sr_seed=sr_seed,
+        sr_rounds=sr_rounds,
+        hv_offset=hv_offset,
     )
 
 
@@ -179,6 +193,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
         # boundary). None when radix tracking is off / flag off; the kernel
         # treats None as "no forced flush" (byte-identical to slice 1a/1b).
         replayssm_force_flush = kwargs.get("replayssm_force_flush")
+        # Stochastic rounding of the state store (None when the flag is off).
+        sr = kwargs.get("sr")
         if (
             replayssm_d is not None
             and replayssm_k is not None
@@ -219,6 +235,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=ssm_states,
             out=out,
             ssm_state_indices=cache_indices,
+            **(sr or {}),
         )
 
         # Convert [B, 1, HV, V] → [1, B, HV, V] to match existing output
@@ -292,13 +309,21 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "track_state": kwargs.get("track_state"),
                 "track_chunk_idx": kwargs.get("track_chunk_idx"),
             }
+        # Stochastic rounding of the final-state store (GDNStateStochasticRounding).
+        sr_args = {"sr": kwargs["sr"]} if kwargs.get("sr") is not None else {}
+        if sr_args and (is_cpu() or is_npu() or not inplace_update):
+            raise NotImplementedError(
+                "GDN stochastic rounding of the prefill final state needs the "
+                "Triton chunk kernel with inplace_update"
+            )
         num_state_checkpoints = kwargs.get("num_state_checkpoints") or 0
         # Remember geometry so uses_state_checkpoints stops advertising packed
         # plans for unsupported head sizes after the first extend.
         self._opt_gdn_head_k = int(q.shape[-1])
         self._opt_gdn_head_v = int(v.shape[-1])
         if (
-            inplace_update
+            not sr_args
+            and inplace_update
             and use_qk_l2norm_in_kernel
             and out is None
             and kwargs.get("chunk_indices") is None
@@ -367,6 +392,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **track_args,
             **graph_table_args,
             **output_args,
+            **sr_args,
         )
 
     def target_verify(
@@ -429,6 +455,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
             **tuple_args,
+            # Stochastic rounding of the per-draft-token state store (None when
+            # the flag is off).
+            **(kwargs.get("sr") or {}),
         )
 
 
