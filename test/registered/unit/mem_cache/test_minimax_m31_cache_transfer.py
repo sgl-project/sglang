@@ -99,6 +99,7 @@ class CopyingKVManager:
     enable_custom_mem_pool = False
     pp_size = 1
     max_transfer_batch_indices = 0
+    max_transfer_batch_descriptors = 0
     kv_args = SimpleNamespace(prefill_start_layer=0)
 
     def __init__(self, src_ptrs, dst_ptrs):

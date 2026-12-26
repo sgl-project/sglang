@@ -216,7 +216,11 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     result = redact_server_args_secrets(server_args.resolved_dict())
     result["launch_command"] = server_args.launch_command
     result.update(scheduler_info)
-    result["kv_events"] = describe_kv_events_publisher(server_args)
+    kv_events = describe_kv_events_publisher(server_args)
+    dp_rank_hosts = result.pop("kv_events_dp_rank_hosts", None)
+    if kv_events is not None and dp_rank_hosts:
+        kv_events["dp_rank_hosts"] = list(dp_rank_hosts)
+    result["kv_events"] = kv_events
     # A PD prefill answers a request naming no bootstrap host and asking for at
     # most one token by itself; sgl-router reads this before sending one.
     result["prefill_answers_alone"] = (

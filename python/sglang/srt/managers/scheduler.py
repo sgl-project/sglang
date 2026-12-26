@@ -118,6 +118,9 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.kv_events import (
+    gather_kv_events_dp_rank_hosts,
+)
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
@@ -2506,6 +2509,8 @@ class Scheduler(
                     self.page_size * get_parallel().dcp_size
                 )
             )
+        if getattr(self, "kv_events_dp_rank_hosts", None):
+            result_dict["kv_events_dp_rank_hosts"] = self.kv_events_dp_rank_hosts
         return result_dict
 
     def release_host_resources(self) -> None:
@@ -3671,6 +3676,7 @@ class Scheduler(
             local_relay=self._hosts_rust_server()
             and get_serving().grpc_port is not None,
         )
+        self.kv_events_dp_rank_hosts = gather_kv_events_dp_rank_hosts(self.server_args)
 
     def init_load_publisher(self) -> None:
         # Router-facing load reporting; rank gating and no-op fallback live
