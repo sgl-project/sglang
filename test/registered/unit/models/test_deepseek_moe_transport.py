@@ -258,7 +258,7 @@ class TestV4ReductionPolicy(CustomTestCase):
         policies = ("ar", "rs", "rsv", "rs+rsv")
         cases = (
             ({}, ("ar", "rs", "ar", "rs")),
-            ({"ep": True}, ("ar", "rs", "rsv", "rsv")),
+            ({"ep": True}, ("ar", "rs", "rsv", "rs")),
             ({"max_len": False, "variable": True}, ("ar", "ar", "rsv", "rsv")),
             ({"tp": 4}, ("ar", "ar", "ar", "ar")),
         )
