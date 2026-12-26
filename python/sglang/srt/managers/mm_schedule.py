@@ -20,7 +20,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
 )
-from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
+from sglang.srt.runtime_context import get_exec, get_mm, get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
 from sglang.srt.utils.async_probe import maybe_assert_sum
 
@@ -1329,6 +1329,24 @@ def _encode_frame_group_request(
     return slices
 
 
+def _batch_vit_across_requests() -> bool:
+    """Whether chunked prefill encodes the images of all requests in one ViT call."""
+    if _is_xpu:
+        return False
+    if not _is_hip:
+        return True
+    # ROCm CI regressed with one large cross-request ViT batch, so ROCm batches
+    # only where the DP encoder splits it over several attention-TP ranks, and not
+    # where outputs must not depend on other requests (deterministic inference) or
+    # where each batch composition would capture its own ViT CUDA graph.
+    return (
+        get_mm().mm_enable_dp_encoder
+        and get_parallel().attn_tp_size > 1
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+    )
+
+
 def _get_chunked_prefill_embedding(
     data_embedding_func: DataEmbeddingFunc,
     embedding_items: List[MultimodalDataItem],
@@ -1353,6 +1371,7 @@ def _get_chunked_prefill_embedding(
     full_path_requests = []  # per-request encoding (EVS etc.)
     frame_group_requests = []  # long videos, per request
     all_chunks: List[Tuple[int, torch.Tensor]] = []
+    batch_vit = _batch_vit_across_requests()
 
     for i in range(max_iterations):
         if items_size[i] == items_size[i + 1]:
@@ -1389,9 +1408,9 @@ def _get_chunked_prefill_embedding(
             for item in embedding_items_per_req
         )
         if is_per_image:
-            if _is_hip or _is_xpu:
-                # ROCm CI regressed with one large cross-request ViT batch; keep
-                # the previous per-request path on HIP/XPU while CUDA and NPU use batching.
+            if batch_vit:
+                per_image_requests.append(req_info)
+            else:
                 chunk_slices = _get_chunked_embedding_by_item(
                     data_embedding_func,
                     embedding_items_per_req,
@@ -1401,8 +1420,6 @@ def _get_chunked_prefill_embedding(
                     owner=req_info.owner,
                 )
                 all_chunks.extend((i, chunk) for chunk in chunk_slices)
-            else:
-                per_image_requests.append(req_info)
         else:
             frame_group_request = _plan_frame_groups(
                 data_embedding_func,
