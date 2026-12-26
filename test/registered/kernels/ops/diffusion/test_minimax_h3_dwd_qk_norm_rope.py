@@ -7,6 +7,8 @@ half-dim rotate chains and a packed SwiGLU.  Every fused result must be
 rounding difference.
 """
 
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -115,3 +117,7 @@ def test_dwd_refiner_fused_matches_eager(T):
             g.verified = verified
             g.verified_sigs.clear()
             g.verified_sigs.update(sigs)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
