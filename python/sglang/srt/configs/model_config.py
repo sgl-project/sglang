@@ -42,7 +42,7 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
-from sglang.srt.configs.loop_plan import full_stack_planner
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
@@ -2215,9 +2215,9 @@ class ModelConfig:
         )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
-        planner = full_stack_planner(self.hf_config.architectures)
-        if planner is not None:
-            self.num_attention_layers = planner(self.hf_text_config).num_visits
+        loop_builder = get_full_stack_loop_builder(self.hf_config.architectures)
+        if loop_builder is not None:
+            self.num_attention_layers = loop_builder(self.hf_text_config).num_visits
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)

@@ -3,7 +3,7 @@ from typing import Any, TypedDict
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
-from sglang.srt.configs.loop_plan import LayerVisitPlan, layer_visit_plan
+from sglang.srt.configs.loop_plan import LoopPlan, build_loop_plan
 
 # config.json architectures of the target model; looped checkpoints use the second.
 INKLING2_ARCHS = (
@@ -130,11 +130,11 @@ class Inkling2ModelConfig(InklingModelConfig):
         self._set_cache_layout()
 
     @property
-    def visit_plan(self) -> LayerVisitPlan | None:
+    def loop_plan(self) -> LoopPlan | None:
         if self.loop_config is None:
             return None
         core = self.loop_core_layers
-        return layer_visit_plan(
+        return build_loop_plan(
             self.num_hidden_layers,
             core.start,
             core.stop,
@@ -142,16 +142,16 @@ class Inkling2ModelConfig(InklingModelConfig):
         )
 
     def _set_cache_layout(self) -> None:
-        plan = self.visit_plan
-        cache_layers = (
-            plan.state_layers
+        plan = self.loop_plan
+        cache_layer_ids = (
+            plan.layer_ids_by_slot
             if plan is not None and not self.loop_share_cache
             else range(self.num_hidden_layers)
         )
-        self.num_attention_layers = len(cache_layers)
+        self.num_attention_layers = len(cache_layer_ids)
         self.is_hybrid_swa = True
         self.hybrid_layer_pattern = [
-            int(i in self.local_layer_ids) for i in cache_layers
+            int(i in self.local_layer_ids) for i in cache_layer_ids
         ]
 
     def _validate_loop_config(self, loop_config: Inkling2LoopConfig) -> None:
@@ -198,7 +198,7 @@ class Inkling2ModelConfig(InklingModelConfig):
 
     @property
     def num_layer_visits(self) -> int:
-        plan = self.visit_plan
+        plan = self.loop_plan
         return self.num_hidden_layers if plan is None else plan.num_visits
 
     def cache_layer_id(self, layer_id: int, pass_idx: int = 0) -> int:
@@ -211,10 +211,10 @@ class Inkling2ModelConfig(InklingModelConfig):
         """Conv-state layer of a layer visit; every visit keeps its own."""
         if pass_idx == 0:
             return layer_id
-        plan = self.visit_plan
+        plan = self.loop_plan
         if plan is None:
             raise ValueError("Extra passes require a loop configuration")
-        return plan.state_id(layer_id, pass_idx)
+        return plan.state_slot(layer_id, pass_idx)
 
     @property
     def conv_layer_ids(self) -> list[int]:

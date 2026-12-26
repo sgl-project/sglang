@@ -13,71 +13,90 @@
 # ==============================================================================
 """Static traversal and state numbering for a repeated decoder region."""
 
+from collections.abc import Callable, Sequence
 from functools import lru_cache
+from typing import Any
 
 import msgspec
 
 
 class LayerVisit(msgspec.Struct, frozen=True):
+    """One execution of a physical layer, numbered in forward order."""
+
     visit_id: int
     layer_id: int
     pass_idx: int
 
 
-class LayerVisitPlan(msgspec.Struct, frozen=True):
+class LoopPlan(msgspec.Struct, frozen=True):
+    """Execution order and the unshared state layout for a repeated decoder core."""
+
     prelude: tuple[LayerVisit, ...]
     passes: tuple[tuple[LayerVisit, ...], ...]
     coda: tuple[LayerVisit, ...]
-    state_layers: tuple[int, ...]
+    layer_ids_by_slot: tuple[int, ...]
 
     @property
     def num_visits(self) -> int:
-        return len(self.state_layers)
+        return len(self.layer_ids_by_slot)
 
-    def state_id(self, layer_id: int, pass_idx: int) -> int:
+    def state_slot(self, layer_id: int, pass_idx: int) -> int:
         """Keep first-pass and coda slots at their checkpoint indices."""
-        if not 0 <= layer_id < len(self.prelude) + len(self.passes[0]) + len(self.coda):
+        core = self.passes[0]
+        depth = len(self.prelude) + len(core) + len(self.coda)
+        if not 0 <= layer_id < depth:
             raise ValueError(f"Invalid physical layer {layer_id}")
         if pass_idx == 0:
             return layer_id
-        core = self.passes[0]
         offset = layer_id - core[0].layer_id
         if not (0 < pass_idx < len(self.passes) and 0 <= offset < len(core)):
             raise ValueError(f"Invalid layer {layer_id} on pass {pass_idx}")
-        return self.passes[pass_idx][offset].visit_id + len(self.coda)
+        return depth + (pass_idx - 1) * len(core) + offset
 
 
 @lru_cache(maxsize=32, typed=True)
-def layer_visit_plan(depth: int, start: int, stop: int, passes: int) -> LayerVisitPlan:
-    """Repeat [start, stop) in execution order, appending extra state after all physical layers."""
-    if not 0 <= start < stop <= depth or passes < 1:
-        raise ValueError(f"Invalid loop [{start}, {stop}) x {passes} at depth {depth}")
-    core = tuple(range(start, stop))
-    prelude = tuple(LayerVisit(i, i, 0) for i in range(start))
-    cycles = tuple(
-        tuple(LayerVisit(i + k * len(core), i, k) for i in core) for k in range(passes)
+def build_loop_plan(
+    depth: int, core_start: int, core_end: int, num_passes: int
+) -> LoopPlan:
+    """Repeat [core_start, core_end) and reserve physical slots before extra passes."""
+    if not 0 <= core_start < core_end <= depth or num_passes < 1:
+        raise ValueError(
+            f"Invalid loop [{core_start}, {core_end}) x {num_passes} at depth {depth}"
+        )
+    core = tuple(range(core_start, core_end))
+    prelude = tuple(LayerVisit(i, i, 0) for i in range(core_start))
+    passes = tuple(
+        tuple(
+            LayerVisit(layer_id + pass_idx * len(core), layer_id, pass_idx)
+            for layer_id in core
+        )
+        for pass_idx in range(num_passes)
     )
-    extra = core * (passes - 1)
-    coda = tuple(LayerVisit(i + len(extra), i, 0) for i in range(stop, depth))
-    return LayerVisitPlan(prelude, cycles, coda, tuple(range(depth)) + extra)
+    extra_layers = core * (num_passes - 1)
+    coda = tuple(
+        LayerVisit(i + len(extra_layers), i, 0) for i in range(core_end, depth)
+    )
+    return LoopPlan(prelude, passes, coda, tuple(range(depth)) + extra_layers)
 
 
-def iquest_plan(config) -> LayerVisitPlan:
+def build_iquest_loop_plan(config) -> LoopPlan:
     depth = config.num_hidden_layers
-    return layer_visit_plan(depth, 0, depth, getattr(config, "loop_num", 2))
+    return build_loop_plan(depth, 0, depth, getattr(config, "loop_num", 2))
 
 
-def nanbeige_plan(config) -> LayerVisitPlan:
+def build_nanbeige_loop_plan(config) -> LoopPlan:
     depth = config.num_hidden_layers
-    return layer_visit_plan(depth, 0, depth, config.num_loops)
+    return build_loop_plan(depth, 0, depth, config.num_loops)
 
 
-def full_stack_planner(architectures):
+def get_full_stack_loop_builder(
+    architectures: Sequence[str],
+) -> Callable[[Any], LoopPlan] | None:
     if "IQuestLoopCoderForCausalLM" in architectures:
-        return iquest_plan
+        return build_iquest_loop_plan
     if (
         "NanbeigeForCausalLM" in architectures
         or "NanbeigeForSequenceClassification" in architectures
     ):
-        return nanbeige_plan
+        return build_nanbeige_loop_plan
     return None

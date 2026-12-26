@@ -57,7 +57,7 @@ def test_loop_sharing_preserves_visit_and_convolution_order():
     )
     for share in (False, True):
         config.configure_loop(num_passes=3, share_cache=share)
-        plan = config.visit_plan
+        plan = config.loop_plan
         visits = (
             *plan.prelude,
             *plan.passes[0],

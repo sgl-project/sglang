@@ -5,7 +5,7 @@ from typing import Iterable, List, Optional, Tuple, Union
 import torch
 from torch import nn
 
-from sglang.srt.configs.loop_plan import nanbeige_plan
+from sglang.srt.configs.loop_plan import build_nanbeige_loop_plan
 from sglang.srt.configs.nanbeige import NanbeigeConfig
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -143,7 +143,7 @@ class NanbeigeAttention(nn.Module):
         self.rope_theta = config.rope_theta
         self.is_causal = True
         self.scaling = self.head_dim**-0.5
-        plan = nanbeige_plan(config)
+        plan = build_nanbeige_loop_plan(config)
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -165,14 +165,14 @@ class NanbeigeAttention(nn.Module):
         )
 
         self.attn = nn.ModuleList()
-        for loop_idx in range(len(plan.passes)):
+        for pass_idx in range(len(plan.passes)):
             self.attn.append(
                 RadixAttention(
                     self.num_heads,
                     self.head_dim,
                     self.scaling,
                     num_kv_heads=self.num_kv_heads,
-                    layer_id=plan.state_id(layer_id, loop_idx),
+                    layer_id=plan.state_slot(layer_id, pass_idx),
                     quant_config=quant_config,
                     prefix=add_prefix("attn", prefix),
                 )
@@ -191,12 +191,12 @@ class NanbeigeAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        loop_idx: int,
+        pass_idx: int,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn[loop_idx](q, k, v, forward_batch)
+        attn_output = self.attn[pass_idx](q, k, v, forward_batch)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -253,7 +253,7 @@ class NanbeigeDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        loop_idx: int,
+        pass_idx: int,
         capture_output=None,
     ) -> torch.Tensor:
         hidden_states = self.attn_boundary.prepare(
@@ -263,7 +263,7 @@ class NanbeigeDecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
-            loop_idx=loop_idx,
+            pass_idx=pass_idx,
         )
 
         # Fully Connected
@@ -321,7 +321,7 @@ class NanbeigeModel(nn.Module):
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
-        self.visit_plan = nanbeige_plan(config)
+        self.loop_plan = build_nanbeige_loop_plan(config)
         # For EAGLE3 / DFLASH: capture *before* unrolled layer id (ids already +1'd).
         self.layers_to_capture = []
 
@@ -346,7 +346,7 @@ class NanbeigeModel(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        for pass_idx, visits in enumerate(self.visit_plan.passes):
+        for pass_idx, visits in enumerate(self.loop_plan.passes):
             if pass_idx:
                 hidden_states = residual_batch.restart_pass(
                     hidden_states,
@@ -372,7 +372,7 @@ class NanbeigeModel(nn.Module):
             forward_batch,
             self.norm,
             capture=aux_hidden_states.capture
-            if self.visit_plan.num_visits in self.layers_to_capture
+            if self.loop_plan.num_visits in self.layers_to_capture
             else None,
             skip_empty=True,
         )

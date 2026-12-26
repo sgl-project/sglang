@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import msgspec
 from torch import nn
 
-from sglang.srt.configs.loop_plan import full_stack_planner
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -20,7 +20,7 @@ class AttentionAndMoeLayers(NamedTuple):
 
 
 def _get_loop_num(hf_config: Any) -> int:
-    # Nanbeige uses num_loops; IQuestLoopCoder uses loop_num.
+    # Preserve the legacy multiplier for architectures without a full-stack plan.
     return int(getattr(hf_config, "loop_num", getattr(hf_config, "num_loops", 1)) or 1)
 
 
@@ -169,8 +169,8 @@ def resolve_layer_indices(
     num_effective_layers = pp_range.end_layer - pp_range.start_layer
 
     # A wrapper may expose the physical range or inherit the expanded depth.
-    planner = full_stack_planner(model_config.hf_config.architectures)
-    if planner is not None:
+    loop_builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
+    if loop_builder is not None:
         if not (is_draft_worker and model_config.num_nextn_predict_layers):
             num_effective_layers = model_config.num_attention_layers
     else:

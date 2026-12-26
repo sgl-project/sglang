@@ -427,7 +427,7 @@ class Inkling2CausalLLM(nn.Module):
         self.config = config
         self.hidden_size = config.hidden_size
         self.start_layer, self.end_layer = 0, config.num_attention_layers
-        self.visit_plan = config.visit_plan
+        self.loop_plan = config.loop_plan
         self.layers_to_capture: list[int] = []
         self.embed_tokens = VocabParallelEmbedding(
             config.padded_vocab_size,
@@ -574,7 +574,7 @@ class Inkling2CausalLLM(nn.Module):
         Every pass starts from the prelude's residual stream; later passes see the
         previous pass only through messages read from the blocks it wrote.
         """
-        plan = self.visit_plan
+        plan = self.loop_plan
         for visit in plan.prelude:
             self._capture(captures, visit.visit_id, state)
             self.layers[visit.layer_id](state, positions, forward_batch)

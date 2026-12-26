@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
-from sglang.srt.configs.loop_plan import layer_visit_plan
 from sglang.srt.configs.model_config import ModelConfig, uses_compressed_kv_attention
 from sglang.srt.runtime_context import get_exec, get_spec
 
@@ -121,10 +120,8 @@ def _capture_depth(config, depth: int) -> int:
     visits = getattr(config, "num_layer_visits", None)
     if visits is not None:
         return int(visits)
-    passes = int(getattr(config, "num_loops", 1))
-    if passes == 1:
-        return depth
-    return layer_visit_plan(depth, 0, depth, passes).num_visits
+    # Whole-stack captures only need the count, even when KV slots are shared.
+    return depth * int(getattr(config, "num_loops", 1))
 
 
 def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:
