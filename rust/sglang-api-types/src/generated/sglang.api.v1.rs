@@ -4004,6 +4004,26 @@ pub struct HealthCheckResponse {
     pub healthy: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WatchEngineStateRequest {}
+/// One listener and its local scheduler. Changes may coalesce. Discard the
+/// last snapshot when the stream ends, even when reconnecting to the same id.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EngineStateSnapshot {
+    /// The owning runtime UUID from GetServerInfo.
+    #[prost(string, tag = "1")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// Increases within this stream, including on refresh.
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
+    /// False during warmup, pause, a weight update, memory offload or drain.
+    #[prost(bool, tag = "3")]
+    pub ready: bool,
+    /// Fresh scheduler label, only present when ready and versioned.
+    /// The trainer must still confirm that its update succeeded.
+    #[prost(string, optional, tag = "4")]
+    pub weight_version: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetModelInfoRequest {}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetModelInfoResponse {

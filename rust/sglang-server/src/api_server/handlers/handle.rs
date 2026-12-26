@@ -317,6 +317,7 @@ impl CoreHandle {
     /// [`CoreHandle::is_serving`] holds.
     pub(crate) fn finish_custom_warmups(&self) {
         self.inner.custom_warmups_pending.send_replace(false);
+        self.inner.frontend.notify_state_changed();
     }
 
     /// Wait until Python's `--warmups` finished (at once without them).
@@ -347,6 +348,7 @@ impl CoreHandle {
     /// shared by every transport.
     pub(crate) fn mark_ready(&self) {
         self.inner.startup_ready.store(true, Ordering::Release);
+        self.inner.frontend.notify_state_changed();
     }
 
     /// Begin the graceful drain (idempotent): health answers 503 from now
@@ -354,6 +356,7 @@ impl CoreHandle {
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
         self.inner.drain.begin(force);
+        self.inner.frontend.notify_state_changed();
     }
 
     /// Report `pushed`, intake's count of the generation requests it pushed

@@ -10,6 +10,7 @@ from torch import nn
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     EndWeightUpdateReqInput,
+    GetInternalStateReq,
     PluginWeightUpdateReqInput,
     PluginWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
@@ -21,6 +22,10 @@ from sglang.srt.managers.scheduler_components import weight_updater as updater
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.internal_state import (
+    SchedulerInternalStateController,
+)
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -245,6 +250,32 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
 
 
 class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
+    def test_engine_state_hides_an_unfinished_version(self):
+        manager = self._manager(_runner())
+        scheduler = SimpleNamespace(weight_updater=manager, pause_state=PauseState())
+        controller = SchedulerInternalStateController(scheduler, record_step_time=False)
+
+        def snapshot():
+            req = GetInternalStateReq(engine_state_only=True)
+            return controller.get_internal_state(req).internal_state
+
+        unavailable = {"ready": False, "weight_version": None}
+        self.assertTrue(manager.update_weights_from_distributed(_request()).success)
+        with patch(
+            "sglang.srt.managers.scheduler_components.internal_state.get_serving",
+            return_value=SimpleNamespace(weight_version=self.recorded[-1]),
+        ):
+            self.assertEqual(snapshot(), unavailable)
+            self.assertTrue(
+                manager.end_weight_update(EndWeightUpdateReqInput()).success
+            )
+            self.assertEqual(snapshot(), {"ready": True, "weight_version": "v2"})
+            scheduler.pause_state.pause()
+            self.assertEqual(snapshot(), unavailable)
+            scheduler.pause_state.resume()
+            manager.offload_tags.add("weights")
+            self.assertEqual(snapshot(), unavailable)
+
     def test_successful_update_records_the_version(self):
         """A refit that reports success advances the scheduler-side version."""
         output = self._manager(_runner(), session=False).update_weights_from_disk(
@@ -396,9 +427,25 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         output = manager.end_weight_update(EndWeightUpdateReqInput())
 
         self.assertFalse(output.success)
+        self.assertFalse(manager.weights_available)
         self.assertEqual(output.message, "draft: only one half")
         target.weight_updater.end_weight_update.assert_called_once()
         self.assertIsNone(manager._session)
+
+    def test_only_successful_disk_reload_clears_failed_finalization(self):
+        for loaded, flushed in ((False, True), (True, False), (True, True)):
+            with self.subTest(loaded=loaded, flushed=flushed):
+                draft = _runner((loaded, "disk reload"))
+                draft.weight_updater.end_weight_update.return_value = "only one half"
+                manager = self._manager(_runner(), draft)
+                end = manager.end_weight_update(EndWeightUpdateReqInput())
+                self.assertFalse(end.success)
+                self.assertFalse(manager.weights_available)
+
+                manager.flush_cache = Mock(return_value=flushed)
+                result = manager.update_weights_from_disk(_request())
+                self.assertEqual(result.success, loaded and flushed)
+                self.assertEqual(manager.weights_available, result.success)
 
     def test_end_reports_other_ranks_incomplete_update_once(self):
         """Only one rank of the group replies: halves left unpaired on its peers fail its reply, named once."""

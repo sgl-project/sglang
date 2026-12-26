@@ -145,11 +145,21 @@ class SchedulerWeightUpdaterManager:
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
+    _finalization_failed: bool = False
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    @property
+    def weights_available(self) -> bool:
+        # A tensor update can advance the version before end_weight_update.
+        return (
+            self._session is None
+            and not self._finalization_failed
+            and not self.offload_tags
+        )
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -220,7 +230,9 @@ class SchedulerWeightUpdaterManager:
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
-            if not success:
+            if success:
+                self._finalization_failed = False
+            else:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
@@ -472,6 +484,7 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
+        self._finalization_failed = bool(group_errors)
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
