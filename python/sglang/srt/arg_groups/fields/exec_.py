@@ -1024,6 +1024,7 @@ class ExecMoe(msgspec.Struct):
             "pplx",
             "flashinfer_megamoe",
             "mscclpp",
+            "mlu",
         ]
         | None,
         Arg(
@@ -1044,6 +1045,7 @@ class ExecMoe(msgspec.Struct):
                 "ascend_ops",
                 "flashinfer_megamoe",
                 "mscclpp",
+                "mlu",
             ],
             resolvable=True,
             fallback="none",

@@ -9,6 +9,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
+    record_of,
     resolved_view,
     resolving_view,
 )
@@ -545,6 +546,127 @@ def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
         ) from e
 
 
+def validate_mlu_moe_config(view: Any) -> dict:
+    """Validate MLU MoE backend and execution-mode compatibility."""
+    if view.device == "mlu" and view.enforce_shared_experts_fusion:
+        raise NotImplementedError(
+            "MLU MoE does not support --enforce-shared-experts-fusion."
+        )
+    if view.device == "mlu" and view.expert_distribution_recorder_mode == "stat_approx":
+        raise NotImplementedError(
+            "MLU MoE does not support --expert-distribution-recorder-mode stat_approx yet. "
+            "Use --expert-distribution-recorder-mode stat."
+        )
+
+    def validate_runner(backend: str, flag: str) -> None:
+        if view.device == "mlu" and backend not in ("auto", "mlu", "triton"):
+            raise ValueError(f"MLU MoE requires {flag} auto, mlu, or triton.")
+        if backend == "mlu" and view.device != "mlu":
+            raise ValueError(f"{flag} mlu requires --device mlu.")
+
+    validate_runner(view.moe_runner_backend, "--moe-runner-backend")
+    draft_runner = view.speculative_moe_runner_backend
+    draft_a2a = view.speculative_moe_a2a_backend
+    if view.speculative_algorithm and view.device == "mlu":
+        # All supported MLU draft algorithms use both backend overrides.
+        if draft_runner is not None:
+            validate_runner(draft_runner, "--speculative-moe-runner-backend")
+        if draft_a2a not in (None, "none"):
+            raise ValueError(
+                "MLU speculative decoding requires --speculative-moe-a2a-backend none."
+            )
+    elif view.speculative_algorithm and "mlu" in (draft_runner, draft_a2a):
+        # Other devices only need to reject MLU overrides the draft actually uses.
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(view.speculative_algorithm)
+        if draft_runner == "mlu" and (
+            algorithm.is_eagle() or algorithm.is_standalone()
+        ):
+            validate_runner(draft_runner, "--speculative-moe-runner-backend")
+        # Multi-layer EAGLE uses the target's A2A backend.
+        if draft_a2a == "mlu" and (
+            algorithm.is_standalone()
+            or algorithm.is_frozen_kv_mtp()
+            or (algorithm.is_eagle() and not view.enable_multi_layer_eagle)
+        ):
+            raise ValueError("--speculative-moe-a2a-backend mlu requires --device mlu.")
+
+    moe_a2a_backend = view.moe_a2a_backend
+    # Waterfill may already have rewritten the requested backend to DeepEP.
+    if view.enable_waterfill and record_of(view).moe_a2a_backend == "mlu":
+        raise ValueError("MLU MoE A2A does not support --enable-waterfill.")
+    if view.device == "mlu" and moe_a2a_backend not in ("none", "mlu"):
+        raise ValueError("MLU MoE requires --moe-a2a-backend none or mlu.")
+    if (
+        view.device == "mlu"
+        and moe_a2a_backend == "none"
+        and envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+    ):
+        raise NotImplementedError(
+            "MLU StandardDispatcher does not support SGLANG_OPT_MASK_DP_PAD_MOE=1."
+        )
+    if (
+        view.device == "mlu"
+        and view.moe_runner_backend in ("auto", "mlu")
+        and (view.enable_lora or (view.enable_lora is None and view.lora_paths))
+    ):
+        from sglang.srt.arg_groups.lora_hook import _has_routed_experts
+
+        if _has_routed_experts(model_config_of(view)):
+            raise NotImplementedError("The MLU MoE runner does not support LoRA.")
+    if moe_a2a_backend != "mlu":
+        return {}
+
+    if view.device != "mlu":
+        raise ValueError("--moe-a2a-backend mlu requires --device mlu.")
+    if view.moe_runner_backend != "mlu":
+        raise ValueError("MLU MoE A2A requires --moe-runner-backend mlu.")
+    if view.moe_dp_size != 1:
+        raise ValueError("MLU MoE A2A requires --moe-dp-size 1.")
+    if view.ep_size == 1 and view.deepep_mode != "normal":
+        raise ValueError(
+            "MLU CNCLEP requires EP > 1. Use --moe-a2a-backend none for TP1."
+        )
+    if (
+        view.attn_dp_size > 1
+        and view.deepep_mode == "auto"
+        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+    ):
+        raise ValueError(
+            "MLU MoE A2A with --deepep-mode auto and attention DP > 1 requires "
+            "all ranks to agree on the transport. Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
+        )
+    if view.tp_size > 1 and "HunYuanMoEV1ForCausalLM" in (
+        model_config_of(view).hf_config.architectures or []
+    ):
+        raise ValueError(
+            "HunYuan V1 MoE would reduce routed expert outputs twice with MLU A2A "
+            "and TP > 1. Use --moe-a2a-backend none."
+        )
+    if view.enable_torch_compile:
+        raise ValueError("MLU MoE A2A does not support --enable-torch-compile.")
+    if view.speculative_algorithm is not None:
+        raise ValueError(
+            "MLU MoE A2A does not support speculative decoding. "
+            "Use --moe-a2a-backend none."
+        )
+    if view.enable_single_batch_overlap or view.enable_two_batch_overlap:
+        raise ValueError(
+            "MLU MoE A2A does not support --enable-single-batch-overlap "
+            "or --enable-two-batch-overlap."
+        )
+    if (
+        view.deepep_mode == "normal"
+        and view.cuda_graph_config.decode.backend != Backend.DISABLED
+    ):
+        raise ValueError(
+            "MLU All2AllV does not support decode graph capture. "
+            "Use --deepep-mode auto or disable decode graphs."
+        )
+    return {}
+
+
 def handle_a2a_moe(server_args: Any):
     # The backend overrides and the ep_size=tp_size adjustments moved to
     # the resolution pipeline (arg_groups/overrides.py:
@@ -564,13 +686,23 @@ def handle_a2a_moe(server_args: Any):
     run_post_process_pass(server_args, _a2a_backend_overrides)
     run_post_process_pass(server_args, _a2a_ep_size)
 
+    if (
+        cfg.moe_a2a_backend == "mlu"
+        and cfg.deepep_mode == "auto"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.cuda_graph_config.decode.backend == Backend.DISABLED
+    ):
+        declare_resolution(server_args, "_handle_a2a_moe", deepep_mode="normal")
+        logger.warning("auto set deepep_mode=`normal` for MLU prefill-only MoE")
+
     # The a2a-driven shared-experts fusion adjustments moved to the
     # pipeline (arg_groups/overrides.py: _a2a_fusion_adjustments),
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _a2a_fusion_adjustments)
     run_post_process_pass(server_args, validate_ascend_ops_config)
+    run_post_process_pass(server_args, validate_mlu_moe_config)
 
-    a2a_backend = resolved_view(server_args).moe_a2a_backend
+    a2a_backend = cfg.moe_a2a_backend
     if cfg.enable_waterfill:
         declare_resolution(
             server_args, "_handle_a2a_moe", enforce_shared_experts_fusion=True
@@ -951,6 +1083,22 @@ def handle_a2a_moe(server_args: Any):
                 "(chunked_prefill_size, or the decode cuda-graph batch size)"
             )
 
+    if (
+        a2a_backend == "mlu"
+        and cfg.deepep_mode != "normal"
+        and cfg.disaggregation_mode != "prefill"
+        and cfg.max_running_requests is None
+    ):
+        # CNCLEP buffers are fixed before KV sizing. Bound eager decode too.
+        max_requests = cfg.cuda_graph_config.decode.max_bs * cfg.attn_dp_size
+        declare_resolution(
+            server_args, "_handle_a2a_moe", max_running_requests=max_requests
+        )
+        logger.info(
+            "Defaulting --max-running-requests to %d for MLU CNCLEP decode.",
+            max_requests,
+        )
+
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
     """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
@@ -1138,6 +1286,21 @@ def validate_deepep_v2_model_architecture(server_args: Any) -> None:
             "package must register its architecture with "
             "register_deepep_v2_model, because its combine and post-expert "
             "reduction semantics must be validated first."
+        )
+
+
+def validate_mlu_cnclep_prefill(server_args: Any) -> None:
+    view = resolving_view(server_args)
+    if (
+        view.moe_a2a_backend == "mlu"
+        and view.deepep_mode == "low_latency"
+        and view.disaggregation_mode != "decode"
+        and (view.chunked_prefill_size or 0) <= 0
+    ):
+        raise ValueError(
+            "MLU CNCLEP prefill requires --chunked-prefill-size > 0 "
+            "to size its fixed buffers. Enable chunked prefill or "
+            "use --deepep-mode auto."
         )
 
 

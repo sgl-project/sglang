@@ -2315,6 +2315,8 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
             "FlashInfer batch-invariant MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )
         return {"disable_shared_experts_fusion": True}
+    if view.device == "mlu":
+        return {"disable_shared_experts_fusion": True}
     return {}
 
 
@@ -2359,6 +2361,7 @@ _A2A_EP_SPANNING_BACKENDS = frozenset(
         "pplx",
         "ascend_ops",
         "deepep_v2",
+        "mlu",
     }
 )
 
@@ -2375,6 +2378,8 @@ def _a2a_backend_overrides(view: Any) -> dict:
         moe_a2a_backend = "deepep"
     if moe_a2a_backend != view.moe_a2a_backend:
         return {"moe_a2a_backend": moe_a2a_backend}
+    if moe_a2a_backend == "mlu" and view.moe_runner_backend == "auto":
+        return {"moe_runner_backend": "mlu"}
     return {}
 
 
