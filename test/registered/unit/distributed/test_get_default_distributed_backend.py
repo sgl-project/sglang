@@ -1,8 +1,11 @@
 """Unit tests for sglang.srt.distributed.parallel_state — no server, no model loading."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import sglang.srt.platforms as platforms_mod
+from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import get_default_distributed_backend
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -62,6 +65,28 @@ class TestGetDefaultDistributedBackend(CustomTestCase):
         self.assertEqual(get_default_distributed_backend("neuron"), "neuron_ccl")
         self.assertEqual(get_default_distributed_backend("privateuseone"), "neuron_ccl")
         self.assertEqual(get_default_distributed_backend("cpu"), "gloo")
+
+
+class TestResolveBackendUnderElasticEP(CustomTestCase):
+    """Mooncake elastic EP flips active_ranks on its own process group, so WORLD
+    must be built on it; on xccl a rank kill hangs the survivors."""
+
+    def _resolve(self, device: str, elastic_ep_backend):
+        exec_ctx = SimpleNamespace(
+            moe=SimpleNamespace(elastic_ep_backend=elastic_ep_backend)
+        )
+        with patch.object(bootstrap, "get_exec", return_value=exec_ctx):
+            return bootstrap._resolve_backend(device=device)
+
+    def test_mooncake_elastic_ep_uses_mooncake_on_cuda_and_xpu(self):
+        self.assertEqual(self._resolve("cuda", "mooncake"), "mooncake")
+        self.assertEqual(self._resolve("xpu", "mooncake"), "mooncake")
+
+    def test_other_devices_keep_their_backend(self):
+        self.assertEqual(self._resolve("npu", "mooncake"), "hccl")
+
+    def test_without_elastic_ep_xpu_keeps_xccl(self):
+        self.assertEqual(self._resolve("xpu", None), "xccl")
 
 
 if __name__ == "__main__":
