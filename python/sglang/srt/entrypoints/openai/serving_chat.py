@@ -112,7 +112,10 @@ from sglang.srt.entrypoints.openai.utils import (
     spec_tokens_details_from_meta_info,
     token_id_to_bytes,
 )
-from sglang.srt.entrypoints.request_headers import apply_header_overrides
+from sglang.srt.entrypoints.request_headers import (
+    apply_header_overrides,
+    resolve_request_priority,
+)
 from sglang.srt.entrypoints.search.web_tools import (
     MISSING_BACKEND_ERROR,
     MISSING_TOOL_PARSER_ERROR,
@@ -2722,6 +2725,11 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             apply_header_overrides(adapted_request, raw_request.headers)
 
+        adapted_request.priority = resolve_request_priority(
+            adapted_request.priority,
+            raw_request,
+            body_priority_is_set="priority" in request.model_fields_set,
+        )
         if processed_messages.uses_response_template:
             self._set_response_parser_context(
                 request,
