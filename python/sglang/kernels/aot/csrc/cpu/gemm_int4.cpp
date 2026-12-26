@@ -566,6 +566,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_int4_weight_packed_with_c
   const int64_t N = weight_contig.size(0);
   const int64_t K = weight_contig.size(1);
   const int64_t G = new_scales.size(1);
+  TORCH_CHECK(K > 0, "DA8W4 CPU: K must be positive, got ", K);
+  TORCH_CHECK(G > 0, "DA8W4 CPU: num_groups must be positive, got ", G);
   TORCH_CHECK(N % BLOCK_N == 0, "DA8W4 CPU: N must be a multiple of ", BLOCK_N, ", got ", N);
   TORCH_CHECK(K % G == 0, "DA8W4 CPU: K must be divisible by num_groups, got K=", K, ", G=", G);
   const int64_t group_size = K / G;

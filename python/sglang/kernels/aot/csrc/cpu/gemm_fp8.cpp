@@ -664,6 +664,10 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
     bool is_vnni) {
+  CHECK_DIM(2, mat1);
+  CHECK_DIM(2, mat2);
+  TORCH_CHECK(mat2.size(1) > 0, "fp8_per_tensor_scaled_mm_cpu: K must be positive, got ", mat2.size(1));
+
   auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
 
   CHECK_INPUT(mat1);
@@ -671,8 +675,6 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   CHECK_INPUT(scales2);
 
   CHECK_EQ(mat1.size(1), mat2.size(1));
-  CHECK_DIM(2, mat1);
-  CHECK_DIM(2, mat2);
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to be float32.");
   TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
 

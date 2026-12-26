@@ -224,6 +224,16 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
+    def test_fp8_per_tensor_gemm_rejects_zero_k(self):
+        """K=0 must raise instead of dividing by zero in the dispatch."""
+        data = torch.empty(2, 0, dtype=torch.bfloat16)
+        weight = torch.empty(32, 0, dtype=torch.float8_e4m3fn)
+        scales = torch.ones(1, dtype=torch.float32)
+        with self.assertRaisesRegex(RuntimeError, "K must be positive"):
+            torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
+                data, weight, scales, None, data.dtype, False
+            )
+
     @parametrize(rows=[0, 1, 7], columns=[32, 96, 4096], strided=[False, True])
     def test_per_token_quant_fp8(self, rows, columns, strided):
         generator = torch.Generator().manual_seed(1234)
@@ -516,6 +526,26 @@ class TestGemm(CustomTestCase):
         )
         for a, s in zip(asym, sym):
             torch.testing.assert_close(a, s, rtol=0, atol=0)
+
+    def test_int4_awq_packing_rejects_zero_k_and_zero_groups(self):
+        """K=0 / num_groups=0 must raise instead of dividing by zero."""
+        # AWQ shapes: qweight [K, N / 8], qzeros [G, N / 8], scales [G, N].
+        with self.assertRaisesRegex(RuntimeError, "K must be positive"):
+            torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
+                torch.empty(0, 16, dtype=torch.int32),
+                torch.empty(2, 16, dtype=torch.int32),
+                torch.empty(2, 128, dtype=torch.bfloat16),
+                0,
+                is_symmetric=False,
+            )
+        with self.assertRaisesRegex(RuntimeError, "num_groups must be positive"):
+            torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
+                torch.empty(128, 16, dtype=torch.int32),
+                torch.empty(0, 16, dtype=torch.int32),
+                torch.empty(0, 128, dtype=torch.bfloat16),
+                0,
+                is_symmetric=False,
+            )
 
     @parametrize(
         M=[1, 32, 129],
