@@ -9,7 +9,12 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.batch_invariant_ops import (
+    disable_batch_invariant_mode,
+    enable_batch_invariant_mode,
+    is_batch_invariant_mode_enabled,
+)
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -304,6 +309,78 @@ class TestDualGemm(CustomTestCase):
                 actual = mlp(prequantized_x)
 
         torch.testing.assert_close(actual, expected, rtol=1e-1, atol=5e-1)
+
+    def test_disabled_under_deterministic_and_rl_modes(self):
+        """Deterministic inference, batch-invariant mode, and RL targets must bypass DualGemm."""
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+        x = torch.empty((16, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16)
+
+        with get_context().override_server_args(enable_deterministic_inference=True):
+            mlp_bf16, _ = _make_llama_mlp()
+            mlp_fp8, _ = _make_llama_mlp(Fp8Config())
+            self.assertIsNone(mlp_bf16.dual_gemm.mode)
+            self.assertIsNone(mlp_fp8.dual_gemm.mode)
+            self.assertFalse(mlp_bf16.dual_gemm.can_run(x, mlp_bf16.gate_up_proj))
+            self.assertFalse(mlp_fp8.dual_gemm.can_run(x, mlp_fp8.gate_up_proj))
+
+        with get_context().override_server_args(rl_on_policy_target="fsdp"):
+            mlp_rl, _ = _make_llama_mlp()
+            self.assertIsNone(mlp_rl.dual_gemm.mode)
+            self.assertFalse(mlp_rl.dual_gemm.can_run(x, mlp_rl.gate_up_proj))
+
+        mlp, _ = _make_llama_mlp(Fp8Config())
+        self.assertEqual(mlp.dual_gemm.mode, DualGemmQuantMode.DYNAMIC_PER_TOKEN)
+        self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+
+        with get_context().override_server_args(enable_deterministic_inference=True):
+            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+
+        with get_context().override_server_args(rl_on_policy_target="fsdp"):
+            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+
+        was_enabled = is_batch_invariant_mode_enabled()
+        enable_batch_invariant_mode()
+        try:
+            self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
+        finally:
+            if not was_enabled:
+                disable_batch_invariant_mode()
+
+    def test_fp8_mlp_batch_invariant_across_dual_gemm_boundary(self):
+        """FP8 MLP outputs must be bitwise identical across the M<=16 DualGemm boundary."""
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+        mlp, generator = _make_llama_mlp(Fp8Config())
+        for projection in (mlp.gate_up_proj, mlp.down_proj):
+            projection.quant_method.process_weights_after_loading(projection)
+
+        full_x = torch.randn(
+            (160, _HIDDEN_SIZE),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        was_enabled = is_batch_invariant_mode_enabled()
+        enable_batch_invariant_mode()
+        try:
+            with (
+                torch.inference_mode(),
+                get_parallel().override(tp_group=object()),
+                patch(
+                    "sglang.kernels.ops.gemm.dual_gemm_swiglu_fp8",
+                    side_effect=AssertionError(
+                        "batch-invariant mode used fused dual_gemm_swiglu_fp8"
+                    ),
+                ),
+            ):
+                full_out = mlp(full_x)
+                for m in (1, 16, 17, 32, 64, 128):
+                    sub_out = mlp(full_x[:m].contiguous())
+                    torch.testing.assert_close(sub_out, full_out[:m], rtol=0, atol=0)
+        finally:
+            if not was_enabled:
+                disable_batch_invariant_mode()
 
 
 if __name__ == "__main__":
