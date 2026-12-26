@@ -215,6 +215,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
     "flashinfer_batch_invariant",
+    "flashinfer_cutile",
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
     "cutlass",
