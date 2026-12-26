@@ -43,7 +43,11 @@ from sglang.kernels.ops.elementwise.window_unpartition_add import (
     can_use_window_unpartition_add,
     window_unpartition_add,
 )
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
+from sglang.srt.configs.deepseek_ocr import (
+    DeepseekVLV2Config,
+    ImageTransform,
+    is_ocr2_config,
+)
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
@@ -1774,6 +1778,20 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
             values.append(bool(value))
         return values
 
+    def _pixels_as(self, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Pixels in `dtype`; raw uint8 pixels go through the processor's own
+        transform table first, giving exactly the floats it would have sent."""
+        if x.dtype == torch.uint8:
+            lut = getattr(self, "_uint8_lut", None)
+            if lut is None or lut.device != x.device:
+                lut = ImageTransform(
+                    mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5), normalize=True
+                ).uint8_lut()
+                lut = lut.to(x.device)
+                self._uint8_lut = lut
+            x = lut.index_select(0, x.reshape(-1).to(torch.int32)).view(x.shape)
+        return x.type(dtype)
+
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
         target_dtype = (
             next(self.sam_model.parameters()).dtype
@@ -1788,11 +1806,12 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
         # and concatenate the resulting feature sequences.
         vision_feature_lists: List[torch.Tensor] = []
         for idx, item in enumerate(mm_items):
-            pixel_values = item.feature.unsqueeze(0).type(target_dtype)
-            images_crop = (
-                item.images_crop.unsqueeze(0)
-                .type(target_dtype)
-                .to(device=pixel_values.device)
+            pixel_values = self._pixels_as(item.feature.unsqueeze(0), target_dtype)
+            images_crop = self._pixels_as(
+                item.images_crop.unsqueeze(0).to(
+                    device=pixel_values.device, non_blocking=True
+                ),
+                target_dtype,
             )
             images_spatial_crop = item.images_spatial_crop.type(torch.long).to(
                 device=pixel_values.device
