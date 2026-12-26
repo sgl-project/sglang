@@ -70,6 +70,15 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
         return self._top_logprobs_error("logprobs", request.logprobs)
 
+    def _can_convert_inline(self, request: CompletionRequest) -> bool:
+        return (
+            self.template_manager.completion_template_name is None
+            and request.response_format is None
+            and isinstance(request.prompt, list)
+            and len(request.prompt) > 0
+            and isinstance(request.prompt[0], int)
+        )
+
     def _convert_to_internal_request(
         self,
         request: CompletionRequest,
