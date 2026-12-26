@@ -524,6 +524,7 @@ MPS and does not read them.
 | `SGLANG_IMAGE_MAX_PIXELS` | Maximum number of pixels per image before resizing. | `12845056` |
 | `SGLANG_RESIZE_RESAMPLE` | Resampling filter used when resizing images (e.g. `bilinear`, `bicubic`). | `""` |
 | `SGLANG_MM_RS_THREADS` | Thread count of the Rust multimodal preprocessing pool (decode, resize, patchify, hash). | `min(8, CPU cores)` |
+| `SGLANG_RUST_MMAP_LOCAL_MEDIA` | Set to `1` to memory-map local media files of at least 32 MiB in Rust serving. Mapping requires Linux 5.14 or later and a file protected by fs-verity or Linux file seals that prohibit writes, growth, and shrinkage. If the file cannot be mapped and populated, it is read through the buffered path. | `0` |
 | `SGLANG_MM_SKIP_COMPUTE_HASH` | Skip computing multimodal-item hashes. | `false` |
 | `SGLANG_FORCE_MM_KV_NAMESPACE` | Name every media identity of a request in its KV namespace, so requests share KV only with identical media lists. | `false` |
 | `SGLANG_MM_AVOID_RETOKENIZE` | For pre-tokenized (list[int]) multimodal prompts, preserve the user's original tokens to avoid retokenization drift. | `true` |
