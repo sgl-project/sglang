@@ -581,6 +581,18 @@ class NPUQSAIndexerMetadata:
             )
 
 
+def store_compressed_keys(cache, slots, keys):
+    """Write compressed keys without asking Triton to cast masked zeros to FP8."""
+    from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
+
+    rows = keys.to(cache.dtype)
+    if cache.dtype == torch.float8_e4m3fn:
+        # Each E4M3 element occupies one byte. Preserve its bits on both sides.
+        cache = cache.view(torch.uint8)
+        rows = rows.view(torch.uint8)
+    qsa_store_cache_rows(cache.unsqueeze(1), slots, rows)
+
+
 def store_pending_ring(pool, layer_id, state_slots, token_k, rope_positions):
     """Keep token keys and positions until their four-token block is complete."""
     from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows

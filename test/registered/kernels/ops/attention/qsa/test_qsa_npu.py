@@ -431,11 +431,10 @@ def test_qwen38_fp8_indexer(runtime_context):
     if not is_npu_arch35():
         pytest.skip("FP8 QSA requires Ascend A5")
 
-    from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
-
     from sglang.srt.hardware_backend.npu.attention.qsa import (
         NPUQSAIndexerMetadata,
         select_blocks,
+        store_compressed_keys,
     )
 
     backend = _block_backend(index_dtype=torch.float8_e4m3fn)
@@ -445,7 +444,10 @@ def test_qwen38_fp8_indexer(runtime_context):
     keys = torch.ones(513, 1, 128, device="npu", dtype=torch.bfloat16)
     keys[0].zero_()
     cache = pool.get_qsa_compressed_k_buffer(0)
-    qsa_store_cache_rows(cache.unsqueeze(1), slots, keys.to(cache.dtype))
+    assert cache.dtype == torch.float8_e4m3fn
+    store_compressed_keys(cache, slots, keys)
+    stored = cache.view(torch.uint8).index_select(0, slots.long())
+    torch.testing.assert_close(stored.cpu(), keys.cpu().to(cache.dtype).view(torch.uint8))
     q = torch.ones(2, 4, 128, device="npu", dtype=torch.bfloat16).to(cache.dtype)
     visible = torch.tensor([2051, 2052], device="npu", dtype=torch.int32)
     meta = NPUQSAIndexerMetadata(
