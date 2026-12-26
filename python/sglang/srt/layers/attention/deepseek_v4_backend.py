@@ -2861,6 +2861,10 @@ class DeepseekV4AttnBackend(
         seq_lens = forward_batch.seq_lens
 
         if in_capture:
+            # Graph capture skips _build_forward_metadata. On recapture an eager
+            # prefill may have left its request-specific SWA window on this backend.
+            self.encoder_replay = False
+            self.encoder_row_floor = None
             # Captured graph does no real cache writes, so synthesize a dummy
             # out_cache_loc per bucket (replay supplies the real value).
             assert req_pool_indices.size(0) == bs
