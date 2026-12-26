@@ -22,6 +22,15 @@ from torch.nn import functional as F
 
 from sglang.srt.configs.radio import RadioConfig
 from sglang.srt.layers.activation import get_act_fn
+from sglang.srt.layers.layer_boundary import (
+    SumGroup,
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import UNFUSED_NORM_READOUT
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -208,6 +217,7 @@ class NemotronParseAttention(nn.Module):
             config.d_model,
             bias=True,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("out_proj", prefix),
         )
         # The trained visual prefix is causal and uses no positional rotation.
@@ -248,16 +258,30 @@ class NemotronParseDecoderLayer(nn.Module):
             config.d_model,
             bias=True,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("fc2", prefix),
+        )
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (
+                declare_attn(read=UNFUSED_NORM_READOUT, tp_group=SumGroup.TP),
+                self.self_attn_layer_norm,
+            ),
+            (
+                declare_ffn(
+                    read=UNFUSED_NORM_READOUT, dense_tp_size=get_parallel().tp_size
+                ),
+                self.final_layer_norm,
+            ),
         )
 
     def forward(self, hidden_states, forward_batch):
-        hidden_states = hidden_states + self.self_attn(
-            self.self_attn_layer_norm(hidden_states), forward_batch
-        )
-        output, _ = self.fc1(self.final_layer_norm(hidden_states))
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.self_attn(hidden_states, forward_batch)
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        output, _ = self.fc1(hidden_states)
         output, _ = self.fc2(self.activation(output))
-        return hidden_states + output
+        return self.ffn_boundary.finish(output, forward_batch)
 
 
 class NemotronParseEmbedding(VocabParallelEmbedding):
@@ -274,32 +298,32 @@ class NemotronParseDecoder(nn.Module):
         super().__init__()
         self.embed_tokens = NemotronParseEmbedding(config)
         self.layernorm_embedding = nn.LayerNorm(config.d_model)
-        self.layers = nn.ModuleList(
-            [
-                NemotronParseDecoderLayer(
-                    config, i, quant_config, add_prefix(f"layers.{i}", prefix)
-                )
-                for i in range(config.decoder_layers)
-            ]
-        )
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                [
+                    NemotronParseDecoderLayer(
+                        config, i, quant_config, add_prefix(f"layers.{i}", prefix)
+                    )
+                    for i in range(config.decoder_layers)
+                ]
+            )
         self.layer_norm = nn.LayerNorm(config.d_model)
         self.capture_layer_ids: tuple[int, ...] = ()
 
     def forward(self, input_embeds, forward_batch):
         hidden_states = self.layernorm_embedding(input_embeds)
-        if not self.capture_layer_ids:
-            for layer in self.layers:
-                hidden_states = layer(hidden_states, forward_batch)
-            return self.layer_norm(hidden_states), None
-
+        residual_batch.start(forward_batch)
         captured = {}
         for layer_id, layer in enumerate(self.layers):
             hidden_states = layer(hidden_states, forward_batch)
             if layer_id in self.capture_layer_ids:
+                hidden_states = residual_batch.fold(hidden_states, forward_batch)
                 captured[layer_id] = hidden_states
+        hidden_states = residual_batch.fold(hidden_states, forward_batch)
+        hidden_states = residual_batch.take_output(hidden_states, forward_batch)
         # The draft projector expects the features in checkpoint order.
         aux_hidden_states = [captured[layer_id] for layer_id in self.capture_layer_ids]
-        return self.layer_norm(hidden_states), aux_hidden_states
+        return self.layer_norm(hidden_states), aux_hidden_states or None
 
 
 class RadioMBartPrefixForCausalLM(nn.Module):

@@ -15,6 +15,14 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.layer_boundary import (
+    SumGroup,
+    append_stages,
+    declare_attn,
+    declare_ffn,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import UNFUSED_NORM_READOUT
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -33,6 +41,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2MLP, Qwen2Model
+from sglang.srt.runtime_context import get_parallel
 
 
 class DynamicShortConvolutionKernelGenerator(nn.Module):
@@ -226,7 +235,9 @@ class JetBlock(nn.Module):
             prefix=add_prefix("qkvabz_proj", prefix),
         )
 
-        self.o_proj = RowParallelLinear(total_v_dim, hidden_size, bias=False)
+        self.o_proj = RowParallelLinear(
+            total_v_dim, hidden_size, bias=False, reduce_results=False
+        )
 
         self.A_log = nn.Parameter(torch.empty(num_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(num_heads))
@@ -365,6 +376,7 @@ class JetNemotronAttention(nn.Module):
             self.config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("o_proj", prefix),
         )
 
@@ -452,18 +464,27 @@ class JetNemotronDecoderLayer(nn.Module):
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("mlp", prefix),
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        attn, ffn = self.stage_facts(config, layer_id)
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (attn, self.input_layernorm),
+            (ffn, self.post_attention_layernorm),
+        )
 
     @staticmethod
     def stage_facts(config: JetNemotronConfig, layer_id: int):
-        """None: the layer adds its own residual, so it declares no stages.
-        The model's shared declaration function (see make_layers)."""
-        return ()
+        return (
+            declare_attn(read=UNFUSED_NORM_READOUT, tp_group=SumGroup.TP),
+            declare_ffn(
+                read=UNFUSED_NORM_READOUT, dense_tp_size=get_parallel().tp_size
+            ),
+        )
 
     def forward(
         self,
@@ -471,35 +492,14 @@ class JetNemotronDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        # Self Attention
-        residual = hidden_states
-
-        hidden_states = self.input_layernorm(hidden_states)
-
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
-
-        hidden_states = residual + hidden_states
-
-        # Fully Connected
-        residual = hidden_states
-
-        hidden_states = self.post_attention_layernorm(hidden_states)
-
-        hidden_states = self.mlp(hidden_states)
-
-        hidden_states = residual + hidden_states
-
-        return hidden_states
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.self_attn(positions, hidden_states, forward_batch)
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        return self.ffn_boundary.finish(self.mlp(hidden_states), forward_batch)
 
 
 class JetNemotronModel(Qwen2Model):
-    """Each decoder layer adds its own residual, so the stack runs without a
-    residual stream and ends with the final norm alone."""
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -511,8 +511,11 @@ class JetNemotronModel(Qwen2Model):
             hidden_states = self.embed_tokens(input_ids)
         else:
             hidden_states = input_embeds
+        residual_batch.start(forward_batch)
         for i in range(self.start_layer, self.end_layer):
             hidden_states = self.layers[i](positions, hidden_states, forward_batch)
+        hidden_states = residual_batch.fold(hidden_states, forward_batch)
+        hidden_states = residual_batch.take_output(hidden_states, forward_batch)
         if hidden_states.shape[0] != 0:
             hidden_states = self.norm(hidden_states)
         return hidden_states

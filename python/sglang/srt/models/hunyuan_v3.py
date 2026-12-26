@@ -20,6 +20,14 @@ from transformers import PretrainedConfig
 
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.layer_boundary import (
+    SumGroup,
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -28,7 +36,6 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import post_experts_all_reduce
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.qk_norm import apply_qk_norm
@@ -54,7 +61,6 @@ class HYV3FeedForward(nn.Module):
         intermediate_size: int,
         hidden_act: str,
         quant_config: Optional[QuantizationConfig] = None,
-        reduce_results: bool = True,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -70,7 +76,7 @@ class HYV3FeedForward(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
-            reduce_results=reduce_results,
+            reduce_results=False,
             prefix=f"{prefix}.down_proj",
         )
         if hidden_act != "silu":
@@ -138,7 +144,6 @@ class HYV3MoEFused(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.shared_mlp",
-                reduce_results=False,
             )
         else:
             self.shared_mlp = None
@@ -188,8 +193,6 @@ class HYV3MoEFused(nn.Module):
                 hidden_states=hidden_states, topk_output=topk_output
             )
 
-        final_hidden_states = post_experts_all_reduce(final_hidden_states)
-
         return final_hidden_states.view(orig_shape)
 
     def _forward_dual_stream(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -212,8 +215,6 @@ class HYV3MoEFused(nn.Module):
 
         current_stream.wait_stream(self.alt_stream)
         final_hidden_states = final_hidden_states + shared_output
-
-        final_hidden_states = post_experts_all_reduce(final_hidden_states)
 
         return final_hidden_states.view(orig_shape)
 
@@ -261,6 +262,7 @@ class HYV3Attention(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=f"{prefix}.o_proj",
         )
 
@@ -395,7 +397,8 @@ class HYV3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
         first_k_dense_replace = getattr(config, "first_k_dense_replace", 0)
-        if layer_id < first_k_dense_replace:
+        sparse = layer_id >= first_k_dense_replace
+        if not sparse:
             self.mlp = HYV3FeedForward(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -412,28 +415,35 @@ class HYV3DecoderLayer(nn.Module):
                 alt_stream=alt_stream,
             )
 
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (declare_attn(tp_group=SumGroup.TP), self.input_layernorm),
+            (
+                declare_ffn(
+                    sparse=sparse,
+                    next_layer_sparse=layer_id + 1 >= first_k_dense_replace,
+                    dense_tp_size=get_parallel().tp_size,
+                ),
+                self.post_attention_layernorm,
+            ),
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        residual: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+    ) -> torch.Tensor:
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
 
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.mlp(hidden_states)
-
-        return hidden_states, residual
+        return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 
 class HYV3Model(nn.Module):
@@ -455,18 +465,19 @@ class HYV3Model(nn.Module):
 
         self.alt_stream = get_stream("alt") if is_cuda() else None
 
-        self.layers = nn.ModuleList(
-            [
-                HYV3DecoderLayer(
-                    config=config,
-                    layer_id=i,
-                    quant_config=quant_config,
-                    prefix=f"{prefix}.layers.{i}",
-                    alt_stream=self.alt_stream,
-                )
-                for i in range(config.num_hidden_layers)
-            ]
-        )
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                [
+                    HYV3DecoderLayer(
+                        config=config,
+                        layer_id=i,
+                        quant_config=quant_config,
+                        prefix=f"{prefix}.layers.{i}",
+                        alt_stream=self.alt_stream,
+                    )
+                    for i in range(config.num_hidden_layers)
+                ]
+            )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     @torch.no_grad()
@@ -481,14 +492,10 @@ class HYV3Model(nn.Module):
             hidden_states = self.embed_tokens(input_ids)
         else:
             hidden_states = input_embeds
-        residual = None
+        residual_batch.start(forward_batch)
         for layer in self.layers:
-            hidden_states, residual = layer(
-                positions, hidden_states, forward_batch, residual
-            )
-
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+            hidden_states = layer(positions, hidden_states, forward_batch)
+        return residual_batch.final_norm(hidden_states, forward_batch, self.norm)
 
 
 class HYV3ForCausalLM(nn.Module):
