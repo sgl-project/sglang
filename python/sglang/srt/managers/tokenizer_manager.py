@@ -4645,6 +4645,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # such as the web-search loop, is on right now, or None when it is
         # between turns or done: only a state that generation still owns is
         # aborted, never a request the caller sent next under the same rid.
+        # The same ownership check applies without ``live_request``: this
+        # cleanup runs seconds after the stream ends, by which time a
+        # completed request's rid may already belong to the next request.
         async def abort_request():
             await asyncio.sleep(2)
             if live_request is not None:
@@ -4653,9 +4656,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if state is not None and state.obj is live:
                     self.abort_request(live.rid, exact_match=True)
                 return
-            rids = [obj.rid] if obj.is_single else obj.rid
-            for rid in rids:
-                if rid in self.rid_to_state:
+            if obj.is_single:
+                owners = [(obj.rid, obj)]
+            else:
+                # Batch sub-objects are cached, so obj[i] is the instance
+                # _init_req_state registered as that rid's state.obj.
+                owners = [(rid, obj[i]) for i, rid in enumerate(obj.rid)]
+            for rid, owner in owners:
+                state = self.rid_to_state.get(rid)
+                if state is not None and state.obj is owner:
                     self.abort_request(rid, exact_match=True)
 
         background_tasks = BackgroundTasks()
