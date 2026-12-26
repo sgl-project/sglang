@@ -54,7 +54,10 @@ def _indexed_scale_shift_mxfp8_kernel(
     if STORE_BF16:
         tl.store(xrow + columns, out, mask=mask)
     v3 = tl.reshape(out, [BLOCK_N // 32, 32])
-    amax = tl.max(tl.abs(v3), axis=1)
+    # Triton 3.9 tl.max has no propagate_nan; NaN == NaN is false, so map NaN
+    # lanes to +inf. amax then has FP32 exponent 255 and E8M0 becomes 0xFF.
+    abs_v = tl.where(v3 == v3, tl.abs(v3), float("inf"))
+    amax = tl.max(abs_v, axis=1)
     sbyte, inv = _mx_e8m0_from_amax(amax)
     q = tl.reshape(v3 * inv[:, None], [BLOCK_N])
     tl.store(

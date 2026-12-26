@@ -1,5 +1,6 @@
 """The swizzled MXFP8 quantizer against ``flashinfer.mxfp8_quantize``: payload and
-the swizzled E8M0 scale buffer, padding included, byte for byte."""
+the swizzled E8M0 scale buffer, padding included, byte for byte. Non-finite
+blocks store E8M0 NaN ``0xFF``; finite blocks keep the ROUND_UP scale."""
 
 import sys
 
@@ -13,9 +14,10 @@ from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.mxfp8 import assert_matches_flashinfer_mxfp8
 
-register_cuda_ci(est_time=3, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 ROWS, HIDDEN = 333, 5376  # rows and scale columns both need padding
+_E8M0_NAN = 255
 
 
 def test_quantize_swizzled_is_byte_exact() -> None:
@@ -30,6 +32,81 @@ def test_predicates_reject_unsupported_input() -> None:
     assert not can_use_mxfp8_swizzled(
         torch.randn(4, 64, device="cuda", dtype=torch.float16)
     )
+
+
+def _unswizzle_e8m0(scales: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    n_groups = k // 32
+    n_col_blocks = (n_groups + 3) // 4
+    r = torch.arange(rows, device=scales.device)[:, None]
+    c = torch.arange(n_groups, device=scales.device)[None, :]
+    off = (
+        ((r // 128) * n_col_blocks + c // 4) * 512
+        + (r % 32) * 16
+        + ((r % 128) // 32) * 4
+        + (c % 4)
+    )
+    return scales[off]
+
+
+def _finite_e8m0_from_amax(amax: torch.Tensor) -> torch.Tensor:
+    """ROUND_UP E8M0 byte of a finite block amax, matching the Triton helper."""
+    bits = amax.float().contiguous().view(torch.int32)
+    exp = (bits >> 23) & 0xFF
+    e0 = exp - 135
+    thr = (((e0 + 135) << 23) | 0x600000).view(torch.float32)
+    e = torch.maximum(e0 + (amax.float() > thr).to(torch.int32), e0.new_full((), -127))
+    return (e + 127).to(torch.uint8)
+
+
+def _finite_payload(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    inv = ((254 - scale.to(torch.int32)) << 23).view(torch.float32)
+    q = x.float().view(*scale.shape, 32) * inv[..., None]
+    return q.reshape_as(x).to(torch.float8_e4m3fn)
+
+
+@pytest.mark.parametrize(
+    "fill",
+    [float("inf"), float("-inf"), float("nan")],
+)
+def test_nonfinite_blocks_store_e8m0_nan(fill: float) -> None:
+    # Pre-fix, Inf/NaN amax used FP32 exponent 255 and emitted finite scale 247.
+    x = torch.ones((2, 64), device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = fill
+    x[1, 32:] = fill
+    _, scales = mxfp8_quantize_swizzled(x)
+    got = _unswizzle_e8m0(scales, rows=2, k=64)
+    assert got[0, 0].item() == _E8M0_NAN
+    assert got[1, 1].item() == _E8M0_NAN
+    finite = _finite_e8m0_from_amax(torch.ones((), device="cuda"))
+    assert got[0, 1].item() == finite.item()
+    assert got[1, 0].item() == finite.item()
+
+
+def test_finite_edge_blocks_keep_round_up_scales() -> None:
+    x = torch.ones((3, 128), device="cuda", dtype=torch.bfloat16)
+    x[0, :32] = 0
+    x[0, 32:64] = torch.finfo(torch.bfloat16).tiny
+    x[1, :32] = torch.finfo(torch.bfloat16).max
+    x[1, 32:64] = 448
+    x[2] = -3.5
+    q, scales = mxfp8_quantize_swizzled(x)
+    amax = x.float().view(3, 4, 32).abs().amax(dim=-1)
+    expected = _finite_e8m0_from_amax(amax)
+    got = _unswizzle_e8m0(scales, rows=3, k=128)
+    assert torch.equal(got, expected)
+    assert (got < _E8M0_NAN).all()
+    assert torch.equal(q.view(torch.uint8), _finite_payload(x, got).view(torch.uint8))
+
+    # Finite neighbors stay bit-exact when another block in the row is non-finite.
+    mixed = x.clone()
+    mixed[2, 0] = float("inf")
+    q_mixed, scales_mixed = mxfp8_quantize_swizzled(mixed)
+    got_mixed = _unswizzle_e8m0(scales_mixed, rows=3, k=128)
+    assert got_mixed[2, 0].item() == _E8M0_NAN
+    assert torch.equal(got_mixed[2, 1:], got[2, 1:])
+    assert torch.equal(q_mixed[2, 32:].view(torch.uint8), q[2, 32:].view(torch.uint8))
+    assert torch.equal(got_mixed[:2], got[:2])
+    assert torch.equal(q_mixed[:2].view(torch.uint8), q[:2].view(torch.uint8))
 
 
 if __name__ == "__main__":

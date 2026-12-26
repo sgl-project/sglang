@@ -7,8 +7,9 @@ Scale ``(r, c)`` of the ``[rows, K/32]`` scale matrix lives at byte
 ``((r // 128) * ceil(K/32 / 4) + c // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + c % 4``,
 rows padded to 128 and scale columns to 4, padding zero. Exponent
 ``e = ceil(log2(amax / 448))`` exactly from the float bits; ``q = e4m3(x * 2**-e)``;
-scale byte ``e + 127``. Every producer quantizes the bf16-rounded value the
-unfused bf16 kernel stores, so each is byte-exact against that kernel followed
+scale byte ``e + 127``. A non-finite ``amax`` (FP32 exponent 255) stores the
+OCP MX E8M0 NaN encoding ``0xFF``. Every producer quantizes the bf16-rounded
+value the unfused bf16 kernel stores, so each is byte-exact against that kernel followed
 by ``mxfp8_quantize_swizzled`` (itself byte-exact vs ``flashinfer.mxfp8_quantize``).
 """
 
@@ -29,13 +30,19 @@ def _scale_numel(rows: int, k: int) -> int:
 @triton.jit
 def _mx_e8m0_from_amax(amax):
     bits = amax.to(tl.int32, bitcast=True)
-    e0 = ((bits >> 23) & 0xFF) - 135
+    exp = (bits >> 23) & 0xFF
+    e0 = exp - 135
     # amax / 2**e0 lies in [256, 512); bump e0 when it exceeds 448 = 1.75 * 2**8
     thr = (((e0 + 135) << 23) | 0x600000).to(tl.float32, bitcast=True)
     e = e0 + (amax > thr).to(tl.int32)
     e = tl.maximum(e, -127)
-    inv = ((127 - e) << 23).to(tl.float32, bitcast=True)
-    return e + 127, inv
+    # FP32 Inf/NaN have biased exponent 255. Subtracting the E4M3 max exponent
+    # would otherwise emit finite scale 247; OCP MX reserves E8M0 0xFF for NaN.
+    nonfinite = exp == 0xFF
+    sbyte = tl.where(nonfinite, 255, e + 127)
+    inv_bits = tl.where(nonfinite, 0x7FC00000, (127 - e) << 23)
+    inv = inv_bits.to(tl.float32, bitcast=True)
+    return sbyte, inv
 
 
 @triton.jit
@@ -68,7 +75,10 @@ def _mxfp8_quant_kernel(
         x_ptr + r[:, None].to(tl.int64) * stride_x + c[None, :], mask=mask, other=0.0
     ).to(tl.float32)
     x3 = tl.reshape(x, [BLOCK_R, G, 32])
-    amax = tl.max(tl.abs(x3), axis=2)
+    # Triton 3.9 tl.max has no propagate_nan; NaN == NaN is false, so map NaN
+    # lanes to +inf. amax then has FP32 exponent 255 and E8M0 becomes 0xFF.
+    abs_x = tl.where(x3 == x3, tl.abs(x3), float("inf"))
+    amax = tl.max(abs_x, axis=2)
     sbyte, inv = _mx_e8m0_from_amax(amax)
     q = tl.reshape(x3 * inv[:, :, None], [BLOCK_R, G * 32])
     tl.store(
