@@ -83,6 +83,28 @@ class TestLocalKvEventSource(CustomTestCase):
                 )
                 self._assert_event_received(publisher, source)
 
+    def test_concrete_ipv6_publisher_connects_by_default(self):
+        """A subscriber listening on ::1 receives events without a bind override."""
+        with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
+            subscriber.setsockopt(zmq.IPV6, 1)
+            subscriber.setsockopt(zmq.SUBSCRIBE, b"")
+            try:
+                subscriber.bind("tcp://[::1]:*")
+            except zmq.ZMQError as exc:
+                self.skipTest(f"IPv6 loopback unavailable: {exc}")
+            endpoint = subscriber.getsockopt_string(zmq.LAST_ENDPOINT)
+            publisher = self._publisher(endpoint=endpoint)
+            self.assertIsNone(publisher.describe_local_source(64))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+                if subscriber.poll(100):
+                    _, _, payload = subscriber.recv_multipart()
+                    batch = msgspec.msgpack.decode(payload, type=KVEventBatch)
+                    self.assertEqual(batch.events, [AllBlocksCleared()])
+                    return
+            self.fail("No event received from the connecting IPv6 publisher")
+
     def test_wildcard_bind_reports_the_advertised_host(self):
         port = get_free_port()
         publisher = self._publisher(endpoint=f"tcp://*:{port}")
