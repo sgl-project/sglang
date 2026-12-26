@@ -618,7 +618,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         final_hidden_states = self.experts(hidden_states, topk_output)
-        if not _is_cuda and not self.routed_scaling_fused_in_topk:
+        if not (_is_cuda or _is_hip or self.routed_scaling_fused_in_topk):
             final_hidden_states *= self.routed_scaling_factor
         if shared_output is not None:
             with use_symmetric_memory(

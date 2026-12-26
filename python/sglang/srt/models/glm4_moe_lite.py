@@ -93,16 +93,16 @@ from sglang.srt.utils import (
     LazyValue,
     is_cuda,
     is_gfx95_supported,
+    is_hip,
     is_npu,
     is_xpu,
 )
-from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_gfx95_supported = is_gfx95_supported()
+_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
-_use_aiter = use_aiter()
 
 
 class Glm4MoeLiteMLP(nn.Module):
@@ -357,7 +357,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         final_hidden_states = self.experts(hidden_states, topk_output)
-        if not _is_cuda and not _is_xpu and not _use_aiter:
+        if not (_is_cuda or _is_xpu or _is_hip):
             final_hidden_states *= self.routed_scaling_factor
         if shared_output is not None:
             with use_symmetric_memory(
