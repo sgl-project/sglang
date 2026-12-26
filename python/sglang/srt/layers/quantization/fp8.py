@@ -217,6 +217,12 @@ if _use_aiter or _use_hip_int4:
         shuffle_weight,
     )
 
+if _use_aiter_gfx942:
+    from sglang.srt.layers.moe.moe_runner.aiter_a16w4_gfx942 import (
+        shuffle_experts_for_a16w4,
+        use_gfx942_a16w4_moe,
+    )
+
 if _use_aiter:
     from sglang.srt.layers.quantization.fp8_utils import (
         aiter_w8a8_block_fp8_linear,
@@ -2014,6 +2020,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.w2_weight_block_size: Optional[List[int]] = None
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.dequant_fp4_to_fp8 = self.quant_config.dequant_fp4_to_fp8
+        # gfx942: MXFP4 experts kept in MXFP4 for AITER's A16W4 MoE (set at load).
+        self.use_a16w4_moe = False
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;
         # they never call create_moe_runner, so moe_runner_config is unset.
@@ -2707,6 +2715,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight_scale_inv = torch.nn.Parameter(
                         new_s2, requires_grad=False
                     )
+
+                self.use_a16w4_moe = _use_aiter_gfx942 and use_gfx942_a16w4_moe(
+                    moe_ep_size=layer.moe_ep_size,
+                    moe_runner_config=layer.moe_runner_config,
+                )
+                if self.use_a16w4_moe:
+                    layer.w13_weight.data = layer.w13_weight.data.view(fp4_weight_dtype)
+                    layer.w2_weight.data = layer.w2_weight.data.view(fp4_weight_dtype)
+                    shuffle_experts_for_a16w4(layer)
+                    print_info_once("MXFP4 experts run through AITER's A16W4 MoE.")
+                    return
 
                 for scale_name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
                     scale = getattr(layer, scale_name)
@@ -4526,6 +4545,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             intermediate_pad=getattr(layer, "intermediate_pad", 0),
             fp8_activations=self.is_fp4_expert and fp8_activations,
             fused_moe_kwargs=fused_moe_kwargs,
+            use_a16w4_moe=self.use_a16w4_moe,
         )
 
 
