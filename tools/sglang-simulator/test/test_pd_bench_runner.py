@@ -243,6 +243,7 @@ def test_pd_metrics_are_time_translation_invariant(monkeypatch, origin, reverse)
                 input_length=1,
                 output_length=2,
                 extra_args={"rid": f"r-{i}"},
+                custom_params={"created_time": origin + i},
             )
             for i in range(2)
         ]
@@ -272,7 +273,7 @@ def test_pd_empty_workload_runs_both_passes(monkeypatch):
     runner.routes = runner.transfers = {}
     runner.annotate_kv_transfers = Mock(return_value=None)
     metrics = runner._simulate(BenchmarkConfig(), SimpleDataset(reqs=[]))
-    assert metrics["completed"] == 0
+    assert metrics["num_requests"] == metrics["completed"] == 0
     assert metrics["request_throughput"] == 0
     assert metrics["prefill"] == metrics["decode"] == [None]
     assert runner.request_stats == []
@@ -284,7 +285,9 @@ def test_pd_empty_workload_runs_both_passes(monkeypatch):
     )
 
 
-def test_pd_reports_missing_stats_by_role(monkeypatch):
+@pytest.mark.parametrize("origin", [0.0, 100.0])
+@pytest.mark.parametrize("early_stage", ["prefill", "decode"])
+def test_pd_reports_missing_stats_by_role(monkeypatch, origin, early_stage):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
     from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
 
@@ -302,12 +305,21 @@ def test_pd_reports_missing_stats_by_role(monkeypatch):
             )
         )
 
+    arrivals = {
+        "ok": origin + 10.0,
+        "no-prefill": origin + (0.0 if early_stage == "prefill" else 1.0),
+        "no-decode": origin + (0.0 if early_stage == "decode" else 1.0),
+    }
     dataset = SimpleDataset(
         reqs=[
             GenericRequest(
-                token_ids=[1], input_length=1, output_length=2, extra_args={"rid": rid}
+                token_ids=[1],
+                input_length=1,
+                output_length=2,
+                extra_args={"rid": rid},
+                custom_params={"created_time": arrival},
             )
-            for rid in ("ok", "no-prefill", "no-decode")
+            for rid, arrival in arrivals.items()
         ]
     )
     runner = object.__new__(PDDisaggBenchmarkRunner)
@@ -320,14 +332,22 @@ def test_pd_reports_missing_stats_by_role(monkeypatch):
         rids = [req.extra_args["rid"] for req in requests]
         if role == 0:
             assert rids == ["ok", "no-prefill", "no-decode"]
-            return [{}], {rid: stat(rid, 0.0) for rid in ("ok", "no-decode")}
+            return [{}], {rid: stat(rid, arrivals[rid]) for rid in ("ok", "no-decode")}
         assert rids == ["ok", "no-decode"]
-        assert all(req.custom_params["created_time"] == 1.0 for req in requests)
-        return [{}], {"ok": stat("ok", 1.0)}
+        for req in requests:
+            assert (
+                req.custom_params["created_time"]
+                == arrivals[req.extra_args["rid"]] + 1.0
+            )
+        return [{}], {"ok": stat("ok", arrivals["ok"] + 1.0)}
 
     runner._run_pass = run_pass
     metrics = runner._simulate(BenchmarkConfig(), dataset)
+    assert metrics["duration"] == pytest.approx(12.0)
+    assert metrics["num_requests"] == 3
     assert metrics["completed"] == metrics["paired_requests"] == 1
+    assert metrics["request_throughput"] == pytest.approx(1 / 12)
+    assert metrics["mean_ttft_ms"] == pytest.approx(1250.0)
     assert metrics["prefill_rebased"] == 2
     assert metrics["missing_prefill_request_ids"] == ["no-prefill"]
     assert metrics["missing_decode_request_ids"] == ["no-decode"]
