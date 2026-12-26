@@ -24,7 +24,9 @@ from sglang.kernels.ops.diffusion import (
     VIDU_S3_REFINER_SAGE_ATTENTION,
     try_vidu_s3_refiner_sage_attention,
     vidu_qkv_qk_rmsnorm_rope,
+    vidu_refiner_norm_quantize,
     vidu_refiner_residual_and_norm,
+    vidu_refiner_residual_norm_quantize,
 )
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
@@ -194,19 +196,38 @@ class RefinerAttention(nn.Module):
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
-    def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
+    def forward(
+        self,
+        video: Tensor | None,
+        audio: Tensor | None,
+        video_rope,
+        audio_rope,
+        *,
+        video_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = None,
+    ):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        if (
-            self._sgl_vidu_s3_fused_ops_enabled
-            and video.is_cuda
-            and video.dtype == torch.bfloat16
-            and video.shape[0] == 1
+        if self._sgl_vidu_s3_fused_ops_enabled and (
+            (video_q is not None and self.cp_group is None)
+            or (
+                video is not None
+                and video.is_cuda
+                and video.dtype == torch.bfloat16
+                and video.shape[0] == 1
+            )
         ):
             t_v = sum(video_counts)
-            if self.cp_group is None:
+            if video_q is not None and self.cp_group is None:
+                v_q, v_s, v_shape = video_q
+                qkv_v = self.x_qkv.forward_quantized(v_q, v_s, v_shape).view(
+                    t_v, self.heads, 3, self.head_dim
+                )
+                dev = v_q.device
+            elif self.cp_group is None:
                 qkv_v = self.x_qkv(video).view(t_v, self.heads, 3, self.head_dim)
+                dev = video.device
             else:
                 qkv_v = self.project_qkv(video, self.x_qkv, video_counts).squeeze(2)
+                dev = video.device
             h_local = qkv_v.shape[1]
             if audio is not None:
                 audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
@@ -220,7 +241,7 @@ class RefinerAttention(nn.Module):
                 t_total = t_v
             q_all = torch.empty(
                 (t_total, h_local, self.head_dim),
-                device=video.device,
+                device=dev,
                 dtype=torch.bfloat16,
             )
             k_all = torch.empty_like(q_all)
@@ -383,31 +404,84 @@ class RefinerBlock(nn.Module):
             self.register_buffer("a_modulation", values, persistent=False)
         self.x_adamod = self.a_adamod = None
 
-    def forward(self, video, audio, selector: Tensor | int, video_rope, audio_rope):
+    def forward(
+        self,
+        video,
+        audio,
+        selector: Tensor | int,
+        video_rope,
+        audio_rope,
+        *,
+        video_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = None,
+        next_video_scale: Tensor | None = None,
+        next_video_q_spec: tuple[int, bool, torch.dtype] | None = None,
+    ):
         xs, xg, xms, xmg = self.x_modulation.unbind(1)
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
+            if next_video_scale is not None:
+                next_video_scale = next_video_scale[selector]
             selector = None
-        video_input = refiner_affine(video, xs, selector=selector)
+        video_input = (
+            None
+            if video_q is not None
+            else refiner_affine(video, xs, selector=selector)
+        )
         audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
             audio_input = refiner_affine(audio, audio_attn_scale)
-        vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
+        vx, ax = self.self_attention(
+            video_input, audio_input, video_rope, audio_rope, video_q=video_q
+        )
         if (
             self._sgl_vidu_s3_fused_ops_enabled
             and video.is_cuda
             and video.dtype == torch.bfloat16
         ):
-            video, video_input = vidu_refiner_residual_and_norm(
-                vx, xg, video, xms, selector=selector
-            )
-            video_update = self.x_mlp(video_input)
-            video = refiner_affine(video_update, xmg, video, selector=selector)
+            if self.x_mlp.can_accept_prequantized():
+                fc1 = self.x_mlp.linear_fc1
+                video, m_q, m_s = vidu_refiner_residual_norm_quantize(
+                    vx,
+                    xg,
+                    video,
+                    xms,
+                    selector=selector,
+                    group_size=fc1.group_size,
+                    scales_by_group=fc1.scales_by_group,
+                    out_dtype=fc1.weight.dtype,
+                )
+                video_update = self.x_mlp.forward_quantized(
+                    m_q, m_s, video.shape, dtype=video.dtype
+                )
+            else:
+                video, video_input = vidu_refiner_residual_and_norm(
+                    vx, xg, video, xms, selector=selector
+                )
+                video_update = self.x_mlp(video_input)
             if audio is not None:
                 audio, audio_input = vidu_refiner_residual_and_norm(ax, ag, audio, ams)
                 audio_update = self.a_mlp(audio_input)
                 audio = refiner_affine(audio_update, amg, audio)
+            if next_video_scale is not None:
+                if next_video_q_spec is not None:
+                    gs, by_grp, q_dtype = next_video_q_spec
+                    video, n_q, n_s = vidu_refiner_residual_norm_quantize(
+                        video_update,
+                        xmg,
+                        video,
+                        next_video_scale,
+                        selector=selector,
+                        group_size=gs,
+                        scales_by_group=by_grp,
+                        out_dtype=q_dtype,
+                    )
+                    return video, audio, (n_q, n_s, video.shape)
+                video, final_in = vidu_refiner_residual_and_norm(
+                    video_update, xmg, video, next_video_scale, selector=selector
+                )
+                return video, audio, final_in
+            video = refiner_affine(video_update, xmg, video, selector=selector)
             return video, audio
         video = refiner_affine(vx, xg, video, selector=selector)
         video_input = refiner_affine(video, xms, selector=selector)
@@ -439,11 +513,11 @@ class FinalLayer(nn.Module):
         self.adaln_modulation = None
 
     def forward(self, video: Tensor, selector: Tensor | int) -> Tensor:
-        if isinstance(selector, Tensor) and selector.dtype == torch.bool:
-            selector = selector.long()
-        return self.linear(
-            (self.norm(video.float()) * self.scale[selector]).to(video.dtype)
-        )
+        if isinstance(selector, int):
+            normed = refiner_affine(video, self.scale[selector])
+        else:
+            normed = refiner_affine(video, self.scale, selector=selector)
+        return self.linear(normed)
 
 
 class UpscaleBlock(nn.Module):
@@ -746,9 +820,87 @@ class ViduS3DenseRefiner(nn.Module, LayerwiseOffloadableModuleMixin):
         if self.task == "avatar":
             audio = audio_ref.permute(2, 0, 1).to(self.dtype)
             audio = self.a_embed(split_sequence(audio, self.cp_group).transpose(0, 1))
-        for block in self.vidu_blocks:
-            video, audio = block(video, audio, selector, video_rope, audio_rope)
-        velocity = self.final_layer(video, selector).transpose(0, 1)
+        blocks = self.vidu_blocks
+        first = blocks[0]
+        use_cross_block = (
+            first._sgl_vidu_s3_fused_ops_enabled
+            and self.cp_group is None
+            and video.is_cuda
+            and video.dtype == torch.bfloat16
+            and video.shape[0] == 1
+            and isinstance(first.self_attention.x_qkv, Int8Linear)
+            and first.self_attention.x_qkv.can_accept_prequantized()
+        )
+        if use_cross_block:
+            qkv0 = first.self_attention.x_qkv
+            xs0 = (
+                first.x_modulation[selector, 0]
+                if isinstance(selector, int)
+                else first.x_modulation[:, 0]
+            )
+            sel0 = None if isinstance(selector, int) else selector
+            v_q, v_s = vidu_refiner_norm_quantize(
+                video,
+                xs0,
+                selector=sel0,
+                group_size=qkv0.group_size,
+                scales_by_group=qkv0.scales_by_group,
+                out_dtype=qkv0.weight.dtype,
+            )
+            video_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = (
+                v_q,
+                v_s,
+                video.shape,
+            )
+            final_in = None
+            depth = len(blocks)
+            for idx, block in enumerate(blocks):
+                if idx + 1 < depth:
+                    nxt = blocks[idx + 1]
+                    nxt_qkv = nxt.self_attention.x_qkv
+                    if (
+                        isinstance(nxt_qkv, Int8Linear)
+                        and nxt_qkv.can_accept_prequantized()
+                    ):
+                        video, audio, video_q = block(
+                            video,
+                            audio,
+                            selector,
+                            video_rope,
+                            audio_rope,
+                            video_q=video_q,
+                            next_video_scale=nxt.x_modulation[:, 0],
+                            next_video_q_spec=(
+                                nxt_qkv.group_size,
+                                nxt_qkv.scales_by_group,
+                                nxt_qkv.weight.dtype,
+                            ),
+                        )
+                    else:
+                        video, audio = block(
+                            video,
+                            audio,
+                            selector,
+                            video_rope,
+                            audio_rope,
+                            video_q=video_q,
+                        )
+                        video_q = None
+                else:
+                    video, audio, final_in = block(
+                        video,
+                        audio,
+                        selector,
+                        video_rope,
+                        audio_rope,
+                        video_q=video_q,
+                        next_video_scale=self.final_layer.scale,
+                    )
+            velocity = self.final_layer.linear(final_in).transpose(0, 1)
+        else:
+            for block in blocks:
+                video, audio = block(video, audio, selector, video_rope, audio_rope)
+            velocity = self.final_layer(video, selector).transpose(0, 1)
         velocity = gather_sequence(
             velocity,
             sequence_counts(frames * height * width, self.cp_group),

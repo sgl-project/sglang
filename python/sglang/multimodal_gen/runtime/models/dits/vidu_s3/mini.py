@@ -22,7 +22,9 @@ from sglang.kernels.ops.attention.vidu_s3_rope import (
 )
 from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
+    vidu_dense_norm_quantize,
     vidu_dense_residual_and_norm,
+    vidu_dense_residual_norm_quantize,
     vidu_dense_rms_affine,
     vidu_qkv_qk_rmsnorm_rope,
 )
@@ -302,18 +304,26 @@ class DenseAttention(nn.Module):
         ref_rope,
         reference_ids,
         caption_counts,
+        *,
+        cached_caption_kv: KV | None = None,
+        cached_ref_kv: KV | None = None,
     ):
         shape = (self.heads, 3, self.head_dim)
-        cqkv = sequence_to_heads(
-            self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group
-        )
-        cq, ck, cv = split_qkv(cqkv, self.c_q_layernorm, self.c_k_layernorm)
         caption_out = None
-        if self.c_proj is not None:
-            out = self.attn(cq[None], ck[None], cv[None])[0]
-            caption_out = self.c_proj(
-                heads_to_sequence(out, caption_counts, self.cp_group).flatten(1)
+        if cached_caption_kv is not None:
+            ck, cv = cached_caption_kv
+            caption_kv = cached_caption_kv
+        else:
+            cqkv = sequence_to_heads(
+                self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group
             )
+            cq, ck, cv = split_qkv(cqkv, self.c_q_layernorm, self.c_k_layernorm)
+            caption_kv = KV(ck, cv)
+            if self.c_proj is not None:
+                out = self.attn(cq[None], ck[None], cv[None])[0]
+                caption_out = self.c_proj(
+                    heads_to_sequence(out, caption_counts, self.cp_group).flatten(1)
+                )
 
         audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
         aqkv = sequence_to_heads(
@@ -333,8 +343,10 @@ class DenseAttention(nn.Module):
             heads_to_sequence(out, audio_counts, self.cp_group).flatten(1)
         )
 
-        reference_out, ref_kv = None, None
-        if reference is not None:
+        reference_out = None
+        if cached_ref_kv is not None:
+            ref_kv = cached_ref_kv
+        elif reference is not None:
             ref_counts = sequence_counts(ref_rope.cos.shape[0], self.cp_group)
             rqkv = sequence_to_heads(
                 self.x_qkv(reference).unflatten(-1, shape), ref_counts, self.cp_group
@@ -349,11 +361,13 @@ class DenseAttention(nn.Module):
             reference_out = self.x_proj(
                 heads_to_sequence(out, ref_counts, self.cp_group).flatten(1)
             )
+        else:
+            ref_kv = None
         return (
             caption_out,
             audio_out,
             reference_out,
-            Conditions(ref_kv, audio_kv, KV(ck, cv)),
+            Conditions(ref_kv, audio_kv, caption_kv),
             raw_audio,
         )
 
@@ -380,6 +394,7 @@ class DenseAttention(nn.Module):
         *,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
+        video_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = None,
     ):
         """Attend the current chunk; returns (output, raw current KV, step KV).
 
@@ -387,8 +402,13 @@ class DenseAttention(nn.Module):
         rebuilding the history and condition rows.
         """
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
+        if video_q is not None and self.cp_group is None:
+            v_q, v_s, v_shape = video_q
+            proj = self.x_qkv.forward_quantized(v_q, v_s, v_shape)
+        else:
+            proj = self.x_qkv(video)
         qkv = sequence_to_heads(
-            self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim)),
+            proj.unflatten(-1, (self.heads, 3, self.head_dim)),
             counts,
             self.cp_group,
         )
@@ -471,6 +491,8 @@ class DenseAttention(nn.Module):
         source_kv: KV | None,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
+        target_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = None,
+        step_kv_buf: StepKV | None = None,
     ):
         """Returns (target out, source out, current video KV, source KV, step KV).
 
@@ -479,9 +501,12 @@ class DenseAttention(nn.Module):
         """
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.cp_group)
-        xqkv = sequence_to_heads(
-            self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group
-        )
+        if target_q is not None and self.cp_group is None:
+            t_q, t_s, t_shape = target_q
+            t_proj = self.x_qkv.forward_quantized(t_q, t_s, t_shape)
+        else:
+            t_proj = self.x_qkv(target)
+        xqkv = sequence_to_heads(t_proj.unflatten(-1, shape), counts, self.cp_group)
         fused = fused_ops(self, xqkv)
 
         if source_kv is None:
@@ -512,7 +537,7 @@ class DenseAttention(nn.Module):
         else:
             source_out = None
 
-        def build(current: KV) -> StepKV:
+        def build(current: KV | None) -> StepKV:
             sink, window = history[: pos.sink_chunks], history[pos.sink_chunks :]
             blocks = (
                 list(sink)
@@ -520,13 +545,28 @@ class DenseAttention(nn.Module):
                 + [conditions.reference, conditions.caption]
             )
             start = sum(kv.key.shape[0] for kv in blocks)
+            cur_len = xqkv.shape[0] if current is None else current.key.shape[0]
+            end = start + cur_len
+            if step_kv_buf is not None:
+                torch.cat([b.key for b in blocks], dim=0, out=step_kv_buf.key[:start])
+                torch.cat(
+                    [b.value for b in blocks], dim=0, out=step_kv_buf.value[:start]
+                )
+                if current is not None:
+                    step_kv_buf.key[start:end].copy_(current.key)
+                    step_kv_buf.value[start:end].copy_(current.value)
+                step_kv_buf.key[end:].copy_(source_kv.key)
+                step_kv_buf.value[end:].copy_(source_kv.value)
+                return step_kv_buf
+            if current is None:
+                empty = xqkv.new_empty(xqkv.shape[:2] + xqkv.shape[3:])
+                current = KV(empty, empty)
             key, value = concat_kv(blocks + [current, source_kv])
-            return StepKV(key, value, start, start + current.key.shape[0])
+            return StepKV(key, value, start, end)
 
         if fused:
             if step_kv is None:
-                empty = xqkv.new_empty(xqkv.shape[:2] + xqkv.shape[3:])
-                step_kv = build(KV(empty, empty))
+                step_kv = build(None)
             elif source_out is not None:
                 step_kv.key[step_kv.end :].copy_(source_kv.key)
                 step_kv.value[step_kv.end :].copy_(source_kv.value)
@@ -654,16 +694,22 @@ class DenseBlock(ViduS3BackboneBlock):
         ref_rope,
         reference_ids,
         caption_counts,
+        *,
+        cached_caption_kv: KV | None = None,
+        cached_ref_kv: KV | None = None,
     ):
-        cs, cg, cms, cmg = self.c_modulation.unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
+        caption_input = None
+        if cached_caption_kv is None:
+            cs, cg, cms, cmg = self.c_modulation.unbind(0)
+            caption_input = self.norm.scaled(caption, cs)
         reference_input = None
-        if reference is not None:
+        if cached_ref_kv is None and reference is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             reference_input = self.norm.scaled(reference, rs)
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
-            self.norm.scaled(caption, cs),
-            self.norm.scaled(audio, audio_attn_scale),
+            caption_input,
+            self._scaled(audio, audio_attn_scale),
             reference_input,
             history,
             audio_rope,
@@ -671,14 +717,16 @@ class DenseBlock(ViduS3BackboneBlock):
             ref_rope,
             reference_ids,
             caption_counts,
+            cached_caption_kv=cached_caption_kv,
+            cached_ref_kv=cached_ref_kv,
         )
-        if self.c_mlp is not None:
+        if cached_caption_kv is None and self.c_mlp is not None:
             caption = self.norm.scaled(cx, cg, caption)
             caption_out = self.c_mlp(self.norm.scaled(caption, cms))
             caption = self.norm.scaled(caption_out, cmg, caption)
-        audio = self.norm.scaled(ax, ag, audio)
-        audio = self.norm.scaled(self.a_mlp(self.norm.scaled(audio, ams)), amg, audio)
-        if reference is not None:
+        audio, audio_in = self._residual_then_scaled(ax, ag, audio, ams)
+        audio = self._scaled(self.a_mlp(audio_in), amg, audio)
+        if cached_ref_kv is None and reference is not None:
             reference = self.norm.scaled(rx, rg, reference)
             reference_out = self.x_mlp(self.norm.scaled(reference, rms))
             reference = self.norm.scaled(reference_out, rmg, reference)
@@ -695,19 +743,63 @@ class DenseBlock(ViduS3BackboneBlock):
         *,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
+        video_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = None,
+        next_video_scale: Tensor | None = None,
+        next_video_q_spec: tuple[int, bool, torch.dtype] | None = None,
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
         attended, kv, step_kv = self.self_attention(
-            self._scaled(video, scale),
+            None if video_q is not None else self._scaled(video, scale),
             conditions,
             history,
             video_rope,
             history_rope,
             step_kv=step_kv,
             return_kv=return_kv,
+            video_q=video_q,
         )
-        video, video_in = self._residual_then_scaled(attended, gate, video, mlp_scale)
-        video = self._scaled(self.x_mlp(video_in), mlp_gate, video)
+        if (
+            fused_ops(self, attended, gate, video, mlp_scale)
+            and self.x_mlp.can_accept_prequantized()
+        ):
+            fc1 = self.x_mlp.linear_fc1
+            video, m_q, m_s = vidu_dense_residual_norm_quantize(
+                attended,
+                gate,
+                video,
+                mlp_scale,
+                group_size=fc1.group_size,
+                scales_by_group=fc1.scales_by_group,
+                out_dtype=fc1.weight.dtype,
+            )
+            mlp_out = self.x_mlp.forward_quantized(
+                m_q, m_s, video.shape, dtype=video.dtype
+            )
+        else:
+            video, video_in = self._residual_then_scaled(
+                attended, gate, video, mlp_scale
+            )
+            mlp_out = self.x_mlp(video_in)
+        if next_video_scale is not None and fused_ops(
+            self, mlp_out, mlp_gate, video, next_video_scale
+        ):
+            if next_video_q_spec is not None:
+                gs, by_grp, q_dtype = next_video_q_spec
+                video, n_q, n_s = vidu_dense_residual_norm_quantize(
+                    mlp_out,
+                    mlp_gate,
+                    video,
+                    next_video_scale,
+                    group_size=gs,
+                    scales_by_group=by_grp,
+                    out_dtype=q_dtype,
+                )
+                return video, kv, step_kv, (n_q, n_s, video.shape)
+            video, final_in = vidu_dense_residual_and_norm(
+                mlp_out, mlp_gate, video, next_video_scale
+            )
+            return video, kv, step_kv, final_in
+        video = self._scaled(mlp_out, mlp_gate, video)
         return video, kv, step_kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
@@ -741,11 +833,15 @@ class DenseBlock(ViduS3BackboneBlock):
         source_kv: KV | None,
         step_kv: StepKV | None = None,
         return_kv: bool = True,
+        target_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = None,
+        next_target_scale: Tensor | None = None,
+        next_target_q_spec: tuple[int, bool, torch.dtype] | None = None,
+        step_kv_buf: StepKV | None = None,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
         vx, nx, video_kv, source_kv, step_kv = self.self_attention.forward_editing(
-            self._scaled(target, xs),
+            None if target_q is not None else self._scaled(target, xs),
             self._scaled(source, ns) if source is not None else None,
             conditions,
             history,
@@ -754,16 +850,63 @@ class DenseBlock(ViduS3BackboneBlock):
             source_kv=source_kv,
             step_kv=step_kv,
             return_kv=return_kv,
+            target_q=target_q,
+            step_kv_buf=step_kv_buf,
         )
-        target, target_in = self._residual_then_scaled(vx, xg, target, xms)
-        if source is None:
-            target_out = self.x_mlp(target_in)
+        if (
+            source is None
+            and fused_ops(self, vx, xg, target, xms)
+            and self.x_mlp.can_accept_prequantized()
+        ):
+            fc1 = self.x_mlp.linear_fc1
+            target, m_q, m_s = vidu_dense_residual_norm_quantize(
+                vx,
+                xg,
+                target,
+                xms,
+                group_size=fc1.group_size,
+                scales_by_group=fc1.scales_by_group,
+                out_dtype=fc1.weight.dtype,
+            )
+            target_out = self.x_mlp.forward_quantized(
+                m_q, m_s, target.shape, dtype=target.dtype
+            )
         else:
-            source, source_in = self._residual_then_scaled(nx, ng, source, nms)
-            target_out, source_out = self.x_mlp(
-                torch.cat((target_in, source_in))
-            ).split((len(target), len(source)))
-            source = self._scaled(source_out, nmg, source)
+            target, target_in = self._residual_then_scaled(vx, xg, target, xms)
+            if source is None:
+                target_out = self.x_mlp(target_in)
+            else:
+                source, source_in = self._residual_then_scaled(nx, ng, source, nms)
+                target_out, source_out = self.x_mlp(
+                    torch.cat((target_in, source_in))
+                ).split((len(target), len(source)))
+                source = self._scaled(source_out, nmg, source)
+        if next_target_scale is not None and fused_ops(
+            self, target_out, xmg, target, next_target_scale
+        ):
+            if next_target_q_spec is not None:
+                gs, by_grp, q_dtype = next_target_q_spec
+                target, n_q, n_s = vidu_dense_residual_norm_quantize(
+                    target_out,
+                    xmg,
+                    target,
+                    next_target_scale,
+                    group_size=gs,
+                    scales_by_group=by_grp,
+                    out_dtype=q_dtype,
+                )
+                return (
+                    target,
+                    source,
+                    video_kv,
+                    source_kv,
+                    step_kv,
+                    (n_q, n_s, target.shape),
+                )
+            target, final_in = vidu_dense_residual_and_norm(
+                target_out, xmg, target, next_target_scale
+            )
+            return target, source, video_kv, source_kv, step_kv, final_in
         target = self._scaled(target_out, xmg, target)
         return target, source, video_kv, source_kv, step_kv
 
@@ -1089,13 +1232,27 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             interpolation=self.rope_interpolate_factor,
         )
 
+        reuse_caption = (
+            not prefill and request.prompt is None and self.caption_kv_cache is not None
+        )
+        reuse_refs = bool(
+            request.cache_references
+            and refs
+            and not prefill
+            and request.references is self.avatar_reference_inputs
+            and self.avatar_reference_cache is not None
+        )
         caption_counts = sequence_counts(len(caption), self.cp_group)
-        caption_tokens = self.c_embed(split_sequence(caption, self.cp_group))
+        caption_tokens = (
+            None
+            if reuse_caption
+            else self.c_embed(split_sequence(caption, self.cp_group))
+        )
         audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
         reference_tokens = (
-            self.patch_embed(split_sequence(torch.cat(refs), self.cp_group))
-            if refs
-            else None
+            None
+            if (reuse_refs or not refs)
+            else self.patch_embed(split_sequence(torch.cat(refs), self.cp_group))
         )
         conditions, new_audio = [], []
         for i, block in enumerate(self.vidu_blocks):
@@ -1111,10 +1268,25 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                     ref_rope,
                     reference_ids,
                     caption_counts,
+                    cached_caption_kv=(
+                        self.caption_kv_cache[i] if reuse_caption else None
+                    ),
+                    cached_ref_kv=(
+                        self.avatar_reference_cache[i] if reuse_refs else None
+                    ),
                 )
             )
             conditions.append(condition)
             new_audio.append(raw_audio)
+        if not reuse_caption:
+            self.caption_kv_cache = [c.caption for c in conditions]
+        if request.cache_references and refs:
+            if not reuse_refs:
+                self.avatar_reference_cache = [c.reference for c in conditions]
+                self.avatar_reference_inputs = request.references
+        elif not refs:
+            self.avatar_reference_cache = None
+            self.avatar_reference_inputs = None
 
         # Sink KV is clean (t=0) unless sink_clean is off. Rolling KV comes from
         # the last noisy evaluation.
@@ -1323,6 +1495,15 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         self.grid, self.generator = grid, generator
         return video.T.reshape(1, channels, 1, height, width).contiguous()
 
+    def _can_cross_block_quantize(self, tensor: Tensor) -> bool:
+        first = self.vidu_blocks[0]
+        return (
+            self.cp_group is None
+            and fused_ops(first, tensor)
+            and isinstance(first.self_attention.x_qkv, Int8Linear)
+            and first.self_attention.x_qkv.can_accept_prequantized()
+        )
+
     def forward(
         self,
         video,
@@ -1340,7 +1521,84 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         video = self.patch_embed(video)
         saved = []
         reuse = bool(step_kv)
-        for i, (block, condition) in enumerate(zip(self.vidu_blocks, conditions)):
+        blocks = self.vidu_blocks
+        depth = len(blocks)
+        if self._can_cross_block_quantize(video):
+            qkv0 = blocks[0].self_attention.x_qkv
+            v_q, v_s = vidu_dense_norm_quantize(
+                video,
+                blocks[0].x_modulation[step, 0],
+                group_size=qkv0.group_size,
+                scales_by_group=qkv0.scales_by_group,
+                out_dtype=qkv0.weight.dtype,
+            )
+            video_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = (
+                v_q,
+                v_s,
+                video.shape,
+            )
+            final_in = None
+            for i, (block, condition) in enumerate(zip(blocks, conditions)):
+                if i + 1 < depth:
+                    nxt = blocks[i + 1]
+                    nxt_qkv = nxt.self_attention.x_qkv
+                    if (
+                        isinstance(nxt_qkv, Int8Linear)
+                        and nxt_qkv.can_accept_prequantized()
+                    ):
+                        video, kv, layer_kv, video_q = block(
+                            block.forward_avatar,
+                            video,
+                            step,
+                            condition,
+                            [part.video[i] for part in cache],
+                            video_rope,
+                            history_rope,
+                            step_kv=step_kv[i] if reuse else None,
+                            return_kv=write,
+                            video_q=video_q,
+                            next_video_scale=nxt.x_modulation[step, 0],
+                            next_video_q_spec=(
+                                nxt_qkv.group_size,
+                                nxt_qkv.scales_by_group,
+                                nxt_qkv.weight.dtype,
+                            ),
+                        )
+                    else:
+                        video, kv, layer_kv = block(
+                            block.forward_avatar,
+                            video,
+                            step,
+                            condition,
+                            [part.video[i] for part in cache],
+                            video_rope,
+                            history_rope,
+                            step_kv=step_kv[i] if reuse else None,
+                            return_kv=write,
+                            video_q=video_q,
+                        )
+                        video_q = None
+                else:
+                    video, kv, layer_kv, final_in = block(
+                        block.forward_avatar,
+                        video,
+                        step,
+                        condition,
+                        [part.video[i] for part in cache],
+                        video_rope,
+                        history_rope,
+                        step_kv=step_kv[i] if reuse else None,
+                        return_kv=write,
+                        video_q=video_q,
+                        next_video_scale=self.final_layer.scale[step],
+                    )
+                if step_kv is not None and not reuse:
+                    step_kv.append(layer_kv)
+                if write:
+                    saved.append(kv)
+            return self.final_layer.linear(final_in), saved
+
+        for i, (block, condition) in enumerate(zip(blocks, conditions)):
             video, kv, layer_kv = block(
                 block.forward_avatar,
                 video,
@@ -1370,6 +1628,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         write,
         source_cache,
         step_kv: list[StepKV] | None = None,
+        step_kv_bufs: list[StepKV] | None = None,
     ):
         video = self.patch_embed(split_sequence(video, self.cp_group))
         reuse_step_kv = bool(step_kv)
@@ -1380,11 +1639,103 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
             else self.patch_embed(split_sequence(source, self.cp_group))
         )
         saved = []
-        for i, block in enumerate(self.vidu_blocks):
-            conditions, history = (
-                self.static_conditions[i],
-                [part[i] for part in cache],
+        blocks = self.vidu_blocks
+        depth = len(blocks)
+        if self._can_cross_block_quantize(video):
+            qkv0 = blocks[0].self_attention.x_qkv
+            t_q, t_s = vidu_dense_norm_quantize(
+                video,
+                blocks[0].x_modulation[step, 0],
+                group_size=qkv0.group_size,
+                scales_by_group=qkv0.scales_by_group,
+                out_dtype=qkv0.weight.dtype,
             )
+            target_q: tuple[Tensor, Tensor, tuple[int, ...]] | None = (
+                t_q,
+                t_s,
+                video.shape,
+            )
+            final_in = None
+            for i, block in enumerate(blocks):
+                conditions = None if reuse_step_kv else self.static_conditions[i]
+                history = [] if reuse_step_kv else [part[i] for part in cache]
+                buf_i = (
+                    None if (reuse_step_kv or step_kv_bufs is None) else step_kv_bufs[i]
+                )
+                if i + 1 < depth:
+                    nxt = blocks[i + 1]
+                    nxt_qkv = nxt.self_attention.x_qkv
+                    if (
+                        isinstance(nxt_qkv, Int8Linear)
+                        and nxt_qkv.can_accept_prequantized()
+                    ):
+                        video, source, video_kv, source_kv, layer_kv, target_q = block(
+                            block.forward_editing,
+                            video,
+                            source,
+                            step,
+                            conditions,
+                            history,
+                            pos,
+                            cache_sink=cache_sink,
+                            source_kv=source_cache[i] if reuse_source else None,
+                            step_kv=step_kv[i] if reuse_step_kv else None,
+                            return_kv=write,
+                            target_q=target_q,
+                            next_target_scale=nxt.x_modulation[step, 0],
+                            next_target_q_spec=(
+                                nxt_qkv.group_size,
+                                nxt_qkv.scales_by_group,
+                                nxt_qkv.weight.dtype,
+                            ),
+                            step_kv_buf=buf_i,
+                        )
+                    else:
+                        video, source, video_kv, source_kv, layer_kv = block(
+                            block.forward_editing,
+                            video,
+                            source,
+                            step,
+                            conditions,
+                            history,
+                            pos,
+                            cache_sink=cache_sink,
+                            source_kv=source_cache[i] if reuse_source else None,
+                            step_kv=step_kv[i] if reuse_step_kv else None,
+                            return_kv=write,
+                            target_q=target_q,
+                            step_kv_buf=buf_i,
+                        )
+                        target_q = None
+                else:
+                    video, source, video_kv, source_kv, layer_kv, final_in = block(
+                        block.forward_editing,
+                        video,
+                        source,
+                        step,
+                        conditions,
+                        history,
+                        pos,
+                        cache_sink=cache_sink,
+                        source_kv=source_cache[i] if reuse_source else None,
+                        step_kv=step_kv[i] if reuse_step_kv else None,
+                        return_kv=write,
+                        target_q=target_q,
+                        next_target_scale=self.final_layer.scale[step],
+                        step_kv_buf=buf_i,
+                    )
+                if source_cache is not None and not reuse_source:
+                    source_cache.append(source_kv)
+                if step_kv is not None and not reuse_step_kv:
+                    step_kv.append(layer_kv)
+                if write:
+                    saved.append(video_kv)
+            return self.final_layer.linear(final_in).float(), saved
+
+        for i, block in enumerate(blocks):
+            conditions = None if reuse_step_kv else self.static_conditions[i]
+            history = [] if reuse_step_kv else [part[i] for part in cache]
+            buf_i = None if (reuse_step_kv or step_kv_bufs is None) else step_kv_bufs[i]
             video, source, video_kv, source_kv, layer_kv = block(
                 block.forward_editing,
                 video,
@@ -1397,6 +1748,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                 source_kv=source_cache[i] if reuse_source else None,
                 step_kv=step_kv[i] if reuse_step_kv else None,
                 return_kv=write,
+                step_kv_buf=buf_i,
             )
             if source_cache is not None and not reuse_source:
                 source_cache.append(source_kv)
@@ -1409,68 +1761,130 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         )
         return self.final_layer(video, step).float(), saved
 
-    def _editing_step_graphed(
+    def _get_editing_step_kv_bufs(
+        self,
+        *,
+        total_len: int,
+        start: int,
+        end: int,
+        heads: int,
+        head_dim: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[tuple, list[StepKV]]:
+        bufs = self.__dict__.setdefault("_vidu_s3_editing_step_kv_bufs", {})
+        key = (
+            len(self.vidu_blocks),
+            total_len,
+            start,
+            end,
+            heads,
+            head_dim,
+            str(device),
+            str(dtype),
+        )
+        entry = bufs.get(key)
+        if entry is None:
+            entry = [
+                StepKV(
+                    torch.empty(
+                        (total_len, heads, head_dim), device=device, dtype=dtype
+                    ),
+                    torch.empty(
+                        (total_len, heads, head_dim), device=device, dtype=dtype
+                    ),
+                    start,
+                    end,
+                )
+                for _ in self.vidu_blocks
+            ]
+            bufs[key] = entry
+        return key, entry
+
+    def _editing_reused_step_graphed(
         self,
         *,
         video,
-        source,
+        video_cos,
+        video_sin,
+        video_widths,
         step,
-        pos,
-        cache,
         cache_sink,
         write,
-        conditions,
-        source_kv,
+        buf_key,
     ):
-        """editing_step with every tensor it reads or produces as an argument or result.
-
-        A captured graph replays fixed addresses, so the prefill conditions and the
-        reused source KV come in as inputs and fresh source KV goes out as a result.
-        """
-        collect = source_kv == ()
-        source_cache = list(source_kv) if source_kv is not None else None
-        held, self.static_conditions = self.static_conditions, conditions
-        try:
-            velocity, saved = self.editing_step(
-                video,
-                source,
-                step,
-                pos,
-                cache,
-                cache_sink=cache_sink,
-                write=write,
-                source_cache=source_cache,
-            )
-        finally:
-            self.static_conditions = held
-        return velocity, saved, tuple(source_cache) if collect else None
+        """Graphed replay for editing steps that reuse a fixed-address StepKV buffer."""
+        step_kv = self.__dict__["_vidu_s3_editing_step_kv_bufs"][buf_key]
+        pos = EditingPositions(
+            RotaryPhases(video_cos, video_sin, video_widths),
+            RotaryPhases(video_cos, video_sin, video_widths),
+            RotaryPhases(video_cos, video_sin, video_widths),
+            0,
+        )
+        # Non-empty sentinel list tells editing_step source KV is already inside step_kv.
+        source_sentinel = [KV(sk.key[sk.end :], sk.value[sk.end :]) for sk in step_kv]
+        return self.editing_step(
+            video,
+            None,
+            step,
+            pos,
+            (),
+            cache_sink=cache_sink,
+            write=write,
+            source_cache=source_sentinel,
+            step_kv=step_kv,
+        )
 
     def editing_denoise(self, video, source, pos, cache, *, cache_sink, on_step=None):
         # Source frames attend only to themselves and use modulation at t=0.
         # Keep their per-layer keys and values for this single denoising window.
         source_cache: list[KV] | None = [] if self.reuse_editing_source_kv else None
-        # Eager steps also keep each layer's attention KV for the window; graph
-        # replays rebuild it from their captured inputs.
         step_kv: list[StepKV] = []
+        full_window = len(cache) == self.sink_chunks + self.window_chunks
+        use_step_kv_graph = (
+            graphs_enabled(video.device)
+            and full_window
+            and self.cp_group is None
+            and self.reuse_editing_source_kv
+            and len(self.timesteps) > 2
+            and bool(self.static_conditions)
+        )
+        buf_key = None
+        step_kv_bufs = None
+        if use_step_kv_graph:
+            cond0 = self.static_conditions[0]
+            hist_len = sum(part[0].key.shape[0] for part in cache)
+            start = hist_len + cond0.reference.key.shape[0] + cond0.caption.key.shape[0]
+            cur_len = video.shape[0]
+            end = start + cur_len
+            total_len = end + source.shape[0]
+            buf_key, step_kv_bufs = self._get_editing_step_kv_bufs(
+                total_len=total_len,
+                start=start,
+                end=end,
+                heads=cond0.reference.key.shape[1],
+                head_dim=cond0.reference.key.shape[2],
+                device=video.device,
+                dtype=self.dtype,
+            )
         for step in range(len(self.timesteps) - 1, 0, -1):
             if on_step is not None and step < len(self.timesteps) - 1:
                 on_step()
             s, t = self.timesteps[step - 1], self.timesteps[step]
-            if graphs_enabled(video.device):
-                runner = graph_runner(self, "_bcg_editing", self._editing_step_graphed)
-                velocity, current, fresh = runner(
+            if use_step_kv_graph and step_kv:
+                runner = graph_runner(
+                    self, "_bcg_editing_step", self._editing_reused_step_graphed
+                )
+                velocity, current = runner(
                     video=video.to(self.dtype),
-                    source=source,
+                    video_cos=pos.video.cos,
+                    video_sin=pos.video.sin,
+                    video_widths=pos.video.widths,
                     step=step,
-                    pos=pos,
-                    cache=cache,
                     cache_sink=cache_sink,
                     write=step == 1,
-                    conditions=self.static_conditions,
-                    source_kv=None if source_cache is None else tuple(source_cache),
+                    buf_key=buf_key,
                 )
-                if fresh is not None:
-                    source_cache.extend(fresh)
             else:
                 velocity, current = self.editing_step(
                     video.to(self.dtype),
@@ -1482,6 +1896,7 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
                     write=step == 1,
                     source_cache=source_cache,
                     step_kv=step_kv,
+                    step_kv_bufs=step_kv_bufs if not step_kv else None,
                 )
             video = video + velocity * (s - t)
         return video, current
@@ -1490,6 +1905,9 @@ class ViduS3DenseBackbone(nn.Module, LayerwiseOffloadableModuleMixin):
         self.cache: tuple[ChunkKV, ...] = ()
         self.editing_cache: tuple[list[KV], ...] = ()
         self.static_conditions: tuple[EditingConditions, ...] = ()
+        self.caption_kv_cache: list[KV] | None = None
+        self.avatar_reference_cache: list[KV | None] | None = None
+        self.avatar_reference_inputs = None
         self.chunk_index = 0
         self.pending_i0_video_kv: list[KV] | None = None
         self.grid = self.prompt = self.generator = None
