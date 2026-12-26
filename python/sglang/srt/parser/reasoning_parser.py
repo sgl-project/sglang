@@ -1,6 +1,6 @@
 import inspect
 import re
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Dict, Iterable, List, Optional, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
@@ -73,7 +73,11 @@ class StreamingParseResult:
 
 
 class BaseReasoningFormatDetector:
-    """Base class providing two sets of interfaces: one-time and streaming incremental."""
+    """Parse delimited reasoning, with optional recovery of implicit blocks at EOS.
+
+    Streaming replays the recovered answer as content; emitted reasoning cannot
+    be retracted. Custom framing can opt out with ``eos_implies_content=False``.
+    """
 
     def __init__(
         self,
@@ -89,6 +93,7 @@ class BaseReasoningFormatDetector:
         reasoning_default: str = "always",
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
+        eos_implies_content: bool = True,
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
@@ -109,7 +114,8 @@ class BaseReasoningFormatDetector:
         self.think_start_self_label = ""
 
         self._force_nonempty_content = force_nonempty_content
-        self._accumulated_reasoning = ""
+        self._accumulated_reasoning: list[str] = []
+        self._finished_on_eos = False
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
@@ -133,6 +139,10 @@ class BaseReasoningFormatDetector:
             self._in_reasoning = True
         elif last_end != -1:
             self._in_reasoning = False
+
+        self._eos_content_eligible = (
+            eos_implies_content and force_reasoning and not self.previous_content
+        )
 
     @property
     def in_reasoning(self) -> bool:
@@ -178,6 +188,23 @@ class BaseReasoningFormatDetector:
         if self._force_nonempty_content and not ret.normal_text:
             ret.normal_text, ret.reasoning_text = ret.reasoning_text, ret.normal_text
         return ret
+
+    def set_finish_reason(
+        self,
+        finish_reason: Optional[dict],
+        eos_token_ids: Iterable[int],
+        stop_token_ids: Iterable[int] = (),
+    ) -> None:
+        # User stop tokens share FINISH_MATCHED_TOKEN with model EOS, including
+        # when a caller explicitly requests an EOS token as a stop token.
+        matched = finish_reason.get("matched") if finish_reason else None
+        self._finished_on_eos = bool(
+            finish_reason
+            and finish_reason.get("type") == "stop"
+            and isinstance(matched, int)
+            and matched in eos_token_ids
+            and matched not in stop_token_ids
+        )
 
     def _find_tool_start(self, text: str, preceded_by: str = "") -> int:
         """Index of the first tool_start_token that interrupts reasoning, or -1.
@@ -230,6 +257,12 @@ class BaseReasoningFormatDetector:
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
             if end_idx == -1:
+                if (
+                    self._eos_content_eligible
+                    and self._finished_on_eos
+                    and self.think_start_token not in text
+                ):
+                    return StreamingParseResult(normal_text=processed_text)
                 # Assume reasoning was truncated before end token
                 return StreamingParseResult(
                     reasoning_text=self._strip_partial_tool_start(processed_text)
@@ -259,11 +292,11 @@ class BaseReasoningFormatDetector:
             Streams reasoning content as it arrives
         """
         ret = self._parse_streaming_increment_impl(new_text)
-        if self._force_nonempty_content:
+        if self._force_nonempty_content or self._eos_content_eligible:
             if self._in_reasoning:
-                self._accumulated_reasoning += ret.reasoning_text
+                self._accumulated_reasoning.append(ret.reasoning_text)
             else:
-                self._accumulated_reasoning = ""
+                self._accumulated_reasoning = []
         return ret
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
@@ -288,6 +321,7 @@ class BaseReasoningFormatDetector:
             # Write back, or stream_reasoning=False carries the token into finish().
             self._buffer = current_text
             self.stripped_think_start = True
+            self._eos_content_eligible = False
             self._in_reasoning = True
 
         end_idx = current_text.find(self.think_end_token) if self._in_reasoning else -1
@@ -384,7 +418,8 @@ class BaseReasoningFormatDetector:
         """Flush reasoning still buffered when the stream ends before the end token
         (e.g. max_tokens cut it short), instead of dropping it: the whole block under
         stream_reasoning=False, the held-back token suffix under stream_reasoning=True.
-        force_nonempty_content emits it as normal_text, else as reasoning_text."""
+        force_nonempty_content or skipped-thinking recovery can also replay
+        already streamed reasoning as normal_text."""
         if not self._in_reasoning:
             # Same as the reasoning-side flush below: a held-back slice that never
             # became a token is content.
@@ -399,11 +434,19 @@ class BaseReasoningFormatDetector:
         self._buffer = ""
 
         if self._force_nonempty_content:
-            normal_text = self._accumulated_reasoning + buffer
-            self._accumulated_reasoning = ""
+            normal_text = "".join(self._accumulated_reasoning) + buffer
+            self._accumulated_reasoning = []
             if normal_text:
                 return StreamingParseResult(normal_text=normal_text)
             return StreamingParseResult()
+
+        if self._eos_content_eligible and self._finished_on_eos:
+            normal_text = "".join(self._accumulated_reasoning) + buffer
+            self._accumulated_reasoning = []
+            return StreamingParseResult(
+                normal_text=normal_text,
+                reasoning_text=buffer if self.stream_reasoning else "",
+            )
 
         if buffer:
             return StreamingParseResult(reasoning_text=buffer)
@@ -472,6 +515,8 @@ class GigaChat4Detector(BaseReasoningFormatDetector):
             "</think>",
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # Only the explicit think closer ends this template-controlled block.
+            eos_implies_content=False,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             thinks_internally=True,
@@ -682,6 +727,8 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
             ],
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # Only the explicit think closer ends this template-controlled block.
+            eos_implies_content=False,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             thinks_internally=True,
@@ -959,6 +1006,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             think_excluded_tokens=think_excluded_tokens,
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # XTML channel markers, not EOS alone, identify skipped thinking.
+            eos_implies_content=False,
             tool_start_token=TOOLS_OPEN,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
@@ -1273,8 +1322,8 @@ class Ling3Detector(Glm45Detector):
 
     If non-streaming output only contains reasoning text and no tool call, Ling3
     moves that text into normal content as a client-experience fallback. Streaming
-    parsing still emits reasoning increments as they arrive because this parser
-    does not receive a final end-of-generation signal.
+    parsing emits reasoning increments immediately and flushes an unclosed block
+    as content at the end when ``force_nonempty_content`` is enabled.
     """
 
     def __init__(
@@ -2752,9 +2801,9 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
             # Kept so finish() can promote it to content if the turn produces
             # none. Dropped on real content, NOT when the channel closes --
             # <|eom|> lands in the same chunk as the last reasoning text.
-            self._accumulated_reasoning += reasoning
+            self._accumulated_reasoning.append(reasoning)
             if normal:
-                self._accumulated_reasoning = ""
+                self._accumulated_reasoning = []
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
 
     def finish(self) -> StreamingParseResult:
@@ -2765,8 +2814,8 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
             reasoning = self._pending_reasoning + reasoning
             self._pending_reasoning = ""
         if self._force_nonempty_content:
-            promoted = self._accumulated_reasoning + reasoning
-            self._accumulated_reasoning = ""
+            promoted = "".join(self._accumulated_reasoning) + reasoning
+            self._accumulated_reasoning = []
             if not normal and promoted:
                 return StreamingParseResult(normal_text=promoted)
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
@@ -2856,6 +2905,7 @@ class ReasoningParser:
         tokenizer=None,
         tool_call_parser_active: bool = False,
         prefix: str | None = None,
+        eos_token_ids: Optional[Iterable[int]] = None,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2940,7 +2990,7 @@ class ReasoningParser:
             sig = inspect.signature(detector_class)
             if "tool_call_parser_active" in sig.parameters:
                 kwargs["tool_call_parser_active"] = True
-        if (
+        constrained = (
             isinstance(request, ChatCompletionRequest)
             and (
                 request.regex is not None
@@ -2953,7 +3003,8 @@ class ReasoningParser:
         ) or (
             isinstance(request, ResponsesRequest)
             and request.has_json_schema_constraint()
-        ):
+        )
+        if constrained:
             sig = inspect.signature(detector_class)
             if "commentary_is_reasoning" in sig.parameters:
                 kwargs["commentary_is_reasoning"] = True
@@ -2972,9 +3023,38 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+        if (
+            isinstance(request, (ChatCompletionRequest, ResponsesRequest))
+            and request._answer_grammar
+            and isinstance(self.detector, BaseReasoningFormatDetector)
+        ):
+            # Reasoning was generated before the answer grammar became active.
+            self.detector._eos_content_eligible = False
+        self._eos_token_ids = eos_token_ids
+        self._tokenizer_eos_token_id = (
+            tokenizer.eos_token_id if tokenizer is not None else None
+        )
+        self._stop_token_ids = (
+            request.stop_token_ids or ()
+            if isinstance(request, ChatCompletionRequest)
+            else ()
+        )
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
+    def _set_finish_reason(self, finish_reason: Optional[dict]) -> None:
+        # Framed parsers outside this hierarchy own their termination semantics.
+        if isinstance(self.detector, BaseReasoningFormatDetector):
+            eos_token_ids = set(self._eos_token_ids or ())
+            if self._tokenizer_eos_token_id is not None:
+                eos_token_ids.add(self._tokenizer_eos_token_id)
+            self.detector.set_finish_reason(
+                finish_reason, eos_token_ids, self._stop_token_ids
+            )
+
+    def parse_non_stream(
+        self, full_text: str, finish_reason: Optional[dict] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing"""
+        self._set_finish_reason(finish_reason)
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
@@ -2998,8 +3078,11 @@ class ReasoningParser:
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 
-    def parse_stream_end(self) -> Tuple[Optional[str], Optional[str]]:
+    def parse_stream_end(
+        self, finish_reason: Optional[dict] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: flush any detector-specific buffered state once
         the stream ends."""
+        self._set_finish_reason(finish_reason)
         ret = self.detector.finish()
         return ret.reasoning_text, ret.normal_text

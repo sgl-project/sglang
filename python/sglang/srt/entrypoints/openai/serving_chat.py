@@ -90,6 +90,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     TopLogprob,
     UsageInfo,
     convert_json_schema_to_str,
+    has_answer_grammar,
 )
 from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
@@ -2742,6 +2743,13 @@ class OpenAIServingChat(OpenAIServingBase):
             processed_messages,
             require_reasoning=adapted_request.require_reasoning,
         )
+        # Match the tokenizer manager's effective sampling parameters.
+        request._answer_grammar = has_answer_grammar(
+            {
+                **(get_serving().preferred_sampling_params or {}),
+                **adapted_request.sampling_params,
+            }
+        )
         return adapted_request, request
 
     def _tool_call_stripped_excludes(self) -> tuple[str, str] | None:
@@ -4749,9 +4757,12 @@ class OpenAIServingChat(OpenAIServingBase):
                         force_reasoning=force_reasoning,
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
+                        eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
                     )
-                    reasoning_text, text = parser.parse_non_stream(text)
+                    reasoning_text, text = parser.parse_non_stream(
+                        text, finish_reason=finish_reason
+                    )
                     answer_started = self._answer_started(parser)
                 except Exception as e:
                     logger.error(f"Reasoning parsing error: {e}")
@@ -5194,12 +5205,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 is_force_reasoning,
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=self._tool_call_parsing_active(request),
             )
         reasoning_parser = reasoning_parser_dict[index]
         reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(delta)
         if finish_reason_type is not None and finish_reason_type != "abort":
-            end_reasoning_text, end_normal_text = reasoning_parser.parse_stream_end()
+            end_reasoning_text, end_normal_text = reasoning_parser.parse_stream_end(
+                content.get("meta_info", {}).get("finish_reason")
+            )
             if end_reasoning_text:
                 reasoning_text = (reasoning_text or "") + end_reasoning_text
             if end_normal_text:

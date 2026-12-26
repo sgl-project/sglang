@@ -254,7 +254,9 @@ class _MockTokenizerManager:
 
     def __init__(self):
         self.mm_processor = None
-        self.model_config = Mock(is_multimodal=False, vocab_size=32000)
+        self.model_config = Mock(
+            is_multimodal=False, vocab_size=32000, hf_eos_token_id=set()
+        )
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
             revision=None,
@@ -4794,6 +4796,29 @@ class ServingChatTestCase(CustomTestCase):
                         (*expected, []),
                     )
 
+    def test_glm45_skipped_think_finish_metadata(self):
+        self.chat.reasoning_parser = "glm45"
+        self.chat.tool_call_parser = None
+        self.template_manager.force_reasoning = True
+        self.tm.model_config.hf_eos_token_id = {4}
+        for stream, fields, expected in (
+            (False, {}, ("", "answer", [])),
+            (True, {}, ("answer", "answer", [])),
+            (False, {"stop_token_ids": [4]}, ("answer", "", [])),
+            (True, {"stop_token_ids": [4]}, ("answer", "", [])),
+            (False, {"response_format": {"type": "json_object"}}, ("answer", "", [])),
+            (True, {"response_format": {"type": "json_object"}}, ("answer", "", [])),
+        ):
+            with self.subTest(stream=stream, fields=fields):
+                self.assertEqual(
+                    self._served(
+                        self._stopped_on_token("answer", 4),
+                        stream,
+                        **fields,
+                    ),
+                    expected,
+                )
+
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
@@ -4827,7 +4852,12 @@ class ServingChatTestCase(CustomTestCase):
         tm, tpl, act = self.tm, self.template_manager, Mock(return_value=[1, 3])
         tm.server_args.tool_call_parser = tm.server_args.reasoning_parser = "qwen4"
         tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
-        ns = {"chat_template": None, "bos_token_id": None, "apply_chat_template": act}
+        ns = {
+            "chat_template": None,
+            "bos_token_id": None,
+            "eos_token_id": 2,
+            "apply_chat_template": act,
+        }
         ns["convert_tokens_to_ids"] = lambda _, t: tids.get(t)
         tm.tokenizer, tpl.chat_template_name = type("Qwen4Tokenizer", (), ns)(), None
         chat, msg = OpenAIServingChat(tm, tpl), [{"role": "user", "content": "hi"}]
