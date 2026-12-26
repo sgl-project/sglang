@@ -177,10 +177,18 @@ struct Candidate<'a> {
     uncached_tokens: u64,
 }
 
-/// Less uncached work first, then lower prefill pressure, then worker id.
+/// Less uncached work first, then fewer requests counting dispatches since the
+/// snapshot, then lower prefill pressure, then worker id. Without the dispatch
+/// count, holders tied on uncached work all go to the reported minimum until
+/// the next report.
 fn rank(loads: &CandidateLoads<'_>, left: &Candidate<'_>, right: &Candidate<'_>) -> Ordering {
     left.uncached_tokens
         .cmp(&right.uncached_tokens)
+        .then_with(|| {
+            loads
+                .score_load(left.engine)
+                .cmp(&loads.score_load(right.engine))
+        })
         .then_with(|| loads.compare_prefill_engines(left.engine, right.engine))
         .then_with(|| left.engine.id.0.cmp(&right.engine.id.0))
 }
@@ -643,5 +651,86 @@ impl Policy for CacheAwarePolicy {
 
     fn fallback(&self) -> Option<&dyn Policy> {
         Some(self.fallback.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{ModelId, WorkerMode, WorkerSpec};
+    use crate::state::kv_events::{compute_block_hashes, HashTree, KvWorkerId};
+    use crate::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+
+    const TOKENS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn engine(id: &str) -> Arc<Worker> {
+        Arc::new(Worker::new(WorkerSpec {
+            id: WorkerId(id.into()),
+            url: format!("http://{id}"),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId("m".into())],
+            ..Default::default()
+        }))
+    }
+
+    fn stat(pending: u64) -> LoadStat {
+        LoadStat {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            num_tokens: 10,
+            max_total_num_tokens: 100,
+            native_cache: Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: pending,
+                num_total_tokens: 10,
+                max_running_requests: 100,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            }),
+            telemetry: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn tied_prefix_holders_count_dispatches_since_the_snapshot() {
+        let engines = [engine("a"), engine("b")];
+        let tree = Arc::new(HashTree::new());
+        let hashes = compute_block_hashes(&TOKENS, 1);
+        for e in &engines {
+            tree.insert(&KvWorkerId::new(e.url.clone(), 0), None, &hashes);
+        }
+        let oracle = BlockSizeOracle::new();
+        oracle.try_set(1).unwrap();
+        let source = Arc::new(CacheSource::Local(RadixTreePrefixProvider::new(
+            tree, oracle,
+        )));
+        // One report, near-equal: b has one more pending token.
+        let table = EngineReportedLoadTable::new();
+        let at = Instant::now();
+        table.set(&engines[0].url, 0, stat(0), at);
+        table.set(&engines[1].url, 0, stat(1), at);
+        let policy = CacheAwarePolicy::new(
+            source,
+            table,
+            AffinityConfig {
+                mode: AffinityMode::Prefer,
+                cache_affinity_min_matched_tokens: Some(1),
+                cache_switch_margin_tokens: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let model = ModelId("m".into());
+        let request = PickRequest {
+            token_ids: Some(&TOKENS),
+            ..PickRequest::new(&model, Stage::Plain, 8)
+        };
+        let mut held = Vec::new();
+        let mut picks = Vec::new();
+        for _ in 0..4 {
+            let pick = policy.pick(&engines, &request).await.unwrap();
+            held.push(pick.engine.timestamped_load_guard());
+            picks.push(pick.engine.id.0.clone());
+        }
+        assert_eq!(picks, ["a", "b", "a", "b"]);
     }
 }
