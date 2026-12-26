@@ -12,8 +12,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "sconv_common.cuh"
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -34,7 +36,7 @@ struct GatherScatterParams {
 
 constexpr uint32_t kGSThreads = 256;
 
-template <int W1, typename DType>
+template <int W1, typename DType, bool ALIGNED>
 __global__ void gather_scatter_kernel(const __grid_constant__ GatherScatterParams p) {
   const int b = blockIdx.y;
   if (!static_cast<const bool*>(p.mask)[b]) return;  // masked-out lane: untouched
@@ -52,8 +54,8 @@ __global__ void gather_scatter_kernel(const __grid_constant__ GatherScatterParam
   for (int w = 0; w < W1; ++w) {
     const int64_t src_t =
         static_cast<const int32_t*>(p.track_idx)[track_base + static_cast<int64_t>(w) * p.track_stride_w];
-    const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&hp[src_t * p.hs_stride_t + c0]);
-    *reinterpret_cast<__nv_bfloat162*>(&cp[cache_base + static_cast<int64_t>(w) * p.cache_stride_w]) = v;
+    const __nv_bfloat162 v = load_bf16x2<ALIGNED>(&hp[src_t * p.hs_stride_t + c0]);
+    store_bf16x2<ALIGNED>(&cp[cache_base + static_cast<int64_t>(w) * p.cache_stride_w], v);
   }
 }
 
@@ -79,9 +81,10 @@ struct GatherScatterSconvKernel {
     TensorMatcher({B, W1s}).with_dtype<int32_t>().with_device(dev).verify(track_idx);
     TensorMatcher({B}).with_device(dev).verify(mask);
     TensorMatcher({B}).with_dtype<int64_t>().with_device(dev).verify(dst);
-    RuntimeCheck(sizeof(DType) == 2, "gather_scatter: bf16x2 kernel requires 16-bit dtype");
+    RuntimeCheck(std::is_same_v<DType, __nv_bfloat16>, "gather_scatter: kernel requires bfloat16 dtype");
     RuntimeCheck(D.unwrap() % 2 == 0, "gather_scatter: D must be even for the bf16x2 kernel");
     RuntimeCheck(cache.stride(2) == 1, "gather_scatter: cache must be channel-contiguous");
+    if (B.unwrap() == 0 || D.unwrap() == 0) return;
 
     const auto params = GatherScatterParams{
         .hidden = hidden.data_ptr(),
@@ -101,8 +104,14 @@ struct GatherScatterSconvKernel {
     const uint32_t d_pairs = params.D / 2;
     const dim3 grid{div_ceil(d_pairs, kGSThreads), static_cast<uint32_t>(B.unwrap())};
     const dim3 block{kGSThreads};
-    constexpr auto kernel = gather_scatter_kernel<W1, DType>;
-    LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    const bool aligned = is_bf16x2_aligned(hidden) && is_bf16x2_aligned(cache);
+    if (aligned) {
+      constexpr auto kernel = gather_scatter_kernel<W1, DType, true>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    } else {
+      constexpr auto kernel = gather_scatter_kernel<W1, DType, false>;
+      LaunchKernel(grid, block, dev.unwrap())(kernel, params);
+    }
   }
 };
 

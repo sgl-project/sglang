@@ -569,6 +569,8 @@ def causal_conv1d(
         and x.dtype == torch.bfloat16
         and D % 2 == 0
         and x.stride(1) == 1
+        and sconv_cache.stride(2) == 1
+        and weight.stride(1) == 1
     ):
         from sglang.kernels.ops.mamba.inkling_sconv import (
             causal_conv1d as _cuda_causal_conv1d,
@@ -1001,6 +1003,7 @@ def fused_causal_conv1d_update_decode(
         and D % 2 == 0
         and x.stride(1) == 1
         and sconv_cache.stride(2) == 1
+        and weight.stride(1) == 1
     ):
         from sglang.kernels.ops.mamba.inkling_sconv import (
             fused_causal_conv1d_update_decode as _cuda_fused_decode,
