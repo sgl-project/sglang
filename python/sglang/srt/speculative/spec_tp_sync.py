@@ -33,6 +33,9 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    # Opt in with "dflash-draft" or "all" to share the entire proposal.
+    # Keep rng unchanged: sampled selectors can require more than a token broadcast.
+    DFLASH_DRAFT = 20
 
     DFLY_ACCEPT_GREEDY = 18
     DFLY_ACCEPT_SAMPLE = 19
