@@ -32,8 +32,22 @@ def mfma_reorders(shape):
 
 
 def prepare_experts(experts):
-    """After loading: the identity src2dst for the combined decode rows (as on
-    Hopper), kept across reloads, since captured graphs hold its address."""
+    """After loading: AITER's layout where its fused MoE applies; else the identity
+    src2dst for the combined decode rows (as on Hopper), kept across reloads, since
+    captured graphs hold its address."""
+    if experts.aiter_layout:
+        from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+        assert not experts.in_mfma_order("w13") and not experts.in_mfma_order("w2")
+        if experts.aiter_moe is None:
+            experts.aiter_moe = inkling2_moe_aiter.prepare(experts)
+        elif experts.aiter_staged:
+            # A reload requantizes each layer once all its tensors arrived; until then nothing changed.
+            raise ValueError(
+                "Inkling2 AITER experts: incomplete reload, still missing "
+                f"{sorted(experts._aiter_checkpoint.keys() - experts.aiter_staged.keys())}"
+            )
+        return
     if experts._identity is None:
         experts._identity = torch.arange(
             1 << 17, dtype=torch.int32, device=experts.w13_weight.device
@@ -41,8 +55,18 @@ def prepare_experts(experts):
 
 
 def moe_forward(moe, x, combine):
-    """Inkling2MoE.forward on this path: gate_and_route's route and quantized x go
+    """Inkling2MoE.forward on this path: AITER's fused MoE where it applies (the fused
+    front for decode batches); otherwise gate_and_route's route and quantized x go
     straight to forward_experts."""
+    if moe.experts.aiter_moe is not None:
+        from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+        if inkling2_moe_aiter.uses_fused_front(moe.experts, moe.gate, x):
+            return inkling2_moe_aiter.forward_fused_front(
+                moe.experts, moe.gate, x, combine
+            )
+        weights, ids = moe.gate(x)
+        return inkling2_moe_aiter.forward(moe.experts, x, weights, ids, combine)
     weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
     if not combine and get_parallel().moe_tp_size == 1:
         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
@@ -53,12 +77,18 @@ def moe_forward(moe, x, combine):
 
 
 def forward_experts(experts, x, weights, ids, combine, route=None, quantized=None):
-    """ROCm NVFP4 / MXFP8 experts in source (token, top-k) order, with the Hopper
-    path's numerics: fake-quantized activations against BF16-dequantized weights.
+    """ROCm NVFP4 / MXFP8 experts in source (token, top-k) order: on AITER's fused
+    MoE where it applies (inkling2_moe_aiter), else with the Hopper path's numerics,
+    fake-quantized activations against BF16-dequantized weights.
     quantized is x's (fake-quantized rows, amax) when already computed.
-    combine=False returns the all-reduced sums as Hopper's _forward_source does:
-    rows in token order (identity src2dst, top_k 1) for the conv epilogue, which
-    rounds them to BF16 and, for FP32 sums, keeps its own math in FP32."""
+    combine=False returns the all-reduced sums for the conv epilogue, which rounds
+    them to BF16 and, for FP32 sums, keeps its own math in FP32: rows in token order,
+    as Hopper's _forward_source (identity src2dst, top_k 1) here, and on AITER as
+    already combined rows (no src2dst, top_k 0)."""
+    if experts.aiter_moe is not None:
+        from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+        return inkling2_moe_aiter.forward(experts, x, weights, ids, combine)
     tokens, top_k = ids.shape
     num_local = experts.w13_weight.shape[0]
     start = experts.ep_rank * num_local
