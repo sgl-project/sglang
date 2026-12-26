@@ -10,6 +10,7 @@ from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
+    make_rejection_noise,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
@@ -360,6 +361,7 @@ class TargetVerifyExecutor:
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
+            candidates=verify_ids_2d,
             draft_block=draft_block,
         )
 
@@ -1280,6 +1282,7 @@ def build_block_accept(
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
+    candidates: Optional[torch.Tensor] = None,
     draft_block: Optional[DraftBlockResult] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
@@ -1299,6 +1302,7 @@ def build_block_accept(
                 bs=bs,
                 verify_num_draft_tokens=verify_num_draft_tokens,
                 seed=simulated_bonus_seed,
+                candidates=candidates,
                 draft_block=draft_block,
             )
         elif target_logits is not None:
@@ -1350,30 +1354,6 @@ def build_block_accept(
     return accept
 
 
-def _residual_draft_args(draft_block: Optional[DraftBlockResult], bs: int) -> dict:
-    if (
-        draft_block is None
-        or draft_block.greedy_draft
-        or draft_block.corrected_logits is None
-        or draft_block.vocab_shard is not None
-    ):
-        print_warning_once(
-            "Simulated acceptance: no draft step logits here; "
-            "the simulated bonus stays a plain target draw"
-        )
-        return {}
-    print_info_once("Simulated acceptance: residual stop token on")
-    return dict(
-        draft_logits=draft_block.corrected_logits[:bs],
-        # 0 on argmax rows (greedy_mask), which keeps their bonus a target draw.
-        draft_temperatures=torch.where(
-            draft_block.greedy_mask[:bs].reshape(-1),
-            0.0,
-            draft_block.temperatures[:bs].reshape(-1),
-        ),
-    )
-
-
 def sample_simulated_bonus(
     *,
     target_logits: torch.Tensor,
@@ -1383,17 +1363,17 @@ def sample_simulated_bonus(
     bs: int,
     verify_num_draft_tokens: int,
     seed: int,
+    candidates: Optional[torch.Tensor] = None,
     draft_block: Optional[DraftBlockResult] = None,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
     distribution the sampling accept uses: temperature, then top-k / top-p / min-p.
-    With a sampled draft, a stop row draws from max(p - q, 0) instead, as the
-    rejection it simulates would. The residual bonus
-    applies only to unfiltered sampling; truncated rows still draw from the target."""
+    Unfiltered with sampled draft logits, the stop row after c forced drafts draws
+    from max(p - c/(c+1) q, 0) instead (blockwise_rejection.py)."""
     if sampling_info.facts.truncates:
         print_warning_once(
-            "Simulated acceptance: the residual bonus only applies to unfiltered sampling; "
-            "top-k / top-p / min-p rows still draw the simulated bonus from the target distribution"
+            "Simulated acceptance: a greedy / top-k / top-p / min-p request in the batch "
+            "makes the whole batch draw the simulated bonus from the target distribution"
         )
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
@@ -1404,7 +1384,28 @@ def sample_simulated_bonus(
             bs=bs,
         ).view(bs, -1)
         bonus = torch.multinomial(probs, num_samples=1)
+    elif (
+        candidates is not None
+        and draft_block is not None
+        and not draft_block.greedy_draft
+        and draft_block.corrected_logits is not None
+        and draft_block.vocab_shard is None
+    ):
+        print_info_once("Simulated acceptance: residual stop token on")
+        _, bonus, _ = BlockwiseRejection.execute(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_logits=draft_block.corrected_logits,
+            target_temperatures=sampling_info.temperatures,
+            draft_temperatures=draft_block.temperatures,
+            noise=make_rejection_noise(seed, target_logits.device),
+            forced_len=correct_len,
+        )
     else:
+        print_warning_once(
+            "Simulated acceptance: no draft step logits here; "
+            "the simulated bonus stays a plain target draw"
+        )
         bonus = simulated_bonus_sample_graph(
             target_logits=target_logits,
             correct_len=correct_len.contiguous(),
@@ -1412,7 +1413,6 @@ def sample_simulated_bonus(
             seed=torch.full((1,), seed, dtype=torch.int32, device=target_logits.device),
             bs=bs,
             rows_per_request=verify_num_draft_tokens,
-            **_residual_draft_args(draft_block, bs),
         )
     return bonus.to(greedy_bonus.dtype).view_as(greedy_bonus)
 
