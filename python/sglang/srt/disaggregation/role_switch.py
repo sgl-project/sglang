@@ -50,6 +50,10 @@ def handle_pd_role_switch(
 ) -> PdRoleSwitchReqOutput:
     """Flip the scheduler's disaggregation role at runtime. The instance must be
     idle; rebuild failure is fatal to the instance (no in-place rollback)."""
+    from sglang.srt.disaggregation import role_shape
+
+    if role_shape.dual():
+        return role_shape.handle(scheduler, recv_req)
     old_role = scheduler.disaggregation_mode.value
     new_role = (recv_req.new_role or "").lower()
 
@@ -89,39 +93,11 @@ def handle_pd_role_switch(
             safe_to_restore=True,
         )
 
-    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
-    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
-    # bypassed while the capture still runs.
-    will_capture_graphs = (
-        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
+    will_capture_graphs, no_graphs = _decode_graph_capture(
+        scheduler, recv_req, new_role
     )
-    if will_capture_graphs and required_graph_gb is None:
-        return _fail(
-            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
-            safe_to_restore=True,
-        )
-    if will_capture_graphs and required_graph_gb is not None:
-        if required_graph_gb < 0:
-            return _fail(
-                "decode_cuda_graph_memory_gb must be non-negative",
-                safe_to_restore=True,
-            )
-        try:
-            available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
-            )
-        except Exception as e:
-            return _fail(
-                f"failed to check decode CUDA graph headroom: {e}",
-                safe_to_restore=True,
-            )
-        if available_graph_gb < required_graph_gb:
-            return _fail(
-                "insufficient decode CUDA graph headroom: "
-                f"required={required_graph_gb:.3f} GB, "
-                f"available={available_graph_gb:.3f} GB",
-                safe_to_restore=True,
-            )
+    if no_graphs is not None:
+        return _fail(no_graphs, safe_to_restore=True)
 
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
@@ -143,6 +119,7 @@ def handle_pd_role_switch(
             teardown_disaggregation(scheduler)
             scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            role_shape.tree_follows_role(scheduler)
             scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
@@ -157,7 +134,7 @@ def handle_pd_role_switch(
                 f"role switch failed; instance unhealthy, restart required: {e}"
             )
 
-        if new_role == "decode":
+        if new_role == "decode" and (will_capture_graphs or not role_shape.enabled()):
             # Best-effort deferred capture; a failure only degrades to eager.
             try:
                 scheduler.tp_worker.ensure_decode_cuda_graphs(
@@ -177,6 +154,45 @@ def handle_pd_role_switch(
         return _fail(f"role switch raised: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
+
+
+def _decode_graph_capture(
+    scheduler: Scheduler, recv_req: PdRoleSwitchReqInput, new_role: str
+) -> Tuple[bool, Optional[str]]:
+    """Whether the switch captures decode graphs, and why it cannot (None: it can, or captures none)."""
+    from sglang.srt.disaggregation import role_shape
+
+    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
+    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
+    # bypassed while the capture still runs.
+    will_capture_graphs = (
+        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
+    )
+    if will_capture_graphs and required_graph_gb is None and role_shape.enabled():
+        # An engine that runs both roles without decode graphs (it was launched without them): the capture
+        # after the flip would switch them ON. It happens only when the caller asks for it by giving the graphs' footprint.
+        will_capture_graphs = False
+    if not will_capture_graphs:
+        return False, None
+    if required_graph_gb is None:
+        return True, (
+            "decode_cuda_graph_memory_gb is required before capturing decode graphs"
+        )
+    if required_graph_gb < 0:
+        return True, "decode_cuda_graph_memory_gb must be non-negative"
+    try:
+        available_graph_gb = get_available_gpu_memory(
+            scheduler.device, get_device().gpu_id
+        )
+    except Exception as e:
+        return True, f"failed to check decode CUDA graph headroom: {e}"
+    if available_graph_gb < required_graph_gb:
+        return True, (
+            "insufficient decode CUDA graph headroom: "
+            f"required={required_graph_gb:.3f} GB, "
+            f"available={available_graph_gb:.3f} GB"
+        )
+    return True, None
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:
