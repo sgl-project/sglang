@@ -59,6 +59,7 @@ def accept_sampling(
     split_group=None,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _dispatch_accept_sampling(
         gather_bonus=_gather_two_level_bonus_torch,
@@ -74,6 +75,7 @@ def accept_sampling(
         split_group=split_group,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        target_probs=target_probs,
     )
 
 
@@ -91,6 +93,7 @@ def accept_sampling_triton(
     split_group=None,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _dispatch_accept_sampling(
         gather_bonus=gather_two_level_bonus_triton,
@@ -106,6 +109,7 @@ def accept_sampling_triton(
         split_group=split_group,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        target_probs=target_probs,
     )
 
 
@@ -132,15 +136,16 @@ def _prepare_uniform_samples(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Draw missing coins and normalize caller-supplied coins for stride-1 kernels."""
-    if uniform_samples is None:
-        uniform_samples = torch.rand(
-            (bs, uniform_width), dtype=torch.float32, device=device
+    if uniform_samples is not None:
+        expected = (
+            f"({bs}, {gamma})"
+            if uniform_width == gamma
+            else f"({bs}, {gamma}) or ({bs}, {uniform_width})"
         )
-    else:
         if uniform_samples.ndim != 2 or uniform_samples.shape[0] != bs:
             raise ValueError(
-                f"uniform_samples must have shape ({bs}, {gamma}) or "
-                f"({bs}, {uniform_width}), got {tuple(uniform_samples.shape)}"
+                f"uniform_samples must have shape {expected}, "
+                f"got {tuple(uniform_samples.shape)}"
             )
         if uniform_samples.shape[1] == gamma and uniform_width > gamma:
             # NPU indexes uniform_samples with stride candidates.shape[1]; trailing
@@ -154,16 +159,14 @@ def _prepare_uniform_samples(
             uniform_samples = padded
         elif uniform_samples.shape[1] != uniform_width:
             raise ValueError(
-                f"uniform_samples must have width {gamma} or {uniform_width}, "
+                f"uniform_samples must have shape {expected}, "
                 f"got {tuple(uniform_samples.shape)}"
             )
         else:
             uniform_samples = uniform_samples.to(
                 device=device, dtype=torch.float32
             ).contiguous()
-    if uniform_samples_final is None:
-        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
-    else:
+    if uniform_samples_final is not None:
         if tuple(uniform_samples_final.shape) != (bs,):
             raise ValueError(
                 f"uniform_samples_final must have shape ({bs},), "
@@ -172,7 +175,32 @@ def _prepare_uniform_samples(
         uniform_samples_final = uniform_samples_final.to(
             device=device, dtype=torch.float32
         ).contiguous()
+    if uniform_samples is None:
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
     return uniform_samples, uniform_samples_final
+
+
+def _normalize_target_probs(
+    target_probs: torch.Tensor,
+    *,
+    bs: int,
+    verify_num_draft_tokens: int,
+    vocab_size: int,
+) -> torch.Tensor:
+    expected_3d = (bs, verify_num_draft_tokens, vocab_size)
+    expected_2d = (bs * verify_num_draft_tokens, vocab_size)
+    shape = tuple(target_probs.shape)
+    if shape == expected_2d:
+        return target_probs.view(bs, verify_num_draft_tokens, vocab_size)
+    if shape != expected_3d:
+        raise ValueError(
+            f"target_probs must have shape {expected_3d} or {expected_2d}, got {shape}"
+        )
+    return target_probs
 
 
 def _accept_sampling_core(
@@ -186,20 +214,40 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
-    uniform_samples: Optional[torch.Tensor],
-    uniform_samples_final: Optional[torch.Tensor],
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    assert sampling_info.temperatures is not None
+    if target_probs is not None:
+        target_probs = _normalize_target_probs(
+            target_probs,
+            bs=bs,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            vocab_size=target_logits.shape[-1],
+        )
+    # The NPU implementation uses the candidate width as its row stride.  The
+    # last value is intentionally unused because candidate slot 0 is the root.
+    uniform_width = candidates.shape[1] if _is_npu else gamma
+    uniform_samples, uniform_samples_final = _prepare_uniform_samples(
+        uniform_samples,
+        uniform_samples_final,
+        bs=bs,
+        gamma=gamma,
+        uniform_width=uniform_width,
+        device=device,
+    )
     plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
+        and target_probs is None
         and plain
         and not block_verification
         and not _is_npu
         and target_logits.is_cuda
     ):
+        assert sampling_info.temperatures is not None
         # the vocabulary split over CTAs (one CTA a request walks 202k twice otherwise:
         # ~340 us a step at any batch size); the softmax is folded in
         (
@@ -212,14 +260,6 @@ def _accept_sampling_core(
         ) = _get_or_create_chain_verify_buffers(
             bs=bs,
             draft_token_num=verify_num_draft_tokens,
-            device=device,
-        )
-        uniform_samples, uniform_samples_final = _prepare_uniform_samples(
-            uniform_samples,
-            uniform_samples_final,
-            bs=bs,
-            gamma=gamma,
-            uniform_width=gamma,
             device=device,
         )
         chain_speculative_sampling_split(
@@ -242,36 +282,38 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
-    # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
-    if plain or (
-        not is_hip()
-        and not sampling_info.facts.need_top_k
-        and not sampling_info.facts.need_min_p
-    ):
-        target_probs = SoftmaxTemp.execute(
-            logits=target_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_num_draft_tokens,
-        )
-        if sampling_info.facts.need_top_p:
-            assert sampling_info.top_ps is not None
-            target_probs = _dflash_top_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(
-                    sampling_info.top_ps, verify_num_draft_tokens, dim=0
-                ),
+    if target_probs is None:
+        assert sampling_info.temperatures is not None
+        # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
+        # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
+        if plain or (
+            not is_hip()
+            and not sampling_info.facts.need_top_k
+            and not sampling_info.facts.need_min_p
+        ):
+            target_probs = SoftmaxTemp.execute(
+                logits=target_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_num_draft_tokens,
             )
-        target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
-    else:
-        target_probs = build_speculative_verify_target_probs(
-            next_token_logits=target_logits,
-            sampling_info=sampling_info,
-            draft_token_num=verify_num_draft_tokens,
-            bs=bs,
-            max_top_k=draft_input.max_top_k,
-            uniform_top_k_value=draft_input.uniform_top_k_value,
-        )
+            if sampling_info.facts.need_top_p:
+                assert sampling_info.top_ps is not None
+                target_probs = _dflash_top_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ps, verify_num_draft_tokens, dim=0
+                    ),
+                )
+            target_probs = target_probs.view(bs, verify_num_draft_tokens, -1)
+        else:
+            target_probs = build_speculative_verify_target_probs(
+                next_token_logits=target_logits,
+                sampling_info=sampling_info,
+                draft_token_num=verify_num_draft_tokens,
+                bs=bs,
+                max_top_k=draft_input.max_top_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+            )
     (
         retrieve_index,
         retrieve_next_token,
@@ -282,17 +324,6 @@ def _accept_sampling_core(
     ) = _get_or_create_chain_verify_buffers(
         bs=bs,
         draft_token_num=verify_num_draft_tokens,
-        device=device,
-    )
-    # The NPU implementation uses the candidate width as its row stride.  The
-    # last value is intentionally unused because candidate slot 0 is the root.
-    uniform_width = candidates.shape[1] if _is_npu else gamma
-    uniform_samples, uniform_samples_final = _prepare_uniform_samples(
-        uniform_samples,
-        uniform_samples_final,
-        bs=bs,
-        gamma=gamma,
-        uniform_width=uniform_width,
         device=device,
     )
     sampling_fn = chain_speculative_sampling_triton
@@ -340,8 +371,9 @@ def _dispatch_accept_sampling(
     split_group,
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
+    target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if _split_eligible(
+    if target_probs is None and _split_eligible(
         group=split_group,
         sampling_info=sampling_info,
         num_logits=target_logits.numel(),
@@ -375,6 +407,7 @@ def _dispatch_accept_sampling(
         block_verification=block_verification,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        target_probs=target_probs,
     )
 
 
