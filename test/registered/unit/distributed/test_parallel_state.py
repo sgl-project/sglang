@@ -38,6 +38,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
@@ -61,6 +62,218 @@ def isolate_parallel_topology():
 
     with use_context(RuntimeContext(ParallelContext())):
         yield
+
+
+def _new_quick_all_reduce(monkeypatch):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    # Without a supported ROCm arch the constructor returns before it reads the group.
+    monkeypatch.setattr(quick_all_reduce, "qr_rocm_arch_available", lambda: False)
+    return quick_all_reduce.QuickAllReduce(group=None, device="cpu")
+
+
+def _quick_all_reduce_tp4_int4(monkeypatch, first_min_bytes):
+    from sglang.srt.distributed.device_communicators.quick_all_reduce import (
+        MB,
+        QuickReduceRegime,
+    )
+
+    # Builds without quick all-reduce, such as the CPU suite's, define no qr_supports.
+    monkeypatch.setattr(
+        "sglang.srt.distributed.device_communicators.custom_all_reduce_ops.qr_supports",
+        lambda fa, dtype: True,
+        raising=False,
+    )
+    quick_reduce = _new_quick_all_reduce(monkeypatch)
+    quick_reduce.disabled = False
+    # No handle, so close() at garbage collection destroys nothing.
+    quick_reduce._ptr = 0
+    quick_reduce.world_size = 4
+    quick_reduce.qr_quant_level = QuickReduceRegime.INT4
+    quick_reduce.use_fp16_kernels = 1
+    quick_reduce.qr_max_size = 2048 * MB
+    quick_reduce.first_min_bytes = first_min_bytes
+    return quick_reduce
+
+
+def _coordinator_with_custom_allreduce(monkeypatch, qr_comm):
+    # Quick all-reduce exists on ROCm only; deterministic collectives are off.
+    monkeypatch.setattr(parallel_state, "is_hip", lambda: True)
+    monkeypatch.delenv("SGLANG_USE_1STAGE_ALLREDUCE", raising=False)
+    monkeypatch.delenv("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", raising=False)
+    # A single-rank gloo world builds no communicators; the routing reads no group.
+    with _single_rank_gloo_coordinator() as coordinator:
+        coordinator.qr_comm = qr_comm
+        coordinator.ca_comm = Mock(disabled=False)
+        coordinator.ca_comm.should_custom_ar.return_value = True
+    return coordinator
+
+
+@pytest.mark.parametrize(
+    "first_min_bytes,rows,method",
+    [
+        # Unset (0): the custom all-reduce keeps every size it admits.
+        (0, 192, "ca"),
+        (1 << 20, 64, "ca"),
+        # 192 x 5120 bf16 = 1.875 MiB, below INT4's 2 MiB minimum at TP4.
+        (1 << 20, 192, "qr"),
+    ],
+)
+def test_quick_allreduce_first_min_bytes_precedes_custom_allreduce(
+    monkeypatch, first_min_bytes, rows, method
+):
+    coordinator = _coordinator_with_custom_allreduce(
+        monkeypatch, _quick_all_reduce_tp4_int4(monkeypatch, first_min_bytes)
+    )
+    input_ = torch.empty(rows, 5120, dtype=torch.bfloat16)
+    assert coordinator._resolve_outplace_all_reduce_method(input_) == method
+
+
+@pytest.mark.parametrize(
+    "shape,dtype",
+    # A dtype the kernel does not reduce; a size that is not a multiple of 16 bytes.
+    [((192, 5120), torch.float32), ((193, 5121), torch.bfloat16)],
+)
+def test_quick_allreduce_first_min_bytes_keeps_kernel_input_rules(
+    monkeypatch, shape, dtype
+):
+    coordinator = _coordinator_with_custom_allreduce(
+        monkeypatch, _quick_all_reduce_tp4_int4(monkeypatch, 1 << 20)
+    )
+    input_ = torch.empty(shape, dtype=dtype)
+    assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
+
+
+@pytest.mark.parametrize(
+    "env,value",
+    [
+        ("SGLANG_ENABLE_DETERMINISTIC_INFERENCE", "1"),
+        ("SGLANG_USE_1STAGE_ALLREDUCE", "1"),
+    ],
+)
+def test_quick_allreduce_first_min_bytes_skipped_for_deterministic_collectives(
+    monkeypatch, env, value
+):
+    coordinator = _coordinator_with_custom_allreduce(
+        monkeypatch, _quick_all_reduce_tp4_int4(monkeypatch, 1 << 20)
+    )
+    monkeypatch.setenv(env, value)
+    input_ = torch.empty(192, 5120, dtype=torch.bfloat16)
+    assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
+
+
+def test_quick_allreduce_first_min_bytes_bounded_by_max_size(monkeypatch):
+    from sglang.srt.distributed.device_communicators.quick_all_reduce import MB
+
+    quick_reduce = _quick_all_reduce_tp4_int4(monkeypatch, 1 << 20)
+    quick_reduce.qr_max_size = 1 * MB
+    coordinator = _coordinator_with_custom_allreduce(monkeypatch, quick_reduce)
+    input_ = torch.empty(192, 5120, dtype=torch.bfloat16)
+    assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
+
+
+def _quick_all_reduce_before_init(monkeypatch, rank=0):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    # No handle, so close() at garbage collection destroys nothing.
+    monkeypatch.setattr(
+        quick_all_reduce.ops, "init_custom_qr", lambda *args: 0, raising=False
+    )
+    monkeypatch.setattr(
+        quick_all_reduce.QuickAllReduce, "create_shared_buffer", lambda self: None
+    )
+    quick_reduce = _new_quick_all_reduce(monkeypatch)
+    quick_reduce.disabled = True
+    quick_reduce.rank = rank
+    quick_reduce.world_size = 4
+    return quick_reduce
+
+
+@pytest.mark.parametrize("rank,warns", [(0, True), (1, False)])
+def test_quick_allreduce_first_min_bytes_above_max_size_warns_on_rank_0(
+    monkeypatch, caplog, rank, warns
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "1")
+    monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "4:2097152")
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch, rank=rank)
+    with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert quick_reduce.first_min_bytes == 2097152
+    assert ("has no effect" in caplog.text) == warns
+
+
+# A malformed value must not raise after init_custom_qr: GroupCoordinator would
+# drop QuickReduce for every size and the handle would never be destroyed.
+@pytest.mark.parametrize("value", ["4:", "", "8:abc"])
+def test_quick_allreduce_first_min_bytes_malformed_keeps_quick_allreduce(
+    monkeypatch, caplog, value
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "512")
+    monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", value)
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch)
+    # Not the constructor's 0, so the check below shows that init reset it.
+    quick_reduce.first_min_bytes = 1 << 20
+    with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert not quick_reduce.disabled
+    assert quick_reduce.first_min_bytes == 0
+    assert "is ignored" in caplog.text
+
+
+@pytest.mark.parametrize("rank,logs", [(0, True), (1, False)])
+def test_quick_allreduce_first_min_bytes_logs_group_setting_on_rank_0(
+    monkeypatch, caplog, rank, logs
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "512")
+    monkeypatch.setenv(
+        "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "8:6291456,4:2097152"
+    )
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch, rank=rank)
+    with caplog.at_level("INFO", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert (
+        "INT4 goes ahead of the custom all-reduce from 2097152 bytes at world size 4"
+        in caplog.text
+    ) == logs
+
+
+@pytest.mark.parametrize("quantization,warns", [("INT8", True), ("INT4", False)])
+def test_quick_allreduce_first_min_bytes_warns_for_codec_other_than_int4(
+    monkeypatch, caplog, quantization, warns
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", quantization)
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "512")
+    monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "1048576")
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch)
+    with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert ("tuned with the INT4 codec" in caplog.text) == warns
+
+
+@pytest.mark.parametrize("quantization", ["NONE", "INT5"])
+def test_quick_allreduce_first_min_bytes_without_quick_allreduce_warns(
+    monkeypatch, caplog, quantization
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", quantization)
+    monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "1048576")
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch)
+    with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert quick_reduce.disabled
+    assert "QuickReduce is not enabled" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -444,6 +657,31 @@ class TestDestroyAliasedParallelGroups(CustomTestCase):
         self.assertEqual(pp.destroy.call_count, 1)
 
 
+@contextmanager
+def _single_rank_gloo_coordinator(group_name=None):
+    """A real ``GroupCoordinator`` over a single-rank gloo world, destroyed on exit."""
+    dist.init_process_group(
+        backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+        yield parallel_state.GroupCoordinator(
+            group_ranks=[[0]],
+            local_rank=0,
+            torch_distributed_backend="gloo",
+            use_pynccl=False,
+            use_mscclpp=False,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_all_reduce=False,
+            use_hpu_communicator=False,
+            use_xpu_communicator=False,
+            use_message_queue_broadcaster=False,
+            group_name=group_name,
+        )
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 def _read_group_descs(group_name):
     """Build a real ``GroupCoordinator`` over a single-rank gloo world and read the
     ``group_desc`` back off the live ProcessGroup objects it created.
@@ -464,29 +702,8 @@ def _read_group_descs(group_name):
     built ``mooncake`` backend that the CPU runner does not have, so it is not
     exercised separately here.
     """
-    import torch.distributed as dist
-
-    dist.init_process_group(
-        backend="gloo", store=dist.HashStore(), rank=0, world_size=1
-    )
-    try:
-        coord = parallel_state.GroupCoordinator(
-            group_ranks=[[0]],
-            local_rank=0,
-            torch_distributed_backend="gloo",
-            use_pynccl=False,
-            use_mscclpp=False,
-            use_custom_allreduce=False,
-            use_torch_symm_mem_all_reduce=False,
-            use_hpu_communicator=False,
-            use_xpu_communicator=False,
-            use_message_queue_broadcaster=False,
-            group_name=group_name,
-        )
+    with _single_rank_gloo_coordinator(group_name=group_name) as coord:
         return coord.device_group.group_desc, coord.cpu_group.group_desc
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("group_name", ["tp", "pp"])
