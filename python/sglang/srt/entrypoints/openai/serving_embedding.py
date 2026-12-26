@@ -169,6 +169,20 @@ class OpenAIServingEmbedding(OpenAIServingBase):
         # Convert float lists to tensors; position resolution is deferred
         # to the tokenizer manager (after tokenization for text inputs).
         embed_overrides = convert_embeds_to_tensors(request.embed_overrides)
+        # A single prompt's overrides arrive as [1][num_replacements], while
+        # the tokenizer manager resolves a single request's list directly.
+        is_single_input = isinstance(prompt_kwargs.get("text"), str) or (
+            isinstance(prompt_kwargs.get("input_ids"), list)
+            and len(prompt_kwargs["input_ids"]) > 0
+            and not isinstance(prompt_kwargs["input_ids"][0], list)
+        )
+        if is_single_input and embed_overrides is not None:
+            if len(embed_overrides) != 1:
+                raise ValueError(
+                    "embed_overrides must contain one entry for a single input, "
+                    f"got {len(embed_overrides)}"
+                )
+            embed_overrides = embed_overrides[0]
 
         adapted_request = EmbeddingReqInput(
             **prompt_kwargs,
