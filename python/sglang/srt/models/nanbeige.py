@@ -5,6 +5,7 @@ from typing import Iterable, List, Optional, Tuple, Union
 import torch
 from torch import nn
 
+from sglang.srt.configs.loop_plan import nanbeige_plan
 from sglang.srt.configs.nanbeige import NanbeigeConfig
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -142,8 +143,7 @@ class NanbeigeAttention(nn.Module):
         self.rope_theta = config.rope_theta
         self.is_causal = True
         self.scaling = self.head_dim**-0.5
-        self.total_layers = config.num_hidden_layers
-        self.num_loops = config.num_loops
+        plan = nanbeige_plan(config)
 
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -165,16 +165,14 @@ class NanbeigeAttention(nn.Module):
         )
 
         self.attn = nn.ModuleList()
-        base_layer_id = layer_id
-        for loop_idx in range(self.num_loops):
-            layer_id = base_layer_id + loop_idx * self.total_layers
+        for loop_idx in range(len(plan.passes)):
             self.attn.append(
                 RadixAttention(
                     self.num_heads,
                     self.head_dim,
                     self.scaling,
                     num_kv_heads=self.num_kv_heads,
-                    layer_id=layer_id,
+                    layer_id=plan.state_id(layer_id, loop_idx),
                     quant_config=quant_config,
                     prefix=add_prefix("attn", prefix),
                 )
@@ -323,6 +321,7 @@ class NanbeigeModel(nn.Module):
         else:
             self.norm = PPMissingLayer(return_tuple=True)
 
+        self.visit_plan = nanbeige_plan(config)
         # For EAGLE3 / DFLASH: capture *before* unrolled layer id (ids already +1'd).
         self.layers_to_capture = []
 
@@ -347,40 +346,35 @@ class NanbeigeModel(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        # Draft target_layer_ids are in unrolled depth space:
-        #   logical_id = loop_idx * num_hidden_layers + physical_i
-        # e.g. num_hidden_layers=22, num_loops=2 → ids in [0, 44).
-        # DFLASH style: setter stores k+1; we capture before that unrolled step.
-        num_physical_layers = self.config.num_hidden_layers
-        for loop_idx in range(self.config.num_loops):
-            for i in range(self.start_layer, self.end_layer):
-                logical_id = loop_idx * num_physical_layers + i
-                hidden_states = self.layers[i](
+        for pass_idx, visits in enumerate(self.visit_plan.passes):
+            if pass_idx:
+                hidden_states = residual_batch.restart_pass(
+                    hidden_states,
+                    forward_batch,
+                    norm=None if self.config.skip_loop_final_norm else self.norm,
+                )
+            for visit in visits:
+                hidden_states = self.layers[visit.layer_id](
                     positions,
                     hidden_states,
                     forward_batch,
-                    loop_idx,
+                    pass_idx,
                     capture_output=aux_hidden_states.capture
-                    if logical_id in self.layers_to_capture
+                    if visit.visit_id in self.layers_to_capture
                     else None,
                 )
 
-            # Match the reference HF semantics for Nanbeige "loop models":
-            # - At the end of each full loop (except the last), convert the
-            #   (hidden_states, residual) representation into real hidden_states
-            #   by applying the missing residual addition.
-            # - If skip_loop_final_norm=False, HF applies RMSNorm after each loop
-            #   (including intermediate loops) before entering the next loop.
-            if loop_idx != self.config.num_loops - 1:
-                hidden_states = residual_batch.fold(hidden_states, forward_batch)
-                if not self.config.skip_loop_final_norm:
-                    hidden_states = self.norm(hidden_states)
-                residual_batch.start(forward_batch)
-
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
+        # The final visit has no successor to capture its output on entry.
         hidden_states = residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, skip_empty=True
+            hidden_states,
+            forward_batch,
+            self.norm,
+            capture=aux_hidden_states.capture
+            if self.visit_plan.num_visits in self.layers_to_capture
+            else None,
+            skip_empty=True,
         )
 
         if len(aux_hidden_states) == 0:
