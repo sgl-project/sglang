@@ -651,6 +651,7 @@ class SchedulerPPMixin:
                 self.process_bootstrapped_queue()
 
                 self.process_pending_chunked_abort()
+                schedule_start = time.monotonic()
                 self.process_prefill_chunk(
                     last_batch=self.last_batch,
                     running_batch=self.running_batch,
@@ -668,6 +669,8 @@ class SchedulerPPMixin:
                     self.running_batch = prefill_plan.running_batch
                     self.signal_prefill_start_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                    if batch:
+                        batch.fpm_start_time = schedule_start
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 
