@@ -38,7 +38,6 @@ from sglang.srt.configs.model_config import (
     is_minimax_sparse,
     is_unlimited_ocr_v2,
     uses_compressed_kv_attention,
-    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
@@ -2919,7 +2918,9 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=uses_dsa_fp8_cast_on_write(self.model_config.hf_config),
+            fp8_cast_on_write=sizing_helpers.kv_fp8_cast_on_write(
+                self.model_config.hf_config
+            ),
             use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             **pool_kwargs,
         )
@@ -2966,7 +2967,7 @@ class KVCacheConfigurator:
                 tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
                 max_running_requests=max_running_requests,
                 kv_scale_ue8m0=is_kimi_k31(hf_config),
-                fp8_cast_on_write=uses_dsa_fp8_cast_on_write(hf_config),
+                fp8_cast_on_write=sizing_helpers.kv_fp8_cast_on_write(hf_config),
             )
             if sizing_helpers.should_elide_dsa_index_k(
                 is_draft_worker=self.is_draft_worker
@@ -2976,6 +2977,20 @@ class KVCacheConfigurator:
                     dsa_layer_skips_topk(hf_config, layer_id)
                     for layer_id in self.layer_info.full_attention_layer_ids
                 ]
+
+        swa_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+        }
+        swa_row_width = sizing_helpers.calculate_swa_mla_kv_cache_dim(
+            model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
+        )
+        if swa_row_width != (
+            self.model_config.swa_kv_lora_rank + self.model_config.swa_qk_rope_head_dim
+        ):
+            # Later loop cycles store the same packed DSA rows as the full pool.
+            swa_pool_kwargs.update(use_dsa=True, override_kv_cache_dim=swa_row_width)
 
         self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
@@ -2991,11 +3006,7 @@ class KVCacheConfigurator:
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,
             full_kv_pool_kwargs=full_pool_kwargs,
-            swa_kv_pool_kwargs={
-                **common,
-                "kv_lora_rank": self.model_config.swa_kv_lora_rank,
-                "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
-            },
+            swa_kv_pool_kwargs=swa_pool_kwargs,
         )
 
     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
@@ -3248,7 +3259,7 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=uses_dsa_fp8_cast_on_write(
+                    fp8_cast_on_write=sizing_helpers.kv_fp8_cast_on_write(
                         self.model_config.hf_config
                     ),
                     skip_topk_layers=(

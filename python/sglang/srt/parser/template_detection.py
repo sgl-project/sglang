@@ -1067,6 +1067,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
         reasoning_parser, tool_call_parser = "ernie55", "ernie55"
     elif arch == "IQuestQ1ForCausalLM":
         reasoning_parser, tool_call_parser = "iquest_q1", "iquest_q1"
+    elif arch == "GlmLoopForConditionalGeneration":
+        reasoning_parser, tool_call_parser = "glm45", "glm47"
     elif arch in (
         "BailingMoeV3ForCausalLM",
         "BailingMoeV3VLForConditionalGeneration",

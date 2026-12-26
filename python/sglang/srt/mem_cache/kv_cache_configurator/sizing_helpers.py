@@ -13,6 +13,7 @@ from sglang.srt.configs.model_config import (
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
     mla_attention_dcp_size,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.runtime_context import (
@@ -208,3 +209,27 @@ def calculate_mla_kv_cache_dim(
         return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
 
     return kv_cache_dim
+
+
+def kv_fp8_cast_on_write(hf_config) -> bool:
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    return uses_dsa_fp8_cast_on_write(hf_config) or is_glm_loop_config(hf_config)
+
+
+def calculate_swa_mla_kv_cache_dim(
+    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
+) -> int:
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    row_width = model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+    if not is_glm_loop_config(model_config.hf_config):
+        return row_width
+    full_is_packed = calculate_mla_kv_cache_dim(
+        model_config=model_config, kv_cache_dtype=kv_cache_dtype
+    ) != (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+    if full_is_packed:
+        return fp8_ds_mla_row_width(
+            model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
+        )
+    return row_width

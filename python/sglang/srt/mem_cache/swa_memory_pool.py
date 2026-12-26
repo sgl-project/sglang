@@ -168,6 +168,19 @@ class SWAKVPool(BaseSWAKVPool):
             self.dsa_kv_cache_store_fp8 = self.full_kv_pool.dsa_kv_cache_store_fp8
             self.kv_scale_ue8m0 = self.full_kv_pool.kv_scale_ue8m0
             self.kv_cache_dim = self.full_kv_pool.kv_cache_dim
+        # A full sub-pool that casts bf16 MLA rows to fp8 on write extends it to the
+        # window sub-pool of the same layout, so the backend may hand every layer's K
+        # over in bf16 (kv_cache_configurator.kv_fp8_cast_on_write).
+        self.fp8_cast_on_write = False
+        if getattr(self.full_kv_pool, "fp8_cast_on_write", False):
+            swa = self.swa_kv_pool
+            if (
+                isinstance(swa, MLATokenToKVPool)
+                and swa.dtype == self.full_kv_pool.dtype
+                and not getattr(swa, "dsa_kv_cache_store_fp8", False)
+            ):
+                swa.fp8_cast_on_write = True
+                self.fp8_cast_on_write = True
         if isinstance(self.full_kv_pool, DSATokenToKVPool):
             # The DSA indexer reads this geometry off whichever pool it is handed.
             self.index_head_dim = self.full_kv_pool.index_head_dim
