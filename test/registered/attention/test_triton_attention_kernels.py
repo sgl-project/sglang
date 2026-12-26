@@ -1866,6 +1866,163 @@ class TestTritonAttention(CustomTestCase):
                 tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
 
+    def test_unified_extend_attention_fully_masked_row(self):
+        """A fully masked custom_mask row must write exact 0.0 output (no NaN)
+        and -inf LSE while unmasked rows match the FP64 reference."""
+        torch.manual_seed(0)
+        device = get_device()
+        prefix_len, extend_len, heads, head_dim = 8, 8, 4, 64
+        total_len = prefix_len + extend_len
+        sm_scale = head_dim**-0.5
+
+        q = torch.randn(extend_len, heads, head_dim, dtype=torch.bfloat16, device=device)
+        k = torch.randn(total_len, heads, head_dim, dtype=torch.bfloat16, device=device)
+        v = torch.randn(total_len, heads, head_dim, dtype=torch.bfloat16, device=device)
+
+        mask = torch.zeros(extend_len, total_len, dtype=torch.bool, device=device)
+        for row in range(1, extend_len):
+            mask[row, : prefix_len + row + 1] = True
+        # Row 0 is intentionally all-False (zero attended KV tokens).
+
+        i32 = lambda *x: torch.tensor(x, dtype=torch.int32, device=device)
+        qo_indptr = i32(0, extend_len)
+        kv_indptr = i32(0, total_len)
+        kv_indices = torch.arange(total_len, dtype=torch.int32, device=device)
+        prefix_lens = i32(prefix_len)
+        mask_indptr = torch.tensor(
+            [0, extend_len * total_len], dtype=torch.int64, device=device
+        )
+
+        o = torch.full_like(q, float("nan"))
+        lse = torch.empty((extend_len, heads), dtype=torch.float32, device=device)
+        extend_attention_fwd_unified(
+            q,
+            o,
+            k,
+            v,
+            1.0,
+            1.0,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            prefix_lens,
+            extend_len,
+            custom_mask=mask.flatten(),
+            mask_indptr=mask_indptr,
+            sm_scale=sm_scale,
+            is_causal=True,
+            lse=lse,
+        )
+
+        self.assertFalse(torch.isnan(o).any())
+        self.assertTrue(torch.equal(o[0], torch.zeros_like(o[0])))
+        self.assertTrue(torch.isneginf(lse[0]).all())
+
+        scores = torch.einsum("qhd,khd->qhk", q.double(), k.double()) * sm_scale
+        scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
+        probs = torch.softmax(scores[1:], dim=-1)
+        expected = torch.einsum("qhk,khd->qhd", probs, v.double()).float()
+        torch.testing.assert_close(o[1:].float(), expected, atol=2e-2, rtol=2e-2)
+
+    def test_unified_extend_attention_xai_temperature_len(self):
+        """xai_temperature_len in extend_attention_fwd_unified must match both
+        extend_attention_fwd and FP64 reference across q < L, q == L, q > L,
+        and xai_temperature_len == 1 must stay finite."""
+        torch.manual_seed(0)
+        device = get_device()
+        prefix_len, extend_len, heads, head_dim = 4, 20, 4, 64
+        total_len = prefix_len + extend_len
+        xai_temp_len = 8
+        sm_scale = head_dim**-0.5
+
+        q = torch.randn(extend_len, heads, head_dim, dtype=torch.bfloat16, device=device)
+        k = torch.randn(total_len, heads, head_dim, dtype=torch.bfloat16, device=device)
+        v = torch.randn(total_len, heads, head_dim, dtype=torch.bfloat16, device=device)
+
+        i32 = lambda *x: torch.tensor(x, dtype=torch.int32, device=device)
+        qo_indptr = i32(0, extend_len)
+        kv_indptr_unified = i32(0, total_len)
+        kv_indices_unified = torch.arange(total_len, dtype=torch.int32, device=device)
+        prefix_lens = i32(prefix_len)
+
+        o_unified = torch.empty_like(q)
+        extend_attention_fwd_unified(
+            q,
+            o_unified,
+            k,
+            v,
+            1.0,
+            1.0,
+            qo_indptr,
+            kv_indptr_unified,
+            kv_indices_unified,
+            prefix_lens,
+            extend_len,
+            sm_scale=sm_scale,
+            is_causal=True,
+            xai_temperature_len=xai_temp_len,
+        )
+
+        # Compare against sibling extend_attention_fwd.
+        o_sibling = torch.empty_like(q)
+        extend_attention_fwd(
+            q,
+            k[prefix_len:].contiguous(),
+            v[prefix_len:].contiguous(),
+            o_sibling,
+            k,
+            v,
+            qo_indptr,
+            i32(0, prefix_len),
+            torch.arange(prefix_len, dtype=torch.int32, device=device),
+            None,
+            True,
+            None,
+            extend_len,
+            1.0,
+            1.0,
+            sm_scale=sm_scale,
+            xai_temperature_len=xai_temp_len,
+        )
+        torch.testing.assert_close(o_unified, o_sibling, atol=2e-2, rtol=2e-2)
+
+        # Compare against exact FP64 reference across q_pos in [4, 24) (straddling L=8).
+        q_pos = (prefix_len + torch.arange(extend_len, device=device)).double()
+        k_pos = torch.arange(total_len, device=device).double()
+        temp = torch.where(
+            q_pos > xai_temp_len,
+            torch.log2(q_pos) / torch.log2(torch.tensor(float(xai_temp_len), device=device, dtype=torch.float64)),
+            torch.ones_like(q_pos),
+        )
+        scores = torch.einsum("qhd,khd->qhk", q.double(), k.double()) * sm_scale
+        scores = scores * temp[:, None, None]
+        causal = k_pos[None, :] <= q_pos[:, None]
+        scores = scores.masked_fill(~causal[:, None, :], float("-inf"))
+        expected = torch.einsum(
+            "qhk,khd->qhd", torch.softmax(scores, dim=-1), v.double()
+        ).float()
+        torch.testing.assert_close(o_unified.float(), expected, atol=2e-2, rtol=2e-2)
+
+        # xai_temperature_len == 1 must disable scaling rather than divide by log2(1) == 0.
+        o_temp1 = torch.empty_like(q)
+        extend_attention_fwd_unified(
+            q,
+            o_temp1,
+            k,
+            v,
+            1.0,
+            1.0,
+            qo_indptr,
+            kv_indptr_unified,
+            kv_indices_unified,
+            prefix_lens,
+            extend_len,
+            sm_scale=sm_scale,
+            is_causal=True,
+            xai_temperature_len=1,
+        )
+        self.assertTrue(torch.isfinite(o_temp1).all())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1364,13 +1364,14 @@ def _fwd_kernel_unified(
     mask_d = offs_d < Lq
     mask_dv = offs_dv < Lv
 
-    # XAI temperature handling
-    if xai_temperature_len > 0:
+    # XAI temperature handling (> 1 required so log2(xai_temperature_len) != 0)
+    if xai_temperature_len > 1:
         offs_qidx = cur_seq_prefix_len + cur_block_m * BLOCK_M + offs_m
+        xai_temperature_scale = 1.0 / tl.log2(float(xai_temperature_len))
         xai_temperature_reg = tl.where(
-            offs_qidx < xai_temperature_len,
+            offs_qidx > xai_temperature_len,
+            tl.log2(offs_qidx.to(tl.float32)) * xai_temperature_scale,
             1.0,
-            xai_temperature_len / (offs_qidx + 1.0),
         )
 
     # Load Q
@@ -1540,7 +1541,7 @@ def _fwd_kernel_unified(
             if logit_cap > 0:
                 qk = logit_cap * tanh(qk / logit_cap)
 
-            if xai_temperature_len > 0:
+            if xai_temperature_len > 1:
                 qk *= xai_temperature_reg[:, None]
 
             if SCORE_MOD is not None:
@@ -1603,11 +1604,12 @@ def _fwd_kernel_unified(
         cur_sink = tl.load(sink_ptr + cur_head)
         deno += tl.exp(cur_sink - e_max)
 
+    no_kv = deno == 0.0
     if STORE_LSE:
         offs_lse = (
             cur_seq_q_start_idx + cur_block_m * BLOCK_M + offs_m
         ) * stride_lse_bs + cur_head * stride_lse_h
-        lse = tl.where(deno == 0.0, float("-inf"), tl.log(deno) + e_max)
+        lse = tl.where(no_kv, float("-inf"), tl.log(deno) + e_max)
         tl.store(LSE + offs_lse, lse, mask=mask_m)
 
     # Store output
@@ -1616,9 +1618,10 @@ def _fwd_kernel_unified(
         + cur_head * stride_oh
         + offs_dv[None, :]
     )
+    deno_safe = tl.where(no_kv, 1.0, deno)
     tl.store(
         O + offs_o,
-        acc / deno[:, None] * v_scale,
+        acc / deno_safe[:, None] * v_scale,
         mask=mask_m[:, None] & mask_dv[None, :],
     )
 
@@ -1671,7 +1674,9 @@ def extend_attention_fwd_unified(
         sinks: Sink tokens
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
-        xai_temperature_len: XAI temperature length
+        xai_temperature_len: XAI temperature length (> 1 to enable logarithmic
+                             scaling; values <= 1 disable scaling to avoid
+                             dividing by log2(1) == 0)
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
