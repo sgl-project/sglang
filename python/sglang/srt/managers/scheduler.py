@@ -1745,6 +1745,18 @@ class Scheduler(
                 "Transformers backend to avoid partial multimodal chunk mismatches."
             )
             self.chunked_prefill_size = None
+        elif (
+            self.chunked_prefill_size is not None
+            and self.chunked_prefill_size > 0
+            and self.model_config.is_encoder_decoder
+        ):
+            # prepare_encoder_info_extend() strips the whole encoder from the batch, so
+            # a prefill chunk must not end inside it.
+            logger.warning(
+                "Chunked prefill is disabled for encoder-decoder models to avoid "
+                "splitting the prepended encoder region across prefill chunks."
+            )
+            self.chunked_prefill_size = None
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
