@@ -3384,6 +3384,7 @@ _encoderless_language_only_archs = [
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
+    "PixtralForConditionalGeneration",
     *INKLING2_ARCHS,
 ]
 

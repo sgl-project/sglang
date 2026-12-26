@@ -281,7 +281,18 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) -> 
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
+        "PixtralForConditionalGeneration",
     }
+
+
+# Deferred encoders that read only shapes on the host and upload with a copy
+# ordered on the current stream, so a stream wait replaces the host sync.
+_STREAM_ORDERED_DEFERRED_ENCODERS = frozenset({"PixtralForConditionalGeneration"})
+
+
+def _defers_with_stream_order(data_embedding_func: DataEmbeddingFunc) -> bool:
+    owner = data_embedding_func.__self__
+    return owner.__class__.__name__ in _STREAM_ORDERED_DEFERRED_ENCODERS
 
 
 def _move_items_to_device(
@@ -294,7 +305,9 @@ def _move_items_to_device(
     if host_offload_event is not None and any(
         isinstance(item.feature, torch.Tensor) and item.feature.is_cpu for item in items
     ):
-        if defer_move or device.type != "cuda":
+        if device.type != "cuda" or (
+            defer_move and not _defers_with_stream_order(data_embedding_func)
+        ):
             # Deferred encoders can read CPU subsets of a mixed-device batch.
             host_offload_event.synchronize()
         else:

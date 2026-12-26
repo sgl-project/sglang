@@ -9,6 +9,8 @@ from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
 
+from sglang.srt.configs.model_config import is_mistral_large_4
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.mistral_utils import mistral_common_image_encoder
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -81,10 +83,62 @@ class PixtralProcessor(BaseMultimodalProcessor):
             self._img_end_id,
         } - {None, tokenizer.unk_token_id}
         self._mistral_common_image_encoder = mistral_common_image_encoder(tokenizer)
+        self._is_mistral_large_4 = is_mistral_large_4(hf_config)
         tokenizer.add_special_tokens(
             {
                 "pad_token": getattr(hf_config, "pad_token", self.PAD_TOKEN),
             }
+        )
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        ids = prompt if isinstance(prompt, list) else self._tokenizer.encode(prompt)
+        grid = kwargs["img_grid_thw"]
+        merge = self._spatial_merge_size
+        expanded = self._img_end_id in ids
+        output = []
+        items = []
+        cursor = consumed = 0
+        for frames, height, width in grid.tolist():
+            if (
+                frames != 1
+                or min(height, width) <= 0
+                or height % merge
+                or width % merge
+            ):
+                raise ValueError("Invalid Pixtral image grid")
+            try:
+                start = ids.index(self.IM_TOKEN_ID, cursor)
+            except ValueError as exc:
+                raise ValueError("Missing Pixtral image placeholder") from exc
+            output.extend(ids[cursor:start])
+            rows, cols = height // merge, width // merge
+            offsets = []
+            grid_start = len(output)
+            for row in range(rows):
+                offsets.append((len(output), len(output) + cols - 1))
+                output.extend([self.IM_TOKEN_ID] * cols)
+                output.append(
+                    self._img_end_id if row == rows - 1 else self._img_break_id
+                )
+            cursor = start + 1
+            if expanded:
+                cursor = start + len(output) - grid_start
+                if ids[start:cursor] != output[grid_start:]:
+                    raise ValueError("Pixtral prompt grid differs from encoder grid")
+            end = consumed + rows * cols
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=offsets,
+                    precomputed_embeddings=embeddings[Modality.IMAGE][consumed:end],
+                )
+            )
+            consumed = end
+        if self.IM_TOKEN_ID in ids[cursor:]:
+            raise ValueError("Extra Pixtral image placeholder")
+        output.extend(ids[cursor:])
+        return MultimodalProcessorOutput(
+            input_ids=output, mm_items=items, im_token_id=self.IM_TOKEN_ID
         )
 
     async def process_mm_data_async(
@@ -124,7 +178,10 @@ class PixtralProcessor(BaseMultimodalProcessor):
 
     def _is_placeholder_prompt(self, input_text, image_data) -> bool:
         return (
-            self._mistral_common_image_encoder is not None
+            (
+                self._mistral_common_image_encoder is not None
+                or (self._is_mistral_large_4 and envs.SGLANG_MM_AVOID_RETOKENIZE.get())
+            )
             and isinstance(input_text, list)
             and bool(image_data)
             and not self._all_mm_data_is_preprocessed(image_data)
@@ -138,25 +195,29 @@ class PixtralProcessor(BaseMultimodalProcessor):
     async def _process_placeholder_prompt(
         self, image_data: List[Union[str, bytes]], prompt_ids: List[int]
     ) -> MultimodalProcessorOutput:
-        """mistral-common rendered the chat with one [IMG] per image; expand each into
-        the grid mistral-common computes for the loaded image."""
+        """The chat was rendered with one [IMG] per image; expand each into the grid
+        mistral-common (or the HF processor, for ML4) computes for the loaded image."""
         mm_data = await self.load_mm_data(
             prompt=self.image_token * len(image_data),
             multimodal_tokens=self.mm_tokens,
             image_data=image_data,
             return_text=True,
         )
-        grids = []
-        for image in mm_data.images:
-            cols, rows = self._mistral_common_image_encoder._image_to_num_tokens(image)
-            grids.append((rows, cols))
-        mm_data.images = self._fit_images_to_grids(mm_data.images, grids)
+        grids = None
+        if self._mistral_common_image_encoder is not None:
+            grids = []
+            for image in mm_data.images:
+                cols, rows = self._mistral_common_image_encoder._image_to_num_tokens(
+                    image
+                )
+                grids.append((rows, cols))
+            mm_data.images = self._fit_images_to_grids(mm_data.images, grids)
         mm_items, grid_ids, _ = await self.process_and_combine_mm_data_async(
             mm_data, self.mm_tokens
         )
         grid_ids = grid_ids.tolist()
         actual_grids = self._prompt_grids(grid_ids)
-        if actual_grids != grids:
+        if grids is not None and actual_grids != grids:
             raise ValueError(
                 f"Image grids {actual_grids} do not match the expected {grids}"
             )

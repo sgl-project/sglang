@@ -55,7 +55,7 @@ def _tiny_tokenizer():
 
 
 class TestMistral3BareTekkenProcessor(CustomTestCase):
-    def _load(self, config, files=("tekken.json",)):
+    def _load(self, config, files=("tekken.json",), **kwargs):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "config.json").write_text(json.dumps(config))
             for name in files:
@@ -70,7 +70,20 @@ class TestMistral3BareTekkenProcessor(CustomTestCase):
                     processor_mod, "get_tokenizer", return_value=_tiny_tokenizer()
                 ),
             ):
-                return processor_mod._get_processor(d)
+                return processor_mod._get_processor(d, **kwargs)
+
+    def test_explicit_backend_preserves_top_level_merge_size(self):
+        for backend in ("pil", "torchvision"):
+            with self.subTest(backend=backend):
+                processor = self._load(
+                    _mistral3_config(), image_processor_backend=backend
+                )
+                self.assertEqual(processor.image_processor.backend, backend)
+                self.assertEqual(processor.spatial_merge_size, SPATIAL_MERGE_SIZE)
+                self.assertEqual(
+                    processor.image_processor.patch_size["height"],
+                    PATCH_SIZE * SPATIAL_MERGE_SIZE,
+                )
 
     def test_bare_tekken_mistral3_builds_pixtral_processor(self):
         processor = self._load(_mistral3_config())

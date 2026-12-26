@@ -337,7 +337,10 @@ def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
-    from sglang.srt.configs.model_config import is_encoderless_language_only_model
+    from sglang.srt.configs.model_config import (
+        is_encoderless_language_only_model,
+        is_mistral_large_4,
+    )
     from sglang.srt.server_args import resolve_encoder_transfer_backend
 
     cfg = resolving_view(server_args)
@@ -394,7 +397,13 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
-    if (cfg.encoder_only or cfg.language_only) and model_arch not in [
+    ml4_pixtral = (
+        model_arch == "PixtralForConditionalGeneration"
+        and is_mistral_large_4(hf_config)
+    )
+    if (
+        (cfg.encoder_only or cfg.language_only) and not ml4_pixtral
+    ) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
         "Qwen2_5_VLForConditionalGeneration",
@@ -420,7 +429,7 @@ def handle_encoder_disaggregation(server_args: Any):
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
             f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
-            f"Inkling2."
+            f"Mistral Large 4, Inkling2."
         )
 
     if (

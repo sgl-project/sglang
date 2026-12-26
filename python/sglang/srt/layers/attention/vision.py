@@ -1556,6 +1556,11 @@ def _default_backend(
     """
     if passed_backend is not None and passed_backend != "auto":
         return passed_backend
+    return default_mm_attention_backend(head_size)
+
+
+def default_mm_attention_backend(head_size: Optional[int] = None) -> str:
+    """The platform default before any model or server override."""
     if is_cuda():
         major, _ = get_device_capability()
         if major == 9:
@@ -1689,6 +1694,7 @@ class VisionAttention(nn.Module):
         measure_backends: bool = False,
         dp_warms_all_ranks: bool = False,
         one_image_per_call: bool = False,
+        cast_position_embeddings_for_rl: bool = True,
         **kwargs,
     ):
         """``measure_backends`` lets a caller-owned ``qkv_backend`` be replaced,
@@ -1737,6 +1743,7 @@ class VisionAttention(nn.Module):
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
+        self.cast_position_embeddings_for_rl = cast_position_embeddings_for_rl
         self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
         self._measures_backends = False
         backend_kwargs = dict(
@@ -2070,6 +2077,7 @@ class VisionAttention(nn.Module):
         if (
             get_exec().deterministic.rl_on_policy_target is not None
             and position_embeddings is not None
+            and self.cast_position_embeddings_for_rl
         ):
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"

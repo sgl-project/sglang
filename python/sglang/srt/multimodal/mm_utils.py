@@ -578,6 +578,77 @@ def concat_or_single(tensors: Sequence[torch.Tensor], dim: int = 0) -> torch.Ten
     return tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=dim)
 
 
+def gather_dp_encoder_embeddings(
+    local_embeddings: torch.Tensor,
+    *,
+    output_lengths: Sequence[int],
+    item_order: Sequence[int],
+    rank_item_counts: Sequence[int],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Gather rank-local rows in assignment order and restore the original item order."""
+    parallel = get_parallel()
+    tp_size = parallel.attn_tp_size
+    tp_rank_local = parallel.attn_tp_rank
+
+    # Single-image fast path. Bit-identical to the all-gather below, which for
+    # one image just pads the owner's rows and slices them back out.
+    if len(output_lengths) == 1:
+        owner_local = next(rank for rank, count in enumerate(rank_item_counts) if count)
+        n_tok = output_lengths[0]
+        if tp_rank_local == owner_local:
+            out_embeddings = local_embeddings.contiguous()
+        else:
+            out_embeddings = torch.empty(
+                (n_tok, *local_embeddings.shape[1:]),
+                dtype=dtype,
+                device=device,
+            )
+        parallel.attn_tp_group.broadcast(out_embeddings, src=owner_local)
+        return out_embeddings
+
+    grouped_output_lengths = []
+    assignment_offset = 0
+    for sample_count in rank_item_counts:
+        rank_images = item_order[assignment_offset : assignment_offset + sample_count]
+        grouped_output_lengths.append(sum(output_lengths[i] for i in rank_images))
+        assignment_offset += sample_count
+
+    max_len_per_rank = max(grouped_output_lengths)
+    image_embeds_local_padded = _pad_mrope_vision_embeddings_for_tp_gather(
+        local_embeddings, max_len_per_rank
+    )
+
+    gathered_embeds = parallel.attn_tp_group.all_gather(
+        image_embeds_local_padded, dim=0
+    )
+
+    rank_embeddings = list[torch.Tensor]()
+    for rank in range(tp_size):
+        start_idx = rank * max_len_per_rank
+        end_idx = start_idx + grouped_output_lengths[rank]
+        rank_embeddings.append(gathered_embeds[start_idx:end_idx])
+
+    original_order_embeddings = [None] * len(output_lengths)
+    current_idx = 0
+    for rank in range(tp_size):
+        count = rank_item_counts[rank]
+        if count > 0:
+            rank_images = item_order[current_idx : current_idx + count]
+            rank_embed = rank_embeddings[rank]
+            embed_start = 0
+            for img_idx in rank_images:
+                img_patches = output_lengths[img_idx]
+                original_order_embeddings[img_idx] = rank_embed[
+                    embed_start : embed_start + img_patches
+                ]
+                embed_start += img_patches
+            current_idx += count
+    out_embeddings = torch.cat(original_order_embeddings, dim=0)
+    return out_embeddings
+
+
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/vision.py
 def run_dp_sharded_mrope_vision_model(
     vision_model: torch.nn.Module,
@@ -730,22 +801,6 @@ def run_dp_sharded_mrope_vision_model(
         // embed_dim_reduction_factor
         for grid in grid_thw_list
     ]
-    grouped_output_lengths = []
-    assignment_offset = 0
-    for sample_count in gpu_sample_counts:
-        rank_images = image_to_tp_rank[
-            assignment_offset : assignment_offset + sample_count
-        ]
-        grouped_output_lengths.append(
-            sum(output_tokens_per_image[i] for i in rank_images)
-        )
-        assignment_offset += sample_count
-
-    # Find the max length across all ranks
-    # The output embedding of every DP rank has to be
-    # padded to this length for tensor_model_parallel_all_gather
-    # to work
-    max_len_per_rank = max(grouped_output_lengths)
     local_grid_thw_list = [grid_thw_list[i] for i in image_idxs_local]
 
     # Run the vision model on the local pixel_values_local
@@ -795,65 +850,14 @@ def run_dp_sharded_mrope_vision_model(
                 dtype=input_dtype,
             )
 
-    # Single-image fast path. Bit-identical to the all-gather below, which for
-    # one image just pads the owner's rows and slices them back out.
-    if len(grid_thw_list) == 1:
-        owner_local = next(
-            rank for rank, count in enumerate(gpu_sample_counts) if count
-        )
-        n_tok = output_tokens_per_image[0]
-        if tp_rank_local == owner_local:
-            out_embeddings = image_embeds_local.contiguous()
-        else:
-            out_embeddings = torch.empty(
-                (n_tok, *image_embeds_local.shape[1:]),
-                dtype=input_dtype,
-                device=input_device,
-            )
-        get_parallel().attn_tp_group.broadcast(out_embeddings, src=owner_local)
-        return out_embeddings
-
-    # The TP all-gather needs a common first dimension. Allocate that final
-    # shape directly instead of materializing a padding fragment and catting it.
-    image_embeds_local_padded = _pad_mrope_vision_embeddings_for_tp_gather(
-        image_embeds_local, max_len_per_rank
+    return gather_dp_encoder_embeddings(
+        image_embeds_local,
+        output_lengths=output_tokens_per_image,
+        item_order=image_to_tp_rank,
+        rank_item_counts=gpu_sample_counts,
+        dtype=input_dtype,
+        device=input_device,
     )
-
-    # Do all_gather to collect embeddings from all ranks
-    gathered_embeds = get_parallel().attn_tp_group.all_gather(
-        image_embeds_local_padded, dim=0
-    )
-
-    # Remove padding and reconstruct per-rank embeddings
-    rank_embeddings = list[torch.Tensor]()
-    for rank in range(tp_size):
-        start_idx = rank * max_len_per_rank
-        end_idx = start_idx + grouped_output_lengths[rank]
-        rank_embeddings.append(gathered_embeds[start_idx:end_idx])
-
-    # Reconstruct embeddings in the original order
-    original_order_embeddings = [None] * len(grid_thw_list)
-    current_idx = 0
-    for rank in range(tp_size):
-        count = gpu_sample_counts[rank]
-        if count > 0:
-            # Get images assigned to this rank in shuffled order
-            # GPU_0 = image_idxs_local  [0]
-            # GPU_1 = image_idxs_local  [2, 1, 3]
-            rank_images = image_to_tp_rank[current_idx : current_idx + count]
-
-            rank_embed = rank_embeddings[rank]
-            # Split rank embeddings back to individual images
-            embed_start = 0
-            for img_idx in rank_images:
-                img_patches = output_tokens_per_image[img_idx]
-                original_order_embeddings[img_idx] = rank_embed[
-                    embed_start : embed_start + img_patches
-                ]
-                embed_start += img_patches
-            current_idx += count
-    out_embeddings = torch.cat(original_order_embeddings, dim=0)
-    return out_embeddings
 
 
 def run_dp_sharded_vision_model_on_items(
