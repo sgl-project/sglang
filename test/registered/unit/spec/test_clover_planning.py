@@ -330,10 +330,12 @@ def make_backend(device="cpu", block_size=4):
         ),
     )
     triton = LinearAttnKernelBackend.TRITON
+    spec_cfg = SimpleNamespace(
+        speculative_eagle_topk=1, speculative_num_draft_tokens=block_size
+    )
     with (
-        patch.object(
-            hybrid, "get_spec", return_value=SimpleNamespace(speculative_eagle_topk=1)
-        ),
+        patch.object(hybrid, "get_spec", return_value=spec_cfg),
+        patch.object(gdn, "get_spec", return_value=spec_cfg),
         patch.object(
             hybrid,
             "get_memory",

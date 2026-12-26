@@ -40,6 +40,7 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
+import math
 
 import torch
 import triton
@@ -48,6 +49,7 @@ import triton.language as tl
 from sglang.kernels.numerics import mul_rn_f32
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.device import is_sm100_supported
 
 _IS_GFX95 = is_gfx95_supported()
 
@@ -55,6 +57,7 @@ _IS_GFX95 = is_gfx95_supported()
 # The bit-identical tiled compact commit, for the shapes it supports.
 _TILED_COMMIT_BV = 32
 _TILED_COMMIT_HEADS_PER_PROGRAM = 4
+_ACTIVE_ROW_COMMIT_HEADS_PER_PROGRAM = 24
 _TILED_COMMIT_STAGES = 2
 _TILED_COMMIT_WARPS = 1
 # Checked and timed with this ring only; the single-warp program spills larger rings.
@@ -64,6 +67,32 @@ _TILED_COMMIT_RING = 16
 # built with the track snapshot is heavier, so with track rows the bound is lower.
 _TILED_COMMIT_MIN_PROGRAMS_PER_SM = 16
 _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK = 4
+
+
+def is_measured_gdn_layout(*, H: int, HV: int, K: int, V: int) -> bool:
+    # The per-rank GDN layout the SM100/SM103 verify fast paths were measured on:
+    # Qwen4-35B-A3B at TP1 (H=16, HV=32, K=V=128). Other layouts keep the stock paths.
+    return is_sm100_supported() and (H, HV, K, V) == (16, 32, 128, 128)
+
+
+def _use_active_row_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K) -> bool:
+    return (
+        is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
+        # Bitwise-checked against the stock commit with a bf16 state.
+        and checkpoint_state.dtype == torch.bfloat16
+        and d_cache.dtype == torch.bfloat16
+        and k_cache.dtype == d_cache.dtype
+        and d_cache.shape[-2] == _TILED_COMMIT_RING
+        # The stock no-track fold is an FMA only through Triton's FP fusion.
+        and triton.knobs.language.default_fp_fusion
+        and not triton.knobs.language.force_disable_fp_fusion
+        # Active-row kernel tiling.
+        and K >= 16
+        and K == triton.next_power_of_2(K)
+        and V % _TILED_COMMIT_BV == 0
+        and HV % H == 0
+        and HV % 4 == 0
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -943,6 +972,59 @@ def _compact_commit_tile(
     tl.store(dst, combined.to(dst.dtype.element_ty), mask=mask_v[:, None])
 
 
+@triton.jit(
+    do_not_specialize=[
+        "ssm_state_indices",
+        "replay_indices",
+        "is_flush_flags",
+        "mamba_track_indices",
+        "mamba_steps_to_track",
+        "n_rows",
+    ]
+)
+def _gdn_replayssm_commit_rows_kernel(
+    ssm_state_indices,
+    replay_indices,
+    is_flush_flags,
+    mamba_track_indices,
+    mamba_steps_to_track,
+    fold_rows,
+    n_rows,
+    stride_indices: tl.constexpr,
+    stride_replay_indices: tl.constexpr,
+    stride_track: tl.constexpr,
+    stride_steps: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    HAS_TRACK: tl.constexpr,
+    STRIDE_FL: tl.constexpr = 1,
+):
+    """fold_rows = [count, the request rows the tiled commit folds or tracks...]."""
+    offs = tl.arange(0, BLOCK)
+    row_mask = offs < n_rows
+    state_idx = tl.load(
+        ssm_state_indices + offs * stride_indices, mask=row_mask, other=NULL_BLOCK_ID
+    ).to(tl.int64)
+    valid = row_mask & (state_idx > NULL_BLOCK_ID)
+    replay_idx = tl.load(
+        replay_indices + offs * stride_replay_indices, mask=valid, other=0
+    ).to(tl.int64)
+    flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL, mask=valid, other=0)
+    active = valid & (flush != 0)
+    if HAS_TRACK:
+        track_idx = tl.load(
+            mamba_track_indices + offs * stride_track, mask=valid, other=NULL_BLOCK_ID
+        ).to(tl.int64)
+        track_step = tl.load(
+            mamba_steps_to_track + offs * stride_steps, mask=valid, other=-1
+        ).to(tl.int32)
+        active = active | (valid & (track_idx > NULL_BLOCK_ID) & (track_step >= 0))
+    flag = active.to(tl.int32)
+    slot = tl.cumsum(flag, axis=0) - flag
+    tl.store(fold_rows + 1 + slot, offs, mask=active)
+    tl.store(fold_rows, tl.sum(flag, axis=0))
+
+
 @triton.jit
 def gdn_replayssm_compact_commit_tiled_kernel(
     h0,
@@ -991,11 +1073,16 @@ def gdn_replayssm_compact_commit_tiled_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    fold_rows=None,
 ):
     """Bit-identical ``gdn_replayssm_compact_commit_kernel``: one program per (V tile,
     request, layer x HEADS_PER_PROGRAM heads), reading only the active ring prefix."""
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
+    if fold_rows is not None:
+        if i_n >= tl.load(fold_rows):
+            return
+        i_n = tl.load(fold_rows + 1 + i_n)
     i_g = tl.program_id(2)
     i_layer = (i_g // (HV // HEADS_PER_PROGRAM)).to(tl.int64)
     hv0 = (i_g % (HV // HEADS_PER_PROGRAM)) * HEADS_PER_PROGRAM
@@ -1693,8 +1780,12 @@ def commit_gdn_replayssm_circular(
     k_residual_buf = k_residual_cache if has_residual else k_cache
     BV = min(triton.next_power_of_2(V), 64)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
-    # The tiled commit takes the shapes it supports, given enough programs per SM.
-    tiled = _use_tiled_commit(
+    active_rows = _use_active_row_commit(
+        checkpoint_state, d_cache, k_cache, H, HV, V, K
+    )
+    # The active-row commit always tiles; otherwise the tiled commit takes the shapes
+    # it supports, given enough programs per SM.
+    tiled = active_rows or _use_tiled_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
     )
     if has_track:
@@ -1708,14 +1799,37 @@ def commit_gdn_replayssm_circular(
         stride_track = 0
         stride_steps = 0
     if tiled:
+        heads = _TILED_COMMIT_HEADS_PER_PROGRAM
+        fold_rows = None
+        if active_rows:
+            fold_rows = torch.empty(B + 1, dtype=torch.int32, device=d_cache.device)
+            _gdn_replayssm_commit_rows_kernel[(1,)](
+                state_batch_indices,
+                replay_indices,
+                is_flush,
+                track_indices,
+                track_steps,
+                fold_rows,
+                B,
+                stride_indices=state_batch_indices.stride(0),
+                stride_replay_indices=replay_indices.stride(0),
+                stride_track=stride_track,
+                stride_steps=stride_steps,
+                BLOCK=triton.next_power_of_2(max(1, B)),
+                NULL_BLOCK_ID=null_block_id,
+                HAS_TRACK=has_track,
+                STRIDE_FL=is_flush.stride(0),
+            )
+            heads = math.gcd(HV, _ACTIVE_ROW_COMMIT_HEADS_PER_PROGRAM)
         grid = (
             V // _TILED_COMMIT_BV,
             B,
-            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
+            HV * num_layers // heads,
         )
         kernel = gdn_replayssm_compact_commit_tiled_kernel
         extra = dict(
-            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
+            HEADS_PER_PROGRAM=heads,
+            fold_rows=fold_rows,
             NUM_STAGES=_TILED_COMMIT_STAGES,
         )
     else:
@@ -1850,6 +1964,13 @@ def commit_gdn_replayssm_after_verify(
         mamba_steps_to_track=mamba_steps_to_track,
         null_block_id=null_block_id,
     )
+    # Wide scatter programs: measured on the layout with a bf16 SSM state.
+    # temporal: [..., HV, V, K]; replayssm_k: [..., H, ring, K].
+    HV, V, K = spec_state.temporal.shape[-3:]
+    wide_blocks = (
+        is_measured_gdn_layout(H=spec_state.replayssm_k.shape[-3], HV=HV, K=K, V=V)
+        and spec_state.temporal.dtype == torch.bfloat16
+    )
     # Roll back the active conv state and snapshot its interval-crossing window.
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
@@ -1861,6 +1982,7 @@ def commit_gdn_replayssm_after_verify(
             last_correct_step_indices,
             src_indices_raw,
             raw_indices=conv_raw_indices,
+            wide_blocks=wide_blocks,
         )
         if mamba_track_indices is not None:
             fused_conv_window_scatter_with_mask(
@@ -1870,6 +1992,7 @@ def commit_gdn_replayssm_after_verify(
                 mamba_steps_to_track,
                 src_indices_raw,
                 raw_indices=conv_raw_indices,
+                wide_blocks=wide_blocks,
             )
 
 

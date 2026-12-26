@@ -3,10 +3,11 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.kernels.ops.mamba import qwen4_short_conv
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -246,6 +247,88 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                     untouched = [1, 2, 3, 5] if pp_spec else [3, 4, 5, 6]
                     self.assertTrue(scratch[untouched].eq(-99).all())
                     torch.testing.assert_close(case.ngram.context, before)
+
+
+class TestQwen4OnePassVerifyConvGate(CustomTestCase):
+    def test_only_the_measured_tp1_shape_takes_the_one_pass_conv(self):
+        def uses(on_sm100=True, channels=8192, tp_size=1):
+            with (
+                patch.object(qwen4_exp, "is_sm100_supported", lambda: on_sm100),
+                patch.object(
+                    qwen4_exp, "get_parallel", lambda: SimpleNamespace(tp_size=tp_size)
+                ),
+            ):
+                return qwen4_exp._uses_one_pass_verify_conv(
+                    channels=channels, kernel=4, dilation=3
+                )
+
+        self.assertTrue(uses())
+        for name, kwargs in (
+            ("not SM100", dict(on_sm100=False)),
+            ("other channels", dict(channels=4096)),
+            ("TP2", dict(tp_size=2)),
+        ):
+            with self.subTest(name):
+                self.assertFalse(uses(**kwargs))
+
+    def test_verify_conv_tracks_adaptive_width(self):
+        """A layer initialized for one-pass conv must fall back on wider verify batches."""
+        channels = 2
+        router = SimpleNamespace(
+            read=lambda *_: SimpleNamespace(view=MagicMock(), view_layer_id=0)
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            hidden_size=channels,
+            hc_count=1,
+            _prefetch_state=None,
+            _verify_conv_one_pass=True,
+            ple_embedding=Mock(
+                side_effect=lambda batch, _: torch.ones(batch.tokens_per_seq, channels),
+                enable_ple_fusion=True,
+            ),
+            key_proj=lambda x: (x, None),
+            value_proj=lambda x: (x, None),
+            norm_key=None,
+            norm_query=None,
+            norm_conv=None,
+            _apply_ple_norm=lambda _, x: x,
+            conv1d=SimpleNamespace(weight=None),
+            short_conv_dilation=3,
+        )
+        for width, expected in ((4, True), (8, False)):
+            batch = SimpleNamespace(
+                mode=ForwardMode.TARGET_VERIFY,
+                tokens_per_seq=width,
+                processed_tokens=width,
+                physical_tokens=width,
+                state_indices=None,
+                valid_tokens=None,
+                intermediate_state_indices=None,
+                use_decode_fast_path=False,
+            )
+            with (
+                self.subTest(width=width),
+                patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=False),
+                patch.object(qwen4_exp, "_get_ple_forward_mode"),
+                patch.object(
+                    qwen4_exp,
+                    "get_token_to_kv_pool",
+                    return_value=SimpleNamespace(layer_router=router),
+                ),
+                patch.object(
+                    qwen4_short_conv, "can_fuse_qwen4_verify_conv", return_value=True
+                ),
+                patch.object(
+                    qwen4_short_conv,
+                    "fused_qwen4_verify_conv",
+                    side_effect=lambda x, *_, **__: x,
+                ) as conv,
+            ):
+                qwen4_exp.Qwen4ExpPLELayer.forward(
+                    layer, torch.ones(width, channels), None, batch
+                )
+                self.assertIs(conv.call_args.kwargs["one_pass"], expected)
 
 
 if __name__ == "__main__":

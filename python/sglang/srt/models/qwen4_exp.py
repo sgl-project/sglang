@@ -138,6 +138,7 @@ from sglang.srt.utils import (
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import is_sm100_supported
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -654,6 +655,19 @@ def _use_qwen4_varlen_prefill(
 
 def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
+
+
+# The one-pass verify conv is measured with this many draft tokens per request.
+_ONE_PASS_VERIFY_CONV_NUM_DRAFT_TOKENS = 4
+
+
+def _uses_one_pass_verify_conv(*, channels: int, kernel: int, dilation: int) -> bool:
+    # Measured on SM100/SM103 for Qwen4-35B-A3B at TP1.
+    return (
+        is_sm100_supported()
+        and (channels, kernel, dilation) == (8192, 4, 3)
+        and get_parallel().tp_size == 1
+    )
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -1276,6 +1290,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
 
 class Qwen4ExpPLELayer(nn.Module):
+    _verify_conv_one_pass: bool = False
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
@@ -1303,6 +1319,11 @@ class Qwen4ExpPLELayer(nn.Module):
             self.conv_kernel_size - 1
         ) * self.short_conv_dilation
         self.conv_channels = self.hc_hidden_size
+        self._verify_conv_one_pass = _uses_one_pass_verify_conv(
+            channels=self.conv_channels,
+            kernel=self.conv_kernel_size,
+            dilation=self.short_conv_dilation,
+        )
         self.key_proj = ReplicatedLinear(
             self.ple_embed_dim,
             self.conv_channels,
@@ -1723,6 +1744,9 @@ class Qwen4ExpPLELayer(nn.Module):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
+                    # An adaptive worker can switch widths between batches.
+                    one_pass=self._verify_conv_one_pass
+                    and batch.tokens_per_seq == _ONE_PASS_VERIFY_CONV_NUM_DRAFT_TOKENS,
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

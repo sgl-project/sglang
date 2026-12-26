@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
@@ -140,6 +141,7 @@ from sglang.srt.utils.device import (
     is_musa,
     is_npu,
     is_pin_memory_available,
+    is_sm100_supported,
     is_xpu,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -182,6 +184,47 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+# BF16 draft logits are measured with this many draft tokens per request.
+_BF16_LOGITS_NUM_DRAFT_TOKENS = 4
+
+
+def resolve_bf16_draft_logits_processor(
+    model: torch.nn.Module,
+    *,
+    hidden_size: int,
+    vocab_size: int,
+    tp_size: int,
+) -> Optional[LogitsProcessor]:
+    """The draft's logits processor that keeps greedy top-1 logits in BF16; None keeps
+    the float32 logits path."""
+    # Measured on SM100/SM103 for the Qwen4-35B-A3B MTP draft at TP1.
+    if not (
+        is_sm100_supported() and (hidden_size, vocab_size, tp_size) == (2048, 248320, 1)
+    ):
+        return None
+    # A top-level submodule, or a wrapper's property forwarding its language model's.
+    # A standalone Gemma 3 draft has neither and keeps the float32 path.
+    processor = dict(model.named_children()).get("logits_processor")
+    if processor is None and any(
+        isinstance(vars(cls).get("logits_processor"), property)
+        for cls in type(model).__mro__
+    ):
+        processor = model.logits_processor
+    return processor if isinstance(processor, LogitsProcessor) else None
+
+
+_NO_BF16_LOGITS = contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def _keep_decode_logits_dtype(processor: LogitsProcessor):
+    processor.keep_decode_logits_dtype = True
+    try:
+        yield
+    finally:
+        processor.keep_decode_logits_dtype = False
+
+
 def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     """The largest prefill batch this runner captured a graph for; 0 for an eager
     runner, which captures none."""
@@ -199,6 +242,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    _bf16_draft_logits_processor: Optional[LogitsProcessor] = None
 
     def __init__(
         self,
@@ -257,6 +301,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
+        self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
+            self.draft_runner.model,
+            hidden_size=self.draft_runner.model_config.hidden_size,
+            vocab_size=self.draft_runner.model_config.vocab_size,
+            tp_size=get_parallel().tp_size,
+        )
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
@@ -989,10 +1039,28 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Forward multiple steps
         scores = None
-        with IndexTopKShareState.mtp_iteration(
-            forward_batch,
-            enabled=self.index_share_for_mtp_iteration,
-            keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
+        # An adaptive worker can switch its width between batches.
+        draft_logits_processor = (
+            self._bf16_draft_logits_processor
+            if draft_tokens_topk1 is not None and fold is None
+            else None
+        )
+        use_bf16_logits = (
+            draft_logits_processor is not None
+            and self.speculative_num_draft_tokens == _BF16_LOGITS_NUM_DRAFT_TOKENS
+        )
+        bf16_logits_ctx = (
+            _keep_decode_logits_dtype(draft_logits_processor)
+            if use_bf16_logits
+            else _NO_BF16_LOGITS
+        )
+        with (
+            bf16_logits_ctx,
+            IndexTopKShareState.mtp_iteration(
+                forward_batch,
+                enabled=self.index_share_for_mtp_iteration,
+                keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
+            ),
         ):
             for i in range(self.speculative_num_steps):
                 if draft_tokens_topk1 is not None:

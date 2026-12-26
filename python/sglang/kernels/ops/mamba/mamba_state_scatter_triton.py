@@ -529,6 +529,8 @@ def fused_conv_window_scatter_with_mask(
     step_indices_raw: torch.Tensor,  # [total_requests], entry >= 0 means valid
     src_indices_raw: torch.Tensor | None = None,  # [total_requests]
     raw_indices: bool = False,
+    *,
+    wide_blocks: bool = False,
 ):
     """Conv-window variant of :func:`fused_mamba_state_scatter_with_mask`.
 
@@ -600,7 +602,7 @@ def fused_conv_window_scatter_with_mask(
         step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
         src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
-    BLOCK_SIZE = 1024
+    BLOCK_SIZE, num_warps = (8192, 8) if wide_blocks else (1024, 4)
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
 
     _fused_conv_window_scatter_with_mask_kernel[grid](
@@ -623,6 +625,7 @@ def fused_conv_window_scatter_with_mask(
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
         SRC_IS_ROW=src_is_row,
+        num_warps=num_warps,
     )
 
 

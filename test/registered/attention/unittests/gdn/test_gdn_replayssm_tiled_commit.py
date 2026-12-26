@@ -9,7 +9,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = [
     pytest.mark.gpu,
@@ -181,6 +181,32 @@ def test_fp32_state_takes_the_stock_commit(seed, track):
     assert torch.equal(served.view(torch.int32), stock.view(torch.int32))
     for name in stock_cur:
         assert torch.equal(served_cur[name], stock_cur[name]), name
+
+
+@pytest.mark.parametrize("track", [True, False])
+@pytest.mark.parametrize("rows_kind", ["fold", "mixed"])
+def test_active_row_commit_equals_stock(track, rows_kind):
+    """The active-row commit on the Qwen4-35B-A3B TP1 layout (H=16, HV=32)."""
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
+
+    H, HV = 16, 32
+    state, caches, rows, cursors = _case(
+        0, residual=True, track=track, heads=(H, HV), rows_kind=rows_kind
+    )
+    if track:
+        rows["mamba_track_indices"][0] = -1  # row 0 folds without a track snapshot
+    with (
+        mock.patch.object(gdn, "is_sm100_supported", return_value=False),
+        mock.patch.object(gdn, "_use_tiled_commit", return_value=False),
+    ):
+        stock, stock_cur = _commit(gdn, state, caches, rows, cursors)
+    assert gdn._use_active_row_commit(
+        state, caches["d_cache"], caches["k_cache"], H, HV, D, D
+    )
+    active, active_cur = _commit(gdn, state, caches, rows, cursors)
+    assert torch.equal(active.view(torch.int16), stock.view(torch.int16))
+    for name in stock_cur:
+        assert torch.equal(active_cur[name], stock_cur[name]), name
 
 
 if __name__ == "__main__":
