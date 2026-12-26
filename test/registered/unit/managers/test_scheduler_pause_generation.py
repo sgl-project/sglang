@@ -223,7 +223,13 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         requeue_log: List[dict] = []
 
         def record(req, is_retracted=False):
-            requeue_log.append({"req": req, "is_retracted": req.is_retracted})
+            requeue_log.append(
+                {
+                    "req": req,
+                    "is_retracted": req.is_retracted,
+                    "is_retracted_arg": is_retracted,
+                }
+            )
             move([req], scheduler.waiting_queue)
 
         scheduler._add_request_to_queue = MagicMock(side_effect=record)
@@ -400,9 +406,67 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
 
         self.assertEqual([entry["req"] for entry in requeue_log], [run_req])
+        self.assertTrue(all(entry["is_retracted_arg"] for entry in requeue_log))
         self.assertEqual(run_req.retraction_count, 1)
         self.assertEqual(last_req.retraction_count, 0)
         self.assertFalse(last_req.is_retracted)
+
+    def test_retract_requeue_resets_prefetch_state_and_notifies_uocr(self):
+        """pause_generation(mode="retract") must pass is_retracted=True when
+        re-queuing so HiCache storage-prefetch state resets before _prefetch_kvcache
+        and uocr_runtime.enqueue receives is_retracted=True."""
+        scheduler = self._new_scheduler()
+        scheduler._flush_linker_ingress_batch = MagicMock()
+        scheduler._uses_pp_linker_boundary = MagicMock(return_value=False)
+        scheduler._set_or_validate_priority = MagicMock(return_value=True)
+        scheduler._abort_on_queued_limit = MagicMock(return_value=False)
+        scheduler.processed_tokens_counter = 0
+
+        observed_before_prefetch = {}
+
+        def spy_prefetch(req):
+            observed_before_prefetch["retry_attempts"] = (
+                req.storage_prefetch_retry_attempts
+            )
+            observed_before_prefetch["last_match_len"] = (
+                req.storage_prefetch_last_match_len
+            )
+            observed_before_prefetch["staged_plan"] = req.staged_prefetch_plan
+
+        scheduler._prefetch_kvcache = MagicMock(side_effect=spy_prefetch)
+
+        uocr_runtime = MagicMock()
+
+        def uocr_enqueue(waiting_queue, req, *, is_retracted):
+            move([req], waiting_queue)
+            return True
+
+        uocr_runtime.enqueue.side_effect = uocr_enqueue
+        scheduler.uocr_runtime = uocr_runtime
+
+        run_req = self._make_req("run")
+        run_req.storage_prefetch_retry_attempts = 3
+        run_req.storage_prefetch_last_match_len = 128
+        run_req.staged_prefetch_plan = object()
+        scheduler.running_batch = self._make_batch(
+            scheduler, reqs=[run_req], with_tensors=True
+        )
+        move([run_req], scheduler.running_reqs)
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertEqual(
+            observed_before_prefetch,
+            {
+                "retry_attempts": 0,
+                "last_match_len": None,
+                "staged_plan": None,
+            },
+        )
+        uocr_runtime.enqueue.assert_called_once_with(
+            scheduler.waiting_queue, run_req, is_retracted=True
+        )
+        self.assertEqual(list(scheduler.waiting_queue), [run_req])
 
     def test_retract_disagg_prefill_keeps_live_chunked_req(self):
         """disagg-PREFILL retract must leave a live mid-chunk chunked_req untouched."""
