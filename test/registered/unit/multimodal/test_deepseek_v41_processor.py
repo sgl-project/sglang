@@ -75,6 +75,25 @@ class TestDeepseekV41ImageResize(CustomTestCase):
         vision_max_wh_ratio=None,
     )
 
+    def test_hwc_pixels_match_legacy_chw_patches(self):
+        for mode, size in (("RGB", (640, 320)), ("RGBA", (300, 401)), ("L", (3, 3))):
+            with self.subTest(mode=mode, size=size):
+                w, h = size
+                raw = torch.arange(w * h * 3, dtype=torch.uint8).view(h, w, 3)
+                image = Image.fromarray(raw.numpy()).convert(mode)
+                pixels, plan, _, _ = prepare_image_gpu(image, self.config)
+                self.assertEqual(pixels.shape, (h, w, 3))
+                self.assertTrue(pixels.is_contiguous())
+                legacy = dict(plan)
+                self.assertTrue(legacy.pop("hwc"))
+                chw = pixels.permute(2, 0, 1).contiguous()
+                torch.testing.assert_close(
+                    materialize_image_gpu(pixels, plan),
+                    materialize_image_gpu(chw, legacy),
+                    rtol=0,
+                    atol=0,
+                )
+
     def test_narrow_image_retains_one_pixel_of_content(self):
         for size in ((1, 50_000), (100_000, 1)):
             with self.subTest(size=size):
