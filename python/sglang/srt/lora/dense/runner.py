@@ -20,6 +20,10 @@ from sglang.kernels.ops.lora.common.lora_b import (
 )
 from sglang.kernels.ops.lora.common.route_view import RouteView, RouteViewKind
 from sglang.kernels.ops.lora.common.routing import build_route
+from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
+    is_batch_invariant_mode_enabled,
+)
+from sglang.srt.environ import envs
 from sglang.srt.lora.dense.plan import (
     AFamily,
     BFamily,
@@ -390,6 +394,56 @@ class DenseLoraRunner:
                 )
         return out
 
+    def _single_adapter_dense_spec(
+        self,
+        x: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        offsets: tuple[int, ...],
+        stack: int,
+        plan: DensePlan,
+        lora_ranks: torch.Tensor | None,
+        scalings: torch.Tensor | None,
+        bridge_slices: int,
+        a_windowed: bool,
+        a_fn: Callable[[], torch.Tensor] | None,
+        delta_dtype: torch.dtype | None,
+    ) -> tuple[int, int, float] | None:
+        single = self._single_adapter
+        if (
+            single is None
+            or plan.overlap is Overlap.AB_DELTA
+            or envs.SGLANG_LORA_DENSE_CONFIG_DIR.get()
+            or torch.are_deterministic_algorithms_enabled()
+            or is_batch_invariant_mode_enabled()
+            or not x.is_cuda
+            or x.dim() != 2
+            or x.shape[0] <= 0
+            or a_fn is not None
+            or a_windowed
+            or bridge_slices != 0
+            or lora_ranks is not None
+            or scalings is not None
+            or delta_dtype is not None
+            or stack != 1
+            or len(offsets) != 2
+            or offsets[0] != 0
+            or not (x.dtype == a.dtype == b.dtype)
+        ):
+            return None
+        slot, rank, _ = single
+        if (
+            0 <= slot < a.shape[0]
+            and slot < b.shape[0]
+            and rank > 0
+            and a.shape[1] >= rank
+            and b.shape[2] >= rank
+            and b.shape[1] >= offsets[1]
+        ):
+            return single
+        return None
+
     def apply(
         self,
         x: torch.Tensor,
@@ -418,60 +472,6 @@ class DenseLoraRunner:
         self.set_num_tokens(x.shape[0])
         stack = len(offsets) - 1 if a_blocks is None else a_blocks
 
-        single = self._single_adapter
-        if (
-            single is not None
-            and x.is_cuda
-            and x.dim() == 2
-            and x.shape[0] > 0
-            and a_fn is None
-            and not a_windowed
-            and bridge_slices == 0
-            and lora_ranks is None
-            and scalings is None
-            and delta_dtype is None
-            and stack == 1
-            and len(offsets) == 2
-            and offsets[0] == 0
-            and x.dtype == a.dtype == b.dtype
-        ):
-            slot, rank, scaling = single
-            if (
-                0 <= slot < a.shape[0]
-                and slot < b.shape[0]
-                and rank > 0
-                and a.shape[1] >= rank
-                and b.shape[2] >= rank
-                and b.shape[1] >= offsets[1]
-            ):
-                base = base_fn()
-                if (
-                    base.dim() == 2
-                    and base.shape[0] == x.shape[0]
-                    and base.shape[1] >= offsets[1]
-                    and base.dtype == x.dtype
-                ):
-                    # Uniform eager batch: dense cuBLAS GEMMs skip routing & grouped indirection.
-                    bridge_tensor = torch.mm(x, a[slot, :rank].t())
-                    base[:, : offsets[1]].addmm_(
-                        bridge_tensor,
-                        b[slot, : offsets[1], :rank].t(),
-                        beta=1.0,
-                        alpha=scaling,
-                    )
-                    return all_reduce(base) if all_reduce is not None else base
-                bridge = self.run_a(
-                    x,
-                    a,
-                    stack=stack,
-                    plan=plan,
-                    windowed=a_windowed,
-                )
-                self.run_b(
-                    bridge, b, base, offsets=offsets, plan=plan, add_inplace=True
-                )
-                return all_reduce(base) if all_reduce is not None else base
-
         def run_a(consumer=None) -> Bridge:
             if a_fn is not None:
                 return Bridge(a_fn())  # the embedding shrink: one plain bridge
@@ -497,6 +497,41 @@ class DenseLoraRunner:
                 scalings=scalings,
                 bridge_slices=bridge_slices,
             )
+
+        single = self._single_adapter_dense_spec(
+            x,
+            a,
+            b,
+            offsets=offsets,
+            stack=stack,
+            plan=plan,
+            lora_ranks=lora_ranks,
+            scalings=scalings,
+            bridge_slices=bridge_slices,
+            a_windowed=a_windowed,
+            a_fn=a_fn,
+            delta_dtype=delta_dtype,
+        )
+        if single is not None:
+            slot, rank, scaling = single
+            base = base_fn()
+            if (
+                base.dim() == 2
+                and base.shape[0] == x.shape[0]
+                and base.shape[1] >= offsets[1]
+                and base.dtype == x.dtype
+            ):
+                # Uniform eager batch: dense cuBLAS GEMMs skip routing & grouped indirection.
+                bridge_tensor = torch.mm(x, a[slot, :rank].t())
+                base[:, : offsets[1]].addmm_(
+                    bridge_tensor,
+                    b[slot, : offsets[1], :rank].t(),
+                    beta=1.0,
+                    alpha=scaling,
+                )
+                return all_reduce(base) if all_reduce is not None else base
+            run_b(run_a(), base, True)
+            return all_reduce(base) if all_reduce is not None else base
 
         if plan.overlap is Overlap.AB_DELTA:
             # The delta covers the output columns the LoRA slices reach.
