@@ -1641,6 +1641,9 @@ class DeepseekSparseAttnBackend(
             # PAGED output is already physical; unfused/PD seeds stay request-local.
             return topk_indices
 
+        if topk_indices.numel() == 0:
+            return topk_indices
+
         # Prefill addresses concatenated logical KV, but fused draft decode
         # consumes allocator-local physical slots. Leave prefill's input intact.
         metadata = self.forward_metadata
@@ -1648,13 +1651,18 @@ class DeepseekSparseAttnBackend(
         if page_table is None:
             # Without a cached prefix attention does not need a flattened table.
             # Build it in the producer indexer's request order for seed export.
-            page_table = torch.cat(
-                [
-                    metadata.page_table_1[i, :length]
-                    for i, length in enumerate(metadata.indexer_seq_lens_cpu.tolist())
-                ]
-            )
+            slices = [
+                metadata.page_table_1[i, :length]
+                for i, length in enumerate(metadata.indexer_seq_lens_cpu.tolist())
+            ]
+            page_table = torch.cat(slices) if slices else topk_indices.new_empty(0)
         padding = topk_indices == -1
+        if page_table.numel() == 0:
+            if not bool(padding.all()):
+                raise IndexError(
+                    "RAGGED top-k index out of bounds for empty page table"
+                )
+            return topk_indices.clone()
         # index_select rejects invalid indices. Replace only the padding sentinel
         # for the gather, then restore it; never clamp a bad positive index.
         physical_indices = page_table.index_select(
