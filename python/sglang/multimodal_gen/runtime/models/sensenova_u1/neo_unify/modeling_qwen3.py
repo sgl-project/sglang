@@ -24,7 +24,13 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    fused_neo_unify_split3_rope,
+    tensors_equal,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.layernorm import RMSNorm
 
 from .generation_graph import (
@@ -300,6 +306,9 @@ def _flash_or_sdpa(
     )
 
 
+logger = init_logger(__name__)
+
+
 def position_ids_from_indexes(indexes: torch.Tensor, coordinate: int) -> torch.Tensor:
     """Return one coordinate as ``[batch, sequence]`` position IDs."""
     if indexes.ndim == 2:
@@ -507,6 +516,36 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     q_embed = (q * cos) + (rotate_half(q) * sin)
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+_NEO_UNIFY_SPLIT3_ROPE = BitExactFusionGate(
+    "SenseNova-U1 split-3 RoPE", per_signature=True
+)
+
+
+def _split3_rope_eligible(
+    t: torch.Tensor,
+    hw: torch.Tensor,
+    cos_t: torch.Tensor,
+    cos_h: torch.Tensor,
+) -> bool:
+    """Guards for the fused t/h/w split RoPE (head_dim 128 generation path)."""
+    return (
+        t.is_cuda
+        and t.dtype is torch.bfloat16
+        and t.ndim == 4
+        and t.shape[-1] == 64
+        and t.is_contiguous()
+        and hw.shape == t.shape
+        and hw.is_contiguous()
+        and cos_t.is_contiguous()
+        and cos_h.is_contiguous()
+        and cos_t.dtype is torch.bfloat16
+        and cos_h.dtype is torch.bfloat16
+        and cos_t.shape == (t.shape[0], t.shape[1], 64)
+        and cos_h.shape == (t.shape[0], t.shape[1], 32)
+        and t.shape[0] * t.shape[1] * t.shape[2] * 128 < 2**31
+    )
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -945,19 +984,15 @@ class Qwen3Attention(nn.Module):
             self.q_proj_mot_gen, hidden_states, paired_cfg
         ).view(hidden_shape)
         query_states_t, query_states_hw = query_states.chunk(2, dim=-1)
-        query_states_t = self.q_norm_mot_gen(query_states_t).transpose(
-            1, 2
-        )  # [B,H,S,D/2]
-        query_states_hw = self.q_norm_hw_mot_gen(query_states_hw).transpose(1, 2)
-        query_states_h, query_states_w = query_states_hw.chunk(2, dim=-1)
+        query_states_t = self.q_norm_mot_gen(query_states_t)
+        query_states_hw = self.q_norm_hw_mot_gen(query_states_hw)
 
         key_states = _generation_projection(
             self.k_proj_mot_gen, hidden_states, paired_cfg
         ).view(hidden_shape)
         key_states_t, key_states_hw = key_states.chunk(2, dim=-1)
-        key_states_t = self.k_norm_mot_gen(key_states_t).transpose(1, 2)  # [B,H,S,D/2]
-        key_states_hw = self.k_norm_hw_mot_gen(key_states_hw).transpose(1, 2)
-        key_states_h, key_states_w = key_states_hw.chunk(2, dim=-1)
+        key_states_t = self.k_norm_mot_gen(key_states_t)
+        key_states_hw = self.k_norm_hw_mot_gen(key_states_hw)
 
         value_states = (
             _generation_projection(self.v_proj_mot_gen, hidden_states, paired_cfg)
@@ -969,30 +1004,73 @@ class Qwen3Attention(nn.Module):
         cos_t, sin_t = self.rotary_emb(
             hidden_states, position_ids_from_indexes(indexes, 0)
         )
-        query_states_t, key_states_t = apply_rotary_pos_emb(
-            query_states_t, key_states_t, cos_t, sin_t
-        )
-
         cos_h, sin_h = self.rotary_emb_hw(
             hidden_states, position_ids_from_indexes(indexes, 1)
         )
-        query_states_h, key_states_h = apply_rotary_pos_emb(
-            query_states_h, key_states_h, cos_h, sin_h
-        )
-
         cos_w, sin_w = self.rotary_emb_hw(
             hidden_states, position_ids_from_indexes(indexes, 2)
         )
-        query_states_w, key_states_w = apply_rotary_pos_emb(
-            query_states_w, key_states_w, cos_w, sin_w
-        )
 
-        # concat along head_dim
-        # query/key current layout: [B, H, S, D]
-        query_states = torch.cat(
-            [query_states_t, query_states_h, query_states_w], dim=-1
-        )
-        key_states = torch.cat([key_states_t, key_states_h, key_states_w], dim=-1)
+        def _eager_split3_rope():
+            qt = query_states_t.transpose(1, 2)  # [B, H, S, D/2]
+            qhw = query_states_hw.transpose(1, 2)
+            qh, qw = qhw.chunk(2, dim=-1)
+            kt = key_states_t.transpose(1, 2)  # [B, H, S, D/2]
+            khw = key_states_hw.transpose(1, 2)
+            kh, kw = khw.chunk(2, dim=-1)
+            qt, kt = apply_rotary_pos_emb(qt, kt, cos_t, sin_t)
+            qh, kh = apply_rotary_pos_emb(qh, kh, cos_h, sin_h)
+            qw, kw = apply_rotary_pos_emb(qw, kw, cos_w, sin_w)
+            # query/key current layout: [B, H, S, D]
+            return (
+                torch.cat([qt, qh, qw], dim=-1),
+                torch.cat([kt, kh, kw], dim=-1),
+            )
+
+        if _split3_rope_eligible(
+            query_states_t, query_states_hw, cos_t, cos_h
+        ) and _split3_rope_eligible(key_states_t, key_states_hw, cos_t, cos_h):
+            # One kernel per projection replaces the six per-segment RoPE
+            # launches, their BSHD transposes and the three full-width cats.
+            def _fused_split3_rope():
+                cos_t_rows = cos_t.reshape(-1, 64)
+                sin_t_rows = sin_t.reshape(-1, 64)
+                cos_h_rows = cos_h.reshape(-1, 32)
+                sin_h_rows = sin_h.reshape(-1, 32)
+                cos_w_rows = cos_w.reshape(-1, 32)
+                sin_w_rows = sin_w.reshape(-1, 32)
+                return (
+                    fused_neo_unify_split3_rope(
+                        query_states_t,
+                        query_states_hw,
+                        cos_t_rows,
+                        sin_t_rows,
+                        cos_h_rows,
+                        sin_h_rows,
+                        cos_w_rows,
+                        sin_w_rows,
+                    ),
+                    fused_neo_unify_split3_rope(
+                        key_states_t,
+                        key_states_hw,
+                        cos_t_rows,
+                        sin_t_rows,
+                        cos_h_rows,
+                        sin_h_rows,
+                        cos_w_rows,
+                        sin_w_rows,
+                    ),
+                )
+
+            query_states, key_states = _NEO_UNIFY_SPLIT3_ROPE.run(
+                _fused_split3_rope,
+                _eager_split3_rope,
+                sig=(query_states_t.shape, key_states_t.shape),
+                equal=tensors_equal,
+                logger=logger,
+            )
+        else:
+            query_states, key_states = _eager_split3_rope()
 
         if (attend := kwargs.get("graph_attention")) is not None:
             output = attend(
