@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import threading
 from typing import Callable, List, Optional
 
@@ -208,6 +209,14 @@ def _create_scheduler_actor(
         rank0_node_ip: IP of rank-0's node, used for NCCL rendezvous.
         dist_init_addr: Distributed init address (tcp://rank0_node_ip:nccl_port).
     """
+    # Ray does not copy this process's os.environ to the actor, so forward the NCCL
+    # choice made by configure_torch_cuda_env; as a runtime_env it is set before the
+    # actor imports torch. Ray merges env_vars into the inherited runtime_env.
+    env_vars = {
+        name: os.environ[name]
+        for name in ("TORCH_DIST_USE_NCCL2",)
+        if name in os.environ
+    }
     return SchedulerActor.options(
         num_cpus=0,
         num_gpus=1,
@@ -220,6 +229,7 @@ def _create_scheduler_actor(
             placement_group=pg,
             placement_group_bundle_index=bundle_idx,
         ),
+        runtime_env={"env_vars": env_vars},
     ).remote(
         server_args=server_args,
         port_args=port_args,
