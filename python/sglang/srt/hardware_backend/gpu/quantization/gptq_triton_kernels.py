@@ -19,7 +19,7 @@ from sglang.kernels.ops.quantization.gptq_triton import (
 from sglang.srt.layers.quantization.utils import replace_parameter
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.quantization.base_config import QuantizationConfig
+    from sglang.srt.layers.quantization.gptq.gptq import GPTQConfig
 
 SUPPORTED_GROUP_SIZES = {-1, 32, 64, 128, 256}
 
@@ -27,9 +27,9 @@ SYM_ZERO_POINT = 8
 
 
 class GPTQTritonLinearKernel:
-    def __init__(self, quant_config: Optional[QuantizationConfig] = None):
+    def __init__(self, quant_config: GPTQConfig):
         self.quant_config = quant_config
-        self.use_v2_format = getattr(quant_config, "checkpoint_format", "") == "gptq_v2"
+        self.use_v2_format = quant_config.checkpoint_format == "gptq_v2"
         # Set by GPTQLinearScheme for row-parallel layers; unused here.
         self.use_shuffle = False
 
@@ -55,7 +55,7 @@ class GPTQTritonLinearKernel:
 
         # Like Marlin, ignore qzeros for sym checkpoints: some AutoRound exports
         # (e.g. Qwen3.6 MTP tensors) store them without the v1 "zero - 1" offset.
-        if getattr(self.quant_config, "sym", False):
+        if self.quant_config.is_sym:
             qzeros = None
         else:
             # GPTQ qzeros are [G, N/8] with sequential nibbles; v1 stores zero - 1.
