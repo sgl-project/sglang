@@ -18,6 +18,11 @@ import torch
 import torch.nn as nn
 from diffusers.utils.torch_utils import randn_tensor
 
+from sglang.kernels.ops.diffusion import (
+    MOVA_FUSED_OPS,
+    can_use_mova_fused_norm,
+    mova_gated_residual_layernorm,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
@@ -57,6 +62,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     _ensure_tensor_decode_output,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     StageValidators as V,
@@ -170,6 +178,8 @@ class MOVADenoisingStage(PipelineStage):
         # _rope_freqs memo: the key it was built for and its RoPE tables
         self._rope_freqs_cache_key = None
         self._rope_freqs_cache = None
+        self._self_rope_cos_sin_cache = None
+        self._mounted_quality: str | None = None
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
@@ -221,11 +231,15 @@ class MOVADenoisingStage(PipelineStage):
         attn_metadata,
         forward_batch: Req | None = None,
     ):
+        quality = getattr(
+            getattr(forward_batch, "sampling_params", None), "quality", "exact"
+        )
         # Set forward context for distributed attention (USPAttention)
         with set_forward_context(
             current_timestep=timestep_index,
             attn_metadata=attn_metadata,
             forward_batch=forward_batch,
+            quality=quality,
         ):
             return self.inference_single_step(
                 visual_dit=visual_dit,
@@ -451,10 +465,31 @@ class MOVADenoisingStage(PipelineStage):
             )
         return self.rescale_noise_cfg(noise_pred, noise_pred_text, guidance_rescale)
 
+    def _maybe_toggle_quality_fusions(self, batch: Req) -> None:
+        quality = getattr(
+            getattr(batch, "sampling_params", None), "quality", "lossless"
+        )
+        if quality == getattr(self, "_mounted_quality", None):
+            return
+        modules = [
+            m
+            for m in (
+                getattr(self, "video_dit", None),
+                getattr(self, "video_dit_2", None),
+                getattr(self, "audio_dit", None),
+                getattr(self, "dual_tower_bridge", None),
+            )
+            if isinstance(m, nn.Module)
+        ]
+        if modules:
+            toggle_quality_fusions(modules, quality)
+        self._mounted_quality = quality
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         self._maybe_compile_dits(server_args)
         self._ensure_shared_models_on_device()
+        self._maybe_toggle_quality_fusions(batch)
 
         paired_timesteps = batch.paired_timesteps
         if paired_timesteps is None:
@@ -650,6 +685,7 @@ class MOVADenoisingStage(PipelineStage):
         self._finish_active_component_use()
         # the tables are request-sized; free them before decoding
         self._rope_freqs_cache_key = self._rope_freqs_cache = None
+        self._self_rope_cos_sin_cache = None
 
         return batch
 
@@ -751,6 +787,24 @@ class MOVADenoisingStage(PipelineStage):
                     for rope_cos_sin in audio_bridge_freqs
                 ]
             )
+        if device.type == "cuda":
+            visual_self_cos_sin = torch.cat(
+                [
+                    visual_freqs.real.squeeze(1).to(dtype=torch.float32),
+                    visual_freqs.imag.squeeze(1).to(dtype=torch.float32),
+                ],
+                dim=-1,
+            ).contiguous()
+            audio_self_cos_sin = torch.cat(
+                [
+                    audio_freqs.real.squeeze(1).to(dtype=torch.float32),
+                    audio_freqs.imag.squeeze(1).to(dtype=torch.float32),
+                ],
+                dim=-1,
+            ).contiguous()
+            self._self_rope_cos_sin_cache = (visual_self_cos_sin, audio_self_cos_sin)
+        else:
+            self._self_rope_cos_sin_cache = (None, None)
         self._rope_freqs_cache_key = key
         self._rope_freqs_cache = (
             visual_freqs,
@@ -851,6 +905,9 @@ class MOVADenoisingStage(PipelineStage):
         )
         audio_attn_meta = tail_attn_meta(audio_shard, audio_x.shape[0], audio_x.device)
 
+        self_cos_sin = getattr(self, "_self_rope_cos_sin_cache", None) or (None, None)
+        visual_self_cos_sin, audio_self_cos_sin = self_cos_sin
+
         # Forward through dual-tower DiT
         visual_x, audio_x = self.forward_dual_tower_dit(
             visual_dit=visual_dit,
@@ -867,6 +924,8 @@ class MOVADenoisingStage(PipelineStage):
             grid_size=grid_size,
             visual_attn_meta=visual_attn_meta,
             audio_attn_meta=audio_attn_meta,
+            visual_self_cos_sin=visual_self_cos_sin,
+            audio_self_cos_sin=audio_self_cos_sin,
         )
 
         # Gather sequences back from SP before head/unpatchify
@@ -900,6 +959,8 @@ class MOVADenoisingStage(PipelineStage):
         v2a_condition_scale: float | None = None,
         visual_attn_meta: dict | None = None,
         audio_attn_meta: dict | None = None,
+        visual_self_cos_sin: torch.Tensor | None = None,
+        audio_self_cos_sin: torch.Tensor | None = None,
     ):
         """
         Forward pass through dual-tower DiT with cross-modal interaction.
@@ -918,52 +979,262 @@ class MOVADenoisingStage(PipelineStage):
         min_layers = min(len(visual_dit.blocks), len(self.audio_dit.blocks))
         visual_layers = len(visual_dit.blocks)
 
+        use_fused = (
+            MOVA_FUSED_OPS.is_enabled(visual_dit)
+            and not getattr(self, "_torch_compiled", False)
+            and can_use_mova_fused_norm(visual_x, visual_x)
+            and can_use_mova_fused_norm(audio_x, audio_x)
+        )
+        if not use_fused:
+            for layer_idx in range(min_layers):
+                visual_block = visual_dit.blocks[layer_idx]
+                audio_block = self.audio_dit.blocks[layer_idx]
+
+                # Cross-modal interaction via dual tower bridge
+                # Bridge operations (PerFrameAttentionPooling, RoPE) expect full sequences
+                # When SP is enabled, we need to gather before bridge and shard after
+                if self.dual_tower_bridge.should_interact(layer_idx, "a2v"):
+                    visual_x, audio_x = self.dual_tower_bridge(
+                        layer_idx,
+                        visual_x,
+                        audio_x,
+                        x_freqs=visual_bridge_freqs,
+                        y_freqs=audio_bridge_freqs,
+                        a2v_condition_scale=a2v_condition_scale,
+                        v2a_condition_scale=v2a_condition_scale,
+                        condition_scale=condition_scale,
+                        video_grid_size=grid_size,
+                    )
+
+                # Self-attention and FFN in DiT blocks
+                visual_x = visual_block(
+                    visual_x,
+                    visual_context,
+                    visual_t_mod,
+                    visual_freqs,
+                    attn_mask_meta=visual_attn_meta,
+                )
+                audio_x = audio_block(
+                    audio_x,
+                    audio_context,
+                    audio_t_mod,
+                    audio_freqs,
+                    attn_mask_meta=audio_attn_meta,
+                )
+
+            # Process remaining visual layers (if visual has more layers than audio)
+            for layer_idx in range(min_layers, visual_layers):
+                visual_block = visual_dit.blocks[layer_idx]
+                visual_x = visual_block(
+                    visual_x,
+                    visual_context,
+                    visual_t_mod,
+                    visual_freqs,
+                    attn_mask_meta=visual_attn_meta,
+                )
+
+            return visual_x, audio_x
+
+        bridge = self.dual_tower_bridge
+        visual_y_normed: torch.Tensor | None = None
+        audio_y_normed: torch.Tensor | None = None
+        next_visual_input: torch.Tensor | None = None
+        next_visual_mods: tuple[torch.Tensor, ...] | None = None
+        next_audio_input: torch.Tensor | None = None
+        next_audio_mods: tuple[torch.Tensor, ...] | None = None
+
+        a2v_scale_arg = (
+            a2v_condition_scale if a2v_condition_scale is not None else condition_scale
+        )
+        v2a_scale_arg = (
+            v2a_condition_scale if v2a_condition_scale is not None else condition_scale
+        )
+
         for layer_idx in range(min_layers):
             visual_block = visual_dit.blocks[layer_idx]
             audio_block = self.audio_dit.blocks[layer_idx]
+            v_mods = (
+                next_visual_mods
+                if next_visual_mods is not None
+                else visual_block.compute_modulations(visual_t_mod)
+            )
+            a_mods = (
+                next_audio_mods
+                if next_audio_mods is not None
+                else audio_block.compute_modulations(audio_t_mod)
+            )
+            v_input = next_visual_input
+            a_input = next_audio_input
+            next_visual_input = None
+            next_visual_mods = None
+            next_audio_input = None
+            next_audio_mods = None
 
-            # Cross-modal interaction via dual tower bridge
-            # Bridge operations (PerFrameAttentionPooling, RoPE) expect full sequences
-            # When SP is enabled, we need to gather before bridge and shard after
-            if self.dual_tower_bridge.should_interact(layer_idx, "a2v"):
-                visual_x, audio_x = self.dual_tower_bridge(
-                    layer_idx,
-                    visual_x,
-                    audio_x,
+            if bridge.should_interact(layer_idx, "a2v"):
+                cond_v, v_scale = bridge.compute_conditional_features(
+                    layer_idx=layer_idx,
+                    direction="a2v",
+                    primary_hidden_states=visual_x,
+                    condition_hidden_states=audio_x,
                     x_freqs=visual_bridge_freqs,
                     y_freqs=audio_bridge_freqs,
-                    a2v_condition_scale=a2v_condition_scale,
-                    v2a_condition_scale=v2a_condition_scale,
-                    condition_scale=condition_scale,
+                    condition_scale=a2v_scale_arg,
                     video_grid_size=grid_size,
+                    y_normed=audio_y_normed,
                 )
+                cond_a, a_scale = bridge.compute_conditional_features(
+                    layer_idx=layer_idx,
+                    direction="v2a",
+                    primary_hidden_states=audio_x,
+                    condition_hidden_states=visual_x,
+                    x_freqs=audio_bridge_freqs,
+                    y_freqs=visual_bridge_freqs,
+                    condition_scale=v2a_scale_arg,
+                    video_grid_size=grid_size,
+                    y_normed=visual_y_normed,
+                )
+                visual_y_normed = None
+                audio_y_normed = None
+                if cond_v is not None:
+                    v_input, visual_x = mova_gated_residual_layernorm(
+                        visual_x,
+                        cond_v,
+                        v_scale,
+                        None,
+                        None,
+                        v_mods[1],
+                        v_mods[0],
+                        visual_block.norm1.eps,
+                    )
+                if cond_a is not None:
+                    a_input, audio_x = mova_gated_residual_layernorm(
+                        audio_x,
+                        cond_a,
+                        a_scale,
+                        None,
+                        None,
+                        a_mods[1],
+                        a_mods[0],
+                        audio_block.norm1.eps,
+                    )
+            else:
+                visual_y_normed = None
+                audio_y_normed = None
 
-            # Self-attention and FFN in DiT blocks
-            visual_x = visual_block(
+            # Look ahead to fuse end-of-block FFN gated residual with next consumer norm.
+            v_next_ln = None
+            v_next_scale = None
+            v_next_shift = None
+            v_next_eps = None
+            if (
+                layer_idx + 1 < min_layers
+                and bridge.should_interact(layer_idx + 1, "a2v")
+                and bridge.should_interact(layer_idx + 1, "v2a")
+            ):
+                next_v2a = bridge.video_to_audio_conditioners[str(layer_idx + 1)]
+                if not next_v2a.pooled_adaln:
+                    v_next_ln = next_v2a.y_norm
+            elif layer_idx + 1 < visual_layers and not (
+                layer_idx + 1 < min_layers
+                and bridge.should_interact(layer_idx + 1, "a2v")
+            ):
+                next_v_block = visual_dit.blocks[layer_idx + 1]
+                next_visual_mods = next_v_block.compute_modulations(visual_t_mod)
+                v_next_shift = next_visual_mods[0]
+                v_next_scale = next_visual_mods[1]
+                v_next_eps = next_v_block.norm1.eps
+
+            visual_x, v_aux = visual_block.forward_fused(
                 visual_x,
                 visual_context,
                 visual_t_mod,
                 visual_freqs,
                 attn_mask_meta=visual_attn_meta,
+                cos_sin_cache=visual_self_cos_sin,
+                pre_normed_input=v_input,
+                mods=v_mods,
+                next_ln=v_next_ln,
+                next_scale=v_next_scale,
+                next_shift=v_next_shift,
+                next_ln_eps=v_next_eps,
             )
-            audio_x = audio_block(
+            if v_next_ln is not None:
+                visual_y_normed = v_aux
+            elif v_next_scale is not None:
+                next_visual_input = v_aux
+
+            a_next_ln = None
+            a_next_scale = None
+            a_next_shift = None
+            a_next_eps = None
+            if layer_idx + 1 < min_layers and bridge.should_interact(
+                layer_idx + 1, "a2v"
+            ):
+                next_a2v = bridge.audio_to_video_conditioners[str(layer_idx + 1)]
+                if not next_a2v.pooled_adaln:
+                    a_next_ln = next_a2v.y_norm
+            elif layer_idx + 1 < min_layers:
+                next_a_block = self.audio_dit.blocks[layer_idx + 1]
+                next_audio_mods = next_a_block.compute_modulations(audio_t_mod)
+                a_next_shift = next_audio_mods[0]
+                a_next_scale = next_audio_mods[1]
+                a_next_eps = next_a_block.norm1.eps
+
+            audio_x, a_aux = audio_block.forward_fused(
                 audio_x,
                 audio_context,
                 audio_t_mod,
                 audio_freqs,
                 attn_mask_meta=audio_attn_meta,
+                cos_sin_cache=audio_self_cos_sin,
+                pre_normed_input=a_input,
+                mods=a_mods,
+                next_ln=a_next_ln,
+                next_scale=a_next_scale,
+                next_shift=a_next_shift,
+                next_ln_eps=a_next_eps,
             )
+            if a_next_ln is not None:
+                audio_y_normed = a_aux
+            elif a_next_scale is not None:
+                next_audio_input = a_aux
 
-        # Process remaining visual layers (if visual has more layers than audio)
         for layer_idx in range(min_layers, visual_layers):
             visual_block = visual_dit.blocks[layer_idx]
-            visual_x = visual_block(
+            v_mods = (
+                next_visual_mods
+                if next_visual_mods is not None
+                else visual_block.compute_modulations(visual_t_mod)
+            )
+            v_input = next_visual_input
+            next_visual_input = None
+            next_visual_mods = None
+
+            v_next_scale = None
+            v_next_shift = None
+            v_next_eps = None
+            if layer_idx + 1 < visual_layers:
+                next_v_block = visual_dit.blocks[layer_idx + 1]
+                next_visual_mods = next_v_block.compute_modulations(visual_t_mod)
+                v_next_shift = next_visual_mods[0]
+                v_next_scale = next_visual_mods[1]
+                v_next_eps = next_v_block.norm1.eps
+
+            visual_x, v_aux = visual_block.forward_fused(
                 visual_x,
                 visual_context,
                 visual_t_mod,
                 visual_freqs,
                 attn_mask_meta=visual_attn_meta,
+                cos_sin_cache=visual_self_cos_sin,
+                pre_normed_input=v_input,
+                mods=v_mods,
+                next_scale=v_next_scale,
+                next_shift=v_next_shift,
+                next_ln_eps=v_next_eps,
             )
+            if v_next_scale is not None:
+                next_visual_input = v_aux
 
         return visual_x, audio_x
 
