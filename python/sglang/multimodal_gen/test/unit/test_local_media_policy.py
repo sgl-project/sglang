@@ -17,7 +17,9 @@ from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     request_media_scope,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
-from sglang.multimodal_gen.runtime.entrypoints.openai.utils import save_image_to_path
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    save_image_to_path,
+)
 from sglang.srt.multimodal.media_io import configure_media_url_security
 
 
