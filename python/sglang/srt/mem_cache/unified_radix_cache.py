@@ -5004,13 +5004,19 @@ class UnifiedRadixCache(BasePrefixCache):
             log_metrics=True,
         )
 
-    def drain_storage_control_queues_local(self) -> None:
+    def drain_storage_control_queues_local(
+        self, *, workers_stopped: bool = False
+    ) -> None:
         """Drain the storage control queues without cross-rank synchronization.
 
         For the detach / shutdown path, where best-effort cleanup matters more than
         keeping the drained counts identical across ranks. The prefetch-hit queue is
         deliberately skipped: servicing it would allocate host pages for a prefetch
         that can no longer complete.
+
+        The prefetch acks are drained only once the storage workers have stopped.
+        The terminal ack is what frees the unread tail of a prefetch that already
+        ended, and after the detach no tick is left to drain it.
         """
         cc = self.cache_controller
         # The storage queues are created by the controller when the storage threads
@@ -5019,7 +5025,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self._drain_storage_control_queues_impl(
             n_storage_hit=0,
-            n_ack_prefetch=0,
+            n_ack_prefetch=None if workers_stopped else 0,
             n_backup=None,
             n_release=None,
             extra_release_counts={
