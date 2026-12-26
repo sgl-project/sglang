@@ -44,7 +44,7 @@ dependencies = [
   "numba==0.65.1",
   "numpy",
   "openai==2.6.1",
-  "openai-harmony==0.0.4",
+  "oss-harmony==0.0.12",
   "outlines==0.1.11",
   "outlines_core==0.1.26",
   "packaging",
