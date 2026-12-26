@@ -16,8 +16,8 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
     QuantizationConfig,
     get_quantization_config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import ComfyFp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_nvfp4 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
     ComfyNvfp4Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (

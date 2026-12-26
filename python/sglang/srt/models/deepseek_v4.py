@@ -151,6 +151,7 @@ from sglang.srt.managers.mm_utils import (
     require_vision_tower,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -205,6 +206,8 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     _tbo_run_moe,
 )
 from sglang.srt.models.deepseek_common.utils import (
+    _is_cpu,
+    _is_cpu_amx_available,
     _is_cuda,
     _is_hip,
     _is_npu,
@@ -225,8 +228,10 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
+    PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    unpack_patches,
 )
 from sglang.srt.runtime_context import (
     get_device,
@@ -335,11 +340,8 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
 ]
 
 
-def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
-    if _is_xpu:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-
-    return False
+def _use_fused_mhc_post_pre() -> bool:
+    return is_cross_layer_mhc_fusion_enabled() or _is_xpu
 
 
 # FlashInfer's mhc_pre_big_fuse only accepts these split-K counts.
@@ -1219,9 +1221,19 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # The tables (freqs_cis, and the flashmla_mega cos/sin cache built from
+        # the same kwargs) are indexed by token position with no clamp. Decode
+        # runs ahead of the committed length -- speculative verify places draft
+        # tokens at seq_len .. seq_len + num_draft_tokens - 1 -- so a request
+        # that reaches context_len == max_position_embeddings reads rows past a
+        # table of exactly max_position_embeddings rows (illegal memory access
+        # in the fused norm/rope kernel). Size the tables like the req_to_token
+        # row, which already covers the decode-ahead. The frequencies depend on
+        # original_seq_len, not seqlen, so rows below max_position_embeddings
+        # are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=get_req_to_token_row_width(config.max_position_embeddings),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -2387,10 +2399,7 @@ class MQALayer(MqaAttentionBase):
         # a verify batch carrying several draft tokens per request is a shape it
         # already handles. Only the cache store differs between decode and
         # verify, and under fp8 that store takes the packed pair instead of bf16.
-        fuse_verify = (
-            envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
-            and forward_batch.forward_mode.is_target_verify()
-        )
+        fuse_verify = forward_batch.forward_mode.is_target_verify()
         # fp8 verify stores like decode: the kernel writes each token's ring row
         # (swa_loc) before attention, so no packed pair, kv copy or backend
         # scatter. Keyed off the caller's buffers the same way fuse_prefill is.
@@ -2908,16 +2917,6 @@ class MQALayer(MqaAttentionBase):
             and not forward_batch.forward_mode.is_decode_or_idle()
             and not forward_batch.forward_mode.is_target_verify()
         )
-        if unified_fp8_verify and not envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get():
-            # The packed pair is produced by the fused norm+RoPE store; with that
-            # off the unfused arm hands the backend bf16 kv and the ring scatter
-            # dies on a dtype assert that says nothing about MTP.
-            raise NotImplementedError(
-                "fp8 two-pool unified_kv needs the fused verify store for "
-                "speculative decoding: set "
-                "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY=1, or run with "
-                "SGLANG_DSV4_UNIFIED_KV_FP8=0."
-            )
 
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
         k_nope, k_rope = None, None
@@ -3486,9 +3485,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         ) = make_hc_mixing_params(hc_mult, config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
-        self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
-        )
+        self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
@@ -3625,10 +3622,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
-                        if (
-                            get_platform().device_sm == 103
-                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-                        ):
+                        if get_platform().device_sm == 103:
                             from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
                                 pack_hc_weight_sm103,
                             )
@@ -3743,7 +3737,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             return y, post, comb, False
 
-        if envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (_is_cpu and _is_cpu_amx_available) or (
+            not _is_cpu and envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             from sglang.kernels.ops.layernorm.mhc import mhc_pre
 
             norm_kwargs = {}
@@ -4228,10 +4224,7 @@ class DeepseekV4Model(nn.Module):
         )
 
         if not _is_cuda:
-            self.use_fused_mhc_post_pre = (
-                is_cross_layer_mhc_fusion_enabled()
-                or _is_fused_mhc_post_pre_enabled_xpu()
-            )
+            self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
 
         self.dspark_layers_to_capture: Optional[List[int]] = None
 
@@ -4944,8 +4937,12 @@ class DeepseekV4Model(nn.Module):
             if (
                 local_positions is not None
                 and positions.shape[0] == local_positions.shape[0]
+                and getattr(self.config, "model_type", None) != "deepseek_v41"
             ):
                 forward_batch.positions = positions
+            # V4.1's Engram hashes the full prompt and its compressor restores
+            # global request metadata. Keep the batch positions global; attention
+            # receives the CP-local positions explicitly from the runner.
 
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
@@ -5350,11 +5347,12 @@ class DeepseekV4ForCausalLM(
             h, w = int(item.n_vit_h), int(item.n_vit_w)
             pixels = torch.as_tensor(item.feature, device=device)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            patches = (
-                materialize_image_gpu(pixels, plan).to(dtype)
-                if plan is not None
-                else pixels.to(dtype)
-            )
+            if plan is not None:
+                patches = materialize_image_gpu(pixels, plan).to(dtype)
+            elif item.model_specific_data.get(PACKED_PATCHES_KEY):
+                patches = unpack_patches(pixels, dtype)
+            else:
+                patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
             r = self.config.vision_downsample_ratio
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
@@ -5730,7 +5728,12 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (
+            _is_npu
+            or _is_xpu
+            or _is_cpu
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),

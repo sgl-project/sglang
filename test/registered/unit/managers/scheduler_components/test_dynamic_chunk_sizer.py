@@ -63,7 +63,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             reqs.append(req)
             return req
 
-        def make_batch(reqs, *_args):
+        def make_batch(reqs, *_args, **_kwargs):
             req = reqs[0]
 
             def prepare():
@@ -241,7 +241,7 @@ class TestDynamicChunkSizerUnrecordedRow(CustomTestCase):
             reqs.append(req)
             return req
 
-        def make_batch(batch_reqs, *_args):
+        def make_batch(batch_reqs, *_args, **_kwargs):
             def prepare():
                 # alloc_for_extend binds the rows, then its token take fails.
                 kv_storage_of(pool, allocator).acquire(batch_reqs)
