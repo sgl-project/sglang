@@ -46,7 +46,12 @@ def supports_mega_gate() -> bool:
     return callable(bf16_mega_gate)
 
 
-def mega_gate_row_masks(moe, rows, bound, image_input_ids):
+def mega_gate_row_masks(
+    moe,
+    rows: int,
+    bound: torch.Tensor | None,
+    image_input_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Reuse the AscendOps forward cache for padding and image routing."""
     valid = None
     if bound is not None:
@@ -56,15 +61,17 @@ def mega_gate_row_masks(moe, rows, bound, image_input_ids):
 
     cache = _mask_cache_for_current_forward()
     image_id = moe.config.image_token_id
-    key = (
-        "image",
-        rows,
-        image_input_ids,
-        image_id,
-        torch.npu.is_current_stream_capturing(),
-    )
-    if cache is not None and key in cache:
-        return valid, cache[key]
+    if cache is not None:
+        key = (
+            "image",
+            rows,
+            image_input_ids,
+            image_id,
+            torch.npu.is_current_stream_capturing(),
+        )
+        cached = cache.get(key)
+        if cached is not None:
+            return valid, cached
     image = (image_input_ids[:rows] == image_id).contiguous()
     if cache is not None:
         cache[key] = image
@@ -97,11 +104,12 @@ def try_mega_gate(
     moe, hidden_states, input_ids, forward_batch
 ) -> StandardTopKOutput | None:
     """Fuse the gate projection and routing for AscendOps, or use the regular router."""
+    if not moe.moe_a2a_backend.is_ascend_ops():
+        return None
+
     from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 
-    if not moe.moe_a2a_backend.is_ascend_ops() or not should_use_mega_gate(
-        moe, hidden_states, forward_batch
-    ):
+    if not should_use_mega_gate(moe, hidden_states, forward_batch):
         return None
     routing = run_mega_gate(moe, hidden_states, input_ids, forward_batch=forward_batch)
     if routing is None:

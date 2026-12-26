@@ -165,10 +165,9 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             )
 
         dispatcher = getattr(layer, "dispatcher", None)
-        if getattr(dispatcher, "deepgemm", None) is not None:
-            from sglang.srt.hardware_backend.npu.moe.deepgemm import pack_routed_weights
-
-            pack_routed_weights(
+        provider = getattr(dispatcher, "deepgemm", None)
+        if provider is not None:
+            provider.pack_routed_weights(
                 layer, up_first=getattr(self, "load_up_proj_weight_first", False)
             )
             return

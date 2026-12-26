@@ -41,6 +41,11 @@ class TestAscendMegaGate(CustomTestCase):
             mask = image_mask()
             self.assertEqual(mask.tolist(), [False, True])
             self.assertIs(mask, image_mask())
+            # Capture must build its own mask even inside a warmed-up forward.
+            npu.is_current_stream_capturing.return_value = True
+            captured = image_mask()
+            self.assertIsNot(captured, mask)
+            self.assertIs(captured, image_mask())
             # Graph replay can reuse the same input storage for a different batch.
             context.moe_num_token_non_padded = lambda: None
             ids.fill_(1)

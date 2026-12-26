@@ -1152,13 +1152,14 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         if _is_npu:
-            self._ascend_deepgemm = (
+            provider = (
                 self.experts.dispatcher.deepgemm
                 if self.moe_a2a_backend.is_ascend_ops()
                 else None
             )
-            if self._ascend_deepgemm is not None:
-                self._ascend_deepgemm.configure_layer(self)
+            self._combine_includes_shared = provider is not None
+            if provider is not None:
+                provider.configure_layer(self)
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1882,9 +1883,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
-        deepgemm = self._ascend_deepgemm if _is_npu else None
-        if deepgemm is not None:
-            deepgemm.prepare_shared_expert(self)
+        combine_includes_shared = _is_npu and self._combine_includes_shared
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1904,7 +1903,7 @@ class DeepseekV2MoE(nn.Module):
             if topk_output is None:
                 router_logits = self.gate(hidden_states, forward_batch=forward_batch)
             if (
-                deepgemm is None
+                not combine_includes_shared
                 and not sbo_enabled_flag
                 and self.num_fused_shared_experts == 0
             ):
@@ -2087,7 +2086,7 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        if deepgemm is not None:
+        if combine_includes_shared:
             # Combine has already scaled the routed output and added the shared FFN.
             return final_hidden_states
 

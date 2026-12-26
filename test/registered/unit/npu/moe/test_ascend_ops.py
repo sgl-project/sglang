@@ -541,7 +541,9 @@ class TestDeepGemmMegaMoE(CustomTestCase):
 
         def projection(n):
             return SimpleNamespace(
-                weight=torch.empty(128, n, dtype=torch.float8_e4m3fn),
+                weight=torch.arange(128 * n, dtype=torch.uint8)
+                .view(128, n)
+                .view(torch.float8_e4m3fn),
                 weight_scale_inv=torch.arange(4 * n, dtype=torch.uint8).view(2, n, 2),
                 bias=None,
             )
@@ -550,10 +552,14 @@ class TestDeepGemmMegaMoE(CustomTestCase):
         vendor = SimpleNamespace(transform_weights_for_mega_moe=lambda a, b: (a, b))
         with patch.object(deepgemm, "_provider", return_value=vendor):
             packed = deepgemm.pack_shared_weights(shared, 2.5)
-        for linear, (_, scales) in (
+        self.assertEqual(packed.routed_post_scale, 2.5)
+        for linear, (weight, scales) in (
             (shared.gate_up_proj, packed.gate_up),
             (shared.down_proj, packed.down),
         ):
+            torch.testing.assert_close(
+                weight.view(torch.uint8), linear.weight.view(torch.uint8).T
+            )
             restored = scales.view(torch.uint8).reshape(-1, 2, 2).transpose(0, 1)
             torch.testing.assert_close(restored, linear.weight_scale_inv)
 
@@ -561,8 +567,13 @@ class TestDeepGemmMegaMoE(CustomTestCase):
         """An idle rank must join the same calls as peers while returning zero rows."""
         from sglang.srt.hardware_backend.npu.moe import deepgemm
 
+        capacity = 4
         state = _MegaMoEState(
-            "tp", torch.empty(0, 2), torch.empty(0, 2), 4096, max_rows=8193
+            "tp",
+            torch.empty(0, 2),
+            torch.empty(0, 2),
+            capacity,
+            max_rows=2 * capacity + 1,
         )
         x = torch.empty(0, 64, dtype=torch.bfloat16)
         buf = SimpleNamespace(
@@ -578,11 +589,13 @@ class TestDeepGemmMegaMoE(CustomTestCase):
             seen.append((len(out), buf.topk_idx.tolist(), buf.topk_weights.tolist()))
 
         with (
-            patch.object(deepgemm.dist, "barrier"),
+            patch.object(deepgemm.dist, "barrier") as barrier,
             patch.object(torch, "npu", create=True) as npu,
         ):
             npu.is_current_stream_capturing.return_value = False
-            result = deepgemm._run_prefill_tiles(x, state, 4096, "cpu", run_tile)
+            result = deepgemm._run_prefill_tiles(x, state, capacity, "cpu", run_tile)
+        self.assertEqual(barrier.call_count, 3)
+        self.assertEqual(npu.current_stream.return_value.synchronize.call_count, 3)
         self.assertEqual(result.shape, x.shape)
         self.assertEqual(seen, [(1, [[-1, -1]], [[0, 0]])] * 3)
 
