@@ -94,7 +94,7 @@ Use the Playground to explore additional controls on top of the active Deploymen
 - **MoE Backend** — switch between `DeepEP v2 (DeepGEMM)`, `MegaMoE (Fused)`, `All-Reduce EP (DeepGEMM)` (`--moe-a2a-backend none`), `All-Reduce EP (FlashInfer MXFP4)` on Blackwell, and `All-Reduce EP (Auto / Prims-TS MXFP4)` on Vera Rubin.
 - **DSpark Proposed Draft Tokens** — shown when **DSpark** is active; adjust `--speculative-dspark-block-size` (checkpoint default `8`, `3` on 2× DGX Station, or `7 / 6 / 4` to match Pareto operating points).
 - **Prefill-Decode Interval** — tune `--prefill-decode-interval` (paired with `--prefill-decode-interval-min-bs 8`) to trade interactivity for throughput.
-- **Tool Schema Enforcement** — toggle `SGLANG_TOOL_STRICT_LEVEL=1` to enable structural-tag tool grammar across all tools while enforcing parameter schemas on tools that set `strict: true`.
+- **Tool Schema Enforcement** — toggle `SGLANG_TOOL_STRICT_LEVEL=1`. Ergo tool calls take the structural-tag tool grammar at every level, including the default `0`, and parameter schemas are enforced on tools that set `strict: true`; level `2` enforces them on all tools.
 - **Memory, Concurrency, and Scheduling** — tune `--max-running-requests` (auto by KV capacity standalone, `48` default under DSpark), `--mem-fraction-static`, `--disable-prefill-cuda-graph`, `--deepep-v2-mode` (`direct` vs `hybrid`), `--tokenizer-worker-num`, adaptive prefill delayer, and `--hicache-write-policy` (when HiCache L2 is active).
 
 import { Playground } from "/src/snippets/_playground.jsx";
@@ -487,7 +487,8 @@ print("content:", msg.content)
 
 Tool calls are framed by CONTROL token IDs and parsed automatically into `message.tool_calls` with `finish_reason: "tool_calls"` — leave `--tool-call-parser` unset.
 
-- **Schema-constrained tool grammar (`SGLANG_TOOL_STRICT_LEVEL=1`):** Set `SGLANG_TOOL_STRICT_LEVEL=1` (or enable **Tool Schema Enforcement → Function strict (Level 1)** in the Playground) to enable xgrammar structural-tag constraints on tool calls while respecting each tool definition's `strict: true` setting for full JSON-schema parameter enforcement.
+- **Tool-call grammar:** With the default `xgrammar` backend, a request that carries tools (with `tool_choice` other than `"none"` and no other output constraint such as `response_format`, `regex`, or `ebnf`) is decoded under a structural tag that holds every call to `{"name": <declared tool>, "arguments": <JSON object>}` between the CONTROL token IDs. This applies at every `SGLANG_TOOL_STRICT_LEVEL`, including the default `0`; level `1` (**Tool Schema Enforcement → Function strict (Level 1)** in the Playground) builds the same grammar.
+- **Argument schemas:** The grammar enforces a tool's JSON schema on its arguments when the tool sets `strict: true`. Set `SGLANG_TOOL_STRICT_LEVEL=2` to enforce the schema of every tool. Without the schema, argument keys and values are free JSON, so the grammar rejects a key with a broken closing quote only when the call ends; with the schema it rejects the key where it breaks.
 - **Multi-turn history:** Append the full assistant message (preserving `reasoning_content`, `content`, and `tool_calls`) followed by `role: "tool"` messages carrying matching `tool_call_id` values.
 
 <Accordion title="Tool calling example (Python)">
@@ -550,6 +551,104 @@ if choice.message.tool_calls:
     print("Turn 2 finish_reason:", followup.choices[0].finish_reason)
     print("Turn 2 reasoning:", getattr(fmsg, "reasoning_content", None))
     print("Turn 2 content:", fmsg.content)
+```
+
+</Accordion>
+
+#### Tool-call grammar on the native `/generate` API
+
+`/generate` has no `tools` field, so the server builds no tool-call grammar for it. To constrain tool calls there, pass the grammar as `sampling_params.structural_tag`: an [xgrammar structural tag](/docs/advanced_features/structured_outputs) that names the CONTROL tokens by ID.
+
+- **Token IDs in, token IDs out:** Text that spells a CONTROL token does not encode to its ID, and decoded text omits CONTROL tokens. Send the prompt as `input_ids` and read tool calls from `output_ids`.
+- **The tag starts after the reasoning block:** The tag describes the output after the reasoning block, and the server reads from the prompt whether that block is still open. When the prompt ends inside it (`Assistant<ctrl0><ctrl1>`), the tag starts after `<ctrl2>`; when the prompt ends after `<ctrl2>`, the tag starts at the first output token.
+- **Leave `require_reasoning` unset:** An explicit value overrides what the prompt says. `false` on a prompt that ends inside the block masks `<ctrl2>`, so the block cannot close; `true` on a prompt that ends after it masks `<ctrl3>`. Send `false` only with a tag that itself describes the rest of the reasoning block.
+
+<Accordion title="Native API tool-call grammar example (Python)">
+
+```python Native API tool-call grammar example
+import json
+
+import requests
+import sentencepiece as spm
+
+# tokenizer.model from the checkpoint directory.
+sp = spm.SentencePieceProcessor(model_file="tokenizer.model")
+REASONING_OPEN, CALL_OPEN, CALL_CLOSE, TURN_END = (
+    sp.piece_to_id(piece) for piece in ("<ctrl1>", "<ctrl3>", "<ctrl4>", "<ctrl100>")
+)
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"location": {"type": "string"}},
+                "required": ["location"],
+            },
+        },
+    }
+]
+
+
+def call_tag(function):
+    # A strict tool takes its own schema; any other tool takes any JSON object.
+    schema = function["parameters"] if function.get("strict") else {"type": "object"}
+    return {
+        "type": "tag",
+        "begin": {"type": "token", "token": CALL_OPEN},
+        "content": {
+            "type": "sequence",
+            "elements": [
+                {
+                    "type": "const_string",
+                    "value": '{"name":' + json.dumps(function["name"]) + ',"arguments":',
+                },
+                {
+                    "type": "json_schema",
+                    "json_schema": schema,
+                    "any_order": True,
+                    "max_whitespace_cnt": 4,
+                },
+                {"type": "const_string", "value": "}"},
+            ],
+        },
+        "end": {"type": "token", "token": CALL_CLOSE},
+    }
+
+
+# Between calls, the output may reopen reasoning, open a call, or end the turn.
+allowed = {REASONING_OPEN, CALL_OPEN, TURN_END, sp.eos_id()}
+special = [i for i in range(sp.vocab_size()) if sp.is_control(i) or i == sp.unk_id()]
+structural_tag = {
+    "type": "structural_tag",
+    "format": {
+        "type": "token_triggered_tags",
+        "trigger_tokens": [CALL_OPEN],
+        "tags": [call_tag(tool["function"]) for tool in tools],
+        "exclude_tokens": [i for i in special if i not in allowed],
+    },
+}
+
+# PROMPT_IDS: the chat prompt as token IDs, for example ending with Assistant<ctrl0><ctrl1>.
+response = requests.post(
+    "http://localhost:30000/generate",
+    json={
+        "input_ids": PROMPT_IDS,
+        "sampling_params": {
+            "max_new_tokens": 1024,
+            "structural_tag": json.dumps(structural_tag),
+        },
+    },
+)
+output_ids = response.json()["output_ids"]
+if CALL_OPEN in output_ids:
+    start = output_ids.index(CALL_OPEN) + 1
+    end = output_ids.index(CALL_CLOSE, start)
+    call = json.loads(sp.decode(output_ids[start:end]))
+    print(call["name"], call["arguments"])
 ```
 
 </Accordion>
