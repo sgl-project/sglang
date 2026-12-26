@@ -433,6 +433,14 @@ class ZImageAttention(nn.Module):
             dropout_rate=0,
             softmax_scale=None,
             causal=False,
+            capture_dense_attention=(
+                "cudnn"
+                if _is_cuda
+                and quant_config is None
+                and current_platform.get_device_capability() == (10, 3)
+                and get_world_size() == 1
+                else False
+            ),
         )
 
         self.rotary_emb = RotaryEmbedding(
