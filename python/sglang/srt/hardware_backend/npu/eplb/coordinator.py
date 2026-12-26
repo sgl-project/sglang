@@ -62,6 +62,8 @@ class Runtime(Protocol):
 
     def prepare(self, placement: Any) -> tuple[int, ...]: ...
 
+    def next_install_count(self) -> int: ...
+
     def take_prefetched(self, step: int) -> WeightWriteback | None: ...
 
     def record_source_ready(self) -> None: ...
@@ -99,6 +101,7 @@ class AsyncEplbCoordinator:
         self._planning_drain_timeout = planning_drain_timeout
         self.epoch = 0
         self._layers: tuple[int, ...] = ()
+        self._install_count = 1
         self.layers_installed = 0
         self.submission_wait_seconds = 0.0
         self._future: Future[tuple[int, ...]] | Future[WeightWriteback] | None = None
@@ -277,6 +280,15 @@ class AsyncEplbCoordinator:
             raise RebalanceAborted("EPLB aborted on at least one rank") from cause
         return all_ready
 
+    def _install_staged(self, first: WeightWriteback) -> None:
+        for offset in range(self._install_count):
+            layer = self._layers[self.layers_installed]
+            writeback = first if offset == 0 else self.runtime.take_prefetched(layer)
+            if writeback is None:
+                raise RuntimeError("EPLB missing a staged layer after agreement")
+            self.runtime.install(layer, writeback)
+            self.layers_installed += 1
+
     def poll(self) -> bool:
         """Advance at a forward boundary. Return True when the coordinator is idle."""
         if not self.active:
@@ -292,8 +304,7 @@ class AsyncEplbCoordinator:
             self._layers = future.result()
         else:
             try:
-                self.runtime.install(vote_layer, future.result())
-                self.layers_installed += 1
+                self._install_staged(future.result())
             except Exception as error:
                 self._fatal("EPLB install failed; layout integrity unknown", error)
         self._future = None
@@ -306,14 +317,17 @@ class AsyncEplbCoordinator:
             self._enter_phase(Phase.IDLE)
             return True
 
-        # Even a prefetched layer needs its own readiness vote and install.
         self._start_stage(self._layers[self.layers_installed])
         return False
 
     def _start_stage(self, layer: int) -> None:
-        self._enter_phase(Phase.STAGING, layer)
-        self._deadline = time.monotonic() + self.timeout
         try:
+            # The broadcast plan fixes the order, and each step ID is unique
+            # even for split layers. Vote on the last step of this prefix.
+            self._install_count = self.runtime.next_install_count()
+            last = self._layers[self.layers_installed + self._install_count - 1]
+            self._enter_phase(Phase.STAGING, last)
+            self._deadline = time.monotonic() + self.timeout
             prefetched = self.runtime.take_prefetched(layer)
             if prefetched is not None:
                 self._future = Future()

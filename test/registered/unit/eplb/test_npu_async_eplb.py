@@ -1207,24 +1207,33 @@ class TestAsyncEplbTransport(unittest.TestCase):
         worker = _cpu_runtime(layers=6)
         current = worker.metadata.physical_to_logical_map_cpu
 
-        def batch(previous=None):
+        def batch(previous=None, stop=6):
             rows = deque()
-            for layer in range(1, 6):
+            for layer in range(1, stop):
                 target = current[layer].clone()
                 target[::8] = target[::8].roll(1)
                 row = worker._routing_buffers._replace(physical_to_logical=target)
                 rows.append((layer, row))
             routing = _RoutingPlan(rows, worker._routing_buffers)
             worker._plan_next(routing, previous_layer=previous)
+            worker._routing_plan = routing
             return routing.batch
 
         self.assertEqual(len(batch().rows), 2)
+        self.assertEqual(worker.next_install_count(), 1)
         later = batch(previous=0)
+        self.assertEqual(worker.next_install_count(), 2)
         self.assertEqual(later.rows, [[(0, 0)], [(1, 0)], [(2, 0)]])
         self.assertEqual([int(f[0, 0]) for f in later.fields], [1, 1, 2, 2, 3, 3])
+        batch(previous=0, stop=4)
+        self.assertEqual(worker.next_install_count(), 3)
+        worker.single_layer_updates = True
+        self.assertEqual(worker.next_install_count(), 1)
+        worker.single_layer_updates = False
         # A duplicate on another rank must stop the whole group before layer 3.
         current[3, -1] = 0
         self.assertEqual(len(batch(previous=0).rows), 2)
+        self.assertEqual(worker.next_install_count(), 1)
 
     def test_prefetched_routes_share_send_storage_without_aliasing_receives(self):
         from sglang.srt.hardware_backend.npu.eplb.runtime import _RoutingTensors
@@ -2128,6 +2137,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         control = Mock()
         control.vote.return_value = (True, False)
         runtime = Mock(world_size=2)
+        runtime.next_install_count.return_value = 1
         runtime.take_prefetched.return_value = None
         c = coordinator.AsyncEplbCoordinator(control, runtime, uses_deepep=uses_deepep)
         self.addCleanup(c.shutdown_worker)
@@ -2414,6 +2424,29 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c.runtime.install.assert_called_with(9, writeback)
         self.assertEqual(c.layers_installed, 2)
 
+    def test_grouped_install_waits_for_agreement_on_the_last_step(self):
+        c = self._staging()
+        c._layers = (7, 3, 9)
+        c.runtime.order_submissions = False
+        c.runtime.next_install_count.return_value = 3
+        live = torch.zeros(10, dtype=torch.long)
+        writes = [partial(live[layer].fill_, layer) for layer in c._layers]
+        c.runtime.stage.return_value = writes[0]
+        c.runtime.take_prefetched.side_effect = [None, *writes[1:]]
+        c.runtime.install = lambda layer, writeback: writeback()
+        c._start_stage(7)
+        c._future.result(timeout=2)
+        ready = list(c.dp_vote())
+        self.assertEqual(ready, [4, coordinator.Phase.STAGING, 9, 1, 0])
+        c.observe_dp_votes([ready, [*ready[:3], 0, 0]])
+        self.assertFalse(c.poll())
+        self.assertFalse(live.any())
+        c.observe_dp_votes([ready, ready])
+        self.assertTrue(c.poll())
+        self.assertEqual(live.tolist(), [0, 0, 0, 3, 0, 0, 0, 7, 0, 9])
+        self.assertEqual(c.layers_installed, 3)
+        c._control.vote.assert_not_called()
+
     def test_unordered_dispatch_only_tracks_stage_completion(self):
         c = self._staging()
         c.runtime.order_submissions = False
@@ -2548,6 +2581,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
         )
         moe = SimpleNamespace(
             moe_a2a_backend="ascend_ops",
+            eplb_rebalance_layers_per_chunk=None,
             eplb_rebalance_num_iterations=20,
             expert_distribution_recorder_buffer_size=10,
             ep_dispatch_algorithm="static",
@@ -2560,6 +2594,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
             layer_ids=(0,),
             weight_format_digest=b"test",
             prefetch_routes=[],
+            single_layer_updates=False,
             use_prefill_admission=False,
             p2p_batch_size=1,
             use_all_to_all=False,
@@ -2637,6 +2672,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                 (None, "use_all_to_all", None),
                 (None, "use_grouped_p2p", None),
                 (None, "prefetch_layers", None),
+                (None, "single_layer_updates", None),
             ):
                 with self.subTest(rank=failed_rank, mismatch=mismatch, op=failed_op):
                     transport.reset_mock(side_effect=True)

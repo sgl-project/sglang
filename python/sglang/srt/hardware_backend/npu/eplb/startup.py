@@ -198,6 +198,7 @@ def create_npu_async_eplb(
             pack_small_fields=parallel.nnodes == 1
             and serving_mode in ("decode", "null"),
             use_prefill_admission=use_prefill_admission,
+            single_layer_updates=moe.eplb_rebalance_layers_per_chunk == 1,
         )
         hccl_buffer_mib = _migration_buffer_mib(
             parallel.nnodes, use_all_to_all=runtime.use_all_to_all
@@ -229,6 +230,7 @@ def create_npu_async_eplb(
             "use_grouped_p2p": runtime.use_grouped_p2p,
             "staging_rows": runtime.staging_rows,
             "prefetch_layers": len(runtime.prefetch_routes),
+            "single_layer_updates": runtime.single_layer_updates,
             "HCCL_BUFFSIZE": hccl_buffer_mib,
             "warm_tp": warm_tp,
             "hccl_timeout": hccl_timeout,

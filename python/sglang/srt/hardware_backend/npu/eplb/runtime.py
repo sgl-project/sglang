@@ -206,6 +206,7 @@ class NpuEplbRuntime:
         order_submissions: bool = False,
         pack_small_fields: bool = False,
         use_prefill_admission: bool = False,
+        single_layer_updates: bool = False,
     ):
         # Peer batches must use the size checked across ranks at startup.
         self.p2p_batch_size = _hccl_batch_size(
@@ -320,6 +321,7 @@ class NpuEplbRuntime:
         self._owner_stream = self.device_module.current_stream()
         self._owner_ready = self.device_module.Event()
         self.order_submissions = order_submissions
+        self.single_layer_updates = single_layer_updates
         self.use_prefill_admission = use_prefill_admission
         self._routing_plan: _RoutingPlan | None = None
         self.stage_seconds = self.install_enqueue_seconds = 0.0
@@ -515,6 +517,22 @@ class NpuEplbRuntime:
             seen.add(partner)
         if len(plans) > 1:
             routing.batch = RotationBatch.prepare(weights, plans)
+
+    def next_install_count(self) -> int:
+        """Group only distinct layers already sharing one P2P transfer."""
+        plan = self._routing_plan
+        if (
+            self.single_layer_updates
+            or not self.use_grouped_p2p
+            or self._prefetched
+            or plan is None
+            or plan.batch is None
+        ):
+            return 1
+        count = len(plan.batch.rows)
+        # Keep the boundary that also submits the next exchange light. The
+        # last transfer can publish all its rows without starting another one.
+        return count - 1 if len(plan.host_rows) > count else count
 
     def take_prefetched(self, step: int) -> WeightWriteback | None:
         """Called after the preceding worker finished and its layer was installed."""

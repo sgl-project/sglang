@@ -43,7 +43,10 @@ def validate_async_eplb_args(cfg) -> None:
         )
     chunk_size = cfg.eplb_rebalance_layers_per_chunk
     if chunk_size not in (None, 1):
-        raise ValueError("Async NPU EPLB stages one layer per forward boundary")
+        raise ValueError(
+            "Async NPU EPLB requires --eplb-rebalance-layers-per-chunk to be "
+            "unset (automatic) or 1 (one layer per forward boundary)"
+        )
     window = cfg.expert_distribution_recorder_buffer_size
     interval = cfg.eplb_rebalance_num_iterations
     if interval <= 0 or (window is not None and not 0 < window <= interval):
