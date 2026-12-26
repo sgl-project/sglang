@@ -352,7 +352,9 @@ def _checkpoint_batch(*, lease, spare_slots=None, level=3, turns=(None, None)):
     band's takes, per request what the tree holds for it, and the free slots."""
     setup_allocator_context()
     _, allocator, cache = build_mamba_cache(page_size=1)
-    cache.components[ComponentType.MAMBA].checkpoints_level = level
+    mamba = cache.components[ComponentType.MAMBA]
+    mamba.checkpoints_level = level
+    mamba.publishes_prompt_end = False
     reqs = [_running_req(cache, 100 * (i + 1)) for i in range(len(turns))]
     for req, turn in zip(reqs, turns):
         if turn is not None:
@@ -459,9 +461,6 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
     def test_deferred_checkpoints_lease_no_state_slot(self):
-        """Below checkpoint level 3 a running request away from a branching
-        point publishes no state, so its checkpoint takes no slot and the batch
-        leases none, as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
         self.assertEqual(takes, [])
         self.assertEqual(

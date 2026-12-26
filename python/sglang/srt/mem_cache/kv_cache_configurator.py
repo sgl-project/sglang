@@ -78,6 +78,11 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.index_pool_ring import (
+    hy4_flash_indexpool_ring_spec,
+    indexpool_bytes_per_row,
+    indexpool_ring_rows,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -2979,6 +2984,10 @@ class KVCacheConfigurator:
         skip_kv_layers = dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
+        indexpool_layer_ids, indexpool_mrope = hy4_flash_indexpool_ring_spec(self)
+        if indexpool_layer_ids:
+            pool_kwargs["indexpool_layer_ids"] = indexpool_layer_ids
+            pool_kwargs["indexpool_mrope"] = indexpool_mrope
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3548,6 +3557,24 @@ class KVCacheConfigurator:
         )
         return nbytes
 
+    def _hy4_flash_indexpool_ring_bytes(self) -> int:
+        layer_ids, has_mrope = hy4_flash_indexpool_ring_spec(self)
+        if not layer_ids:
+            return 0
+        configured = get_schedule().max_running_requests
+        max_num_reqs = (
+            4096 if configured is None else max(1, configured // self.attn_dp_size)
+        )
+        # Match req_to_token.shape[0], including its padding row at index zero.
+        req_to_token_rows = (
+            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+        )
+        return indexpool_ring_rows(req_to_token_rows) * indexpool_bytes_per_row(
+            len(layer_ids),
+            get_dsa_index_head_dim(self.model_config.hf_config),
+            has_mrope,
+        )
+
     def _hybrid_full_attention_pool_class(self) -> type:
         if self.use_mla_backend and is_deepseek_dsa(self.model_config.hf_config):
             if (
@@ -3966,14 +3993,20 @@ class KVCacheConfigurator:
             rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
-        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb
+        hy4_flash_indexpool_gb = self._hy4_flash_indexpool_ring_bytes() / (1 << 30)
+        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb + hy4_flash_indexpool_gb
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
             # The multimodal reservation, draft KV ring, and DFLY buffers come
             # out of the budget at any fraction, so the fraction has to leave
             # room for them as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + hyv4_dfly_buffer_gb
+            reserved_gb = (
+                mm_reservation_gb
+                + draft_kv_ring_gb
+                + hyv4_dfly_buffer_gb
+                + hy4_flash_indexpool_gb
+            )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
@@ -4345,9 +4378,11 @@ class KVCacheConfigurator:
                 self._kv_layer_decls(),
                 page_size=self.page_size,
                 fused_draft=placement,
-                speculative_num_draft_tokens=None
-                if _pd_prefill_skips_mamba_spec_state()
-                else max_speculative_num_draft_tokens(),
+                speculative_num_draft_tokens=(
+                    None
+                    if _pd_prefill_skips_mamba_spec_state()
+                    else max_speculative_num_draft_tokens()
+                ),
             )
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 
@@ -4363,13 +4398,15 @@ class KVCacheConfigurator:
                 self.model_config.context_len
             ),
             pre_alloc_rows=pre_alloc,
-            max_running_requests=None
-            if requested is None
-            else max(1, requested // self.attn_dp_size),
+            max_running_requests=(
+                None if requested is None else max(1, requested // self.attn_dp_size)
+            ),
             max_total_tokens=schedule.max_total_tokens,
-            state_slots=None
-            if schedule.max_mamba_cache_size is None
-            else schedule.max_mamba_cache_size // self.attn_dp_size,
+            state_slots=(
+                None
+                if schedule.max_mamba_cache_size is None
+                else schedule.max_mamba_cache_size // self.attn_dp_size
+            ),
             state_share=ratio / (1 + ratio),
             state_strategy=StateSlotStrategy(
                 radix_cache=not get_memory().disable_radix_cache,

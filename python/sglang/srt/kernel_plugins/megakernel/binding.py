@@ -917,6 +917,7 @@ class ForwardAdapters(Protocol):
         self, architectures: Optional[list[str]], kind: str = ""
     ) -> type: ...
     def tensor_entry(self, kind: int, binding: MegakernelBinding) -> Any: ...
+    def supports_tensor_verify(self, tensor_entry: Any, *, spec_name: str) -> bool: ...
     def build_widths(
         self, max_rows: int, tokens: int, architectures: Any, *, is_draft: bool
     ) -> tuple[int, ...]: ...
@@ -1198,17 +1199,27 @@ class ForwardBinding(ProviderBinding):
             )(model=model, role="draft" if is_draft else "target")
             if isinstance(binding, MegakernelBinding):
                 binding.is_capturing = self.is_capturing
+            tensor_entry = (
+                self.adapters.tensor_entry(options.tensor_verify_binding_kind, binding)
+                if tensor_verify
+                else None
+            )
             return (
                 tokens,
-                tensor_verify,
+                tensor_entry,
                 binding,
                 deadline_s(get_device().watchdog_timeout),
                 self.free_memory(),
             )
 
-        tokens, tensor_verify, binding, timeout, free_before = _local_phase(
+        tokens, tensor_entry, binding, timeout, free_before = _local_phase(
             "model validation", preflight
         )
+        # The adapter may need TP agreement. All ranks must finish preflight first.
+        if tensor_entry is not None and not self.adapters.supports_tensor_verify(
+            tensor_entry, spec_name=spec.name
+        ):
+            return None
         context = BuildContext(
             widths=self.adapters.build_widths(
                 spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1220,13 +1231,8 @@ class ForwardBinding(ProviderBinding):
             else binding,
         )
         start = time.perf_counter()
-        tensor_entry = None
 
         def build_verify():
-            nonlocal tensor_entry
-            tensor_entry = self.adapters.tensor_entry(
-                options.tensor_verify_binding_kind, binding
-            )
             weights = tensor_entry.weights_view(
                 int(get_model().context_length), query_width=tokens
             )
@@ -1300,7 +1306,7 @@ class ForwardBinding(ProviderBinding):
             context=context,
             bind=bind,
             stage_dispatch=stage_dispatch,
-            build_override=build_verify if tensor_verify else None,
+            build_override=build_verify if tensor_entry is not None else None,
         )
 
 
