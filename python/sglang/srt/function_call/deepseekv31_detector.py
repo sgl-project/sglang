@@ -11,9 +11,13 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import _is_complete_json
 
 logger = logging.getLogger(__name__)
+
+_CALL_HEADER = re.compile(r"<｜tool▁call▁begin｜>(.*?)<｜tool▁sep｜>\s*", re.DOTALL)
+_CALL_END_TOKEN = "<｜tool▁call▁end｜>"
+_CALL_END = re.compile(r"\s*" + _CALL_END_TOKEN)
+_DECODER = json.JSONDecoder()
 
 
 class DeepSeekV31Detector(BaseFormatDetector):
@@ -46,12 +50,6 @@ class DeepSeekV31Detector(BaseFormatDetector):
         super().__init__()
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
-        self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
-        self.func_detail_regex = (
-            r"<｜tool▁call▁begin｜>(.*)<｜tool▁sep｜>(.*)<｜tool▁call▁end｜>"
-        )
-        self._last_arguments = ""
-        self.current_tool_id = -1
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a deepseek format tool call."""
@@ -67,20 +65,28 @@ class DeepSeekV31Detector(BaseFormatDetector):
         """
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
-        if self.bot_token not in text:
+        if idx == -1:
             return StreamingParseResult(normal_text=normal_text, calls=[])
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
         calls = []
         try:
-            for match_result in match_result_list:
-                # Get function name
-                func_detail = re.search(self.func_detail_regex, match_result, re.DOTALL)
-                func_name = func_detail.group(1)
-                func_args = func_detail.group(2)
-                func_args = json.loads(func_args)
-                # construct match_result for parse_base_json
-                match_result = {"name": func_name, "parameters": func_args}
-                calls.extend(self.parse_base_json(match_result, tools))
+            last_end = text.rfind(_CALL_END_TOKEN)
+            while header := _CALL_HEADER.search(text, idx, last_end):
+                # Markers inside a JSON string are part of the argument value.
+                try:
+                    args, end = _DECODER.raw_decode(text, header.end())
+                except json.JSONDecodeError:
+                    # Keep completed calls if a later argument was cut short.
+                    if calls:
+                        break
+                    raise
+                if end > last_end:
+                    break
+                closing = _CALL_END.match(text, end)
+                if not closing:
+                    return StreamingParseResult(normal_text=text)
+                action = {"name": header.group(1).strip(), "parameters": args}
+                calls.extend(self.parse_base_json(action, tools))
+                idx = closing.end()
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
@@ -103,23 +109,15 @@ class DeepSeekV31Detector(BaseFormatDetector):
 
         if not has_tool_call:
             self._buffer = ""
-            for e_token in [self.eot_token, "<｜tool▁call▁end｜>"]:
+            for e_token in [self.eot_token, _CALL_END_TOKEN]:
                 if e_token in new_text:
                     new_text = new_text.replace(e_token, "")
             return StreamingParseResult(normal_text=new_text)
 
         calls: list[ToolCallItem] = []
         try:
-            # Non-greedy, so a buffer holding several calls matches the first one.
-            partial_match = re.search(
-                pattern=r"<｜tool▁call▁begin｜>(.*?)<｜tool▁sep｜>(.*?)(<｜tool▁call▁end｜>|$)",
-                string=current_text,
-                flags=re.DOTALL,
-            )
-            if partial_match:
-                func_name = partial_match.group(1).strip()
-                func_args_raw = partial_match.group(2).strip()
-                is_tool_end = partial_match.group(3)
+            if header := _CALL_HEADER.search(current_text):
+                func_name = header.group(1).strip()
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -148,11 +146,12 @@ class DeepSeekV31Detector(BaseFormatDetector):
                         "arguments": {},
                     }
                 else:
-                    argument_diff = (
-                        func_args_raw[len(self._last_arguments) :]
-                        if func_args_raw.startswith(self._last_arguments)
-                        else func_args_raw
-                    )
+                    try:
+                        args, end = _DECODER.raw_decode(current_text, header.end())
+                    except json.JSONDecodeError:
+                        end = None
+                    sent = len(self.streamed_args_for_tool[self.current_tool_id])
+                    argument_diff = current_text[header.end() + sent : end].rstrip()
 
                     if argument_diff:
                         calls.append(
@@ -162,33 +161,18 @@ class DeepSeekV31Detector(BaseFormatDetector):
                                 parameters=argument_diff,
                             )
                         )
-                        self._last_arguments += argument_diff
                         self.streamed_args_for_tool[self.current_tool_id] += (
                             argument_diff
                         )
 
-                    if _is_complete_json(func_args_raw):
-                        # Update the stored arguments
-                        try:
-                            parsed_args = json.loads(func_args_raw)
-                            self.prev_tool_call_arr[self.current_tool_id][
-                                "arguments"
-                            ] = parsed_args
-                        except json.JSONDecodeError:
-                            pass
-
-                        # Find the end of the current tool call and remove only that part from buffer
-                        if is_tool_end:
-                            # Remove the completed tool call from buffer, keep any remaining content
-                            self._buffer = current_text[partial_match.end(3) :]
-                        else:
-                            self._buffer = ""
-
-                        result = StreamingParseResult(normal_text="", calls=calls)
-                        self.current_tool_id += 1
-                        self._last_arguments = ""
-                        self.current_tool_name_sent = False
-                        return result
+                    if end is not None:
+                        self.prev_tool_call_arr[self.current_tool_id]["arguments"] = (
+                            args
+                        )
+                        if closing := _CALL_END.match(current_text, end):
+                            self._buffer = current_text[closing.end() :]
+                            self.current_tool_id += 1
+                            self.current_tool_name_sent = False
 
             return StreamingParseResult(normal_text="", calls=calls)
 
