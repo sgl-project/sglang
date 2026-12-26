@@ -1809,6 +1809,17 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         """Restore canonical destinations for loader-free P2P/RDMA refits."""
+        for param in (layer.w13_weight, layer.w2_weight):
+            if getattr(param, "is_shuffled", False):
+                from sglang.srt.layers.quantization.fp8_utils import (
+                    unshuffle_aiter_fp8_weight,
+                )
+
+                # The post-load pass shuffles every expert, rewritten or not.
+                rows = unshuffle_aiter_fp8_weight(param.data.view(torch.uint8))
+                param.data.copy_(rows.view(param.dtype))
+                param.is_shuffled = False
+
         if self.use_flashinfer_batch_invariant and layer.moe_runner_config.is_gated:
             with self._w13_bi_lock:
                 if self._w13_bi_interleaved:
