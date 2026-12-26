@@ -291,47 +291,224 @@ class LRUFileEvictor:
                 self._total_bytes -= size
 
     def touch(
-        self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
-    ) -> None:
+        self,
+        suffixed_key: str,
+        tensor_path: str,
+        *,
+        size: Optional[int] = None,
+        on_present: Optional[Callable[[str], None]] = None,
+    ) -> bool:
         """Mark a page MRU, adopting an untracked on-disk file if needed.
 
-        Pass ``size`` when the caller already knows the on-disk size; it also
-        corrects a stale accounted size.
+        Returns ``True`` if the page is present (and matches ``size`` when
+        provided), ``False`` if it is missing, size-mismatched, or has an
+        in-flight write reservation. When ``on_present`` is provided, it is
+        invoked with ``suffixed_key`` while holding ``self._lock`` so
+        metadata publication is serialized with eviction. ``on_present`` must
+        not re-enter ``LRUFileEvictor`` or acquire write locks.
+
+        Non-``FileNotFoundError`` ``OSError`` from ``stat`` propagates when
+        ``size`` is provided so callers do not overwrite or unlink a healthy
+        page on transient I/O errors.
         """
         if not self._eviction_enabled:
-            return
-        if size is None:
-            with self._lock:
-                if suffixed_key in self._lru:
-                    self._lru.move_to_end(suffixed_key, last=True)
-                    return
-            try:
-                size = os.path.getsize(tensor_path)
-            except OSError:
-                return
+            if size is not None:
+                try:
+                    actual = os.path.getsize(tensor_path)
+                except FileNotFoundError:
+                    if self._on_evict is not None:
+                        self._on_evict(suffixed_key)
+                    return False
+                if actual != size:
+                    return False
+            if on_present is not None:
+                on_present(suffixed_key)
+            return True
+
         with self._lock:
+            if suffixed_key in self._pending_writes:
+                return False
+            if size is None and suffixed_key in self._lru:
+                self._lru.move_to_end(suffixed_key, last=True)
+                if on_present is not None:
+                    on_present(suffixed_key)
+                return True
+            try:
+                actual = os.path.getsize(tensor_path)
+            except FileNotFoundError:
+                previous = self._lru.pop(suffixed_key, None)
+                if previous is not None:
+                    self._total_bytes -= previous
+                if self._on_evict is not None:
+                    self._on_evict(suffixed_key)
+                return False
+            except OSError:
+                if size is not None:
+                    raise
+                return False
+            if size is not None and actual != size:
+                return False
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous
-            self._lru[suffixed_key] = size
-            self._total_bytes += size
+            self._lru[suffixed_key] = actual
+            self._total_bytes += actual
+            if on_present is not None:
+                on_present(suffixed_key)
+            return True
 
-    def forget(self, suffixed_key: str) -> bool:
+    def touch_or_remove_corrupt(
+        self,
+        suffixed_key: str,
+        tensor_path: str,
+        expected_bytes: int,
+        *,
+        on_present: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Atomically keep a replaced valid page or remove a corrupt one.
+
+        Returns ``True`` if ``tensor_path`` now has ``expected_bytes`` (the
+        page was replaced after a reader opened an older copy); otherwise
+        unlinks a confirmed size-mismatched file, drops accounting, invokes
+        ``_on_evict``, and returns ``False``. Transient ``OSError`` during
+        ``stat`` does not unlink the file.
+        """
+
+        def _drop_locked() -> None:
+            if self._eviction_enabled:
+                previous = self._lru.pop(suffixed_key, None)
+                if previous is not None:
+                    self._total_bytes -= previous
+            if self._on_evict is not None:
+                self._on_evict(suffixed_key)
+
+        def _body() -> bool:
+            if self._eviction_enabled and suffixed_key in self._pending_writes:
+                return False
+            try:
+                actual = os.path.getsize(tensor_path)
+            except FileNotFoundError:
+                _drop_locked()
+                return False
+            except OSError as exc:
+                logger.warning(
+                    "Failed to stat corrupt HiCacheFastFile page %s: %s",
+                    tensor_path,
+                    exc,
+                )
+                if self._on_evict is not None:
+                    self._on_evict(suffixed_key)
+                return False
+            if actual == expected_bytes:
+                if self._eviction_enabled:
+                    previous = self._lru.pop(suffixed_key, None)
+                    if previous is not None:
+                        self._total_bytes -= previous
+                    self._lru[suffixed_key] = actual
+                    self._total_bytes += actual
+                if on_present is not None:
+                    on_present(suffixed_key)
+                return True
+            try:
+                os.remove(tensor_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove corrupt HiCacheFastFile page %s: %s",
+                    tensor_path,
+                    exc,
+                )
+                if self._on_evict is not None:
+                    self._on_evict(suffixed_key)
+                return False
+            _drop_locked()
+            return False
+
+        if not self._eviction_enabled:
+            return _body()
+        with self._lock:
+            return _body()
+
+    def check_exists(
+        self,
+        suffixed_key: str,
+        tensor_path: str,
+        *,
+        on_present: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Check whether ``tensor_path`` exists, optionally recording metadata.
+
+        Uses lock-free checks when ``on_present`` is unset or on misses so
+        parallel existence queries are not serialized behind ``self._lock``.
+        """
+        if on_present is None:
+            return os.path.exists(tensor_path)
+        if not os.path.exists(tensor_path):
+            return False
+        if not self._eviction_enabled:
+            on_present(suffixed_key)
+            return True
+        with self._lock:
+            if suffixed_key in self._pending_writes:
+                return False
+            if suffixed_key in self._lru or os.path.exists(tensor_path):
+                on_present(suffixed_key)
+                return True
+            return False
+
+    def for_each_tracked(self, callback: Callable[[str], None]) -> bool:
+        """Invoke ``callback(suffixed_key)`` for each tracked non-pending key
+        under ``self._lock``. ``callback`` must not re-enter ``LRUFileEvictor``
+        or acquire write locks. Returns ``False`` if eviction is disabled."""
+        if not self._eviction_enabled:
+            return False
+        with self._lock:
+            for suffixed_key in self._lru:
+                if suffixed_key not in self._pending_writes:
+                    callback(suffixed_key)
+        return True
+
+    def forget(
+        self, suffixed_key: str, tensor_path: Optional[str] = None
+    ) -> bool:
         """Drop the accounting of a page that is missing or was removed.
 
         An in-flight reservation is kept: a reader can miss the file between
-        ``reserve`` and the rename that publishes it.
+        ``reserve`` and the rename that publishes it. When ``tensor_path`` is
+        given, also verifies via ``os.stat`` under ``self._lock`` that the file
+        is definitively absent (``FileNotFoundError``), so a late ``ENOENT`` or
+        transient ``OSError`` (e.g. ``EIO``) cannot drop a live page.
         """
         if not self._eviction_enabled:
+            if self._on_evict is not None:
+                if tensor_path is not None:
+                    try:
+                        os.stat(tensor_path)
+                        return False
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        return False
+                self._on_evict(suffixed_key)
             return False
         with self._lock:
             if suffixed_key in self._pending_writes:
                 return False
+            if tensor_path is not None:
+                try:
+                    os.stat(tensor_path)
+                    return False
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False
             size = self._lru.pop(suffixed_key, None)
-            if size is None:
-                return False
-            self._total_bytes -= size
-            return True
+            if size is not None:
+                self._total_bytes -= size
+            if self._on_evict is not None:
+                self._on_evict(suffixed_key)
+            return size is not None
 
     def clear_storage(self) -> bool:
         """Remove this namespace's pages and temp files and reset bookkeeping.

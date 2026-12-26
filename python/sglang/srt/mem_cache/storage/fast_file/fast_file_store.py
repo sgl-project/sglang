@@ -148,6 +148,9 @@ class HiCacheFastFile(HiCacheFile):
         self._prefetch_bandwidth: list[float] = []
         self._backup_bandwidth: list[float] = []
 
+        self._metadata_add: Optional[Callable[[str], None]] = (
+            self.metadata_cache.add if self.metadata_cache is not None else None
+        )
         self._evictor = LRUFileEvictor(
             self.file_path,
             self.config_suffix,
@@ -158,7 +161,9 @@ class HiCacheFastFile(HiCacheFile):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
-        if self.metadata_cache is not None:
+        if self.metadata_cache is not None and not self._evictor.for_each_tracked(
+            self.metadata_cache.add
+        ):
             self._scan_existing_files_to_metadata_cache()
         self._read_executor: Optional[ThreadPoolExecutor] = None
         if self.read_workers > 1:
@@ -402,9 +407,7 @@ class HiCacheFastFile(HiCacheFile):
             finally:
                 os.close(fd)
         except FileNotFoundError:
-            if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
-            self._evictor.forget(suffixed)
+            self._evictor.forget(suffixed, tensor_path)
             logger.warning("Failed to fetch %s from HiCacheFastFile storage.", key)
             return False
         except _CorruptPageError as exc:
@@ -416,35 +419,19 @@ class HiCacheFastFile(HiCacheFile):
                 self.metadata_cache.remove(suffixed)
             logger.warning("Failed to read HiCacheFastFile page %s: %s", key, exc)
             return False
-        self._evictor.touch(suffixed, tensor_path)
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
+        self._evictor.touch(suffixed, tensor_path, on_present=self._metadata_add)
         return True
 
     def _remove_corrupt_page(
         self, suffixed: str, tensor_path: str, expected_bytes: int
     ) -> None:
-        if self.metadata_cache is not None:
-            self.metadata_cache.remove(suffixed)
         with self._write_lock_for(suffixed):
-            try:
-                if os.path.getsize(tensor_path) == expected_bytes:
-                    # A writer replaced the page after the reader opened it.
-                    self._evictor.touch(suffixed, tensor_path, size=expected_bytes)
-                    if self.metadata_cache is not None:
-                        self.metadata_cache.add(suffixed)
-                    return
-                os.remove(tensor_path)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.warning(
-                    "Failed to remove corrupt HiCacheFastFile page %s: %s",
-                    tensor_path,
-                    exc,
-                )
-                return
-            self._evictor.forget(suffixed)
+            self._evictor.touch_or_remove_corrupt(
+                suffixed,
+                tensor_path,
+                expected_bytes,
+                on_present=self._metadata_add,
+            )
 
     def _write_page_buffers(
         self, key: str, buffers: list[memoryview]
@@ -464,12 +451,22 @@ class HiCacheFastFile(HiCacheFile):
                 logger.error("Failed to stat HiCacheFastFile page %s: %s", key, exc)
                 return False, 0
             if actual_bytes == value_bytes:
-                logger.debug("Key %s already exists. Skipped.", key)
-                self._evictor.touch(suffixed, tensor_path, size=value_bytes)
-                if self.metadata_cache is not None:
-                    self.metadata_cache.add(suffixed)
-                return True, 0
-            if actual_bytes is not None:
+                try:
+                    kept = self._evictor.touch(
+                        suffixed,
+                        tensor_path,
+                        size=value_bytes,
+                        on_present=self._metadata_add,
+                    )
+                except OSError as exc:
+                    logger.error(
+                        "Failed to revalidate HiCacheFastFile page %s: %s", key, exc
+                    )
+                    return False, 0
+                if kept:
+                    logger.debug("Key %s already exists. Skipped.", key)
+                    return True, 0
+            elif actual_bytes is not None:
                 logger.warning(
                     "Replacing wrong-sized HiCacheFastFile page %s: expected %d bytes, "
                     "found %d",
@@ -488,6 +485,8 @@ class HiCacheFastFile(HiCacheFile):
         fd = -1
         try:
             if not self._evictor.reserve(suffixed, value_bytes, key=key):
+                if self.metadata_cache is not None:
+                    self.metadata_cache.remove(suffixed)
                 return False, 0
             reserved = True
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -685,20 +684,20 @@ class HiCacheFastFile(HiCacheFile):
         suffixed = self._get_suffixed_key(key)
         if self.metadata_cache is not None and self.metadata_cache.contains(suffixed):
             return True
-        if not os.path.exists(self._page_path(suffixed)):
-            return False
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
-        return True
+        return self._evictor.check_exists(
+            suffixed, self._page_path(suffixed), on_present=self._metadata_add
+        )
 
     def _present_filename(self, filename: str) -> Optional[str]:
         stem = filename[:-4]
         if self.metadata_cache is not None and self.metadata_cache.contains(stem):
             return filename
-        if not os.path.exists(os.path.join(self.file_path, filename)):
+        if not self._evictor.check_exists(
+            stem,
+            os.path.join(self.file_path, filename),
+            on_present=self._metadata_add,
+        ):
             return None
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(stem)
         return filename
 
     def _collect_existing_component_keys(
