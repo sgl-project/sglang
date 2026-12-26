@@ -280,6 +280,8 @@ _EXPORTS: dict[str, str] = {
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
+    "can_use_unit_range_norm": "layout.unit_range_triton",
+    "unit_range_norm": "layout.unit_range_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
     "fused_qknorm_rope_out_of_place_qkv": "rope.qknorm_rope_jit",
     "vdn_delta_factors": "attention.vdn_delta_factors_jit",
@@ -528,6 +530,7 @@ _register(
     spec.CUDA_SM100_TO_SM103,
 )
 _register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("unit_range_norm", KernelBackend.TRITON)
 _register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 for _op, _symbol in (
     ("flux2_layernorm_modulate_fp8_quant", "fused_layernorm_modulate_fp8_quant_raw"),
