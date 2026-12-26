@@ -82,6 +82,11 @@ def npu_wrapper_rmsnorm_forward(func):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
+            # add_rmsnorm_bias (unlike torch_npu.npu_add_rms_norm, which
+            # tolerates non-contiguous inputs) returns wrong results when the
+            # residual view is non-contiguous — force a dense copy, same as x.
+            if not residual.is_contiguous():
+                residual = residual.contiguous()
             from sgl_kernel_npu.operators.norm import add_rmsnorm_bias
 
             out, residual_out = add_rmsnorm_bias(
@@ -202,6 +207,67 @@ class ModelSlimConfig(QuantizationConfig):
         "vision_tower": {"attn.qkv_proj": "wqkv", "attn.proj": "wo"},
         "mm_projector": {"attn.qkv_proj": "wqkv", "attn.proj": "wo"},
     }
+    # LayerNorm keys that contain "norm.bias" without being RMSNorm biases.
+    _LAYERNORM_BIAS_SUFFIXES = (
+        ".indexer.k_norm.bias",
+        ".visual.merger.post_projection_norm.bias",
+    )
+
+    @staticmethod
+    def _hf_config_value(hf_config: Any, key: str, default: Any = None) -> Any:
+        """Read ``key`` from an attribute-style, dict-style, or nested config.
+
+        Multimodal checkpoints often nest the text model's parameters in a
+        ``text_config``, so both the config itself and its ``text_config``
+        (attribute- or dict-style) are consulted. Returns ``default`` when
+        the key is absent everywhere.
+        """
+        if isinstance(hf_config, dict):
+            configs = (hf_config, hf_config.get("text_config"))
+        else:
+            configs = (hf_config, getattr(hf_config, "text_config", None))
+        for cfg in configs:
+            if cfg is None:
+                continue
+            if isinstance(cfg, dict):
+                if key in cfg:
+                    return cfg[key]
+            elif hasattr(cfg, key):
+                return getattr(cfg, key)
+        return default
+
+    @classmethod
+    def _is_rmsnorm_bias_key(cls, name: Any, hf_config: Any) -> bool:
+        """Whether ``name`` is a genuine RMSNorm-with-bias quant target.
+
+        ``_patch_rmsnorm_with_bias`` only patches the ``RMSNorm`` class:
+        LayerNorm instances are never patched (they keep their own
+        forward), so a false-positive key does not remove LayerNorm's
+        mean subtraction — it would only make ``RMSNorm`` instances
+        carry unnecessary bias handling. Keeping the decision exact
+        avoids that unnecessary path; the DSA indexer k_norm and the GLM
+        vision merger post_projection_norm are LayerNorms unless the
+        hf config selects an RMSNorm k_norm
+        (``index_k_norm_type == "rms"``, e.g. GigaChat-4).
+        """
+        if not isinstance(name, str) or "norm.bias" not in name:
+            return False
+        if name.endswith(cls._LAYERNORM_BIAS_SUFFIXES):
+            if name.endswith(".indexer.k_norm.bias"):
+                if hf_config is None:
+                    # No config to consult: the norm type is undetermined,
+                    # so preserve the pre-guard behavior (patch) rather
+                    # than risk silently dropping a genuine RMSNorm bias.
+                    return True
+                # RMSNorm k_norm when the config says so; LayerNorm
+                # otherwise, including when the key is absent — the same
+                # "layer" default the indexer itself builds with.
+                k_norm_type = cls._hf_config_value(
+                    hf_config, "index_k_norm_type", default="layer"
+                )
+                return k_norm_type == "rms"
+            return False
+        return True
 
     def __init__(self, quant_config: Optional[Dict[str, Any]] = None):
         super().__init__()
@@ -252,7 +318,14 @@ class ModelSlimConfig(QuantizationConfig):
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
 
-        if any("norm.bias" in name for name in self.quant_description.keys()):
+        # LayerNorm submodules that merely match "norm.bias": patching them
+        # with the RMSNorm-with-bias forward would silently drop the
+        # subtract-mean term. Keyed off the hf config (index_k_norm_type)
+        # rather than key suffixes so RMSNorm k_norm biases stay covered.
+        if any(
+            self._is_rmsnorm_bias_key(name, hf_config)
+            for name in self.quant_description.keys()
+        ):
             _patch_rmsnorm_with_bias()
         # Share DSpark path remapping while retaining config-specific suffixes,
         # checkpoint keys, and the precedence of explicitly configured aliases.
