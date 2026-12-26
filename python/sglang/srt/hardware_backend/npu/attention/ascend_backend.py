@@ -960,18 +960,12 @@ class AscendAttnBackend(AttentionBackend):
         # Data-driven branch: take the CPU-mirror path whenever the mirror is
         # present, instead of statically gating on needs_cpu_seq_lens. When the
         # mirror is absent (true mirrorless), fall through to the else branch.
-        # QFA uses device lengths even when the hybrid linear backend needs a CPU mirror.
-        # For CANN FlashAttn prefill, seqused_kv bounds accesses to the page table.
-        # Use its full width to avoid reading a device scalar for a Python slice.
-        use_full_flash_attn_block_table = (
-            metadata.attention_path is _AttentionPath.FLASH_ATTN
-            and forward_batch.forward_mode == ForwardMode.EXTEND
-        )
+        # Paged FlashAttention bounds accesses with device-side seqused_kv, so
+        # it can use the full table without reading a device scalar for slicing.
         if (
             forward_batch.seq_lens_cpu is not None
             and not dense_mla_dcp_partial
-            and metadata.attention_path is not _AttentionPath.QUANT_FLASH_ATTN
-            and not use_full_flash_attn_block_table
+            and not metadata.uses_paged_flash_attn
         ):
             if forward_batch.forward_mode.is_target_verify():
                 if (
