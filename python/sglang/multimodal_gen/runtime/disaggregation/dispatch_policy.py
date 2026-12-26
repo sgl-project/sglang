@@ -34,7 +34,7 @@ class RoundRobin(DispatchPolicy):
 
 
 class MaxFreeSlotsFirst(DispatchPolicy):
-    """Dispatch to the instance with the most free slots."""
+    """Dispatch to the instance with the most free slots, rotating ties."""
 
     def __init__(self, num_instances: int):
         super().__init__(num_instances)
@@ -43,21 +43,13 @@ class MaxFreeSlotsFirst(DispatchPolicy):
 
     def select_with_capacity(self, free_slots: list[int]) -> int | None:
         with self._lock:
-            best_id = -1
-            best_free = 0
-            for i in range(self._num_instances):
-                if free_slots[i] > best_free:
-                    best_free = free_slots[i]
-                    best_id = i
-                elif free_slots[i] == best_free and best_free > 0:
-                    if i == (self._tiebreak % self._num_instances):
-                        best_id = i
-
-            self._tiebreak += 1
-
-            if best_id < 0:
+            best_free = max(free_slots[i] for i in range(self._num_instances))
+            if best_free <= 0:
                 return None
-            return best_id
+            tied = [i for i in range(self._num_instances) if free_slots[i] == best_free]
+            chosen = tied[self._tiebreak % len(tied)]
+            self._tiebreak += 1
+            return chosen
 
 
 class PoolDispatcher:

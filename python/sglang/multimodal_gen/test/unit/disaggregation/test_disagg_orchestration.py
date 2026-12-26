@@ -14,6 +14,9 @@ import zmq
 
 from sglang.multimodal_gen.configs.sample.wan import WanT2V_1_3B_SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation import orchestrator
+from sglang.multimodal_gen.runtime.disaggregation.dispatch_policy import (
+    MaxFreeSlotsFirst,
+)
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import DiffusionServer
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
@@ -25,6 +28,16 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     encode_transfer_msg,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import Req
+
+
+def test_max_free_slots_rotates_ties_across_tied_workers():
+    """Ties for the most free slots rotate across every tied instance."""
+    slots = [0, 1, 3, 3, 0, 2, 3, 3]
+    policy = MaxFreeSlotsFirst(len(slots))
+    expected = [2, 3, 6, 7, 2, 3, 6, 7]
+
+    assert [policy.select_with_capacity(slots) for _ in range(8)] == expected
+    assert policy.select_with_capacity([0] * len(slots)) is None
 
 
 @pytest.mark.parametrize("split", [False, True])
