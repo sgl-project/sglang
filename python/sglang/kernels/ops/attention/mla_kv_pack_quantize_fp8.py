@@ -10,6 +10,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.target_info import cuda_capability_geq
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -29,6 +30,18 @@ def _head_offsets(row_mask, DIM: tl.constexpr):
     if DIM != BLOCK_DIM:
         mask = mask & (cols[None, :] < DIM)
     return cols, mask
+
+
+@triton.jit
+def _quantize_fp8(x, scale_inv, FP8_DTYPE: tl.constexpr):
+    scaled = x.to(tl.float32) * scale_inv
+    if FP8_DTYPE == tl.float8e5 and not cuda_capability_geq(9):
+        # The software cast can round a NaN to 0x80 (-0) even after a
+        # NaN-preserving clamp. Select the E5M2 NaN encoding after conversion.
+        clamped = tl.clamp(scaled, -57344.0, 57344.0)
+        bits = clamped.to(FP8_DTYPE).to(tl.uint8, bitcast=True)
+        return tl.where(scaled != scaled, 0x7F, bits).to(FP8_DTYPE, bitcast=True)
+    return scaled.to(FP8_DTYPE)
 
 
 @triton.jit
@@ -74,9 +87,9 @@ def _v0_kernel(
     k_pe = tl.load(k_pe_ptr + pe_off, mask=rope_mask)
     v_off = t_idx[:, None] * v_stride_t + pid_h * v_stride_h + v_idx[None, :]
     v = tl.load(v_ptr + v_off, mask=v_mask)
-    k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
+    k_nope_fp8 = _quantize_fp8(k_nope, k_scale_inv, FP8_DTYPE)
+    k_pe_fp8 = _quantize_fp8(k_pe, k_scale_inv, FP8_DTYPE)
+    v_fp8 = _quantize_fp8(v, v_scale_inv, FP8_DTYPE)
     k_out_base = t_idx[:, None] * k_out_stride_t + pid_h * k_out_stride_h
     tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=nope_mask)
     tl.store(
@@ -140,9 +153,9 @@ def _v1_flat_kernel(
     k_pe = tl.load(k_pe_ptr + pe_off, mask=rope_mask)
     v_off = t_idx[:, None] * v_stride_t + h_idx[:, None] * v_stride_h + v_idx[None, :]
     v = tl.load(v_ptr + v_off, mask=v_mask)
-    k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
-    v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
+    k_nope_fp8 = _quantize_fp8(k_nope, k_scale_inv, FP8_DTYPE)
+    k_pe_fp8 = _quantize_fp8(k_pe, k_scale_inv, FP8_DTYPE)
+    v_fp8 = _quantize_fp8(v, v_scale_inv, FP8_DTYPE)
     k_out_base = t_idx[:, None] * k_out_stride_t + h_idx[:, None] * k_out_stride_h
     tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=nope_mask)
     tl.store(
