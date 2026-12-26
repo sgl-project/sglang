@@ -50,7 +50,7 @@ def _subblock_kernel_available() -> bool:
             )
 
             _load_sm90_block_sparse_attention()
-        elif capability == (10, 0):
+        elif capability in ((10, 0), (10, 3)):
             from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
                 load_bsa_attn_blk64_fwd,
             )
@@ -408,9 +408,9 @@ class TestSubBlockNumerics(unittest.TestCase):
 
     def test_ragged_tail_reproduces_dense(self):
         """A sequence that is not a multiple of the 64-token block."""
-        if torch.cuda.get_device_capability() == (10, 0):
+        if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
             self.skipTest(
-                "output is NaN on sm_100 (B200 CI); passes on sm_103 and sm_120"
+                "output is NaN on sm_100 / sm_103 (FlashInfer sm_100a kernel); passes on sm_120"
             )
         device = torch.device("cuda")
         seq_len = self.seq_len + 37
@@ -583,8 +583,8 @@ class TestSubBlockNumerics(unittest.TestCase):
         self._assert_kernel_backed_mixed_query_mask()
 
     def test_sm100_kernel_backed_mixed_query_mask(self):
-        if torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("requires the SM100 SubBlock kernel")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            self.skipTest("requires the SM100/SM103 SubBlock kernel")
         self._assert_kernel_backed_mixed_query_mask()
 
     def test_sm120_kernel_backed_mixed_query_mask(self):

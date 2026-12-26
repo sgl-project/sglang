@@ -347,10 +347,10 @@ def _get_subblock_sparse_attention_runner(
             return _sm90_sparse_attention
         if compute_mode == "sage_fp8":
             return _sm90_sage_fp8_sparse_attention
-    if capability == (10, 0):
+    if capability in ((10, 0), (10, 3)):
         if compute_mode != "bf16":
             raise RuntimeError(
-                "SM100 FlashInfer Sage does not support SubBlock variable block "
+                "SM100/SM103 FlashInfer Sage does not support SubBlock variable block "
                 "counts and partial blocks; use compute_mode='bf16'."
             )
         return _sm100_sparse_attention
@@ -359,7 +359,7 @@ def _get_subblock_sparse_attention_runner(
             return _sm120_sage_fp8_sparse_attention
         return _sm120_sparse_attention
     raise RuntimeError(
-        "SubBlock sparse attention supports compute capability 9.0, 10.0, or 12.0; "
+        "SubBlock sparse attention supports compute capability 9.0, 10.0, 10.3, or 12.0; "
         f"this tensor is on a {capability[0]}.{capability[1]} device."
     )
 

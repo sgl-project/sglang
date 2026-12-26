@@ -627,6 +627,8 @@ class TestVAELoader(unittest.TestCase):
                 self.assertFalse(allows())
             with patch.dict(args.component_weights_paths, vae="other"):
                 self.assertFalse(allows())
+            gpu.return_value = "NVIDIA B300 SXM6 AC"
+            self.assertTrue(allows())
             gpu.return_value = "NVIDIA GB200"
             self.assertFalse(allows())
 
