@@ -176,6 +176,38 @@ class Int8Linear(nn.Module):
         out = int8_linear(x, self.weight, self.weight_scale)
         return out if self.bias is None else out + self.bias
 
+    @property
+    def group_size(self) -> int:
+        return self.weight.shape[1] // self.weight_scale.shape[1]
+
+    @property
+    def scales_by_group(self) -> bool:
+        return bool(self.weight_scale.T.is_contiguous())
+
+    def can_accept_prequantized(self) -> bool:
+        return (
+            self.weight.is_cuda
+            and self.weight.dtype in (torch.int8, torch.bfloat16)
+            and self.weight_scale.ndim == 2
+            and self.group_size > 0
+            and (self.group_size & (self.group_size - 1)) == 0
+        )
+
+    def forward_quantized(
+        self,
+        quantized: Tensor,
+        scales: Tensor,
+        shape: tuple[int, ...],
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> Tensor:
+        from sglang.kernels.ops.gemm.vidu_s3_int8 import int8_linear_from_quantized
+
+        out = int8_linear_from_quantized(
+            quantized, scales, self.weight, self.weight_scale, out_dtype
+        ).view(*shape[:-1], self.weight.shape[0])
+        return out if self.bias is None else out + self.bias
+
     def forward_swiglu(
         self, fc1_out: Tensor, *, out_dtype: torch.dtype | None = None
     ) -> Tensor:
@@ -742,6 +774,88 @@ class GatedMLP(nn.Module):
         if self.tp_group is None:
             return out
         return self.tp_group.all_reduce(out).to(x.dtype)
+
+    def can_accept_prequantized(self) -> bool:
+        return (
+            isinstance(self.linear_fc1, Int8Linear)
+            and self.linear_fc1.can_accept_prequantized()
+            and (
+                not self.fc1_interleaved
+                or (
+                    isinstance(self.linear_fc2, Int8Linear)
+                    and self.linear_fc1.weight.dtype == torch.int8
+                    and self.linear_fc1.scales_by_group
+                    and self.linear_fc2.scales_by_group
+                )
+            )
+        )
+
+    def forward_quantized(
+        self,
+        quantized: Tensor,
+        scales: Tensor,
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> Tensor:
+        if self.fc1_interleaved:
+            from sglang.kernels.ops.gemm.vidu_s3_int8 import (
+                int8_linear_quantized,
+                int8_swiglu_quantize_prequantized,
+            )
+
+            fc1, fc2 = self.linear_fc1, self.linear_fc2
+            out_dtype = torch.float32 if self.tp_group is not None else dtype
+            q2, s2 = int8_swiglu_quantize_prequantized(
+                quantized, scales, fc1.weight, fc1.weight_scale
+            )
+            out = int8_linear_quantized(
+                q2, s2, fc2.weight, fc2.weight_scale, out_dtype
+            ).view(*shape[:-1], fc2.weight.shape[0])
+            if self.tp_group is None:
+                return out
+            return self.tp_group.all_reduce(out).to(dtype)
+
+        fc1_out = self.linear_fc1.forward_quantized(
+            quantized, scales, shape, out_dtype=dtype
+        )
+        if (
+            isinstance(self.linear_fc2, Int8Linear)
+            and fc1_out.is_cuda
+            and torch.version.hip is None
+            and fc1_out.dtype == dtype == torch.bfloat16
+            and not fc1_out.requires_grad
+            and not torch.compiler.is_compiling()
+            and not sm90_gemm_available(fc1_out.device)
+        ):
+            out_dtype = torch.float32 if self.tp_group is not None else None
+
+            def eager() -> Tensor:
+                hidden = _swiglu(fc1_out, dtype)
+                if out_dtype is not None:
+                    hidden = hidden.to(out_dtype)
+                return self.linear_fc2(hidden)
+
+            out = _SWIGLU_INT8.run(
+                lambda: self.linear_fc2.forward_swiglu(fc1_out, out_dtype=out_dtype),
+                eager,
+                sig=(
+                    fc1_out.device,
+                    fc1_out.shape[-1],
+                    self.linear_fc2.weight.dtype,
+                    out_dtype,
+                ),
+                logger=logger,
+            )
+            if self.tp_group is None:
+                return out
+            return self.tp_group.all_reduce(out).to(dtype)
+        hidden = _swiglu(fc1_out, dtype)
+        if self.tp_group is None:
+            return self.linear_fc2(hidden)
+        if isinstance(self.linear_fc2, Int8Linear):
+            hidden = hidden.float()
+        return self.tp_group.all_reduce(self.linear_fc2(hidden)).to(dtype)
 
 
 class CaptionEmbedding(nn.Module):

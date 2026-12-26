@@ -351,8 +351,12 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
     "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_refiner_norm_quantize": "norm.vidu_s3_fused_triton",
+    "vidu_refiner_residual_norm_quantize": "norm.vidu_s3_fused_triton",
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
     "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_dense_norm_quantize": "norm.vidu_s3_fused_triton",
+    "vidu_dense_residual_norm_quantize": "norm.vidu_s3_fused_triton",
     "vidu_qkv_qk_rmsnorm_rope": "rope.vidu_s3_qkv_rope_triton",
     "VIDU_S3_REFINER_SAGE_ATTENTION": "sites.vidu_s3_refiner_sage_attention_site",
     "try_vidu_s3_refiner_sage_attention": "sites.vidu_s3_refiner_sage_attention_site",
@@ -389,8 +393,12 @@ def _register(
 for _symbol in (
     "lingbot_vla_rmsnorm",
     "vidu_refiner_residual_and_norm",
+    "vidu_refiner_norm_quantize",
+    "vidu_refiner_residual_norm_quantize",
     "vidu_dense_rms_affine",
     "vidu_dense_residual_and_norm",
+    "vidu_dense_norm_quantize",
+    "vidu_dense_residual_norm_quantize",
     "vidu_qkv_qk_rmsnorm_rope",
 ):
     _register(_symbol, KernelBackend.TRITON)

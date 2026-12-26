@@ -828,3 +828,68 @@ def int8_swiglu_linear(
             else:
                 int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*fc1_out.shape[:-1], n)
+
+
+def int8_linear_from_quantized(
+    quantized: Tensor,
+    scales: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+    out_dtype: torch.dtype,
+) -> Tensor:
+    """Groupwise W8A8 GEMM on pre-quantized activations across all supported backends."""
+    m = quantized.shape[0]
+    n = weight.shape[0]
+    output = torch.empty((m, n), device=quantized.device, dtype=out_dtype)
+    if m == 0:
+        return output
+    if weight_scale.T.is_contiguous() and scales.stride(0) == 1:
+        return int8_linear_quantized(quantized, scales, weight, weight_scale, out_dtype)
+    with torch.cuda.device(quantized.device):
+        if weight.dtype == torch.bfloat16:
+            bf16_integer_matmul(quantized, scales, weight, weight_scale, output)
+        else:
+            int8_matmul(quantized, scales, weight, weight_scale, output)
+    return output
+
+
+def int8_swiglu_quantize_prequantized(
+    act: Tensor,
+    act_scales: Tensor,
+    weight: Tensor,
+    weight_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """FC1 + SwiGLU + FC2 quantization on pre-quantized INT8 activations (SM12x layout)."""
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    m, k = act.shape
+    ffn, groups = weight.shape[0] // 2, weight_scale.shape[1]
+    group_size = k // groups
+    quantized = torch.empty((m, ffn), device=act.device, dtype=torch.int8)
+    scales = torch.empty((ffn // 64, m), device=act.device, dtype=torch.float32).T
+    if m == 0:
+        return quantized, scales
+    with torch.cuda.device(act.device):
+        block_m, warps = (32, 4) if m <= 64 else (128, 8)
+        a_desc = TensorDescriptor.from_tensor(act, [block_m, group_size])
+        w_desc = TensorDescriptor.from_tensor(weight, [128, group_size])
+        swiglu_fc1_quantize[(triton.cdiv(m, block_m) * (ffn // 64),)](
+            a_desc,
+            act_scales,
+            w_desc,
+            weight_scale,
+            quantized,
+            scales,
+            m,
+            ffn,
+            groups,
+            group_size,
+            weight_scale.stride(0),
+            weight_scale.stride(1),
+            block_m,
+            8,
+            3,
+            num_warps=warps,
+            enable_fp_fusion=False,
+        )
+    return quantized, scales
