@@ -114,6 +114,7 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
+    _ScratchSlot,
     _symmetric_scratch_layout,
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
@@ -1399,6 +1400,58 @@ class TestBeginShardExtendPlan(CustomTestCase):
             )
         self.assertIn("cyclic", str(ctx.exception))
 
+    def test_ragged_mixed_length_and_noncontiguous_rows(self):
+        """Ragged page sampling handles skewed lengths, prefix-only, chunk-only,
+        partial trailing pages, and non-contiguous int32 req_pool_indices
+        without reading past each request's valid sequence length."""
+        long_pages = _chain_pages(base=1, n_pages=15, local_start=2)
+        chunk_only_pages = _chain_pages(base=0, n_pages=2, local_start=30)
+        prefix_only_pages = _chain_pages(base=3, n_pages=5, local_start=40)
+        short_pages = _chain_pages(base=2, n_pages=2, local_start=50)
+
+        seq_lens = [15 * PS - 3, 2 * PS, 5 * PS, 2 * PS - 1]
+        prefix_lens = [12 * PS, 0, 5 * PS, 1 * PS]
+        rows_logical = [
+            _chain_row(long_pages, seq_lens[0]),
+            _chain_row(chunk_only_pages, seq_lens[1]),
+            _chain_row(prefix_only_pages, seq_lens[2]),
+            _chain_row(short_pages, seq_lens[3]),
+        ]
+        # Place rows in shuffled slots and fill padding beyond each request's
+        # valid length with an out-of-range sentinel so any over-read fails.
+        width = max(r.numel() for r in rows_logical)
+        table = torch.full((4, width), 999999, dtype=torch.int32)
+        req_pool_indices = torch.tensor([3, 0, 2, 1], dtype=torch.int32)
+        for req_idx, row in zip(req_pool_indices.tolist(), rows_logical):
+            table[req_idx, : row.numel()] = row
+
+        expected_prefix_groups = [
+            long_pages[:12],
+            prefix_only_pages[:5],
+            short_pages[:1],
+        ]
+        expected_chunks = long_pages[12:] + chunk_only_pages + short_pages[1:]
+        slots, block = _reference_prefix_slots(expected_prefix_groups)
+
+        for rank in range(N):
+            stub = _make_pool_stub(_make_spec(), shard_rank=rank)
+            PageInterleaveKVPoolMixin.begin_shard_extend(
+                stub, table, req_pool_indices, prefix_lens, seq_lens
+            )
+            self.assertEqual(stub._block_pages, block)
+            for page, slot in slots.items():
+                self.assertEqual(int(stub._page_pos[page]), slot)
+            for j, page in enumerate(expected_chunks):
+                self.assertEqual(int(stub._page_pos[page]), stub._chunk_base // PS + j)
+            own = sorted(
+                {p for g in expected_prefix_groups for p in g if p % N == rank},
+                key=lambda p: p // N,
+            )
+            expect_rows = [torch.arange((p // N) * PS, (p // N + 1) * PS) for p in own]
+            if len(own) < block:
+                expect_rows.extend([torch.arange(PS)] * (block - len(own)))
+            self.assertTrue(torch.equal(stub._send_rows, torch.cat(expect_rows)))
+
 
 class TestScratchTranslation(CustomTestCase):
     def _plan(self, base=2, n_prefix=7, n_chunk=9, rank=1):
@@ -2489,6 +2542,75 @@ class TestGatherWaitsForLayerLoad(CustomTestCase):
         counter = SimpleNamespace(wait_until=lambda i: events.append(("wait", i)))
         PageInterleaveKVPoolMixin._prefetch_layer(self._pool(events, counter), 3)
         self.assertEqual(events, [("wait", 1), ("gather", 1), "all_gather", "ready"])
+
+    def test_acquire_slot_deduplicates_per_stream_and_epoch(self):
+        """Repeated reads of the same resident layer on the same stream skip
+        duplicate waits and prefetches, while a different stream or a new epoch
+        waits again."""
+        events = []
+
+        class _FakeStream:
+            def __init__(self, name):
+                self.name = name
+
+            def wait_event(self, event):
+                events.append(("wait_event", self.name, event))
+
+        stream_a = _FakeStream("a")
+        stream_b = _FakeStream("b")
+        active_stream = [stream_a]
+        fake_dev_mod = SimpleNamespace(
+            Event=lambda: "ready_ev",
+            stream=lambda stream: nullcontext(),
+            current_stream=lambda: active_stream[0],
+        )
+        slot0 = _ScratchSlot({"k": torch.zeros(N * PS, 1)}, fake_dev_mod)
+        slot1 = _ScratchSlot({"k": torch.zeros(N * PS, 1)}, fake_dev_mod)
+        slot0.resident_key = (2, 1)
+
+        pool = SimpleNamespace(
+            start_layer=2,
+            layer_num=4,
+            _slots=[slot0, slot1],
+            _epoch=1,
+            _block_pages=1,
+            _shard_extend_active=True,
+            _multicast_gather=None,
+            device_module=fake_dev_mod,
+            _prefetch_layer=lambda lid, cur=None: events.append(
+                ("prefetch", lid, None if cur is None else cur.name)
+            ),
+        )
+
+        # First read on stream A waits and kicks next-layer prefetch.
+        got1 = PageInterleaveKVPoolMixin._acquire_slot_for_read(pool, 2)
+        self.assertIs(got1, slot0)
+        self.assertEqual(
+            events, [("wait_event", "a", "ready_ev"), ("prefetch", 3, "a")]
+        )
+
+        # Second read of the same layer and epoch on stream A is a no-op.
+        got2 = PageInterleaveKVPoolMixin._acquire_slot_for_read(pool, 2)
+        self.assertIs(got2, slot0)
+        self.assertEqual(len(events), 2)
+
+        # Switching to stream B must synchronize stream B against the gather.
+        active_stream[0] = stream_b
+        got3 = PageInterleaveKVPoolMixin._acquire_slot_for_read(pool, 2)
+        self.assertIs(got3, slot0)
+        self.assertEqual(
+            events[2:], [("wait_event", "b", "ready_ev"), ("prefetch", 3, "b")]
+        )
+
+        # Epoch bump invalidates prior acquisition even back on stream A.
+        active_stream[0] = stream_a
+        pool._epoch = 2
+        slot0.resident_key = (2, 2)
+        got4 = PageInterleaveKVPoolMixin._acquire_slot_for_read(pool, 2)
+        self.assertIs(got4, slot0)
+        self.assertEqual(
+            events[4:], [("wait_event", "a", "ready_ev"), ("prefetch", 3, "a")]
+        )
 
 
 if __name__ == "__main__":
