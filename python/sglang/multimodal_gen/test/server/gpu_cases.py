@@ -1851,6 +1851,7 @@ STANDALONE_FILES = {
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestVAEChannelsLast3DParity1GPU::test_vae_channels_last_3d_parity",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
         "../single_test_file/test_update_weights_from_disk.py",
+        "test_server_kandinsky_image_sr.py",
         "test_server_vidu_s3.py",
     ],
     "2-gpu": [
