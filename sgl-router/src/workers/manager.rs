@@ -979,10 +979,13 @@ async fn register_one(
     }
     if previous_protocol != Some(protocol) {
         log_protocol_resolution(&worker_url, info.enable_http2, cleartext);
-        if info.grpc_port.is_none() && cfg.is_some_and(|c| c.server.grpc_port.is_some()) {
+        let over_grpc = cfg
+            .as_ref()
+            .is_some_and(|c| c.server.grpc_port.is_some() || c.server.lower_openai_over_grpc);
+        if info.grpc_port.is_none() && over_grpc {
             tracing::warn!(
                 worker_url = %worker_url,
-                "worker reports no --grpc-port; gRPC requests routed to it fail",
+                "worker reports no --grpc-port; requests sent to it over gRPC fail",
             );
         }
     }

@@ -82,6 +82,16 @@ impl Responder {
         wire::engine_error_reply(error)
     }
 
+    /// The reply to a stream item that rejects the request: an error, or an
+    /// abort that carries a status.
+    pub fn rejection(item: Result<GenerateResponse, GenerateStreamError>) -> Option<Reply> {
+        let error = match item {
+            Ok(frame) => wire::abort_error(&frame)?,
+            Err(error) => error,
+        };
+        Some(Self::rejected(error))
+    }
+
     /// The engine returned an output missing a field required by OpenAI.
     pub fn malformed_output(missing: &str) -> Reply {
         wire::malformed_output_reply(missing)
