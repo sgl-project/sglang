@@ -1672,6 +1672,7 @@ class LogitsProcessor(nn.Module):
         fuse_cast_softcap = (
             self.final_logit_softcapping
             and logits.is_cuda
+            and not (_is_npu or _is_cpu)
             and logits.dtype in (torch.float16, torch.bfloat16)
         )
         logits = self._copy_logits_to_buffer(
@@ -1685,8 +1686,8 @@ class LogitsProcessor(nn.Module):
             if not (_is_npu or _is_cpu):
                 fused_softcap(logits, self.final_logit_softcapping)
             else:
-                logits = self.final_logit_softcapping * torch.tanh(
-                    logits / self.final_logit_softcapping
+                logits.div_(self.final_logit_softcapping).tanh_().mul_(
+                    self.final_logit_softcapping
                 )
 
         return self._mask_invalid_vocab_columns(logits)
@@ -2169,7 +2170,11 @@ class LogitsProcessor(nn.Module):
             logits.shape
         ):
             assert logits_buffer.dtype == torch.float
-            if logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16):
+            if (
+                logits.is_cuda
+                and not (_is_npu or _is_cpu)
+                and logits.dtype in (torch.float16, torch.bfloat16)
+            ):
                 # Measured on GB300: torch's dtype-casting copy_ is ~2.8x slower.
                 return cast_to_float32_logits(logits, logits_buffer)
             logits_buffer.copy_(logits)
