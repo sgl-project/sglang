@@ -1306,7 +1306,15 @@ class OpenAIServingResponses(OpenAIServingChat):
             request._enable_thinking_from_effort = False
             request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
-        _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
+        # A text-only request to a multimodal model reuses the rendered ids, as
+        # Chat does. Sending the decoded text back through the tokenizer adds a
+        # second BOS when the template already wrote one.
+        if self._can_reuse_text_only_prompt_ids(
+            processed_messages, is_multimodal, allow_template_bos=True
+        ):
+            engine_prompt = processed_messages.prompt_ids
+        else:
+            _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
         engine_prompts = [engine_prompt]
 

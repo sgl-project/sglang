@@ -2512,8 +2512,20 @@ class OpenAIServingChat(OpenAIServingBase):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
 
+    def _starts_with_bos(self, token_ids) -> bool:
+        bos_token_id = getattr(self.tokenizer_manager.tokenizer, "bos_token_id", None)
+        return (
+            bool(token_ids)
+            and bos_token_id is not None
+            and token_ids[0] == bos_token_id
+        )
+
     def _can_reuse_text_only_prompt_ids(
-        self, processed_messages: MessageProcessingResult, is_multimodal: bool
+        self,
+        processed_messages: MessageProcessingResult,
+        is_multimodal: bool,
+        *,
+        allow_template_bos: bool = False,
     ) -> bool:
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
@@ -2521,15 +2533,21 @@ class OpenAIServingChat(OpenAIServingBase):
             "MossVLForConditionalGeneration"
             in self.tokenizer_manager.model_config.hf_config.architectures
         )
+        prompt_ids = processed_messages.prompt_ids
         return (
             is_multimodal
             and not is_moss_vl
             and self.chat_encoding_spec is None
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
-            and not self._tokenizer_auto_adds_specials
-            and isinstance(processed_messages.prompt_ids, list)
-            and bool(processed_messages.prompt_ids)
+            and isinstance(prompt_ids, list)
+            and bool(prompt_ids)
+            and (
+                not self._tokenizer_auto_adds_specials
+                # Re-encoding the rendered text prepends a second BOS when the
+                # tokenizer adds specials, so keep the template ids instead.
+                or (allow_template_bos and self._starts_with_bos(prompt_ids))
+            )
             and not processed_messages.image_data
             and not processed_messages.video_data
             and not processed_messages.audio_data
