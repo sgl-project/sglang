@@ -27,8 +27,10 @@ from sglang.srt.layers.cp import cp_decode_attn_tp
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import deepseek_v2
+from sglang.srt.models.bailing_moe_v3 import DsV3MLA
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
+    AttnForwardMethod,
     forward_mla_rocm,
 )
 from sglang.test.ci.ci_register import register_amd_ci
@@ -425,6 +427,58 @@ class TestVAbsorbWeight(CustomTestCase):
         self.assertIs(attn.w_vc, whole)
         self.assertIs(attn.w_vc_bf16, whole_kept)
         self.assertEqual(attn.num_local_heads, _HEADS)
+
+
+class _LingAttn(_RocmAttn):
+    forward = DsV3MLA.forward
+    forward_core = DsV3MLA.forward_core
+    _forward_gated = DsV3MLA._forward_gated
+    _apply_gated = DsV3MLA._apply_gated
+
+
+class TestLingOutputGate(CustomTestCase):
+    def test_decode_gates_the_input_of_o_proj(self):
+        """Ling-3 appends its output gate to the state that prepare returns."""
+        tokens, heads, rank, v_dim = 3, 2, 4, 5
+        values = torch.randn(tokens, heads * v_dim)
+        batch = _batch()
+        state = (
+            torch.zeros(tokens, heads, 1),
+            torch.zeros(tokens, 1, 1),
+            torch.zeros(tokens, heads, rank),
+            torch.zeros(tokens, 1, rank),
+            batch,
+            *[None] * 5,
+            False,
+        )
+        for kind, width in (("head_wise", heads), ("element_wise", heads * v_dim)):
+            with self.subTest(kind=kind):
+                logits = torch.randn(tokens, width)
+                attn = _LingAttn(
+                    attn_mqa=lambda *args, **kwargs: torch.zeros(tokens, heads * rank),
+                    forward_prepare=lambda **kwargs: (
+                        None,
+                        AttnForwardMethod.MLA_ROCM,
+                        batch,
+                        state,
+                    ),
+                    g_proj=lambda x: (logits, None),
+                    gated_attention_proj_granularity_type=kind,
+                    is_dcp_mla_decode_phase=lambda batch: False,
+                    kv_lora_rank=rank,
+                    next_skip_topk=None,
+                    num_local_heads=heads,
+                    o_proj=lambda x: (x, None),
+                    quantize_output_gate=False,
+                    use_deep_gemm_bmm=False,
+                    v_head_dim=v_dim,
+                )
+                with mock.patch.object(
+                    forward_mla_rocm, "rocm_absorb_v_bmm", return_value=values
+                ):
+                    output = attn.forward(None, values, batch, None)
+                gate = logits.sigmoid().repeat_interleave(heads * v_dim // width, 1)
+                torch.testing.assert_close(output, values * gate)
 
 
 if __name__ == "__main__":

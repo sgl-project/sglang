@@ -68,6 +68,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+    _finish_absorb_output,
     _select_local_dcp_heads_for_autotune,
 )
 from sglang.srt.models.deepseek_common.utils import (
@@ -1150,6 +1151,7 @@ class DeepseekMLARocmForwardMixin:
         llama_4_scaling,
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
+        attention_output_gate: Optional[torch.Tensor] = None,
     ):
         save_kv_cache = self.save_kv_cache
 
@@ -1382,12 +1384,9 @@ class DeepseekMLARocmForwardMixin:
                             is_lse_base_on_e=is_lse_base_on_e,
                             comm_backend=dcp_comm_backend,
                         ).flatten(1, 2)
-                    output, _ = self.o_proj(attn_bmm_output)
-                    if self.next_skip_topk is None:
-                        return output
-                    if not self.next_skip_topk:
-                        return output, None
-                    return output, topk_indices
+                    return _finish_absorb_output(
+                        self, attn_bmm_output, attention_output_gate, topk_indices
+                    )
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A2A exchange of head partials + LSE, then local Triton combine.
                     attn_output = dcp_a2a_lse_reduce_or_fallback_hip(
@@ -1454,16 +1453,9 @@ class DeepseekMLARocmForwardMixin:
             attn_bmm_output = apply_kv_b_lora_v_correction(
                 self, attn_output, attn_bmm_output
             )
-        output, _ = self.o_proj(attn_bmm_output)
-
-        if self.next_skip_topk is None:
-            return output
-
-        # Return topk_indices for the next layer when enabling index cache
-        if not self.next_skip_topk:
-            return output, None
-        else:
-            return output, topk_indices
+        return _finish_absorb_output(
+            self, attn_bmm_output, attention_output_gate, topk_indices
+        )
 
     def _dcp_q_gather_dtype(self: DeepseekV2AttentionMLA) -> Optional[torch.dtype]:
         """FP8 KV dtype to gather q in, or None to gather it as computed.
