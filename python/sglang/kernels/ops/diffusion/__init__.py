@@ -217,6 +217,8 @@ _EXPORTS: dict[str, str] = {
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
+    "can_use_fused_qwen_vl_mrope": "rope.qwen_vl_mrope",
+    "fused_qwen_vl_mrope": "rope.qwen_vl_mrope",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "can_use_cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
@@ -559,6 +561,12 @@ _register(
 )
 _register(
     "fused_rope_rotate_half_bitexact", KernelBackend.TRITON, op="rope_rotate_half"
+)
+_register(
+    "fused_qwen_vl_mrope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="qwen_vl_mrope",
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON)
 for _op, _symbol in (
