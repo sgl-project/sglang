@@ -23,8 +23,12 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.quantization.utils import register_w8a8_moe_weights
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
@@ -123,6 +127,63 @@ class W8A8Int8Config(QuantizationConfig):
 
     def get_scaled_act_names(self) -> List[str]:
         return []
+
+
+class ExpertsInt8Config(W8A8Int8Config):
+    """Online W8A8 quantization for routed experts only.
+
+    Dense linears keep their checkpoint dtype. Expert weights are quantized
+    once after loading to symmetric per-output-channel INT8; activations use
+    the existing dynamic per-token INT8 Triton path. This is intentionally
+    restricted to the no-EP/EPLB Triton path until those layouts and weight
+    reload semantics are validated.
+    """
+
+    @classmethod
+    def get_name(cls) -> str:
+        return "experts_int8"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16]
+
+    def can_fuse_shared_expert(self) -> bool:
+        return False
+
+    def get_quant_method(
+        self,
+        layer: torch.nn.Module,
+        prefix: str,
+    ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+
+        if isinstance(layer, LinearBase):
+            return UnquantizedLinearMethod()
+        if isinstance(layer, FusedMoE):
+            if "shared_expert" in prefix:
+                return UnquantizedFusedMoEMethod()
+            if getattr(layer, "num_fused_shared_experts", 0) > 0:
+                raise ValueError(
+                    "experts_int8 cannot quantize routed and fused shared "
+                    "expert slots independently; disable shared-expert fusion."
+                )
+            if getattr(layer, "moe_ep_size", 1) > 1:
+                raise ValueError(
+                    "experts_int8 currently requires expert parallelism size 1."
+                )
+            try:
+                paged_experts = get_exec().moe.enable_paged_experts
+            except ValueError:
+                paged_experts = False
+            if paged_experts:
+                raise ValueError(
+                    "experts_int8 does not support paged experts because its "
+                    "INT8 weights and channel scales are not in the paged host "
+                    "expert format."
+                )
+            return UnquantizedFusedMoEMethod(online_int8=True)
+        return None
 
 
 class W8A8Int8LinearMethod(LinearMethodBase):

@@ -1555,6 +1555,12 @@ class FusedMoE(torch.nn.Module):
         if method.__class__.__name__ == "KTEPWrapperMethod":
             method = method.gpu_method
 
+        if isinstance(method, UnquantizedFusedMoEMethod) and (
+            param is getattr(self, "w13_weight", None)
+            or param is getattr(self, "w2_weight", None)
+        ):
+            method.validate_online_int8_weight_for_load(loaded_weight, weight_name)
+
         # For flashinfer TRT-LLM BF16 path, process_weights_after_loading reshapes
         # expert weights into block layout. During weight update, we must restore
         # canonical load-time shapes before copying checkpoint tensors.
@@ -1904,6 +1910,11 @@ class FusedMoE(torch.nn.Module):
         method = _weight_layout_method(self)
         if isinstance(method, KTEPWrapperMethod):
             method = method.gpu_method
+        if isinstance(method, UnquantizedFusedMoEMethod) and (
+            param is getattr(self, "w13_weight", None)
+            or param is getattr(self, "w2_weight", None)
+        ):
+            method.validate_online_int8_weight_for_load(loaded_weight, weight_name)
         if isinstance(method, UnquantizedFusedMoEMethod):
             method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
                 layer=self,
