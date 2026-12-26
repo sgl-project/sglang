@@ -10,16 +10,130 @@ with an online softmax; a second kernel merges the splits.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
 
+_DEFAULT_WORKSPACE_CAP_BYTES = 21 * 1024 * 1024
+_BATCH_INVARIANT_WORKSPACE_CAP_BYTES = 72 * 1024 * 1024
+_BATCH_INVARIANT_CHUNK = 128
+_BATCH_INVARIANT_BLOCK_N = 64
+
+
+def _normalize_device(device: torch.device | str) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _same_device(lhs: Optional[torch.device], rhs: torch.device) -> bool:
+    if lhs is None or lhs.type != rhs.type:
+        return False
+    if lhs.index is None or rhs.index is None:
+        return True
+    return lhs.index == rhs.index
+
+
+@dataclass
+class QsaSparseDecodeWorkspace:
+    """Reusable CUDA-graph-safe split-K scratch buffers for QSA sparse decode."""
+
+    m: Optional[torch.Tensor] = None
+    l: Optional[torch.Tensor] = None
+    acc: Optional[torch.Tensor] = None
+
+    def preallocate_for_cap(
+        self,
+        dim: int,
+        device: torch.device | str,
+        batch_invariant: bool = False,
+    ) -> None:
+        """Pre-allocate worst-case split workspace before CUDA graph capture."""
+        dev = _normalize_device(device)
+        cap_bytes = (
+            _BATCH_INVARIANT_WORKSPACE_CAP_BYTES
+            if batch_invariant
+            else _DEFAULT_WORKSPACE_CAP_BYTES
+        )
+        max_splits = max(1, cap_bytes // (8 + dim * 4))
+        if (
+            self.m is None
+            or not _same_device(self.m.device, dev)
+            or self.m.numel() < max_splits
+            or self.acc is None
+            or self.acc.shape[1] != dim
+        ):
+            self.m = torch.empty((max_splits,), dtype=torch.float32, device=dev)
+            self.l = torch.empty((max_splits,), dtype=torch.float32, device=dev)
+            self.acc = torch.empty(
+                (max_splits, dim), dtype=torch.float32, device=dev
+            )
+
+    def bind(
+        self,
+        rows: int,
+        heads_q: int,
+        num_splits: int,
+        dim: int,
+        device: torch.device | str,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dev = _normalize_device(device)
+        total_splits = rows * heads_q * num_splits
+        needs_alloc = (
+            self.m is None
+            or not _same_device(self.m.device, dev)
+            or self.m.numel() < total_splits
+            or self.acc is None
+            or self.acc.shape[1] != dim
+        )
+        if needs_alloc:
+            # Never mutate persistent workspace references during CUDA graph capture,
+            # or graph-private pool tensors would leak across subsequent graphs.
+            if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                return (
+                    torch.empty((total_splits,), dtype=torch.float32, device=dev),
+                    torch.empty((total_splits,), dtype=torch.float32, device=dev),
+                    torch.empty((total_splits, dim), dtype=torch.float32, device=dev),
+                )
+            self.m = torch.empty((total_splits,), dtype=torch.float32, device=dev)
+            self.l = torch.empty((total_splits,), dtype=torch.float32, device=dev)
+            self.acc = torch.empty(
+                (total_splits, dim), dtype=torch.float32, device=dev
+            )
+        return (
+            self.m[:total_splits],
+            self.l[:total_splits],
+            self.acc[:total_splits],
+        )
+
+
+def _split_workspace_bytes(
+    rows: int, heads_q: int, num_splits: int, dim: int
+) -> int:
+    # M_OUT (fp32) + L_OUT (fp32) + ACC_OUT (fp32[dim])
+    return rows * heads_q * num_splits * (8 + dim * 4)
+
 
 # (positions per split, positions per inner step); measured on RTX PRO 6000 at
 # 2,051 positions per row: FP4 8 rows 13.8 us, 4 rows 11.0 us; BF16 8 rows 22.1 us.
-# Each split rounds its probabilities to BF16, so batch-invariant mode keeps one tiling.
+# Multi-request SM120 batches (rows <= 256) widen CHUNK to keep split workspace <= 21 MiB
+# while filling SM120's 170 SMs cleanly. Batch-invariant mode fixes CHUNK=128 (<= 72 MiB).
 def _tiling(rows: int, fp4: bool, batch_invariant: bool) -> tuple[int, int]:
-    return (64, 64) if fp4 and rows >= 8 and not batch_invariant else (32, 32)
+    if batch_invariant:
+        return (_BATCH_INVARIANT_CHUNK, _BATCH_INVARIANT_BLOCK_N)
+    if rows <= 7:
+        return (32, 32)
+    if rows == 8:
+        return (64, 64) if fp4 else (32, 32)
+    if rows <= 64:
+        return (128, 64)
+    if rows <= 128:
+        return (256, 64)
+    return (512, 64)
 
 
 @triton.jit
@@ -199,6 +313,8 @@ def qsa_fp4_sparse_decode(
     seq_lens: torch.Tensor,
     scale: float,
     batch_invariant: bool = False,
+    workspace: Optional[QsaSparseDecodeWorkspace] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """q [rows, heads_q, D] BF16; an FP4 pool as codes [slots, heads_kv, D/2] uint8
     with scales [slots, heads_kv, D/16] E4M3 bytes, or a BF16 pool [slots, heads_kv,
@@ -218,53 +334,66 @@ def qsa_fp4_sparse_decode(
     topk = topk_indices.shape[1]
     chunk, block_n = _tiling(rows, fp4, batch_invariant)
     num_splits = triton.cdiv(topk, chunk)
-    m = torch.empty(
-        (rows * heads_q * num_splits,), dtype=torch.float32, device=q.device
-    )
-    l = torch.empty_like(m)
-    acc = torch.empty(
-        (rows * heads_q * num_splits, dim), dtype=torch.float32, device=q.device
-    )
-    out = torch.empty_like(q)
+    if out is None:
+        out = torch.empty_like(q)
     if rows == 0:
         return out
-    _qsa_fp4_split_kernel[(rows, heads_kv, num_splits)](
-        q,
-        k_codes,
-        v_codes,
-        k_scales if fp4 else k_codes,
-        v_scales if fp4 else v_codes,
-        req_to_token,
-        row_requests,
-        topk_indices,
-        seq_lens,
-        m,
-        l,
-        acc,
-        scale,
-        q.stride(0),
-        req_to_token.stride(0),
-        topk_indices.stride(0),
-        topk,
-        num_splits,
-        HEADS_KV=heads_kv,
-        GROUP=group,
-        GROUP_PAD=max(16, triton.next_power_of_2(group)),
-        D=dim,
-        CHUNK=chunk,
-        BLOCK_N=block_n,
-        FP4=fp4,
-        PAGE=page,
-        num_warps=4,
+    cap_bytes = (
+        _BATCH_INVARIANT_WORKSPACE_CAP_BYTES
+        if batch_invariant
+        else _DEFAULT_WORKSPACE_CAP_BYTES
     )
-    _qsa_fp4_merge_kernel[(rows * heads_q,)](
-        m,
-        l,
-        acc,
-        out,
-        num_splits,
-        D=dim,
-        SPLITS_PAD=triton.next_power_of_2(num_splits),
-        num_warps=4,
-    )
+    per_row_bytes = max(1, _split_workspace_bytes(1, heads_q, num_splits, dim))
+    max_slice_rows = max(1, cap_bytes // per_row_bytes)
+    alloc_rows = min(rows, max_slice_rows)
+    if workspace is not None:
+        m, l, acc = workspace.bind(alloc_rows, heads_q, num_splits, dim, q.device)
+    else:
+        total_splits = alloc_rows * heads_q * num_splits
+        m = torch.empty((total_splits,), dtype=torch.float32, device=q.device)
+        l = torch.empty_like(m)
+        acc = torch.empty((total_splits, dim), dtype=torch.float32, device=q.device)
+    for row_start in range(0, rows, max_slice_rows):
+        row_end = min(row_start + max_slice_rows, rows)
+        slice_rows = row_end - row_start
+        slice_splits = slice_rows * heads_q * num_splits
+        _qsa_fp4_split_kernel[(slice_rows, heads_kv, num_splits)](
+            q[row_start:row_end],
+            k_codes,
+            v_codes,
+            k_scales if fp4 else k_codes,
+            v_scales if fp4 else v_codes,
+            req_to_token,
+            row_requests[row_start:row_end],
+            topk_indices[row_start:row_end],
+            seq_lens[row_start:row_end],
+            m[:slice_splits],
+            l[:slice_splits],
+            acc[:slice_splits],
+            scale,
+            q.stride(0),
+            req_to_token.stride(0),
+            topk_indices.stride(0),
+            topk,
+            num_splits,
+            HEADS_KV=heads_kv,
+            GROUP=group,
+            GROUP_PAD=max(16, triton.next_power_of_2(group)),
+            D=dim,
+            CHUNK=chunk,
+            BLOCK_N=block_n,
+            FP4=fp4,
+            PAGE=page,
+            num_warps=4,
+        )
+        _qsa_fp4_merge_kernel[(slice_rows * heads_q,)](
+            m[:slice_splits],
+            l[:slice_splits],
+            acc[:slice_splits],
+            out[row_start:row_end],
+            num_splits,
+            D=dim,
+            SPLITS_PAD=triton.next_power_of_2(num_splits),
+            num_warps=4,
+        )
     return out
