@@ -26,6 +26,7 @@ from sglang.kernels.ops.attention.dsv4.attn_glue_hip import (
     mask_indices_by_length,
     page_table_from_req_to_token,
     sparse_buffers,
+    try_fixed_verify_metadata,
     widen_pair_i64,
 )
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
@@ -123,7 +124,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.utils import ceil_align, is_gfx95_supported
+from sglang.srt.utils import ceil_align, is_gfx95_supported, is_gfx1250_supported
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -1540,29 +1541,76 @@ class DeepseekV4HipRadixBackend(
             ),
         )
 
+    def _use_fixed_mapped_verify_metadata(self) -> bool:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+
+        return (
+            is_gfx1250_supported()
+            and self.is_dsv41
+            and self.is_dspark
+            and not self.is_draft_worker
+            and self.target_verify_num_draft_tokens == 6
+            and self.token_to_kv_pool.request_window is None
+            and self.token_to_kv_pool.swa_req_ring_size is None
+            and not self.encoder_replay
+            and self.encoder_row_floor is None
+            and not is_unified_kv_triton()
+        )
+
     def make_forward_metadata_from_raw_verify(
-        self, raw_metadata: DSV4RawVerifyMetadata
+        self,
+        raw_metadata: DSV4RawVerifyMetadata,
+        *,
+        live_write_locs: Optional[torch.Tensor] = None,
     ) -> DSV4Metadata:
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
         out_cache_loc = raw_metadata.out_cache_loc
 
         bs, num_draft_tokens = len(seq_lens), self.target_verify_num_draft_tokens
-        seq_lens = seq_lens + num_draft_tokens
         extend_seq_lens = raw_metadata.extend_seq_lens
-        if extend_seq_lens is None or extend_seq_lens.numel() != bs:
-            extend_seq_lens = torch.full_like(seq_lens, num_draft_tokens)
+        fused = None
+        swa_write_locs = None
+        if self._use_fixed_mapped_verify_metadata():
+            fused = try_fixed_verify_metadata(
+                seq_lens,
+                req_pool_indices,
+                out_cache_loc,
+                extend_seq_lens,
+                self.req_to_token,
+                self.token_to_kv_pool.full_to_swa_index_mapping,
+                self.max_kv_len,
+                self.page_size,
+                SWA_WINDOW,
+                num_draft_tokens,
+                live_write_locs=live_write_locs,
+            )
+        if fused is not None:
+            (
+                seq_lens,
+                extend_seq_lens,
+                seq_lens_casual,
+                req_pool_indices_repeated,
+                verify_window,
+                swa_write_locs,
+            ) = fused
         else:
-            extend_seq_lens = extend_seq_lens.to(
-                device=seq_lens.device, dtype=seq_lens.dtype
+            seq_lens = seq_lens + num_draft_tokens
+            if extend_seq_lens is None or extend_seq_lens.numel() != bs:
+                extend_seq_lens = torch.full_like(seq_lens, num_draft_tokens)
+            else:
+                extend_seq_lens = extend_seq_lens.to(
+                    device=seq_lens.device, dtype=seq_lens.dtype
+                )
+            extend_seq_lens = torch.minimum(extend_seq_lens, seq_lens).clamp_min_(1)
+            seq_lens_casual, req_pool_indices_repeated = (
+                self.expand_extend_with_same_length(
+                    bs, num_draft_tokens, seq_lens, req_pool_indices
+                )
             )
-        extend_seq_lens = torch.minimum(extend_seq_lens, seq_lens).clamp_min_(1)
-
-        seq_lens_casual, req_pool_indices_repeated = (
-            self.expand_extend_with_same_length(
-                bs, num_draft_tokens, seq_lens, req_pool_indices
-            )
-        )
+            verify_window = None
         need_compress = self.need_compress
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
@@ -1573,7 +1621,10 @@ class DeepseekV4HipRadixBackend(
             need_compress=need_compress,
             num_groups=bs,
             direct_window=True,
+            verify_window=verify_window,
         )
+        if swa_write_locs is not None:
+            core_attn_metadata.swa_out_cache_loc = swa_write_locs
         # extend_seq_lens is uniform here (seq_lens already carries the draft
         # block, so the minimum above cannot trim it), hence an exact token count.
         self._attach_unified_kv_prefill_meta(
@@ -1724,8 +1775,16 @@ class DeepseekV4HipRadixBackend(
         # Raw metadata must be materialized inside the graph to refresh on replay.
         upgraded_verify = isinstance(self.forward_metadata, DSV4RawVerifyMetadata)
         if upgraded_verify:
+            # Use the current batch's writer input, not the raw metadata's
+            # locations: graph setup may have rebound out_cache_loc.
             self.forward_metadata = self.make_forward_metadata_from_raw_verify(
                 raw_metadata=self.forward_metadata,
+                live_write_locs=(
+                    forward_batch.out_cache_loc
+                    if forward_batch.forward_mode.is_target_verify()
+                    and self.token_to_kv_pool.swa_valid_from is None
+                    else None
+                ),
             )
         elif isinstance(self.forward_metadata, DSV4RawDecodeMetadata):
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
@@ -1759,6 +1818,10 @@ class DeepseekV4HipRadixBackend(
             and forward_batch.out_cache_loc is not None
             and window is None
             and self.token_to_kv_pool.swa_valid_from is None
+            and not (
+                upgraded_verify
+                and metadata.core_attn_metadata.swa_out_cache_loc is not None
+            )
         ):
             out_cache_loc = forward_batch.out_cache_loc
             if (
@@ -3850,17 +3913,24 @@ class DeepseekV4HipRadixBackend(
         swa_replay_start: Optional[torch.Tensor] = None,
         num_groups: Optional[int] = None,
         direct_window: bool = False,
+        verify_window: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None,
     ) -> DSV4AttnMetadata:
         """swa_replay_start floors every row's window at that absolute position.
         direct_window: the rows are each request's newest positions (decode,
         target-verify), so a request window addresses its ring in place."""
         seq_lens_casual = seq_lens_casual.to(torch.int32)
-        raw_positions = seq_lens_casual - 1
+        raw_positions = (
+            verify_window[0] if verify_window is not None else seq_lens_casual - 1
+        )
 
         request_layout = None
         swa_out_cache_loc = None
         window = self.token_to_kv_pool.request_window
-        if window is not None:
+        if verify_window is not None:
+            _, swa_page_indices, swa_topk_lengths, page_table = verify_window
+        elif window is not None:
             if self.encoder_replay:
                 starts = torch.ones_like(raw_positions, dtype=torch.bool)
                 starts[1:] = (
@@ -3948,9 +4018,10 @@ class DeepseekV4HipRadixBackend(
             )
 
         # the gather, the floor division and the cast in one launch
-        page_table = page_table_from_req_to_token(
-            req_to_token, req_pool_indices_repeated, max_seq_len, self.page_size
-        )
+        if verify_window is None:
+            page_table = page_table_from_req_to_token(
+                req_to_token, req_pool_indices_repeated, max_seq_len, self.page_size
+            )
 
         core_attn_metadata = DSV4AttnMetadata(
             page_size=self.page_size,

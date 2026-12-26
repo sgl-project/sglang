@@ -401,6 +401,176 @@ def page_table_from_req_to_token(
 
 
 @triton.jit
+def _fixed_verify_metadata_kernel(
+    prefix_ptr,
+    req_ptr,
+    extend_ptr,
+    r2t_ptr,
+    mapping_ptr,
+    total_ptr,
+    extend_out_ptr,
+    query_len_ptr,
+    query_req_ptr,
+    position_ptr,
+    swa_ptr,
+    swa_len_ptr,
+    page_ptr,
+    write_loc_ptr,
+    mapped_write_ptr,
+    r2t_stride,
+    mapping_size,
+    num_cols,
+    Q: tl.constexpr,
+    PAGE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_EXTEND: tl.constexpr,
+    HAS_WRITE_LOCS: tl.constexpr,
+):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    batch, token = row // Q, row % Q
+    req = tl.load(req_ptr + batch).to(tl.int64)
+    row_ptr = r2t_ptr + req * r2t_stride
+    if tile == 0:
+        prefix = tl.load(prefix_ptr + batch)
+        length = (prefix + token + 1).to(tl.int32)
+        position = length - 1
+        tl.store(query_len_ptr + row, length)
+        tl.store(query_req_ptr + row, req)
+        tl.store(position_ptr + row, position)
+        tl.store(swa_len_ptr + row, tl.minimum(length, WINDOW))
+        if token == 0:
+            total = prefix + Q
+            extend = tl.load(extend_ptr + batch).to(total.dtype) if HAS_EXTEND else Q
+            tl.store(total_ptr + batch, total)
+            tl.store(extend_out_ptr + batch, tl.maximum(1, tl.minimum(extend, total)))
+
+        age = tl.arange(0, WINDOW)
+        seen = position - age
+        full_slot = tl.load(row_ptr + seen.to(tl.int64), seen >= 0, -1).to(tl.int64)
+        # Match the mapping's signed indexing, including its final -1 sentinel.
+        full_slot = tl.where(full_slot < 0, mapping_size + full_slot, full_slot)
+        swa = tl.load(mapping_ptr + full_slot)
+        tl.store(swa_ptr + row * WINDOW + age, swa.to(tl.int32))
+
+        if HAS_WRITE_LOCS:
+            write_slot = tl.load(write_loc_ptr + row).to(tl.int64)
+            write_slot = tl.where(write_slot < 0, mapping_size + write_slot, write_slot)
+            tl.store(mapped_write_ptr + row, tl.load(mapping_ptr + write_slot))
+    else:
+        col = (tile - 1) * BLOCK + tl.arange(0, BLOCK)
+        mask = col < num_cols
+        full = tl.load(row_ptr + col.to(tl.int64) * PAGE, mask, 0)
+        page = full // PAGE
+        # Triton integer division rounds toward zero, unlike torch.
+        page = tl.where((full < 0) & (full % PAGE != 0), page - 1, page)
+        tl.store(page_ptr + row.to(tl.int64) * num_cols + col, page, mask)
+
+
+def try_fixed_verify_metadata(
+    prefix: torch.Tensor,
+    requests: torch.Tensor,
+    out_loc: torch.Tensor,
+    extend: Optional[torch.Tensor],
+    req_to_token: torch.Tensor,
+    mapping: Optional[torch.Tensor],
+    max_seq_len: int,
+    page_size: int,
+    window: int,
+    q_len: int,
+    *,
+    live_write_locs: Optional[torch.Tensor] = None,
+):
+    """Build the raw VERIFY upgrade's request-major and paged metadata in one launch."""
+    integer = (torch.int32, torch.int64)
+    rows = prefix.numel() * q_len
+    if not (
+        prefix.is_cuda
+        and prefix.ndim == requests.ndim == 1
+        and prefix.shape == requests.shape
+        and rows > 0
+        and out_loc.shape == (rows,)
+        and req_to_token.ndim == 2
+        and req_to_token.stride(1) == 1
+        and mapping is not None
+        and mapping.ndim == 1
+        and mapping.numel() > 0
+        and page_size > 0
+        and window == 128
+        and q_len == 6
+        and all(
+            t.device == prefix.device and t.dtype in integer
+            for t in (prefix, requests, out_loc, req_to_token, mapping)
+        )
+        and all(t.is_contiguous() for t in (prefix, requests, out_loc, mapping))
+    ):
+        return None
+    has_extend = extend is not None and extend.numel() == prefix.numel()
+    if has_extend and not (
+        extend.shape == prefix.shape
+        and extend.device == prefix.device
+        and extend.dtype in integer
+        and extend.is_contiguous()
+    ):
+        return None
+    num_cols = triton.cdiv(min(max_seq_len, req_to_token.shape[1]), page_size)
+    if num_cols <= 0:
+        return None
+    has_write_locs = (
+        live_write_locs is not None
+        and live_write_locs.shape == (rows,)
+        and live_write_locs.device == prefix.device
+        and live_write_locs.dtype in integer
+        and live_write_locs.is_contiguous()
+    )
+
+    def i32(shape):
+        return torch.empty(shape, dtype=torch.int32, device=prefix.device)
+
+    total, extends = torch.empty_like(prefix), torch.empty_like(prefix)
+    query_req = requests.new_empty(rows)
+    query_len, position, swa_len = (i32(rows) for _ in range(3))
+    swa, pages = i32((rows, window)), i32((rows, num_cols))
+    swa_write_locs = i32(rows) if has_write_locs else None
+    block = min(1024, triton.next_power_of_2(num_cols))
+    _fixed_verify_metadata_kernel[(rows, 1 + triton.cdiv(num_cols, block))](
+        prefix,
+        requests,
+        extend if has_extend else prefix,
+        req_to_token,
+        mapping,
+        total,
+        extends,
+        query_len,
+        query_req,
+        position,
+        swa,
+        swa_len,
+        pages,
+        live_write_locs if has_write_locs else out_loc,
+        swa_write_locs if has_write_locs else swa_len,
+        req_to_token.stride(0),
+        mapping.numel(),
+        num_cols,
+        Q=q_len,
+        PAGE=page_size,
+        WINDOW=window,
+        BLOCK=block,
+        HAS_EXTEND=has_extend,
+        HAS_WRITE_LOCS=has_write_locs,
+        num_warps=4,
+    )
+    return (
+        total,
+        extends,
+        query_len,
+        query_req,
+        (position, swa, swa_len, pages),
+        swa_write_locs,
+    )
+
+
+@triton.jit
 def _widen_pair_kernel(a_ptr, b_ptr, oa_ptr, ob_ptr, n, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = i < n
