@@ -327,8 +327,9 @@ class TestHiDreamO1MaskedGQA(unittest.TestCase):
         self.assertEqual(static.shape, actual.shape)
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
-        "requires SM100",
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
+        "requires SM100 or SM103",
     )
     def test_explicit_backend_and_other_requests_keep_the_original_path(self):
         module = hidream_dit.HiDreamO1Attention.__new__(hidream_dit.HiDreamO1Attention)

@@ -149,12 +149,16 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
         self.assertIs(second, first)
         get_capability.assert_called_once_with(device)
 
-    def test_dispatches_sm100(self):
-        device = torch.device("cuda:0")
-        with patch("torch.cuda.get_device_capability", return_value=(10, 0)):
-            runner = _get_subblock_sparse_attention_runner(device)
-
-        self.assertIs(runner, _sm100_sparse_attention)
+    def test_dispatches_sm100_and_sm103(self):
+        for index, capability in enumerate(((10, 0), (10, 3))):
+            with (
+                self.subTest(capability=capability),
+                patch("torch.cuda.get_device_capability", return_value=capability),
+            ):
+                runner = _get_subblock_sparse_attention_runner(
+                    torch.device("cuda", index)
+                )
+                self.assertIs(runner, _sm100_sparse_attention)
 
     def test_dispatches_sm90_sage_fp8_independently_from_bf16(self):
         device = torch.device("cuda:0")
@@ -331,10 +335,10 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
 
     def test_rejects_unsupported_compute_capability(self):
         device = torch.device("cuda:0")
-        with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
+        with patch("torch.cuda.get_device_capability", return_value=(10, 7)):
             with self.assertRaisesRegex(
                 RuntimeError,
-                "supports compute capability 9.0, 10.0, or 12.0;.*10.3 device",
+                r"supports compute capability .*10\.7 device",
             ):
                 _get_subblock_sparse_attention_runner(device)
 
