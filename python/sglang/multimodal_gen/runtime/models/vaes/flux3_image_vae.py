@@ -193,6 +193,12 @@ class Upsample(nn.Module):
         self.fast_path_gate: VaeFastPathGate | None = None
         self._sgl_folded: tuple[tuple, Tensor] | None = None
 
+    def _apply(self, fn, recurse=True):
+        # `to()`/`.cpu()`/offload move only registered state, so a cached
+        # folded CUDA tensor would otherwise survive offloading.
+        self._sgl_folded = None
+        return super()._apply(fn, recurse)
+
     def _folded_weight(self) -> Tensor:
         conv = self.conv
         weight = conv.weight

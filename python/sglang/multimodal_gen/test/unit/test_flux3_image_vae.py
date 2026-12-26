@@ -190,6 +190,14 @@ class TestFlux3ImageVAE(unittest.TestCase):
                     handle.remove()
                 self.assertEqual(len(called), 1)
 
+    def test_upsample_fold_cache_dropped_on_device_move(self):
+        upsample = Upsample(16).to("cuda", torch.bfloat16).eval()
+        folded = upsample._folded_weight()
+        self.assertEqual(folded.device.type, "cuda")
+        refolded = upsample.to("cpu")
+        self.assertIsNone(upsample._sgl_folded)
+        self.assertEqual(refolded._folded_weight().device.type, "cpu")
+
     def test_height_sharded_decode_is_opt_in(self):
         """A decode-parallel group alone keeps the serial decoder (vae_sp false)."""
         vae_module = "sglang.multimodal_gen.runtime.models.vaes.flux3_image_vae"
