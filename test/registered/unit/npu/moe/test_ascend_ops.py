@@ -524,6 +524,69 @@ class TestMegaMoEStateContract(CustomTestCase):
         self.assertFalse(out.forward_state.valid_topk_ids)
 
 
+class TestDeepGemmMegaMoE(CustomTestCase):
+    def test_provider_requires_a_single_weight_layout(self):
+        self.assertEqual(AscendOpsConfig().fused_op_provider, "cann")
+        for phase in ("prefill", "decode"):
+            with self.assertRaisesRegex(ValueError, "both prefill and decode"):
+                AscendOpsConfig(fused_op_provider="deepgemm", **{phase: "fused_op"})
+        config = AscendOpsConfig.from_json_str(
+            '{"prefill":"fused_op","decode":"fused_op","fused_op_provider":"deepgemm"}'
+        )
+        self.assertEqual(config.fused_op_provider, "deepgemm")
+
+    def test_paired_scales_follow_their_output_channel(self):
+        """Each pair of E8M0 exponent bytes must stay with its MXFP8 output."""
+        from sglang.srt.hardware_backend.npu.moe import deepgemm
+
+        def projection(n):
+            return SimpleNamespace(
+                weight=torch.empty(128, n, dtype=torch.float8_e4m3fn),
+                weight_scale_inv=torch.arange(4 * n, dtype=torch.uint8).view(2, n, 2),
+                bias=None,
+            )
+
+        shared = SimpleNamespace(gate_up_proj=projection(8), down_proj=projection(4))
+        vendor = SimpleNamespace(transform_weights_for_mega_moe=lambda a, b: (a, b))
+        with patch.object(deepgemm, "_provider", return_value=vendor):
+            packed = deepgemm.pack_shared_weights(shared, 2.5)
+        for linear, (_, scales) in (
+            (shared.gate_up_proj, packed.gate_up),
+            (shared.down_proj, packed.down),
+        ):
+            restored = scales.view(torch.uint8).reshape(-1, 2, 2).transpose(0, 1)
+            torch.testing.assert_close(restored, linear.weight_scale_inv)
+
+    def test_empty_rank_serves_every_tile_without_returning_dummy_rows(self):
+        """An idle rank must join the same calls as peers while returning zero rows."""
+        from sglang.srt.hardware_backend.npu.moe import deepgemm
+
+        state = _MegaMoEState(
+            "tp", torch.empty(0, 2), torch.empty(0, 2), 4096, max_rows=8193
+        )
+        x = torch.empty(0, 64, dtype=torch.bfloat16)
+        buf = SimpleNamespace(
+            x=torch.ones(1, 64),
+            x_sf=torch.ones(1, 1),
+            topk_idx=torch.ones(1, 2),
+            topk_weights=torch.ones(1, 2),
+        )
+        seen = []
+
+        def run_tile(rows, ids, weights, out):
+            deepgemm._stage_tile(buf, rows, ids, weights)
+            seen.append((len(out), buf.topk_idx.tolist(), buf.topk_weights.tolist()))
+
+        with (
+            patch.object(deepgemm.dist, "barrier"),
+            patch.object(torch, "npu", create=True) as npu,
+        ):
+            npu.is_current_stream_capturing.return_value = False
+            result = deepgemm._run_prefill_tiles(x, state, 4096, "cpu", run_tile)
+        self.assertEqual(result.shape, x.shape)
+        self.assertEqual(seen, [(1, [[-1, -1]], [[0, 0]])] * 3)
+
+
 class _OpRecorder(TorchDispatchMode):
     def __init__(self):
         super().__init__()

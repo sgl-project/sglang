@@ -7,7 +7,7 @@ AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE p
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 import torch.distributed as dist
@@ -48,6 +48,9 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
 )
 from sglang.srt.utils import is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
 
 if is_npu():
     import torch_npu
@@ -154,6 +157,8 @@ class _MegaMoEState:
     buffer_capacity: int
     valid_topk_ids: bool = False
     ep_size: int = 0
+    deepgemm: Optional[DeepGemmMegaMoE] = None
+    max_rows: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -183,6 +188,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self.deepgemm = None
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
         if (
@@ -248,6 +254,16 @@ class AscendOpsDispatcher(BaseDispatcher):
         # per process group, so creating a second buffer on the same group makes
         # the MegaMoE tiling fail with "Failed to get peermem base".
         self._update_fused_buffer_capacity()
+        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
+            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
+                DeepGemmMegaMoE,
+                validate_runtime_config,
+            )
+
+            validate_runtime_config()
+            self.deepgemm = DeepGemmMegaMoE(
+                config, self._fused_buffer_capacity, self._fused_decode_capacity
+            )
 
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
@@ -323,6 +339,17 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        if self.deepgemm is not None:
+            # Verify can set is_extend_in_batch. All ranks must choose the same
+            # kernel and number of calls, including ranks with no local tokens.
+            tiled = max_rows > self.deepgemm.capacity
+            if (is_prefill or tiled) and (
+                dp_rows is None or len(dp_rows) != self.ep_size
+            ):
+                raise ValueError("DeepGEMM prefill requires per-rank DP row counts")
+            if tiled and (dp_rows[self.ep_rank] != num_tokens or min(dp_rows) < 0):
+                raise ValueError("Tiled DeepGEMM requires unpadded DP row counts")
+            capacity = self._fused_buffer_capacity
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
             raise ValueError(
@@ -348,6 +375,8 @@ class AscendOpsDispatcher(BaseDispatcher):
                 buffer_capacity=self._fused_buffer_capacity,
                 valid_topk_ids=valid_topk_ids,
                 ep_size=self.ep_size,
+                deepgemm=self.deepgemm,
+                max_rows=max_rows,
             ),
         )
 

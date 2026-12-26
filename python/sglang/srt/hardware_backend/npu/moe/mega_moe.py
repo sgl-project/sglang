@@ -31,7 +31,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
+_MASK_CACHE: dict[tuple, torch.Tensor] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 
 
@@ -169,7 +169,7 @@ def configure_arch35_prefill_capacity(
 
 
 def prepare_arch35_workspace(model, device) -> None:
-    """Allocate the resident W4A4 EP buffer before profiling free HBM."""
+    """Allocate resident MegaMoE weights and EP buffers before profiling free HBM."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,
@@ -181,6 +181,14 @@ def prepare_arch35_workspace(model, device) -> None:
         and get_moe_ascend_ops_config().uses_fused_op
         and is_npu_arch35()
     ):
+        return
+
+    if get_moe_ascend_ops_config().fused_op_provider == "deepgemm":
+        for layer in model.modules():
+            provider = getattr(layer, "_ascend_deepgemm", None)
+            if provider is not None:
+                provider.prepare_shared_expert(layer)
+                provider.get_workspace(torch.device(device), is_draft=False)
         return
 
     group = get_parallel().moe_ep_group.device_group
@@ -504,6 +512,31 @@ def _get_active_mask(
     return mask
 
 
+def mega_gate_row_masks(moe, rows, bound, image_input_ids):
+    """Reuse the AscendOps forward cache for padding and image routing."""
+    valid = None
+    if bound is not None:
+        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
+    if image_input_ids is None:
+        return valid, None
+
+    cache = _mask_cache_for_current_forward()
+    image_id = moe.config.image_token_id
+    key = (
+        "image",
+        rows,
+        image_input_ids,
+        image_id,
+        torch.npu.is_current_stream_capturing(),
+    )
+    if cache is not None and key in cache:
+        return valid, cache[key]
+    image = (image_input_ids[:rows] == image_id).contiguous()
+    if cache is not None:
+        cache[key] = image
+    return valid, image
+
+
 def _prepare_inputs_fast(
     x: torch.Tensor,
     state: _MegaMoEState,
@@ -544,6 +577,9 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.deepgemm is not None:
+        return state.deepgemm.run(x, config, state)
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (

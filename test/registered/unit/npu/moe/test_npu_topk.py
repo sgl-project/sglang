@@ -1,6 +1,5 @@
 """Unit tests for sglang.srt.hardware_backend.npu.moe.topk."""
 
-import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -15,24 +14,126 @@ from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=8, suite="extra-a-test-npu")
 
-# sgl_kernel_npu has no CPU wheel; the ops used by this module are mocked below.
-_sgl_kernel_npu = types.ModuleType("sgl_kernel_npu")
-_sgl_kernel_npu_operators = types.ModuleType("sgl_kernel_npu.operators")
-_moe_ops = types.ModuleType("sgl_kernel_npu.operators.moe")
-setattr(_moe_ops, "moe_gating_top_k", MagicMock())
-_norm_ops = types.ModuleType("sgl_kernel_npu.operators.norm")
-setattr(_norm_ops, "l1_norm", MagicMock())
-maybe_stub_modules(
-    "sgl_kernel_npu",
-    modules={
-        "sgl_kernel_npu": _sgl_kernel_npu,
-        "sgl_kernel_npu.operators": _sgl_kernel_npu_operators,
-        "sgl_kernel_npu.operators.moe": _moe_ops,
-        "sgl_kernel_npu.operators.norm": _norm_ops,
-    },
-)
+# Keep the real operators on NPU. CPU-only runs get the generic stub.
+maybe_stub_modules("sgl_kernel_npu")
 
 from sglang.srt.hardware_backend.npu.moe import topk as npu_topk  # noqa: E402
+from sglang.srt.layers.moe import mega_gate, topk  # noqa: E402
+
+
+class TestAscendMegaGate(CustomTestCase):
+    def test_image_mask_follows_the_forward_context(self):
+        from sglang.srt.hardware_backend.npu.moe import mega_moe
+
+        moe = SimpleNamespace(config=SimpleNamespace(image_token_id=2))
+        ids = torch.tensor([1, 2])
+        context = SimpleNamespace(moe_num_token_non_padded=lambda: None)
+
+        def image_mask():
+            return mega_moe.mega_gate_row_masks(moe, 2, None, ids)[1]
+
+        with (
+            patch.object(mega_moe, "has_forward_context", return_value=True),
+            patch.object(mega_moe, "get_forward_context", return_value=context),
+            patch.object(torch, "npu", create=True) as npu,
+        ):
+            npu.is_current_stream_capturing.return_value = False
+            mask = image_mask()
+            self.assertEqual(mask.tolist(), [False, True])
+            self.assertIs(mask, image_mask())
+            # Graph replay can reuse the same input storage for a different batch.
+            context.moe_num_token_non_padded = lambda: None
+            ids.fill_(1)
+            self.assertEqual(image_mask().tolist(), [False, False])
+
+    def test_padding_and_scale(self):
+        """Padding must contribute zero load whether scaling happens in the gate or later."""
+        # The vendor returns int64 IDs and -1 for every masked selection.
+        hidden = torch.zeros(2, 256, dtype=torch.bfloat16)
+        bound = torch.tensor([1], dtype=torch.int32)
+        moe = MagicMock(is_hash=False, layer_id=0, routed_scaling_factor=2.5)
+        moe.moe_a2a_backend.is_ascend_ops.return_value = True
+        moe.gate.weight = hidden.new_empty((8, 256))
+        moe.gate.e_score_correction_bias_vl = None
+        moe.config.num_experts_per_tok = 2
+        moe.topk.routing_inputs.return_value = bound, None
+        moe.topk.topk_config = topk.TopKConfig(
+            top_k=2, allow_routed_experts_capture=False
+        )
+        ids = torch.tensor([[3, 1], [-1, -1]])
+        weights = torch.tensor([[0.75, 0.25], [0.0, 0.0]])
+        with (
+            patch.object(mega_gate, "_is_npu", True),
+            patch.object(mega_gate, "should_use_mega_gate", return_value=True),
+            patch.object(mega_gate, "get_parallel"),
+            patch.object(mega_gate, "routing_simulation_enabled", return_value=False),
+            patch.object(
+                npu_topk, "get_global_expert_distribution_recorder"
+            ) as recorder,
+            patch.object(
+                mega_gate, "bf16_mega_gate", return_value=(weights, ids)
+            ) as op,
+            patch.object(npu_topk, "get_forward") as forward,
+        ):
+            for fused, scale in ((False, 1.0), (True, 2.5)):
+                moe.routed_scaling_factor_fused_in_topk = fused
+                out = npu_topk.try_mega_gate(moe, hidden, None, None)
+                self.assertEqual(op.call_args.kwargs["routed_scaling_factor"], scale)
+                self.assertEqual(
+                    op.call_args.kwargs["valid_token_mask"].tolist(), [True, False]
+                )
+                self.assertEqual(out.topk_ids.dtype, torch.int32)
+                self.assertEqual(out.topk_ids.tolist(), [[3, 1], [0, 1]])
+                self.assertEqual(out.topk_weights.tolist(), [[0.75, 0.25], [0.0, 0.0]])
+                recorded = recorder.return_value.on_select_experts.call_args.kwargs
+                self.assertEqual(recorded["topk_ids"].tolist(), ids.tolist())
+                forward.return_value.set.assert_called_with(
+                    "npu_moe_valid_topk_ids", True
+                )
+
+    def test_capture_logical_ids_and_record_physical_load(self):
+        """Dispatch needs legal physical IDs even on rows excluded from load statistics."""
+        moe = MagicMock(is_hash=False, layer_id=3)
+        ids = torch.tensor([[3, 1], [-1, -1]])
+        valid = torch.tensor([True, False])
+        info = SimpleNamespace(
+            ep_dispatch_algorithm="static",
+            partial_logical_to_rank_dispatch_physical_map=torch.arange(
+                8, 16, dtype=torch.int32
+            ),
+        )
+        with (
+            patch.object(npu_topk, "capture_routed_experts_if_allowed") as capture,
+            patch.object(
+                npu_topk, "get_global_expert_distribution_recorder"
+            ) as recorder,
+        ):
+            dispatched = npu_topk.finalize_mega_gate_ids(moe, ids, valid, info)
+
+        recorded = recorder.return_value.on_select_experts.call_args.kwargs
+        self.assertEqual(capture.call_args.args[-1].tolist(), [[3, 1], [0, 1]])
+        self.assertEqual(dispatched.tolist(), [[11, 9], [8, 9]])
+        self.assertEqual(recorded["topk_ids"].tolist(), [[11, 9], [-1, -1]])
+
+    def test_fallback_preserves_regular_routing(self):
+        """Unsupported mappings and backends must leave expert selection to TopK."""
+        moe = MagicMock(is_hash=False)
+        moe.moe_a2a_backend.is_ascend_ops.return_value = True
+        hidden = torch.zeros(1, 256, dtype=torch.bfloat16)
+        with (
+            patch.object(mega_gate, "should_use_mega_gate", return_value=True),
+            patch.object(mega_gate, "bf16_mega_gate") as op,
+        ):
+            for algorithm in ("lp", "fake"):
+                moe.topk.routing_inputs.return_value = (
+                    None,
+                    SimpleNamespace(ep_dispatch_algorithm=algorithm),
+                )
+                self.assertIsNone(npu_topk.try_mega_gate(moe, hidden, None, None))
+            moe.moe_a2a_backend.is_ascend_ops.return_value = False
+            moe.topk.routing_inputs.return_value = None, None
+            self.assertIsNone(npu_topk.try_mega_gate(moe, hidden, None, None))
+            op.assert_not_called()
 
 
 def _cfg(**overrides) -> Any:

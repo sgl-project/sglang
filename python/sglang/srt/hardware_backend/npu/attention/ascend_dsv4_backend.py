@@ -2592,9 +2592,11 @@ class LowRatioCompressAscendBackendMixin:
                 # capture reads the zero-length seeding, which skips the side.
                 cmp_topk_length=getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
             )
-        # The DSL attention is caller-allocated: pass the output and the
-        # (unused, empty) softmax-lse tensors explicitly.
-        attn_out = torch.empty(
+        # Graph warmup and padded replays can have rows with no keys. The DSL
+        # skips those rows, so initialize them before the output projection.
+        graph_rows = getattr(fm, "dsv41_live_mask_buf", None)
+        allocate = torch.zeros if graph_rows is not None else torch.empty
+        attn_out = allocate(
             attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
         )
         lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
