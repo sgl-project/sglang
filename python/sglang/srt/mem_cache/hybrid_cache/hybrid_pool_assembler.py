@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import sync_fixed_hicache_size
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -549,16 +550,30 @@ def _deepseek_v4_num_host_pages(
     page_size: int,
     swa_page_size: int,
     c128_attn_allocator: Any,
+    infos: dict[PoolName, DevicePoolInfo],
+    num_draft_swa_layers: int,
 ) -> tuple[int, int, int]:
     device_full_size = params.token_to_kv_pool_allocator.size_full
     device_full_pages = (device_full_size + page_size - 1) // page_size
 
     device_swa_pages = (kvcache.swa_size + swa_page_size - 1) // swa_page_size
+    device_c128_pages = (
+        c128_attn_allocator.num_pages if c128_attn_allocator is not None else 0
+    )
 
-    if get_memory().hicache_size > 0:
-        raise ValueError(
-            "DeepSeek V4 HiCache currently does not support --hicache-size; "
-            "use --hicache-ratio instead."
+    hicache_size = get_memory().hicache_size
+    if hicache_size > 0:
+        return _deepseek_v4_hicache_size_pages(
+            params=params,
+            kvcache=kvcache,
+            infos=infos,
+            page_size=page_size,
+            hicache_size=hicache_size,
+            device_full_pages=device_full_pages,
+            device_swa_pages=device_swa_pages,
+            device_c128_pages=device_c128_pages,
+            separate_c128=c128_attn_allocator is not None,
+            num_draft_swa_layers=num_draft_swa_layers,
         )
     ratio = get_memory().hicache_ratio
     full_host_pages = int(device_full_pages * ratio)
@@ -569,8 +584,165 @@ def _deepseek_v4_num_host_pages(
     # GPU keeps the FULL page count because C128 is a KV-derived sidecar.
     c128_host_pages = full_host_pages
     if c128_attn_allocator is not None:
-        c128_host_pages = int(c128_attn_allocator.num_pages * ratio)
+        c128_host_pages = int(device_c128_pages * ratio)
     return full_host_pages, swa_host_pages, c128_host_pages
+
+
+def _deepseek_v4_hicache_size_pages(
+    *,
+    params: CacheInitParams,
+    kvcache: Any,
+    infos: dict[PoolName, DevicePoolInfo],
+    page_size: int,
+    hicache_size: int,
+    device_full_pages: int,
+    device_swa_pages: int,
+    device_c128_pages: int,
+    separate_c128: bool,
+    num_draft_swa_layers: int,
+) -> tuple[int, int, int]:
+    """FULL, SWA and C128 host page counts whose DeepSeek V4 host pools fit
+    --hicache-size.
+
+    Every host pool scales with the FULL, SWA or C128 page count, so one
+    host/device ratio keeps them in the same proportion as --hicache-ratio
+    does, as `_split_hicache_size` does for other hybrid pools.
+    """
+    full_page_bytes, swa_page_bytes, c128_page_bytes = _dsv4_host_bytes_per_page(
+        params=params,
+        kvcache=kvcache,
+        infos=infos,
+        page_size=page_size,
+        separate_c128=separate_c128,
+        num_draft_swa_layers=num_draft_swa_layers,
+    )
+    device_bytes = (
+        device_full_pages * full_page_bytes
+        + device_swa_pages * swa_page_bytes
+        + device_c128_pages * c128_page_bytes
+    )
+    if device_bytes <= 0:
+        raise ValueError("DeepSeek V4 HiCache found no host pool to size.")
+    ratio = hicache_size * 1e9 / device_bytes
+    # PP stages own different layers, so the same size buys different page
+    # counts; every stage keeps the smallest FULL page count.
+    full_host_pages = sync_fixed_hicache_size(
+        int(device_full_pages * ratio), hicache_size
+    )
+    if full_host_pages <= 0:
+        min_gb = (
+            full_page_bytes
+            + swa_page_bytes * device_swa_pages / device_full_pages
+            + c128_page_bytes * device_c128_pages / device_full_pages
+        ) / 1e9
+        raise ValueError(
+            f"--hicache-size {hicache_size} GB holds no DeepSeek V4 host page; "
+            f"one page needs about {min_gb:.3f} GB."
+        )
+    # Scale the other counts in integers: a float ratio round trip can lose
+    # a page.
+    swa_host_pages = device_swa_pages * full_host_pages // device_full_pages
+    c128_host_pages = full_host_pages
+    if separate_c128:
+        c128_host_pages = device_c128_pages * full_host_pages // device_full_pages
+    logger.info(
+        "DeepSeek V4 HiCache: --hicache-size %d GB is host/device page ratio "
+        "%.4f (%d FULL pages of %d B, %d SWA pages of %d B, %d C128 pages of %d B).",
+        hicache_size,
+        full_host_pages / device_full_pages,
+        full_host_pages,
+        full_page_bytes,
+        swa_host_pages,
+        swa_page_bytes,
+        c128_host_pages if separate_c128 else 0,
+        c128_page_bytes,
+    )
+    return full_host_pages, swa_host_pages, c128_host_pages
+
+
+def _dsv4_host_bytes_per_page(
+    *,
+    params: CacheInitParams,
+    kvcache: Any,
+    infos: dict[PoolName, DevicePoolInfo],
+    page_size: int,
+    separate_c128: bool,
+    num_draft_swa_layers: int,
+) -> tuple[int, int, int]:
+    """Host bytes one FULL, SWA and C128 page costs across the DeepSeek V4
+    host pools `build_deepseek_v4_hicache_stack` builds.
+
+    On GPU, C128 host pages follow the FULL page count, so their bytes are
+    counted per FULL page; only NPU's independent C128 pool counts apart.
+    """
+
+    def paged_bytes(name: PoolName, extra_layers: int = 0) -> int:
+        info = infos.get(name)
+        if info is None:
+            return 0
+        region = info.buffer_info
+        return region.page_bytes * (len(region.buffers) + extra_layers)
+
+    full = swa = 0
+    swa_info = infos.get(PoolName.SWA)
+    if swa_info is not None:
+        swa += paged_bytes(PoolName.SWA, num_draft_swa_layers)
+        swa += sum(_sidecar_draft_swa_layer_bytes(params, swa_num_host_pages=1))
+
+    c4 = infos.get(PoolName.DEEPSEEK_V4_C4)
+    if c4 is not None and c4.layer_ids:
+        for name in (
+            PoolName.DEEPSEEK_V4_C4,
+            PoolName.DEEPSEEK_V4_C4_INDEXER,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
+            PoolName.DEEPSEEK_V4_C4_ROPE,
+        ):
+            full += paged_bytes(name)
+        if infos.get(PoolName.DEEPSEEK_V4_C4_STATE) is not None:
+            for name in (
+                PoolName.DEEPSEEK_V4_C4_STATE,
+                PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
+            ):
+                swa += sum(
+                    state.pages.shape[1] for state in infos[name].buffer_info.states
+                )
+
+    c128 = infos.get(PoolName.DEEPSEEK_V4_C128)
+    c128_bytes = 0
+    if c128 is not None and c128.layer_ids:
+        c128_bytes = paged_bytes(PoolName.DEEPSEEK_V4_C128) + paged_bytes(
+            PoolName.DEEPSEEK_V4_C128_ROPE
+        )
+    if not separate_c128:
+        full += c128_bytes
+        c128_bytes = 0
+
+    for _, _, buffers, _ in _dsv4_low_ratio_regions(kvcache, infos, page_size):
+        full += _dsv4_full_page_bytes(buffers) * len(buffers)
+    full += _dsv4_extra_host_region_bytes(kvcache, params.mtp_draft_device_pools)
+    return full, swa, c128_bytes
+
+
+def _dsv4_extra_host_region_bytes(
+    kvcache: Any, draft_device_pools: tuple[Any, ...]
+) -> int:
+    """Host bytes per FULL page of `_extra_host_region_entries`."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if not isinstance(kvcache, DeepSeekV4TokenToKVPool):
+        return 0
+    draft_layers: dict[PoolName, int] = {}
+    for pool in draft_device_pools:
+        if isinstance(pool, DeepSeekV4TokenToKVPool):
+            for region in pool.extra_host_regions():
+                draft_layers[region.pool_name] = draft_layers.get(
+                    region.pool_name, 0
+                ) + len(region.device_buffers)
+    return sum(
+        region.item_bytes
+        * (len(region.device_buffers) + draft_layers.get(region.pool_name, 0))
+        for region in kvcache.extra_host_regions()
+    )
 
 
 def _require_single_row_dsv4_swa_pages(
@@ -1175,6 +1347,8 @@ def build_deepseek_v4_hicache_stack(
         page_size=page_size,
         swa_page_size=kvcache.swa_page_size,
         c128_attn_allocator=c128_attn_allocator,
+        infos=infos,
+        num_draft_swa_layers=len(mtp_swa_device_buffers),
     )
 
     reserve_dsv4_paged_host_memory(
