@@ -1436,7 +1436,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     f"_get_k_bf16 received a {len(x)}-tuple; expected a plain tensor "
                     "or a 3-tuple (fp8, scale, bf16) from fused_rms_fp8_group_quant."
                 )
-        if self.use_dsa_indexer_fusion:
+        # the gfx950 merged front GEMM (dsa_prologue_hip.run_front) already ran wk
+        prologue = self.rocm_nope_prologue
+        front = None if prologue is None else prologue.front_key_gate
+        if front is not None:
+            prologue.front_key_gate = None
+            key = front[0]
+        elif self.use_dsa_indexer_fusion:
             key, _ = self._fused_k_weights(x)
         else:
             key, _ = self.wk(x)

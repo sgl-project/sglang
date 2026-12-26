@@ -33,6 +33,19 @@ def _jit_mla_output_gate_module() -> Module:
     )
 
 
+def _strided_rows(gate: torch.Tensor) -> bool:
+    # [T, H] rows with a unit inner stride, each row 8-byte aligned for the 4 x bf16
+    # loads (e.g. a column slice of a merged GEMM output)
+    return (
+        gate.ndim == 2
+        and gate.stride(1) == 1
+        and gate.shape[1] % 4 == 0
+        and gate.stride(0) % 4 == 0
+        and gate.stride(0) >= gate.shape[1]
+        and gate.data_ptr() % 8 == 0
+    )
+
+
 def covered(x: torch.Tensor, gate: torch.Tensor) -> bool:
     return (
         x.is_cuda
@@ -42,7 +55,7 @@ def covered(x: torch.Tensor, gate: torch.Tensor) -> bool:
         and gate.dtype == torch.bfloat16
         and x.shape == gate.shape
         and x.is_contiguous()
-        and gate.is_contiguous()
+        and (gate.is_contiguous() or _strided_rows(gate))
         and x.numel() % 8 == 0
         and x.numel() > 0
     )
@@ -53,5 +66,14 @@ def kimi_k3_mla_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor
     """out = bf16(x * bf16(sigmoid(gate))); double rounding matches the
     unfused torch.sigmoid + mul pair bit-for-bit. Caller checks covered()."""
     out = torch.empty_like(x)
-    _jit_mla_output_gate_module().run(x.view(-1), gate.view(-1), out.view(-1))
+    if gate.is_contiguous():
+        span = gate.view(-1)
+        row_vecs = gate_row_vecs = x.numel() // 4
+    else:
+        rows, width = gate.shape
+        span = gate.as_strided(((rows - 1) * gate.stride(0) + width,), (1,))
+        row_vecs, gate_row_vecs = width // 4, gate.stride(0) // 4
+    _jit_mla_output_gate_module().run(
+        x.view(-1), span, out.view(-1), row_vecs, gate_row_vecs
+    )
     return out

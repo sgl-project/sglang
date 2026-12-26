@@ -6064,6 +6064,19 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         seg_get_mla_kv_buffer(kv_buffer, loc, nope, rope, self.page_size)
         return nope, rope
 
+    @cached_property
+    def _fused_dsa_kv_store(self):
+        """The gfx950 fused DSA prologue's fp8_ds_mla write for Kimi-K3.1 rows (power-of-two
+        tile scales), else None; resolved on the first write, so other pools import
+        nothing. It writes the stock bytes and also takes prefill writes."""
+        if not (_is_hip and self.use_dsa and self.kv_scale_ue8m0):
+            return None
+        from sglang.srt.layers.attention.dsa import dsa_prologue_hip
+
+        if not dsa_prologue_hip.part_enabled("kv"):
+            return None
+        return dsa_prologue_hip.fp8_ds_mla_store
+
     def _write_mla_kv_buffer(
         self,
         dst_buffer: torch.Tensor,
@@ -6094,6 +6107,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
         elif self.dsa_kv_cache_store_fp8:
+            fused_store = self._fused_dsa_kv_store
+            if fused_store is not None and fused_store(
+                self, dst_buffer, loc, cache_k_nope, cache_k_rope
+            ):
+                # gfx950 fused DSA prologue: tile quant + DCP-owner scatter, one launch
+                return
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
