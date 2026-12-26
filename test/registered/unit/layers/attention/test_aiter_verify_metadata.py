@@ -1,5 +1,5 @@
 """AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard,
-the deterministic MLA decode startup check."""
+the deterministic MLA decode startup check, the dtypes given to the MLA metadata."""
 
 import unittest
 from types import SimpleNamespace
@@ -265,6 +265,54 @@ class TestDeterministicMlaDecodeCheck(CustomTestCase):
             with self.subTest(input_dtype=input_dtype, kv_dtype=kv_dtype):
                 with self.assertRaisesRegex(ValueError, "bf16 activations"):
                     self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
+
+
+class TestMlaMetadataDtypes(CustomTestCase):
+    """aiter folds the heads by the q and KV dtypes, so the metadata has to be
+    given the dtypes mla_decode_fwd is called with."""
+
+    def _dtypes(self, *, gfx942, dcp_world_size=1, kv_dtype=aiter_backend.fp8_dtype):
+        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        backend.input_dtype = torch.bfloat16
+        backend.kv_cache_dtype = kv_dtype
+        backend.dcp_world_size = dcp_world_size
+        backend.mla_kernel_num_head_padded = 128
+        backend.attn_dp_enabled = False
+        backend.use_mla_auto_kv_splits = False
+        backend.max_split_per_batch = 64
+        backend.page_size = 1
+        with (
+            patch.object(
+                aiter_backend, "is_gfx942_supported", lambda: gfx942, create=True
+            ),
+            patch.object(
+                aiter_backend,
+                "get_mla_metadata_info_v1",
+                create=True,
+                return_value=((1, torch.int32),) * 6,
+            ) as info,
+            patch.object(aiter_backend, "get_mla_metadata_v1", create=True) as metadata,
+            patch.object(aiter_backend.torch, "empty"),
+        ):
+            buffers = backend.make_mla_decode_meta_data_buffer(1, 1)
+            backend.make_mla_meta_data(None, None, None, *buffers, 1, True, 64, False)
+        sized = info.call_args.args[3:5]
+        planned = metadata.call_args.kwargs
+        self.assertEqual(sized, (planned["dtype_q"], planned["dtype_kv"]))
+        return sized
+
+    def test_gfx942_fp8_kv_reports_the_activation_dtype_for_q(self):
+        fp8 = aiter_backend.fp8_dtype
+        self.assertEqual(self._dtypes(gfx942=True), (torch.bfloat16, fp8))
+
+    def test_paths_that_quantize_q_keep_fp8(self):
+        fp8 = aiter_backend.fp8_dtype
+        self.assertEqual(self._dtypes(gfx942=True, dcp_world_size=2), (fp8, fp8))
+        self.assertEqual(self._dtypes(gfx942=False), (fp8, fp8))
+
+    def test_bf16_kv_is_unchanged(self):
+        bf16 = torch.bfloat16
+        self.assertEqual(self._dtypes(gfx942=True, kv_dtype=bf16), (bf16, bf16))
 
 
 if __name__ == "__main__":
