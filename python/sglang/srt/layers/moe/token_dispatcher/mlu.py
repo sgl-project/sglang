@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch_mlu_ops
 
-from sglang.srt.distributed.parallel_state import GroupCoordinator, get_moe_ep_group
+from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.dp_attention import (
     get_cuda_graph_max_batch_size,
@@ -37,8 +37,8 @@ from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_m
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
+from sglang.srt.runtime_context import get_buffer as get_runtime_buffer
 from sglang.srt.runtime_context import (
-    get_buffer,
     get_disagg,
     get_exec,
     get_forward,
@@ -77,7 +77,7 @@ class MLUEPBuffer:
 
     @classmethod
     def _state(cls) -> _MLUEPBufferState:
-        return get_buffer(cls._STATE_KEY, _MLUEPBufferState)
+        return get_runtime_buffer(cls._STATE_KEY, _MLUEPBufferState)
 
     @classmethod
     def get_buffer(
@@ -274,7 +274,7 @@ class MLUEPDispatcher(BaseDispatcher):
         self.deepep_mode = get_deepep_mode()
         self._eager_prefill = not self.deepep_mode.is_low_latency()
         self._token_shards = 1
-        self.ep_group = get_moe_ep_group()
+        self.ep_group = get_parallel().moe_ep_group
         self.ep_size = self.ep_group.world_size
         self.num_experts = int(config.num_experts)
         self.num_local_experts = int(config.num_local_experts)
