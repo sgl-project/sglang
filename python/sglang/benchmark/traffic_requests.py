@@ -82,6 +82,7 @@ class RequestFuncInput:
     lora_name: str
     image_data: Optional[List[str]]
     extra_request_body: Dict[str, Any]
+    audio_data: Optional[List[str]] = None
     timestamp: Optional[float] = None
     routing_key: Optional[str] = None
     # Not in the repr: --print-requests prints each input.
@@ -473,6 +474,31 @@ def _strip_echo_prefix(
     return text
 
 
+def build_openai_chat_messages(
+    prompt: Union[str, List[str], List[Dict[str, str]]],
+    image_data: Optional[List[str]] = None,
+    audio_data: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    if isinstance(prompt, list):
+        return prompt
+
+    content_items: List[Dict[str, Any]] = []
+    if image_data:
+        content_items.extend(
+            {"type": "image_url", "image_url": {"url": img_url}}
+            for img_url in image_data
+        )
+    if audio_data:
+        content_items.extend(
+            {"type": "audio_url", "audio_url": {"url": audio_url}}
+            for audio_url in audio_data
+        )
+    if content_items:
+        content_items.append({"type": "text", "text": prompt})
+        return [{"role": "user", "content": content_items}]
+    return [{"role": "user", "content": prompt}]
+
+
 # set ignore_eos True by default
 async def async_request_openai_completions(
     request_func_input: RequestFuncInput,
@@ -517,6 +543,8 @@ async def async_request_openai_completions(
 
         if request_func_input.image_data:
             payload.update({"image_data": request_func_input.image_data})
+        if request_func_input.audio_data:
+            payload.update({"audio_data": request_func_input.audio_data})
 
         headers = get_request_headers(args)
         if request_func_input.routing_key:
@@ -647,26 +675,11 @@ async def async_request_openai_chat_completions(
             f'rid={rid} time={request_start_time} message="request start" request_func_input="{str(input_partial)}"'
         )
 
-    if isinstance(request_func_input.prompt, list):
-        messages = request_func_input.prompt
-    elif request_func_input.image_data:
-        # Build multi-image content: a list of image_url entries followed by the text
-        content_items = [
-            {
-                "type": "image_url",
-                "image_url": {"url": img_url},
-            }
-            for img_url in request_func_input.image_data
-        ]
-        content_items.append({"type": "text", "text": request_func_input.prompt})
-        messages = [
-            {
-                "role": "user",
-                "content": content_items,
-            },
-        ]
-    else:
-        messages = [{"role": "user", "content": request_func_input.prompt}]
+    messages = build_openai_chat_messages(
+        prompt=request_func_input.prompt,
+        image_data=request_func_input.image_data,
+        audio_data=request_func_input.audio_data,
+    )
 
     async with _create_bench_client_session() as session:
         # Build payload with defaults that can be overridden by extra_request_body
@@ -965,9 +978,11 @@ async def async_request_sglang_generate(
         if args.token_ids_logprob is not None:
             payload["token_ids_logprob"] = args.token_ids_logprob
 
-        # Add image data if available (list of image urls/base64)
+        # Add image/audio data if available (list of urls/base64)
         if request_func_input.image_data:
             payload["image_data"] = request_func_input.image_data
+        if request_func_input.audio_data:
+            payload["audio_data"] = request_func_input.audio_data
 
         headers = get_request_headers(args)
         if request_func_input.routing_key:

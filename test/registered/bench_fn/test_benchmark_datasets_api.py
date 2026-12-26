@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import wave
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,6 +33,11 @@ from sglang.benchmark.datasets.agentic_trace import (
     DEFAULT_AGENTIC_OUTPUT_LEN,
     AgenticTraceDataset,
 )
+from sglang.benchmark.datasets.audio import (
+    AudioDataset,
+    gen_audio_data_uri,
+    sample_audio_requests,
+)
 from sglang.benchmark.datasets.common import DatasetRow, gen_mm_prompt
 from sglang.benchmark.datasets.custom import sample_custom_requests
 from sglang.benchmark.datasets.generated_shared_prefix import (
@@ -51,6 +57,7 @@ from sglang.benchmark.datasets.openai_dataset import sample_openai_requests
 from sglang.benchmark.datasets.random import sample_random_requests
 from sglang.benchmark.datasets.sharegpt import sample_sharegpt_requests
 from sglang.benchmark.traffic_args import (
+    TrafficArgs,
     _finite_positive_float,
     validate_parsed_gsp_args,
 )
@@ -58,7 +65,11 @@ from sglang.benchmark.traffic_requests import (
     ASYNC_REQUEST_FUNCS,
     BACKEND_API_PATHS,
     EMBEDDING_BACKENDS,
+    RequestFuncInput,
+    async_request_openai_chat_completions,
     async_request_openai_embeddings,
+    async_request_sglang_generate,
+    build_openai_chat_messages,
     flush_server_cache,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -139,7 +150,9 @@ def create_lightweight_tokenizer() -> PreTrainedTokenizerFast:
         "{{ message['content'] }}"
         "{% else %}"
         "{% for item in message['content'] %}"
-        "{% if item['type'] == 'text' %}{{ item['text'] }}{% else %}[IMAGE]{% endif %}"
+        "{% if item['type'] == 'text' %}{{ item['text'] }}"
+        "{% elif item['type'] in ['audio', 'audio_url'] %}[AUDIO]"
+        "{% else %}[IMAGE]{% endif %}"
         "{% endfor %}"
         "{% endif %}\n"
         "{% endfor %}"
@@ -215,10 +228,22 @@ class DummyProcessor:
             return_dict=False,
         )
 
-    def __call__(self, text, images=None, padding=False, return_tensors="pt"):
-        text_len = len(self.tokenizer.encode(text[0]))
+    def __call__(
+        self,
+        text,
+        images=None,
+        audio=None,
+        audios=None,
+        sampling_rate=None,
+        padding=False,
+        return_tensors="pt",
+    ):
+        prompt = text[0] if isinstance(text, list) else text
+        text_len = len(self.tokenizer.encode(prompt))
         image_tokens = 4 * len(images) if images else 0
-        return {"input_ids": _DummyTokenTensor(text_len + image_tokens)}
+        clips = audio if audio is not None else audios
+        audio_tokens = 8 * len(clips) if clips else 0
+        return {"input_ids": _DummyTokenTensor(text_len + image_tokens + audio_tokens)}
 
 
 class KimiK3Processor(DummyProcessor):
@@ -270,6 +295,11 @@ def make_args(**overrides):
         "image_format": "png",
         "image_content": "blank",
         "image_resolution": "8x8",
+        "audio_count": 1,
+        "random_audio_count": False,
+        "audio_duration": 0.05,
+        "audio_sample_rate": 16000,
+        "audio_content": "silence",
         "backend": "sglang",
         "gsp_num_groups": 2,
         "gsp_prompts_per_group": 2,
@@ -685,6 +715,272 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "minimum cannot exceed"):
             parse_random_image_resolution("random:1024x1024-256x256")
 
+    def _decode_wav_uri(self, uri: str):
+        self.assertTrue(uri.startswith("data:audio/wav;base64,"))
+        raw = base64.b64decode(uri.split(",", maxsplit=1)[1])
+        with wave.open(io.BytesIO(raw), "rb") as wav_file:
+            return {
+                "channels": wav_file.getnchannels(),
+                "sampwidth": wav_file.getsampwidth(),
+                "framerate": wav_file.getframerate(),
+                "nframes": wav_file.getnframes(),
+                "frames": wav_file.readframes(wav_file.getnframes()),
+            }
+
+    def test_audio_wav_generation_round_trip(self):
+        samples, uri, nbytes = gen_audio_data_uri("silence", 0.05, 16000)
+        decoded = self._decode_wav_uri(uri)
+        self.assertEqual(decoded["channels"], 1)
+        self.assertEqual(decoded["sampwidth"], 2)
+        self.assertEqual(decoded["framerate"], 16000)
+        self.assertEqual(decoded["nframes"], 800)
+        self.assertEqual(len(samples), 800)
+        self.assertGreater(nbytes, 0)
+        self.assertEqual(decoded["frames"], b"\x00\x00" * 800)
+
+        random_samples, random_uri, _ = gen_audio_data_uri("random", 0.05, 16000)
+        random_decoded = self._decode_wav_uri(random_uri)
+        self.assertEqual(random_decoded["nframes"], 800)
+        self.assertTrue(np.any(random_samples != 0))
+
+    def test_audio_sampler(self):
+        rows = sample_audio_requests(
+            num_requests=2,
+            audio_count=1,
+            input_len=8,
+            output_len=4,
+            range_ratio=0.0,
+            processor=self.processor,
+            audio_content="silence",
+            audio_duration=0.05,
+            sample_rate=16000,
+            backend="sglang",
+            random_audio_count=False,
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
+        self.assertTrue(all(row.audio_data for row in rows))
+        self.assertTrue(all("[AUDIO]" in row.prompt for row in rows))
+        self.assertTrue(all(row.audio_prompt_len > 0 for row in rows))
+        self.assertTrue(
+            all(
+                row.prompt_len == row.text_prompt_len + row.audio_prompt_len
+                for row in rows
+            )
+        )
+        decoded = self._decode_wav_uri(rows[0].audio_data[0])
+        self.assertEqual(decoded["nframes"], 800)
+
+    def test_audio_sampler_chat_backends_use_raw_prompt(self):
+        for backend in ("sglang-oai-chat", "vllm-chat", "lmdeploy-chat"):
+            with self.subTest(backend=backend):
+                rows = sample_audio_requests(
+                    num_requests=1,
+                    audio_count=1,
+                    input_len=8,
+                    output_len=4,
+                    range_ratio=0.0,
+                    processor=self.processor,
+                    audio_content="silence",
+                    audio_duration=0.05,
+                    sample_rate=16000,
+                    backend=backend,
+                    random_audio_count=False,
+                )
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0].audio_data)
+                for marker in ("user:", "assistant:", "[AUDIO]"):
+                    self.assertNotIn(marker, rows[0].prompt)
+
+    def test_audio_sampler_random_clip_count(self):
+        state = np.random.get_state()
+        np.random.seed(20261225)
+        try:
+            rows = sample_audio_requests(
+                num_requests=8,
+                audio_count=3,
+                input_len=8,
+                output_len=4,
+                range_ratio=0.0,
+                processor=self.processor,
+                audio_content="silence",
+                audio_duration=0.05,
+                sample_rate=16000,
+                backend="sglang-oai-chat",
+                random_audio_count=True,
+            )
+        finally:
+            np.random.set_state(state)
+
+        counts = [len(row.audio_data) for row in rows]
+        self.assertTrue(all(1 <= count <= 3 for count in counts))
+        self.assertGreater(len(set(counts)), 1)
+
+    def test_audio_dataset_seed_is_independent_of_processor_initialization(self):
+        dataset = AudioDataset.from_args(
+            make_args(
+                num_prompts=3,
+                audio_content="random",
+                seed=20261225,
+            )
+        )
+        processor_init_count = 0
+
+        def get_processor_with_rng_side_effects(_model_id):
+            nonlocal processor_init_count
+            processor_init_count += 1
+            random.random()
+            np.random.random(processor_init_count)
+            return self.processor
+
+        with patch(
+            "sglang.benchmark.datasets.audio.get_processor",
+            side_effect=get_processor_with_rng_side_effects,
+        ):
+            first = dataset.load(model_id="test-model")
+            random.seed(999)
+            np.random.seed(999)
+            second = dataset.load(model_id="test-model")
+
+        self.assertEqual(
+            [
+                (row.prompt, row.prompt_len, row.output_len, row.audio_data)
+                for row in first
+            ],
+            [
+                (row.prompt, row.prompt_len, row.output_len, row.audio_data)
+                for row in second
+            ],
+        )
+
+    def test_audio_cli_args_and_payload_construction(self):
+        parser = argparse.ArgumentParser()
+        TrafficArgs.add_cli_args(parser)
+        parsed = parser.parse_args(
+            [
+                "--dataset-name",
+                "audio",
+                "--audio-count",
+                "2",
+                "--audio-duration",
+                "1.5",
+                "--audio-sample-rate",
+                "8000",
+                "--audio-content",
+                "silence",
+                "--random-audio-count",
+            ]
+        )
+        args = TrafficArgs.from_cli_args(parsed)
+        self.assertEqual(args.dataset_name, "audio")
+        self.assertEqual(args.audio_count, 2)
+        self.assertEqual(args.audio_duration, 1.5)
+        self.assertEqual(args.audio_sample_rate, 8000)
+        self.assertEqual(args.audio_content, "silence")
+        self.assertTrue(args.random_audio_count)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--dataset-name", "audio", "--audio-content", "noise"])
+
+        audio_uri = "data:audio/wav;base64,AAAA"
+        messages = build_openai_chat_messages(
+            prompt="transcribe",
+            audio_data=[audio_uri],
+        )
+        self.assertEqual(
+            messages,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio_url", "audio_url": {"url": audio_uri}},
+                        {"type": "text", "text": "transcribe"},
+                    ],
+                }
+            ],
+        )
+
+    def test_audio_requests_send_chat_and_generate_payloads(self):
+        audio_uri = "data:audio/wav;base64,AAAA"
+        captured = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                captured[self.path] = body
+                if self.path.endswith("/generate"):
+                    payload = {
+                        "text": "ok",
+                        "meta_info": {"prompt_tokens": 4, "completion_tokens": 1},
+                    }
+                else:
+                    payload = {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "length",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 1},
+                    }
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            chat_req = RequestFuncInput(
+                prompt="transcribe",
+                api_url=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                prompt_len=4,
+                output_len=1,
+                model="dummy-model",
+                lora_name="",
+                image_data=None,
+                extra_request_body={},
+                audio_data=[audio_uri],
+                args=TrafficArgs(disable_stream=True, disable_ignore_eos=True),
+            )
+            chat_out = asyncio.run(async_request_openai_chat_completions(chat_req))
+            self.assertTrue(chat_out.success, chat_out.error)
+            chat_body = captured["/v1/chat/completions"]
+            self.assertEqual(
+                chat_body["messages"][0]["content"][0],
+                {"type": "audio_url", "audio_url": {"url": audio_uri}},
+            )
+            self.assertEqual(
+                chat_body["messages"][0]["content"][1],
+                {"type": "text", "text": "transcribe"},
+            )
+
+            gen_req = RequestFuncInput(
+                prompt="<audio>transcribe",
+                api_url=f"http://127.0.0.1:{server.server_port}/generate",
+                prompt_len=4,
+                output_len=1,
+                model="dummy-model",
+                lora_name="",
+                image_data=None,
+                extra_request_body={},
+                audio_data=[audio_uri],
+                args=TrafficArgs(disable_stream=True, disable_ignore_eos=True),
+            )
+            gen_out = asyncio.run(async_request_sglang_generate(gen_req))
+            self.assertTrue(gen_out.success, gen_out.error)
+            self.assertEqual(captured["/generate"]["audio_data"], [audio_uri])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_gen_mm_prompt_excludes_special_tokens(self):
         tokenizer = create_lightweight_tokenizer()
         multimodal_special_tokens = [
@@ -931,6 +1227,7 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
             "generated-shared-prefix",
             "mmmu",
             "image",
+            "audio",
             "mooncake",
             "speed-bench",
         }
@@ -968,6 +1265,15 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
             image_args = make_args(dataset_name="image")
             image_rows = get_dataset(image_args, self.tokenizer, model_id="dummy-model")
         self.assertEqual(len(image_rows), image_args.num_prompts)
+
+        with patch(
+            "sglang.benchmark.datasets.audio.get_processor",
+            return_value=self.processor,
+        ):
+            audio_args = make_args(dataset_name="audio")
+            audio_rows = get_dataset(audio_args, self.tokenizer, model_id="dummy-model")
+        self.assertEqual(len(audio_rows), audio_args.num_prompts)
+        self.assertTrue(all(row.audio_data for row in audio_rows))
 
         fake_mmmu_dataset = _FakeMMMUDataset(
             [{"image_1": Image.new("RGB", (4, 4), color="white"), "question": "q"}]
@@ -1546,6 +1852,10 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
             gsp_range_ratio=1.0,
             gsp_group_distribution="uniform",
             gsp_zipf_alpha=None,
+            audio_count=1,
+            audio_duration=5.0,
+            audio_sample_rate=16000,
+            audio_content="random",
         )
 
     def test_random_dataset_omits_gsp_and_sharegpt(self):
@@ -1558,6 +1868,23 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
                 "random_input_len": 1024,
                 "random_output_len": 1024,
                 "random_range_ratio": 0.0,
+            },
+        )
+
+    def test_audio_dataset_reports_audio_shaping_args(self):
+        from sglang.benchmark.traffic_args import dataset_specific_args
+
+        result = dataset_specific_args(self._args("audio"))
+        self.assertEqual(
+            result,
+            {
+                "random_input_len": 1024,
+                "random_output_len": 1024,
+                "random_range_ratio": 0.0,
+                "audio_count": 1,
+                "audio_duration": 5.0,
+                "audio_sample_rate": 16000,
+                "audio_content": "random",
             },
         )
 
