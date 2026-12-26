@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.layers import offloader  # noqa: E402
+from sglang.srt.layers.moe.host_backed_experts import UnshardedExpertLoader  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -141,6 +142,58 @@ class TestOffloaderFactory(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "placement setup failed"):
             offloader.create_offloader(self.context)
         factory.assert_called_once_with(self.context)
+
+
+class TestWholeExpertOffload(CustomTestCase):
+    def test_layer_budget_is_atomic_and_excludes_partial_layers(self):
+        policy = offloader.OffloaderV1(cpu_offload_max_bytes=13)
+        layers = [0, 3, 7, 8, 12]
+        with self.assertRaisesRegex(RuntimeError, "pinned"):
+            policy.reserve_expert_layers(
+                layer_ids=layers, layer_bytes=6, available_bytes=15
+            )
+        selected = policy.reserve_expert_layers(
+            layer_ids=layers, layer_bytes=6, available_bytes=16
+        )
+        self.assertEqual(selected, {3, 8})
+        with self.assertRaisesRegex(ValueError, "one routed layer"):
+            policy.reserve_expert_layers(
+                layer_ids=layers, layer_bytes=2, available_bytes=12
+            )
+
+    def test_pinned_capacity_is_separate_from_packed_weight_budget(self):
+        """Reject a shortfall in pinned storage without consuming the offload budget."""
+        gib = 1 << 30
+        policy = offloader.OffloaderV1(cpu_offload_max_bytes=6 * gib)
+        packed = 21 * gib // 4
+        with self.assertRaisesRegex(RuntimeError, "pinned"):
+            policy.reserve_expert_layers(
+                layer_ids=[29], layer_bytes=packed, available_bytes=8 * gib - 1
+            )
+        self.assertEqual(
+            policy.reserve_expert_layers(
+                layer_ids=[29], layer_bytes=packed, available_bytes=8 * gib
+            ),
+            {29},
+        )
+
+    def test_expert_stack_requires_exact_row_coverage_and_aliasing(self):
+        backing = torch.empty(2, 3, dtype=torch.uint8)
+        param = torch.nn.Parameter(backing.view_as(backing), requires_grad=False)
+        loader = UnshardedExpertLoader(backing)
+        rows = torch.arange(6, dtype=torch.uint8).reshape(2, 3)
+        loader(param, rows[1], "up", shard_id="w1", expert_id=1)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            loader.check_complete("up")
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            loader(param, rows[0], "up", shard_id="w1", expert_id=1)
+        with self.assertRaisesRegex(RuntimeError, "storage"):
+            loader(param.clone(), rows[0], "up", shard_id="w1", expert_id=0)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            loader(param, rows[0, :1], "up", shard_id="w1", expert_id=0)
+        loader(param, rows[0], "up", shard_id="w1", expert_id=0)
+        loader.check_complete("up")
+        torch.testing.assert_close(param, rows)
 
 
 class TestOffloaderContract(CustomTestCase):

@@ -239,6 +239,42 @@ class OffloaderV1(BaseOffloader):
         self._cpu_offload_bytes = 0
         self._cpu_offload_max_bytes = cpu_offload_max_bytes
 
+    def reserve_expert_layers(
+        self, *, layer_ids: list[int], layer_bytes: int, available_bytes: int
+    ) -> frozenset[int]:
+        """Reserve whole packed expert layers before their device allocation."""
+        if layer_bytes <= 0 or not layer_ids or len(set(layer_ids)) != len(layer_ids):
+            raise ValueError(
+                "Expected distinct routed layers and positive packed sizes"
+            )
+        remaining = self._cpu_offload_max_bytes - self._cpu_offload_bytes
+        count = min(len(layer_ids), remaining // layer_bytes)
+        if count < 1:
+            raise ValueError(
+                f"--cpu-offload-gb must cover at least one routed layer "
+                f"({layer_bytes / 2**30:.2f} GiB)."
+            )
+        # PyTorch rounds each pinned allocation up to a power of two by default.
+        # The two equal-sized projections round to the same total as the whole layer.
+        pinned_bytes = count * (1 << (layer_bytes - 1).bit_length())
+        packed_bytes = count * layer_bytes
+        if pinned_bytes > available_bytes:
+            raise RuntimeError(
+                f"Host-backed experts with {packed_bytes / 2**30:.2f} GiB of weights "
+                f"may need {pinned_bytes / 2**30:.2f} GiB of pinned memory, "
+                f"only {available_bytes / 2**30:.2f} GiB available."
+            )
+        self._cpu_offload_bytes += packed_bytes
+        logger.info(
+            "Expert offload budget used %.2f GiB, estimated pinned memory %.2f GiB",
+            packed_bytes / 2**30,
+            pinned_bytes / 2**30,
+        )
+        # Spread the host reads across the stack using the midpoint of each bin.
+        return frozenset(
+            layer_ids[(2 * i + 1) * len(layer_ids) // (2 * count)] for i in range(count)
+        )
+
     def wrap_modules(
         self,
         all_modules_generator: Generator[torch.nn.Module, None, None],

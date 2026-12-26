@@ -40,7 +40,9 @@ from sglang.kernels.ops.gemm.tiny_gemm import (
     tiny_router_gemm_max_tokens,
 )
 from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2, fused_sigmoid_bias_topk
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.mistral_large_5 import (
+    MISTRAL_LARGE_5_QUANT_METHOD,
     is_mistral_large_5_text_config,
 )
 from sglang.srt.configs.nemotron_shortcut import (
@@ -75,6 +77,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
+from sglang.srt.layers.offloader import OffloaderV1, get_offloader
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
 from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
@@ -109,11 +112,13 @@ from sglang.srt.models.nemotron_shortcut_vision import (
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
 from sglang.srt.runtime_context import (
+    get_exec,
     get_model,
     get_parallel,
     get_stream,
     should_skip_vision_tower,
 )
+from sglang.srt.utils.device import get_free_cpu_memory
 
 logger = logging.getLogger(__name__)
 
@@ -572,6 +577,8 @@ class NemotronShortcutMoE(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        *,
+        host_backed_weights: bool = False,
     ):
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -587,6 +594,7 @@ class NemotronShortcutMoE(nn.Module):
         )
         _check_clamped_relu2_backend(quant_config)
         self.experts = get_moe_impl_class(quant_config)(
+            host_backed_weights=host_backed_weights,
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
             hidden_size=config.moe_latent_size,
@@ -848,7 +856,16 @@ class ShortcutMoELayer(nn.Module):
     """Mixer + latent MoE. The routed branch reads the block input (before the
     mixer); the shared branch reads the post-mixer streams."""
 
-    def __init__(self, config, layer_type, layer_id, quant_config, prefix):
+    def __init__(
+        self,
+        config,
+        layer_type,
+        layer_id,
+        quant_config,
+        prefix,
+        *,
+        host_backed_weights: bool = False,
+    ):
         super().__init__()
         self.shortcut_read = NemotronShortcutWideResidualRead(config)
         self.shortcut_input_layernorm = RMSNorm(
@@ -858,7 +875,11 @@ class ShortcutMoELayer(nn.Module):
         self.mixer_residual_connection = NemotronShortcutWideResidualConnection(config)
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.moe = NemotronShortcutMoE(
-            config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
+            config,
+            layer_id,
+            quant_config,
+            prefix=add_prefix("moe", prefix),
+            host_backed_weights=host_backed_weights,
         )
         self.moe_residual_connection = NemotronShortcutWideResidualConnection(config)
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
@@ -1062,6 +1083,64 @@ def _wide_step(
     )
 
 
+def _host_backed_expert_layers(config, quant_config) -> frozenset[int]:
+    offloader = get_offloader()
+    if (
+        not isinstance(offloader, OffloaderV1)
+        or not is_mistral_large_5_text_config(config)
+        or torch.get_default_device().type == "meta"
+    ):
+        return frozenset()
+    parallel = get_parallel()
+    moe = get_exec().moe
+    if (
+        torch.get_default_device().type != "cuda"
+        or torch.version.cuda is None
+        or quant_config is None
+        or quant_config.get_name() != MISTRAL_LARGE_5_QUANT_METHOD
+        or not get_moe_runner_backend().is_flashinfer_cutedsl()
+        or not get_moe_a2a_backend().is_none()
+        or (parallel.tp_size, parallel.pp_size, parallel.dp_size, parallel.moe_ep_size)
+        != (1, 1, 1, 1)
+    ):
+        raise ValueError(
+            "Mistral 5 --cpu-offload-gb requires single-rank CUDA MXFP4 "
+            "with flashinfer_cutedsl and no all-to-all."
+        )
+    if (
+        moe.enable_eplb
+        or moe.ep_num_redundant_experts
+        or moe.init_expert_location != "trivial"
+        or moe.enable_paged_experts
+        or moe.kt_weight_path is not None
+        or get_exec().offload.offload_group_size > 0
+        or get_exec().features.enable_memory_saver
+        or get_model().weight_cache_mode != "off"
+        or get_model().load_format
+        not in (LoadFormat.AUTO, LoadFormat.MISTRAL, LoadFormat.SAFETENSORS)
+        or get_model().is_startup_weight_load_overlap
+    ):
+        raise ValueError(
+            "Mistral 5 --cpu-offload-gb requires static identity expert placement "
+            "and serial safetensors loading without weight caching, memory saver "
+            "or other offload mechanisms."
+        )
+    ids = [i for i, kind in enumerate(config.layer_types) if kind in MOE_LAYER_TYPES]
+    # Two non-gated MXFP4 projections at two values per byte. Scales stay on device.
+    size = (
+        config.n_routed_experts * config.moe_latent_size * config.moe_intermediate_size
+    )
+    selected = offloader.reserve_expert_layers(
+        layer_ids=ids, layer_bytes=size, available_bytes=get_free_cpu_memory()
+    )
+    logger.info(
+        "Mistral 5 host-backed expert layers %s (%.2f GiB)",
+        sorted(selected),
+        len(selected) * size / 2**30,
+    )
+    return selected
+
+
 class NemotronShortcutTextModel(nn.Module):
     def __init__(
         self,
@@ -1072,6 +1151,7 @@ class NemotronShortcutTextModel(nn.Module):
         super().__init__()
         self.config = config
         self.num_streams = config.wide_residual_num_streams
+        host_layers = _host_backed_expert_layers(config, quant_config)
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -1080,20 +1160,21 @@ class NemotronShortcutTextModel(nn.Module):
         )
         layers = []
         for layer_id, layer_type in enumerate(config.layer_types):
-            layer_cls = (
-                ShortcutMoELayer
-                if layer_type in MOE_LAYER_TYPES
-                else NemotronShortcutSingleBranchLayer
-            )
-            layers.append(
-                layer_cls(
+            layer_prefix = add_prefix(f"layers.{layer_id}", prefix)
+            if layer_type in MOE_LAYER_TYPES:
+                layer = ShortcutMoELayer(
                     config,
                     layer_type,
                     layer_id,
                     quant_config,
-                    prefix=add_prefix(f"layers.{layer_id}", prefix),
+                    prefix=layer_prefix,
+                    host_backed_weights=layer_id in host_layers,
                 )
-            )
+            else:
+                layer = NemotronShortcutSingleBranchLayer(
+                    config, layer_type, layer_id, quant_config, prefix=layer_prefix
+                )
+            layers.append(layer)
         self.layers = nn.ModuleList(layers)
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
