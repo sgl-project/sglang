@@ -25,8 +25,8 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_rtc import Pi05RTCGuidance
-from sglang.multimodal_gen.runtime.vla.pi05_segment import (
+from sglang.multimodal_gen.runtime.vla.pi05.rtc import Pi05RTCGuidance
+from sglang.multimodal_gen.runtime.vla.pi05.segment import (
     Pi05FlowState,
     advance_pi05_segment,
     prefix_compatibility_key,

@@ -71,7 +71,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
+from sglang.srt.mem_cache.common import (
+    RetractionBackup,
+    backup_to_cpu,
+    match_kv_cache,
+    restore_from_cpu,
+)
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -98,6 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
+    from sglang.srt.session.streaming_session import SessionCut
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +141,7 @@ class ReqLogprob:
     # float32 [rows, k] weights of an input candidate selector's candidates:
     # one row per non-null entry of input_top_logprobs_val.
     input_top_logprobs_weights: Optional[np.ndarray] = None
+    input_logprob_columns: Optional[dict[str, np.ndarray]] = None
     input_token_ids_logprobs_val: Optional[List[List[float]]] = None
     input_token_ids_logprobs_idx: Optional[List[List[int]]] = None
     output_token_logprobs_val: Optional[list] = None
@@ -225,6 +233,13 @@ class ReqKvInfo:
         return self.req_pool_idx is not None
 
     @property
+    def can_reuse_row(self) -> bool:
+        """Attention eviction may leave an empty tail with live recurrent state."""
+        return self.kv_allocated_len > 0 or (
+            self.holds_mamba and not self.mamba_needs_clear
+        )
+
+    @property
     def holds_mamba(self) -> bool:
         return self.mamba_pool_idx is not None
 
@@ -288,9 +303,17 @@ class ReqKvInfo:
         capped at what the row holds."""
         self.kv_committed_len = min(end, self.kv_allocated_len)
 
-    def truncate_committed(self, end: int) -> None:
-        """Committed drops to end if it is past it; nothing else changes."""
-        self.kv_committed_len = min(self.kv_committed_len, end)
+    def for_admission(self) -> ReqKvInfo:
+        """An independent length and window view. Slot ids stay read-only."""
+        return dataclasses.replace(
+            self,
+            window_evicted_seqlens=self.window_evicted_seqlens.copy(),
+            mamba_ping_pong_empty=(
+                None
+                if self.mamba_ping_pong_empty is None
+                else self.mamba_ping_pong_empty.copy()
+            ),
+        )
 
     def truncate(self, end: int) -> None:
         """The row keeps at most [0, end): every length past end drops to it."""
@@ -343,6 +366,7 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    eviction_request: Optional[Any] = None
 
     def __init__(
         self,
@@ -415,7 +439,6 @@ class Req(ReqDllmMixin):
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
-        self.dllm_initialized: bool = False
 
         self.session = session
         # SessionParams.share_history, unless the turn left its session's key
@@ -471,6 +494,7 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.eviction_request = None
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
@@ -509,13 +533,11 @@ class Req(ReqDllmMixin):
         self.lora_id = lora_id
         self.routing_key = routing_key
 
-        # Lazy extra buffer + spec: False when the finishing verify wrote the
-        # keep slot or had no plan, so the keep slot may not hold the state at
-        # mamba_last_track_seqlen and the radix insert is skipped.
-        self.mamba_lazy_checkpoint: bool = True
-
         # Check finish
         self.tokenizer = None
+        self._cached_stop_token_ids: Optional[frozenset[int]] = None
+        self._stop_ids_tokenizer = None
+        self._stop_ids_sampling_params = None
         self.finished_reason: Optional[BaseFinishReason] = None
         # Whether this request has finished output
         self.finished_output = None
@@ -550,6 +572,7 @@ class Req(ReqDllmMixin):
         self.prefix_len: int = 0
         # TODO(ispobock): rename to last_device_node
         self.last_node: Any = None
+        self.session_cut: Optional[SessionCut] = None
         self.last_host_node: Any = None
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
@@ -648,6 +671,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val: Optional[List[torch.Tensor]] = None
         self.temp_input_top_logprobs_idx: Optional[List[int]] = None
         self.temp_input_top_logprobs_weights: Optional[List] = None
+        self.temp_input_logprob_columns: Optional[dict[str, list]] = None
         self.temp_input_token_ids_logprobs_val: Optional[List[float]] = None
         self.temp_input_token_ids_logprobs_idx: Optional[List[int]] = None
 
@@ -840,7 +864,8 @@ class Req(ReqDllmMixin):
     def resumable_by_rebootstrap(self) -> bool:
         """A rebootstrap recomputes the KV from token ids alone."""
         return (
-            self.multimodal_inputs is None
+            self.eviction_request is None
+            and self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
             # The replayed payload has no block boundaries, so its KV would be causal.
@@ -848,6 +873,8 @@ class Req(ReqDllmMixin):
         )
 
     def reprefill_action(self) -> RetractionAction:
+        if self.eviction_request is not None:
+            return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
             return RetractionAction.KEEP_OUTPUT
@@ -1043,6 +1070,9 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
 
         positions = image_inputs.mrope_positions
+        if self.eviction_request is not None:
+            # explicit resident position table is carried on eviction_request
+            positions = None
         if positions is not None:
             prefix_len = len(self.origin_input_ids) - positions.shape[1]
             prefix = (
@@ -1160,9 +1190,9 @@ class Req(ReqDllmMixin):
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
-        cow_mamba: Optional[bool] = None,
         *,
-        defer_cow_slot: bool = False,
+        match_mode: PrefixMatchMode = PrefixMatchMode.PREFILL,
+        match_scope: MatchScope | None = None,
     ):
         self._save_grammar_for_retry()
 
@@ -1205,24 +1235,22 @@ class Req(ReqDllmMixin):
             key_limit = None
 
         if tree_cache is not None:
-            if cow_mamba is None:
-                cow_mamba = tree_cache.supports_mamba()
-            match_result = match_kv_cache(
+            result = match_kv_cache(
                 self,
                 tree_cache,
                 token_ids_to_match,
-                cow_mamba=cow_mamba,
-                defer_cow_slot=defer_cow_slot,
                 max_prefix_len=key_limit,
+                match_mode=match_mode,
+                match_scope=match_scope,
             )
-            self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
-            if match_result.cache_protected_len is None:
+            # Starting a new round also resets hints a ranking probe can leave intact.
+            self.mamba_branching_seqlen = result.mamba_branching_seqlen
+            if result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
-            if self.is_dllm():
-                self._update_block_offset_for_dllm()
-
-        if self.is_dllm():
+        elif self.is_dllm():
+            # A continuing block already owns its KV. A fresh match can still
+            # be rejected, so incoming requests advance only on admission.
             self.determine_dllm_phase()
 
         if (
@@ -1248,26 +1276,19 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
-        if (
-            self.dllm_config is not None
-            and self.dllm_config.requires_separate_context_encoding
-        ):
-            max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
         if self.is_dllm():
-            # Appended masks and a partial prompt/output block are not reusable
-            # KV: bidirectional attention depends on the rest of that block.
-            # Bound the lookup by real tokens, even if another cached prompt
-            # happens to contain the same token IDs as our synthetic masks.
-            block_size = self.dllm_config.block_size
-            committed_len = len(self.origin_input_ids) + len(self.output_ids)
-            max_prefix_len = min(max_prefix_len, committed_len)
-            max_prefix_len = max_prefix_len // block_size * block_size
+            max_prefix_len = self.dllm_match_limit(max_prefix_len)
         return max(max_prefix_len, 0)
+
+    @property
+    def prefix_match_alignment(self) -> int:
+        """Granularity of a reusable hit when a session ends before the key."""
+        return self.dllm_config.block_size if self.is_dllm() else 1
 
     def take_detokenize_header_due(self) -> bool:
         """Whether this output carries the DetokenizeHeader: only the first does."""
@@ -1295,20 +1316,119 @@ class Req(ReqDllmMixin):
             return 0
         return None
 
-    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
-        start_idx = self._stop_search_start_idx()
-        if start_idx is None:
-            return 0
-        avail = len(self.output_ids) - start_idx
-        if avail <= 0:
-            return 0
-        max_len_tail_str = max(
+    def _stop_window_max_len(self) -> int:
+        return max(
             self.sampling_params.stop_str_max_len + 1,
             self.sampling_params.stop_regex_max_len + 1,
         )
+
+    def _stop_window_tail_len(
+        self,
+        total_len: int,
+        new_accepted_len: int,
+        start_idx: Optional[int],
+    ) -> int:
+        if start_idx is None:
+            return 0
+        avail = total_len - start_idx
+        if avail <= 0:
+            return 0
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        return min(max_len_tail_str + max(new_accepted_len - 1, 0), avail)
+        return min(
+            self._stop_window_max_len() + max(new_accepted_len - 1, 0),
+            avail,
+        )
+
+    def _stop_match_tail_len(self, new_accepted_len: int) -> int:
+        return self._stop_window_tail_len(
+            len(self.output_ids), new_accepted_len, self._stop_search_start_idx()
+        )
+
+    def _preview_stop_search_start_idx(
+        self, accepted_tokens: List[int], model_config: Any
+    ) -> Optional[int]:
+        """Preview ``_stop_search_start_idx`` over ``accepted_tokens`` without
+        mutating live reasoning state (so the scheduler advances it once)."""
+        if (
+            not self.sampling_params.ignore_stop_in_reasoning
+            or self._is_reasoning_over
+            or model_config is None
+        ):
+            return self._stop_search_start_idx()
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            update_req_reasoning_tokens,
+        )
+
+        saved = (
+            self._is_reasoning_over,
+            self._reasoning_end_idx,
+            self.reasoning_tokens,
+            self._think_end_matcher,
+            self._think_end_match_len,
+            self._think_implicit_end_matchers,
+            (
+                list(self._think_implicit_end_match_lens)
+                if self._think_implicit_end_match_lens is not None
+                else None
+            ),
+            self._think_start_match_len,
+        )
+        try:
+            update_req_reasoning_tokens(self, accepted_tokens, model_config)
+            return self._stop_search_start_idx()
+        finally:
+            (
+                self._is_reasoning_over,
+                self._reasoning_end_idx,
+                self.reasoning_tokens,
+                self._think_end_matcher,
+                self._think_end_match_len,
+                self._think_implicit_end_matchers,
+                self._think_implicit_end_match_lens,
+                self._think_start_match_len,
+            ) = saved
+
+    def find_str_stop_accepted_len(
+        self, accepted_tokens: List[int], model_config: Any = None
+    ) -> Optional[int]:
+        """Return the earliest 1-based prefix length of ``accepted_tokens`` that
+        matches a stop string or regex using the exact same tail window and
+        reasoning boundary as the scheduler, or None if no match occurs."""
+        stop_strs = self.sampling_params.stop_strs
+        stop_regex_strs = self.sampling_params.stop_regex_strs
+        if (
+            not accepted_tokens
+            or self.tokenizer is None
+            or (not stop_strs and not stop_regex_strs)
+        ):
+            return None
+        accepted_list = list(accepted_tokens)
+        start_idx = self._preview_stop_search_start_idx(accepted_list, model_config)
+        prev_len = len(self.output_ids)
+        new_len = len(accepted_list)
+        total_len = prev_len + new_len
+        tail_len = self._stop_window_tail_len(total_len, new_len, start_idx)
+        if tail_len <= 0:
+            return None
+        start = total_len - tail_len
+        if start < prev_len:
+            token_window = list(self.output_ids[start:]) + accepted_list
+        else:
+            token_window = accepted_list[start - prev_len :]
+        first_count = max(1, len(token_window) - new_len + 1)
+        for token_count in range(first_count, len(token_window) + 1):
+            text = self.tokenizer.decode(token_window[:token_count])
+            accepted_count = (start + token_count) - prev_len
+            if stop_strs and any(s in text for s in stop_strs):
+                return accepted_count
+            if stop_regex_strs:
+                try:
+                    if any(re.search(p, text) is not None for p in stop_regex_strs):
+                        return accepted_count
+                except (re.error, RecursionError):
+                    return accepted_count
+        return None
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1349,23 +1469,34 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def get_stop_token_ids(self) -> frozenset[int]:
+        """Resolve and cache token-stop membership for finishing and min-length masking."""
+        if (
+            self._cached_stop_token_ids is not None
+            and self._stop_ids_tokenizer is self.tokenizer
+            and self._stop_ids_sampling_params is self.sampling_params
+        ):
+            return self._cached_stop_token_ids
+        stop_token_ids = set(self.sampling_params.stop_token_ids or ())
+        if not getattr(self.sampling_params, "stop_token_ids_only", False):
+            stop_token_ids.update(self.eos_token_ids or ())
+            if self.tokenizer is not None:
+                if self.tokenizer.eos_token_id is not None:
+                    stop_token_ids.add(self.tokenizer.eos_token_id)
+                stop_token_ids.update(self.tokenizer.additional_stop_token_ids or ())
+        resolved = frozenset(stop_token_ids)
+        self._cached_stop_token_ids = resolved
+        self._stop_ids_tokenizer = self.tokenizer
+        self._stop_ids_sampling_params = self.sampling_params
+        return resolved
+
     def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:
             return False
 
-        # Check stop token ids
-        matched_eos = False
-
+        stop_token_ids = self.get_stop_token_ids()
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
-                matched_eos |= token_id in self.sampling_params.stop_token_ids
-            if self.eos_token_ids:
-                matched_eos |= token_id in self.eos_token_ids
-            if self.tokenizer is not None:
-                matched_eos |= token_id == self.tokenizer.eos_token_id
-                if self.tokenizer.additional_stop_token_ids:
-                    matched_eos |= token_id in self.tokenizer.additional_stop_token_ids
-            if matched_eos:
+            if token_id in stop_token_ids:
                 matched_pos = len(self.output_ids) - len(new_accepted_tokens) + i
                 if self.sampling_params.ignore_eos:
                     if matched_pos + 1 <= self.sampling_params.max_new_tokens:
@@ -1668,6 +1799,7 @@ class Req(ReqDllmMixin):
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
+        self.session_cut = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.external_hit_end = None
@@ -1680,6 +1812,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None
         self.temp_input_top_logprobs_weights = None
+        self.temp_input_logprob_columns = None
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
@@ -1696,77 +1829,11 @@ class Req(ReqDllmMixin):
         # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()
 
-    def _mamba_pool_needing_backup(self, req_to_token_pool, allocator):
-        if allocator.cpu_copy_carries_mamba:
-            return None
-        if not req_to_token_pool.holds_state_slots:
-            return None
-        return allocator.state.pool
-
     def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
-        token_indices = req_to_token_pool.req_to_token[
-            self.kv.req_pool_idx, : self.seqlen - 1
-        ]
-        # Copies over both the kv cache and mamba state if available
-        mamba_pool = self._mamba_pool_needing_backup(
-            req_to_token_pool, token_to_kv_pool_allocator
-        )
-        self.kv.retraction_backup = RetractionBackup(
-            cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
-                token_indices,
-                mamba_indices=self.kv.mamba_pool_idx,
-                req_pool_index=self.kv.req_pool_idx,
-                kv=self.kv,
-            ),
-            mamba_cpu=(
-                mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
-                if mamba_pool is not None and self.kv.holds_mamba
-                else None
-            ),
-            draft_cpu_tensors=tuple(
-                pool.get_cpu_copy(
-                    token_indices,
-                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
-                    req_pool_index=self.kv.req_pool_idx,
-                )
-                for pool, owns_state in zip(
-                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
-                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
-                    strict=True,
-                )
-            ),
-        )
+        backup_to_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)
 
     def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
-        assert self.kv.retraction_backup is not None
-        token_indices = req_to_token_pool.req_to_token[
-            self.kv.req_pool_idx, : self.seqlen - 1
-        ]
-        # Loads both the kv cache and mamba state if exists
-        mamba_cpu = self.kv.retraction_backup.mamba_cpu
-        if mamba_cpu is not None and self.kv.holds_mamba:
-            token_to_kv_pool_allocator.state.pool.load_cpu_copy(
-                mamba_cpu, self.kv.mamba_pool_idx.unsqueeze(0)
-            )
-        token_to_kv_pool_allocator.load_cpu_copy(
-            self.kv.retraction_backup.cpu_tensors,
-            token_indices,
-            mamba_indices=self.kv.mamba_pool_idx,
-            req_pool_index=self.kv.req_pool_idx,
-        )
-        for pool, owns_state, cpu_tensors in zip(
-            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
-            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
-            self.kv.retraction_backup.draft_cpu_tensors,
-            strict=True,
-        ):
-            pool.load_cpu_copy(
-                cpu_tensors,
-                token_indices,
-                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
-                req_pool_index=self.kv.req_pool_idx,
-            )
-        self.kv.retraction_backup = None
+        restore_from_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)
 
     def build_rebootstrap_payload(self) -> dict:
         """Build the prefill ``/generate`` payload that asks the original prefill
@@ -1866,8 +1933,13 @@ class Req(ReqDllmMixin):
             )
         self.bidir_prefix_len = -1
         self.return_logprob = False
+        self.return_sampling_mask = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
+        if self.eviction_request is not None:
+            if self.session is not None:
+                self.session.abort_req(self)
+            self.eviction_request = None
         self.token_indices_to_pool = None
         self.multi_item_delimiter_indices = None
         self.decision_layout = None
