@@ -206,8 +206,13 @@ namespace hc_combine_split_detail {
 constexpr uint32_t kSplit = 8;
 constexpr uint32_t kRefThreads = 256;
 constexpr uint32_t kGateThreads = 32;
-constexpr uint32_t kApplyThreads = 160;
 constexpr uint32_t kVecLen = 8;
+
+template <int64_t kHcCount, int64_t kHiddenSize>
+constexpr uint32_t get_apply_threads() {
+  constexpr uint32_t kVecsPerSplit = (kHcCount * kHiddenSize / kVecLen) / kSplit;
+  return (kVecsPerSplit % 160 == 0) ? 160 : 128;
+}
 
 }  // namespace hc_combine_split_detail
 
@@ -280,12 +285,14 @@ __global__ __launch_bounds__(hc_combine_split_detail::kGateThreads) void hc_comb
  * per-CTA scalar.
  */
 template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
-__global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads) void hc_combine_apply_kernel(
+__global__ __launch_bounds__(
+    hc_combine_split_detail::get_apply_threads<kHcCount, kHiddenSize>()) void hc_combine_apply_kernel(
     const HcCombineSplitParams __grid_constant__ params) {
   using namespace device;
   using namespace hc_combine_split_detail;
   using Float2 = packed_t<Float>;
   using Storage = AlignedVector<Float2, 4>;
+  constexpr uint32_t kApplyThreads = get_apply_threads<kHcCount, kHiddenSize>();
   constexpr int64_t kRowSize = kHcCount * kHiddenSize;
   constexpr uint32_t kVecsPerRow = kRowSize / kVecLen;
   constexpr uint32_t kVecsPerSplit = kVecsPerRow / kSplit;
@@ -374,6 +381,7 @@ struct HcCombineSplitKernel {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     LaunchKernel(dim3(num_tokens, kSplit * kHcCount, 1), kGateThreads, device.unwrap())
         .enable_pdl(kUsePDL)(gate_kernel, params);
+    constexpr uint32_t kApplyThreads = get_apply_threads<kHcCount, kHiddenSize>();
     LaunchKernel(dim3(num_tokens, kSplit, 1), kApplyThreads, device.unwrap()).enable_pdl(kUsePDL)(apply_kernel, params);
   }
 };
