@@ -7,7 +7,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional, Set, Union
 
-from sglang.srt.mem_cache.unified_cache.swa_recompute import swa_recompute_fits_chunk
 from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
@@ -51,6 +50,10 @@ def prefill_work(tree_cache: BasePrefixCache, r: Req) -> int:
     )
     work = len(r.origin_input_ids) + len(r.output_ids) - cached
     if r.swa_recompute_hit_length:
+        from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+            swa_recompute_fits_chunk,
+        )
+
         chunk = get_schedule().chunked_prefill_size
         if swa_recompute_fits_chunk(
             chunk if chunk and chunk > 0 else None,
