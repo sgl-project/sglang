@@ -379,6 +379,13 @@ inline void parallel_2d(int m, int n, int m_scale, int n_scale, const func_t& f)
   {
     const int ith = omp_get_thread_num();
     const int active_nth = omp_get_num_threads();
+    // Collect rectangles and invoke `f` from a single call site to improve
+    // GCC inlining of large kernel lambdas inside the OpenMP region.
+    struct Rect {
+      int m0, m1, n0, n1;
+    };
+    Rect rects[3];
+    int nrects = 0;
     if (use_flat_1d) {
       int begin = 0, end = 0;
       split(total, active_nth, ith, begin, end);
@@ -388,19 +395,19 @@ inline void parallel_2d(int m, int n, int m_scale, int n_scale, const func_t& f)
         int mb_last = (end - 1) / n;
         int nb_last = (end - 1) % n + 1;
         if (mb_first == mb_last) {
-          f(mb_first, mb_first + 1, nb_first, nb_last);
+          rects[nrects++] = {mb_first, mb_first + 1, nb_first, nb_last};
         } else {
           if (nb_first > 0) {
-            f(mb_first, mb_first + 1, nb_first, n);
+            rects[nrects++] = {mb_first, mb_first + 1, nb_first, n};
             ++mb_first;
           }
           if (nb_last == n) {
-            f(mb_first, mb_last + 1, 0, n);
+            rects[nrects++] = {mb_first, mb_last + 1, 0, n};
           } else {
             if (mb_first < mb_last) {
-              f(mb_first, mb_last, 0, n);
+              rects[nrects++] = {mb_first, mb_last, 0, n};
             }
-            f(mb_last, mb_last + 1, 0, nb_last);
+            rects[nrects++] = {mb_last, mb_last + 1, 0, nb_last};
           }
         }
       }
@@ -410,7 +417,10 @@ inline void parallel_2d(int m, int n, int m_scale, int n_scale, const func_t& f)
       int begin_m, end_m, begin_n, end_n;
       split(m, nth_m, ith_m, begin_m, end_m);
       split(n, nth_n, ith_n, begin_n, end_n);
-      f(begin_m, end_m, begin_n, end_n);
+      rects[nrects++] = {begin_m, end_m, begin_n, end_n};
+    }
+    for (int r = 0; r < nrects; ++r) {
+      f(rects[r].m0, rects[r].m1, rects[r].n0, rects[r].n1);
     }
   }
 #else
