@@ -86,12 +86,17 @@ class _GrowableArray(msgspec.Struct):
         self.size = 0
 
     def _grow(self, end: int) -> np.ndarray:
-        spare, self.spare = self.spare, None
-        # Two references, the local and the argument, mean no view is alive.
-        if spare is not None and len(spare) >= end and sys.getrefcount(spare) == 2:
-            grown = spare
+        # Count the field and the temporary argument. CPython 3.14 can
+        # borrow a local argument, making a live view look like a spare.
+        if (
+            self.spare is not None
+            and len(self.spare) >= end
+            and sys.getrefcount(self.spare) == 2
+        ):
+            grown = self.spare
         else:
             grown = np.empty(max(end, 2 * len(self.buffer)), dtype=self.buffer.dtype)
+        self.spare = None
         grown[: self.size] = self.buffer[: self.size]
         return grown
 
