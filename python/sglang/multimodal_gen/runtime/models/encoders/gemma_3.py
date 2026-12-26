@@ -9,6 +9,11 @@ from typing import Any, Iterable, Optional, Set, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_gemma_rmsnorm_bitexact,
+    gemma_rmsnorm_bitexact,
+)
 from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
 from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
@@ -33,6 +38,8 @@ from sglang.multimodal_gen.runtime.utils.common import add_prefix
 from sglang.srt.models.siglip import SiglipVisionModel
 
 logger = logging.getLogger(__name__)
+
+_GEMMA3_RMSNORM = BitExactFusionGate("Gemma3 encoder RMSNorm", per_signature=True)
 
 
 def get_attention_sliding_window_size(config):
@@ -78,10 +85,20 @@ class Gemma3RMSNorm(nn.Module):
     def _norm(self, x):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
-    def forward(self, x):
+    def _forward_eager(self, x):
         output = self._norm(x.float())
         output = output * (1.0 + self.weight.float())
         return output.type_as(x)
+
+    def forward(self, x):
+        if can_use_gemma_rmsnorm_bitexact(x, self.weight, one_plus=True):
+            return _GEMMA3_RMSNORM.run(
+                lambda: gemma_rmsnorm_bitexact(x, self.weight, self.eps, True),
+                lambda: self._forward_eager(x),
+                sig=(x.device, tuple(x.shape), x.dtype, self.weight.dtype, self.eps),
+                logger=logger,
+            )
+        return self._forward_eager(x)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
