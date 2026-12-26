@@ -878,7 +878,7 @@ class TestRustServerExtension(CustomTestCase):
             patch.object(
                 server_module,
                 "get_serving",
-                return_value=SimpleNamespace(host="0.0.0.0", port=30000),
+                return_value=SimpleNamespace(host="0.0.0.0", port=30000, ssl_port=None),
             ),
             patch.object(server_module, "get_local_ip_auto", return_value="10.0.0.1"),
         ):
@@ -902,6 +902,39 @@ class TestRustServerExtension(CustomTestCase):
                 {"dp_rank": 1, "endpoint": "http://10.0.0.2:30000"},
             ],
         )
+
+    def test_gather_server_endpoints_names_each_listeners_tls_twin(self):
+        """With --ssl-port, a listener's entry also names its TLS listener, at
+        the same port offset as its plaintext one."""
+        with (
+            patch.object(
+                server_module,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
+            ),
+            patch.object(
+                server_module,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    nnodes=1,
+                    attn_dp_size=1,
+                    attn_dp_rank=0,
+                    dp_rank=0,
+                    world_group=SimpleNamespace(all_gather_object=lambda own: [own]),
+                ),
+            ),
+            patch.object(
+                server_module,
+                "get_serving",
+                return_value=SimpleNamespace(
+                    host="10.0.0.1", port=30000, ssl_port=31000
+                ),
+            ),
+            patch.object(RustServer, "_port_offset", return_value=3),
+        ):
+            (entry,) = RustServer.gather_server_endpoints(hosts_listener=True)
+        self.assertEqual(entry["endpoint"], "http://10.0.0.1:30003")
+        self.assertEqual(entry["tls_endpoint"], "https://10.0.0.1:31003")
 
     def test_gather_server_endpoints_requires_every_attention_dp_rank_once(self):
         parallel = SimpleNamespace(
@@ -947,7 +980,7 @@ class TestRustServerExtension(CustomTestCase):
             dp_rank=0,
             world_group=SimpleNamespace(all_gather_object=Mock()),
         )
-        serving = SimpleNamespace(host="0.0.0.0", port=30000)
+        serving = SimpleNamespace(host="0.0.0.0", port=30000, ssl_port=None)
         for bind, host_ip, published in (
             ("0.0.0.0", "10.0.0.1", "10.0.0.1"),
             ("::", "2001:db8::1", "2001:db8::1"),
@@ -1053,7 +1086,9 @@ class TestRustServerExtension(CustomTestCase):
                 patch.object(
                     server_module,
                     "get_serving",
-                    return_value=SimpleNamespace(host="10.0.0.1", port=30000),
+                    return_value=SimpleNamespace(
+                        host="10.0.0.1", port=30000, ssl_port=None
+                    ),
                 ),
                 patch.object(
                     server_module.secrets, "token_urlsafe", return_value="token"

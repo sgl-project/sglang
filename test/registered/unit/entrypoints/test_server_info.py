@@ -325,6 +325,7 @@ class TestModelInfoTransportParity(CustomTestCase):
             DisaggregationMode=SimpleNamespace(
                 Null="null", Prefill="prefill", Decode="decode"
             ),
+            PlaintextListenerRoutes=SimpleNamespace(All="all", Probe="probe"),
             ModelConfig=MagicMock(),
             DefaultSamplingParams=MagicMock(),
             ServerArgs=MagicMock(),

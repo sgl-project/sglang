@@ -87,6 +87,7 @@ def test_deployment_info_reports_listener_dp_rank(server_args, ranks, expected):
         DisaggregationMode=SimpleNamespace(
             Null="null", Prefill="prefill", Decode="decode"
         ),
+        PlaintextListenerRoutes=SimpleNamespace(All="all", Probe="probe"),
         ModelConfig=MagicMock(return_value="model-config"),
         DefaultSamplingParams=MagicMock(return_value="sampling-defaults"),
         ServerArgs=MagicMock(return_value="server-args"),
