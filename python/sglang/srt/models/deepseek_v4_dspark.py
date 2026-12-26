@@ -196,6 +196,11 @@ class DSparkAttention(MqaAttentionBase):
         q, _ = self.wq_a(x)
         _, q_for_wqb = self._normalize_q_lora(q)
         q, _ = self.wq_b(q_for_wqb)
+        return self._finish_q(q, positions, q_out)
+
+    def _finish_q(
+        self, q: torch.Tensor, positions: torch.Tensor, q_out: Optional[torch.Tensor]
+    ) -> torch.Tensor:
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if _model_ops is not None:
             return _model_ops.rope.draft_query_rope(
@@ -264,7 +269,23 @@ class DSparkAttention(MqaAttentionBase):
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
-        if enable_multi_stream:
+        dispatch = getattr(self, "_draft_qkv_dispatch", None)
+        projected = (
+            dispatch.project(self, hidden_states, positions, forward_batch)
+            if dispatch is not None
+            else None
+        )
+        if projected is not None:
+            q, kv = projected
+            self._store_block_kv(
+                kv=kv,
+                positions=positions,
+                forward_batch=forward_batch,
+                attn_backend=attn_backend,
+                pool=pool,
+            )
+            q = self._finish_q(q, positions, q_out)
+        elif enable_multi_stream:
             current_stream = torch.get_device_module().current_stream()
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
@@ -307,6 +328,12 @@ class DSparkAttention(MqaAttentionBase):
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
+
+        project = getattr(self, "_draft_output_project", None)
+        if project is not None:
+            out = project(self, o, positions, forward_batch, defer_all_reduce)
+            if out is not None:
+                return out
 
         if (
             _is_cuda
@@ -667,6 +694,14 @@ class DSparkV4PlatformStage(
     NonCudaDSparkMixin, DSparkV4StageMixin, DeepseekV4PlatformDecoderLayer
 ):
     """Non-CUDA draft with platform mHC operations."""
+
+    def _run_moe_ffn_dp_sync(self, hidden_states, forward_batch, **kwargs):
+        run = super()._run_moe_ffn_dp_sync
+        scope = getattr(self, "_draft_shared_scope", None)
+        if scope is None:
+            return run(hidden_states, forward_batch, **kwargs)
+        with scope(hidden_states, forward_batch):
+            return run(hidden_states, forward_batch, **kwargs)
 
 
 DSparkV4Stage = DSparkV4CudaStage if _is_cuda else DSparkV4PlatformStage
@@ -1083,10 +1118,49 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             markov_head=self.markov_head,
         )
 
+    def prepare_gfx1250_draft_projections(self) -> None:
+        pieces = self.__dict__.pop("_draft_wo_a_checkpoint", None)
+        if not _is_gfx1250_supported or hasattr(self, "_derived_weight_cache_error"):
+            return
+        from sglang.srt.models.deepseek_common.amd.dspark_output import prepare_output
+        from sglang.srt.models.deepseek_common.amd.dspark_projections import (
+            eligible_model,
+            prepare_qkv,
+            resolve_native_group32,
+        )
+        from sglang.srt.models.deepseek_common.amd.dspark_shared import prepare_shared
+
+        if eligible_model(self):
+            ops = resolve_native_group32()
+            if ops is not None:
+                prepare_qkv(self, ops)
+                prepare_output(self, ops, pieces)
+                prepare_shared(self, ops)
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        error = getattr(self, "_derived_weight_cache_error", None)
+        if error is not None:
+            raise RuntimeError(error)
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
+        if _is_gfx1250_supported:
+            from sglang.srt.models.deepseek_common.amd.dspark_output import (
+                can_retain_wo_a,
+                retain_wo_a,
+            )
+            from sglang.srt.models.deepseek_common.amd.dspark_projections import (
+                eligible_model,
+                resolve_native_group32,
+            )
+
+            if (
+                eligible_model(self)
+                and can_retain_wo_a()
+                and resolve_native_group32() is not None
+            ):
+                self._draft_wo_a_checkpoint = {}
+                weights = retain_wo_a(self.stages, weights, self._draft_wo_a_checkpoint)
         weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
