@@ -53,6 +53,86 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
             valid_tokens=torch.ones(embedding_rows, dtype=torch.bool),
         )
 
+    def test_ple_masks_invalid_nan_and_inf(self):
+        n = 7
+        layer = self._layer(n)
+        values = torch.tensor(
+            [float("nan"), float("inf"), -float("inf"), -0.0, 2, 4, -3]
+        )
+        layer._short_conv = lambda *args: values[:, None]
+        fb = SimpleNamespace(_original_forward_mode=None, forward_mode=object())
+        batch = self._batch(n, n)
+        x = torch.ones(n, 1)
+        with patch.object(layernorm_sp, "runs_sp", return_value=False):
+            baseline = layer(x, fb, batch)
+            for mask in (
+                torch.tensor([False] * 4 + [True] * 3),
+                torch.zeros(n, dtype=torch.bool),
+                torch.ones(n, dtype=torch.bool),
+            ):
+                batch.valid_tokens = mask
+                result = layer(x, fb, batch)
+                ref = torch.where(mask[:, None], baseline, torch.zeros_like(baseline))
+                self.assertTrue(
+                    torch.equal(result.view(torch.int32), ref.view(torch.int32))
+                )
+
+    def test_breakable_ple_writes_all_rows_without_padding(self):
+        from sglang.srt.models import qwen4_exp as q
+
+        size = 8
+        hidden = torch.arange(1, size + 1, dtype=torch.float32).view(-1, 1)
+        hidden[-1] = -0.0
+        original = hidden.clone()
+        output = torch.full_like(hidden, float("nan"))
+        ptr = output.data_ptr()
+        with patch.object(layernorm_sp, "runs_sp", return_value=False):
+            for n in (7, 3, 8, 1, 6):
+                layer = self._layer(n)
+                batch = self._batch(n, size)
+                batch.mode.is_extend = lambda: True
+                batch.valid_tokens[::2] = False
+                fb = SimpleNamespace(
+                    _original_forward_mode=None, forward_mode=batch.mode
+                )
+                expected = hidden + layer(hidden, fb, batch)
+                with (
+                    patch.object(
+                        q,
+                        "get_tc_piecewise_forward_context",
+                        return_value=SimpleNamespace(forward_batch=fb),
+                    ),
+                    patch.object(q, "_pad_token_rows", wraps=q._pad_token_rows) as pad,
+                ):
+                    result = q._breakable_ple_forward(
+                        layer, hidden, SimpleNamespace(batch=batch), output
+                    )
+                    if n < size:
+                        pad.assert_not_called()
+                self.assertIsNone(result)
+                self.assertEqual(output.data_ptr(), ptr)
+                self.assertTrue(
+                    torch.equal(output.view(torch.int32), expected.view(torch.int32))
+                )
+                self.assertTrue(
+                    torch.equal(hidden.view(torch.int32), original.view(torch.int32))
+                )
+
+    def test_breakable_ple_idle_preserves_collective(self):
+        from sglang.srt.models import qwen4_exp as q
+
+        hidden = torch.arange(8, dtype=torch.float32).view(-1, 1)
+        out = torch.full_like(hidden, float("nan"))
+        layer = MagicMock()
+        ctx = SimpleNamespace(forward_batch=object())
+        with patch.object(q, "get_tc_piecewise_forward_context", return_value=ctx):
+            result = q._breakable_ple_forward(
+                layer, hidden, SimpleNamespace(batch=None), out
+            )
+        self.assertIsNone(result)
+        layer.forward_idle.assert_called_once_with(ctx.forward_batch)
+        torch.testing.assert_close(out, hidden)
+
     def test_ple_embeddings_pad_before_tp4_sharding(self):
         embedding_rows, physical_tokens = 17, 22
         group = _FakeTPGroup()

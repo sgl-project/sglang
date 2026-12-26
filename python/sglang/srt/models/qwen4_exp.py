@@ -281,16 +281,29 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
         ple.forward_idle(forward_batch)
         output.copy_(hidden_states)
         return
-    # PLE pads its output to the token bucket after applying the live layout.
-    torch.add(
-        hidden_states,
-        ple(
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            batch=batch.batch,
-        ),
-        out=output,
+    layout = batch.batch
+    use_live_rows = (
+        0 < layout.processed_tokens < layout.physical_tokens
+        and hidden_states.shape[0] == layout.physical_tokens
+        and layout.mode.is_extend()
+        and not layout.mode.is_target_verify()
+        and not layout.use_decode_fast_path
+        and getattr(forward_batch, "attn_cp_metadata", None) is None
+        and not layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
     )
+    rows = ple(
+        hidden_states=hidden_states,
+        forward_batch=forward_batch,
+        batch=layout,
+        pad_output=not use_live_rows,
+    )
+    if use_live_rows:
+        # Match residual + zero on the tail, including signed zeros.
+        n = layout.processed_tokens
+        torch.add(hidden_states[:n], rows, out=output[:n])
+        torch.add(hidden_states[n:], 0, out=output[n:])
+    else:
+        torch.add(hidden_states, rows, out=output)
 
 
 @eager_on_graph(True)
@@ -1636,6 +1649,8 @@ class Qwen4ExpPLELayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
+        *,
+        pad_output: bool = True,
     ) -> torch.Tensor:
         sp_active = layernorm_sp.runs_sp(
             _get_ple_forward_mode(forward_batch), batch.physical_tokens
@@ -1753,11 +1768,10 @@ class Qwen4ExpPLELayer(nn.Module):
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
-            output = torch.where(
-                batch.valid_tokens.unsqueeze(-1),
-                output,
-                torch.zeros_like(output),
-            )
+            # Multiplication would leave NaNs in invalid rows containing NaN or Inf.
+            output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
+        if not pad_output:
+            return output
         return _pad_token_rows(output, batch.physical_tokens)
 
 
