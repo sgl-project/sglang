@@ -22,6 +22,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.runtime_context import get_parallel, get_serving
 from sglang.srt.sampling.sampling_params import (
+    get_request_answer_frame,
     get_request_reasoning_end_token_ids,
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
@@ -259,6 +260,9 @@ class GrammarManager:
                     key,
                     input_ids=req.origin_input_ids,
                     thinking_budget=self._get_request_thinking_budget(req),
+                    answer_frame=get_request_answer_frame(
+                        req.sampling_params.custom_params
+                    ),
                 )
 
                 value, cache_hit = self.grammar_backend.get_cached_or_future_value(
@@ -320,9 +324,10 @@ class GrammarManager:
         cacheable_invalid_idxs: set[int] = set()
 
         if self.pp_rank == 0:
-            # Poll for ready requests
+            # Poll for ready requests (always scan at least once so OS preemption
+            # or a zero interval cannot skip polling and return an empty set).
             start_time = time.perf_counter()
-            while time.perf_counter() - start_time < self.SGLANG_GRAMMAR_POLL_INTERVAL:
+            while True:
                 for i, req in enumerate(grammar_queue):
                     if i in ready_req_idxs:
                         continue
@@ -345,7 +350,11 @@ class GrammarManager:
                                 else:
                                     failed_req_idxs.add(i)
 
-                if len(ready_req_idxs) == len(grammar_queue):
+                if (
+                    len(ready_req_idxs) == len(grammar_queue)
+                    or time.perf_counter() - start_time
+                    >= self.SGLANG_GRAMMAR_POLL_INTERVAL
+                ):
                     break
 
                 # Sleep a bit to avoid busy waiting

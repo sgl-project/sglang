@@ -1,6 +1,6 @@
 ---
 name: processor-mm-parity
-description: Add or verify a model family's multimodal (image) preprocessing in rust/sglang-processor's `mm` component, on top of Dynamo's `dynamo-multimodal`, so it matches SGLang's Python path bit for bit at every stage and end to end. Use when adding a multimodal family to sglang-processor or the Rust server, bumping `dynamo-multimodal`, regenerating `mm_parity` fixtures, or debugging a Rust-vs-Python multimodal mismatch.
+description: Add or verify Rust sglang-processor mm/image parity vs Python (dynamo-multimodal, mm_parity).
 ---
 
 # Processor multimodal parity
@@ -201,7 +201,7 @@ family, calibrate its CI gate from these runs and say how in the test.
 ### 3. Performance benchmarks
 
 Parity must not cost throughput.
-- **Serving:** `python -m sglang.bench_serving --dataset-name image` (and
+- **Serving:** `python -m sglang.benchmark.server_traffic --dataset-name image` (and
   `--dataset-name mmmu`) against both servers, and against the previous Rust
   server when replacing a pipeline. Compare request throughput, TTFT and
   end-to-end latency at the same concurrency.

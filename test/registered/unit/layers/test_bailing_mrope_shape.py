@@ -6,7 +6,12 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.bailing_hybrid import BailingMoeV3VLConfig
 from sglang.srt.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
+from sglang.srt.model_executor.forward_batch_info import (
+    compute_spec_mrope_positions,
+)
+from sglang.srt.multimodal.processors.bailing_mm import BailingMMMultimodalProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -100,6 +105,79 @@ class TestBailingMRotaryEmbedding(CustomTestCase):
         inv_freq = rotary._compute_inv_freq(rotary.base)
         expected = torch.cat(((16 * inv_freq).cos(), (16 * inv_freq).sin()))
         torch.testing.assert_close(rotary.cos_sin_cache[32], expected)
+
+
+class TestBailingVLConfigNormalization(CustomTestCase):
+    """Nested and top-level checkpoint forms must resolve to the same roles."""
+
+    _NESTED_TOKENS = {
+        "image_patch_token": 11,
+        "video_patch_token": 12,
+        "image_start_token": 10,
+        "video_start_token": 13,
+    }
+    _INPUT_IDS = torch.tensor([10, 11, 11, 11, 11, 7, 13, 12, 12, 12, 12, 8])
+    _GRIDS = {
+        "image_grid_thw": torch.tensor([[1, 4, 4]]),
+        "video_grid_thw": torch.tensor([[1, 4, 4]]),
+    }
+
+    def test_nested_fallback_and_top_level_override_agree(self):
+        expected, _ = BailingMRotaryEmbedding.bailing_3drope_get_input_positions_tensor(
+            self._INPUT_IDS, _position_config(), **self._GRIDS
+        )
+        nested = BailingMoeV3VLConfig(
+            text_config={
+                "max_position_embeddings": 131072,
+                "mrope_section": [16, 8, 8],
+                **self._NESTED_TOKENS,
+            },
+            vision_config={},
+        )
+        override = BailingMoeV3VLConfig(
+            image_token_id=11,
+            mrope_section=[8, 12, 12],
+            text_config={
+                "max_position_embeddings": 131072,
+                "mrope_section": [16, 8, 8],
+                **self._NESTED_TOKENS,
+                "image_patch_token": 99,
+            },
+            vision_config={},
+        )
+        self.assertEqual(
+            nested.text_config.rope_parameters["mrope_section"], [16, 8, 8]
+        )
+        self.assertEqual(
+            override.text_config.rope_parameters["mrope_section"], [8, 12, 12]
+        )
+        resolve = BailingMMMultimodalProcessor._resolve_token_id
+        for config in (nested, override):
+            self.assertEqual(
+                resolve(config, None, "image_token_id", "image_patch_token", ""), 11
+            )
+            self.assertEqual(
+                resolve(config, None, "video_token_id", "video_patch_token", ""), 12
+            )
+            positions, _ = (
+                BailingMRotaryEmbedding.bailing_3drope_get_input_positions_tensor(
+                    self._INPUT_IDS, config, **self._GRIDS
+                )
+            )
+            torch.testing.assert_close(positions, expected)
+
+
+class TestDSparkMropePositions(CustomTestCase):
+    def test_spec_positions_apply_per_request_delta_without_mutating_input(self):
+        positions = torch.tensor([[4, 5], [7, 8]])
+        result = compute_spec_mrope_positions(
+            positions,
+            [None, SimpleNamespace(mrope_position_delta=torch.tensor([3]))],
+            batch_size=2,
+            device=torch.device("cpu"),
+        )
+        torch.testing.assert_close(result, torch.tensor([4, 5, 10, 11]).expand(3, -1))
+        torch.testing.assert_close(positions, torch.tensor([[4, 5], [7, 8]]))
 
 
 if __name__ == "__main__":

@@ -5,11 +5,12 @@ metatags:
     description: "Serve MAGI-2-preview with SGLang Diffusion for text-to-video-and-audio and image+text-to-video-and-audio, with expert parallelism over its multi-head MoE DiT and a two-stage 1080p refiner."
 tag: NEW
 modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v, i2v, moe]
+highlights: ["T2VA / TI2V", "114B-A6B", "1080p"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video + audio", "T2VA / TI2V", "mixture-of-experts", "114B-A6B", "1080p"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>T2VA / TI2V</span><span>114B-A6B</span><span>1080p</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SandAI/magi-2.jsx';
