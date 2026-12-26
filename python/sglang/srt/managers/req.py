@@ -1933,6 +1933,7 @@ class Req(ReqDllmMixin):
             )
         self.bidir_prefix_len = -1
         self.return_logprob = False
+        self.return_sampling_mask = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
         if self.eviction_request is not None:
