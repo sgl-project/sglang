@@ -545,5 +545,187 @@ class TestKPoolPerRequestChunking(CustomTestCase):
         self.assertEqual(seen[0].stride(0) % 4, 0)
 
 
+class TestKPoolFusedDecodeQueryQuant(CustomTestCase):
+    def test_decode_dual_stream_uses_fused_query_quant_without_mid_join(self):
+        streams = _Streams()
+        x = torch.ones(2, 8, dtype=torch.bfloat16)
+        q_lora = torch.ones(2, 8, dtype=torch.bfloat16)
+        metadata = SimpleNamespace(
+            attn_metadata=SimpleNamespace(kpool_extend_plan=None)
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=torch.tensor([4096, 4096]),
+            seq_lens_cpu=torch.tensor([4096, 4096]),
+        )
+        indexer = SimpleNamespace(
+            alt_stream=streams.alt,
+            compress_gate_stream=streams.gate,
+            half_device_sm_count=8,
+            index_topk=2048,
+            index_kpool=4,
+            index_kpool_compress=True,
+            head_dim=128,
+            block_size=128,
+            rope_head_dim=0,
+            skip_rope=True,
+            scale_fmt="ue8m0",
+            softmax_scale=128**-0.5,
+            index_kpool_compress_gate=torch.ones(128, 8, dtype=torch.bfloat16),
+            wq_b=lambda v: (
+                streams.record("wq_b")
+                or torch.ones(v.shape[0], 256, dtype=torch.bfloat16),
+                None,
+            ),
+            wk=lambda v: (
+                streams.record("wk")
+                or torch.ones(v.shape[0], 128, dtype=torch.bfloat16),
+                None,
+            ),
+            k_norm=lambda v: streams.record("k_norm") or v,
+            _project_and_scale_head_gates=lambda v: (
+                streams.record("head_gate")
+                or torch.ones(v.shape[0], 2, dtype=torch.float32)
+            ),
+            _compress_write=lambda **kw: streams.record("compress"),
+            _get_topk_paged=lambda fb, lid, qf, w, md: (
+                streams.record("topk") or (qf, w)
+            ),
+        )
+        fused_calls = []
+
+        def fake_fused(query, head_weights, softmax_scale, round_scale):
+            streams.record("fused_q")
+            fused_calls.append(
+                (query.shape, head_weights.shape, softmax_scale, round_scale)
+            )
+            return (
+                torch.zeros_like(query, dtype=torch.float8_e4m3fn),
+                torch.ones(query.shape[0], query.shape[1], 1, dtype=torch.float32),
+            )
+
+        with (
+            patch.object(indexer_module, "is_cuda", return_value=True),
+            patch.object(indexer_module, "is_hip", return_value=False),
+            patch.object(indexer_module, "is_npu", return_value=False),
+            patch.object(indexer_module, "get_is_capture_mode", return_value=True),
+            patch.object(
+                indexer_module, "is_in_breakable_cuda_graph", return_value=False
+            ),
+            patch.object(
+                indexer_module,
+                "get_attn_backend",
+                return_value=SimpleNamespace(
+                    get_indexer_metadata=lambda *args: metadata
+                ),
+            ),
+            patch.object(
+                indexer_module.deep_gemm_wrapper,
+                "configure_deep_gemm_num_sms",
+                return_value=nullcontext(),
+            ),
+            patch.object(
+                torch.cuda, "current_stream", side_effect=lambda: streams.current
+            ),
+            patch.object(torch.cuda, "stream", side_effect=streams.use),
+            patch(
+                "sglang.srt.layers.attention.dsa.kpool_fp8_index.kpool_rotate_quant_query_and_scale_gate",
+                side_effect=fake_fused,
+            ),
+        ):
+            IndexerKPool._forward_cuda_impl(
+                indexer, x, q_lora, torch.arange(2), batch, 0, True
+            )
+
+        self.assertEqual(len(fused_calls), 1)
+        self.assertEqual(fused_calls[0][0], (2, 2, 128))
+        self.assertTrue(fused_calls[0][3])
+        self.assertEqual(streams.trace.count(("wait", "main", "alt")), 1)
+        join = streams.trace.index(("wait", "main", "alt"))
+        self.assertLess(streams.trace.index(("fused_q", "main")), join)
+        self.assertLess(streams.trace.index(("compress", "alt")), join)
+        self.assertGreater(streams.trace.index(("topk", "main")), join)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_fused_kernel_bit_exact_and_cuda_graph_replay(self):
+        from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
+        from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+            kpool_rotate_quant_query_and_scale_gate,
+        )
+
+        device = torch.device("cuda")
+        torch.manual_seed(0)
+        heads, dim = 32, 128
+        softmax_scale = dim**-0.5
+
+        cases = [
+            ("zeros", torch.zeros(1, heads, dim, device=device, dtype=torch.bfloat16)),
+            (
+                "tiny",
+                torch.full((1, heads, dim), 1e-6, device=device, dtype=torch.bfloat16),
+            ),
+            (
+                "extreme",
+                torch.randn(2, heads, dim, device=device, dtype=torch.bfloat16) * 500.0,
+            ),
+            (
+                "single_row",
+                torch.randn(1, heads, dim, device=device, dtype=torch.bfloat16),
+            ),
+            (
+                "multi_row",
+                torch.randn(8, heads, dim, device=device, dtype=torch.bfloat16),
+            ),
+        ]
+        for scale_fmt in ("ue8m0", None):
+            for name, q in cases:
+                with self.subTest(scale_fmt=scale_fmt, case=name):
+                    hw = torch.randn(
+                        q.shape[0], heads, device=device, dtype=torch.float32
+                    )
+                    q_rot = rotate_activation(q)
+                    q_fp8_ref, q_scale_ref = act_quant_triton.act_quant(
+                        q_rot, dim, scale_fmt
+                    )
+                    w_ref = hw.unsqueeze(-1) * q_scale_ref * softmax_scale
+
+                    q_fp8, w = kpool_rotate_quant_query_and_scale_gate(
+                        q, hw, softmax_scale, round_scale=scale_fmt is not None
+                    )
+                    torch.testing.assert_close(
+                        q_fp8.view(torch.uint8),
+                        q_fp8_ref.view(torch.uint8),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(w, w_ref, rtol=0, atol=0)
+
+        # Verify CUDA Graph capture & replay with updated input values.
+        q_buf = torch.randn(1, heads, dim, device=device, dtype=torch.bfloat16)
+        hw_buf = torch.randn(1, heads, device=device, dtype=torch.float32)
+        kpool_rotate_quant_query_and_scale_gate(q_buf, hw_buf, softmax_scale, True)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            q_out, w_out = kpool_rotate_quant_query_and_scale_gate(
+                q_buf, hw_buf, softmax_scale, True
+            )
+        q_new = torch.randn(1, heads, dim, device=device, dtype=torch.bfloat16)
+        hw_new = torch.randn(1, heads, device=device, dtype=torch.float32)
+        q_buf.copy_(q_new)
+        hw_buf.copy_(hw_new)
+        g.replay()
+        torch.cuda.synchronize()
+
+        q_fp8_ref, q_scale_ref = act_quant_triton.act_quant(
+            rotate_activation(q_new), dim, "ue8m0"
+        )
+        w_ref = hw_new.unsqueeze(-1) * q_scale_ref * softmax_scale
+        torch.testing.assert_close(
+            q_out.view(torch.uint8), q_fp8_ref.view(torch.uint8), rtol=0, atol=0
+        )
+        torch.testing.assert_close(w_out, w_ref, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     unittest.main()

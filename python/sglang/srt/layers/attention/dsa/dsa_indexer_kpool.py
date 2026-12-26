@@ -2088,21 +2088,26 @@ class IndexerKPool(MultiPlatformOp):
                 return_indices,
             )
 
+        is_decode_or_idle = forward_batch.forward_mode.is_decode_or_idle()
         precompute_compress_gate = (
             self.index_kpool > 1
             and self.index_kpool_compress
             and enable_dual_stream
-            and forward_batch.forward_mode.is_decode_or_idle()
+            and is_decode_or_idle
             and self.compress_gate_stream is not None
         )
-        query, key, gate_score, head_weights = self._get_q_k_bf16(
-            q_lora,
-            x,
-            positions,
-            enable_dual_stream,
-            forward_batch=forward_batch,
-            precompute_compress_gate=precompute_compress_gate,
-            precompute_head_gate=enable_dual_stream and return_indices,
+        apply_rope = not getattr(self, "skip_rope", False) and (
+            getattr(self, "rope_head_dim", 0) > 0
+        )
+        fuse_decode_q = (
+            is_cuda()
+            and is_decode_or_idle
+            and return_indices
+            and not apply_rope
+            and getattr(self, "head_dim", 0) == 128
+            and self.block_size == 128
+            and x.dtype == torch.bfloat16
+            and q_lora.dtype == torch.bfloat16
         )
 
         has_kpool_extend_plan = metadata.attn_metadata.kpool_extend_plan is not None
@@ -2111,39 +2116,121 @@ class IndexerKPool(MultiPlatformOp):
             is_prefill and return_indices and not has_kpool_extend_plan
         )
 
-        def compress_write():
-            return self._compress_write(
-                x=x,
-                key=key,
-                positions=positions,
-                forward_batch=forward_batch,
-                layer_id=layer_id,
-                metadata=metadata,
-                gate_score=gate_score,
-                return_compressed=is_prefill and return_indices,
-                write_cache=not defer_kpool_cache_write,
+        if fuse_decode_q:
+            from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+                kpool_rotate_quant_query_and_scale_gate,
             )
 
-        overlap_decode = (
-            enable_dual_stream and forward_batch.forward_mode.is_decode_or_idle()
-        )
-        if overlap_decode or self._can_overlap_prefill(forward_batch, return_indices):
-            current_stream = torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
-            if gate_score is not None:
-                self.alt_stream.wait_stream(self.compress_gate_stream)
-            with torch.cuda.stream(self.alt_stream):
-                kpool_extend_cache = compress_write()
-            if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
-            current_stream.wait_stream(self.alt_stream)
+            kpool_extend_cache = None
+            if enable_dual_stream:
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                if precompute_compress_gate:
+                    assert self.compress_gate_stream is not None
+                    self.compress_gate_stream.wait_stream(current_stream)
+
+                with deep_gemm_wrapper.configure_deep_gemm_num_sms(
+                    self.half_device_sm_count
+                ):
+                    query, _ = self.wq_b(q_lora)
+                    query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+                head_weights = self._project_and_scale_head_gates(x)
+                q_fp8, weights = kpool_rotate_quant_query_and_scale_gate(
+                    query,
+                    head_weights,
+                    self.softmax_scale,
+                    round_scale=self.scale_fmt is not None,
+                )
+
+                gate_score = None
+                if precompute_compress_gate:
+                    with torch.cuda.stream(self.compress_gate_stream):
+                        gate_score = F.linear(x, self.index_kpool_compress_gate)
+
+                with torch.cuda.stream(self.alt_stream):
+                    key, _ = self.wk(x)
+                    key = self.k_norm(key)
+                    if gate_score is not None:
+                        self.alt_stream.wait_stream(self.compress_gate_stream)
+                    self._compress_write(
+                        x=x,
+                        key=key,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        layer_id=layer_id,
+                        metadata=metadata,
+                        gate_score=gate_score,
+                        return_compressed=False,
+                        write_cache=True,
+                    )
+                current_stream.wait_stream(self.alt_stream)
+            else:
+                query, _ = self.wq_b(q_lora)
+                query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+                head_weights = self._project_and_scale_head_gates(x)
+                q_fp8, weights = kpool_rotate_quant_query_and_scale_gate(
+                    query,
+                    head_weights,
+                    self.softmax_scale,
+                    round_scale=self.scale_fmt is not None,
+                )
+                key, _ = self.wk(x)
+                key = self.k_norm(key)
+                self._compress_write(
+                    x=x,
+                    key=key,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    metadata=metadata,
+                    gate_score=None,
+                    return_compressed=False,
+                    write_cache=True,
+                )
         else:
-            if return_indices:
-                q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
-            kpool_extend_cache = compress_write()
-            if return_indices:
-                weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+            query, key, gate_score, head_weights = self._get_q_k_bf16(
+                q_lora,
+                x,
+                positions,
+                enable_dual_stream,
+                forward_batch=forward_batch,
+                precompute_compress_gate=precompute_compress_gate,
+                precompute_head_gate=enable_dual_stream and return_indices,
+            )
+
+            def compress_write():
+                return self._compress_write(
+                    x=x,
+                    key=key,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    metadata=metadata,
+                    gate_score=gate_score,
+                    return_compressed=is_prefill and return_indices,
+                    write_cache=not defer_kpool_cache_write,
+                )
+
+            overlap_decode = enable_dual_stream and is_decode_or_idle
+            if overlap_decode or self._can_overlap_prefill(
+                forward_batch, return_indices
+            ):
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                if gate_score is not None:
+                    self.alt_stream.wait_stream(self.compress_gate_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    kpool_extend_cache = compress_write()
+                if return_indices:
+                    q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                    weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
+                current_stream.wait_stream(self.alt_stream)
+            else:
+                if return_indices:
+                    q_fp8, q_scale = act_quant(query, self.block_size, self.scale_fmt)
+                kpool_extend_cache = compress_write()
+                if return_indices:
+                    weights = self._resolve_head_gate_weights(x, q_scale, head_weights)
 
         if not return_indices:
             return None
