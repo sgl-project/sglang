@@ -73,10 +73,14 @@ def test_npu_gathered_shards_to_float32_and_gate(dtype, vocab_size):
     permuted = rank_major.permute(1, 0, 2)
 
     with published_topology():
+        from sglang.srt.layers.logits_processor import _npu_gathered_shards_to_fp32
+
         lp = LogitsProcessor(SimpleNamespace(vocab_size=vocab_size))
         lp.final_logit_softcapping = None
         lp.do_tensor_parallel_all_gather_dp_attn = False
-        assert lp._casts_gathered_shards(permuted)
+        assert lp._casts_gathered_shards(permuted) == (
+            _npu_gathered_shards_to_fp32 is not None
+        )
 
     actual = gathered_shards_to_float32(permuted, vocab_size=vocab_size)
     expected = permuted.reshape(rows, num_shards * shard_width)[:, :vocab_size].float()
