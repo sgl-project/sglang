@@ -214,6 +214,30 @@ class TestSharedExpert(CustomTestCase):
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
+    def test_fp8_invalid_block_size(self):
+        m, n, k = 2, 128, 128
+        for block_size in ([0, 128], [128, 0]):
+            with (
+                self.subTest(block_size=block_size),
+                self.assertRaisesRegex(
+                    RuntimeError, "block_size_[NK] must be positive"
+                ),
+            ):
+                torch.ops.sgl_kernel.shared_expert_cpu(
+                    torch.zeros(m, k, dtype=torch.bfloat16),
+                    torch.zeros(2 * n, k, dtype=torch.float8_e4m3fn),
+                    torch.zeros(k, n, dtype=torch.float8_e4m3fn),
+                    None,
+                    None,
+                    False,
+                    False,
+                    True,
+                    torch.ones(2, 1),
+                    torch.ones(1, 1),
+                    block_size,
+                    True,
+                )
+
     def test_fp8_shared_expert(self):
         for params in itertools.product(
             self.M_fp8,
