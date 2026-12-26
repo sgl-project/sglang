@@ -298,8 +298,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _metadata_glue: Optional[MetadataGlueGraph] = None
-    _draft_metadata_glue = False
-    _target_metadata_glue = False
+    _spec_metadata_glue: Optional[str] = None
     _padded_glue = False
     # Set in __init__: a speculative verify's checkpoint ids for its replay prep.
     _verify_checkpoint_ids: Optional[torch.Tensor] = None
@@ -690,25 +689,27 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
-        self._draft_metadata_glue = (
-            self._metadata_glue is None and self._glues_draft_metadata()
-        )
-        self._target_metadata_glue = (
+        if self._metadata_glue is None and self._glues_draft_metadata():
+            self._spec_metadata_glue = "draft"
+        elif (
             early_verify
             and self._metadata_glue is None
             and not self.enable_two_batch_overlap
             and model_runner.lora_manager is None
             and self.attn_backend.enable_target_verify_metadata_glue()
-        )
+        ):
+            self._spec_metadata_glue = "target"
         self._draft_glue_logged = 0
         self._skips_prefilled_inputs = self._resolve_skips_prefilled_inputs()
-        if self._draft_metadata_glue or self._target_metadata_glue:
+        if self._spec_metadata_glue is not None:
             # The backend declared its prep capturable: in CI a failed capture fails.
             self._metadata_glue = MetadataGlueGraph(
                 self.device, strict=envs.SGLANG_IS_IN_CI.get()
             )
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
-        self._padded_glue = self._draft_metadata_glue and not self.ragged_verify_mode
+        self._padded_glue = (
+            self._spec_metadata_glue == "draft" and not self.ragged_verify_mode
+        )
 
         # --- capture --------------------------------------------------
         try:
@@ -1914,7 +1915,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # Idle replay uses the same mask mode as capture.
             forward_batch.spec_info.custom_mask = self._capture_custom_mask
 
-        if self._target_metadata_glue and staged_slots:
+        if self._spec_metadata_glue == "target" and staged_slots:
             self._stage_verify_checkpoint_ids(forward_batch, bs)
             self._metadata_glue.reinstall(glue_key)
         else:
@@ -1926,7 +1927,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 glue_key=glue_key,
                 attention_variant=attention_variant,
             )
-        if self._draft_metadata_glue:
+        if self._spec_metadata_glue == "draft":
             self._maybe_log_draft_glue()
 
         self.raw_bs = raw_bs
@@ -2011,7 +2012,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and not self.enable_two_batch_overlap
             and self.model_runner.lora_manager is None
             and (
-                not self._target_metadata_glue
+                self._spec_metadata_glue != "target"
                 or (
                     forward_batch.forward_mode.is_target_verify()
                     and self._metadata_glue.is_captured(glue_key)
@@ -2107,7 +2108,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def stage_verify_metadata_early(
         self, *, seq_lens, req_pool_indices, out_cache_loc, positions, after
     ) -> None:
-        if not self._target_metadata_glue or self._metadata_glue is None:
+        if self._spec_metadata_glue != "target" or self._metadata_glue is None:
             return
         bs = seq_lens.shape[0]
         num_tokens = bs * self.captured_req_width
@@ -2143,7 +2144,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key: tuple,
     ) -> frozenset:
         """The input slots already filled for this replay; ``fill_from`` skips them."""
-        if self._target_metadata_glue and self._metadata_glue is not None:
+        if self._spec_metadata_glue == "target" and self._metadata_glue is not None:
             if (
                 is_ragged
                 or raw_bs != bs
@@ -2222,9 +2223,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """The glue graph reads its inputs by address: out_cache_loc from the
         registry slot fill_from just wrote, not the step's own (fresh) tensor. A
         padded replay reads the whole padded slot (fill_from zeroed its tail)."""
-        if (
-            self._draft_metadata_glue or self._target_metadata_glue
-        ) and fb_view.out_cache_loc is not None:
+        if self._spec_metadata_glue is not None and fb_view.out_cache_loc is not None:
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:num_tokens]
 
     def execute(

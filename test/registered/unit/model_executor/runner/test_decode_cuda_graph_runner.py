@@ -440,7 +440,7 @@ class TestEarlyVerifyMetadata(CustomTestCase):
             glue = mg.MetadataGlueGraph(device="cpu")
             glue._states[(2,)] = {"graph": mock.Mock(), "meta": []}
             glue._states[(4,)] = {"graph": mock.Mock(), "meta": []}
-            runner = self._runner(_target_metadata_glue=True, _metadata_glue=glue)
+            runner = self._runner(_spec_metadata_glue="target", _metadata_glue=glue)
             for key, clone, expected in (
                 ((2,), False, True),
                 ((4,), False, False),
