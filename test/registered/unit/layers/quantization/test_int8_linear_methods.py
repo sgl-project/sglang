@@ -1,14 +1,7 @@
-"""Numerics for the INT8 dense-linear methods.
-
-Real layer path vs a dequantized-reference matmul across:
-- channel W8A8 (W8A8Int8LinearMethod, per-channel weight scale + dynamic
-  per-token int8 activations),
-- blockwise (BlockInt8LinearMethod, (128, 128) block weight scale), and
-- SAIL compressed-tensors W8A8 INT8 (SAILCompressedTensorsW8A8Int8, per-channel
-  and per-tensor weight scales with and without post-GEMM bias).
-"""
+"""Numerics for INT8 dense-linear layers against a dequantized FP32 reference."""
 
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import torch
@@ -20,6 +13,7 @@ from sglang.srt.layers.linear import MergedColumnParallelLinear, QKVParallelLine
 from sglang.srt.layers.quantization.blockwise_int8 import BlockInt8Config
 from sglang.srt.layers.quantization.int8_utils import apply_w8a8_block_int8_linear
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.layer_ut_utils import (
@@ -29,11 +23,10 @@ from sglang.test.layer_ut_utils import (
     make_compressed_tensors_w8a8_int8_config,
     make_tp1_column_parallel_linear,
 )
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
-# backend-specific: SAIL DeepGEMM gemm_nt_i8i8bf16 dense INT8 dispatch and
-# triton_scaled_mm unaligned fallback on PPU.
+# backend-specific: SAIL DeepGEMM dense INT8 dispatch and Triton fallback on PPU.
 register_ppu_ci(est_time=185, suite="extra-test-1-gpu-ppu")
 
 INT8_MAX = 127.0
@@ -52,11 +45,11 @@ BLOCK_SHAPES = [
     (128, 1024, 1024),
 ]
 
-# (M, N, K, dtype, use_bias, expect_deepgemm): covers large no-bias prefill,
-# decode with bias, 16-aligned non-64 FP16, and N- or K-unaligned fallbacks.
+# (M, N, K, dtype, use_bias, expect_deepgemm).
 SAIL_SHAPES = [
     (128, 1024, 1024, torch.bfloat16, False, True),
     (1, 128, 256, torch.bfloat16, True, True),
+    (16, 48, 80, torch.bfloat16, True, True),
     (16, 48, 80, torch.float16, True, True),
     (5, 150, 336, torch.bfloat16, True, False),
     (5, 160, 330, torch.bfloat16, False, False),
@@ -74,8 +67,6 @@ def _quantize_int8_channel(w: torch.Tensor):
 
 
 def _quantize_int8_tensor(w: torch.Tensor):
-    """Per-tensor symmetric int8; returns checkpoint-format
-    (w_int8 [N, K], scale fp32 [1]) and the dequant reference."""
     scale = w.float().abs().amax().clamp(min=1e-12) / INT8_MAX
     w_int8 = torch.round(w.float() / scale).clamp(-INT8_MAX, INT8_MAX).to(torch.int8)
     w_dequant = w_int8.float() * scale
@@ -145,6 +136,29 @@ class TestW8A8Int8Linear(_Int8LinearCheck):
 
 @unittest.skipUnless(is_sail(), "requires a SAIL device")
 class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
+    @contextmanager
+    def _assert_sail_dispatch(self, *, expect_deepgemm: bool):
+        from sglang.srt.hardware_backend.sail.deep_gemm import sail_fused_deepgemm_ops
+        from sglang.srt.hardware_backend.sail.quantization import (
+            w8a8_int8_linear as sail_w8a8_linear,
+        )
+
+        with (
+            patch.object(
+                sail_fused_deepgemm_ops,
+                "gemm_nt_i8i8bf16",
+                wraps=sail_fused_deepgemm_ops.gemm_nt_i8i8bf16,
+            ) as spy_dg,
+            patch.object(
+                sail_w8a8_linear,
+                "triton_scaled_mm",
+                wraps=sail_w8a8_linear.triton_scaled_mm,
+            ) as spy_triton,
+        ):
+            yield
+        self.assertEqual(spy_dg.call_count, int(expect_deepgemm))
+        self.assertEqual(spy_triton.call_count, int(not expect_deepgemm))
+
     def _check_sail_channel(
         self, quant_config, get_flag, *, dense_enabled: bool = True
     ):
@@ -167,7 +181,9 @@ class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
                     self.assertEqual(get_flag(layer), dense_enabled and expect_dg)
 
                     x = torch.randn((m, k), device="cuda", dtype=dtype) / 10
-                    out, _ = layer(x)
+                    ran_dg = dense_enabled and expect_dg and dtype == torch.bfloat16
+                    with self._assert_sail_dispatch(expect_deepgemm=ran_dg):
+                        out, _ = layer(x)
                     self.assertEqual(out.dtype, dtype)
                     ref = x.float() @ w_dequant.T
                     if b is not None:
@@ -233,9 +249,18 @@ class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
                     self.assertTrue(layer.scheme.use_deepgemm)
 
                     x = rand_bf16(16, 10)
-                    out, _ = layer(x)
+                    with self._assert_sail_dispatch(expect_deepgemm=True):
+                        out, _ = layer(x)
                     ref = x.float() @ w_dequant.T + b.float()
                     assert_output_close(self, out, ref, rtol=5e-2, atol=1e-1)
+                    if not fused:
+                        saved = {k: v.clone() for k, v in layer.state_dict().items()}
+                        with torch.no_grad(), published_topology():
+                            WeightChecker(get_model=lambda: layer).handle(
+                                "reset_tensors", role="target"
+                            )
+                        layer.load_state_dict(saved)
+                        torch.testing.assert_close(layer(x)[0], out, rtol=0, atol=0)
 
     def test_compressed_tensors_qkv_reload_under_cudagraph(self):
         """Captured graphs read updated Q/K/V weights and scales after in-place reloads."""
@@ -279,7 +304,9 @@ class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
                     layer = build(cfg)
                     load(layer, strategy, 1)
                     self.assertEqual(layer.scheme.use_deepgemm, dense)
-                    for _ in range(3):
+                    with self._assert_sail_dispatch(expect_deepgemm=dense):
+                        layer(x)
+                    for _ in range(2):
                         layer(x)
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph):
@@ -302,6 +329,28 @@ class TestSailW8A8Int8LinearNumerics(_Int8LinearCheck):
                         graph_out, expected_b * 2, rtol=0, atol=0
                     )
                     del graph
+
+    def test_fp16_overflow_and_cross_dtype_bias_boundaries(self):
+        """Finite FP16 products and FP32 bias cancellation must remain finite."""
+        from sglang.srt.hardware_backend.sail.quantization.w8a8_int8_linear import (
+            sail_apply_w8a8_int8_linear,
+        )
+
+        w_nk = (64 * torch.eye(16, device="cuda", dtype=torch.int32)).to(torch.int8)
+        ws = torch.ones((16, 1), device="cuda", dtype=torch.float32)
+        x = torch.full((1, 16), 1023.0, device="cuda", dtype=torch.float16)
+        out = sail_apply_w8a8_int8_linear(
+            weight=w_nk.t(), weight_scale=ws, x=x, use_deepgemm=True
+        )
+        torch.testing.assert_close(out, torch.full_like(x, 65472.0), rtol=0, atol=0)
+        cancelled = sail_apply_w8a8_int8_linear(
+            weight=(-w_nk).t(),
+            weight_scale=ws,
+            x=x,
+            use_deepgemm=True,
+            bias=torch.full((32,), 65536.0, device="cuda", dtype=torch.float32)[::2],
+        )
+        torch.testing.assert_close(cancelled, torch.full_like(x, 64.0), rtol=0, atol=0)
 
 
 @unittest.skipIf(is_sail(), "blockwise INT8 has no SAIL-specific path")
