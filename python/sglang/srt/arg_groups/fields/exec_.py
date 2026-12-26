@@ -88,6 +88,13 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Enable users to pass custom logit processors to the server (disabled by default for security)",
     ] = False
+    enable_live_update: A[
+        bool,
+        (
+            "Enable the experimental /live_update endpoint for source updates. "
+            "Requires --admin-api-key, NVIDIA CUDA, and Python 3.12 or newer."
+        ),
+    ] = False
     enable_watermark: A[
         bool,
         "Enable text watermarking with the algorithm --watermark-algorithm selects.",

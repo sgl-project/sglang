@@ -125,6 +125,9 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
+        self._capture(attn_backend, fb_view, st, key)
+
+    def _capture(self, attn_backend, fb_view, st, key=None):
         if self._capture_stream is None:
             self._capture_stream = torch.cuda.Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()

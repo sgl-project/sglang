@@ -447,6 +447,11 @@ class CudaGraphBufferRegistry:
 
     # ---- per-iter ----------------------------------------------------------
 
+    @staticmethod
+    def _skip_redundant_copies() -> bool:
+        """Only a scheduling choice. The loop still checks the actual storage."""
+        return True
+
     def fill_from(
         self,
         forward_batch: ForwardBatch,
@@ -502,6 +507,7 @@ class CudaGraphBufferRegistry:
         gpu_srcs: List[torch.Tensor] = []
         cpu_dsts: List[torch.Tensor] = []
         cpu_srcs: List[torch.Tensor] = []
+        skip_redundant = self._skip_redundant_copies()
         for slot in self._slots.values():
             if (
                 not slot.enabled
@@ -527,7 +533,7 @@ class CudaGraphBufferRegistry:
                     # auto-copied — caller handles via source_fn or post_fill.
                     continue
                 dst = slot.head(slot._raw_n(raw_bs, raw_num_tokens))
-            if same_tensor_view(dst, src):
+            if skip_redundant and same_tensor_view(dst, src):
                 continue
             # foreach_copy_ requires same-device tensors per call — bucket
             # by device.

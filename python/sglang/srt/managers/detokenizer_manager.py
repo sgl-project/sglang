@@ -47,6 +47,7 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     DetokenizeReleaseReq,
     FreezeGCReq,
+    LiveUpdateWorkerReqInput,
     row_output_ids,
     sock_recv,
     sock_send,
@@ -60,6 +61,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_serving,
+    live_update_enabled_of,
     publish,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs
@@ -95,6 +97,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         self.init_running_status(server_args)
 
         # Init dispatcher
+        self._live_update = live_update_enabled_of(server_args)
+        if self._live_update:
+            from sglang.srt.live_update import recorder
+
+            recorder.bind_process(recorder.ProcessRole.DETOKENIZER)
         self.init_request_dispatcher()
 
     def init_ipc_channels(self, port_args: PortArgs, server_args: ServerArgs):
@@ -160,6 +167,13 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 (ConfigureLoggingReq, self.handle_configure_logging_req),
             ]
         )
+
+        if self._live_update:
+            from sglang.srt.live_update.worker import detokenizer_snapshot
+
+            self._request_dispatcher += TypeBasedDispatcher(
+                [(LiveUpdateWorkerReqInput, detokenizer_snapshot)]
+            )
 
     def event_loop(self):
         """The event loop that handles requests"""
