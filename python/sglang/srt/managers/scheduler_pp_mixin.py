@@ -287,10 +287,11 @@ class SchedulerPPMixin:
                     self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = cur_batch
+                self.cur_batch_for_debug = None if self.forward_ct == 0 else cur_batch
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                self.cur_batch_for_debug = cur_batch
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
@@ -672,10 +673,11 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = cur_batch
+                self.cur_batch_for_debug = None if self.forward_ct == 0 else cur_batch
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                self.cur_batch_for_debug = cur_batch
 
                 if get_parallel().pp_async_batch_depth > 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -816,13 +818,14 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = cur_batch
+                self.cur_batch_for_debug = None if self.forward_ct == 0 else cur_batch
                 self._flush_staging_scatters()
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = None
                     if not cur_batch.forward_mode.is_prebuilt():
                         pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                self.cur_batch_for_debug = cur_batch
 
                 # early send output if possible
                 if get_parallel().pp_async_batch_depth > 0:
