@@ -28,6 +28,7 @@ def _batch(**overrides):
         global_num_tokens_padded_cpu=[4, 4],
         global_num_tokens_gpu=torch.tensor([3, 1]),
         dp_padding_mode=DpPaddingMode.MAX_LEN,
+        dp_max_num_tokens_cpu=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
