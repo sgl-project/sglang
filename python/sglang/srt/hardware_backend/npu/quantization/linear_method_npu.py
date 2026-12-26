@@ -1,16 +1,9 @@
 import logging
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
-
-from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
-from sglang.srt.layers.quantization.base_config import LinearMethodBase
-from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
-
-if TYPE_CHECKING:
-    from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
@@ -23,6 +16,16 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     get_linear_bias_fp32,
     prepare_w8a8_int8_linear_weights,
 )
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    npu_format_cast,
+)
+from sglang.srt.layers.quantization.base_config import (
+    LinearMethodBase,
+    QuantizationConfig,
+)
+from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -181,6 +184,142 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
         if x.ndim > 2:
             out = out.reshape(*original_shape[:-1], out.shape[-1])
         return out
+
+
+class NPUW8A8Int8OnlineDynamicLinearMethod(_NPULinearMethodBase):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation linear method for Ascend NPU arch22 (A2/A3)."""
+
+    # FRACTAL_NZ requires n % 32 == 0 for int8 weights (_is_nz_aligned).
+    _NPU_INT8_NZ_N_ALIGN = 32
+    _QUANT_ROW_CHUNK = 1024
+    _SUPPORTED_ACT_DTYPES = (torch.bfloat16, torch.half)
+
+    def __init__(
+        self,
+        quant_config: Optional[QuantizationConfig] = None,
+    ) -> None:
+        super().__init__(quant_config)
+        self._npu_method = NPUW8A8Int8DynamicLinearMethod(quant_config)
+        self._quantized = False
+        self._unpadded_out_dim = 0
+        self._pad = 0
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        if params_dtype not in self._SUPPORTED_ACT_DTYPES:
+            raise ValueError(
+                "Online W8A8 INT8 quantization on Ascend NPU supports only "
+                f"{list(self._SUPPORTED_ACT_DTYPES)}, got {params_dtype}"
+            )
+
+        self._quantized = False
+        self._unpadded_out_dim = sum(output_partition_sizes)
+        self._pad = -self._unpadded_out_dim % self._NPU_INT8_NZ_N_ALIGN
+        create_unquantized_linear_weight(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self._quantized:
+            return
+        w = layer.weight.data
+        orig_dtype = w.dtype
+        out_dim, in_dim = w.shape
+        self._unpadded_out_dim = out_dim
+        self._pad = -out_dim % self._NPU_INT8_NZ_N_ALIGN
+        padded_out_dim = out_dim + self._pad
+        scale_dtype = torch.float32 if orig_dtype == torch.float16 else orig_dtype
+
+        # Quantize in bounded row chunks to avoid materializing full-matrix FP32 temporaries.
+        q_weight = torch.empty(
+            (padded_out_dim, in_dim), dtype=torch.int8, device=w.device
+        )
+        scale = torch.empty((padded_out_dim,), dtype=scale_dtype, device=w.device)
+        for start in range(0, out_dim, self._QUANT_ROW_CHUNK):
+            end = min(start + self._QUANT_ROW_CHUNK, out_dim)
+            chunk_f32 = w[start:end].float()
+            chunk_scale = (
+                chunk_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+            )
+            q_weight[start:end] = torch.clamp(
+                torch.round(chunk_f32 / chunk_scale), -128, 127
+            ).to(torch.int8)
+            scale[start:end] = chunk_scale.squeeze(-1).to(scale_dtype)
+            del chunk_f32, chunk_scale
+        del w
+
+        if self._pad:
+            q_weight[out_dim:].zero_()
+            scale[out_dim:].fill_(1.0)
+
+        layer.weight = Parameter(q_weight, requires_grad=False)
+        layer.weight_scale = Parameter(scale, requires_grad=False)
+        del q_weight, scale
+
+        self._npu_method.process_weights_after_loading(layer)
+        current_platform.empty_cache()
+
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported for projections quantized at load."
+        )
+        layer._weight_export_error = (
+            "Weight export is not supported for projections quantized at load."
+        )
+        self._quantized = True
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        out = self._npu_method.apply(layer, x, bias)
+        if self._unpadded_out_dim < out.shape[-1]:
+            return out[..., : self._unpadded_out_dim]
+        return out
+
+
+class NPUW8A8Int8OnlineDynamicConfig(QuantizationConfig):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation config on Ascend NPU arch22 (A2/A3)."""
+
+    def get_name(self) -> str:
+        return "npu_w8a8_int8_online_dynamic"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16, torch.half]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @staticmethod
+    def get_config_filenames() -> List[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config) -> "NPUW8A8Int8OnlineDynamicConfig":
+        return cls()
+
+    def get_scaled_act_names(self) -> List[str]:
+        return []
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> NPUW8A8Int8OnlineDynamicLinearMethod:
+        return NPUW8A8Int8OnlineDynamicLinearMethod(self)
 
 
 def _npu_w8a8_mxfp8_quant_matmul(
