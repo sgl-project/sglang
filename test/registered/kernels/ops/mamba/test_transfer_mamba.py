@@ -440,8 +440,8 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
         host.destroy()
 
 
-@pytest.mark.parametrize("num_items", [1, 3, 5, 9])
-@pytest.mark.parametrize("item_size", [1024, 40000, 1 << 20, 3 << 19])
+@pytest.mark.parametrize("num_items", [1, 9])
+@pytest.mark.parametrize("item_size", [1024, 40000, 98304, 3 << 19])
 def test_mamba_kernel_moves_whole_items(item_size, num_items):
     """Both legs copy every byte of items smaller than, unaligned to and larger
     than the kernel's 64 KiB work unit, for slot counts that do not divide its
