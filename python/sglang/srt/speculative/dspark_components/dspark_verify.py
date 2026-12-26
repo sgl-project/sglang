@@ -201,7 +201,7 @@ class TargetVerifyExecutor:
             and simulated_num_correct_drafts is not None
             and simulated_num_correct_drafts.data_ptr() == sim_step_raw[:2].data_ptr()
             and verify_epilogue.sim_seed_buf.data_ptr() == sim_step_raw[2:3].data_ptr()
-            and torch.device(sim_step_raw.device).type == "cuda"
+            and torch.device(sim_step_raw.device).type in ("cuda", "xpu")
         ):
             from sglang.srt.utils.device import is_pin_memory_available
 

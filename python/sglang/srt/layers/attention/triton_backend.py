@@ -105,7 +105,7 @@ def _mla_decode_kv_splits_cap(
 
 
 def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
-    if not is_gfx95_supported() or topk != 1:
+    if not (is_gfx95_supported() or _is_xpu) or topk != 1:
         return False
     if use_mla:
         return is_kimi_k3(model_config.hf_config)
@@ -322,11 +322,13 @@ class TritonAttnBackend(AttentionBackend):
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.topk = get_spec().speculative_eagle_topk or 0
         # Split-KV verify is bit-equivalent only for a pure-causal chain (topk==1)
-        # and runs on gfx95 and CUDA (its HIP-only launch kwargs are gated inside
+        # and runs on gfx95, CUDA and XPU (its HIP-only launch kwargs are gated inside
         # verify_splitkv.py); else fall back to extend_attention_fwd. On CUDA that
         # fallback loops the whole prefix serially per (seq, head), so long-context
         # verify degrades linearly with prefix length.
-        self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
+        self.use_verify_splitkv = (
+            _is_cuda or _is_xpu or is_gfx95_supported()
+        ) and self.topk == 1
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
         # GQA with exactly one TP-local KV head.
@@ -1309,13 +1311,20 @@ class TritonAttnBackend(AttentionBackend):
         elif forward_batch.forward_mode.is_target_verify():
             bs = len(forward_batch.req_pool_indices)
             num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
-            qo_indptr = torch.arange(
-                0,
-                (1 + bs) * num_tokens_per_req,
-                step=num_tokens_per_req,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            ragged_layout = forward_batch.ragged_verify_layout
+            if ragged_layout is not None:
+                # DSpark compact verify packs per-request verify lengths.
+                verify_lens = ragged_layout.verify_lens
+                qo_indptr = ragged_layout.qo_indptr_device.to(torch.int32)
+            else:
+                verify_lens = num_tokens_per_req
+                qo_indptr = torch.arange(
+                    0,
+                    (1 + bs) * num_tokens_per_req,
+                    step=num_tokens_per_req,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             # gpu_only: seq_lens_sum may be None; over-allocate is safe (ragged write).
             seq_lens_sum = forward_batch.seq_lens_sum
             if seq_lens_sum is None:
@@ -1343,13 +1352,18 @@ class TritonAttnBackend(AttentionBackend):
             )
 
             custom_mask = spec_info.custom_mask
-            seq_mask_len = num_tokens_per_req * (
-                forward_batch.seq_lens + num_tokens_per_req
-            )
+            seq_mask_len = verify_lens * (forward_batch.seq_lens + verify_lens)
             mask_indptr = self.mask_indptr
             mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
             mask_indptr = mask_indptr[: bs + 1]
-            max_extend_len = num_tokens_per_req
+            # Device-only layouts carry no host lens; the verify window is a
+            # valid upper bound for the extend grid.
+            max_extend_len = (
+                max(ragged_layout.verify_lens_cpu)
+                if ragged_layout is not None
+                and ragged_layout.verify_lens_cpu is not None
+                else num_tokens_per_req
+            )
             num_kv_splits = None
             attn_logits = None
             attn_lse = None

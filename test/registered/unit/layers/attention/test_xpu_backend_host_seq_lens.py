@@ -95,6 +95,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
                 is_draft_extend_v2=lambda: False,
             ),
             spec_info=SimpleNamespace(num_tokens_per_req=2),
+            ragged_verify_layout=None,
             encoder_lens=None,
             out_cache_loc=None,
         )
@@ -158,6 +159,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
                 is_draft_extend_v2=lambda: False,
             ),
             spec_info=SimpleNamespace(num_tokens_per_req=2),
+            ragged_verify_layout=None,
             encoder_lens=None,
             out_cache_loc=None,
         )

@@ -258,9 +258,18 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "--speculative-use-block-verification only supports EAGLE / EAGLE3 / "
                 "NEXTN / DFLASH / DSPARK."
             )
-        if cfg.device != "cuda":
+        # EAGLE verify on XPU commits argmax (_verify_uses_greedy), so only the
+        # DFLASH family's Triton chain sampler can run block verification there.
+        if not (
+            cfg.device == "cuda"
+            or (
+                cfg.device == "xpu"
+                and cfg.speculative_algorithm in ("DFLASH", "DSPARK")
+            )
+        ):
             raise ValueError(
-                "--speculative-use-block-verification only supports CUDA or ROCm."
+                "--speculative-use-block-verification only supports CUDA or ROCm, "
+                "or DFLASH / DSPARK on XPU."
             )
         # Block verification needs sampled proposals and their full distributions.
         # The DFLASH family's sampled drafts always carry them.

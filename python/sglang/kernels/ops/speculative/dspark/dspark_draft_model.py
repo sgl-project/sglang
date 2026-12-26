@@ -13,9 +13,11 @@ from sglang.kernels.ops.gemm import (
     low_latency_mxfp8_supported,
 )
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
-from sglang.srt.utils import is_npu
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
+from sglang.srt.utils import is_npu, is_xpu
 
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 
 
 _IDX_SENTINEL = tl.constexpr(2147483647)
@@ -48,7 +50,7 @@ class MarkovGreedyStep:
         prev_embeds: torch.Tensor,
         w2_weight: torch.Tensor,
     ) -> torch.Tensor:
-        if base_logits.is_cuda:
+        if inputs_on_triton_device(base_logits):
             return cls.triton(
                 base_logits=base_logits, prev_embeds=prev_embeds, w2_weight=w2_weight
             )
@@ -220,7 +222,7 @@ class CommitKvProj:
     ) -> list[torch.Tensor]:
         if (
             isinstance(main_x, Mxfp8SwizzledInput)
-            or main_x.is_cuda
+            or inputs_on_triton_device(main_x)
             and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears)
         ):
             return cls.triton(
@@ -430,9 +432,23 @@ def _fused_commit_kv_proj_supported(*, wkv_linears: list[torch.nn.Module]) -> bo
     quant schemes fall back to the per-linear torch path in execute()."""
     if _is_npu:
         return False
+    if _is_xpu and _stages_run_xpu_w8a16(wkv_linears=wkv_linears):
+        # The stack would swap the stages' weight-only GEMMs for the W8A8 block GEMM.
+        return False
     if _block_quant_stack_applies(wkv_linears=wkv_linears):
         return True
     return all(_dequant_supported(linear) for linear in wkv_linears)
+
+
+def _stages_run_xpu_w8a16(*, wkv_linears: list[torch.nn.Module]) -> bool:
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    quant_method = wkv_linears[0].quant_method
+    return (
+        isinstance(quant_method, Fp8LinearMethod)
+        and quant_method.use_xpu_w8a16
+        and any(linear.xpu_fp8_w8a16 for linear in wkv_linears)
+    )
 
 
 def _build_stacked_wkv_weight(

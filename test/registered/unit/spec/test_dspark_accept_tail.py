@@ -13,16 +13,20 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cuda_ci,
+    register_xpu_ci,
 )
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 BS, STRIDE, VOCAB = 3, 5, 50
+_ACCELERATOR = torch.cuda.is_available() or torch.xpu.is_available()
 
 
 class _RecordingTpSync:
@@ -213,7 +217,7 @@ class TestNativeStaticCommit(CustomTestCase):
                             self.assertTrue(torch.equal(stored["valid"], expected > 0))
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+@unittest.skipUnless(_ACCELERATOR, "needs CUDA or XPU")
 class TestSimBonusSharedLength(CustomTestCase):
     def test_a_stride_0_view_of_the_shared_length_reads_like_a_full_tensor(self):
         """The simulated bonus takes the one shared length as expand(bs) of its [1]
@@ -222,12 +226,13 @@ class TestSimBonusSharedLength(CustomTestCase):
             simulated_bonus_partials_graph,
         )
 
+        dev = get_device()
         bs, rows = 8, 6
-        shared = torch.tensor([2], dtype=torch.int64, device="cuda")
+        shared = torch.tensor([2], dtype=torch.int64, device=dev)
         args = dict(
-            target_logits=torch.randn(bs * rows, 9000, device="cuda"),
-            temperatures=torch.ones(bs, device="cuda"),
-            seed=torch.tensor([77], dtype=torch.int32, device="cuda"),
+            target_logits=torch.randn(bs * rows, 9000, device=dev),
+            temperatures=torch.ones(bs, device=dev),
+            seed=torch.tensor([77], dtype=torch.int32, device=dev),
             bs=bs,
             rows_per_request=rows,
         )
@@ -238,7 +243,7 @@ class TestSimBonusSharedLength(CustomTestCase):
 
     def test_write_simulated_step_packed_h2d_matches_fill(self):
         """Packed pinned-ring H2D writes match the two-fill_ path across >8 steps."""
-        device = torch.device("cuda")
+        device = torch.device(get_device())
         target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
                 model_config=SimpleNamespace(
@@ -301,7 +306,7 @@ class TestSimBonusSharedLength(CustomTestCase):
         for _ in range(20):
             packed_exec.begin_simulated_step()
             ref_exec.begin_simulated_step()
-            torch.cuda.synchronize()
+            torch.get_device_module(device).synchronize()
             self.assertEqual(
                 int(packed_exec._simulated_num_correct_drafts.item()),
                 int(ref_exec._simulated_num_correct_drafts.item()),

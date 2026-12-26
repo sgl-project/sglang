@@ -1,7 +1,12 @@
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 import unittest
 
@@ -11,7 +16,10 @@ from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
 )
+from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
+
+DEVICE = torch.device(get_device())
 
 
 def _make_logits_with_unique_argmax(
@@ -33,12 +41,14 @@ def _make_logits_with_unique_argmax(
     return logits, expected_index[:, None]
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+@unittest.skipUnless(
+    DEVICE.type in ("cuda", "xpu"), "A CUDA or XPU device is required for this test."
+)
 class TestSpecTopk1Triton(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.device = torch.device("cuda")
+        cls.device = DEVICE
 
     def test_draft_topk1_postprocess_matches_argmax_and_position_add(self):
         configs = [

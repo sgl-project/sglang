@@ -256,8 +256,10 @@ class TestXpuCclDefaults(CustomTestCase):
             bootstrap._set_xpu_ccl_defaults()
             return env.get("CCL_SYCL_ALLREDUCE_ARC")
 
-    def test_arc_allreduce_is_default_without_the_monokernels(self):
-        self.assertEqual(self._default(False), "1")
+    def test_arc_allreduce_stays_unset_without_the_monokernels(self):
+        """oneCCL applies a plain sum on the ARC path whatever the requested
+        reduce op, so it is not turned on by default."""
+        self.assertIsNone(self._default(False))
 
     def test_arc_allreduce_is_off_with_the_monokernels(self):
         self.assertEqual(self._default(True), "0")

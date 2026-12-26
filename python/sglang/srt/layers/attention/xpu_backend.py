@@ -18,6 +18,7 @@ from sglang.srt.layers.attention.local_attention import (
     LocalAttentionMetadata,
     make_local_attention_virtual_batches,
 )
+from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.attention.xpu_tree_verify import (
     TREE_EXPAND_MAX_DRAFT_TOKENS,
     TREE_MLA_SCRATCH_PAGE,
@@ -54,6 +55,10 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.speculative.ragged_verify import (
+    build_ragged_target_verify_geometry,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -348,6 +353,18 @@ def _decode_context_tier_limits(
     return (("short", split_threshold),) if has_splittable_layer else ()
 
 
+def _needs_host_seq_lens(*, spec_algorithm, page_size: int) -> bool:
+    # Without host lens the key span is bounded by max_kv_len; page size 1 gathers
+    # keys per layer across that whole width, so DFLASH and EAGLE keep them there.
+    if spec_algorithm.is_dspark():
+        return False
+    device_lens_algorithm = spec_algorithm.is_dflash() or spec_algorithm in (
+        SpeculativeAlgorithm.EAGLE,
+        SpeculativeAlgorithm.EAGLE3,
+    )
+    return not (device_lens_algorithm and page_size > 1)
+
+
 class XPUAttentionBackend(AttentionBackend):
     """XPU FlashAttention backend, currently based on FlashAttentionBackend, will be refactored later.
 
@@ -358,6 +375,7 @@ class XPUAttentionBackend(AttentionBackend):
     """
 
     supports_prefill_cuda_graph_max_context_size: bool = True
+    supports_ragged_verify_graph: bool = True
 
     def __init__(
         self,
@@ -407,6 +425,8 @@ class XPUAttentionBackend(AttentionBackend):
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
         self._decode_layer_shapes = _decode_layer_shapes(model_runner)
         self.skip_prefill = skip_prefill
+        self.is_draft_runner = model_runner.is_draft_worker
+        self._verify_mask: Optional[VerifyMask] = None
         self.is_hybrid_swa = model_runner.is_hybrid_swa
         self._full_cg_prefill_context_len: Optional[int] = None
         self.use_sliding_window_kv_pool = (
@@ -532,6 +552,15 @@ class XPUAttentionBackend(AttentionBackend):
             has_attention_sinks=model_runner.model_config.has_attention_sinks,
             attention_chunk_size=self.attention_chunk_size,
             page_size=self.page_size,
+        )
+        self._bounds_kv_span_without_host_lens = not _needs_host_seq_lens(
+            spec_algorithm=SpeculativeAlgorithm.from_string(
+                get_spec().speculative_algorithm
+            ),
+            page_size=self.page_size,
+        )
+        self.needs_cpu_seq_lens = (
+            self.needs_cpu_seq_lens and not self._bounds_kv_span_without_host_lens
         )
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
@@ -762,6 +791,16 @@ class XPUAttentionBackend(AttentionBackend):
                 size, device=self.device, dtype=torch.uint8
             )
 
+    def _host_max_seq_len(self, forward_batch: ForwardBatch) -> int:
+        # Without a host mirror the algorithm dropped, bound by the KV table width:
+        # an over-wide page table, but no D2H sync (as FA3 does).
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        if seq_lens_cpu is None and not self._bounds_kv_span_without_host_lens:
+            return self._max_seq_len(forward_batch)
+        if seq_lens_cpu is None or seq_lens_cpu.numel() == 0:
+            return self.max_kv_len
+        return seq_lens_cpu.max().item()
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         self._tree_expand_forward_scratch = {}
@@ -784,7 +823,7 @@ class XPUAttentionBackend(AttentionBackend):
                     metadata.cache_seqlens_int32 = (
                         seqlens_in_batch + (self.speculative_step_id + 1)
                     ).to(torch.int32)
-                    metadata.max_seq_len_k = self._max_seq_len(forward_batch) + (
+                    metadata.max_seq_len_k = self._host_max_seq_len(forward_batch) + (
                         self.speculative_step_id + 1
                     )
                     metadata.cu_seqlens_q = torch.arange(
@@ -802,7 +841,7 @@ class XPUAttentionBackend(AttentionBackend):
                 else:
                     metadata.cache_seqlens_int32 = (seqlens_in_batch).to(torch.int32)
                     metadata.max_seq_len_q = self.topk
-                    metadata.max_seq_len_k = self._max_seq_len(forward_batch)
+                    metadata.max_seq_len_k = self._host_max_seq_len(forward_batch)
                     metadata.cu_seqlens_q = torch.arange(
                         0,
                         batch_size * self.topk + 1,
@@ -853,7 +892,7 @@ class XPUAttentionBackend(AttentionBackend):
             else:
                 # Normal Decode
                 metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
-                metadata.max_seq_len_k = self._max_seq_len(forward_batch)
+                metadata.max_seq_len_k = self._host_max_seq_len(forward_batch)
                 metadata.cu_seqlens_q = torch.arange(
                     0, batch_size + 1, dtype=torch.int32, device=device
                 )
@@ -874,25 +913,44 @@ class XPUAttentionBackend(AttentionBackend):
                 # verify. Segment queries/keys by the per-request width the
                 # spec_info carries, not the global (mirrors the triton backend).
                 num_tokens_per_req = forward_batch.spec_info.num_tokens_per_req
-                metadata.cache_seqlens_int32 = (
-                    forward_batch.seq_lens + num_tokens_per_req
-                ).to(torch.int32)
-                metadata.max_seq_len_q = num_tokens_per_req
+                ragged_layout = forward_batch.ragged_verify_layout
+                if ragged_layout is not None:
+                    # DSpark compact verify packs per-request verify lengths.
+                    geometry = build_ragged_target_verify_geometry(
+                        seq_lens=forward_batch.seq_lens, layout=ragged_layout
+                    )
+                    metadata.cache_seqlens_int32 = geometry.cache_seqlens_int32
+                    # Device-only layouts carry no host lens; the verify
+                    # window is a valid varlen upper bound.
+                    metadata.max_seq_len_q = (
+                        geometry.max_seq_len_q
+                        if geometry.max_seq_len_q is not None
+                        else num_tokens_per_req
+                    )
+                    metadata.cu_seqlens_q = geometry.cu_seqlens_q
+                    metadata.cu_seqlens_k = geometry.cu_seqlens_k
+                else:
+                    metadata.cache_seqlens_int32 = (
+                        forward_batch.seq_lens + num_tokens_per_req
+                    ).to(torch.int32)
+                    metadata.max_seq_len_q = num_tokens_per_req
+                    metadata.cu_seqlens_q = torch.arange(
+                        0,
+                        batch_size * num_tokens_per_req + 1,
+                        num_tokens_per_req,
+                        dtype=torch.int32,
+                        device=device,
+                    )
+                    metadata.cu_seqlens_k = torch.nn.functional.pad(
+                        torch.cumsum(
+                            metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
+                        ),
+                        (1, 0),
+                    )
+                # Upper bound on the key span; the page table only needs to be
+                # wide enough.
                 metadata.max_seq_len_k = (
-                    self._max_seq_len(forward_batch) + num_tokens_per_req
-                )
-                metadata.cu_seqlens_q = torch.arange(
-                    0,
-                    batch_size * num_tokens_per_req + 1,
-                    num_tokens_per_req,
-                    dtype=torch.int32,
-                    device=device,
-                )
-                metadata.cu_seqlens_k = torch.nn.functional.pad(
-                    torch.cumsum(
-                        metadata.cache_seqlens_int32, dim=0, dtype=torch.int32
-                    ),
-                    (1, 0),
+                    self._host_max_seq_len(forward_batch) + num_tokens_per_req
                 )
                 metadata.page_table = self.req_to_token_pool.req_to_token[
                     forward_batch.req_pool_indices, : metadata.max_seq_len_k
@@ -902,7 +960,7 @@ class XPUAttentionBackend(AttentionBackend):
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
-                metadata.max_seq_len_k = self._max_seq_len(forward_batch)
+                metadata.max_seq_len_k = self._host_max_seq_len(forward_batch)
                 metadata.cu_seqlens_q = torch.arange(
                     0,
                     batch_size * self.speculative_num_draft_tokens + 1,
@@ -956,7 +1014,7 @@ class XPUAttentionBackend(AttentionBackend):
             or forward_batch.forward_mode.is_dllm_extend()
         ):
             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
-            metadata.max_seq_len_k = self._max_seq_len(forward_batch)
+            metadata.max_seq_len_k = self._host_max_seq_len(forward_batch)
             metadata.cu_seqlens_k = torch.nn.functional.pad(
                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
             )
@@ -980,8 +1038,17 @@ class XPUAttentionBackend(AttentionBackend):
                 )
             ):
                 extend_seq_lens = forward_batch.extend_seq_lens
-                metadata.max_seq_len_q = max(
-                    self._host_lens(forward_batch.extend_seq_lens_cpu, extend_seq_lens)
+                # Without the host mirror the algorithm dropped, the draft window is
+                # the config constant.
+                metadata.max_seq_len_q = (
+                    self.speculative_num_draft_tokens
+                    if forward_batch.extend_seq_lens_cpu is None
+                    and self._bounds_kv_span_without_host_lens
+                    else max(
+                        self._host_lens(
+                            forward_batch.extend_seq_lens_cpu, extend_seq_lens
+                        )
+                    )
                 )
                 metadata.cu_seqlens_q = torch.nn.functional.pad(
                     torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32), (1, 0)
@@ -2325,6 +2392,23 @@ class XPUAttentionBackend(AttentionBackend):
         # TARGET_VERIFY / DRAFT_EXTEND_V2 graphs run flash_mla_prefill but call only this hook.
         self._ensure_mla_prefill_workspace(max(max_bs, self.req_to_token.shape[0]))
 
+        # topk<=1 verify is causal and never extracts the mask; topk > 1 keeps the
+        # FULL_MASK layout the cascade metadata reads.
+        if self.topk <= 1:
+            self._verify_mask = maybe_create_verify_mask(
+                is_draft_runner=self.is_draft_runner,
+                skip_prefill=self.skip_prefill,
+                max_bs=max_bs,
+                max_kv_len=self.max_kv_len,
+                num_draft_tokens=self.speculative_num_draft_tokens,
+                device=self.device,
+                is_read=False,
+            )
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        return self._verify_mask
+
     def _init_full_cg_tree_verify_expand_metadata(
         self,
         *,
@@ -2522,12 +2606,13 @@ class XPUAttentionBackend(AttentionBackend):
         req_pool_indices = req_pool_indices[:bs]
 
         metadata = self.decode_cuda_graph_metadata[bs]
+        has_encoder = self.is_encoder_decoder and forward_batch.encoder_lens is not None
         if seq_lens_cpu is not None:
             metadata.max_seq_len_k = seq_lens_cpu.max().item() + kv_len_offset
-        elif self.needs_cpu_seq_lens:
+        elif self.needs_cpu_seq_lens or in_capture or has_encoder:
             metadata.max_seq_len_k = seq_lens.max().item() + kv_len_offset
         else:
-            # Only with the XPU monokernel (needs_cpu_seq_lens is False): replays run the
+            # No host lens at replay (needs_cpu_seq_lens is False): replays run the
             # captured kernels, which fixed their bounds at capture; the page-table
             # refresh below needs only a bound on the pages to rewrite. The table's
             # width (in pages) bounds the length without a device read.
@@ -2538,8 +2623,10 @@ class XPUAttentionBackend(AttentionBackend):
         # target-verify and draft-extend pack multiple query rows per request;
         # draft-extend may carry variable per-request accepted lengths via
         # spec_info.extend_seq_lens_tensor, whereas target-verify uses a uniform
-        # strided ramp (0, q, 2q, ...). Plain/draft decode restore the identity
-        # ramp so switching modes on the same backend never leaves stale offsets.
+        # strided ramp (0, q, 2q, ...) or the ragged layout's per-request widths.
+        # Plain/draft decode restore the identity ramp so switching modes on the
+        # same backend never leaves stale offsets.
+        kv_seq_lens, kv_seq_len_delta = seq_lens, kv_len_offset
         if is_draft_extend:
             extend_seq_lens_tensor = getattr(spec_info, "extend_seq_lens_tensor", None)
             extend_seq_lens_cpu = getattr(spec_info, "extend_seq_lens_cpu", None)
@@ -2583,14 +2670,22 @@ class XPUAttentionBackend(AttentionBackend):
             self._cu_seqlens_q_dirty = True
         elif q_len_per_req > 1:
             metadata.max_seq_len_q = q_len_per_req
-            torch.arange(
-                0,
-                (bs + 1) * q_len_per_req,
-                q_len_per_req,
-                dtype=torch.int32,
-                device=metadata.cu_seqlens_q.device,
-                out=metadata.cu_seqlens_q[: bs + 1],
-            )
+            ragged_layout = forward_batch.ragged_verify_layout if is_verify else None
+            if ragged_layout is not None:
+                # Capped at the verify window, as the runner stages the layout, so
+                # max_seq_len_q stays a valid bound for every row.
+                padded = ragged_layout.padded_to_bucket(padded_bs=bs, cap=q_len_per_req)
+                metadata.cu_seqlens_q[: bs + 1].copy_(padded.qo_indptr_device)
+                kv_seq_lens, kv_seq_len_delta = seq_lens + padded.verify_lens, 0
+            else:
+                torch.arange(
+                    0,
+                    (bs + 1) * q_len_per_req,
+                    q_len_per_req,
+                    dtype=torch.int32,
+                    device=metadata.cu_seqlens_q.device,
+                    out=metadata.cu_seqlens_q[: bs + 1],
+                )
             self._cu_seqlens_q_dirty = True
         else:
             metadata.max_seq_len_q = 1
@@ -2619,7 +2714,7 @@ class XPUAttentionBackend(AttentionBackend):
                     )
                 self._cu_seqlens_q_dirty = False
 
-        if self.is_encoder_decoder and forward_batch.encoder_lens is not None:
+        if has_encoder:
             kv_seqlens = (seq_lens + kv_len_offset).to(torch.int32)
             metadata.cache_seqlens_int32.copy_(kv_seqlens)
             metadata.cu_seqlens_k[0] = 0
@@ -2652,8 +2747,8 @@ class XPUAttentionBackend(AttentionBackend):
             self._set_decode_page_metadata(
                 metadata=metadata,
                 req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens,
-                seq_len_delta=kv_len_offset,
+                seq_lens=kv_seq_lens,
+                seq_len_delta=kv_seq_len_delta,
             )
 
         if self.use_sliding_window_kv_pool:

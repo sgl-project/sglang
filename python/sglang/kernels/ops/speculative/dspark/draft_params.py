@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
+
 
 @triton.jit
 def _resolve_draft_params_by_slot_kernel(
@@ -63,7 +65,7 @@ def resolve_draft_params_by_slot_triton(
     """Resolve clamped temperatures, greedy mask, and optional step temperatures by slot."""
     dev = table_values.device
     shape = slots.shape
-    assert table_values.is_cuda and table_values.ndim == 2
+    assert inputs_on_triton_device(table_values) and table_values.ndim == 2
     assert table_values.dtype == torch.int32 and table_values.stride(1) == 1
     assert 0 <= temp_row < table_values.shape[0]
     assert 0 <= topk_row < table_values.shape[0]

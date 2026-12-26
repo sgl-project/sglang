@@ -36,14 +36,15 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_xpu
 
 _MIN_BLOCK_KV = 32
 
 # AMD/CDNA-only Triton launch hints (waves_per_eu, matrix_instr_nonkdim); NVIDIA's
 # Triton rejects these kwargs, so only pass them on ROCm. The kernel itself is
-# dispatched on CUDA and on gfx950 (see TritonAttnBackend).
+# dispatched on CUDA, XPU and gfx950 (see TritonAttnBackend).
 _IS_HIP = is_hip()
+_IS_XPU = is_xpu()
 _AMD_LAUNCH_KWARGS = {"waves_per_eu": 4, "matrix_instr_nonkdim": 16} if _IS_HIP else {}
 
 # Block-size config keyed on head_dim. The (BLOCK_N, num_warps) tile that best
@@ -142,6 +143,7 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    SKIP_EMPTY_SPLITS: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -172,7 +174,10 @@ def _verify_prefix_stage1(
     e_sum = tl.zeros([L_EXT], dtype=tl.float32)
     acc = tl.zeros([L_EXT, BLOCK_DV], dtype=tl.float32)
 
-    if split_kv_end > split_kv_start:
+    # An empty split's loop runs zero times, so its lse evaluates to the -inf
+    # sentinel stage 2 masks on; skipping it is an optimisation, not a requirement.
+    run_split = (split_kv_end > split_kv_start) if SKIP_EMPTY_SPLITS else True
+    if run_split:
         # q tile: [L_EXT, D]
         offs_q = (
             (cur_q_start + offs_l)[:, None] * stride_qbs
@@ -522,6 +527,7 @@ class VerifySplitKV:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            SKIP_EMPTY_SPLITS=not _IS_XPU,
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,

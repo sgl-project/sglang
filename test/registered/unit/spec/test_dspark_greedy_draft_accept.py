@@ -210,7 +210,9 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
     def test_softmax_temp_execute_routes_fp32_to_flashinfer_and_bf16_to_triton(self):
         temps = torch.ones(2)
         with (
-            mock.patch.object(dspark_accept, "inputs_on_cuda", return_value=True),
+            mock.patch.object(
+                dspark_accept, "inputs_on_triton_device", return_value=True
+            ),
             mock.patch.object(dspark_accept, "_flashinfer_softmax", object()),
             mock.patch.object(
                 dspark_accept.SoftmaxTemp, "flashinfer", return_value="fi"
