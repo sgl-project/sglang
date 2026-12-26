@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.layers.attention.dsa import h67_smla as _h67_smla
 from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
@@ -1097,21 +1098,33 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
             else:
-                attn_output = self.attn_mqa(
-                    q_nope_out,
-                    k_nope,
-                    k_nope,
-                    forward_batch,
-                    save_kv_cache=save_kv_cache,
-                    q_rope=q_pe,
-                    k_rope=k_pe,
-                    **extra_args,
-                    **(
-                        dict(topk_indices=topk_indices)
-                        if topk_indices is not None
-                        else {}
-                    ),
-                )
+                # SGLANG_OPT_H67_MVC: the DSA backend may leave its split merge to the W_UV projection below
+                # (dsa/h67_smla.py), only when that projection is the plain BF16 bmm.
+                _h67_smla.DEFER[0] = _h67_smla.MVC and self._h67_mvc_ok()
+                if _h67_smla.PREFETCH:
+                    _h67_smla.PF_WEIGHTS[0] = (
+                        getattr(self.o_proj, "weight", None),
+                        self.w_vc,
+                    )
+                try:
+                    attn_output = self.attn_mqa(
+                        q_nope_out,
+                        k_nope,
+                        k_nope,
+                        forward_batch,
+                        save_kv_cache=save_kv_cache,
+                        q_rope=q_pe,
+                        k_rope=k_pe,
+                        **extra_args,
+                        **(
+                            dict(topk_indices=topk_indices)
+                            if topk_indices is not None
+                            else {}
+                        ),
+                    )
+                finally:
+                    _h67_smla.DEFER[0] = False
+                    _h67_smla.PF_WEIGHTS[0] = None
         else:
             q = torch.cat([q_nope_out, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe], dim=-1)
@@ -1259,6 +1272,20 @@ class DeepseekMLAForwardMixin:
             self, attn_bmm_output, attention_output_gate, topk_indices
         )
 
+    def _h67_mvc_ok(self: DeepseekV2AttentionMLA) -> bool:
+        """The W_UV projection after attn_mqa is project_mla_values' plain BF16 torch.bmm with no LoRA correction."""
+        return (
+            not getattr(self, "_kimi_split_gguf_kv_b", False)
+            and not self.use_deep_gemm_bmm
+            and not _is_musa
+            and not _is_cpu
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and kv_b_lora_correction(self) is None
+            and _h67_smla.mvc_eligible(
+                self.w_vc, self.num_local_heads, self.v_head_dim, self.kv_lora_rank
+            )
+        )
+
     def project_mla_values(
         self: DeepseekV2AttentionMLA,
         attn_output: torch.Tensor,
@@ -1341,6 +1368,10 @@ class DeepseekMLAForwardMixin:
                 dtype=attn_output.dtype,
                 device=attn_output.device,
             )
+            if _h67_smla.MVC and _h67_smla.consume(
+                attn_output, self.w_vc, attn_bmm_output
+            ):
+                return attn_bmm_output
             torch.bmm(
                 attn_output.transpose(0, 1),
                 self.w_vc,

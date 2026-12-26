@@ -90,6 +90,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     init_dcp_topk_merge,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.attention.dsa import h67_smla as _h67_smla
 from sglang.srt.layers.attention.dsa.dsa_metadata_manager import (
     DSAMetadataManagementMixin,
 )
@@ -5311,6 +5312,21 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
+        if _h67_smla.ENABLED and not row_plan.meta_pad_rows and _h67_smla.eligible(
+            q_all,
+            kv,
+            page_table_1,
+            sparse_mla_top_k_lens,
+            self.kv_cache_dim,
+            num_heads,
+            kernel_heads,
+            self.qk_rope_head_dim,
+        ):
+            # SGLANG_OPT_H67_SMLA: H67 sparse MLA core (trtllm-gen's FP8 P reproduced; dsa/h67_smla.py).
+            out = _h67_smla.forward(
+                q_all, kv, page_table_1, sparse_mla_top_k_lens, bmm1_scale
+            )
+            return _restore_live_rows(out, row_plan)
         if _H26_FMHA_ONE_ROW_SMS > 0 and batch_size == 1:
             # SGLANG_OPT_H26_FMHA_ONE_ROW_SMS: a one-row sparse decode (the draft's decode steps at B=1) is
             # launched as if the GPU had this many SMs; at 16 heads 120 runs 1.4 us faster than 152 with a

@@ -1,0 +1,160 @@
+"""H67: GLM-5.3-Flash sparse MLA decode core (TP4: 16 heads, nope-only 512, FP8 Q/KV) in place of trtllm-gen's
+sparse MLA decode on the DSA trtllm route (SGLANG_OPT_H67_SMLA=1), with trtllm-gen's FP8 P: per 128-token tile,
+P = e4m3(ex2(s * scale_log2 - running max) * 448), FP32 accumulation (h67_smla.cuh). The split merge either runs as
+its own kernel (BF16 [rows, 16, 512] like trtllm-gen's output) or, with SGLANG_OPT_H67_MVC=1, inside the W_UV
+projection (h67_mvc: merge + w_vc in one clustered kernel writing the o_proj input; the merged latent is rounded to
+BF16 first, as the stock bmm reads it).
+
+Rows per call: 1..32 (decode, draft decode, draft extend, target verify); other calls stay on trtllm-gen."""
+
+import logging
+import math
+import os
+from functools import cache
+from pathlib import Path
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+ENABLED = os.environ.get("SGLANG_OPT_H67_SMLA", "0").strip() not in ("", "0")
+MVC = ENABLED and os.environ.get("SGLANG_OPT_H67_MVC", "0").strip() not in ("", "0")
+# flags: 1 fma-form exponent, 2 l from quantized P, 4 running max per 128-token tile, 8 BF16 normalized partials
+FLAGS = int(os.environ.get("SGLANG_OPT_H67_FLAGS", "7"))
+P_SCALE = float(os.environ.get("SGLANG_OPT_H67_P_SCALE", "448"))
+TOKENS = int(os.environ.get("SGLANG_OPT_H67_TOKENS", "256"))
+# SGLANG_OPT_H67_PREFETCH=1: the core prefetches the layer's o_proj and W_UV weights into L2 before its PDL wait.
+PREFETCH = ENABLED and os.environ.get("SGLANG_OPT_H67_PREFETCH", "0").strip() not in ("", "0")
+WARPS = int(os.environ.get("SGLANG_OPT_H67_WARPS", "8"))
+MAX_ROWS = 32
+HEADS, DIM, VDIM = 16, 512, 256
+LOG2E = 1.0 / math.log(2.0)
+
+# The deferred merge: set by forward_absorb_core around attn_mqa when the W_UV bmm that follows is the plain BF16
+# torch.bmm; the backend then leaves the merge to project_mla_values (consume()).
+DEFER = [False]
+# (o_proj weight, w_vc) of the layer whose attn_mqa runs now; set by forward_absorb_core.
+PF_WEIGHTS = [None]
+_PENDING = [None]
+_LOGGED = [False, False]
+
+
+@cache
+def _module():
+    import sglang
+    from sglang.kernels.jit.utils import load_jit
+
+    return load_jit(
+        "h67_smla",
+        cuda_files=[str(Path(__file__).with_suffix(".cuh"))],
+        cuda_wrappers=[
+            ("run", "h67_smla::Binding::run"),
+            ("merge", "h67_smla::Binding::merge"),
+            ("mvc", "h67_smla::Binding::mvc"),
+        ],
+        extra_include_paths=[str(Path(sglang.__file__).parent / "kernels/jit/csrc")],
+    )
+
+
+_BUFS = {}
+
+
+def _buffers(device, cols):
+    key = (device, cols)
+    b = _BUFS.get(key)
+    if b is None:
+        splits = -(-cols // TOKENS)
+        b = (
+            torch.empty(MAX_ROWS * splits * HEADS * DIM, dtype=torch.float32, device=device),
+            torch.empty(MAX_ROWS * splits * HEADS * 2, dtype=torch.float32, device=device),
+            splits,
+        )
+        _BUFS[key] = b
+    return b
+
+
+def eligible(q, kv_cache, page_table, lens, kv_cache_dim, num_heads, kernel_heads, qk_rope_head_dim):
+    return (
+        ENABLED
+        and num_heads == HEADS
+        and kernel_heads == HEADS
+        and qk_rope_head_dim == 0
+        and kv_cache_dim == DIM
+        and lens is not None
+        and q.dtype == torch.float8_e4m3fn
+        and kv_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
+        and q.shape[-1] == DIM
+        and 1 <= q.shape[0] <= MAX_ROWS
+        and page_table.dtype == torch.int32
+        and page_table.dim() == 2
+        and page_table.stride(-1) == 1
+        and page_table.shape[0] == q.shape[0]
+        and lens.shape[0] >= q.shape[0]
+    )
+
+
+def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
+    """q [rows, 1, 16, 512] (or [rows, 16, 512]) FP8; kv_cache: the layer pool (512 B per slot); page_table [rows,
+    cols] int32 slots; lens [rows] int32 -> out [rows, 1, 16, 512] BF16 (or the deferred-merge placeholder)."""
+    if _PENDING[0] is not None:
+        raise RuntimeError("H67: a deferred sparse MLA merge was not consumed by the W_UV projection")
+    rows, cols = q.shape[0], page_table.shape[1]
+    partial, stats, splits = _buffers(q.device, cols)
+    mod = _module()
+    sl = float(bmm1_scale) * LOG2E
+    pf = [0, 0, 0, 0]
+    if PREFETCH and PF_WEIGHTS[0] is not None:
+        for i, t in enumerate(PF_WEIGHTS[0][:2]):
+            if t is not None and t.is_cuda and t.is_contiguous():
+                pf[2 * i], pf[2 * i + 1] = t.data_ptr(), t.numel() * t.element_size()
+    mod.run(
+        q.reshape(rows, HEADS * DIM).view(torch.uint8),
+        kv_cache.view(torch.uint8).reshape(-1),
+        page_table,
+        lens[:rows],
+        partial,
+        stats,
+        sl,
+        P_SCALE,
+        TOKENS,
+        WARPS,
+        FLAGS,
+        0,
+        *pf,
+    )
+    out = torch.empty((rows, 1, HEADS, DIM), dtype=torch.bfloat16, device=q.device)
+    if MVC and DEFER[0]:
+        _PENDING[0] = (out.data_ptr(), rows, splits, float(bmm2_scale), sl, partial, stats)
+        if not _LOGGED[1]:
+            _LOGGED[1] = True
+            logger.info("H67 sparse MLA: merge deferred to W_UV (h67_mvc) in use")
+        return out
+    mod.merge(partial, stats, out.view(rows, HEADS * DIM), rows, splits, float(bmm2_scale), sl, FLAGS)
+    if not _LOGGED[0]:
+        _LOGGED[0] = True
+        logger.info(f"H67 sparse MLA core in use (tokens {TOKENS}, warps {WARPS}, flags {FLAGS}, p_scale {P_SCALE})")
+    return out
+
+
+def consume(attn_output, w_vc, out):
+    """In project_mla_values: if the backend deferred the merge of ``attn_output``, run merge + W_UV into ``out``
+    [rows, 16*256] BF16 and return True."""
+    pend = _PENDING[0]
+    if pend is None:
+        return False
+    ptr, rows, splits, bmm2, sl, partial, stats = pend
+    if ptr != attn_output.data_ptr() or attn_output.shape[0] != rows:
+        raise RuntimeError("H67: deferred merge does not match the W_UV input")
+    _PENDING[0] = None
+    _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS)
+    return True
+
+
+def mvc_eligible(w_vc, num_local_heads, v_head_dim, kv_lora_rank):
+    if not MVC or w_vc is None or w_vc.dtype != torch.bfloat16:
+        return False
+    if num_local_heads != HEADS or v_head_dim != VDIM or kv_lora_rank != DIM or w_vc.dim() != 3:
+        return False
+    if tuple(w_vc.shape) != (HEADS, DIM, VDIM) or w_vc.stride(0) != DIM * VDIM:
+        return False
+    return (w_vc.stride(2) == 1 and w_vc.stride(1) == VDIM) or (w_vc.stride(1) == 1 and w_vc.stride(2) == DIM)
