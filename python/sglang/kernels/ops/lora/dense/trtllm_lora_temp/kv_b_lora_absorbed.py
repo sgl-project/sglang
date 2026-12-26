@@ -77,6 +77,16 @@ from sglang.srt.lora.utils import LoRABatchInfo
 _BLOCK_S = 16
 
 
+def _empty_on_alloc_stream(shape, *, device, dtype, out_alloc_stream):
+    # Allocate on the consumer (main) stream when requested, so the caching
+    # allocator frees/reuses the intermediate on the consumer's schedule, not
+    # the side stream's (cuda-graph WAR; see lora_overlap_alloc_stream).
+    if out_alloc_stream is not None:
+        with torch.cuda.stream(out_alloc_stream):
+            return torch.empty(shape, device=device, dtype=dtype)
+    return torch.empty(shape, device=device, dtype=dtype)
+
+
 def _num_segments(batch_info: LoRABatchInfo) -> int:
     return batch_info.num_segments or batch_info.bs
 
@@ -241,6 +251,7 @@ def step_a_q_fwd(
     B_buf: torch.Tensor,
     batch_info: LoRABatchInfo,
     full_K_per_head: int,
+    out_alloc_stream=None,
 ) -> torch.Tensor:
     """Step A of the q-side correction.
 
@@ -249,6 +260,9 @@ def step_a_q_fwd(
         B_buf: ``(num_lora, H*full_K_per_head, rank)`` from the LoRA pool.
         batch_info: standard ``LoRABatchInfo``.
         full_K_per_head: ``qk_nope + v_head_dim``, the row stride per head in B.
+        out_alloc_stream: stream to allocate the output on (the main/consumer
+            stream under ``SGLANG_OPT_LORA_OVERLAP_MAIN_ALLOC``); computation
+            still runs on the current stream. None allocates on the current stream.
 
     Returns:
         ``(S, H, rank)`` -- per-token, per-head low-rank intermediate, ready for step B_q.
@@ -265,10 +279,21 @@ def step_a_q_fwd(
         # (S,H,r) view of a (H,S,r)-contiguous bmm result; step_b_q's dense
         # path flattens in (h,s) order, so the chain needs no copies.
         w_kc = B_buf[0].view(H, full_K_per_head, -1)[:, :qk_nope_dim, :]
-        return torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
+        out = _empty_on_alloc_stream(
+            (H, S, rank),
+            device=q_nope.device,
+            dtype=q_nope.dtype,
+            out_alloc_stream=out_alloc_stream,
+        )
+        return torch.bmm(q_nope.transpose(0, 1), w_kc, out=out).transpose(0, 1)
 
     block_n = triton.next_power_of_2(rank)  # output N == rank -> one tile
-    out = torch.empty((S, H, rank), device=q_nope.device, dtype=q_nope.dtype)
+    out = _empty_on_alloc_stream(
+        (S, H, rank),
+        device=q_nope.device,
+        dtype=q_nope.dtype,
+        out_alloc_stream=out_alloc_stream,
+    )
     num_segments = _num_segments(batch_info)
     max_segment_len = _max_segment_len(batch_info)
     segment_grid = _segment_grid_size(batch_info, num_segments)
@@ -677,6 +702,7 @@ def step_a_v_fwd(
     attn_output: torch.Tensor,
     A_buf: torch.Tensor,
     batch_info: LoRABatchInfo,
+    out_alloc_stream=None,
 ) -> torch.Tensor:
     """Step A of the v-side correction.
 
@@ -684,6 +710,9 @@ def step_a_v_fwd(
         attn_output: ``(S, H, kv_lora_rank)``, the post-attention intermediate.
         A_buf: ``(num_lora, rank, kv_lora_rank)``.
         batch_info: standard ``LoRABatchInfo``.
+        out_alloc_stream: stream to allocate the output on (the main/consumer
+            stream under ``SGLANG_OPT_LORA_OVERLAP_MAIN_ALLOC``); computation
+            still runs on the current stream. None allocates on the current stream.
 
     Returns:
         ``(S, H, rank)`` -- per-token, per-head low-rank intermediate for step B_v.
@@ -699,12 +728,23 @@ def step_a_v_fwd(
         and attn_output.is_contiguous()
         and A_buf.shape[0] == 1
     ):  # single-adapter fast path: only valid with one resident slot
+        out = _empty_on_alloc_stream(
+            (S * H, rank),
+            device=attn_output.device,
+            dtype=attn_output.dtype,
+            out_alloc_stream=out_alloc_stream,
+        )
         return torch.mm(
-            attn_output.view(-1, kv_lora_rank), A_buf[0, :rank, :].t()
+            attn_output.view(-1, kv_lora_rank), A_buf[0, :rank, :].t(), out=out
         ).view(S, H, rank)
 
     block_n = triton.next_power_of_2(rank)
-    out = torch.empty((S, H, rank), device=attn_output.device, dtype=attn_output.dtype)
+    out = _empty_on_alloc_stream(
+        (S, H, rank),
+        device=attn_output.device,
+        dtype=attn_output.dtype,
+        out_alloc_stream=out_alloc_stream,
+    )
     num_segments = _num_segments(batch_info)
     max_segment_len = _max_segment_len(batch_info)
     segment_grid = _segment_grid_size(batch_info, num_segments)
