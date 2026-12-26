@@ -35,6 +35,64 @@ class TestK2V3ReasoningParser(CustomTestCase):
         self.assertEqual(reasoning, "work")
         self.assertEqual(normal, "\nanswer")
 
+    def test_cross_effort_end_tags_non_streaming_and_streaming(self):
+        efforts = ("low", "medium", "high")
+        end_tags = ("</ifm|think>", "</ifm|think_fast>", "</ifm|think_faster>")
+        for effort in efforts:
+            for end_tag in end_tags:
+                wire = f"Simple.{end_tag}The capital of France is **Paris**."
+                with self.subTest(effort=effort, end_tag=end_tag, mode="non_stream"):
+                    res = K2V3Detector(reasoning_effort=effort).detect_and_parse(wire)
+                    self.assertEqual(res.reasoning_text, "Simple.")
+                    self.assertEqual(
+                        res.normal_text, "The capital of France is **Paris**."
+                    )
+
+                for stream_reasoning in (True, False):
+                    for chunk_size in (1, 4, 11):
+                        with self.subTest(
+                            effort=effort,
+                            end_tag=end_tag,
+                            stream_reasoning=stream_reasoning,
+                            chunk_size=chunk_size,
+                        ):
+                            detector = K2V3Detector(
+                                stream_reasoning=stream_reasoning,
+                                reasoning_effort=effort,
+                            )
+                            reasoning = ""
+                            normal = ""
+                            for idx in range(0, len(wire), chunk_size):
+                                part = detector.parse_streaming_increment(
+                                    wire[idx : idx + chunk_size]
+                                )
+                                reasoning += part.reasoning_text
+                                normal += part.normal_text
+                            tail = detector.finish()
+                            reasoning += tail.reasoning_text
+                            normal += tail.normal_text
+                            if stream_reasoning:
+                                self.assertEqual(reasoning, "Simple.")
+                            self.assertEqual(
+                                normal, "The capital of France is **Paris**."
+                            )
+
+                # Empty reasoning block starting directly with any of the three end tags.
+                empty_wire = f"{end_tag}Hello"
+                with self.subTest(effort=effort, end_tag=end_tag, mode="empty_stream"):
+                    detector = K2V3Detector(reasoning_effort=effort)
+                    normal = ""
+                    reasoning = ""
+                    for ch in (empty_wire[:8], empty_wire[8:]):
+                        part = detector.parse_streaming_increment(ch)
+                        reasoning += part.reasoning_text
+                        normal += part.normal_text
+                    tail = detector.finish()
+                    reasoning += tail.reasoning_text
+                    normal += tail.normal_text
+                    self.assertEqual(reasoning, "")
+                    self.assertEqual(normal, "Hello")
+
 
 if __name__ == "__main__":
     unittest.main()
