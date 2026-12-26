@@ -82,7 +82,7 @@ from sglang.srt.configs.model_config import (
     load_pointer_head,
 )
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicMessagesRequest,
@@ -103,6 +103,7 @@ from sglang.srt.entrypoints.engine import (
     init_tokenizer_manager,
     node_hosts_rust_server,
 )
+from sglang.srt.entrypoints.health_probe import run_generation_probe
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
     OllamaGenerateRequest,
@@ -161,6 +162,7 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+from sglang.srt.managers.frontend_stall_watchdog import FrontendStallWatchdog
 from sglang.srt.managers.io_struct import (
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
@@ -337,9 +339,34 @@ async def init_multi_tokenizer() -> ServerArgs:
     return server_args
 
 
+def _maybe_start_frontend_stall_watchdog(
+    fast_api_app: FastAPI,
+) -> Optional[FrontendStallWatchdog]:
+    timeout = envs.SGLANG_STALL_WATCHDOG_TIMEOUT.get()
+    if timeout <= 0:
+        return None
+    if not getattr(fast_api_app, "is_single_tokenizer_mode", False):
+        logger.warning(
+            "The frontend stall watchdog supports one tokenizer worker only; "
+            "SGLANG_STALL_WATCHDOG_TIMEOUT arms the scheduler watchdog alone."
+        )
+        return None
+    tokenizer_manager = _global_state.tokenizer_manager
+    watchdog = FrontendStallWatchdog(
+        tokenizer_manager=tokenizer_manager,
+        timeout=timeout,
+        probe_fn=lambda probe_timeout: run_generation_probe(
+            tokenizer_manager, timeout=probe_timeout
+        ),
+    )
+    watchdog.start()
+    return watchdog
+
+
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
+    stall_watchdog = None
     metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
@@ -501,9 +528,13 @@ async def lifespan(fast_api_app: FastAPI):
         )
         warmup_thread.start()
 
+        stall_watchdog = _maybe_start_frontend_stall_watchdog(fast_api_app)
+
         # Start the HTTP server
         yield
     finally:
+        if stall_watchdog is not None:
+            stall_watchdog.stop()
         try:
             if tool_server is not None and hasattr(tool_server, "aclose"):
                 await tool_server.aclose()
@@ -838,42 +869,14 @@ async def health_generate(request: Request) -> Response:
     ):
         return Response(status_code=200)
 
-    sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
-    # The manager admits the health-check prefix only on a rid it minted.
-    rid = _global_state.tokenizer_manager.create_health_check_rid()
-
-    if _global_state.tokenizer_manager.is_generation:
-        gri = GenerateReqInput(
-            rid=rid,
-            input_ids=[0],
-            sampling_params=sampling_params,
-            log_metrics=False,
-        )
-        if get_disagg().disaggregation_mode != DisaggregationMode.NULL.value:
-            gri.bootstrap_host = FAKE_BOOTSTRAP_HOST
-            gri.bootstrap_room = 0
-    else:
-        gri = EmbeddingReqInput(
-            rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
-        )
-
-    async def gen():
-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
-            break
-
-    task = asyncio.create_task(gen())
-
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
-            task.cancel()
-            _global_state.tokenizer_manager.finish_health_check(rid)
-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
-            return Response(status_code=200)
+    if await run_generation_probe(
+        _global_state.tokenizer_manager, timeout=HEALTH_CHECK_TIMEOUT, request=request
+    ):
+        _global_state.tokenizer_manager.server_status = ServerStatus.Up
+        return Response(status_code=200)
 
-    task.cancel()
     tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
     last_receive_time = time.strftime(
         "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
@@ -883,7 +886,6 @@ async def health_generate(request: Request) -> Response:
         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
         f"last_heartbeat time: {last_receive_time}"
     )
-    _global_state.tokenizer_manager.finish_health_check(rid)
     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 
