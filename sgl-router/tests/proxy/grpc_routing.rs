@@ -179,6 +179,7 @@ impl<T: Clone> Seen<T> {
 
 fn frame(text: &str, finished: bool) -> proto::GenerateStreamItem {
     proto::GenerateStreamItem {
+        sequence: 0,
         item: Some(generate_stream_item::Item::Frame(proto::GenerateResponse {
             text: text.into(),
             meta_info: Some(proto::GenerateMetaInfo {
@@ -192,6 +193,7 @@ fn frame(text: &str, finished: bool) -> proto::GenerateStreamItem {
 
 fn error(code: u32) -> proto::GenerateStreamItem {
     proto::GenerateStreamItem {
+        sequence: 0,
         item: Some(generate_stream_item::Item::Error(
             proto::GenerateStreamError {
                 error: Some(proto::ErrorBody {

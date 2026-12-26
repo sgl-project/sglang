@@ -23,8 +23,28 @@ use crate::api_server::core::{
 impl CoreHandle {
     pub(crate) async fn generate(
         &self,
+        request: GenerateRequest,
+        received: ReceivedAs,
+    ) -> Result<CoreCall, CoreError> {
+        self.generate_single(request, received, true).await
+    }
+
+    /// A resumable execution is cancelled by its current subscription or by
+    /// engine management. Keep its call in the regular admission and drain
+    /// accounting while excluding it from public RID-based cancellation.
+    pub(crate) async fn generate_retained(
+        &self,
+        request: GenerateRequest,
+        received: ReceivedAs,
+    ) -> Result<CoreCall, CoreError> {
+        self.generate_single(request, received, false).await
+    }
+
+    async fn generate_single(
+        &self,
         mut request: GenerateRequest,
         received: ReceivedAs,
+        allow_public_abort: bool,
     ) -> Result<CoreCall, CoreError> {
         // Counted, with its input ids, from here until intake pushes it, so
         // `/v1/loads` shows it while a pause holds it, as Python does, and
@@ -35,10 +55,11 @@ impl CoreHandle {
         // Counted from admission, media prefetch included: the drain waits
         // for it.
         let in_flight = self.inner.drain.track();
-        let generation = self
-            .inner
-            .generations
-            .register(request.rid.clone(), self.inner.abort_tx.clone());
+        let generation = self.inner.generations.register_with_abort_scope(
+            request.rid.clone(),
+            self.inner.abort_tx.clone(),
+            allow_public_abort,
+        );
         self.generate_registered(request, received, generation, in_flight)
             .await
     }
@@ -311,6 +332,16 @@ impl CoreHandle {
         self.inner
             .generations
             .abort(rid, ending, &self.inner.abort_tx)
+    }
+
+    pub(super) fn abort_all_managed(&self) {
+        let groups = std::mem::take(&mut *self.inner.generations.0.lock().unwrap()).into_values();
+        Generations::notify(
+            groups.collect(),
+            true,
+            AbortEnding::CancelledError,
+            &self.inner.abort_tx,
+        );
     }
 
     async fn submit_generation(
@@ -726,6 +757,7 @@ pub(super) struct Generations(Arc<Mutex<Entries>>);
 
 struct Entry {
     admission: RequestAdmission,
+    allow_public_abort: bool,
     /// The cancellation, and whether it was an abort of all generations.
     cancelled: oneshot::Sender<(Cancellation, bool)>,
 }
@@ -738,6 +770,15 @@ impl Generations {
     }
 
     fn register(&self, rid: Rid, abort_tx: flume::Sender<AbortSource>) -> Generation {
+        self.register_with_abort_scope(rid, abort_tx, true)
+    }
+
+    fn register_with_abort_scope(
+        &self,
+        rid: Rid,
+        abort_tx: flume::Sender<AbortSource>,
+        allow_public_abort: bool,
+    ) -> Generation {
         let admission = RequestAdmission::pending();
         let (cancelled, cancellation) = oneshot::channel();
         self.0
@@ -749,6 +790,7 @@ impl Generations {
                 rid.clone(),
                 Entry {
                     admission: admission.clone(),
+                    allow_public_abort,
                     cancelled,
                 },
             );
@@ -779,9 +821,30 @@ impl Generations {
     /// index.
     fn detach(&self, rid: Option<&str>) -> Vec<HashMap<Rid, Entry>> {
         let mut entries = self.0.lock().unwrap();
+        let take_ordinary = |group: &mut HashMap<Rid, Entry>| {
+            group
+                .extract_if(|_, entry| entry.allow_public_abort)
+                .collect()
+        };
         match rid {
-            Some(rid) => entries.remove(rid).into_iter().collect(),
-            None => std::mem::take(&mut *entries).into_values().collect(),
+            Some(rid) => {
+                let Some(group) = entries.get_mut(rid) else {
+                    return Vec::new();
+                };
+                let selected = take_ordinary(group);
+                if group.is_empty() {
+                    entries.remove(rid);
+                }
+                vec![selected]
+            }
+            None => {
+                let mut selected = Vec::new();
+                entries.retain(|_, group| {
+                    selected.push(take_ordinary(group));
+                    !group.is_empty()
+                });
+                selected
+            }
         }
     }
 

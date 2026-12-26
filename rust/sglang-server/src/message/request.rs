@@ -174,6 +174,7 @@ pub fn into_requests(
         disagg_prefill_dp_rank,
         image_data,
         encoder_handoff,
+        enable_resume,
         mm_hashes,
         video_data,
         audio_data,
@@ -211,6 +212,11 @@ pub fn into_requests(
         // accepts it.
         routed_experts_start_len: _,
     } = req;
+    if enable_resume == Some(true) {
+        return Err(Error::Validation(
+            "enable_resume is only supported by native Decode gRPC".into(),
+        ));
+    }
     if let Some(state) = initial_reasoning_state.as_deref()
         && !matches!(state, "closed" | "open" | "self_opened")
     {
@@ -1619,6 +1625,21 @@ mod tests {
             serde_json::from_str::<api_v1::GenerateRequest>(body).unwrap(),
             policy,
         )
+    }
+
+    #[test]
+    fn http_generate_rejects_resume_opt_in_during_normalization() {
+        let enabled = r#"{"input_ids":[1],"stream":true,"enable_resume":true}"#;
+        let Err(error) = requests(enabled) else {
+            panic!("HTTP must reject resume opt-in");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("only supported by native Decode gRPC")
+        );
+        let disabled = r#"{"input_ids":[1],"stream":true,"enable_resume":false}"#;
+        assert!(requests(disabled).is_ok());
     }
 
     #[test]

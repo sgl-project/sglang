@@ -139,6 +139,11 @@ macro_rules! sglang_service {
                 request: Request<proto::GenerateRequest>,
             ) -> RpcResult<Self::GenerateStream> {
                 let (metadata, _, request) = request.into_parts();
+                if request.enable_resume == Some(true) {
+                    return Err(Status::failed_precondition(
+                        "resume requires a direct connection to the Decode listener",
+                    ));
+                }
                 let headers = metadata.into_headers();
                 let call = route_generate(&self.ctx, request, headers.clone());
                 self.finish(headers, call).await.map(Response::new)
@@ -175,6 +180,7 @@ sglang_service! {
     list_models(ListModelsRequest) -> ListModelsResponse;
     detokenize(DetokenizeRequest) -> DetokenizeResponse;
     abort(AbortRequest) -> AbortResponse;
+    ack_generation(AckGenerationRequest) -> AckGenerationResponse;
     set_internal_state(SetInternalStateRequest) -> SetInternalStateResponse;
     start_profile(StartProfileRequest) -> ProfileResponse;
     stop_profile(StopProfileRequest) -> ProfileResponse;
@@ -234,6 +240,7 @@ sglang_service! {
     open_ai_retrieve_model(OpenAiRetrieveModelRequest) -> OpenAiModelCard;
 
     [
+        resume_generate(ResumeGenerateRequest) -> ResumeGenerateStream<GenerateStreamItem>;
         ollama_chat(OllamaChatRequest) -> OllamaChatStream<OllamaChatResponse>;
         ollama_generate(OllamaGenerateRequest) -> OllamaGenerateStream<OllamaGenerateResponse>;
         anthropic_stream_messages(AnthropicMessagesRequest) -> AnthropicStreamMessagesStream<AnthropicStreamEvent>;

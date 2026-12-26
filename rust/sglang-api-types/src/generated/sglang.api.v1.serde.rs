@@ -7607,6 +7607,9 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.initial_reasoning_state {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "initial_reasoning_state", v)?;
         }
+        if let Some(v) = &self.enable_resume {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "enable_resume", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7664,6 +7667,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
                 let mut f_initial_reasoning_state = None;
+                let mut f_enable_resume = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7966,6 +7970,12 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             f_initial_reasoning_state =
                                 Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
                         }
+                        "enable_resume" => {
+                            if f_enable_resume.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("enable_resume"));
+                            }
+                            f_enable_resume = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -8013,6 +8023,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
                     initial_reasoning_state: f_initial_reasoning_state.flatten(),
+                    enable_resume: f_enable_resume.flatten(),
                 })
             }
         }
@@ -9116,6 +9127,182 @@ impl<'de> ::serde::Deserialize<'de> for GenerateStreamError {
                 Ok(GenerateStreamError {
                     error: f_error.flatten(),
                     index: f_index.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GenerationHandle {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "id", &self.id)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", &self.dp_rank)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GenerationHandle {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GenerationHandle;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GenerationHandle")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_id = None;
+                let mut f_instance_id = None;
+                let mut f_dp_rank = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if f_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("id"));
+                            }
+                            f_id = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "instance_id" => {
+                            if f_instance_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("instance_id"));
+                            }
+                            f_instance_id =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "dp_rank" => {
+                            if f_dp_rank.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("dp_rank"));
+                            }
+                            f_dp_rank = Some(map.next_value::<u32>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GenerationHandle {
+                    id: f_id.unwrap_or_default(),
+                    instance_id: f_instance_id.unwrap_or_default(),
+                    dp_rank: f_dp_rank.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GenerationLease {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.handle {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "handle", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "fence", &self.fence)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GenerationLease {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GenerationLease;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GenerationLease")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_handle = None;
+                let mut f_fence = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "handle" => {
+                            if f_handle.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("handle"));
+                            }
+                            f_handle = Some(map.next_value::<Option<GenerationHandle>>()?);
+                        }
+                        "fence" => {
+                            if f_fence.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("fence"));
+                            }
+                            f_fence = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GenerationLease {
+                    handle: f_handle.flatten(),
+                    fence: f_fence.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GenerationAttached {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.lease {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "lease", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "acknowledged_through",
+            &self.acknowledged_through,
+        )?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GenerationAttached {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GenerationAttached;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GenerationAttached")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_lease = None;
+                let mut f_acknowledged_through = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "lease" => {
+                            if f_lease.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("lease"));
+                            }
+                            f_lease = Some(map.next_value::<Option<GenerationLease>>()?);
+                        }
+                        "acknowledged_through" => {
+                            if f_acknowledged_through.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "acknowledged_through",
+                                ));
+                            }
+                            f_acknowledged_through = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GenerationAttached {
+                    lease: f_lease.flatten(),
+                    acknowledged_through: f_acknowledged_through.unwrap_or_default(),
                 })
             }
         }
@@ -24161,6 +24348,9 @@ impl ::serde::Serialize for AbortRequest {
         let mut map = serializer.serialize_map(None)?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "rid", &self.rid)?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "abort_all", &self.abort_all)?;
+        if let Some(v) = &self.lease {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "lease", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24179,6 +24369,7 @@ impl<'de> ::serde::Deserialize<'de> for AbortRequest {
             ) -> Result<Self::Value, A::Error> {
                 let mut f_rid = None;
                 let mut f_abort_all = None;
+                let mut f_lease = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -24193,6 +24384,12 @@ impl<'de> ::serde::Deserialize<'de> for AbortRequest {
                             }
                             f_abort_all = Some(map.next_value::<bool>()?);
                         }
+                        "lease" => {
+                            if f_lease.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("lease"));
+                            }
+                            f_lease = Some(map.next_value::<Option<GenerationLease>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24201,6 +24398,7 @@ impl<'de> ::serde::Deserialize<'de> for AbortRequest {
                 Ok(AbortRequest {
                     rid: f_rid.unwrap_or_default(),
                     abort_all: f_abort_all.unwrap_or_default(),
+                    lease: f_lease.flatten(),
                 })
             }
         }
@@ -24244,6 +24442,163 @@ impl<'de> ::serde::Deserialize<'de> for AbortResponse {
                 }
                 Ok(AbortResponse {
                     success: f_success.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for ResumeGenerateRequest {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.handle {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "handle", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "after_seq", &self.after_seq)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for ResumeGenerateRequest {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = ResumeGenerateRequest;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct ResumeGenerateRequest")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_handle = None;
+                let mut f_after_seq = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "handle" => {
+                            if f_handle.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("handle"));
+                            }
+                            f_handle = Some(map.next_value::<Option<GenerationHandle>>()?);
+                        }
+                        "after_seq" => {
+                            if f_after_seq.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("after_seq"));
+                            }
+                            f_after_seq = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ResumeGenerateRequest {
+                    handle: f_handle.flatten(),
+                    after_seq: f_after_seq.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for AckGenerationRequest {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.lease {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "lease", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "through_seq", &self.through_seq)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for AckGenerationRequest {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = AckGenerationRequest;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct AckGenerationRequest")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_lease = None;
+                let mut f_through_seq = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "lease" => {
+                            if f_lease.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("lease"));
+                            }
+                            f_lease = Some(map.next_value::<Option<GenerationLease>>()?);
+                        }
+                        "through_seq" => {
+                            if f_through_seq.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("through_seq"));
+                            }
+                            f_through_seq = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(AckGenerationRequest {
+                    lease: f_lease.flatten(),
+                    through_seq: f_through_seq.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for AckGenerationResponse {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "acknowledged_through",
+            &self.acknowledged_through,
+        )?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for AckGenerationResponse {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = AckGenerationResponse;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct AckGenerationResponse")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_acknowledged_through = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "acknowledged_through" => {
+                            if f_acknowledged_through.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "acknowledged_through",
+                                ));
+                            }
+                            f_acknowledged_through = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(AckGenerationResponse {
+                    acknowledged_through: f_acknowledged_through.unwrap_or_default(),
                 })
             }
         }
@@ -24661,6 +25016,9 @@ impl ::serde::Serialize for GetServerInfoResponse {
             "proto_version",
             &self.proto_version,
         )?;
+        if let Some(v) = &self.decode_resume {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "decode_resume", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24694,6 +25052,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                 let mut f_num_reserved_tokens = None;
                 let mut f_instance_id = None;
                 let mut f_proto_version = None;
+                let mut f_decode_resume = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "model_path" => {
@@ -24826,6 +25185,12 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                             f_proto_version =
                                 Some(map.next_value::<::prost::alloc::string::String>()?);
                         }
+                        "decode_resume" => {
+                            if f_decode_resume.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("decode_resume"));
+                            }
+                            f_decode_resume = Some(map.next_value::<Option<bool>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24850,6 +25215,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                     num_reserved_tokens: f_num_reserved_tokens.unwrap_or_default(),
                     instance_id: f_instance_id.unwrap_or_default(),
                     proto_version: f_proto_version.unwrap_or_default(),
+                    decode_resume: f_decode_resume.flatten(),
                 })
             }
         }
@@ -24929,6 +25295,13 @@ impl ::serde::Serialize for DeploymentInfo {
         if let Some(v) = &self.grpc_kv_events_block_size {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "grpc_kv_events_block_size", v)?;
         }
+        if let Some(v) = &self.disaggregation_decode_allocation_policy {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "disaggregation_decode_allocation_policy",
+                v,
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24966,6 +25339,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
                 let mut f_grpc_kv_events_block_size = None;
+                let mut f_disaggregation_decode_allocation_policy = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25124,6 +25498,15 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                             }
                             f_grpc_kv_events_block_size = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "disaggregation_decode_allocation_policy" => {
+                            if f_disaggregation_decode_allocation_policy.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "disaggregation_decode_allocation_policy",
+                                ));
+                            }
+                            f_disaggregation_decode_allocation_policy =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25151,6 +25534,8 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
                     grpc_kv_events_block_size: f_grpc_kv_events_block_size.flatten(),
+                    disaggregation_decode_allocation_policy:
+                        f_disaggregation_decode_allocation_policy.flatten(),
                 })
             }
         }
