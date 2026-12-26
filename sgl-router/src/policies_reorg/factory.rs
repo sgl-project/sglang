@@ -148,12 +148,13 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
         matches!(
             model.policy,
             PolicyKind::PowerOfTwo
+                | PolicyKind::MediaAffinity
                 | PolicyKind::LoadBased
                 | PolicyKind::CacheAware
                 | PolicyKind::SessionAware
         ),
         "--policy {} requires --chat-routing legacy; the default routing supports \
-         power_of_two, load_based, cache_aware and session_aware",
+         power_of_two, load_based, media_affinity, cache_aware and session_aware",
         model.policy
     );
     ensure!(
@@ -206,7 +207,11 @@ pub fn build_resolver(
     let config = match &model.reorg_buckets {
         Some(config) => config,
         None => {
-            default_buckets = BucketsConfig::default_buckets();
+            let mut defaults = BucketsConfig::default_buckets();
+            if model.policy == PolicyKind::MediaAffinity {
+                defaults.buckets.retain(|spec| spec.plain.is_some());
+            }
+            default_buckets = defaults;
             &default_buckets
         }
     };
@@ -344,6 +349,11 @@ impl Groups<'_> {
         };
         let load = self.state.engine_reported_load();
         let policy: Arc<dyn Policy> = match kind {
+            PolicyKind::MediaAffinity => {
+                ensure!(stage == Stage::Plain && spec.affinity.is_none(),
+                    "media_affinity requires a plain group without session or prefix affinity settings");
+                Arc::new(super::media::MediaAffinity::new(load, admission))
+            }
             PolicyKind::PowerOfTwo => {
                 let mut policy = PowerOfTwoPolicy::new(load);
                 policy.admission = admission;

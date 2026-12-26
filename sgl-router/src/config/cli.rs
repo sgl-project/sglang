@@ -77,8 +77,8 @@ pub struct ModelArgs {
     #[arg(long)]
     pub tokenizer_path: Option<String>,
 
-    /// Skip loading a tokenizer; workers tokenize requests. Load-only policies only:
-    /// cache-aware routing, prefix-cache terms or filters, and length buckets require one.
+    /// Skip loading a tokenizer for media or load-based routing. Cache-aware
+    /// routing, prefix-cache terms or filters, and length buckets require one.
     #[arg(long, conflicts_with = "tokenizer_path")]
     pub no_tokenizer: bool,
 
@@ -625,6 +625,10 @@ impl Cli {
     /// Resolve CLI options and validate the resulting configuration.
     pub fn into_config(mut self) -> Result<Config> {
         let reorg = self.routing.chat_routing == ChatRoutingKind::Reorg;
+        ensure!(
+            reorg || self.routing.policy != PolicyKind::MediaAffinity,
+            "--policy media_affinity requires the default routing path"
+        );
         if reorg {
             ensure!(
                 self.affinity.affinity_mode.is_none_or(|mode| matches!(

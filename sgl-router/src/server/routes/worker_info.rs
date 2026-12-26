@@ -134,12 +134,12 @@ fn pick(candidates: &[Arc<Worker>]) -> Arc<Worker> {
     )
 }
 
-async fn forward(
+pub(super) async fn fetch(
     ctx: &AppContext,
     headers: &HeaderMap,
     worker: &Worker,
     path: &str,
-) -> Result<Response, ApiError> {
+) -> Result<reqwest::Response, ApiError> {
     let url = reqwest::Url::parse(&worker.url)
         .and_then(|base| base.join(path))
         .map_err(|e| ApiError::WorkerMisconfigured {
@@ -154,7 +154,7 @@ async fn forward(
     if let Some(auth) = headers.get(AUTHORIZATION) {
         request = request.header(AUTHORIZATION, auth);
     }
-    let upstream = request.send().await.map_err(|e| {
+    request.send().await.map_err(|e| {
         if e.is_timeout() {
             ApiError::UpstreamTimeout {
                 worker: url.clone(),
@@ -165,7 +165,16 @@ async fn forward(
                 source: e.into(),
             }
         }
-    })?;
+    })
+}
+
+async fn forward(
+    ctx: &AppContext,
+    headers: &HeaderMap,
+    worker: &Worker,
+    path: &str,
+) -> Result<Response, ApiError> {
+    let upstream = fetch(ctx, headers, worker, path).await?;
     let status = upstream.status();
     let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
     let body = upstream
