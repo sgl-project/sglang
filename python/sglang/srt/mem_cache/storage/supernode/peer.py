@@ -62,28 +62,54 @@ UNPIN_FENCE_SECONDS = PIN_VALID_SECONDS * 4
 # ---- Slot Guard ----
 
 
+_PhysicalSlot = tuple[PoolName, int]
+
+
+def _exclude_blocked_positions(
+    slot_ids: torch.Tensor, blocked_positions: list[int]
+) -> torch.Tensor | None:
+    if not blocked_positions:
+        return slot_ids
+
+    # Positions arrive in ascending order. Slice the gaps on device because
+    # indexing with a Python list synchronizes the CUDA stream.
+    unblocked = []
+    start = 0
+    for position in blocked_positions:
+        if start < position:
+            unblocked.append(slot_ids[start:position])
+        start = position + 1
+    if start < slot_ids.numel():
+        unblocked.append(slot_ids[start:])
+    return torch.cat(unblocked) if unblocked else None
+
+
 class SlotGuard:
     """Protect published physical slots while another engine is reading them."""
 
-    def __init__(self, on_change):
+    def __init__(self, on_catalog_change: Callable[[set[str]], None]):
         self.lock = threading.RLock()
         self.owner = threading.get_ident()
-        self.on_change = on_change
-        self.catalog: dict[str, dict[PoolName, tuple[int, tuple]]] = defaultdict(dict)
-        self.by_slot: dict[tuple, set[tuple[str, PoolName]]] = defaultdict(set)
+        self.on_catalog_change = on_catalog_change
+        self.catalog: dict[str, dict[PoolName, tuple[int, _PhysicalSlot]]] = (
+            defaultdict(dict)
+        )
+        self.by_slot: dict[_PhysicalSlot, set[tuple[str, PoolName]]] = defaultdict(set)
         self.tracked_by_pool: Counter[PoolName] = Counter()
-        self.refs: Counter[tuple] = Counter()
+        self.refs: Counter[_PhysicalSlot] = Counter()
         # Total leased slots per pool (resident + already-evicted deferred slots).
         self.pinned_slots_by_pool: Counter[PoolName] = Counter()
         # Leased slots that are still resident in `by_slot` (excludes deferred).
         self.resident_pinned_slots_by_pool: Counter[PoolName] = Counter()
-        self.pins: dict[str, set[tuple]] = {}
+        self.pins: dict[str, set[_PhysicalSlot]] = {}
         self.cancelled: set[str] = set()
         self.deadlines: list[tuple[float, str]] = []
         # Store the original allocator arguments until the last reader unpins.
-        self.deferred_releases: dict[tuple, tuple[torch.Tensor, dict]] = {}
+        self.deferred_releases: dict[_PhysicalSlot, tuple[torch.Tensor, dict]] = {}
         self.releasers: dict[PoolName, Callable] = {}
-        self._evicting: dict[PoolName, tuple[torch.Tensor, list[tuple]]] = {}
+        self._eviction_slots_by_pool: dict[
+            PoolName, tuple[torch.Tensor, list[_PhysicalSlot]]
+        ] = {}
         self._kv_allocator: PagedTokenToKVPoolAllocator | None = None
 
     def publish(self, entries) -> None:
@@ -111,20 +137,26 @@ class SlotGuard:
                         self.resident_pinned_slots_by_pool[slot[0]] += 1
                 self.by_slot[slot].add((key, pool))
                 changed.add(key)
-            self.on_change(changed)
+            self.on_catalog_change(changed)
 
-    def restorable(self, keys, full_pools, terminal_pools) -> tuple[int, list[int]]:
+    def lookup_prefix_coverage(
+        self,
+        keys: list[str],
+        per_page_pools: set[PoolName],
+        prefix_end_pools: set[PoolName],
+    ) -> tuple[int, list[int]]:
+        """Return contiguous page count and 1-based lengths where restore can stop."""
         with self.lock:
-            lengths = []
-            full_pages = 0
-            for i, key in enumerate(keys, 1):
+            contiguous_pages = 0
+            valid_end_pages = []
+            for page, key in enumerate(keys, start=1):
                 record = self.catalog.get(key)
-                if record is None or not full_pools <= record.keys():
+                if record is None or not per_page_pools.issubset(record):
                     break
-                full_pages = i
-                if terminal_pools <= record.keys():
-                    lengths.append(i)
-            return full_pages, lengths
+                contiguous_pages = page
+                if prefix_end_pools.issubset(record):
+                    valid_end_pages.append(page)
+            return contiguous_pages, valid_end_pages
 
     def pin(
         self,
@@ -189,7 +221,7 @@ class SlotGuard:
         with self.lock:
             # Publication and eviction use the same page order. Keep the IDs
             # only for complete mappings, and only for the original tensor.
-            evicting = {}
+            eviction_slots = {}
             keys = set()
             for transfer in transfers:
                 pool = transfer.name
@@ -202,7 +234,7 @@ class SlotGuard:
                     _, slot = record
                     slots.append(slot)
                 else:
-                    evicting[pool] = (transfer.device_indices, slots)
+                    eviction_slots[pool] = (transfer.device_indices, slots)
 
             changes = set()
             for key in keys:
@@ -215,15 +247,16 @@ class SlotGuard:
                         self._unpublish_slot(slot, changes)
                 changes.add(key)
             if changes:
-                self.on_change(changes)
+                self.on_catalog_change(changes)
 
-        previous, self._evicting = self._evicting, evicting
+        previous = self._eviction_slots_by_pool
+        self._eviction_slots_by_pool = eviction_slots
         try:
             yield
         finally:
-            self._evicting = previous
+            self._eviction_slots_by_pool = previous
 
-    def _unpublish_slot(self, slot: tuple, changes: set[str]) -> None:
+    def _unpublish_slot(self, slot: _PhysicalSlot, changes: set[str]) -> None:
         allocator_pool, _ = slot
         owners = self.by_slot.pop(slot, None)
         if owners is None:
@@ -237,16 +270,22 @@ class SlotGuard:
                 del self.catalog[key]
             changes.add(key)
 
-    def _release_slots(self, pool, batch, segment):
-        if pool in self._evicting:
-            indices, slots = self._evicting[pool]
-            source = batch if segment is None else segment
-            # Rust can return a shallow clone. Check storage, offset and
-            # layout so another segment of the same length cannot match.
-            if source.is_set_to(indices) and len(slots) == batch.numel():
-                return slots
-        # Partial and unrelated frees must use the actual allocator IDs.
-        return [(pool, slot_id) for slot_id in batch.tolist()]
+    def _resolve_release_slots(
+        self, pool: PoolName, slot_ids: torch.Tensor, segment: torch.Tensor | None
+    ) -> list[_PhysicalSlot]:
+        eviction = self._eviction_slots_by_pool.get(pool)
+        if eviction is not None:
+            evicted_indices, evicted_slots = eviction
+            # KV page IDs come from a token segment. Mamba frees its slots directly.
+            released_indices = segment if segment is not None else slot_ids
+            # Rust may return a shallow clone. Compare storage, offset, shape
+            # and strides without reading the device tensor.
+            same_view = released_indices.is_set_to(evicted_indices)
+            if same_view and len(evicted_slots) == slot_ids.numel():
+                return evicted_slots
+
+        # Partial or unrelated frees need the actual allocator IDs.
+        return [(pool, slot_id) for slot_id in slot_ids.tolist()]
 
     def release(
         self, pool: PoolName, free_index: torch.Tensor, *, segment=None, **kwargs
@@ -263,8 +302,8 @@ class SlotGuard:
         if not tracked:
             return release(free_index, **kwargs)
 
-        slots = self._release_slots(pool, free_index, segment)
-        blocked = []
+        slots = self._resolve_release_slots(pool, free_index, segment)
+        blocked_positions = []
         with self.lock:
             changes = set()
             for i, slot in enumerate(slots):
@@ -276,25 +315,13 @@ class SlotGuard:
                     )
                 # Only drain returns a deferred slot, even after its last unpin.
                 if slot in self.deferred_releases:
-                    blocked.append(i)
+                    blocked_positions.append(i)
             if changes:
-                self.on_change(changes)
+                self.on_catalog_change(changes)
 
-        if not blocked:
-            return release(free_index, **kwargs)
-
-        # Slicing stays on device. Indexing with a Python list synchronizes
-        # the stream while copying the indices to the device.
-        ready = []
-        start = 0
-        for i in blocked:
-            if start < i:
-                ready.append(free_index[start:i])
-            start = i + 1
-        if start < len(slots):
-            ready.append(free_index[start:])
-        if ready:
-            release(torch.cat(ready), **kwargs)
+        reusable = _exclude_blocked_positions(free_index, blocked_positions)
+        if reusable is not None:
+            release(reusable, **kwargs)
 
     def drain(self) -> None:
         # Allocator tensors belong to the scheduler's device stream.
@@ -324,7 +351,7 @@ class SlotGuard:
                 self.by_slot.clear()
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
-                self.on_change(old_keys)
+                self.on_catalog_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:
                 raise RuntimeError(
@@ -339,7 +366,7 @@ class SlotGuard:
                 for slot, release_args in self.deferred_releases.items()
                 if slot[0] != pool
             }
-            self.on_change(changed)
+            self.on_catalog_change(changed)
 
     def attach(self, allocator, pool: PoolName, drain_methods) -> None:
         if pool == PoolName.KV:
@@ -414,12 +441,12 @@ class PeerTier:
         self.pools = self.group.entry_map
         (
             pools_by_source,
-            self.full_pools,
-            self.terminal_pools,
+            self.per_page_pools,
+            self.prefix_end_pools,
             self.component_pools,
         ) = self._index_pools(params)
         if (
-            self.terminal_pools
+            self.prefix_end_pools
             and type(allocator.state_slots) is not MambaSlotAllocator
         ):
             raise ValueError("Peer L1 sharing requires static checkpoint slots")
@@ -445,13 +472,13 @@ class PeerTier:
         }
         self.layout_id = self._compute_layout_id(config["model_id"], parallel)
 
-        self.guard = SlotGuard(self._metadata_changed)
+        self.guard = SlotGuard(self._publish_catalog_changes)
         self.guard.attach(
             allocator,
             PoolName.KV,
             drain_methods=("available_size", "alloc", "alloc_extend", "alloc_decode"),
         )
-        if self.terminal_pools:
+        if self.prefix_end_pools:
             (checkpoint_pool,) = pools_by_source.keys() - {PoolName.KV}
             self.guard.attach(
                 allocator.state_slots,
@@ -479,8 +506,8 @@ class PeerTier:
         pools_by_source: dict[PoolName, set[PoolName]] = {}
         for name, source in self.group.sources.items():
             pools_by_source.setdefault(source, set()).add(name)
-        full_pools = pools_by_source[PoolName.KV]
-        terminal_pools = self.pools.keys() - full_pools
+        per_page_pools = pools_by_source[PoolName.KV]
+        prefix_end_pools = self.pools.keys() - per_page_pools
         component_pools = {
             slot.component.lower(): pools_by_source[
                 slot.host_pool
@@ -490,7 +517,7 @@ class PeerTier:
             ]
             for slot in params.tree_slots
         }
-        return pools_by_source, full_pools, terminal_pools, component_pools
+        return pools_by_source, per_page_pools, prefix_end_pools, component_pools
 
     @staticmethod
     def _resolve_peer_endpoints(config: dict[str, Any], parallel):
@@ -532,7 +559,7 @@ class PeerTier:
             ).encode()
         ).hexdigest()
 
-    def _metadata_changed(self, keys) -> None:
+    def _publish_catalog_changes(self, keys) -> None:
         if self.metadata is None or not keys:
             return
         snapshots = {}
@@ -580,12 +607,14 @@ class PeerTier:
             raise ValueError("Peer domain or layout mismatch")
         action = message["action"]
         if action == "lookup":
-            full_pages, pages = self.guard.restorable(
-                message["keys"], self.full_pools, self.terminal_pools
+            contiguous_pages, valid_end_pages = self.guard.lookup_prefix_coverage(
+                message["keys"],
+                per_page_pools=self.per_page_pools,
+                prefix_end_pools=self.prefix_end_pools,
             )
             return {
-                "full_pages": full_pages,
-                "pages": pages,
+                "full_pages": contiguous_pages,
+                "pages": valid_end_pages,
                 "identity": self.identity,
                 "server_mono": time.monotonic(),
             }
@@ -616,12 +645,12 @@ class PeerTier:
         self, hashes: list[str], peer_hint: str | None = None
     ) -> list[LookupCoverage]:
         def probe_worker(worker: str) -> LookupCoverage:
-            available, valid_ends = [], []
+            available_pages, valid_end_pages = [], []
             endpoint = self.peers[worker]
             try:
                 response = self._call(endpoint, "lookup", keys=hashes)
-                available = list(range(1, response["full_pages"] + 1))
-                valid_ends = response["pages"]
+                available_pages = list(range(1, response["full_pages"] + 1))
+                valid_end_pages = response["pages"]
                 if "identity" in response and "server_mono" in response:
                     self._peer_clock[endpoint] = (
                         response["identity"],
@@ -630,7 +659,7 @@ class PeerTier:
                     )
             except (OSError, ValueError):
                 logger.debug("Supernode lookup failed for %s", worker, exc_info=True)
-            return LookupCoverage(available, valid_ends)
+            return LookupCoverage(available_pages, valid_end_pages)
 
         hinted = probe_worker(peer_hint) if peer_hint in self.peers else None
         results: list[LookupCoverage] = []

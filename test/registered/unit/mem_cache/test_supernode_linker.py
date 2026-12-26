@@ -487,7 +487,7 @@ class TestSlotGuardTTL(CustomTestCase):
     """Relative TTL pin/unpin is immune to wall-clock skew."""
 
     def _guard(self):
-        guard = SlotGuard(on_change=lambda changes: None)
+        guard = SlotGuard(on_catalog_change=lambda changes: None)
         guard.publish([(PoolName.KV, "k1", 0, (PoolName.KV, 0))])
         return guard
 
@@ -524,8 +524,8 @@ class TestSlotGuardTTL(CustomTestCase):
             domain="dom0",
             layout_id=1,
             guard=self._guard(),
-            full_pools={PoolName.KV},
-            terminal_pools={PoolName.KV},
+            per_page_pools={PoolName.KV},
+            prefix_end_pools={PoolName.KV},
             identity="id",
             buffers={},
             _resolve_ttl_and_deadline=PeerTier._resolve_ttl_and_deadline,
@@ -630,7 +630,7 @@ class TestSlotGuardTTL(CustomTestCase):
 
 class TestEvictionScope(CustomTestCase):
     def _guard(self, num_slots: int = 4, pool: PoolName = PoolName.KV):
-        guard = SlotGuard(on_change=lambda changes: None)
+        guard = SlotGuard(on_catalog_change=lambda changes: None)
         for i in range(num_slots):
             guard.publish([(pool, f"k{i}", 0, (pool, i))])
         self.released = []
@@ -878,7 +878,7 @@ class TestEvictionScope(CustomTestCase):
         with guard.eviction_scope(self._transfers(0, 1, 2)):
             guard.release(pool, torch.tensor([0]))
         guard.unpin("reader", 15.0)
-        self.assertEqual(guard.restorable(["a", "b"], {pool}, set())[0], 2)
+        self.assertEqual(guard.lookup_prefix_coverage(["a", "b"], {pool}, set())[0], 2)
         guard.pin("next-reader", 15.0, {pool: ["a"]})
         with guard.eviction_scope(self._transfers(3)):
             guard.release(pool, torch.tensor([1, 2, 3]))
@@ -1018,8 +1018,8 @@ class TestEvictionScope(CustomTestCase):
             layout_id="lay0",
             identity="inst-2",
             guard=guard,
-            full_pools={pool},
-            terminal_pools={pool},
+            per_page_pools={pool},
+            prefix_end_pools={pool},
             buffers={},
             _resolve_ttl_and_deadline=PeerTier._resolve_ttl_and_deadline,
         )
