@@ -72,7 +72,6 @@ def meshVerticeInpaint(
     )
 
 
-
 def qemDecimate(
     vertices: np.ndarray,
     faces: np.ndarray,
