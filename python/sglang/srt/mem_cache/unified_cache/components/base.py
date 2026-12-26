@@ -173,6 +173,11 @@ class PrepareLoadBackResult:
 
     # Freshly allocated device mamba slot, recovered on failure.
     allocated_mamba_slot: Optional[torch.Tensor] = None
+    # The component could not reserve a required destination.  Load-back
+    # admission must treat this as a transient refusal and release the locks it
+    # acquired for the attempt, rather than entering the transfer builder with
+    # an incomplete destination.
+    allocation_failed: bool = False
 
 
 class BufferLoadBackContext:

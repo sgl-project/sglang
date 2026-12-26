@@ -3030,6 +3030,13 @@ class UnifiedRadixCache(BasePrefixCache):
         }
         success = False
         try:
+            if any(prep.allocation_failed for prep in preps.values()):
+                # A component could not reserve a destination after the
+                # scheduler's admission decision.  Keep the node untouched,
+                # release both load-back locks, and let the scheduler retry.
+                self.dec_lock_ref(node_id, ancestor_lock_params)
+                self.dec_host_lock_ref(node_id, host_anchor_params)
+                return False
             success = self._load_back_transfers(
                 node_id=node_id,
                 mem_quota=mem_quota,

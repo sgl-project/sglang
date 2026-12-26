@@ -1428,7 +1428,11 @@ class MambaComponent(TreeComponent):
         ):
             return PrepareLoadBackResult()
         dst = self._alloc_request_state_slot(req)
-        assert dst is not None, "Cannot alloc mamba for load_back"
+        if dst is None:
+            # State-slot pressure can change between scheduler admission and
+            # this cache-level preparation.  Refuse the load atomically so the
+            # caller can retry after another request releases capacity.
+            return PrepareLoadBackResult(allocation_failed=True)
         return PrepareLoadBackResult(allocated_mamba_slot=dst)
 
     def _alloc_request_state_slot(self, req: Req) -> Optional[torch.Tensor]:
