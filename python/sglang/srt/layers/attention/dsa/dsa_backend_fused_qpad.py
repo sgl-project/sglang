@@ -231,7 +231,9 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
 
         layer = attn_module.attn_mqa
         if (
-            layer.tp_q_head_num != num_heads
+            getattr(layer, "loop_prefix_layer_id", None) is not None
+            or getattr(layer, "loop_split_decode", False)
+            or layer.tp_q_head_num != num_heads
             or layer.head_dim != 576
             or layer.v_head_dim != 512
         ):
