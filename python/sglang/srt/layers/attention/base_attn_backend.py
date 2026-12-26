@@ -335,6 +335,11 @@ class AttentionBackend(ABC):
     # attention implementation.
     supports_full_cuda_graph_chunked_prefix: bool = False
 
+    # Whether plain EXTEND under FullCG splits new tokens onto a ragged pass and
+    # cached prefixes onto a paged pass, benefiting from distinct no-prefix vs
+    # prefixed graph variants so fresh prompts skip the paged pass and merge.
+    supports_full_cuda_graph_split_prefix: bool = False
+
     def prepare_full_cuda_graph_chunked_prefix(
         self,
         forward_batch: ForwardBatch,

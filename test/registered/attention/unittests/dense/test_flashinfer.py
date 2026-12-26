@@ -6,6 +6,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
@@ -19,6 +20,9 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
 )
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
     run_dense_cuda_graph_decode_case,
+)
+from sglang.test.kits.attention_unittest.runner_modes.full_prefill_cuda_graph_runner import (
+    run_dense_full_prefill_cuda_graph_cases,
 )
 from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_runner import (
     run_dense_eagle_draft_cuda_graph_runner_case,
@@ -60,6 +64,25 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
             "runner_frozen_kv_mtp_decode_cuda_graph_chain",
             prefix_lens=(4, 7),
         ),
+    )
+    FULL_PREFILL_CUDA_GRAPH_CASES = tuple(
+        DenseAttentionCase(
+            name=f"runner_full_prefill_cuda_graph_{name}",
+            backend="flashinfer",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=16,
+            prefix_lens=prefix_lens,
+            extend_lens=extend_lens,
+        )
+        for name, prefix_lens, extend_lens in (
+            ("fresh", (0,), (37,)),
+            ("fresh_small_bucket", (0, 0), (9, 14)),
+            ("mixed_prefixes", (0, 16, 33), (20, 8, 1)),
+            ("all_slots_all_tokens", (40, 7, 0, 64), (16, 16, 16, 16)),
+            ("prefixed_small_bucket", (5, 100), (30, 2)),
+        )
     )
 
     def _flashinfer_fixture(self, *, is_dllm=True, decode_graphs=True):
@@ -264,6 +287,55 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
             head_dim=self.HEAD_DIM,
             hidden_size=self.HIDDEN_SIZE,
         )
+
+    def test_runner_mode_full_prefill_cuda_graph_cases(self):
+        for split, dual_variant in ((False, False), (True, False), (True, True)):
+            with (
+                self.subTest(split=split, dual_variant=dual_variant),
+                patch.object(
+                    FlashInferAttnBackend,
+                    "_full_cg_prefill_uses_ragged",
+                    return_value=split,
+                ),
+            ):
+                backend = run_dense_full_prefill_cuda_graph_cases(
+                    self,
+                    self.FULL_PREFILL_CUDA_GRAPH_CASES,
+                    buckets=(64, 32),
+                    req_slots=4,
+                    head_dim=self.HEAD_DIM,
+                    hidden_size=self.HIDDEN_SIZE,
+                    max_context_len=128,
+                    dual_variant=dual_variant,
+                )
+                self.assertEqual(
+                    backend.full_cg_prefill_ragged_wrappers is not None, split
+                )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+        "Blackwell head_dim=256 FP8 KV auto-activation check",
+    )
+    def test_full_prefill_cuda_graph_fp8_kv_head_dim_256_matches_eager(self):
+        for dual_variant in (False, True):
+            with self.subTest(dual_variant=dual_variant):
+                backend = run_dense_full_prefill_cuda_graph_cases(
+                    self,
+                    self.FULL_PREFILL_CUDA_GRAPH_CASES,
+                    buckets=(64, 32),
+                    req_slots=4,
+                    head_dim=256,
+                    hidden_size=1024,
+                    max_context_len=128,
+                    dtype=torch.bfloat16,
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    dual_variant=dual_variant,
+                    atol=5e-3,
+                    rtol=5e-3,
+                )
+                self.assertTrue(backend._full_cg_prefill_uses_ragged())
+                self.assertTrue(backend.supports_full_cuda_graph_split_prefix)
+                self.assertIsNotNone(backend.full_cg_prefill_ragged_wrappers)
 
 
 if __name__ == "__main__":

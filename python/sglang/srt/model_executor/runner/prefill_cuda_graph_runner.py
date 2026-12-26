@@ -216,6 +216,11 @@ _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR = 2
 # Prefix attention adds one loop body per chunk to the captured topology, so
 # capture a small geometric set and round each replay up to the nearest one.
 _CHUNKED_PREFIX_VARIANTS = (1, 2, 4, 8, 16)
+# Separate FullCG variant for split ragged+paged extend backends (e.g.
+# FlashInfer with an FP8 KV cache): variant None runs the ragged-only fast path
+# for fresh batches, and this variant runs ragged + paged + merge_state when
+# any request in the batch (across DP ranks) has a cached prefix.
+_SPLIT_PREFIX_VARIANT = "prefixed"
 
 
 def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int]:
@@ -471,6 +476,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     # the state each break saw at capture. A graph absent here replays directly.
     _attention_breaks: Mapping[ShapeKey, PrefillAttentionBreaks] = MappingProxyType({})
     _captured_mha_companion = False
+    _capture_split_prefix_variant = False
     # Full graphs of a model with an engram hasher: its staged history rows.
     _engram_history: Optional[torch.Tensor] = None
     dllm_attention = None
@@ -792,6 +798,23 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     if prefix_config.full_prefill_prefix_chunk_tokens is not None
                     else "auto from chunked_prefill_size"
                 ),
+            )
+        self._capture_split_prefix_variant = (
+            self._is_full_backend
+            and not self._capture_chunked_prefix
+            and self.dllm_attention is None
+            and bool(
+                getattr(
+                    model_runner.attn_backend,
+                    "supports_full_cuda_graph_split_prefix",
+                    False,
+                )
+            )
+        )
+        if self._capture_split_prefix_variant:
+            logger.info(
+                "Full prefill CUDA graph split-prefix variants enabled: "
+                "capturing fresh (ragged-only) and prefixed (ragged+paged) graphs"
             )
         if self._is_full_backend or self._is_breakable_backend:
             with torch.device(self.device):
@@ -1387,6 +1410,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
+        elif getattr(self, "_capture_split_prefix_variant", False):
+            prefix_lens = forward_batch.extend_prefix_lens_cpu
+            local_max_prefix_len = (
+                max(prefix_lens, default=0) if prefix_lens is not None else 0
+            )
+            max_prefix_len = max(
+                local_max_prefix_len,
+                forward_batch.dp_prefill_cuda_graph_max_prefix_len,
+            )
+            if max_prefix_len > 0:
+                variant = _SPLIT_PREFIX_VARIANT
         return ShapeKey(size=num_tokens, variant_label=variant)
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
@@ -1611,6 +1645,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             padded_view.extend_prefix_lens = s["extend_prefix_lens"][:r]
             padded_view.max_seq_len_override = static_forward_batch.max_seq_len_override
             padded_view.input_ids = static_forward_batch.input_ids
+            if getattr(self, "_capture_split_prefix_variant", False):
+                padded_view.full_cg_prefill_no_prefix = shape_key.variant_label is None
             attn_backend.init_forward_metadata_out_graph(padded_view)
         elif not self.use_captured_attn_metadata:
             # An idle DP rank retains the padded graph shape for collective
@@ -2171,6 +2207,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         dp_flags = get_flags().dp
         dp_flags.prefill_graph_shape_has_rank_barrier = False
         self.capture_one_shape(num_tokens)
+        if self._capture_split_prefix_variant:
+            self.capture_one_shape(num_tokens, split_prefix_variant=True)
         if self._capture_chunked_prefix:
             for captured_n in self._prefix_capture_variants:
                 self.capture_one_shape(
@@ -2246,12 +2284,20 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if prepare is not None:
             prepare(forward_batch)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self,
+        size: int,
+        *,
+        prefix_num_chunks: int = 0,
+        split_prefix_variant: bool = False,
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
         forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        if self._capture_split_prefix_variant:
+            forward_batch.full_cg_prefill_no_prefix = not split_prefix_variant
         self._prepare_model_for_capture_batch(forward_batch)
         if self.enable_cp_bcg_capture:
             assert self.prefill_cp_bcg_input is not None
@@ -2276,7 +2322,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
-                else None
+                else (_SPLIT_PREFIX_VARIANT if split_prefix_variant else None)
             ),
         )
         if prefix_num_chunks:
@@ -2921,8 +2967,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            if self._capture_chunked_prefix and shape_key.variant_label is not None:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.

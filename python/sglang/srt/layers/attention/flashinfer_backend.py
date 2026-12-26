@@ -570,6 +570,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
             ):
                 fmha_backend = "cutlass"
+        self.prefill_ragged_backend = fmha_backend
 
         # Sliding/full or decoder/cross-attention layers use separate plans.
         self.prefill_wrappers_ragged = []
@@ -659,6 +660,9 @@ class FlashInferAttnBackend(AttentionBackend):
         # Created lazily on first capture in _prepare_cuda_graph_metadata.
         self.full_cg_prefill_wrappers: Optional[
             List[BatchPrefillWithPagedKVCacheWrapper]
+        ] = None
+        self.full_cg_prefill_ragged_wrappers: Optional[
+            List[BatchPrefillWithRaggedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
 
@@ -937,7 +941,15 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if in_capture:
             num_tokens = forward_batch.positions.numel()
-            self._prepare_cuda_graph_metadata(bs, num_tokens, forward_mode, spec_info)
+            self._prepare_cuda_graph_metadata(
+                bs,
+                num_tokens,
+                forward_mode,
+                spec_info,
+                full_cg_prefill_no_prefix=getattr(
+                    forward_batch, "full_cg_prefill_no_prefix", False
+                ),
+            )
 
         if forward_mode.is_decode_or_idle():
             self.indices_updater_decode.update(
@@ -998,6 +1010,14 @@ class FlashInferAttnBackend(AttentionBackend):
             # target-verify / draft-extend / dllm branches (also is_extend()).
             # Split-kv must stay on — its block_valid_mask is the only
             # early-exit for the captured fixed grid's padded/stale tiles.
+            # When full_cg_prefill_ragged_wrappers is active, new tokens attend
+            # to themselves on the ragged wrapper (in full Q/K/V precision) and
+            # the paged wrapper plans only the cached prefix (skipped entirely
+            # when replaying the no-prefix graph variant).
+            use_ragged = self.full_cg_prefill_ragged_wrappers is not None
+            skip_paged = use_ragged and getattr(
+                forward_batch, "full_cg_prefill_no_prefix", False
+            )
             self.indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
@@ -1005,9 +1025,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 seq_lens_sum,
                 prefix_lens=forward_batch.extend_prefix_lens[:bs],
                 prefill_wrappers=self.full_cg_prefill_wrappers,
-                use_ragged=False,
+                use_ragged=use_ragged,
                 encoder_lens=encoder_lens[:bs] if encoder_lens is not None else None,
                 spec_info=None,
+                extend_prefix_lens_cpu=getattr(
+                    forward_batch, "extend_prefix_lens_cpu", None
+                ),
+                ragged_wrappers=self.full_cg_prefill_ragged_wrappers,
+                skip_paged=skip_paged,
                 plan=forward_batch.iteration_ids,
             )
         else:
@@ -1291,6 +1316,9 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}
         self.draft_extend_cuda_graph_metadata = {}
+        # Decode capture invokes init_cuda_graph_state after PrefillCudaGraphRunner
+        # may already have captured full-prefill graphs, so preserve
+        # full_cg_prefill_wrappers and full_cg_prefill_ragged_wrappers here.
 
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
@@ -1442,6 +1470,35 @@ class FlashInferAttnBackend(AttentionBackend):
         tmp_s = per_row
         return int((tmp_v + tmp_s) * FULL_CG_PREFILL_WORKSPACE_MARGIN)
 
+    def _full_cg_prefill_uses_ragged(self) -> bool:
+        """Whether plain EXTEND under full prefill CUDA graphs splits new tokens
+        onto a capture-stable FA2 ragged wrapper and cached prefixes onto the
+        paged wrapper.
+
+        Enabled only with an FP8 KV cache (where a single paged pass would read
+        new tokens back after FP8 rounding, causing logprob drift vs eager and
+        slower prefill at head_dim=256) and only where eager's ragged backend
+        is ``fa2`` (which supports CUDA-graph replanning; ``cutlass`` allocates
+        fresh plan buffers per call). Sliding-window, cross-attention,
+        multimodal, multi-item scoring, deterministic, forced-paged, and
+        dequant-workspace modes keep the single paged path.
+        """
+        return (
+            not self.skip_prefill
+            and self.flashinfer_kv_cache_dtype
+            in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and self.prefill_ragged_backend == "fa2"
+            and self.dispatch_reason is None
+            and not (self.is_multimodal or self.enable_mis)
+            and not self.enable_deterministic
+            and not self.use_paged
+            and not self.prefill_uses_dequant_workspace
+        )
+
+    @property
+    def supports_full_cuda_graph_split_prefix(self) -> bool:
+        return self._full_cg_prefill_uses_ragged()
+
     def _create_full_cg_prefill_wrappers(
         self, num_slots: int, max_num_tokens: int
     ) -> list:
@@ -1499,6 +1556,29 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             for _ in range(self.num_wrappers)
         ]
+        if self._full_cg_prefill_uses_ragged():
+            assert self.num_wrappers == 1
+            self.full_cg_prefill_ragged_qo_indptr = torch.zeros(
+                (num_slots + 1,), dtype=torch.int32, device=device
+            )
+            self.full_cg_prefill_ragged_kv_indptr = torch.zeros(
+                (num_slots + 1,), dtype=torch.int32, device=device
+            )
+            # Each FlashInfer wrapper owns its own _int_workspace_buffer for
+            # plan metadata, while _float_workspace_buffer is transient scratch
+            # used sequentially on the CUDA stream across ragged and paged runs.
+            self.full_cg_prefill_ragged_wrappers = [
+                BatchPrefillWithRaggedKVCacheWrapper(
+                    self.full_cg_prefill_workspace_buffer,
+                    "NHD",
+                    use_cuda_graph=True,
+                    backend="fa2",
+                    qo_indptr_buf=self.full_cg_prefill_ragged_qo_indptr,
+                    kv_indptr_buf=self.full_cg_prefill_ragged_kv_indptr,
+                )
+            ]
+        else:
+            self.full_cg_prefill_ragged_wrappers = None
         return [
             BatchPrefillWithPagedKVCacheWrapper(
                 self.full_cg_prefill_workspace_buffer,
@@ -1519,6 +1599,8 @@ class FlashInferAttnBackend(AttentionBackend):
         num_tokens: int,
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
+        *,
+        full_cg_prefill_no_prefix: bool = False,
     ) -> None:
         # Variants share the wrappers replay replans; replacing them leaves
         # earlier graphs with stale or freed workspaces.
@@ -1562,8 +1644,12 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.full_cg_prefill_wrappers = self._create_full_cg_prefill_wrappers(
                     bs, num_tokens
                 )
+            use_ragged = self.full_cg_prefill_ragged_wrappers is not None
             self.forward_metadata = PrefillMetadata(
-                self.full_cg_prefill_wrappers, False, False
+                self.full_cg_prefill_wrappers,
+                use_ragged,
+                use_ragged and full_cg_prefill_no_prefix,
+                ragged_wrappers=self.full_cg_prefill_ragged_wrappers,
             )
         else:
             raise ValueError(f"Invalid mode: {forward_mode=}")
@@ -2211,6 +2297,8 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+        skip_paged: bool = False,
         *,
         plan: IterationIds,
     ):
@@ -2233,10 +2321,16 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+        skip_paged: bool = False,
         *,
         plan: IterationIds,
     ):
-        if use_ragged:
+        if skip_paged:
+            assert use_ragged and prefix_lens is not None and spec_info is None
+            paged_kernel_lens = prefix_lens
+            paged_kernel_lens_sum = 0
+        elif use_ragged:
             assert prefix_lens is not None
             paged_kernel_lens = prefix_lens
             if extend_prefix_lens_cpu is not None:
@@ -2248,8 +2342,13 @@ class FlashInferIndicesUpdaterPrefill:
             paged_kernel_lens = seq_lens
             paged_kernel_lens_sum = seq_lens_sum
 
+        wrapper_ragged = (
+            self.prefill_wrappers_ragged[0]
+            if ragged_wrappers is None
+            else ragged_wrappers[0]
+        )
         self.call_begin_forward(
-            self.prefill_wrappers_ragged[0],
+            wrapper_ragged,
             prefill_wrappers[0],
             req_pool_indices,
             paged_kernel_lens,
@@ -2265,6 +2364,7 @@ class FlashInferIndicesUpdaterPrefill:
             multi_item_params=multi_item_params,
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
+            skip_paged=skip_paged,
             plan=plan,
         )
 
@@ -2284,9 +2384,16 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+        skip_paged: bool = False,
         *,
         plan: IterationIds,
     ):
+        if ragged_wrappers is not None or skip_paged:
+            raise ValueError(
+                "Custom ragged wrappers and skip_paged are only supported by the "
+                "single-wrapper FlashInfer path."
+            )
         if custom_kv_indices is not None:
             raise RuntimeError(
                 "NVFP4 custom KV indices are only supported by the single-wrapper FlashInfer path."
@@ -2439,9 +2546,16 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         extend_prefix_lens_cpu: Optional[List[int]] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+        skip_paged: bool = False,
         *,
         plan: IterationIds,
     ):
+        if ragged_wrappers is not None or skip_paged:
+            raise ValueError(
+                "Custom ragged wrappers and skip_paged are only supported by the "
+                "single-wrapper FlashInfer path."
+            )
         if custom_kv_indices is not None:
             raise RuntimeError(
                 "NVFP4 custom KV indices are not supported for cross-attention."
@@ -2500,10 +2614,25 @@ class FlashInferIndicesUpdaterPrefill:
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
         window: Optional[WindowRead] = None,
+        skip_paged: bool = False,
         *,
         plan: IterationIds,
     ):
         bs = len(seq_lens)
+        if skip_paged:
+            assert use_ragged and spec_info is None and prefix_lens is not None
+            qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
+            qo_indptr = qo_indptr[: bs + 1]
+            wrapper_ragged.begin_forward(
+                qo_indptr,
+                qo_indptr,
+                self.num_qo_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                q_data_type=self.q_data_type,
+                window_left=window.window if window is not None else -1,
+            )
+            return
         # Unified SWA wrapper-0: gather from the swa canonical directly -- its
         # entries are already swa-side physical ids, so the in-place
         # full->swa translate below must not run on top of them.

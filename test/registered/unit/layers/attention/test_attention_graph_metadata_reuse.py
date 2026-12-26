@@ -9,8 +9,17 @@ import torch
 
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
-from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.layers.attention.flashinfer_backend import (
+    FlashInferAttnBackend,
+    FlashInferIndicesUpdaterPrefill,
+    WrapperDispatch,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    _SPLIT_PREFIX_VARIANT,
+    PrefillCudaGraphRunner,
+)
+from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -80,6 +89,169 @@ class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
                     2, 8, ForwardMode.DLLM_EXTEND, None
                 )
                 self.assertEqual(backend.forward_metadata.use_ragged, not use_paged)
+
+    def test_full_cg_prefill_uses_ragged_gate_conditions(self):
+        def make_backend(**overrides):
+            b = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
+            defaults = dict(
+                skip_prefill=False,
+                flashinfer_kv_cache_dtype=torch.float8_e4m3fn,
+                prefill_ragged_backend="fa2",
+                dispatch_reason=None,
+                is_multimodal=False,
+                enable_mis=False,
+                enable_deterministic=False,
+                use_paged=False,
+                prefill_uses_dequant_workspace=False,
+            )
+            defaults.update(overrides)
+            for k, v in defaults.items():
+                setattr(b, k, v)
+            return b
+
+        self.assertTrue(make_backend()._full_cg_prefill_uses_ragged())
+        self.assertTrue(make_backend().supports_full_cuda_graph_split_prefix)
+        self.assertTrue(
+            make_backend(
+                flashinfer_kv_cache_dtype=torch.float8_e5m2
+            )._full_cg_prefill_uses_ragged()
+        )
+        for bad_kwargs in (
+            dict(skip_prefill=True),
+            dict(flashinfer_kv_cache_dtype=torch.bfloat16),
+            dict(flashinfer_kv_cache_dtype=torch.float16),
+            dict(prefill_ragged_backend="cutlass"),
+            dict(prefill_ragged_backend="auto"),
+            dict(dispatch_reason=WrapperDispatch.SLIDING_WINDOW),
+            dict(dispatch_reason=WrapperDispatch.CROSS_ATTENTION),
+            dict(is_multimodal=True),
+            dict(enable_mis=True),
+            dict(enable_deterministic=True),
+            dict(use_paged=True),
+            dict(prefill_uses_dequant_workspace=True),
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                b = make_backend(**bad_kwargs)
+                self.assertFalse(b._full_cg_prefill_uses_ragged())
+                self.assertFalse(b.supports_full_cuda_graph_split_prefix)
+
+    def test_full_cg_prefill_skip_paged_skips_paged_planning_and_rejects_swa(self):
+        updater = FlashInferIndicesUpdaterPrefill.__new__(
+            FlashInferIndicesUpdaterPrefill
+        )
+        updater.num_qo_heads = 4
+        updater.num_kv_heads = 2
+        updater.head_dim = 256
+        updater.q_data_type = torch.bfloat16
+        updater.data_type = torch.float8_e4m3fn
+        updater.kv_indptr = [torch.zeros(5, dtype=torch.int32)]
+        updater.qo_indptr = [torch.zeros(5, dtype=torch.int32)]
+        updater.kv_last_page_len = torch.ones(4, dtype=torch.int32)
+        updater._swa_kv_pool = None
+        updater._swa_space = None
+        updater.prefill_wrappers_ragged = [Mock()]
+        updater.attn_backend = SimpleNamespace(
+            runner_ids=SimpleNamespace(
+                reads_are_translated=False, pack_read_stream=Mock()
+            ),
+            dq_paged_kernel_lens=None,
+        )
+
+        custom_ragged = Mock()
+        paged = Mock()
+        updater.update_single_wrapper(
+            req_pool_indices=torch.arange(4, dtype=torch.int64),
+            seq_lens=torch.tensor([16, 8, 0, 0], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([16, 8, 0, 0], dtype=torch.int64),
+            seq_lens_sum=24,
+            prefix_lens=torch.zeros(4, dtype=torch.int64),
+            prefill_wrappers=[paged],
+            use_ragged=True,
+            encoder_lens=None,
+            spec_info=None,
+            ragged_wrappers=[custom_ragged],
+            skip_paged=True,
+            plan=None,
+        )
+        custom_ragged.begin_forward.assert_called_once()
+        updater.prefill_wrappers_ragged[0].begin_forward.assert_not_called()
+        paged.begin_forward.assert_not_called()
+        updater.attn_backend.runner_ids.pack_read_stream.assert_not_called()
+        torch.testing.assert_close(
+            custom_ragged.begin_forward.call_args.args[0],
+            torch.tensor([0, 16, 24, 24, 24], dtype=torch.int32),
+        )
+
+        # Sliding-window and cross-attention planners must reject split-prefix args.
+        for fn in (updater.update_sliding_window, updater.update_cross_attention):
+            for extra in (dict(ragged_wrappers=[custom_ragged]), dict(skip_paged=True)):
+                with self.subTest(fn=fn.__name__, extra=extra):
+                    with self.assertRaises(ValueError):
+                        fn(
+                            req_pool_indices=torch.arange(2),
+                            seq_lens=torch.tensor([4, 4]),
+                            seq_lens_cpu=torch.tensor([4, 4]),
+                            seq_lens_sum=8,
+                            prefix_lens=torch.zeros(2, dtype=torch.int64),
+                            prefill_wrappers=[paged, paged],
+                            use_ragged=True,
+                            encoder_lens=None,
+                            spec_info=None,
+                            plan=None,
+                            **extra,
+                        )
+
+    def test_split_prefix_variant_shape_key_respects_local_and_dp_prefix(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_chunked_prefix = False
+        runner._capture_split_prefix_variant = True
+
+        fresh = SimpleNamespace(
+            extend_prefix_lens_cpu=[0, 0],
+            dp_prefill_cuda_graph_max_prefix_len=0,
+        )
+        self.assertEqual(
+            runner._shape_key(64, fresh), ShapeKey(size=64, variant_label=None)
+        )
+
+        local_prefixed = SimpleNamespace(
+            extend_prefix_lens_cpu=[0, 32],
+            dp_prefill_cuda_graph_max_prefix_len=0,
+        )
+        self.assertEqual(
+            runner._shape_key(64, local_prefixed),
+            ShapeKey(size=64, variant_label=_SPLIT_PREFIX_VARIANT),
+        )
+
+        # Even if this DP rank is fresh, a peer DP rank with a prefix forces
+        # the prefixed variant so all ranks stay in collective lockstep.
+        dp_prefixed = SimpleNamespace(
+            extend_prefix_lens_cpu=[0, 0],
+            dp_prefill_cuda_graph_max_prefix_len=128,
+        )
+        self.assertEqual(
+            runner._shape_key(64, dp_prefixed),
+            ShapeKey(size=64, variant_label=_SPLIT_PREFIX_VARIANT),
+        )
+
+    def test_init_cuda_graph_state_preserves_full_cg_prefill_wrappers(self):
+        backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
+        backend.decode_cuda_graph_metadata = {}
+        backend.prefill_cuda_graph_metadata = {}
+        backend.draft_extend_cuda_graph_metadata = {}
+        paged = [object()]
+        ragged = [object()]
+        backend.full_cg_prefill_wrappers = paged
+        backend.full_cg_prefill_ragged_wrappers = ragged
+        backend.num_wrappers = 1
+        backend.max_kv_len = 4
+        backend.skip_prefill = True
+        backend.use_sliding_window_kv_pool = False
+        backend.init_cuda_graph_state(
+            4, 4, kv_indices_buf=torch.zeros(16, dtype=torch.int32)
+        )
+        self.assertIs(backend.full_cg_prefill_wrappers, paged)
+        self.assertIs(backend.full_cg_prefill_ragged_wrappers, ragged)
 
     def test_mla_replay_refreshes_shared_wrappers_until_the_state_is_reinitialized(
         self,
