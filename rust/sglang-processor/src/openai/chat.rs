@@ -448,6 +448,9 @@ pub fn lower_chat(
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
         || raw
+            .get("web_search_options")
+            .is_some_and(|v| !v.is_null())
+        || raw
             .get("messages")
             .and_then(Value::as_array)
             .is_some_and(|m| {
@@ -1771,6 +1774,22 @@ mod tests {
         ] {
             assert_eq!(unsupported(message(kept.clone())), None, "{kept}");
         }
+    }
+
+    /// Python serves `web_search_options` with built-in web tools or rejects
+    /// it explicitly; lowering must not silently drop it, so the request
+    /// goes to the engine. An explicit null is the default and lowers.
+    #[test]
+    fn web_search_options_go_to_the_engine() {
+        let settings = OpenAiSettings::default();
+        for options in [json!({}), json!({"search_context_size": "low"})] {
+            assert_eq!(
+                lower(json!({"web_search_options": options.clone()}), &settings).err(),
+                Some("unsupported_chat_feature"),
+                "{options}"
+            );
+        }
+        assert!(lower(json!({"web_search_options": null}), &settings).is_ok());
     }
 
     #[test]
