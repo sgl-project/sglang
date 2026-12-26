@@ -65,6 +65,22 @@ for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
     )
 del _name
 
+register_op(
+    "gemm.fp8_scaled_mm_cpu",
+    KernelBackend.AOT,
+    frozenset({CapabilityRequirement.CPU}),
+    target="sglang.kernels.ops.gemm:fp8_scaled_mm_cpu",
+)
+
+
+def fp8_scaled_mm_cpu(x, weight, scales, block_size, bias, input_scale=None):
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+        x, weight, scales, block_size, bias, x.dtype, True, input_scale
+    )
+
 
 def npu_w8a8_block_fp8_linear(
     input: torch.Tensor,
@@ -485,6 +501,7 @@ __all__ = [
     "dual_gemm_swiglu_fp8",
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
+    "fp8_scaled_mm_cpu",
     "kimi_k3_tiny_gemm",
     "low_latency_mxfp8_linear",
     "low_latency_mxfp8_supported",
@@ -645,6 +662,16 @@ for _op, _target in (
         target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
+# gfx942: the small-M FP8 block-scale linear with fused activation quant
+# that fp8_utils tries before the aiter quant + CK GEMM pair; registered for inventory.
+register_op(
+    "gemm.smallm_fp8_bs_linear_gfx942",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target=(
+        "sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942:try_smallm_fp8_bs_linear"
+    ),
+)
 register_op(
     "gemm.project_active_codebook_logits",
     KernelBackend.TRITON,
