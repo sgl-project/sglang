@@ -6,6 +6,7 @@ import logging
 from typing import Iterable, List, Optional, Set, Tuple
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -38,6 +39,9 @@ from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
     UnlimitedOcrCropTransfer,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
+from sglang.srt.models.unlimited_ocr_v2_support.packed_projections import (
+    pack_projections,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 
@@ -126,6 +130,10 @@ class UnlimitedOCRV2Attention(nn.Module):
         # training starts from; the checkpoint always carries it in head_cls mode.
         self.head_cls = nn.Parameter(torch.zeros(self.idx_head_dim))
 
+        # Set by fuse_projections() once weights are loaded.
+        self.qkv_index_weight: Optional[torch.Tensor] = None
+        self._qkv_index_sizes: Tuple[int, ...] = ()
+
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -136,6 +144,20 @@ class UnlimitedOCRV2Attention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
+    def fuse_projections(self) -> None:
+        """Run q/k/v and both router projections as one GEMM when they allow it."""
+        packed = pack_projections(
+            [
+                self.q_proj,
+                self.k_proj,
+                self.v_proj,
+                self.index_q_proj,
+                self.index_k_proj,
+            ]
+        )
+        if packed is not None:
+            self.qkv_index_weight, self._qkv_index_sizes = packed
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -145,17 +167,24 @@ class UnlimitedOCRV2Attention(nn.Module):
         """Project q/k/v and index branches, apply page2d RoPE, then attend."""
         backend = get_attn_backend()
         num_tokens = hidden_states.shape[0]
-        q, _ = self.q_proj(hidden_states)
-        k, _ = self.k_proj(hidden_states)
-        v, _ = self.v_proj(hidden_states)
-        idx_q, _ = self.index_q_proj(hidden_states)
-        idx_k, _ = self.index_k_proj(hidden_states)
-        idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
-            num_tokens, self.idx_head_dim
-        )
-        idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
-            num_tokens, self.idx_head_dim
-        )
+        if self.qkv_index_weight is not None:
+            # One GEMM for q/k/v and both router projections instead of five.
+            qkvi = F.linear(hidden_states, self.qkv_index_weight)
+            q, k, v, idx_q, idx_k = qkvi.split(self._qkv_index_sizes, dim=-1)
+            idx_q = self.index_q_norm(idx_q)
+            idx_k = self.index_k_norm(idx_k)
+        else:
+            q, _ = self.q_proj(hidden_states)
+            k, _ = self.k_proj(hidden_states)
+            v, _ = self.v_proj(hidden_states)
+            idx_q, _ = self.index_q_proj(hidden_states)
+            idx_k, _ = self.index_k_proj(hidden_states)
+            idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
+                num_tokens, self.idx_head_dim
+            )
+            idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
+                num_tokens, self.idx_head_dim
+            )
 
         # page2d: one cos/sin table per branch per step, shared by all layers.
         # No 1D-rope fallback; a step with no coordinates is the dummy run.
@@ -537,6 +566,8 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             shadowed,
         )
         self.post_load_weights()
+        for layer in self.model.model.layers:
+            layer.self_attn.fuse_projections()
 
     def post_load_weights(self):
         """CPU-AMX repacking for the MoE experts; no-op on GPU."""
