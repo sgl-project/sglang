@@ -3293,6 +3293,83 @@ class TestSSLArgs(unittest.TestCase):
                         )
 
     @patch("os.path.isfile", return_value=True)
+    def test_ssl_port_is_the_rust_frontends_tls_listener(self, _mock_isfile):
+        https = dict(
+            ssl_keyfile="server.pem", ssl_certfile="server.pem", ssl_port=31000
+        )
+        mtls = dict(
+            https,
+            ssl_client_auth="required",
+            ssl_ca_certs="ca.pem",
+            ssl_allowed_client_identities=["spiffe://example.org/router"],
+        )
+        with envs.SGLANG_RUST_SERVER.override(False):
+            for kwargs in (https, mtls):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, "Rust frontend only for now"),
+                ):
+                    self._validate_ssl(**kwargs)
+        with envs.SGLANG_RUST_SERVER.override(True):
+            # The plaintext --port stays the server's own URL.
+            server_args = self._validate_ssl(
+                **mtls,
+                plaintext_listener_routes="probe",
+                enable_ssl_refresh=True,
+                enable_http2=True,
+            )
+            self.assertEqual(server_args.url(), "http://127.0.0.1:30000")
+            # --ssl-client-auth none (the default): HTTPS without a client CA.
+            self._validate_ssl(**https)
+            # '*' alone: any client certificate from --ssl-ca-certs.
+            self._validate_ssl(**{**mtls, "ssl_allowed_client_identities": ["*"]})
+            for kwargs, error in (
+                ({**mtls, "ssl_ca_certs": None}, "needs --ssl-ca-certs"),
+                (
+                    {**mtls, "ssl_allowed_client_identities": None},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {**mtls, "ssl_allowed_client_identities": []},
+                    "needs --ssl-allowed-client-identities",
+                ),
+                (
+                    {
+                        **mtls,
+                        "ssl_allowed_client_identities": [
+                            "*",
+                            "spiffe://example.org/router",
+                        ],
+                    },
+                    "must be its only entry",
+                ),
+                # Identities, a client CA or probe mode without client auth.
+                (
+                    {**https, "ssl_allowed_client_identities": ["x"]},
+                    "requires --ssl-client-auth required",
+                ),
+                ({**https, "ssl_ca_certs": "ca.pem"}, "would ignore it"),
+                (
+                    {**https, "plaintext_listener_routes": "probe"},
+                    "requires --ssl-port with --ssl-client-auth required",
+                ),
+                ({**mtls, "ssl_port": 30000}, "must differ from --port"),
+                # The encoder server would serve plaintext only.
+                ({**https, "encoder_only": True}, "not supported with --encoder-only"),
+                (
+                    {"ssl_keyfile": "server.pem", "ssl_certfile": "server.pem"},
+                    "serves TLS only on --ssl-port",
+                ),
+                ({"ssl_client_auth": "required"}, "requires --ssl-port"),
+                ({"plaintext_listener_routes": "probe"}, "requires --ssl-port"),
+            ):
+                with (
+                    self.subTest(kwargs=kwargs),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    self._validate_ssl(**kwargs)
+
+    @patch("os.path.isfile", return_value=True)
     def test_enable_ssl_refresh_with_ssl_accepted(self, _mock_isfile):
         server_args = self._validate_ssl(
             ssl_keyfile="key.pem",
@@ -5348,6 +5425,16 @@ class TestGrpcServerArgs(CustomTestCase):
         with self.assertRaises(ValueError):
             handle_grpc_args(sa)
 
+    def test_native_grpc_rejects_a_probe_only_plaintext_listener(self):
+        # The gRPC listener has no TLS; SGLANG_GRPC_PORT counts as --grpc-port.
+        sa = self._args(plaintext_listener_routes="probe")
+        with (
+            envs.SGLANG_GRPC_PORT.override(45000),
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "--plaintext-listener-routes probe"),
+        ):
+            handle_grpc_args(sa)
+
     def test_native_grpc_rejects_admin_key_from_env(self):
         sa = self._args(grpc_port=40000)
         with envs.SGLANG_ADMIN_API_KEY.override("secret"):
@@ -6433,11 +6520,7 @@ class TestLazyReexports(CustomTestCase):
 class TestRustServerUnsupportedArgs(CustomTestCase):
     # A non-default CLI setting for every refused argument.
     REFUSED = {
-        "ssl_keyfile": ["--ssl-keyfile", "key.pem"],
-        "ssl_certfile": ["--ssl-certfile", "cert.pem"],
-        "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
-        "enable_ssl_refresh": ["--enable-ssl-refresh"],
         "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],

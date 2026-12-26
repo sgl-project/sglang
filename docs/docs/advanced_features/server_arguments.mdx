@@ -229,6 +229,18 @@ Please consult the documentation below and [server_args.py](https://github.com/s
 `--host` defaults to `127.0.0.1`. Before binding to `0.0.0.0` or exposing the port beyond a trusted network, set `--api-key`: without it, anyone who can reach the port can send requests. Set `--admin-api-key` only if you need the control endpoints it unlocks (weight updates, LoRA loading, profiling), and keep it separate from `--api-key`.
 </Warning>
 
+On the Rust frontend `--port` is always plaintext, and every `--ssl-*` flag configures the `--ssl-port` listener:
+
+| Flags | `--port` | `--ssl-port` |
+|---|---|---|
+| no `--ssl-*` flag | plaintext | not served |
+| `--ssl-port` with `--ssl-certfile` and `--ssl-keyfile` (`--ssl-client-auth none`, the default) | plaintext | HTTPS, no client certificate requested |
+| plus `--ssl-client-auth required`, `--ssl-ca-certs` and `--ssl-allowed-client-identities` | plaintext | HTTPS; the client certificate must chain to the CA and carry an allowed identity (`*` alone: any certificate from the CA) |
+| plus `--plaintext-listener-routes probe` | to other hosts only probes, `/metrics`, the PD bootstrap registry and the DP relay; this host keeps every route | as above |
+| `--ssl-certfile` without `--ssl-port` | refused at startup | not served |
+
+The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--ssl-keyfile` serve HTTPS on `--port`, and it refuses `--ssl-port` and `--ssl-client-auth required`.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "25%"}} />
@@ -328,6 +340,30 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable automatic SSL certificate hot-reloading when cert/key files change on disk. Requires `--ssl-certfile` and `--ssl-keyfile`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-port`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve every route over TLS on this port, beside `--port`, which stays plaintext. Every `--ssl-*` flag configures this listener: `--ssl-certfile` and `--ssl-keyfile` (which may name one PEM holding both), `--enable-ssl-refresh`, and `--ssl-client-auth` with `--ssl-ca-certs` and `--ssl-allowed-client-identities`. Like `--port`, a DP rank's listener adds its port offset. Rust frontend (SGLANG_RUST_SERVER=1) only for now: the Python frontend keeps its legacy TLS on `--port` from `--ssl-certfile` and `--ssl-keyfile`, and the Rust frontend refuses those without `--ssl-port`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-client-auth`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The client certificate `--ssl-port` asks for. 'none': plain HTTPS, no client certificate requested. 'required': every client must present a certificate that chains to `--ssl-ca-certs` and carries one of `--ssl-allowed-client-identities`. Rust frontend only for now.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>required</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-allowed-client-identities`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The client identities `--ssl-client-auth` required accepts, compared exactly, and needs. By default a client certificate's identities are its URI SANs without their query; a model package may read them its own way. Engines that call each other's TLS listeners present their own `--ssl-certfile`, so list their identities too. The single value '*' accepts any client certificate that chains to `--ssl-ca-certs`: use it only with a private CA that signs nothing but your serving fleet, since with a company-wide CA it admits any holder of a certificate.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: List[str]</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--plaintext-listener-routes`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>What the plaintext `--port` listener serves to peers on other hosts. 'all': every route. 'probe' (requires `--ssl-port` with `--ssl-client-auth` required, refuses `--grpc-port`): only health probes, /metrics, the PD bootstrap registry and the DP relay; every other route answers 403 and is served on `--ssl-port`. Peers on this host (loopback) get every route either way.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`all`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>all</code>, <code>probe</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-http-worker-reuseport`</td>
