@@ -8,6 +8,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+# Loaded before any test stubs aiter submodules: the dispatchers import the real
+# aiter.fused_moe on ROCm, which fails against a partial stub.
+import sglang.srt.layers.moe.token_dispatcher  # noqa: F401
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
