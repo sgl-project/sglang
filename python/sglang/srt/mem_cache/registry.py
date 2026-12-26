@@ -151,6 +151,14 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
             os.environ["FLEXKV_CONFIG_PATH"] = get_memory().flexkv_config_file
         return _flexkv_factory(ctx)
 
+    if ctx.enable_hierarchical_cache:
+        # A platform may serve HiCache with its own prefix cache.
+        from sglang.srt.platforms import current_platform
+
+        factory = current_platform.get_hicache_radix_cache_factory(ctx)
+        if factory is not None:
+            return factory(ctx)
+
     return create_unified_radix_cache(ctx)
 
 
