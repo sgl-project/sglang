@@ -876,6 +876,9 @@ class Envs:
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Free the SWA window a chunked prefill's checkpoint leaves at its previous
+    # anchor once a later insert of the same request moves its lock past it.
+    SGLANG_OPT_UNIFIED_CACHE_RELEASE_SUPERSEDED_SWA_WINDOW = EnvBool(False)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
