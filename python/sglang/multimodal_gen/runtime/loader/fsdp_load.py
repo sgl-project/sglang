@@ -48,7 +48,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
 from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
 )
-from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
+from sglang.multimodal_gen.runtime.loader.host_spill import (
+    HostSpill,
+    should_spill_transformed_weights,
+)
 from sglang.multimodal_gen.runtime.loader.quantization import (
     process_model_weights_after_loading,
 )
@@ -65,9 +68,6 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
-    host_copies_are_redundant,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -367,12 +367,13 @@ def maybe_load_fsdp_model(
         weight_dir_list
         and weights_iterator is None
         and weight_load_plan.checkpoint_load_device.type == "cpu"
-        and host_copies_are_redundant()
+        and should_spill_transformed_weights(weight_dir_list)
     ):
         # Compatible tensors stay on the checkpoint mapping; the fused and
-        # reordered ones are materialized. On a shared pool their anonymous
-        # copies are never reclaimable (10.4 GiB for the H3 DiT's fused
-        # q/k/v), so they are materialized into file mappings instead.
+        # reordered ones are materialized. Their anonymous copies are never
+        # reclaimable (10.4 GiB for the H3 DiT's fused q/k/v): on a shared
+        # pool, or on a discrete host too small for the whole checkpoint,
+        # they are materialized into file mappings instead.
         host_spill = HostSpill.for_checkpoint(weight_dir_list)
     defer_cpu_placement = bool(
         component_starts_on_cpu
