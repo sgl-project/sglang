@@ -354,6 +354,28 @@ def _build_kv_event_metadata(operation: PrefetchOperation, hit_pages: int) -> No
         )
 
 
+def _reject_unstorable_fp4_host_pools(storage_backend: str, entries) -> None:
+    """Raise before attaching a file backend that cannot store a token-scaled FP4
+    host pool, so a refused attach leaves no backend behind."""
+    from sglang.srt.mem_cache.pool_host.mha_fp4 import MHATokenToKVPoolFP4Host
+
+    for entry in entries:
+        if not isinstance(entry.host_pool, MHATokenToKVPoolFP4Host):
+            continue
+        if storage_backend == "file":
+            raise entry.host_pool.flat_storage_error()
+        if storage_backend == "fast_file":
+            from sglang.srt.mem_cache.storage.fast_file.fast_file_store import (
+                HiCacheFastFile,
+            )
+
+            if (
+                entry.host_pool.layout == "layer_first"
+                or not HiCacheFastFile.supports_vector_io()
+            ):
+                raise entry.host_pool.flat_storage_error()
+
+
 def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
     """Backup-write metadata: trace ids and, if any, the pages' event identities."""
     fields = _storage_trace_extra(operation, include_request_id=False)
@@ -550,6 +572,10 @@ class HybridCacheController(BaseHiCacheController):
                 f"Storage backend {storage_backend!r} requires separate host pools. "
                 "Restart with this backend selected to create compatible host pools."
             )
+        _reject_unstorable_fp4_host_pools(
+            storage_backend,
+            (*self.mem_pool_host.entry_map.values(), *(host_pools or ())),
+        )
         enable_pp_ticket = (
             self.host_memory_mode == "buffer_only"
             and self.pp_group is not None

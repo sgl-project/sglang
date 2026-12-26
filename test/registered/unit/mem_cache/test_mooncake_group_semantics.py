@@ -89,8 +89,14 @@ def _fake_pool_host_module():
 
 
 def _fake_host_pool_modules():
+    class MHATokenToKVPoolFP4Host:
+        pass
+
+    pool_host_fp4 = types.ModuleType("sglang.srt.mem_cache.pool_host.mha_fp4")
+    pool_host_fp4.MHATokenToKVPoolFP4Host = MHATokenToKVPoolFP4Host
     return {
         "sglang.srt.mem_cache.pool_host": _fake_pool_host_module(),
+        "sglang.srt.mem_cache.pool_host.mha_fp4": pool_host_fp4,
         "sglang.srt.mem_cache.pool_host.mla": _fake_pool_host_mla_module(),
     }
 
@@ -963,6 +969,7 @@ class TestMooncakeGroupSemantics(CustomTestCase):
 
         class RecordingKVDraftPool:
             page_size = 1
+            storage_format_tag = None
 
             def __init__(self):
                 self.kv_buffer = torch.empty((128,), dtype=torch.uint8)

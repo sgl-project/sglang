@@ -9,6 +9,10 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4MXBlock16KVCacheMethod,
+    UnquantizedKVCacheMethod,
+)
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import (
@@ -27,6 +31,9 @@ def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
     """A plain MHA pool with FP4-style per-token scale rows; only the buffers
     get/load_cpu_copy and the PD registration read are set up."""
     pool = object.__new__(MHATokenToKVPool)
+    pool.quant_method = (
+        FP4MXBlock16KVCacheMethod() if scales else UnquantizedKVCacheMethod()
+    )
     pool.layer_num = LAYERS
     pool.start_layer = 0
     pool.page_size = PAGE
