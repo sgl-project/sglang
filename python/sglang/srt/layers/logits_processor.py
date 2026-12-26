@@ -593,6 +593,14 @@ class LogitsMetadata:
         )
 
 
+try:
+    from sgl_kernel_npu.activation.gathered_shards_cast import (
+        gathered_shards_to_fp32 as _npu_gathered_shards_to_fp32,
+    )
+except ImportError:
+    _npu_gathered_shards_to_fp32 = None
+
+
 def gathered_shards_to_float32(
     logits: torch.Tensor,
     out: Optional[torch.Tensor] = None,
@@ -613,8 +621,11 @@ def gathered_shards_to_float32(
     if rows == 0:
         return out
     gathered = logits.permute(1, 0, 2)
-    if (logits.is_cuda or logits.device.type == "npu") and gathered.is_contiguous():
-        return gathered_softcap_logits(gathered, None, out)
+    if gathered.is_contiguous():
+        if logits.is_cuda:
+            return gathered_softcap_logits(gathered, None, out)
+        if logits.device.type == "npu" and _npu_gathered_shards_to_fp32 is not None:
+            return _npu_gathered_shards_to_fp32(gathered, out)
     flat = logits.reshape(rows, num_shards * shard_width)[:, :width].float()
     return out.copy_(flat)
 
@@ -1993,7 +2004,13 @@ class LogitsProcessor(nn.Module):
         """Whether _copy_logits_to_buffer lays the gathered [rows, attn_tp, shard]
         logits out as [rows, vocab] in its float32 cast, saving a copy."""
         return (
-            (logits.is_cuda or logits.device.type == "npu")
+            (
+                logits.is_cuda
+                or (
+                    logits.device.type == "npu"
+                    and _npu_gathered_shards_to_fp32 is not None
+                )
+            )
             and logits.dtype in (torch.float16, torch.bfloat16)
             and not self.final_logit_softcapping
             and not self.do_tensor_parallel_all_gather_dp_attn

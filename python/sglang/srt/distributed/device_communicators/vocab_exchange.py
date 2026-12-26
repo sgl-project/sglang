@@ -13,6 +13,13 @@ from typing import Optional
 import torch
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
+
+try:
+    from sgl_kernel_npu.activation.gathered_shards_cast import (
+        gathered_shards_to_fp32 as _npu_gathered_shards_to_fp32,
+    )
+except ImportError:
+    _npu_gathered_shards_to_fp32 = None
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     v2_push_slot_bytes,
 )
@@ -96,8 +103,14 @@ def row_all_to_all(
         )
     if local_rows == 0:
         return out
-    if stacked.is_cuda or (stacked.device.type == "npu" and softcap is None):
+    if stacked.is_cuda:
         return gathered_softcap_logits(stacked, softcap, out)
+    if (
+        stacked.device.type == "npu"
+        and softcap is None
+        and _npu_gathered_shards_to_fp32 is not None
+    ):
+        return _npu_gathered_shards_to_fp32(stacked, out)
     full = stacked[:, :local_rows].permute(1, 0, 2).reshape(local_rows, -1)
     full = full[:, :vocab_size].float()
     if softcap:
