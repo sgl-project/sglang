@@ -73,11 +73,30 @@ class TestAllocExtend(CustomTestCase):
 
     def test_page_count_is_computed_when_omitted(self):
         allocator = _allocator()
+        with patch.object(
+            mod, "get_num_new_pages", wraps=mod.get_num_new_pages
+        ) as get_pages:
+            out = allocator.alloc_extend(
+                prefix_lens=torch.tensor([0]),
+                prefix_lens_cpu=torch.tensor([0]),
+                seq_lens=torch.tensor([3]),
+                seq_lens_cpu=torch.tensor([3]),
+                last_loc=torch.tensor([-1]),
+                extend_num_tokens=3,
+            )
+        self.assertIsNotNone(out)
+        self.assertEqual(out.shape, (3,))
+        get_pages.assert_called_once()
+        self.alloc_extend_indices.assert_called_once()
+        self.assertEqual(len(allocator.free_pages), 7)
+
+    def test_page_count_falls_back_when_cpu_lens_missing(self):
+        allocator = _allocator()
         out = allocator.alloc_extend(
             prefix_lens=torch.tensor([0]),
-            prefix_lens_cpu=torch.tensor([0]),
+            prefix_lens_cpu=None,
             seq_lens=torch.tensor([3]),
-            seq_lens_cpu=torch.tensor([3]),
+            seq_lens_cpu=None,
             last_loc=torch.tensor([-1]),
             extend_num_tokens=3,
         )
@@ -127,12 +146,16 @@ class TestAllocExtend(CustomTestCase):
 class TestAllocDecode(CustomTestCase):
     def test_no_new_page_returns_next_slot(self):
         allocator = _allocator()
-        out = allocator.alloc_decode(
-            seq_lens=torch.tensor([3]),
-            seq_lens_cpu=torch.tensor([3]),
-            last_loc=torch.tensor([4]),
-        )
+        with patch.object(
+            torch, "cumsum", side_effect=AssertionError("cumsum should not run")
+        ):
+            out = allocator.alloc_decode(
+                seq_lens=torch.tensor([3]),
+                seq_lens_cpu=torch.tensor([3]),
+                last_loc=torch.tensor([4]),
+            )
         self.assertIsNotNone(out)
+        self.assertEqual(out.dtype, torch.int32)
         self.assertTrue(torch.equal(out, torch.tensor([5], dtype=torch.int32)))
         self.assertEqual(len(allocator.free_pages), 8)
 
