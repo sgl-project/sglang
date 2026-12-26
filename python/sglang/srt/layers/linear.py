@@ -1745,6 +1745,11 @@ class RowParallelLinear(LinearBase):
                 # Fallback for parameters that don't accept additional args
                 param.load_row_parallel_weight(loaded_weight)
 
+    @staticmethod
+    def _defer_bias(context) -> bool:
+        """All TP ranks must run the same GEMM inside a symmetric pool."""
+        return isinstance(context, SymmetricMemoryContext)
+
     def forward(
         self,
         input_,
@@ -1791,7 +1796,7 @@ class RowParallelLinear(LinearBase):
         # Keep the GEMM identical on every rank inside the symmetric pool, so
         # that pool growth and segment registration stay collective. The
         # rank-0-only bias is added after the context.
-        defer_bias = bias_ is not None and isinstance(symm_ctx, SymmetricMemoryContext)
+        defer_bias = bias_ is not None and self._defer_bias(symm_ctx)
         gemm_bias = None if defer_bias else bias_
         with symm_ctx:
             if output_tensor is None:
