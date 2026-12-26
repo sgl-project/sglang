@@ -470,6 +470,27 @@ class PrefillAdder:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
+    @staticmethod
+    def _image_atomic_extend_len(req: Req, prefix_len: int, extend_len: int) -> int:
+        """Extend a chunk cut so no image beginning in it is split."""
+        mm_inputs = getattr(req, "multimodal_inputs", None)
+        if mm_inputs is None or not mm_inputs.requires_atomic_image_spans:
+            return extend_len
+
+        image_spans = sorted(
+            (begin, end)
+            for item in mm_inputs.mm_items
+            if item.is_image() and item.offsets is not None
+            for begin, end in item.offsets
+        )
+        chunk_end = prefix_len + extend_len
+        for im_begin, im_end in image_spans:
+            if prefix_len <= im_begin < chunk_end <= im_end:
+                # Offsets are inclusive. Advancing the end may reach another
+                # image, so spans are visited in prompt order.
+                chunk_end = im_end + 1
+        return min(chunk_end, len(req.full_untruncated_fill_ids)) - prefix_len
+
     @capacity_decision
     def budget_state(self):
         no_token = self.chunked_req_waits or not self.memory_budget.admits_more()
@@ -739,10 +760,11 @@ class PrefillAdder:
             continuation=True,
             commit_unfinished=rest > 0,
         )
-        # fit_chunk has already checked everything except a request slot reserve.
+        # fit_chunk has already checked everything except a request slot reserve
+        # or an image span that the atomic cut expanded past the fit.
         if (
             new_len
-            and slot_reserve
+            and (slot_reserve or new_len > chunk_limit)
             and not self.memory_budget.can_allocate_prefill(cost)
         ):
             self.chunked_req_waits = True
@@ -817,6 +839,7 @@ class PrefillAdder:
         if _rem_tokens is None:
             return None
         new_len = self.cuts.continuation_length(_rem_tokens, cand_extend_input_len)
+        new_len = self._image_atomic_extend_len(req, req.prefix_len, new_len)
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
@@ -1299,6 +1322,7 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         is_chunked = False
+        expanded_image = False
         max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
         tile_tokens = input_tokens
         if block is not None:
@@ -1330,8 +1354,14 @@ class PrefillAdder:
             )
             if not extend_len:
                 return AddReqResult.OTHER
-            is_chunked = True
-            max_new_tokens = 0
+            # The image mask needs the whole span in one forward, including
+            # its last row. Recheck KV capacity if the original cut moved.
+            nominal_len = extend_len
+            extend_len = self._image_atomic_extend_len(req, prefix_len, nominal_len)
+            expanded_image = extend_len > nominal_len
+            is_chunked = prefix_len + extend_len < len(req.full_untruncated_fill_ids)
+            if is_chunked:
+                max_new_tokens = 0
             tile_tokens = extend_len
 
         cost = self._price_prefill(
@@ -1348,7 +1378,7 @@ class PrefillAdder:
         )
         if (
             block is None
-            and self.memory_budget.requires_final_shape_check
+            and (expanded_image or self.memory_budget.requires_final_shape_check)
             and not self.memory_budget.can_allocate_prefill(cost)
         ):
             return AddReqResult.NO_TOKEN

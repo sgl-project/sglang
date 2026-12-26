@@ -837,6 +837,9 @@ class MultimodalInputs:
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
 
+    # Only models with bidirectional attention within an image opt in.
+    requires_atomic_image_spans: bool = False
+
     # exclusive token position before which streaming-session media payloads
     # were evicted; stays 0 for non-session and non-evicted requests
     released_mm_before_pos: int = 0
@@ -1046,6 +1049,7 @@ class MultimodalInputs:
         return image_tokens, audio_tokens, video_tokens
 
     def merge(self, other: MultimodalInputs):
+        self.requires_atomic_image_spans |= other.requires_atomic_image_spans
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
         if other.released_mm_before_pos > self.released_mm_before_pos:
