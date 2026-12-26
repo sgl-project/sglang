@@ -22,6 +22,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
+    detect_local_fasth3_repo_id,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
@@ -32,6 +35,29 @@ from sglang.multimodal_gen.runtime.platforms import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+MINIMAX_H3_REPO_ID = "MiniMaxAI/MiniMax-H3"
+
+
+def minimax_h3_local_repo_id(model_path: str) -> str | None:
+    """Identify a local MiniMax-H3 or FastH3 checkpoint from its metadata files."""
+    if not os.path.isdir(model_path):
+        return None
+    index_path = os.path.join(model_path, "model_index.json")
+    if os.path.isfile(index_path):
+        try:
+            with open(index_path, encoding="utf-8") as f:
+                index = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if (
+            isinstance(index, dict)
+            and index.get("_class_name") == "MiniMaxH3ModularPipeline"
+        ):
+            return MINIMAX_H3_REPO_ID
+        return None
+    return detect_local_fasth3_repo_id(model_path)
+
 
 # Per-rank default pinned-host tier budget across all loaded H3 DiTs (GB).
 # Dual-DiT deployments (fl2va+ref2va) divide this equally so total host pin
@@ -662,6 +688,7 @@ __all__ = [
     "MiniMaxH3PipelineConfig",
     "PiH3PipelineConfig",
     "PikaH3FlexPipelineConfig",
+    "minimax_h3_local_repo_id",
 ]
 
 

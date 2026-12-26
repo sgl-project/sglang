@@ -160,6 +160,36 @@ def _normalize_model_overlay_registry(
     return normalized
 
 
+FASTH3_8STEP_V2_REPO_ID = "FastVideo/FastVideo-FastH3-8-Step-V2"
+FASTH3_OMNI_8STEP_V1_REPO_ID = "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
+_FASTH3_INFERENCE_SCHEMA_VERSION = "fasth3-inference-contract-v1"
+
+
+def detect_local_fasth3_repo_id(model_path: str) -> str | None:
+    """Identify a local FastH3 source directory from its fastvideo_inference.json."""
+    if not os.path.isdir(model_path):
+        return None
+    if os.path.isfile(os.path.join(model_path, "model_index.json")):
+        return None
+    metadata_path = os.path.join(model_path, "fastvideo_inference.json")
+    if not os.path.isfile(metadata_path):
+        return None
+    try:
+        with open(metadata_path, encoding="utf-8") as f:
+            metadata = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    if metadata.get("schema_version") != _FASTH3_INFERENCE_SCHEMA_VERSION:
+        return None
+    if metadata.get("model_id") == FASTH3_8STEP_V2_REPO_ID:
+        return FASTH3_8STEP_V2_REPO_ID
+    if metadata.get("model_type") == "ref2va":
+        return FASTH3_OMNI_8STEP_V1_REPO_ID
+    return None
+
+
 def resolve_model_overlay(model_name_or_path: str) -> dict[str, Any] | None:
     registry = _load_model_overlay_registry()
     return registry.get(model_name_or_path)
@@ -188,6 +218,10 @@ def resolve_model_overlay_target(
             )
             if cache_repo_fragment in path_parts:
                 return source_model_id, spec
+
+        local_repo_id = detect_local_fasth3_repo_id(model_name_or_path)
+        if local_repo_id is not None and local_repo_id in registry:
+            return local_repo_id, registry[local_repo_id]
 
     return None
 

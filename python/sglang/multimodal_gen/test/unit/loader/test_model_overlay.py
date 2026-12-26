@@ -247,3 +247,109 @@ def test_direct_overlay_repo_downloads_full_metadata_not_just_manifest(tmp_path)
     assert model_overlay.load_model_index_from_dir(overlay_dir)["_class_name"] == (
         "SomePipeline"
     )
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_repo_id"),
+    [
+        (
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_id": model_overlay.FASTH3_8STEP_V2_REPO_ID,
+                "task": "t2av",
+            },
+            model_overlay.FASTH3_8STEP_V2_REPO_ID,
+        ),
+        (
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_type": "ref2va",
+            },
+            model_overlay.FASTH3_OMNI_8STEP_V1_REPO_ID,
+        ),
+    ],
+)
+def test_custom_local_fasth3_dir_resolves_overlay_from_metadata(
+    monkeypatch, tmp_path, payload, expected_repo_id
+):
+    v2_spec = {"overlay_repo_id": "overlay/fasth3-v2"}
+    omni_spec = {"overlay_repo_id": "overlay/fasth3-omni"}
+    registry = {
+        model_overlay.FASTH3_8STEP_V2_REPO_ID: v2_spec,
+        model_overlay.FASTH3_OMNI_8STEP_V1_REPO_ID: omni_spec,
+    }
+    monkeypatch.setattr(model_overlay, "_load_model_overlay_registry", lambda: registry)
+
+    local_dir = tmp_path / "custom-local-fasth3"
+    local_dir.mkdir()
+    (local_dir / "fastvideo_inference.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+    assert model_overlay.resolve_model_overlay_target(str(local_dir)) == (
+        expected_repo_id,
+        registry[expected_repo_id],
+    )
+
+
+def test_exact_overlay_registry_entry_takes_precedence_over_fasth3_metadata(
+    monkeypatch, tmp_path
+):
+    local_dir = tmp_path / "custom-local-fasth3"
+    local_dir.mkdir()
+    (local_dir / "fastvideo_inference.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_id": model_overlay.FASTH3_8STEP_V2_REPO_ID,
+            }
+        ),
+        encoding="utf-8",
+    )
+    custom_spec = {"overlay_repo_id": "/offline/overlays/fasth3-v2"}
+    builtin_spec = {"overlay_repo_id": "overlay/fasth3-v2"}
+    monkeypatch.setattr(
+        model_overlay,
+        "_load_model_overlay_registry",
+        lambda: {
+            str(local_dir): custom_spec,
+            model_overlay.FASTH3_8STEP_V2_REPO_ID: builtin_spec,
+        },
+    )
+
+    assert model_overlay.resolve_model_overlay_target(str(local_dir)) == (
+        str(local_dir),
+        custom_spec,
+    )
+
+
+def test_materialized_dir_with_model_index_does_not_match_fasth3_overlay(
+    monkeypatch, tmp_path
+):
+    local_dir = tmp_path / "already-materialized"
+    local_dir.mkdir()
+    (local_dir / "model_index.json").write_text(
+        json.dumps({"_class_name": "FastH3Pipeline", "_diffusers_version": "0.35.0"}),
+        encoding="utf-8",
+    )
+    (local_dir / "fastvideo_inference.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "fasth3-inference-contract-v1",
+                "model_id": model_overlay.FASTH3_8STEP_V2_REPO_ID,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        model_overlay,
+        "_load_model_overlay_registry",
+        lambda: {
+            model_overlay.FASTH3_8STEP_V2_REPO_ID: {
+                "overlay_repo_id": "overlay/fasth3-v2"
+            }
+        },
+    )
+
+    assert model_overlay.detect_local_fasth3_repo_id(str(local_dir)) is None
+    assert model_overlay.resolve_model_overlay_target(str(local_dir)) is None
