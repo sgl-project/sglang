@@ -30,7 +30,7 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
-from sglang.srt.layers.utils.looped_layers import SequentialLoopExecution
+from sglang.srt.layers.utils.looped_layers import BoundLoop, SequentialLoopExecution
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -318,12 +318,14 @@ class NanbeigeModel(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(decoder_layer_type.stage_facts, config),
-            loop_plan=self.loop_plan,
-            loop_execution=SequentialLoopExecution(
-                between_passes=partial(
-                    residual_batch.restart_pass,
-                    norm=None if config.skip_loop_final_norm else norm,
-                )
+            loop=BoundLoop(
+                self.loop_plan,
+                SequentialLoopExecution(
+                    between_passes=partial(
+                        residual_batch.restart_pass,
+                        norm=None if config.skip_loop_final_norm else norm,
+                    )
+                ),
             ),
         )
         self.norm = norm

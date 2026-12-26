@@ -34,6 +34,7 @@ from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.looped_layers import BoundLoop
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -346,7 +347,7 @@ class IQuestLoopCoderModel(nn.Module):
                 prefix=prefix,
             ),
             prefix=add_prefix("layers", prefix),
-            loop_plan=build_iquest_loop_plan(config),
+            loop=BoundLoop(build_iquest_loop_plan(config)),
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 

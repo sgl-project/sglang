@@ -29,7 +29,6 @@ from sglang.srt.layers.utils.looped_layers import (
     LayerCallSite,
     LoopedLayerList,
     SequentialLoopExecution,
-    StackLoop,
     loopable_call_contract,
     plan_local_windows,
     with_loop_windows,
@@ -60,7 +59,7 @@ def _config(**overrides):
 
 
 def _loop(config):
-    return StackLoop(rule=TrainingFreeLoop(config=config), contract=CONTRACT)
+    return TrainingFreeLoop(config=config, contract=CONTRACT)
 
 
 def _batch(mode=ForwardMode.EXTEND):
@@ -652,7 +651,7 @@ class TestLayerList(CustomTestCase):
         self.assertIsInstance(last, TrainingFreeLoop)
         self.assertFalse(first.hands_off_to_pp)
         self.assertTrue(last.hands_off_to_pp)
-        self.assertFalse(loop.rule.hands_off_to_pp)
+        self.assertFalse(loop.hands_off_to_pp)
 
     def test_plain_list_without_a_local_window(self):
         for loop, start_layer, end_layer in (
@@ -942,8 +941,7 @@ class TestMakeLayers(CustomTestCase):
         layers = make_layers(
             4,
             self._layer_fn,
-            loop_plan=build_loop_plan(4, 1, 3, 2),
-            loop_execution=BlendPasses(),
+            loop=BoundLoop(build_loop_plan(4, 1, 3, 2), BlendPasses()),
         )
         plain = make_layers(4, self._layer_fn)
         self.assertEqual(list(layers.state_dict()), list(plain.state_dict()))
@@ -966,15 +964,23 @@ class TestMakeLayers(CustomTestCase):
             self.assertEqual(trace, [(0, 0), (1, 1), (2, 2), (1, 3), (2, 4), (3, 5)])
 
     def test_disjoint_windows_bind_once_and_replay_their_own_physical_layers(self):
+        bindings = []
+
         class Replay:
+            contract = LayerCallContract()
+
+            def bind_window(self, window):
+                bindings.append((window.start, window.end))
+                return self
+
             def windows(self):
                 return [(1, 3), (4, 6)]
 
             def should_loop(self, forward_batch):
                 return forward_batch.repeat
 
-            def run_window(self, *, window, hidden_states, forward_batch, run_pass):
-                return run_pass(run_pass(hidden_states))
+            def execute(self, *, plan, state, forward_batch, run_pass):
+                return run_pass(run_pass(state, 0), 0)
 
         class Record(nn.Module):
             def __init__(self, idx, prefix):
@@ -989,9 +995,7 @@ class TestMakeLayers(CustomTestCase):
             "sglang.srt.layers.utils.looped_layers.build_loop_plan",
             wraps=build_loop_plan,
         ) as build:
-            layers = make_layers(
-                7, Record, loop=StackLoop(rule=Replay(), contract=LayerCallContract())
-            )
+            layers = make_layers(7, Record, loop=Replay())
             self.assertIs(type(layers), LoopedLayerList)
             self.assertEqual(build.call_count, 2)
             for repeat in (True, False, True):
@@ -1005,6 +1009,7 @@ class TestMakeLayers(CustomTestCase):
                 self.assertEqual(batch.trace, expected)
                 self.assertEqual(result.item(), sum(expected))
             self.assertEqual(build.call_count, 2)
+            self.assertEqual(bindings, [(1, 3), (4, 6)])
 
     def test_pass_boundaries_are_local_to_each_forward(self):
         def restart(state, batch):
@@ -1013,8 +1018,9 @@ class TestMakeLayers(CustomTestCase):
         layers = make_layers(
             1,
             self._layer_fn,
-            loop_plan=build_loop_plan(1, 0, 1, 3),
-            loop_execution=SequentialLoopExecution(restart),
+            loop=BoundLoop(
+                build_loop_plan(1, 0, 1, 3), SequentialLoopExecution(restart)
+            ),
         )
 
         def run(marker):
@@ -1035,8 +1041,7 @@ class TestMakeLayers(CustomTestCase):
         layers = make_layers(
             1,
             self._layer_fn,
-            loop_plan=build_loop_plan(1, 0, 1, 2),
-            loop_execution=InvalidPass(),
+            loop=BoundLoop(build_loop_plan(1, 0, 1, 2), InvalidPass()),
         )
         with self.assertRaisesRegex(ValueError, "Invalid loop pass"):
             layers.run_loop(
@@ -1044,15 +1049,15 @@ class TestMakeLayers(CustomTestCase):
             )
 
     def test_native_plan_rejects_incompatible_stacks(self):
-        plan = build_loop_plan(4, 1, 3, 2)
-        with self.assertRaisesRegex(ValueError, "training-free"):
-            make_layers(4, self._layer_fn, loop_plan=plan, loop=_loop(_config()))
+        loop = BoundLoop(build_loop_plan(4, 1, 3, 2))
+        with published_topology(training_free_loop='{"start":1,"end":3,"k":2}') as args:
+            args._model_config = _model_config(num_hidden_layers=4)
+            with self.assertRaisesRegex(ValueError, "training-free"):
+                make_pp_layers(4, self._layer_fn, loop=loop)
         with self.assertRaisesRegex(NotImplementedError, "pipeline"):
-            make_layers(4, self._layer_fn, loop_plan=plan, pp_rank=0, pp_size=2)
+            make_layers(4, self._layer_fn, loop=loop, pp_rank=0, pp_size=2)
         with self.assertRaisesRegex(ValueError, "depth"):
-            make_layers(3, self._layer_fn, loop_plan=plan)
-        with self.assertRaisesRegex(ValueError, "requires a loop plan"):
-            make_layers(4, self._layer_fn, loop_execution=SequentialLoopExecution())
+            make_layers(3, self._layer_fn, loop=loop)
 
     def test_loop_gives_a_looped_list_with_the_same_names(self):
         plain = make_layers(4, self._layer_fn, prefix="model.layers")

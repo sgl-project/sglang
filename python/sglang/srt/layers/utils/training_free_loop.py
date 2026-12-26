@@ -61,9 +61,9 @@ import torch
 
 from sglang.srt.configs.loop_plan import LoopPlan
 from sglang.srt.layers.utils.looped_layers import (
+    LayerCallContract,
     LoopWindow,
     RunLoopPass,
-    StackLoop,
     loopable_call_contract,
     plan_local_windows,
 )
@@ -140,7 +140,7 @@ def unsupported_with(
     return names
 
 
-def configured_stack_loop() -> Optional[StackLoop]:
+def configured_stack_loop() -> Optional[TrainingFreeLoop]:
     """The loop the server's ``--training-free-loop`` applies to the served
     model's decoder stack, or None."""
 
@@ -152,7 +152,7 @@ def configured_stack_loop() -> Optional[StackLoop]:
     architectures = process_model_config().hf_config.architectures or []
     contract = loopable_call_contract(architectures)
     logger.info("training-free loop: %s", config)
-    return StackLoop(rule=TrainingFreeLoop(config=config), contract=contract)
+    return TrainingFreeLoop(config=config, contract=contract)
 
 
 def anchored_euler(
@@ -179,6 +179,7 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
     """Bind an Euler execution to each local window of the configured stack."""
 
     config: LoopConfig
+    contract: LayerCallContract = LayerCallContract()
     hands_off_to_pp: bool = False
 
     def bind_window(self, window: LoopWindow) -> TrainingFreeLoop:
