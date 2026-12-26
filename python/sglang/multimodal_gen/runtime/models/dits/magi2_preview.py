@@ -689,6 +689,9 @@ class Magi2SinkAttention(nn.Module):
         self._group_impls = ((dtype, groups), impls)
         return impls
 
+    # Opaque to dynamo: lazy FA backend resolution probes device capability, and
+    # compiling forces resolve_pipeline_groups to 1.
+    @torch.compiler.disable
     def forward(
         self,
         q: torch.Tensor,
