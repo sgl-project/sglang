@@ -856,6 +856,15 @@ class Lfm2Detector(BaseFormatDetector):
             isinstance(e, ast.Call) for e in parsed.elts
         )
 
+    def _spans_subsequent_block(self, candidate: str) -> bool:
+        """Whether ``candidate`` contains an end marker followed by another
+        start marker (indicating it bridges two separate tool-call blocks)."""
+        eot_idx = candidate.find(self.eot_token)
+        return (
+            eot_idx != -1
+            and self.bot_token in candidate[eot_idx + len(self.eot_token) :]
+        )
+
     def _is_complete_tool_block(self, content: str) -> bool:
         """Whether ``content`` parses as a complete JSON or Pythonic tool block
         (including recoverable nested-quote / control-char / reserved-kwarg
@@ -887,9 +896,11 @@ class Lfm2Detector(BaseFormatDetector):
             return False
 
         # Never run quote-boundary rewriting or partial-call salvage across a
-        # subsequent <|tool_call_start|>; an unrecoverable first block would
-        # otherwise swallow the following block into one string argument.
-        allow_quote_recovery = self.bot_token not in stripped
+        # prior `<|tool_call_end|>...<|tool_call_start|>` boundary; an
+        # unrecoverable first block would otherwise swallow the following block
+        # into one string argument. A literal `<|tool_call_start|>` with no
+        # preceding `<|tool_call_end|>` stays eligible for quote recovery.
+        allow_quote_recovery = not self._spans_subsequent_block(stripped)
 
         for candidate, _ in _recovery_candidates(
             stripped, allow_quote_recovery=allow_quote_recovery
@@ -960,8 +971,9 @@ class Lfm2Detector(BaseFormatDetector):
                 next_bot = text.find(self.bot_token, body_start)
                 search_end = next_bot if next_bot != -1 else len(text)
                 eot_pos = text.rfind(self.eot_token, body_start, search_end)
-            if eot_pos == -1:
-                break
+                if eot_pos == -1:
+                    pos = next_bot
+                    continue
             match_result = text[body_start:eot_pos]
             parsed_calls = self._parse_tool_calls_content(match_result, tools)
             calls.extend(parsed_calls)
@@ -1080,10 +1092,13 @@ class Lfm2Detector(BaseFormatDetector):
                 next_bot = self._buffer.find(self.bot_token, body_start)
                 search_end = next_bot if next_bot != -1 else len(self._buffer)
                 eot_pos = self._buffer.rfind(self.eot_token, body_start, search_end)
-            if eot_pos == -1:
-                # Unclosed block at end of stream: discard without leaking markup.
-                self._buffer = ""
-                break
+                if eot_pos == -1:
+                    if next_bot != -1:
+                        self._buffer = self._buffer[next_bot:]
+                        continue
+                    # Unclosed block at end of stream: discard without leaking markup.
+                    self._buffer = ""
+                    break
             block_content = self._buffer[body_start:eot_pos]
             self._buffer = self._buffer[eot_pos + len(self.eot_token) :]
             for call in self._parse_tool_calls_content(block_content, tools):

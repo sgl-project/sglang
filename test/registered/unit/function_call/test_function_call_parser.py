@@ -4738,6 +4738,84 @@ class TestLfm2Detector(unittest.TestCase):
         self.assertEqual(fin.calls, [])
         self.assertEqual(fin.normal_text, "")
 
+    def test_unescaped_quote_with_literal_start_marker_recovers_both_blocks(self):
+        """A literal <|tool_call_start|> inside a string that also has an
+        unescaped apostrophe (with no preceding <|tool_call_end|>) must still
+        run quote recovery and preserve subsequent blocks and trailing text."""
+        text = (
+            "<|tool_call_start|>[search(query='don't use <|tool_call_start|> here')]"
+            "<|tool_call_end|>"
+            '<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>'
+            "Saved the file."
+        )
+        ns = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual([c.name for c in ns.calls], ["search", "get_weather"])
+        self.assertEqual(
+            json.loads(ns.calls[0].parameters),
+            {"query": "don't use <|tool_call_start|> here"},
+        )
+        self.assertEqual(json.loads(ns.calls[1].parameters), {"city": "Paris"})
+
+        detector = Lfm2Detector()
+        calls, normal = [], ""
+        for i in range(0, len(text), 4):
+            res = detector.parse_streaming_increment(text[i : i + 4], self.tools)
+            calls.extend(res.calls)
+            normal += res.normal_text
+        fin = detector.finish(self.tools)
+        calls.extend(fin.calls)
+        normal += fin.normal_text
+        self.assertEqual([c.name for c in calls], ["search", "get_weather"])
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"query": "don't use <|tool_call_start|> here"},
+        )
+        self.assertEqual(json.loads(calls[1].parameters), {"city": "Paris"})
+        self.assertEqual(normal, "Saved the file.")
+
+    def test_unclosed_block_before_next_start_keeps_later_call_and_trailing_text(self):
+        """When an earlier block is missing <|tool_call_end|> before the next
+        <|tool_call_start|>, both non-streaming and finish() must advance to
+        the next start marker so later valid calls and trailing text survive."""
+        cases = [
+            (
+                "<|tool_call_start|>[search(query='unclosed"
+                '<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>'
+                "Saved the file."
+            ),
+            (
+                "<|tool_call_start|>[search(query='ok')]"
+                '<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>'
+                "Saved the file."
+            ),
+            (
+                "<|tool_call_start|>[search(query='don't use <|tool_call_start|> here', unit='a')]"
+                "<|tool_call_end|>"
+                '<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>'
+                "Saved the file."
+            ),
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                ns = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual([c.name for c in ns.calls], ["get_weather"])
+                self.assertEqual(json.loads(ns.calls[0].parameters), {"city": "Paris"})
+
+                detector = Lfm2Detector()
+                calls, normal = [], ""
+                for i in range(0, len(text), 4):
+                    res = detector.parse_streaming_increment(
+                        text[i : i + 4], self.tools
+                    )
+                    calls.extend(res.calls)
+                    normal += res.normal_text
+                fin = detector.finish(self.tools)
+                calls.extend(fin.calls)
+                normal += fin.normal_text
+                self.assertEqual([c.name for c in calls], ["get_weather"])
+                self.assertEqual(json.loads(calls[0].parameters), {"city": "Paris"})
+                self.assertEqual(normal, "Saved the file.")
+
     # ==================== structure_info tests ====================
 
     def test_supports_structural_tag(self):
