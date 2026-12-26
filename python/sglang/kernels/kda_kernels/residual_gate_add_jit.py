@@ -110,7 +110,7 @@ def _rga_transposed(
     TILE: tl.constexpr,
 ):
     # residual/out have logical [batch, tokens, hid] with physical strides (T*H, 1, T);
-    # update is contiguous. out[b,t,h] = res + upd * gate[h].
+    # update is contiguous. SANA text attention adds the update without a gate.
     # h-major tile indexing ([TILE_h, TILE_t]) makes the residual/output access
     # coalesced along the physical stride-1 token dim; update (read once) takes
     # the strided pattern instead. Measured faster than the t-major layout.
@@ -121,13 +121,16 @@ def _rga_transposed(
     h = pid_h * TILE + tl.arange(0, TILE).to(tl.int64)
     mt = t < tokens
     mh = h < hid
-    gv = tl.load(gate + h, mask=mh, other=0.0)
+    if gate is not None:
+        gv = tl.load(gate + h, mask=mh, other=0.0)
     base = pid_b * tokens * hid
     m2 = mh[:, None] & mt[None, :]
     roffs = h[:, None] * tokens + t[None, :]
     rv = tl.load(res + base + roffs, mask=m2, other=0.0)
     uv = tl.load(upd + base + t[None, :] * hid + h[:, None], mask=m2, other=0.0)
-    if IS_16:
+    if gate is None:
+        tl.store(out + base + roffs, rv.to(tl.float32) + uv.to(tl.float32), mask=m2)
+    elif IS_16:
         p32 = uv.to(tl.float32) * gv[:, None].to(tl.float32)
         pf = _round16_f32(p32, IS_BF16)
         o32 = rv.to(tl.float32) + pf
@@ -163,7 +166,7 @@ def _residual_gate_add_transposed(residual, update, gate):
     if residual.numel() <= 65536:
         tile, warps = 16, 4
     elif residual.numel() >= 1 << 20:
-        tile, warps = 64, 8
+        tile, warps = 64, (4 if gate is None else 8)
     else:
         tile, warps = 32, 8
     grid = (triton.cdiv(tokens, tile), triton.cdiv(hidden, tile), batch)
@@ -289,9 +292,13 @@ def _is_batched_row_gate(residual: torch.Tensor, gate: torch.Tensor) -> bool:
 
 
 def _is_transposed_dense_residual(
-    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor | None
 ) -> bool:
-    if residual.dim() != 3 or gate.shape != (1, 1, residual.shape[-1]):
+    if residual.dim() != 3:
+        return False
+    if gate is not None and (
+        gate.shape != (1, 1, residual.shape[-1]) or not gate.is_contiguous()
+    ):
         return False
     batch, tokens, hidden_size = residual.shape
     return (
@@ -300,7 +307,6 @@ def _is_transposed_dense_residual(
         and (tokens + _TRANSPOSE_TILE - 1) // _TRANSPOSE_TILE <= _MAX_GRID_DIM
         and (hidden_size + _TRANSPOSE_TILE - 1) // _TRANSPOSE_TILE <= _MAX_GRID_DIM
         and update.is_contiguous()
-        and gate.is_contiguous()
     )
 
 
@@ -317,6 +323,31 @@ def residual_gate_add_cuda(
     if mode is None:
         raise RuntimeError("unsupported input for residual_gate_add CUDA")
     return _residual_gate_add_custom_op(residual, update, gate, mode)
+
+
+def add_transposed_residual(
+    residual: torch.Tensor, update: torch.Tensor
+) -> torch.Tensor:
+    """Use the transposed tile for the ungated text residual in SANA-Video."""
+    if (
+        not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and residual.is_cuda
+        and torch.version.cuda is not None
+        and residual.dtype == update.dtype == torch.bfloat16
+        and residual.device == update.device
+        and residual.shape == update.shape
+        and _is_transposed_dense_residual(residual, update, None)
+        and residual.shape[0] == 1
+        and residual.shape[2] == 2240
+        and 8192 <= residual.shape[1] < 2**19
+        and not residual.is_neg()
+        and not update.is_neg()
+        and torch.cuda.get_device_capability(residual.device) == (10, 3)
+    ):
+        with torch.cuda.device(residual.device):
+            return _residual_gate_add_transposed(residual, update, None)
+    return residual + update
 
 
 def residual_gate_add(
@@ -343,4 +374,5 @@ __all__ = [
     "can_use_residual_gate_add_cuda",
     "residual_gate_add",
     "residual_gate_add_cuda",
+    "add_transposed_residual",
 ]
