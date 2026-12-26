@@ -39,6 +39,7 @@ void Trie::insert(const int32_t* tokens, size_t len) {
       if (iter == cursor->child.end()) {
         iter = cursor->child.insert({token, getNode()}).first;
         auto node = iter->second;
+        ++growth_epoch_;
 
         cursor->lru.emplace_front(node);
         global_lru_.emplace_back(node);
@@ -115,79 +116,72 @@ const TrieNode* Trie::resolve(const MatchState& state, const NodeRef& ref) const
   return ref.ptr;
 }
 
-bool Trie::validateMatchState_(const MatchState& state) const {
-  if (state.trie_epoch != trie_epoch_) {
-    return false;
-  }
-  for (const auto& ref : state.anchors) {
-    if (ref.ptr && !resolve(state, ref)) {
-      return false;
+TrieNode* Trie::advanceFrom_(TrieNode* cursor, const int32_t* tokens, size_t len) const {
+  for (size_t i = 0; i < len; ++i) {
+    auto iter = cursor->child.find(tokens[i]);
+    if (iter == cursor->child.end()) {
+      return nullptr;
     }
+    cursor = iter->second;
   }
-  return true;
+  return cursor;
 }
 
 void Trie::rebuildMatchState_(const int32_t* context, size_t len, MatchState& state, size_t total_len) const {
   const auto max_match_depth = std::min(len, param_.max_trie_depth);
   state.trie_epoch = trie_epoch_;
+  state.growth_epoch = growth_epoch_;
   state.processed_total_len = total_len;
   state.anchors.assign(max_match_depth, {});
   for (size_t match_depth = 1; match_depth <= max_match_depth; ++match_depth) {
-    auto start = context + len - match_depth;
-    auto end = start + match_depth;
-    auto cursor = root_;
-    while (start != end) {
-      auto iter = cursor->child.find(*start);
-      if (iter == cursor->child.end()) {
-        cursor = nullptr;
-        break;
-      }
-      ++start;
-      cursor = iter->second;
-    }
-    if (cursor != nullptr) {
-      state.anchors[match_depth - 1] = capture(cursor);
-    }
+    state.anchors[match_depth - 1] = capture(advanceFrom_(root_, context + len - match_depth, match_depth));
   }
 }
 
-bool Trie::advanceMatchState_(MatchState& state, const int32_t* tokens, size_t len, size_t total_len) const {
-  if (!validateMatchState_(state)) {
+bool Trie::advanceMatchState_(
+    MatchState& state, const int32_t* context, size_t len, size_t appended_len, size_t total_len) const {
+  if (state.trie_epoch != trie_epoch_) {
     return false;
   }
 
-  // Reuse a single buffer across iterations to avoid per-token heap allocation.
-  std::vector<NodeRef> next;
-  next.reserve(param_.max_trie_depth);
+  const bool trie_grew = state.growth_epoch != growth_epoch_;
+  const auto new_depth = std::min(state.anchors.size() + appended_len, param_.max_trie_depth);
+  const int32_t* appended = context + len - appended_len;
+  state.anchors.resize(new_depth);
 
-  for (size_t i = 0; i < len; ++i) {
-    const auto next_depth = std::min(state.anchors.size() + 1, param_.max_trie_depth);
-    next.assign(next_depth, {});
-
-    // Root is never evicted, so we access it directly; the epoch was already
-    // validated above.
-    if (auto iter = root_->child.find(tokens[i]); iter != root_->child.end()) {
-      next[0] = capture(iter->second);
+  // Shift contributing anchors upward in descending order so live anchors
+  // update in place without a temporary buffer and dropped suffixes (>= max_trie_depth)
+  // are skipped.
+  for (size_t k = new_depth; k-- > appended_len;) {
+    const NodeRef prev_ref = state.anchors[k - appended_len];
+    if (prev_ref.ptr == nullptr && !trie_grew) {
+      state.anchors[k] = {};
+      continue;
     }
 
-    for (size_t depth = 1; depth < next_depth; ++depth) {
-      const auto& prev_ref = state.anchors[depth - 1];
-      if (prev_ref.ptr == nullptr) {
-        continue;
-      }
-      const auto prev_node = resolve(state, prev_ref);
-      if (prev_node == nullptr) {
+    if (resolve(state, prev_ref) == nullptr) {
+      const size_t suffix_len = k + 1;
+      if (suffix_len > len) {
         return false;
       }
-      if (auto iter = prev_node->child.find(tokens[i]); iter != prev_node->child.end()) {
-        next[depth] = capture(iter->second);
+      if (suffix_len == param_.max_trie_depth) {
+        state.anchors[k] = {};
+        continue;
       }
+      state.anchors[k] = capture(advanceFrom_(root_, context + len - suffix_len, suffix_len));
+      continue;
     }
 
-    state.anchors.swap(next);
+    state.anchors[k] = capture(advanceFrom_(prev_ref.ptr, appended, appended_len));
+  }
+
+  for (size_t k = 0; k < appended_len; ++k) {
+    const size_t suffix_len = k + 1;
+    state.anchors[k] = capture(advanceFrom_(root_, context + len - suffix_len, suffix_len));
   }
 
   state.processed_total_len = total_len;
+  state.growth_epoch = growth_epoch_;
   return true;
 }
 
@@ -209,9 +203,9 @@ Trie::match(const int32_t* context, size_t len, MatchState& state, size_t total_
   const auto appended_len = has_forward_progress ? total_len - state.processed_total_len : 0;
   const auto expected_prev_depth = std::min(state.processed_total_len, param_.max_trie_depth);
   const bool can_advance = state.trie_epoch == trie_epoch_ && has_forward_progress && appended_len <= len &&
-                           state.anchors.size() == expected_prev_depth;
+                           appended_len < param_.max_trie_depth && state.anchors.size() == expected_prev_depth;
 
-  if (can_advance && advanceMatchState_(state, context + len - appended_len, appended_len, total_len)) {
+  if (can_advance && advanceMatchState_(state, context, len, appended_len, total_len)) {
     return getExpandableAnchors_(state);
   }
 
