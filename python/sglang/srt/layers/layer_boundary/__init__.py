@@ -40,6 +40,7 @@ from sglang.srt.layers.layer_boundary.factories import (
     append_stages,
     declare_attn,
     declare_ffn,
+    declare_stream_stage,
     layer_stack,
 )
 from sglang.srt.layers.layer_boundary.layout import (
@@ -77,6 +78,7 @@ from sglang.srt.layers.layer_boundary.residual.mhc import (
 __all__ = [
     "declare_attn",
     "declare_ffn",
+    "declare_stream_stage",
     "append_stages",
     "layer_stack",
     "PLAIN_ADD",

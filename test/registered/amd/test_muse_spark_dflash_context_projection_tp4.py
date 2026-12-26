@@ -3,6 +3,7 @@ its own token rows (``project_context_shard`` + ``sp_gather``) against the draft
 captures (``project_target_hidden``, the fc split over output features)."""
 
 import os
+import types
 from unittest import mock
 
 import pytest
@@ -144,7 +145,10 @@ def _context(decoder, draft, embeds, *, use_sp):
         muse_model, "sp_shape", lambda forward_batch, num_tokens, row_bytes: shape
     ):
         _, aux = decoder.forward(
-            None, torch.arange(tokens, device="cuda"), None, input_embeds=embeds
+            None,
+            torch.arange(tokens, device="cuda"),
+            types.SimpleNamespace(),
+            input_embeds=embeds,
         )
     return aux, draft.project_target_hidden(pack_aux_hidden_states(aux))
 

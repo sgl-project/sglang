@@ -69,9 +69,17 @@ from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.layer_boundary import (
+    StageKind,
+    SumGroup,
+    append_stages,
+    declare_stream_stage,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -662,7 +670,6 @@ class MuseSpark1xAttention(nn.Module):
                 )
         elif tp_size % config.num_key_value_heads:
             raise ValueError("attention TP must divide replicated KV heads")
-        self.tp_size = tp_size
         self.num_heads = config.num_attention_heads // tp_size
         self.num_kv_heads = max(1, config.num_key_value_heads // tp_size)
         self.q_size = self.num_heads * self.head_dim
@@ -700,7 +707,7 @@ class MuseSpark1xAttention(nn.Module):
             input_size=config.num_attention_heads * self.head_dim,
             output_size=config.hidden_size,
             bias=False,
-            reduce_results=True,
+            reduce_results=False,
             quant_config=None,
             prefix=add_prefix("o_proj", prefix),
             parallel_group="attn_tp",
@@ -805,7 +812,6 @@ class MuseSpark1xAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         skip_o_proj: bool = False,
     ) -> torch.Tensor:
@@ -893,12 +899,8 @@ class MuseSpark1xAttention(nn.Module):
         o_fp8 = _stage_fp8_weight(self.o_proj) if prefill_fp8 else None
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
-            output = fp8_prefill_gemm(xq, xs, o_fp8)
-            # RowParallelLinear's reduction for this attention-TP layer (no symmetric memory, no DP attention here).
-            if reduce and self.tp_size > 1:
-                output = tensor_model_parallel_all_reduce(output)
-            return output
-        output, _ = self.o_proj(output, skip_all_reduce=not reduce)
+            return fp8_prefill_gemm(xq, xs, o_fp8)
+        output, _ = self.o_proj(output)
         return output
 
 
@@ -915,6 +917,7 @@ class MuseSpark1xMLP(nn.Module):
         self.down_proj = RowParallelLinear(
             input_size=config.intermediate_size,
             output_size=config.hidden_size,
+            reduce_results=False,
             bias=False,
             quant_config=None,
             prefix=add_prefix("down_proj", prefix),
@@ -1260,6 +1263,8 @@ class MuseSpark1xMoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
+        boundary: StageBoundary,
+        forward_batch: ForwardBatch,
         skip_post_expert_proj: bool = False,
         target_verify: bool = False,
         sp: SPShape | None = None,
@@ -1396,8 +1401,8 @@ class MuseSpark1xMoE(nn.Module):
             )
         elif sp is not None:
             output = sp_reduce_scatter(output, sp.padded, push=sp.verify)
-        elif self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output)
+        else:
+            output = boundary.sum_part(output, forward_batch, SumGroup.TP)
         if skip_post_expert_proj:
             return output
         return self.unpool(output, prefill_fp8=prefill_fp8)
@@ -1702,9 +1707,10 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 config.hidden_size, temperature=config.residual_gate_temperature
             )
         )
-        # The attention boundary -- post-norm, residual add, then the FFN
-        # pre-norm -- is one fused kernel. The FFN boundary is not fused: its
-        # pre-norm belongs to the next layer, so it cannot be expressed here.
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (declare_stream_stage(StageKind.ATTENTION), None),
+            (declare_stream_stage(StageKind.FFN, sparse=self.is_moe_layer), None),
+        )
         self._fused_attn_boundary = FusedPostNormResidualPreNorm(
             self.post_attn_norm,
             self.post_attention_residual_gate,
@@ -1729,14 +1735,16 @@ class MuseSpark1xDecoderLayer(nn.Module):
         """Under sequence parallelism (``sp``) ``stream`` / ``attn_input`` are this rank's
         token shard; attention and the experts still see every token. With ``ffn_boundary`` returns
         (stream, next attention input, its FP8 copy or None)."""
-        attn_input = (
-            self.self_attn_input_norm(stream) if attn_input is None else attn_input
+        if attn_input is None:
+            attn_input = self.self_attn_input_norm(stream)
+        attn_input = self.attn_boundary.prepare(
+            stream, forward_batch, read_context=attn_input
         )
         rows = attn_input.shape[0]
         if tlx_decode_moe.ATTN_BOUNDARY_ROUTE and tlx_decode_moe.route_applies(
             self, rows, forward_batch, sp, ffn_boundary
         ):
-            return tlx_decode_moe.forward_route(
+            stream, next_input, fp8 = tlx_decode_moe.forward_route(
                 self,
                 positions,
                 stream,
@@ -1746,16 +1754,45 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 pre_norm_dtype,
                 attn_input_fp8,
             )
-        tlx_all_reduce_boundary = (
+            return self.ffn_boundary.finish(stream, forward_batch), next_input, fp8
+
+        ffn_input, stream, ffn_input_fp8 = self._forward_attention(
+            positions, stream, attn_input, forward_batch, sp, attn_input_fp8
+        )
+        stream = self.attn_boundary.finish(stream, forward_batch)
+        ffn_input = self.ffn_boundary.prepare(
+            stream, forward_batch, read_context=ffn_input
+        )
+        stream, next_input, fp8 = self._forward_ffn(
+            stream,
+            ffn_input,
+            ffn_input_fp8,
+            forward_batch,
+            sp,
+            ffn_boundary,
+            pre_norm_dtype,
+        )
+        stream = self.ffn_boundary.finish(stream, forward_batch)
+        if ffn_boundary is None:
+            return stream
+        return stream, next_input, fp8
+
+    def _forward_attention(
+        self, positions, stream, attn_input, forward_batch, sp, attn_input_fp8
+    ):
+        rows = attn_input.shape[0]
+        if (
             tlx_decode_moe.ALL_REDUCE_BOUNDARY
             and tlx_decode_moe.all_reduce_boundary_applies(
                 self, rows, forward_batch, sp
             )
-        )
+        ):
+            ffn_input, stream = tlx_decode_moe.attention_all_reduce_boundary(
+                self, positions, stream, attn_input, forward_batch, attn_input_fp8
+            )
+            return ffn_input, stream, None
         prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
-        if tlx_all_reduce_boundary:
-            attn_output = None
-        elif sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
+        if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
                 attn_input,
@@ -1769,22 +1806,19 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 positions,
                 sp_gather(attn_input, sp.num_tokens, push=sp.verify),
                 forward_batch,
-                reduce=False,
             )
             attn_output = sp_reduce_scatter(partial, sp.padded, push=sp.verify)
         else:
             attn_output = self.self_attn(
                 positions, attn_input, forward_batch, x_fp8=attn_input_fp8
             )
+            if rows:
+                attn_output = self.attn_boundary.sum_part(
+                    attn_output, forward_batch, SumGroup.ATTN_TP
+                )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if tlx_all_reduce_boundary:
-            # The output projection's partial goes into the TLX all-reduce workspace; one launch sums the ranks'
-            # partials and runs the boundary. No FP8 copy, so the BF16 router / pooler follows.
-            ffn_input, stream = tlx_decode_moe.attention_all_reduce_boundary(
-                self, positions, stream, attn_input, forward_batch, attn_input_fp8
-            )
-        elif (
+        if (
             _DENSE_FP8
             and self.is_moe_layer
             and (
@@ -1809,6 +1843,21 @@ class MuseSpark1xDecoderLayer(nn.Module):
             ffn_input, stream, _ = self._fused_attn_boundary.forward(
                 stream, attn_output, branch_dtype=torch.bfloat16
             )
+        return ffn_input, stream, ffn_input_fp8
+
+    def _forward_ffn(
+        self,
+        stream,
+        ffn_input,
+        ffn_input_fp8,
+        forward_batch,
+        sp,
+        ffn_boundary,
+        pre_norm_dtype,
+    ):
+        rows = ffn_input.shape[0]
+        target_verify = forward_batch.forward_mode.is_target_verify()
+        prefill_fp8 = _prefill_fp8_rows(forward_batch, rows)
         if tlx_decode_moe.TP_MOE and tlx_decode_moe.tp_moe_applies(
             self, rows, forward_batch, sp, ffn_boundary
         ):
@@ -1820,6 +1869,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
             # unpooler moves into the next boundary's norm-residual kernel.
             expert_output = self.mlp(
                 ffn_input,
+                boundary=self.ffn_boundary,
+                forward_batch=forward_batch,
                 skip_post_expert_proj=True,
                 target_verify=target_verify,
                 x_fp8=ffn_input_fp8,
@@ -1864,6 +1915,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
         if self.is_moe_layer:
             ffn_output = self.mlp(
                 ffn_input,
+                boundary=self.ffn_boundary,
+                forward_batch=forward_batch,
                 target_verify=target_verify,
                 sp=sp,
                 x_fp8=ffn_input_fp8,
@@ -1873,13 +1926,15 @@ class MuseSpark1xDecoderLayer(nn.Module):
             if fold_unpool:
                 ffn_output = self.mlp.unpool_partials(ffn_output)
         else:
-            ffn_output = self.mlp(ffn_input)
+            ffn_output = self.ffn_boundary.sum_part(
+                self.mlp(ffn_input), forward_batch, SumGroup.TP
+            )
         if ffn_boundary is None:
-            return self.post_feedforward_residual_gate(
+            stream = self.post_feedforward_residual_gate(
                 stream, self.post_feedforward_layernorm(ffn_output)
             )
-        # With fold_unpool, ffn_output is the unpooler's [2, M, H] split-K partials: take rows from ffn_input.
-        ffn_rows = ffn_input.shape[0]
+            return stream, None, None
+        # Folded unpool has a split-K axis. Keep using the input's row count.
         # Cross-layer fusion: post_feedforward_layernorm + gated residual + the NEXT layer's pre_attn_norm
         # (or the final norm) in one kernel; returns the new stream and the next attention input, with its
         # per-row FP8 copy when the next layer's QKV GEMM runs on the FP8 weight (decode / verify widths, and
@@ -1890,7 +1945,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and (
                 (
                     sp is None
-                    and 0 < ffn_rows <= _FP8_MAX_ROWS
+                    and 0 < rows <= _FP8_MAX_ROWS
                     and (
                         forward_batch.forward_mode.is_decode()
                         or forward_batch.forward_mode.is_target_verify()
@@ -1996,17 +2051,18 @@ class MuseSpark1xModel(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, has_weight=False
         )
         self.layers = nn.ModuleList()
-        for layer_idx in range(config.num_hidden_layers):
-            layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
-            layer = MuseSpark1xDecoderLayer(
-                config,
-                layer_idx,
-                _uses_nvfp4_experts(quant_config, layer_prefix),
-                layer_prefix,
-                quant_config,
-            )
-            _install_pre_attn_norm(config, layer)
-            self.layers.append(layer)
+        with layer_stack():
+            for layer_idx in range(config.num_hidden_layers):
+                layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
+                layer = MuseSpark1xDecoderLayer(
+                    config,
+                    layer_idx,
+                    _uses_nvfp4_experts(quant_config, layer_prefix),
+                    layer_prefix,
+                    quant_config,
+                )
+                _install_pre_attn_norm(config, layer)
+                self.layers.append(layer)
         self.norm = MuseSpark1xRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
@@ -2060,6 +2116,7 @@ class MuseSpark1xModel(nn.Module):
         if input_embeds is None and self.embed_norm is not None:
             hidden_states = self.embed_norm(hidden_states)
         stream = hidden_states.to(self.residual_dtype)
+        residual_batch.start(forward_batch)
         # DFLASH draft context: the residual stream after each listed layer, read
         # in operator dtype (bf16) like the CUDA model does.
         aux_hidden_states: list[torch.Tensor] = []
@@ -2110,6 +2167,7 @@ class MuseSpark1xModel(nn.Module):
                             sp_pack.slot_of(stream.shape, torch.bfloat16).copy_(stream)
                         else:
                             aux_hidden_states.append(stream.to(torch.bfloat16))
+            residual_batch.take_output(stream, forward_batch)
             # == self.norm(norm_input).to(bf16) from the last boundary
             hidden_states = attn_input
             if sp is not None:
@@ -2137,6 +2195,7 @@ class MuseSpark1xModel(nn.Module):
                 stream = layer(positions, stream, forward_batch)
                 if i in self.layers_to_capture:
                     aux_hidden_states.append(stream.to(torch.bfloat16))
+            stream = residual_batch.take_output(stream, forward_batch)
             norm_input = stream.to(torch.bfloat16)
             hidden_states = self.norm(norm_input).to(torch.bfloat16)
         if self.layers_to_capture:

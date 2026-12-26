@@ -3,14 +3,19 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import test_declared_decoder_boundary as fixture
 import torch
 
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.layer_boundary import (
+    StageKind,
+    SumGroup,
     append_stages,
     declare_attn,
     declare_ffn,
+    declare_stream_stage,
     layer_stack,
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
@@ -23,7 +28,9 @@ from sglang.srt.layers.layer_boundary.row_transport import (
     TransportRows,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import ForwardFlags
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.communicator_patch import patch_communicator
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -102,6 +109,46 @@ class TestRowTransport(unittest.TestCase):
         self.assertIs(batch.residual_stream.pending.update, PLAIN_ADD)
         self.assertIsNone(batch.residual_stream.transport)
         self.assertEqual(events, ["enter", "sum-return", "exit"])
+
+    def test_precomputed_operand_keeps_the_written_residual_on_its_rows(self):
+        """A fused read can supply BF16 input alongside an already sharded FP32 stream."""
+        parallel = fixture.parallel_of(attn_dp=1, attn_tp=2)
+        batch = self.batch()
+        flags = ForwardFlags()
+        source = torch.arange(8, dtype=torch.float32).reshape(2, 4) + 0.001
+        for sp in (True, False):
+            with (
+                self.subTest(sp=sp),
+                fixture.planning(parallel, sp=True),
+                patch_communicator("get_forward", lambda: flags),
+                flags.scoped(sp_active=sp),
+                patch.object(layernorm_sp, "runs_sp", return_value=sp),
+                patch.object(layernorm_sp, "sp_entry_scatter", lambda x: x[:1]),
+                patch_communicator(
+                    "attention_tensor_model_parallel_all_reduce", lambda x: x * 2
+                ),
+                patch_communicator("tensor_model_parallel_all_reduce", lambda x: x * 2),
+            ):
+                with layer_stack():
+                    attn, ffn = append_stages(
+                        (declare_stream_stage(StageKind.ATTENTION), None),
+                        (declare_stream_stage(StageKind.FFN, sparse=True), None),
+                    )
+                stream = residual_batch.set_written(source, batch)
+                expected = source
+                for stage, group in ((attn, SumGroup.ATTN_TP), (ffn, SumGroup.TP)):
+                    operand = (stream + 1).bfloat16()
+                    x = stage.prepare(stream, batch, read_context=operand)
+                    # The SP projection already reduced its token shard.
+                    output = x * 2 if sp else stage.sum_part(x, batch, group)
+                    residual = residual_batch.written_residual(batch)
+                    stream = stage.finish(residual + output.float().square(), batch)
+                    expected = (
+                        expected + (2 * (expected + 1).bfloat16()).float().square()
+                    )
+                    torch.testing.assert_close(stream, expected, rtol=0, atol=0)
+                self.assertIs(residual_batch.take_output(stream, batch), stream)
+                self.assertIsNone(batch.residual_stream)
 
     def test_successful_scope_requires_finish_and_error_releases_invocation(self):
         for fails in (False, True):

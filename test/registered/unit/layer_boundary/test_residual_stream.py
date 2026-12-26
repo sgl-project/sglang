@@ -49,7 +49,7 @@ def _stub_attention_capture(boundary, prepare):
         capture_move_allocates=False,
         capture_preserves_residual=None,
     )
-    stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, batch: (
+    stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, stream, batch: (
         hidden,
         SimpleNamespace(entry=entry),
     )

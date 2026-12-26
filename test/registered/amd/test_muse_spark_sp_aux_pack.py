@@ -154,7 +154,10 @@ def _run(model, embeds, *, world_size, use_sp=True):
             try:
                 group.set_rank(rank)
                 results[rank] = model.forward(
-                    None, torch.arange(tokens), None, input_embeds=embeds
+                    None,
+                    torch.arange(tokens),
+                    types.SimpleNamespace(),
+                    input_embeds=embeds,
                 )
             except BaseException as e:
                 # surfaced below; a dead rank would leave the others at the barrier
