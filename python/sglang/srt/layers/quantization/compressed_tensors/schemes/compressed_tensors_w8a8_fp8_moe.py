@@ -24,6 +24,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 from sglang.srt.layers.quantization.fp8_utils import (
     can_use_xpu_fp8_moe,
     normalize_e4m3fn_to_e4m3fnuz,
+    restore_e4m3fn_from_e4m3fnuz,
+    unshuffle_aiter_fp8_weight,
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
@@ -309,19 +311,16 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             w2_weight, w2_weight_scale, w2_input_scale = normalize_e4m3fn_to_e4m3fnuz(
                 layer.w2_weight, layer.w2_weight_scale, layer.w2_input_scale
             )
-            # Reset the parameter
-            layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
-            layer.w13_weight_scale = torch.nn.Parameter(
-                w13_weight_scale, requires_grad=False
-            )
+            # In place: a later weight update needs the loaders of the parameters,
+            # and captured CUDA graphs read their storage.
+            layer.w13_weight.data = w13_weight.data
+            layer.w13_weight_scale.data.copy_(w13_weight_scale)
             if w13_input_scale is not None:
                 layer.w13_input_scale = torch.nn.Parameter(
                     w13_input_scale, requires_grad=False
                 )
-            layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
-            layer.w2_weight_scale = torch.nn.Parameter(
-                w2_weight_scale, requires_grad=False
-            )
+            layer.w2_weight.data = w2_weight.data
+            layer.w2_weight_scale.data.copy_(w2_weight_scale)
             if w2_input_scale is not None:
                 layer.w2_input_scale = torch.nn.Parameter(
                     w2_input_scale, requires_grad=False
@@ -357,15 +356,13 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         ):
             with torch.no_grad():
                 # Pre-shuffle weights
-                layer.w13_weight = torch.nn.Parameter(
-                    shuffle_weight(layer.w13_weight.data, (16, 16)),
-                    requires_grad=False,
+                layer.w13_weight.data.copy_(
+                    shuffle_weight(layer.w13_weight.data, (16, 16))
                 )
                 layer.w13_weight.is_shuffled = True
                 torch.cuda.empty_cache()
-                layer.w2_weight = torch.nn.Parameter(
-                    shuffle_weight(layer.w2_weight.data, (16, 16)),
-                    requires_grad=False,
+                layer.w2_weight.data.copy_(
+                    shuffle_weight(layer.w2_weight.data, (16, 16))
                 )
                 layer.w2_weight.is_shuffled = True
                 torch.cuda.empty_cache()
@@ -382,6 +379,21 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 swap_w13_to_w31(layer.w13_weight_scale.data),
                 requires_grad=False,
             )
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # Static input scales are folded over the experts and cannot be restored.
+        if (
+            self.weight_quant.strategy != QuantizationStrategy.CHANNEL
+            or self.static_input_scales
+        ):
+            return
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(layer, name)
+            if getattr(weight, "is_shuffled", False):
+                weight.data.copy_(unshuffle_aiter_fp8_weight(weight.data))
+                weight.is_shuffled = False
+            if weight.dtype == torch.float8_e4m3fnuz:
+                restore_e4m3fn_from_e4m3fnuz(weight, getattr(layer, f"{name}_scale"))
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
