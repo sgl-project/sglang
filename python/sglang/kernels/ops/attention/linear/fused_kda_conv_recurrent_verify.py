@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
 from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
     kda_verify_gfx950,
@@ -57,12 +58,17 @@ KDA_VERIFY_BLOCK_V_HIP = 16
 _verify_step_range = tl.range if is_hip_runtime() else tl.static_range
 
 
+def _hip_gcn_arch() -> str:
+    if not is_hip_runtime():
+        return ""
+    return hip.gcn_arch if (hip := current_arch().hip) is not None else ""
+
+
 @triton.jit
 def _conv_product(x, weight, ROUND_PRODUCT: tl.constexpr):
     if ROUND_PRODUCT:
-        # ROCm's unfused conv uses separately rounded fp32 products. Without
-        # this boundary LLVM contracts the fused path into FMAs, which can
-        # change the bf16 conv output before the recurrent update.
+        # CDNA2/3/4 unfused conv emits v_pk_mul_f32 (separately rounded);
+        # block FMA contraction here so bf16 conv rounding matches.
         return tl.inline_asm_elementwise(
             "v_mul_f32 $0, $1, $2",
             constraints="=v,v,v",
@@ -497,6 +503,8 @@ def fused_kda_conv_gating_verify(
     assert ssm_states.is_contiguous()
     BK = triton.next_power_of_2(K)
     assert BK == K, "K must be a power of two (NK==1)"
+    gcn_arch = _hip_gcn_arch()
+    is_gfx95 = gcn_arch.startswith("gfx95")
     # Smaller V tiles keep winning on this latency-bound grid (serial T-step
     # recurrence per CTA; more CTAs = shorter per-step chains, and the
     # duplicated per-head q/k conv work stays cheaper than the parallelism
@@ -508,9 +516,14 @@ def fused_kda_conv_gating_verify(
     # BV=128 (the norm-fusion single-tile probe) measured 2x slower -- folding
     # the gated RMSNorm into this kernel's epilogue is a dead end; it is
     # PDL-chained behind this kernel instead (see fused_norm_gate.py).
-    BV = min(triton.next_power_of_2(V), KDA_VERIFY_BLOCK_V)
+    if is_hip_runtime() and not is_gfx95:
+        # Match fused_sigmoid_gating_recurrent.py BV=32 so non-gfx95 ROCm keeps
+        # the same wave reduction tree.
+        BV = min(triton.next_power_of_2(V), 32)
+    else:
+        BV = min(triton.next_power_of_2(V), KDA_VERIFY_BLOCK_V)
     if (
-        is_hip_runtime()
+        is_gfx95
         and num_warps == 1
         and T in (6, 8)
         and H == HV == 16
@@ -520,7 +533,7 @@ def fused_kda_conv_gating_verify(
     ):
         BV = KDA_VERIFY_BLOCK_V_HIP
     if (
-        is_hip_runtime()
+        is_gfx95
         and cache_ring
         and num_warps == 1
         and T == 6
@@ -699,7 +712,9 @@ def fused_kda_conv_gating_verify(
         USE_LOWER_BOUND=lower_bound is not None,
         SAVE_INTERMEDIATE_WINDOW=intermediate_conv_window is not None,
         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
-        ROUND_CONV_PRODUCTS=is_hip_runtime() and conv_weight.dtype == torch.float32,
+        # Only CDNA2/3/4 (v_pk_mul_f32) round unfused fp32 conv products separately.
+        ROUND_CONV_PRODUCTS=gcn_arch.startswith(("gfx90a", "gfx94", "gfx95"))
+        and conv_weight.dtype == torch.float32,
         replayssm_rawv=replayssm_rawv,
         replayssm_rawk=replayssm_rawk,
         replayssm_g=replayssm_g,
