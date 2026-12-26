@@ -345,6 +345,12 @@ register_op(
 # Same contract as gemm.dual_gemm_swiglu; a separate op because the registry holds one spec per (op, backend).
 register_op("gemm.quack_swiglu_gemm", KernelBackend.CUTE_DSL, _SM120)
 register_op(
+    "gemm.quack_w4a16_awq",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+    module="quack_w4a16",
+)
+register_op(
     "gemm.dual_gemm_swiglu_fp8",
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM10X,
@@ -441,6 +447,19 @@ def dual_gemm_swiglu_quack(
     )
 
 
+def quack_w4a16_awq(
+    x: torch.Tensor,
+    blob: torch.Tensor,
+    sf: torch.Tensor,
+    n: int,
+    split_k_ok: bool = True,
+) -> torch.Tensor:
+    """SM90 AWQ int4 linear on quack int4awq weights (see ``quantization.awq_to_quack_w4a16``)."""
+    return get_kernel("gemm.quack_w4a16_awq", KernelBackend.CUTE_DSL)(
+        x, blob, sf, n, split_k_ok
+    )
+
+
 def bmm_fp8(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -507,6 +526,7 @@ __all__ = [
     "low_latency_mxfp8_supported",
     "npu_w8a8_block_fp8_grouped_matmul",
     "npu_w8a8_block_fp8_linear",
+    "quack_w4a16_awq",
     "try_qwen3x_nvfp4_gemm",
     "try_sm120_fp8_linear",
 ]

@@ -154,6 +154,13 @@ register_op(
     module="sail_mxfp4",
 )
 
+register_op(
+    "quantization.awq_to_quack_w4a16",
+    KernelBackend.TORCH,
+    spec.CUDA_ONLY,
+    module="awq_quack_repack",
+)
+
 # act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
 # KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
 register_op("quantization.act_quant", KernelBackend.TRITON, module="act_quant_triton")
