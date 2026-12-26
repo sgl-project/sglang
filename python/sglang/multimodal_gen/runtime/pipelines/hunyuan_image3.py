@@ -380,9 +380,11 @@ class HunyuanImage3Pipeline(LoRAPipeline, ComposedPipelineBase):
                     if server_args.batching_max_size > 1
                     else None
                 ),
-                # FA3 is not bitwise equal to masked SDPA, so enable it only
-                # when the effective transformer backend resolves to FA.
+                # FA3 is not bitwise equal to masked SDPA: force on when the
+                # resolved backend is FA, and auto-enable on Hopper for
+                # quality >= "lossless" when no explicit backend was requested.
                 use_flash_segments=transformer_attn_backend in {"fa", "fa3", "fa4"},
+                auto_flash_segments=transformer_attn_backend == "none",
             ),
             "hunyuan_image3_ar",
         )
