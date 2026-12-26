@@ -279,6 +279,23 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 )
                 self.assertEqual(logprob.bytes, [0xF0])
 
+    def test_chat_recipe_honors_serial_tool_calls(self):
+        """The token parser limits auto tool calls even without an output grammar."""
+        chat = _serving(self, self.tokenizer)
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        text = _dsml_calls(
+            _invoke("get_weather", city="Paris"), _invoke("get_weather", city="Rome")
+        )
+        for parallel, expected in ((False, ["Paris"]), (True, ["Paris", "Rome"])):
+            with self.subTest(parallel=parallel):
+                _, _, calls = self._parse(
+                    chat, text, tools=tools, parallel_tool_calls=parallel
+                )
+                self.assertEqual(
+                    [json.loads(call.function.arguments)["city"] for call in calls],
+                    expected,
+                )
+
     def test_reasoning_effort_matches_across_endpoints(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,
@@ -880,6 +897,32 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_responses_recipe_stream_honors_serial_tool_calls(self):
+        """Filter unloaded calls before reserving the sole visible tool-call slot."""
+        output = _dsml_calls(
+            _invoke("unlisted", city="Berlin"),
+            _invoke("get_weather", city="Paris"),
+            _invoke("get_weather", city="Rome"),
+        )
+        respond, engine, _ = self._responses()
+        engine.chunk_tokens = 1
+        events = respond(
+            output,
+            input="hi",
+            tools=[SEARCH_TOOL, WEATHER_TOOL],
+            parallel_tool_calls=False,
+            stream=True,
+        )
+        (call,) = events[-1]["response"]["output"]
+        self.assertEqual(call["name"], "get_weather")
+        self.assertEqual(json.loads(call["arguments"]), {"city": "Paris"})
+        arguments = "".join(
+            event["delta"]
+            for event in events
+            if event["type"] == "response.function_call_arguments.delta"
+        )
+        self.assertEqual(json.loads(arguments), {"city": "Paris"})
 
     def test_native_responses_applies_template_effort_before_rendering(self):
         respond, engine, _ = self._responses()
