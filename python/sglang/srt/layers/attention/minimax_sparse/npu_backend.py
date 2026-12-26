@@ -115,6 +115,17 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             _get_native_sparse_op,
         )
 
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        self._arch35 = is_npu_arch35()
+        self._fia_prep = None
+        if self._arch35:
+            try:
+                from sgl_kernel_npu.operators.attention import fia_prep
+            except ImportError:
+                pass
+            else:
+                self._fia_prep = fia_prep
         self._native_sparse_ok = _get_native_sparse_op() is not None
         _decode_cuda_graph = not check_cuda_graph_backend(
             Phase.DECODE, Backend.DISABLED
@@ -792,6 +803,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             max_blocks=max_blocks,
             block_size_q=block_size_q,
             qblock_mappings=qblock_mappings,
+            single_page_fia=None,
             fia_block_table_ws=fia_block_table_ws,
             fia_actual_kvlen_ws=fia_actual_kvlen_ws,
         )
@@ -856,6 +868,25 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             flash_prefill_bnsd_with_topk_idx as _flash_prefill_score_topk,
         )
 
+        # One page per request makes the physical table and causal lengths
+        # layer-invariant. The first sparse layer still runs the checked TopK.
+        fia = getattr(attention, "flash_prefill_bnsd_blockq_sparse_fia", None)
+        reuse_single_page = (
+            self._arch35
+            and disable_index_value
+            and max_blocks == 1
+            and self.block_size_k == page_size == 128
+            and self.init_blocks == 0
+            and self.local_blocks == 1
+            and num_idx_heads == num_kv_heads == 1
+            and fia is not None
+            and self._fia_prep is not None
+        )
+        if reuse_single_page and meta.single_page_fia is not None:
+            return None, self._run_single_page_fia(
+                q, k_bnsd, v_bnsd, meta.single_page_fia
+            )
+
         if disable_index_value:
             idx_o = None
             topk_idx = _flash_prefill_score_topk(
@@ -906,9 +937,29 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         )
         main_ns = main_num_stages if main_bps == 1 else min(main_num_stages, 1)
 
+        if reuse_single_page:
+            table, lengths = self._fia_prep(
+                topk_idx[0].contiguous(),
+                per_query_seq_lens,
+                meta.per_query_req_i32,
+                self.req_to_token,
+                page_size,
+                block_table_out=meta.fia_block_table_ws,
+                actual_kvlen_out=meta.fia_actual_kvlen_ws,
+            )
+            meta.single_page_fia = (
+                table,
+                list(range(1, total_q + 1)),
+                lengths.tolist(),
+            )
+            return None, self._run_single_page_fia(
+                q, k_bnsd, v_bnsd, meta.single_page_fia
+            )
+
         # FIA consumes a per-query block table for a single KV head.
-        fia = getattr(attention, "flash_prefill_bnsd_blockq_sparse_fia", None)
         if num_kv_heads == 1 and fia is not None:
+            # A different layer may write both workspaces before the next hit.
+            meta.single_page_fia = None
             return idx_o, fia(
                 q=q,
                 k_cache_bnsd=k_bnsd,
@@ -944,6 +995,31 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             num_warps=main_num_warps,
             num_stages=main_ns,
         )
+
+    @staticmethod
+    def _run_single_page_fia(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        metadata: tuple[torch.Tensor, list[int], list[int]],
+    ) -> torch.Tensor:
+        """Use paged TND FIA with layer-invariant metadata from this forward."""
+        table, q_ends, lengths = metadata
+        out, _ = torch.ops.npu.npu_fused_infer_attention_score(
+            q,
+            k.flatten(2),
+            v.flatten(2),
+            block_table=table,
+            block_size=k.shape[1],
+            num_heads=q.shape[1],
+            num_key_value_heads=1,
+            input_layout="TND",
+            sparse_mode=0,
+            scale=q.shape[2] ** -0.5,
+            actual_seq_lengths=q_ends,
+            actual_seq_lengths_kv=lengths,
+        )
+        return out
 
     def _resolve_extend_meta(self, forward_batch: ForwardBatch, q: torch.Tensor):
         """Return (cu_seqlens, seq_lens, prefix_lens); NPU caches per-forward casts."""
