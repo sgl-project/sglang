@@ -8,6 +8,7 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
+from sglang.kernels.ops.communication.inkling2_comm import supports_multicast
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
@@ -393,7 +394,18 @@ class Inkling2LogitsProcessor(LogitsProcessor):
 
     def warm_logits_gather(self, shard_width, device):
         """Prime the logits all-gather (collective) before CUDA graph capture."""
-        if self.use_fp32_lm_head and self.do_tensor_parallel_all_gather:
+        if not self.do_tensor_parallel_all_gather:
+            return
+        try:
+            tp_group = get_parallel().tp_group
+        except (AttributeError, RuntimeError):
+            tp_group = None
+        if tp_group is not None and not supports_multicast(tp_group, device):
+            gatherer = MultimemAllGatherer(max_tokens=0, enabled=False)
+            self._logits_gatherer = (
+                _Fp32AsBf16Gather(gatherer) if self.use_fp32_lm_head else gatherer
+            )
+        if self.use_fp32_lm_head:
             self._logits_gatherer(
                 torch.zeros((1, shard_width), dtype=torch.float32, device=device)
             )
@@ -954,7 +966,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
 
     def post_load_weights(self) -> None:
         for module in self.modules():
-            if isinstance(module, Inkling2Experts):
+            if isinstance(module, Inkling2Attention):
+                module.prepare_collectives()
+            elif isinstance(module, Inkling2Experts):
+                module.prepare_collectives()
                 module.swizzle_nvfp4_scales()
                 module.prepare_mxfp8_cutlass_scales()
                 module.prepare_mega_moe()

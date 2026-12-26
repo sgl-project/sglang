@@ -1466,6 +1466,175 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 )
 
 
+def test_inkling2_non_multicast_fallbacks(monkeypatch):
+    """Non-SM120 setups without NVLink multicast or P2P symmetric memory fall back cleanly."""
+    from sglang.kernels.ops.communication import inkling2_comm
+    from sglang.srt.models import inkling2 as inkling2_mod
+    from sglang.srt.models.inkling_common import inkling2_attn as attn_mod
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("symmetric memory should not be touched")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(inkling2_comm.symm_mem, "empty", _forbid)
+    monkeypatch.setattr(inkling2_comm.symm_mem, "rendezvous", _forbid)
+    monkeypatch.setattr(inkling2_comm, "supports_multicast", lambda *a, **kw: False)
+    monkeypatch.setattr(inkling2_comm, "supports_symm_mem", lambda *a, **kw: False)
+    monkeypatch.setattr(attn_mod, "supports_multicast", lambda *a, **kw: False)
+    monkeypatch.setattr(moe, "supports_multicast", lambda *a, **kw: False)
+    monkeypatch.setattr(moe, "supports_symm_mem", lambda *a, **kw: False)
+    monkeypatch.setattr(inkling2_mod, "supports_multicast", lambda *a, **kw: False)
+
+    fake_group = SimpleNamespace(
+        world_size=4,
+        torch_symm_mem_comm=None,
+        cpu_group=None,
+        device_group=SimpleNamespace(group_name="fake_no_mc_group"),
+        all_reduce=lambda t: t * 4,
+    )
+    inkling2_comm._ONESHOT.pop(("fake_no_mc_group", 4608, "unit_no_mc"), None)
+    assert (
+        inkling2_comm.oneshot_all_reduce_input(
+            fake_group, 4, 4608, torch.bfloat16, tag="unit_no_mc"
+        )
+        is None
+    )
+    inkling2_comm._ONESHOT.pop(("fake_no_mc_group", 4608, "unit_no_mc"), None)
+
+    inkling2_comm.prepare_routed_exchange(fake_group, 64, 4608)
+    inkling2_comm.prepare_prefill_exchange(fake_group, 256, 4, 4608)
+    assert ("fake_no_mc_group", 4608) not in inkling2_comm._ROUTED_EXCHANGE
+    assert ("fake_no_mc_group", 4608) not in inkling2_comm._PREFILL_EXCHANGE
+
+    # Attention resolves group_all_reduce=True when multicast is unavailable.
+    fake_parallel = SimpleNamespace(
+        attn_tp_size=4,
+        attn_tp_group=fake_group,
+        moe_ep_rank=0,
+        moe_ep_size=4,
+        moe_ep_group=fake_group,
+        moe_tp_rank=0,
+        moe_tp_size=1,
+        moe_tp_group=fake_group,
+        tp_size=4,
+        tp_group=fake_group,
+        attn_dp_size=1,
+        enable_dp_lm_head=False,
+        enable_tp_lm_head_all_to_all=False,
+    )
+    with _qkvr_target(tp_size=2) as (_, attn):
+        assert attn.group_all_reduce is None
+        monkeypatch.setattr(attn_mod, "get_parallel", lambda: fake_parallel)
+        attn.prepare_collectives()
+        assert attn.group_all_reduce is True
+
+    # Experts disable multicast_combine, skip MegaMoE, and combine via group.all_reduce.
+    expert_prefix = "model.llm.layers.0.mlp.experts."
+    expert_quant = Inkling2QuantConfig(
+        dict(
+            quant_method="inkling2",
+            model=dict(
+                parameter_groups=[
+                    precision_group(
+                        "mxfp8",
+                        [f"{expert_prefix}{name}_weight" for name in ("w13", "w2")],
+                    )
+                ]
+            ),
+        )
+    )
+    expert_config = SimpleNamespace(
+        intermediate_size=128,
+        hidden_size=64,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+        num_experts_per_tok=2,
+        route_scale=8.0,
+    )
+    monkeypatch.setattr(moe, "get_parallel", lambda: fake_parallel)
+    reset_context()
+    try:
+        with override_platform(
+            is_cuda=True, is_sm100=True, is_sm120=False, is_sm90=False, is_hip=False
+        ):
+            publish(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    tp_size=4,
+                    ep_size=4,
+                    moe_a2a_backend="megamoe",
+                ),
+                role="test",
+                ranks=SpawnRanks(world_rank=0),
+            )
+        with (
+            override_platform(is_sm120=False, is_sm90=False, is_hip=False),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            experts = moe.Inkling2Experts(expert_config, 4, expert_prefix, expert_quant)
+        assert experts.multicast_combine is True
+        experts.prepare_collectives()
+        assert experts.multicast_combine is False
+        experts.prepare_mega_moe()
+        assert experts.mega is None
+
+        # Even with multicast_combine left True, _combine_marlin_partials checks capability.
+        experts.multicast_combine = True
+        partial_tensor = torch.ones((2, 8), dtype=torch.bfloat16)
+        combined = experts._combine_marlin_partials(
+            lambda out: partial_tensor, 2, 8, torch.bfloat16, combine=True
+        )
+        assert torch.equal(combined, partial_tensor * 4)
+
+        # Logits processor disables multimem all-gather on non-multicast groups.
+        monkeypatch.setattr(logits_module, "get_parallel", lambda: fake_parallel)
+        monkeypatch.setattr(inkling2_mod, "get_parallel", lambda: fake_parallel)
+        for use_fp32 in (False, True):
+            with override_platform(is_cuda=False, is_sm120=False, is_hip=False):
+                lp = Inkling2LogitsProcessor(
+                    Inkling2ModelConfig(
+                        vocab_size=16,
+                        padded_vocab_size=16,
+                        final_logit_softcapping=None,
+                    ),
+                    output_dtype=torch.float32 if use_fp32 else torch.bfloat16,
+                )
+            assert lp.do_tensor_parallel_all_gather is True
+            initial = lp._logits_gatherer.gatherer if use_fp32 else lp._logits_gatherer
+            initial._state = object()
+            if use_fp32:
+                monkeypatch.setattr(
+                    inkling2_mod.MultimemAllGatherer,
+                    "__call__",
+                    lambda self, x: x,
+                )
+            lp.warm_logits_gather(shard_width=16, device=torch.device("cpu"))
+            gatherer = lp._logits_gatherer.gatherer if use_fp32 else lp._logits_gatherer
+            assert gatherer._state is None
+    finally:
+        reset_context()
+
+    if torch.cuda.is_available():
+        for dtype in (torch.bfloat16, torch.float32):
+            small = torch.ones((4, 16), dtype=dtype, device="cuda")
+            assert torch.equal(
+                inkling2_comm.all_reduce(small, fake_group, multicast=True), small * 4
+            )
+            large = torch.ones((1024, 256), dtype=dtype, device="cuda")
+            assert torch.equal(
+                inkling2_comm.all_reduce(large, fake_group, multicast=False), large * 4
+            )
+        odd_group = SimpleNamespace(
+            world_size=3,
+            torch_symm_mem_comm=None,
+            device_group=SimpleNamespace(group_name="fake_odd_group"),
+            all_reduce=lambda t: t * 3,
+        )
+        x = torch.ones((4, 16), dtype=torch.bfloat16, device="cuda")
+        assert torch.equal(inkling2_comm.all_reduce(x, odd_group), x * 3)
+
+
 def test_stack_into_rows_keeps_reloads_visible():
     """Norm weights stacked after loading stay rows of the stack: a reload into a
     parameter (param.data.copy_) updates the stack, which captured graphs read."""

@@ -1,3 +1,4 @@
+import logging
 import math
 from functools import partial
 from itertools import groupby
@@ -22,6 +23,8 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     prepare_prefill_exchange,
     prepare_routed_exchange,
     routed_exchange,
+    supports_multicast,
+    supports_symm_mem,
 )
 from sglang.kernels.ops.gemm import inkling2_grouped_sm120 as grouped_sm120
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
@@ -81,6 +84,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 
+logger = logging.getLogger(__name__)
 BF16_COMBINE_MIN_TOKENS = 512
 
 
@@ -270,8 +274,10 @@ class Inkling2Experts(nn.Module):
                     )
         self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         platform = get_platform()
-        # SM120 has no NVLink multicast.
-        self.multicast_combine = not platform.is_sm120
+        # SM120 has no NVLink multicast; resolved per EP group in prepare_collectives.
+        self.multicast_combine = (
+            self.ep_size > 1 and not platform.is_sm120 and not platform.is_hip
+        )
         self.output_sizes = {"w13": 2 * intermediate, "w2": config.hidden_size}
         self._marlin = {}
         # identity src2dst of combined decode rows (Hopper Marlin and ROCm paths)
@@ -379,10 +385,30 @@ class Inkling2Experts(nn.Module):
     def _mega_covers(self, low, high):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
 
+    def prepare_collectives(self):
+        """Probe multicast capability before warmup and CUDA graph capture."""
+        parallel = get_parallel()
+        if self.multicast_combine:
+            try:
+                ep_group = parallel.moe_ep_group
+            except (AttributeError, RuntimeError):
+                ep_group = None
+            if ep_group is not None:
+                self.multicast_combine = supports_multicast(ep_group)
+        if self.tp_size > 1:
+            try:
+                tp_group = parallel.moe_tp_group
+            except (AttributeError, RuntimeError):
+                tp_group = None
+            if tp_group is not None:
+                supports_multicast(tp_group)
+
     def prepare_routed_exchange(self):
         if self.ep_size == 1 or self.use_marlin or self.hip:
             return
         group, hidden = get_parallel().moe_ep_group, self.w2_weight.shape[1]
+        if not supports_symm_mem(group):
+            return
         routed_tokens = self.max_routed_ids // self.top_k
         min_routed_tokens = -(-ROUTED_EXCHANGE_MIN_ROWS // self.top_k)
         if not (
@@ -424,6 +450,13 @@ class Inkling2Experts(nn.Module):
             and not self.use_marlin
             and self._routed_kernels is not None
         ):
+            return
+        ep_group = get_parallel().moe_ep_group
+        if not supports_symm_mem(ep_group):
+            logger.warning(
+                "Inkling2 MegaMoE disabled because the EP group does not support "
+                "P2P symmetric memory; falling back to group all-reduce."
+            )
             return
         if (self.gate_cap, self.up_cap) != (4.0, 25.0):
             raise ValueError("MegaMoE SiTU needs MLP softcaps (4, 25)")
@@ -692,12 +725,15 @@ class Inkling2Experts(nn.Module):
             return self._forward_routed(x, weights, ids, combine)
         if local:
             return self._forward_prefill(x, weights, ids, None)
+        ep_group = get_parallel().moe_ep_group
         exchange = (
-            prefill_exchange(get_parallel().moe_ep_group, ids.numel(), x.shape[1])
+            prefill_exchange(ep_group, ids.numel(), x.shape[1])
             if not self.hip and self.ep_size > 1 and x.dtype == torch.bfloat16
             else None
         )
-        if exchange is not None and self._routed_kernels is not None:
+        if self._routed_kernels is not None and (
+            exchange is not None or not supports_symm_mem(ep_group)
+        ):
             return self._forward_prefill(x, weights, ids, exchange)
         if self._routed_kernels is not None:
             raise ValueError(
@@ -793,6 +829,11 @@ class Inkling2Experts(nn.Module):
             )
             nvfp4_scales = None
         if exchange is None:
+            if self.ep_size > 1:
+                partial_sums = routed_partial(
+                    accumulator, offsets, src2dst, top_k, nvfp4_scales=nvfp4_scales
+                )
+                return get_parallel().moe_ep_group.all_reduce(partial_sums).to(x.dtype)
             down = routed_rows(
                 accumulator, offsets, out_dtype=x.dtype, nvfp4_scales=nvfp4_scales
             )
@@ -808,7 +849,7 @@ class Inkling2Experts(nn.Module):
 
     def _combine_marlin_partials(self, partial_fn, tokens, width, out_dtype, combine):
         group = get_parallel().moe_ep_group
-        if self.multicast_combine:
+        if self.multicast_combine and supports_multicast(group):
             bf16 = tokens > BF16_COMBINE_MIN_TOKENS
             out = oneshot_all_reduce_input(
                 group,

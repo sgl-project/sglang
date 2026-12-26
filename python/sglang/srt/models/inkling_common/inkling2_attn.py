@@ -16,6 +16,7 @@ from sglang.kernels.ops.communication.inkling2_comm import (
     all_reduce,
     oneshot_all_reduce,
     oneshot_all_reduce_input,
+    supports_multicast,
 )
 from sglang.kernels.ops.gemm.inkling2_linear import (
     linear,
@@ -382,8 +383,22 @@ class Inkling2Attention(nn.Module):
         self.verify_max_splits = (
             -(-config.sliding_window_size // 128) + 1 if is_local else 128
         )
-        # SM120 has no NVLink multicast.
-        self.group_all_reduce = get_platform().is_sm120
+        # SM120 has no NVLink multicast; other GPUs resolve per group in prepare_collectives.
+        self.group_all_reduce: bool | None = True if get_platform().is_sm120 else None
+
+    def prepare_collectives(self):
+        """Probe multicast capability before warmup and CUDA graph capture."""
+        if self.group_all_reduce is not None:
+            return
+        parallel = get_parallel()
+        if getattr(parallel, "attn_tp_size", 1) <= 1:
+            self.group_all_reduce = False
+            return
+        try:
+            attn_tp_group = parallel.attn_tp_group
+        except (AttributeError, RuntimeError):
+            return
+        self.group_all_reduce = not supports_multicast(attn_tp_group)
 
     def _pad_heads(self, x):
         return pad_head_groups(
@@ -824,7 +839,14 @@ class Inkling2Attention(nn.Module):
             )
         parallel = get_parallel()
         multicast = parallel.moe_ep_size > 1
-        if self.group_all_reduce or (multicast and (mode.is_decode() or verify)):
+        group_all_reduce = self.group_all_reduce
+        if group_all_reduce is None:
+            group_all_reduce = not supports_multicast(
+                parallel.attn_tp_group, output.device
+            )
+            if not torch.cuda.is_current_stream_capturing():
+                self.group_all_reduce = group_all_reduce
+        if group_all_reduce or (multicast and (mode.is_decode() or verify)):
             output, _ = self.wo_ud(output)
             return parallel.attn_tp_group.all_reduce(output)
         buffer = (
