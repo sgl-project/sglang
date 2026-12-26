@@ -62,11 +62,15 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.req_types import InitialReasoningState
 from sglang.srt.parser.jinja_template_utils import (
     jinja_template_may_reorder_tool_results,
 )
 from sglang.srt.parser.python_chat_template import GLM53, install_python_chat_template
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+)
 from sglang.srt.parser.response_template import (
     GRAMMAR_AFTER_REASONING,
     GRAMMAR_AT_ANSWER,
@@ -927,6 +931,117 @@ class ServingChatTestCase(CustomTestCase):
             [item.url for item in result.image_data], ["image-b", "image-a"]
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
+
+    def test_multimodal_prompt_text_is_decoded_only_where_it_is_read(self):
+        """A text-only chat completion sends ids, so decoding them only delayed the first token;
+        media requests and the other callers of _process_messages still read the text."""
+        self.tm.model_config.is_multimodal = True
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+        # The mock tokenizer's encode("") is not empty.
+        self.chat._tokenizer_auto_adds_specials = False
+        tokenizer = self.tm.tokenizer
+        tokenizer.apply_chat_template.return_value = "rendered"
+        tokenizer.encode.return_value = [11, 12]
+        tokenizer.decode.side_effect = lambda ids: f"decoded {ids}"
+
+        # Twice: neither the render nor a hit on its cache entry decodes.
+        for _ in range(2):
+            adapted, _ = self.chat._convert_to_internal_request(_user_request())
+            self.assertEqual(adapted.input_ids, [11, 12])
+        tokenizer.decode.assert_not_called()
+
+        # The same prompt from callers that send its text: decoded once.
+        for _ in range(2):
+            processed = self.chat._process_messages(_user_request(), is_multimodal=True)
+            self.assertEqual(processed.prompt, "decoded [11, 12]")
+        tokenizer.decode.assert_called_once()
+        tokenizer.apply_chat_template.assert_called_once()
+        # The text written back to the entry leaves its ids as they were.
+        adapted, _ = self.chat._convert_to_internal_request(_user_request())
+        self.assertEqual(adapted.input_ids, [11, 12])
+
+        # A continued final message is appended after the cached render,
+        # so its text is decoded from the extended ids.
+        continued = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Hi?"},
+                {"role": "assistant", "content": "Sure"},
+            ],
+            continue_final_message=True,
+        )
+        processed = self.chat._process_messages(continued, is_multimodal=True)
+        self.assertEqual(processed.prompt_ids, [11, 12, 11, 12])
+        self.assertEqual(processed.prompt, "decoded [11, 12, 11, 12]")
+        # The chat completion sends those ids and decodes nothing.
+        decodes = tokenizer.decode.call_count
+        adapted, _ = self.chat._convert_to_internal_request(continued)
+        self.assertEqual(adapted.input_ids, [11, 12, 11, 12])
+        self.assertEqual(tokenizer.decode.call_count, decodes)
+
+        for media in ("image_url", "video_url", "audio_url"):
+            request = _user_request(
+                [
+                    {"type": "text", "text": "describe"},
+                    {"type": media, media: {"url": "https://example.com/media"}},
+                ]
+            )
+            with self.subTest(media=media):
+                adapted, _ = self.chat._convert_to_internal_request(request)
+                self.assertEqual(adapted.text, "decoded [11, 12]")
+                self.assertIsNone(adapted.input_ids)
+
+        # Without media the text is still what the engine gets when the ids
+        # cannot be reused: Moss-VL's processor, auto-added specials, no ids.
+        with self.subTest(reuse="Moss-VL"):
+            hf_config = self.tm.model_config.hf_config
+            architectures = hf_config.architectures
+            hf_config.architectures = ["MossVLForConditionalGeneration"]
+            adapted, _ = self.chat._convert_to_internal_request(_user_request())
+            hf_config.architectures = architectures
+            self.assertEqual(adapted.text, "decoded [11, 12]")
+            self.assertIsNone(adapted.input_ids)
+        with self.subTest(reuse="auto-added specials"):
+            self.chat._tokenizer_auto_adds_specials = True
+            adapted, _ = self.chat._convert_to_internal_request(_user_request())
+            self.chat._tokenizer_auto_adds_specials = False
+            self.assertEqual(adapted.text, "decoded [11, 12]")
+            self.assertIsNone(adapted.input_ids)
+        with self.subTest(reuse="no ids"):
+            tokenizer.encode.return_value = []
+            adapted, _ = self.chat._convert_to_internal_request(_user_request("Hi!"))
+            self.assertEqual(adapted.text, "decoded []")
+            self.assertIsNone(adapted.input_ids)
+
+        # A detector with an optional opener reads the end of the text to tell a
+        # prompt that opened the reasoning block: the ids still go to the engine.
+        with self.subTest(reader="optional reasoning opener"):
+
+            class OptionalOpenerDetector(BaseReasoningFormatDetector):
+                def get_optional_think_start_token_id(self, tokenizer):
+                    return 7
+
+            self.chat.reasoning_parser = "mistral"
+            self.chat._reasoning_detector = OptionalOpenerDetector(
+                think_start_token="[THINK]", think_end_token="[/THINK]"
+            )
+            tokenizer.encode.return_value = [11, 12]
+            tokenizer.decode.side_effect = lambda ids: "rendered [THINK]"
+            request = _user_request("Think.")
+            processed = self.chat._process_messages(
+                request, is_multimodal=True, sends_text_only_prompt_as_ids=True
+            )
+            self.assertEqual(processed.prompt, "rendered [THINK]")
+            self.assertTrue(
+                self.chat._can_reuse_text_only_prompt_ids(processed, is_multimodal=True)
+            )
+            self.assertEqual(
+                self.chat._resolve_initial_reasoning_state(
+                    request, processed, require_reasoning=True
+                ),
+                InitialReasoningState.OPEN,
+            )
 
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
