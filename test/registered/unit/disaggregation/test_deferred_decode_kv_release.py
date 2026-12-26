@@ -606,6 +606,7 @@ class TestResolveDeferredReleases(CustomTestCase):
 
         with patch.object(decode_mod.time, "monotonic", return_value=42.0):
             q.resolve_deferred_releases()
+        self.assertTrue(mgr._shutdown_quiescence_lost)
         q.request_retirer.release.assert_called_once_with(dreq.req, checkpoint=False)
 
         self.assertEqual(list(q._deferred_releases.items()), [])

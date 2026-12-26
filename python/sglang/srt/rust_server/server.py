@@ -22,7 +22,7 @@ import threading
 import time
 from array import array
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import meteorjson
 import msgspec
@@ -30,6 +30,7 @@ import numpy as np
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
 from sglang.srt.managers.load_snapshot import IntakeCounter
@@ -90,6 +91,8 @@ from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.decode import DecodePreallocQueue
+    from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
     from sglang.srt.managers.io_struct import BatchTokenIDOutput
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -282,6 +285,34 @@ def node_listener_ports() -> List[int]:
     )
 
 
+class PDShutdownDrain:
+    """Check local transfers around the scheduler scan during a P/D drain."""
+
+    def __init__(
+        self, batch_empty: Callable[[], bool], is_fully_idle: Callable[..., bool]
+    ):
+        self._batch_empty = batch_empty
+        self._is_fully_idle = is_fully_idle
+        self._queue: PrefillBootstrapQueue | DecodePreallocQueue | None = None
+
+    def bind(self, queue: PrefillBootstrapQueue | DecodePreallocQueue) -> None:
+        queue.kv_manager.enable_shutdown_drain()
+        self._queue = queue
+
+    def is_idle(self) -> bool:
+        # A running batch rules out drain before any KV lookup or queue scan.
+        if not self._batch_empty() or self._queue is None:
+            return False
+        manager = self._queue.kv_manager
+        # A worker may become busy while the scheduler waits on HiCache.
+        return (
+            manager is not None
+            and manager.is_shutdown_quiescent()
+            and self._is_fully_idle(require_empty_request_lists=True)
+            and manager.is_shutdown_quiescent()
+        )
+
+
 class RustServer:
     """Owns the embedded multi-threaded Rust server (``sglang_server.Server``).
 
@@ -344,6 +375,7 @@ class RustServer:
         # Set on the scheduler loop's first `drain`, from when the listener's
         # requests are served; the warmups wait for it.
         self._scheduler_loop_started = threading.Event()
+        self._pd_shutdown: Optional[PDShutdownDrain] = None
         # The launching process, which `_fail_fatally` signals; looked up now,
         # so a failure after it died cannot signal whoever adopted this one.
         self._launcher = psutil.Process().parent()
@@ -782,8 +814,24 @@ class RustServer:
             host = "::1"
         return NetworkAddress(host, port).to_url()
 
+    def bind_pd_queues(
+        self,
+        mode: DisaggregationMode,
+        prefill: Optional[PrefillBootstrapQueue],
+        decode: Optional[DecodePreallocQueue],
+    ) -> None:
+        """The listener starts before the queues. Only its installed gate
+        may enable transfer tracking on the queue owned by this role."""
+        if self._pd_shutdown is not None:
+            queue = prefill if mode == DisaggregationMode.PREFILL else decode
+            assert queue is not None
+            self._pd_shutdown.bind(queue)
+
     def install_sigterm_drain(
-        self, notify: Optional[str] = None, hold_drain_end: bool = False
+        self,
+        notify: Optional[str] = None,
+        hold_drain_end: bool = False,
+        pd_shutdown: Optional[PDShutdownDrain] = None,
     ) -> None:
         """Drain this listener on SIGTERM, which the main process forwards
         (``sglang.srt.rust_server.shutdown``), as Python mode's tokenizer
@@ -802,9 +850,13 @@ class RustServer:
         With ``hold_drain_end``, that rank's drain ends only once every
         attention-DP listener has closed too (see :meth:`on_drain_rows`), since
         the ``ShutdownReq`` stops every rank.
+
+        During an opted-in P/D drain, :meth:`drain` reports scheduler and
+        transfer quiescence to the native gate. Bind the queues once initialized.
         """
         force = envs.SGLANG_FORCE_SHUTDOWN.get()
         self._force_shutdown = force
+        self._pd_shutdown = pd_shutdown
         if hold_drain_end:
             self.server.hold_drain_end()
             self._holds_drain_end = True
@@ -1017,7 +1069,12 @@ class RustServer:
             self._scheduler_loop_started.set()
         limit = max_recv if max_recv > 0 else self._max_per_poll
         out = []
-        for req in self.server.recv_requests(limit):
+        if self._pd_shutdown is None:
+            requests = self.server.recv_requests(limit)
+            previous_idle = None
+        else:
+            requests, previous_idle = self.server.recv_requests_with_idle_report(limit)
+        for req in requests:
             buffers = dict(req.buffers)
             # Every generation intake pushed counts as received once off the
             # ring (only generations carry `input_ids`), before anything
@@ -1035,6 +1092,12 @@ class RustServer:
                 continue
             settle_shm_buffers(buffers, admitted=True)
             out.append(obj)
+        # Compare with the Rust gate on this poll: an admission can invalidate
+        # a previous idle report without a Python scheduler step.
+        if previous_idle is not None and self._pd_shutdown is not None:
+            idle = not out and self._pd_shutdown.is_idle()
+            if idle != previous_idle:
+                self.server.report_scheduler_idle(idle)
         if (
             self._broadcasts_shutdown
             and not self._shutdown_sent

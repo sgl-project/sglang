@@ -339,10 +339,7 @@ mod tests {
     use super::*;
 
     fn msg(h: &'static [u8]) -> SchedulerRequest {
-        SchedulerRequest {
-            header: Bytes::from_static(h),
-            buffers: Vec::new(),
-        }
+        SchedulerRequest::for_test(Bytes::from_static(h))
     }
 
     /// `wait` parks when empty (times out), stashes a pushed message

@@ -19,6 +19,12 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.request_list import (
+    PD_KINDS,
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -180,9 +186,7 @@ def test_held_tokens_keep_their_weight_version():
     ) == [WeightVersionSpan(version="v1", start=0, end=1)]
 
 
-def test_held_responses_do_not_change_idle_state():
-    # Only the output rank holds responses under TP; cache flush and memory
-    # release must still see the same idle state on every rank.
+def _idle_scheduler():
     scheduler = _scheduler()
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
     object.__setattr__(scheduler.request_receiver, "input_blocker", None)
@@ -195,12 +199,34 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.enable_lmcache = False
     scheduler.enable_unified_cache_external_linker = False
     scheduler.enable_hisparse = False
+    return scheduler
+
+
+def test_held_responses_do_not_change_idle_state():
+    # Only the output rank holds responses under TP; cache flush and memory
+    # release must still see the same idle state on every rank.
+    scheduler = _idle_scheduler()
     scheduler.defer_response(_req("held"), Future())
 
     assert scheduler.deferred_responses.has_pending()
     with get_context().override_server_args(disable_overlap_schedule=True):
         assert scheduler.is_fully_idle()
         assert scheduler.is_fully_idle(for_health_check=True)
+        assert not scheduler.is_fully_idle(require_empty_request_lists=True)
+
+
+@pytest.mark.parametrize("kind", sorted(PD_KINDS, key=lambda k: k.name))
+def test_pd_drain_waits_for_every_pd_list(kind):
+    scheduler = _idle_scheduler()
+    queue = IndexedReqList(kind)
+    with (
+        get_context().override_server_args(disable_overlap_schedule=True),
+        patch.object(scheduler, "request_lists", return_value={kind: queue}),
+    ):
+        assert scheduler.is_fully_idle(require_empty_request_lists=True)
+        move([_req("pending")], queue)
+        assert scheduler.is_fully_idle() == (kind == ListKind.PD_HELD)
+        assert not scheduler.is_fully_idle(require_empty_request_lists=True)
 
 
 @pytest.mark.parametrize("state", ["batch", "busy", "idle", "paused"])

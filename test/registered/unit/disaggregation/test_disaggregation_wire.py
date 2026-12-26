@@ -5757,6 +5757,38 @@ def _construct_common_kv_manager(
     return mgr
 
 
+class TestShutdownQuiescence(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        with envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(True):
+            self.manager = _construct_common_kv_manager(
+                self, manager_cls=MooncakeKVManager, mode=DisaggregationMode.PREFILL
+            )
+
+    def test_zero_count_still_waits_for_worker_cleanup(self):
+        manager = self.manager
+        self.assertTrue(manager.is_shutdown_quiescent())
+        for delta in (1, -1):
+            manager._add_staging_outstanding(7, delta)
+            self.assertFalse(manager.is_shutdown_quiescent())
+        manager._pop_staging_outstanding(7)
+        self.assertTrue(manager.is_shutdown_quiescent())
+
+    def test_room_reuse_cannot_clear_a_poisoned_write(self):
+        manager = self.manager
+        manager.poison_deferred_ack_room(7)
+        manager.update_status(7, KVPoll.Bootstrapping)
+        self.assertNotIn(7, manager._deferred_ack_poisoned_rooms)
+        self.assertFalse(manager.is_shutdown_quiescent())
+
+    def test_replacing_an_active_room_loses_the_drain_proof(self):
+        manager = self.manager
+        manager._add_staging_outstanding(8, 1)
+        manager.update_status(8, KVPoll.Bootstrapping)
+        self.assertNotIn(8, manager._staging_outstanding)
+        self.assertFalse(manager.is_shutdown_quiescent())
+
+
 class TestTcpDroppedAuxRow(CustomTestCase):
     def test_mori(self):
         stub = mori_stub()

@@ -736,10 +736,7 @@ mod tests {
         let (_, body) = get_pushed(args(0), "include=core", Some(tx.pushed())).await;
         assert_eq!(unreceived(body), (json!(0), json!(0)));
         for _ in 0..22 {
-            let request = SchedulerRequest {
-                header: bytes::Bytes::from_static(b"generate"),
-                buffers: Vec::new(),
-            };
+            let request = SchedulerRequest::for_test(bytes::Bytes::from_static(b"generate"));
             assert!(tx.try_push_generation(request, 1200, None));
         }
         let (_, body) = get_pushed(args(0), "include=core", Some(tx.pushed())).await;

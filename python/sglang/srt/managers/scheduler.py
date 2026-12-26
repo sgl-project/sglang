@@ -462,7 +462,9 @@ from sglang.srt.parser.reasoning_parser import (
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
+from sglang.srt.rust_server.config import supports_pd_shutdown_drain
 from sglang.srt.rust_server.server import (
+    PDShutdownDrain,
     RustServer,
     claim_sigterm_before_compiles,
     drain_notify_name,
@@ -889,6 +891,7 @@ class Scheduler(
 
         # Init PD disaggregation; its queues take the request retirer.
         self.init_disaggregation()
+        self.maybe_bind_pd_shutdown_drain()
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -2115,6 +2118,14 @@ class Scheduler(
                 scheduler=self,
             )
 
+    def maybe_bind_pd_shutdown_drain(self) -> None:
+        if self.rust_server is not None:
+            self.rust_server.bind_pd_queues(
+                self.disaggregation_mode,
+                self.disagg_prefill_bootstrap_queue,
+                self.disagg_decode_prealloc_queue,
+            )
+
     def init_streams(self, model_runner) -> None:
         # A scheduler that runs ahead of forwards gets its own stream so its
         # work does not queue behind them; otherwise both share one stream.
@@ -3174,7 +3185,7 @@ class Scheduler(
     def maybe_init_rust_server(self, port_args: PortArgs) -> None:
         """Start the embedded Rust server (rank 0) if ``SGLANG_RUST_SERVER`` is
         set, and point the ingress receiver at it. All the plumbing lives in
-        ``RustServer`` (scheduler_components/rust_scheduler.py)."""
+        ``RustServer``."""
 
         hosts_listener = self._hosts_rust_server()
         # A collective: every rank takes part so the listener ranks learn
@@ -3196,12 +3207,22 @@ class Scheduler(
             self.rust_server = None
             return
 
+        # Prefill/Decode only: the native drain waits for a fresh idle report
+        # that includes PD_HELD / DEFERRED (is_fully_idle skips those lists).
+        pd_serving = supports_pd_shutdown_drain()
         rust_server = self.get_rust_server_class().launch(
             self, frontend_cpu_share=frontend_cpu_share
         )
         rust_server.install_sigterm_drain(
             notify=drain_notify_name(port_args.instance_id),
             hold_drain_end=self._holds_rust_drain_end(),
+            pd_shutdown=(
+                PDShutdownDrain(
+                    lambda: self.running_batch.is_empty(), self.is_fully_idle
+                )
+                if pd_serving
+                else None
+            ),
         )
         self.rust_server = rust_server
         # The rust server *is* the ingress source: SchedulerRequestReceiver
@@ -7516,7 +7537,12 @@ class Scheduler(
         return sum(1 for step in self.inflight_steps if not step.batch.is_empty())
 
     def is_fully_idle(
-        self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
+        self,
+        for_health_check=False,
+        ignore_waiting=False,
+        ignore_idle_batches=False,
+        *,
+        require_empty_request_lists=False,
     ) -> bool:
         # Health check piggybacks on running requests in process_output.
         # Only running_batch + waiting_queue guarantee active GPU processing;
@@ -7534,8 +7560,14 @@ class Scheduler(
             and self._pp_microbatches_drained()
         )
 
+        if require_empty_request_lists and not idle:
+            # An active batch already rules out P/D drain; skip the queue scan.
+            return False
+
         lists = self.request_lists()
-        if for_health_check:
+        if require_empty_request_lists:
+            busy_lists = set(lists)
+        elif for_health_check:
             busy_lists = {ListKind.CHUNKED, ListKind.WAITING}
             if not self.pause_state.paused:
                 busy_lists.add(ListKind.PD_RETRACTED)

@@ -953,6 +953,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             enable_trace=False,
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
+            _track_partial_room_quiescence=False,
             _staging_outstanding=defaultdict(int),
             request_status={room: KVPoll.WaitingForInput for room in rooms},
             _prefill_unique_rank=lambda: 0,
