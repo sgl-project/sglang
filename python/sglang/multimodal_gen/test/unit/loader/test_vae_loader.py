@@ -13,6 +13,7 @@ from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
     MiniMaxH3AudioVAEConfig,
 )
 from sglang.multimodal_gen.configs.models.vaes.sana import SanaVAEConfig
+from sglang.multimodal_gen.configs.pipeline_configs.anima import AnimaPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
@@ -920,6 +921,7 @@ class TestVAELoader(unittest.TestCase):
     def test_channels_last_3d_cuda_model_defaults(self):
         cases = [
             (QwenImagePipelineConfig, 1, "vae", True),
+            (AnimaPipelineConfig, 1, "vae", True),
             (WanT2V480PConfig, 1, "video_vae", True),
             (FastWan2_2_TI2V_5B_Config, 1, "video_vae", True),
             # Wan's spatial-parallel decode runs channels_last too
