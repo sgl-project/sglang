@@ -171,6 +171,10 @@ def _hccl_batch_plan(
     # one row plus one for every extra replica in the target layout.
     if num_moving is None:
         num_moving = num_logical
+    elif num_moving <= batch_size:
+        # Only moving experts have P2P ops. Cover the full ID range in one
+        # batch even when those few experts are far apart in the layout.
+        batch_size = len(old_layout)
     max_rows = min(2 * local, batch_size, num_moving) + redundant
     if max_rows * num_fields > _HCCL_BATCH_OP_LIMIT:
         sends, receives = _hccl_endpoint_rows(

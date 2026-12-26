@@ -1491,6 +1491,14 @@ class TestAsyncEplbTransport(unittest.TestCase):
             a5.return_value = False
             self.assertEqual(transport._hccl_batch_size(8, 8, 400), 32)
 
+    def test_sparse_batch_counts_moving_experts_across_id_ranges(self):
+        old = list(range(400))
+        new = old.copy()
+        new[0], new[399] = new[399], new[0]
+        plan = transport._hccl_batch_plan
+        self.assertEqual(plan(old, new, 400, 8, 32, 4, num_moving=2), (None, 400))
+        self.assertEqual(plan(old, new, 400, 8, 1, 4, num_moving=2), (None, 1))
+
     def test_batch_budget_counts_sends_and_receives_per_rank(self):
         # A dense rotation sends and receives all 114 local rows per rank.
         # A single swap uses the same weights, but only two rows per peer.
