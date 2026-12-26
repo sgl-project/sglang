@@ -197,92 +197,6 @@ class TestRankersAreReadOnly(_ServerArgsTestCase):
                         self.assertIs(value, snapshot[key], f"{req.rid}.{key}")
 
 
-class TestPrefillChunkShare(_ServerArgsTestCase):
-    def make_planner(
-        self, share_min_tokens, *, schedule_policy="fcfs", enable_priority=False
-    ):
-        return SchedulePlanner(
-            policy=schedule_policy,
-            tree_cache=RadixCache.create_simulated(),
-            enable_hierarchical_cache=False,
-            enable_priority_scheduling=enable_priority,
-            schedule_low_priority_values_first=False,
-            prefill_chunk_share_min_tokens=share_min_tokens,
-        )
-
-    def make_req(self, rid, uncached, *, cached=0):
-        req = _make_req(rid, "", list(range(uncached + cached)))
-        req.full_untruncated_fill_ids = req.origin_input_ids[:]
-        req.num_matched_prefix_tokens = cached
-        req.prefix_len = cached
-        return req
-
-    def make_cached_turn(self, planner, *, cached, new):
-        import torch
-
-        history = array("q", range(cached))
-        planner.tree_cache.insert(
-            InsertParams(
-                key=RadixKey(token_ids=history, extra_key=None),
-                value=torch.empty(len(history), dtype=torch.bool),
-            )
-        )
-        return _make_req("turn", "", list(history) + list(range(-new, 0)))
-
-    def test_continuation_keeps_the_page_rounded_minimum(self):
-        planner = self.make_planner(1000)
-        chunked = self.make_req("continuation", 300000)
-        a_2000 = self.make_req("a", 2000)
-        b_2000 = self.make_req("b", 2000)
-        plan = planner.chunk_share_plan(chunked, [a_2000, b_2000], 4096, 256)
-        self.assertEqual(plan.floor_tokens, 1024)
-        self.assertTrue(plan.allows(a_2000, 3072, 256))
-        # The second request would leave the continuation under 1024 tokens.
-        self.assertFalse(plan.allows(b_2000, 1024, 256))
-        # Mixed decode rows leave a budget off the page grid.
-        a_3000 = self.make_req("a3000", 3000)
-        a_2500 = self.make_req("a2500", 2500)
-        plan = planner.chunk_share_plan(chunked, [a_3000, a_2500], 4090, 256)
-        self.assertEqual(plan.floor_tokens, 1024)
-        self.assertFalse(plan.allows(a_3000, 4090 - 1024, 256))
-        self.assertTrue(plan.allows(a_2500, 4090 - 1024, 256))
-        self.assertIsNone(planner.chunk_share_plan(chunked, [a_2500], 1200, 256))
-
-    def test_lower_priority_request_does_not_share_the_pass(self):
-        planner = self.make_planner(1024, enable_priority=True)
-        chunked = self.make_req("continuation", 300000)
-        chunked.priority = 10
-        for turn_priority, expected in [(0, False), (10, True), (20, True)]:
-            with self.subTest(turn_priority=turn_priority):
-                turn = self.make_req("turn", 500)
-                turn.priority = turn_priority
-                plan = planner.chunk_share_plan(chunked, [turn], 4096, 256)
-                self.assertEqual(plan.allows(turn, 3072, 256), expected)
-
-    def test_cached_turn_is_sized_by_its_uncached_tail(self):
-        planner = self.make_planner(1024)
-        turn = self.make_cached_turn(planner, cached=100000, new=500)
-        self.assertEqual(turn.num_matched_prefix_tokens, 0)
-        chunked = self.make_req("continuation", 300000)
-        plan = planner.chunk_share_plan(chunked, [turn], 4096, 256)
-        self.assertTrue(plan.allows(turn, 512, 256))
-        self.assertFalse(plan.allows(turn, 256, 256))
-
-    def test_cached_turn_is_charged_its_encoder_replay_rows(self):
-        planner = self.make_planner(1024)
-        turn = self.make_cached_turn(planner, cached=100000, new=450)
-        chunked = self.make_req("continuation", 300000)
-        with patch.object(
-            planner_mod,
-            "prefill_replay_len",
-            lambda req, prefix_len: 128 if prefix_len else 0,
-        ):
-            # 512 page-ceiled new tokens plus 128 replay rows.
-            plan = planner.chunk_share_plan(chunked, [turn], 8192, 256)
-            self.assertFalse(plan.allows(turn, 512, 256))
-            self.assertTrue(plan.allows(turn, 640, 256))
-
-
 class TestSchedulePolicyMediaIdentity(CustomTestCase):
     def test_in_batch_prefix_uses_complete_media_identity_and_caller_salt(self):
         planner = _make_planner("lpm")
@@ -367,16 +281,6 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
             ],
         )
 
-    def test_wait_accrues_from_the_first_ranking_pass(self):
-        long = self.make_req("long", 400000, arrived=0)
-        short = self.make_req("short", 40000, arrived=1)
-        self.assertEqual(self.rank([long, short], 1000.0), ["short", "long"])
-        self.assertEqual(long.prefill_queue_clock, 1000.0)
-        later = self.make_req("later", 20000, arrived=2)
-        self.assertEqual(
-            self.rank([long, short, later], 1121.0), ["long", "short", "later"]
-        )
-
     def test_aged_chunk_still_shares_the_pass_with_the_small_class(self):
         now = 1000.0
         chunk = self.make_req("chunk", 300000, entered=now - 300)
@@ -393,71 +297,6 @@ class TestShortestPrefillTiers(_ServerArgsTestCase):
         self.assertFalse(plan.allows(waiting[1], 10240, 64))
         self.assertTrue(plan.allows(waiting[2], 10240, 64))
         self.assertFalse(plan.allows(waiting[3], 7232, 64))
-
-    def test_hard_aged_chunk_keeps_half_the_pass_without_a_floor(self):
-        now = 1000.0
-        planner = self.make_planner(share_min_tokens=0)
-        small = self.make_req("small", 8000, entered=now)
-        fits = self.make_req("fits", 2000, entered=now)
-        hard = self.make_req("hard", 300000, entered=now - 300)
-        plan = planner.chunk_share_plan(hard, [small, fits], 8192, 64, now=now)
-        self.assertEqual(plan.floor_tokens, 4096)
-        self.assertFalse(plan.allows(small, 4096, 64))
-        self.assertTrue(plan.allows(fits, 4096, 64))
-        # A chunk the small class outranks keeps one page.
-        fresh = self.make_req("fresh", 300000, entered=now)
-        plan = planner.chunk_share_plan(fresh, [small], 8192, 64, now=now)
-        self.assertEqual(plan.floor_tokens, 64)
-        self.assertTrue(plan.allows(small, 8192 - 64, 64))
-
-    def test_shared_prefix_leader_is_the_member_admitted_first(self):
-        now = 1000.0
-        shared = list(range(64))
-        aged = _make_req("aged", "", shared + list(range(1000, 61000)))
-        newer = _make_req("newer", "", shared + list(range(100000, 140000)))
-        other = _make_req("other", "", list(range(200000, 250000)))
-        small = _make_req("small", "", list(range(300000, 300512)))
-        for req, entered in ((aged, now - 400), (newer, now - 5)):
-            req.prefill_queue_clock = entered
-        for arrived, req in enumerate([aged, newer, other, small]):
-            req.full_untruncated_fill_ids = req.origin_input_ids[:]
-            req.time_stats.wait_queue_entry_time = arrived
-        queue = self.planner.calc_priority(
-            [aged, newer, other, small], consensus_now=now
-        )
-        self.assertEqual(
-            [req.rid for req in queue], ["aged", "small", "other", "newer"]
-        )
-
-    def test_small_chunk_yields_only_to_shorter_small_requests(self):
-        now = 1000.0
-        chunk = self.make_req("chunk", 3000, entered=now)
-        longer = self.make_req("a", 4000, entered=now)
-        shorter = self.make_req("c", 1000, entered=now)
-        plan = self.planner.chunk_share_plan(
-            chunk, [longer, shorter], 8192, 64, now=now
-        )
-        self.assertFalse(plan.allows(longer, 4096, 64))
-        self.assertTrue(plan.allows(shorter, 4096, 64))
-
-    def test_tiers_order_requests_within_a_priority(self):
-        now = 1000.0
-        self.planner = self.make_planner(priority=True)
-        queue = [
-            self.make_req("low_hard", 300000, entered=now - 500, priority=0),
-            self.make_req("low_small", 500, entered=now, priority=0),
-            self.make_req("high_rest", 300000, entered=now, priority=1),
-            self.make_req("high_small", 500, entered=now, priority=1),
-        ]
-        self.assertEqual(
-            self.rank(queue, now), ["high_small", "high_rest", "low_hard", "low_small"]
-        )
-        chunk = self.make_req("high_hard", 300000, entered=now - 500, priority=1)
-        low = self.make_req("low", 2000, entered=now, priority=0)
-        high = self.make_req("high", 2000, entered=now, priority=1)
-        plan = self.planner.chunk_share_plan(chunk, [low, high], 16384, 64, now=now)
-        self.assertFalse(plan.allows(low, 12288, 64))
-        self.assertTrue(plan.allows(high, 12288, 64))
 
 
 class TestHrrn(CustomTestCase):

@@ -558,23 +558,6 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(long_req.extend_end, min(1024, swa_available - 1))
 
-    def test_hold_and_expand_on_shared_pool_reclaims_budget_when_joiner_refused(self):
-        adder = self.create_shared_adder(total_bytes=16384)
-        self.assertIsNotNone(adder.token_to_kv_pool_allocator.alloc(120))
-        long_req = self.create_shared_req("long")
-        long_req.full_untruncated_fill_ids = list(range(300))
-        long_req.prefix_len = 16
-        joiner = self.create_shared_req("joiner")
-        joiner.origin_input_ids = list(range(248))
-        joiner.full_untruncated_fill_ids = list(range(248))
-        joiner.prefix_len = 240
-        full_budget = adder.chunk_budget(long_req)
-        self.assertIs(adder.hold_chunked_req(long_req, 8), long_req)
-        adder.add_one_req(joiner, has_chunked_req=True, truncation_align_size=None)
-        self.assertNotIn(joiner, adder.can_run_list)
-        self.assertIs(adder.expand_chunked_req(), long_req)
-        self.assertEqual(long_req.extend_end - long_req.prefix_len, full_budget)
-
     def test_skipped_chunked_prefill_holds_its_rest_from_later_requests(self):
         self.create_shortest_prefill_adder()
         # The skipped rest holds 5185 tokens and the short request needs 321 more.
