@@ -423,7 +423,7 @@ def _validate_request_lora(lora: Any, server_args: Any) -> None:
 _FILE_OUTPUT_PATH_FIELDS = ("perf_dump_path", "output_path")
 
 
-def _validate_file_output_paths(kwargs: dict[str, Any], server_args: Any) -> None:
+def validate_file_output_paths(kwargs: dict[str, Any], server_args: Any) -> None:
     """Contain request-supplied file-output paths under the server output root.
 
     `perf_dump_path`/`output_path` reach code that creates directories and
@@ -605,7 +605,7 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
 
     # filter out None values to let SamplingParams defaults apply
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
-    _validate_file_output_paths(kwargs, server_args)
+    validate_file_output_paths(kwargs, server_args)
     kwargs.setdefault("save_output", True)
 
     try:

@@ -58,6 +58,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     resolve_sampling_params_cls,
     select_output_variant,
     temp_dir_if_disabled,
+    validate_file_output_paths,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.video_cancel import (
     CancelDeliveryError,
@@ -771,6 +772,13 @@ async def create_video(
                         status_code=400, detail=f"Invalid request body: {e}"
                     )
 
+            validate_file_output_paths(
+                {
+                    "output_path": req.output_path,
+                    "perf_dump_path": req.perf_dump_path,
+                },
+                server_args,
+            )
             effective_output_path = req.output_path or server_args.output_path
             output_persistent = effective_output_path is not None
             req.output_path = resources.enter_context(
