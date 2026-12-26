@@ -15,9 +15,8 @@ decoding.
 This document demonstrates the deployment of Qwen3.8-Max on Ascend NPUs using SGLang, including multi-node PD
 mixed mode, feature configuration, and performance optimization.
 
-Qwen3.8-Max is newly released. This document is validated and written based on the **SGLang main branch (daily
-build)**. It is recommended to use the latest daily build Docker image, or build SGLang from the main branch
-source.
+Qwen3.8-Max is newly released. This document is validated with the `cann9.2.0-a3-B091` image. Use this image,
+or build SGLang from source.
 
 ## Supported features
 
@@ -97,7 +96,7 @@ on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 NAME=sglang-qwen3-8-max
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -108,7 +107,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
 --entrypoint=bash \
-swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # enter container
 docker exec -it "$NAME" bash

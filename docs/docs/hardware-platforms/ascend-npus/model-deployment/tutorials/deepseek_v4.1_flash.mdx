@@ -72,7 +72,7 @@ The dependencies required for the NPU runtime environment are integrated into pl
 NAME=sglang-deepseek-v4.1-flash
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-dsv41-1
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -83,7 +83,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
     --entrypoint=bash \
-    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-dsv41-1
+    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # enter container
 docker exec -it "$NAME" bash
@@ -97,7 +97,7 @@ docker exec -it "$NAME" bash
 NAME=sglang-deepseek-v4.1-flash
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -108,7 +108,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
     --entrypoint=bash \
-    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061
+    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # enter container
 docker exec -it "$NAME" bash
@@ -546,12 +546,12 @@ Before running the script for your hardware, fill in these values:
     <tbody>
       <tr>
         <td>A3</td>
-        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B061</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091</td>
         <td><a href="https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8">DeepSeek-V4.1-Flash-1017-w4a8</a></td>
       </tr>
       <tr>
         <td>A5</td>
-        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B061</td>
+        <td style={{ overflowWrap: "anywhere" }}>swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091</td>
         <td><a href="https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017">DeepSeek-V4.1-Flash-1017</a></td>
       </tr>
     </tbody>

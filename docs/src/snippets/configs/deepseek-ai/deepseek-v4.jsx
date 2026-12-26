@@ -370,10 +370,10 @@ sgl-eval run mmmu_pro \\
     // re-verify on a newer build.
     mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028",
     mi355x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028",
-    // Ascend NPUs: CANN 9.2.0 B060 builds for V4 Flash (A3/A5) and V4 Pro (A3).
+    // Ascend NPUs: CANN 9.2.0 B091 builds for V4 Flash (A3/A5) and V4 Pro (A3).
     // Bump when re-verifying on a newer build.
-    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060",
-    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060",
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091",
+    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".

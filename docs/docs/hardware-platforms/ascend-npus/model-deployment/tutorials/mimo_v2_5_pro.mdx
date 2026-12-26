@@ -16,7 +16,7 @@ multi-node PD disaggregation deployment is documented in the
 [MiMo-V2.5-Pro Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro) page.
 The MXFP4 checkpoint used in this document requires the 950PR/DT Series.
 
-This document is validated and written based on the `cann9.2.0-950-B060` validated build. It is recommended to use this
+This document is validated and written based on the `cann9.2.0-950-B091` validated build. It is recommended to use this
 build or a later one.
 
 ## Supported features
@@ -90,7 +90,7 @@ Ensure sufficient disk space before pulling images. The Docker image requires at
 The dependencies required for the NPU runtime environment have been integrated into a Docker image and uploaded to the
 online platform. You can directly pull it.
 
-The following command is based on the `cann9.2.0-950-B060` validated build for the 950PR/DT Series.
+The following command is based on the `cann9.2.0-950-B091` validated build for the 950PR/DT Series.
 For details, see [Docker image versions](/docs/hardware-platforms/ascend-npus/faq#8-docker-image-versions-stable-release-vs-daily-build).
 
 The command requires
@@ -106,7 +106,7 @@ on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 NAME=sglang-mimo-v2-5-pro
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -118,7 +118,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
 --entrypoint=bash \
-swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # enter container
 docker exec -it "$NAME" bash

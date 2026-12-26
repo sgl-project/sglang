@@ -468,13 +468,13 @@ per request.
 Record A2 results separately from A3, and compare performance only when the
 hardware, checkpoint pair, runtime, and workload match.
 
-For example, run the 8B low-latency workload on current main as follows. Set
+For example, run the 8B low-latency workload in the validated Ascend image as follows. Set
 `MODEL_PATH` to the checkpoint used by the running service. For another row,
 replace the four workload arguments with that row's values. For 235B, use the
 pinned v0.5.18 environment; that release also provides `sglang.benchmark.server_traffic`.
 
 ```bash
-MODEL_PATH=/models/main-checkpoint
+MODEL_PATH=/models/ascend-checkpoint
 python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 6688 \

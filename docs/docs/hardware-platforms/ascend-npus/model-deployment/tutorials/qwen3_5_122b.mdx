@@ -15,7 +15,7 @@ and includes built-in multi-token prediction (MTP) for speculative decoding.
 This document demonstrates the deployment of Qwen3.5-122B on Ascend NPUs using SGLang, including single-node PD mixed
 mode, feature configuration, and performance optimization.
 
-This document is validated and written based on the `cann9.2.0-a3-B060` validated build. It is recommended to use this
+This document is validated and written based on the `cann9.2.0-a3-B091` validated build. It is recommended to use this
 build or a later one.
 
 ## Supported features
@@ -81,7 +81,7 @@ The dependencies required for the NPU runtime environment have been integrated i
 online platform. You can directly pull it.
 
 Both **stable releases** and **daily builds** are available. CANN 9.2.0 has no final stable release yet,
-but `cann9.2.0-a3-B060` is a validated build that can be used as a stable release.
+but `cann9.2.0-a3-B091` is a validated build that can be used as a stable release.
 For details, see [Docker image versions](/docs/hardware-platforms/ascend-npus/faq#8-docker-image-versions-stable-release-vs-daily-build).
 
 The command requires
@@ -97,7 +97,7 @@ on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 NAME=sglang-qwen3-5-122b
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -108,7 +108,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
 --entrypoint=bash \
-swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 # enter container
 docker exec -it "$NAME" bash
