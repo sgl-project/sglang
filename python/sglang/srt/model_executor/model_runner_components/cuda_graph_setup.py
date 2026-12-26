@@ -3,7 +3,6 @@ from __future__ import annotations
 import gc
 import hashlib
 import logging
-import time
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
@@ -32,8 +31,8 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.graph_memory_usage import (
-    merge_graph_memory_usage,
-    merge_graph_time_usage,
+    GraphCaptureUsage,
+    measure_graph_capture,
 )
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
@@ -191,37 +190,13 @@ def index_attention_layers_by_global_id(
 
 class GraphCapture(msgspec.Struct, frozen=True, kw_only=True):
     runner: Optional[BaseRunner]
-    memory_phase: str
-    memory_usage_gb: float
-    capture_time: float
-
-    @property
-    def memory_usage(self) -> dict[str, float]:
-        return {self.memory_phase: self.memory_usage_gb}
-
-    @property
-    def time_usage(self) -> dict[str, float]:
-        return {self.memory_phase: self.capture_time}
+    usage: GraphCaptureUsage
 
 
 class CudaGraphsCapture(msgspec.Struct, frozen=True, kw_only=True):
     eager_runner: EagerRunner
     prefill: GraphCapture
     decode: GraphCapture
-
-    @property
-    def memory_usage(self) -> dict[str, float]:
-        return merge_graph_memory_usage(
-            self.prefill.memory_usage,
-            self.decode.memory_usage,
-        )
-
-    @property
-    def time_usage(self) -> dict[str, float]:
-        return merge_graph_time_usage(
-            self.prefill.time_usage,
-            self.decode.time_usage,
-        )
 
 
 class ElasticCudaGraphConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -523,9 +498,7 @@ def capture_cuda_graphs(
     decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
     decode = GraphCapture(
         runner=None,
-        memory_phase=decode_phase,
-        memory_usage_gb=0,
-        capture_time=0,
+        usage=GraphCaptureUsage(phase=decode_phase),
     )
     if capture_decode_cuda_graph:
         model_runner.maybe_init_uocr_greedy_graph()
@@ -536,9 +509,7 @@ def capture_cuda_graphs(
     else:
         decode = GraphCapture(
             runner=eager_runner,
-            memory_phase=decode_phase,
-            memory_usage_gb=0,
-            capture_time=0,
+            usage=GraphCaptureUsage(phase=decode_phase),
         )
 
     if finalize:
@@ -580,14 +551,11 @@ def capture_prefill_graph(
 
     def result(
         runner: Optional[BaseRunner],
-        memory_usage_gb: float = 0,
-        capture_time: float = 0,
+        usage: Optional[GraphCaptureUsage] = None,
     ) -> GraphCapture:
         return GraphCapture(
             runner=runner,
-            memory_phase=memory_phase,
-            memory_usage_gb=memory_usage_gb,
-            capture_time=capture_time,
+            usage=usage or GraphCaptureUsage(phase=memory_phase),
         )
 
     # CPU prefill graph capture is owned by CPUGraphRunner; keep the shared
@@ -822,26 +790,24 @@ def capture_prefill_graph(
         )
         return result(None)
 
-    tic = time.perf_counter()
-    before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     capture_name = f"{role} prefill"
-    logger.info(
-        f"Capture {capture_name} CUDA graph begin. "
-        f"backend={prefill_backend}, num_tokens={capture_num_tokens}, "
-        f"avail mem={before_mem:.2f} GB"
-    )
+    with measure_graph_capture(
+        memory_phase, model_runner.device, model_runner.gpu_id
+    ) as capture:
+        logger.info(
+            f"Capture {capture_name} CUDA graph begin. "
+            f"backend={prefill_backend}, num_tokens={capture_num_tokens}, "
+            f"avail mem={capture.before_mem_gb:.2f} GB"
+        )
+        prefill_runner = PrefillCudaGraphRunner(model_runner)
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
-
-    after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
-    mem_usage = before_mem - after_mem
-    capture_time = time.perf_counter() - tic
     logger.info(
         f"Capture {capture_name} CUDA graph end. "
-        f"elapsed={capture_time:.2f} s, "
-        f"mem usage={mem_usage:.2f} GB, avail mem={after_mem:.2f} GB."
+        f"elapsed={capture.usage.time_s:.2f} s, "
+        f"mem usage={capture.usage.memory_gb:.2f} GB, "
+        f"avail mem={capture.after_mem_gb:.2f} GB."
     )
-    return result(prefill_runner, mem_usage, capture_time)
+    return result(prefill_runner, capture.usage)
 
 
 def capture_decode_graph(
@@ -862,9 +828,7 @@ def capture_decode_graph(
         memory_phase = "decode"
     no_capture = GraphCapture(
         runner=None,
-        memory_phase=memory_phase,
-        memory_usage_gb=0,
-        capture_time=0,
+        usage=GraphCaptureUsage(phase=memory_phase),
     )
 
     # A PD prefill server never replays the target-verify graph, and its pool
@@ -905,13 +869,9 @@ def capture_decode_graph(
         )
         return GraphCapture(
             runner=runner,
-            memory_phase=memory_phase,
-            memory_usage_gb=0,
-            capture_time=0,
+            usage=GraphCaptureUsage(phase=memory_phase),
         )
 
-    tic = time.perf_counter()
-    before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     graph_backend = defaultdict(
         lambda: f"{current_platform.device_name} graph",
         {
@@ -929,42 +889,38 @@ def capture_decode_graph(
         capture_name = f"{role} decode"
         num_tokens_per_req = 1
     decode_backend = get_exec().graph.cuda_graph_config.decode.backend
-    logger.info(
-        f"Capture {capture_name} {graph_backend[model_runner.device]} begin. "
-        f"backend={decode_backend}, num_tokens_per_req={num_tokens_per_req}, "
-        f"avail mem={before_mem:.2f} GB"
-    )
-
-    GraphRunnerCls = current_platform.get_graph_runner_cls()
-    if GraphRunnerCls is None:
-        require_out_of_tree_impl(
-            current_platform,
-            hook="get_graph_runner_cls()",
-            subsystem="CUDA graph runner",
+    with measure_graph_capture(
+        memory_phase, model_runner.device, model_runner.gpu_id
+    ) as capture:
+        logger.info(
+            f"Capture {capture_name} {graph_backend[model_runner.device]} begin. "
+            f"backend={decode_backend}, num_tokens_per_req={num_tokens_per_req}, "
+            f"avail mem={capture.before_mem_gb:.2f} GB"
         )
-        graph_runners = defaultdict(
-            model_runner._decode_cuda_graph_runner_cls,
-            {
-                "xpu": XPUGraphRunner,
-            },
-        )
-        GraphRunnerCls = graph_runners[model_runner.device]
-    runner = GraphRunnerCls(model_runner)
 
-    after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
-    memory_usage_gb = before_mem - after_mem
-    capture_time = time.perf_counter() - tic
+        GraphRunnerCls = current_platform.get_graph_runner_cls()
+        if GraphRunnerCls is None:
+            require_out_of_tree_impl(
+                current_platform,
+                hook="get_graph_runner_cls()",
+                subsystem="CUDA graph runner",
+            )
+            graph_runners = defaultdict(
+                model_runner._decode_cuda_graph_runner_cls,
+                {
+                    "xpu": XPUGraphRunner,
+                },
+            )
+            GraphRunnerCls = graph_runners[model_runner.device]
+        runner = GraphRunnerCls(model_runner)
+
     # The runner owns the bucket list: a dp-local draft aligns by its local
     # batch, which a global re-derivation here would reject as empty.
     logger.info(
         f"Capture {capture_name} {graph_backend[model_runner.device]} end. "
         f"bs={runner.capture_bs}, "
-        f"elapsed={capture_time:.2f} s, "
-        f"mem usage={memory_usage_gb:.2f} GB, avail mem={after_mem:.2f} GB."
+        f"elapsed={capture.usage.time_s:.2f} s, "
+        f"mem usage={capture.usage.memory_gb:.2f} GB, "
+        f"avail mem={capture.after_mem_gb:.2f} GB."
     )
-    return GraphCapture(
-        runner=runner,
-        memory_phase=memory_phase,
-        memory_usage_gb=memory_usage_gb,
-        capture_time=capture_time,
-    )
+    return GraphCapture(runner=runner, usage=capture.usage)

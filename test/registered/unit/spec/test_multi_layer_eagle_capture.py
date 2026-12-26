@@ -10,6 +10,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
+from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.speculative import multi_layer_eagle_worker_v2 as eagle
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
@@ -40,12 +41,16 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
             with (
                 self.subTest(npu=npu, expected=expected),
                 eagle.envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(False),
+                patch.object(
+                    graph_memory_usage,
+                    "get_available_gpu_memory",
+                    Mock(return_value=0),
+                ),
                 patch.multiple(
                     eagle,
                     _is_cpu=False,
                     _is_npu=npu,
                     check_cuda_graph_backend=Mock(return_value=False),
-                    get_available_gpu_memory=Mock(return_value=0),
                     OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
                         return_value="combined"
                     ),
@@ -54,7 +59,9 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
                     ),
                 ),
             ):
-                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(worker)
+                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(
+                    worker, graph_usage=graph_memory_usage.GraphUsageLedger()
+                )
                 self.assertEqual(worker.cuda_graph_runner_for_draft_extend, expected)
 
     def test_boundary_kv_repair_needs_matching_hybrid_chain(self):

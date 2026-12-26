@@ -22,7 +22,6 @@ start of the next draft.
 from __future__ import annotations
 
 import logging
-import time
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -38,6 +37,10 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import (
+    GraphUsageLedger,
+    measure_graph_capture,
+)
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
     attention_backends,
@@ -75,7 +78,6 @@ from sglang.srt.speculative.spec_utils import (
     select_top_k_tokens,
     spec_stage_span,
 )
-from sglang.srt.utils import get_available_gpu_memory
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -212,14 +214,14 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
             self.draft_attn_backend = self._init_draft_attn_backend()
             self.draft_model_runner.draft_attn_backend = self.draft_attn_backend
 
-    def init_cuda_graphs(self) -> tuple[dict[str, float], dict[str, float]]:
+    def init_cuda_graphs(self, *, graph_usage: GraphUsageLedger) -> None:
         with (
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             draft_model_scope(),
         ):
             super().init_cuda_graphs(capture_decode_cuda_graph=False)
-            return self._capture_cuda_graphs()
+            self._capture_cuda_graphs(graph_usage=graph_usage)
 
     def cuda_graph_runners(self) -> list:
         return [
@@ -378,32 +380,29 @@ class FrozenKVMTPDraftWorker(TpModelWorker):
         with self._frozen_kv_target_view(forward_batch):
             self.draft_attn_backend.init_forward_metadata_out_graph(fb_view)
 
-    def _capture_cuda_graphs(self) -> tuple[dict[str, float], dict[str, float]]:
+    def _capture_cuda_graphs(self, *, graph_usage: GraphUsageLedger) -> None:
+        self.cuda_graph_runner = None
+        graph_usage.clear("draft_decode")
         # Even a one-step frozen draft runs the assistant seed forward.
         if cuda_graph_fully_disabled() or self.speculative_num_steps <= 0:
-            return {}, {}
+            return
         if self.target_worker.device != "cuda":
             logger.info(
                 "Frozen-KV MTP draft CUDA graph is only supported on CUDA; "
                 "running the draft loop eagerly on %s.",
                 self.target_worker.device,
             )
-            return {}, {}
+            return
 
         from sglang.srt.speculative.frozen_kv_mtp_cuda_graph_runner import (
             FrozenKVMTPCudaGraphRunner,
         )
 
         logger.info("Capture Frozen-KV MTP draft cuda graph begin.")
-        tic = time.perf_counter()
-        before_mem = get_available_gpu_memory(self.device, self.gpu_id)
-        self.cuda_graph_runner = FrozenKVMTPCudaGraphRunner(self)
-        after_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        with measure_graph_capture("draft_decode", self.device, self.gpu_id) as capture:
+            self.cuda_graph_runner = FrozenKVMTPCudaGraphRunner(self)
+        graph_usage.record("draft_decode", capture.usage)
         logger.info("Capture Frozen-KV MTP draft cuda graph end.")
-        return (
-            {"draft_decode": before_mem - after_mem},
-            {"draft_decode": time.perf_counter() - tic},
-        )
 
     def _select_last_extend_hidden(
         self, batch: ScheduleBatch, hidden_states: torch.Tensor

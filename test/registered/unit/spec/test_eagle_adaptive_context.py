@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sglang.srt.model_executor import graph_memory_usage
+from sglang.srt.model_executor.graph_memory_usage import GraphUsageLedger
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_worker_v2 as eagle
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -24,8 +26,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
         worker.speculative_num_draft_tokens = 6
         worker.device = "cpu"
         worker.gpu_id = 0
-        worker._additional_graph_memory_usage = {}
-        worker._additional_graph_time_usage = {}
+        worker._graph_usage = GraphUsageLedger()
         worker._override_worker_state = lambda *args, **kwargs: self.scope(
             "worker_state"
         )
@@ -35,7 +36,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 side_effect=lambda: self.record("draft_backend")
             ),
             _capture_cuda_graphs=Mock(
-                side_effect=lambda: self.record("draft_graph", ({}, {}))
+                side_effect=lambda **kwargs: self.record("draft_graph")
             ),
             draft_attn_backend=object(),
             cuda_graph_runner=object(),
@@ -100,6 +101,9 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 side_effect=lambda: self.scope("draft_model"),
             ),
             patch.object(eagle, "get_available_gpu_memory", return_value=10.0),
+            patch.object(
+                graph_memory_usage, "get_available_gpu_memory", return_value=10.0
+            ),
             patch.object(eagle, "check_cuda_graph_backend", return_value=False),
             patch.object(eagle, "_is_npu", False),
             patch.object(eagle, "current_platform", platform),

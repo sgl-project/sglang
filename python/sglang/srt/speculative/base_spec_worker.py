@@ -10,6 +10,7 @@ from sglang.srt.mem_cache.hicache_draft_plan import (
     build_hicache_draft_plan,
 )
 from sglang.srt.model_executor.graph_memory_usage import (
+    GraphUsageLedger,
     merge_graph_memory_usage,
     merge_graph_time_usage,
 )
@@ -29,8 +30,7 @@ class BaseSpecWorker(ABC):
     draft_weight_update_error: Optional[str] = None
 
     def __init__(self) -> None:
-        self._additional_graph_memory_usage: dict[str, float] = {}
-        self._additional_graph_time_usage: dict[str, float] = {}
+        self._graph_usage = GraphUsageLedger()
 
     @property
     def hicache_draft_plan(self) -> HiCacheDraftPlan:
@@ -84,14 +84,14 @@ class BaseSpecWorker(ABC):
     def graph_memory_usage(self) -> dict[str, float]:
         return merge_graph_memory_usage(
             *(runner.graph_memory_usage for runner in self.draft_model_runners()),
-            self._additional_graph_memory_usage,
+            self._graph_usage.memory_usage(),
         )
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
         return merge_graph_time_usage(
             *(runner.graph_time_usage for runner in self.draft_model_runners()),
-            self._additional_graph_time_usage,
+            self._graph_usage.time_usage(),
         )
 
     @property
@@ -189,25 +189,9 @@ class BaseSpecWorker(ABC):
         if self.draft_worker is not None:
             self.draft_worker.init_attention_backends()
 
-    def _record_additional_graph_usage(
-        self,
-        usage: Optional[tuple[dict[str, float], dict[str, float]]],
-    ) -> None:
-        if usage is None:
-            return
-        memory_usage, time_usage = usage
-        self._additional_graph_memory_usage = merge_graph_memory_usage(
-            self._additional_graph_memory_usage,
-            memory_usage,
-        )
-        self._additional_graph_time_usage = merge_graph_time_usage(
-            self._additional_graph_time_usage,
-            time_usage,
-        )
-
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
-            self._record_additional_graph_usage(self.draft_worker.init_cuda_graphs())
+            self.draft_worker.init_cuda_graphs(graph_usage=self._graph_usage)
 
     def cuda_graph_runners(self) -> list:
         """The graph runners init_cuda_graphs() captured, for release at shutdown.
