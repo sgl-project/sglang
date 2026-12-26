@@ -51,6 +51,11 @@ def _validate_runtime_config(
     tp, ep = parallel.tp_group, parallel.moe_ep_group
     if not is_npu_arch35() or ep.world_size not in (8, 16):
         raise ValueError("DeepGEMM MegaMoE requires Ascend 950 with EP8 or EP16")
+    if ep.world_size == 16:
+        from deep_gemm import get_num_sms
+
+        if get_num_sms() != 32:
+            raise ValueError("DeepGEMM EP16 low-latency Combine requires 32 AI cores")
     if (
         tp.ranks != ep.ranks
         or parallel.attn_dp_size != ep.world_size
@@ -161,13 +166,6 @@ class DeepGemmMegaMoE:
         _validate_runtime_config(config, parallel)
         tp, ep = parallel.tp_group, parallel.moe_ep_group
         self.provider = _provider()
-        if ep.world_size == 16:
-            from deep_gemm import get_num_sms
-
-            if get_num_sms() != 32:
-                raise ValueError(
-                    "DeepGEMM EP16 low-latency Combine requires 32 AI cores"
-                )
         self.ep_size = ep.world_size
         self.ep_rank = ep.rank_in_group
         self.group = tp.device_group

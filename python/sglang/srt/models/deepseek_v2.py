@@ -283,6 +283,7 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
+    from sglang.srt.hardware_backend.npu.moe.topk import try_mega_gate
 else:
     pass
 
@@ -1152,14 +1153,10 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         if _is_npu:
-            provider = (
-                self.experts.dispatcher.deepgemm
-                if self.moe_a2a_backend.is_ascend_ops()
-                else None
+            self._combine_includes_shared = (
+                self.moe_a2a_backend.is_ascend_ops()
+                and self.experts.dispatcher.configure_shared_expert(self)
             )
-            self._combine_includes_shared = provider is not None
-            if provider is not None:
-                provider.configure_layer(self)
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1893,13 +1890,11 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
-            topk_output = None
-            if _is_npu and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
-                from sglang.srt.hardware_backend.npu.moe.topk import try_mega_gate
-
-                topk_output = try_mega_gate(
-                    self, hidden_states, input_ids_global, forward_batch
-                )
+            topk_output = (
+                try_mega_gate(self, hidden_states, input_ids_global, forward_batch)
+                if _is_npu
+                else None
+            )
             if topk_output is None:
                 router_logits = self.gate(hidden_states, forward_batch=forward_batch)
             if (

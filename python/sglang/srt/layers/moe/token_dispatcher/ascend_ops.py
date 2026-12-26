@@ -261,6 +261,13 @@ class AscendOpsDispatcher(BaseDispatcher):
                 config, self._fused_buffer_capacity, self._fused_decode_capacity
             )
 
+    def configure_shared_expert(self, moe) -> bool:
+        """Return whether Combine takes over the shared FFN and routed scaling."""
+        if self.deepgemm is None:
+            return False
+        self.deepgemm.configure_layer(moe)
+        return True
+
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
             capacity
@@ -329,15 +336,16 @@ class AscendOpsDispatcher(BaseDispatcher):
         raise TypeError(f"unknown Ascend Ops forward state: {type(state)!r}")
 
     def _dispatch_fused_op(self, hidden_states, topk_weights, topk_ids, is_prefill):
-        capacity = (
-            self._fused_prefill_capacity if is_prefill else self._fused_decode_capacity
-        )
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
         if self.deepgemm is not None:
             self.deepgemm.validate_rows(num_tokens, max_rows, dp_rows, is_prefill)
             capacity = self._fused_buffer_capacity
+        elif is_prefill:
+            capacity = self._fused_prefill_capacity
+        else:
+            capacity = self._fused_decode_capacity
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
             raise ValueError(
