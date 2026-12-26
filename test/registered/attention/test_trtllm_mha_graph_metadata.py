@@ -1097,6 +1097,56 @@ def test_metadata_update_records_inside_cuda_graph():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_prefill_replay_refreshes_prefix_and_pages(make_xqa_backend):
+    """A prefix-free graph must read new prefix pages and ignore padded slots."""
+    backend = make_xqa_backend(None, is_xqa=False)
+    backend.device = torch.device(DEVICE)
+    backend.runner_ids.is_translating = False
+    backend.use_sliding_window_kv_pool = False
+    backend.req_to_token = torch.arange(512, dtype=torch.int32, device=DEVICE).view(
+        4, 128
+    )
+
+    def batch(bucket, rows, seq_lens, query_lens):
+        positions = torch.arange(sum(query_lens), device=DEVICE)
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=len(rows),
+            input_ids=torch.arange(bucket, device=DEVICE),
+            req_pool_indices=torch.tensor(rows, device=DEVICE),
+            seq_lens=torch.tensor(seq_lens, device=DEVICE),
+            extend_seq_lens=torch.tensor(query_lens, device=DEVICE),
+            positions=positions,
+            out_cache_loc=torch.zeros_like(positions),
+            ragged_verify_layout=None,
+            spec_info=None,
+        )
+
+    capture = batch(16, [1, 2, 3], [8, 4, 4], [8, 4, 4])
+    backend.init_forward_metadata_out_graph(capture, in_capture=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        backend.init_forward_metadata_in_graph(capture)
+        metadata = backend.forward_metadata
+        lengths = metadata.cache_seqlens_int32.clone()
+        q = metadata.cu_seqlens_q.clone()
+        k = metadata.cu_seqlens_k.clone()
+        pages = metadata.page_table.clone()
+
+    # Capturing a smaller bucket must not invalidate the first graph's inputs.
+    smaller = batch(8, [1, 0, 0], [8, 0, 0], [8, 0, 0])
+    backend.init_forward_metadata_out_graph(smaller, in_capture=True)
+    replay = batch(16, [3, 1, 0], [37, 12, 0], [5, 7, 0])
+    backend.init_forward_metadata_out_graph(replay)
+    graph.replay()
+    assert lengths.tolist() == [37, 12, 0]
+    assert q.tolist() == [0, 5, 12, 12]
+    assert k.tolist() == [0, 37, 49, 49]
+    assert pages[0, :2].tolist() == [12, 13]
+    assert pages[1, 0].item() == 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("window", [False, True])
 def test_decode_graph_rereads_virtual_pages_and_sinks_padding(window):
     backend = _make_backend_for_hook_test()

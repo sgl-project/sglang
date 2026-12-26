@@ -21,6 +21,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
+    Q_MODE_CUMSUM,
     Q_MODE_NONE,
     Q_MODE_STRIDED,
     update_draft_step_seqlens,
@@ -253,6 +254,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _decode_group_plans: Optional[DecodeGroupPlans] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
+    _prefill_graph_metadata: Optional[TRTLLMMHAMetadata] = None
     _encoder_only_reads_swa: bool = False
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
 
@@ -446,9 +448,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._encoder_only_reads_swa = self._encoder_only_reads_window_table(
             model_runner.model
         )
-        # Static SWA write-slot buffer for breakable prefill CUDA graphs, which
-        # capture and replay through init_forward_metadata rather than the
-        # decode graph path.
+        # Prefill graphs can write more tokens than the decode graph capacity.
         self.prefill_cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
         if not skip_prefill and self._swa_kv_pool is not None:
             prefill_cg = get_exec().graph.cuda_graph_config.prefill
@@ -1208,6 +1208,31 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         ragged_verify_layout: Optional[RaggedVerifyLayout],
     ) -> TRTLLMMHAMetadata:
         """Create TRTLLMMHAMetadata with pre-allocated buffer slice refs, stored in the dict."""
+        if forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            if self.use_fmha_v2:
+                raise ValueError("Full trtllm_mha prefill graphs require TRTLLM-GEN")
+            # All buckets share fixed request slots. Q and KV offsets can
+            # diverge on a prefix hit even when capture has no cached prefix.
+            if self._prefill_graph_metadata is None:
+                self._prefill_graph_metadata = TRTLLMMHAMetadata(
+                    cache_seqlens_int32=torch.empty(
+                        bs, dtype=torch.int32, device=device
+                    ),
+                    cu_seqlens_q=torch.zeros(bs + 1, dtype=torch.int32, device=device),
+                    cu_seqlens_k=torch.zeros(bs + 1, dtype=torch.int32, device=device),
+                    page_table=torch.zeros(
+                        (bs, self.max_num_pages), dtype=torch.int32, device=device
+                    ),
+                    swa_page_table=self._alloc_swa_page_table(bs, self.max_num_pages),
+                    swa_out_cache_loc=(
+                        self.prefill_cuda_graph_swa_out_cache_loc
+                        if self.use_sliding_window_kv_pool
+                        else None
+                    ),
+                )
+            self._prefill_graph_metadata.max_seq_len_q = num_tokens
+            return self._prefill_graph_metadata
+
         metadata = TRTLLMMHAMetadata()
 
         if forward_mode.is_decode_or_idle():
@@ -1364,6 +1389,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         spec_info: Optional[SpecInput],
         out_cache_loc: Optional[torch.Tensor] = None,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
+        extend_seq_lens: Optional[torch.Tensor] = None,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -1378,7 +1404,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         bounds the actual KV reads by the on-device ``cache_seqlens``, so no
         runtime host max / seq_lens_cpu D2H sync is needed.
 
-        Public entry: :py:meth:`init_forward_metadata_in_graph`.
+        Full prefill takes this snapshot before replay. Decode records it in the graph.
         """
         seq_lens = seq_lens[:bs]
         req_pool_indices = req_pool_indices[:bs]
@@ -1390,7 +1416,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         qlens = None
         q_stride = 0
         q_mode = Q_MODE_NONE
-        if forward_mode.is_decode_or_idle():
+        if forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            metadata = self._prefill_graph_metadata
+            assert metadata is not None and metadata.cache_seqlens_int32.numel() == bs
+            cu_seqlens_q = metadata.cu_seqlens_q
+            qlens = extend_seq_lens
+            q_mode = Q_MODE_CUMSUM
+        elif forward_mode.is_decode_or_idle():
             if spec_info is not None:
                 # Draft Decode
                 # Here we only support topk = 1 for now.
@@ -1607,7 +1639,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ragged_verify_layout=forward_batch.ragged_verify_layout,
             )
 
-        if forward_mode.is_decode_or_idle():
+        if forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            # PRE_REPLAY releases scheduler-owned rows before graph launch.
+            self._apply_cuda_graph_metadata(
+                bs=bs,
+                req_pool_indices=forward_batch.req_pool_indices,
+                seq_lens=forward_batch.seq_lens,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                out_cache_loc=forward_batch.out_cache_loc,
+                extend_seq_lens=forward_batch.extend_seq_lens,
+            )
+        elif forward_mode.is_decode_or_idle():
             self.forward_metadata = self.decode_cuda_graph_metadata[bs]
         elif forward_mode.is_target_verify():
             self.forward_metadata = self.target_verify_metadata[bs]
@@ -1653,11 +1696,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 and forward_batch.out_cache_loc is not None
             ):
                 n = forward_batch.out_cache_loc.shape[0]
-                self.cuda_graph_swa_out_cache_loc[n:].zero_()
+                metadata.swa_out_cache_loc[n:].zero_()
                 if in_capture:
-                    self.cuda_graph_swa_out_cache_loc[:n].zero_()
+                    metadata.swa_out_cache_loc[:n].zero_()
                 else:
-                    self.cuda_graph_swa_out_cache_loc[:n].copy_(
+                    metadata.swa_out_cache_loc[:n].copy_(
                         self.runner_ids.write_ids(
                             forward_batch, IdSpaceKind.SLIDING_WINDOW
                         )
@@ -1719,6 +1762,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return
         if self.decode_split_hoist:
             self._decode_group_plans.reset()
         self._apply_cuda_graph_metadata(
