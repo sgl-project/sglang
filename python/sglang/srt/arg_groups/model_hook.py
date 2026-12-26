@@ -607,6 +607,23 @@ def handle_model_specific_adjustments(server_args: Any):
             prefill_attn_backend, decode_attn_backend = attention_backends_of(
                 resolved_view(server_args)
             )
+            # The Triton DCP extend path rejects sliding-window layers and
+            # attention sinks (both are on in every GPT-OSS layer), while decode
+            # drops the window sub-pool's write ids. Fail at argument resolution
+            # instead of after model/KV allocation, on the first forward.
+            if cfg.dcp_size > 1 and "triton" in (
+                prefill_attn_backend,
+                decode_attn_backend,
+            ):
+                raise ValueError(
+                    "GPT-OSS with --decode-context-parallel-size > 1 is not "
+                    "supported on the Triton attention backend: its DCP extend "
+                    "path does not support sliding-window layers or attention "
+                    "sinks. Set --decode-context-parallel-size=1, or choose a "
+                    "DCP-capable attention backend. Got "
+                    f"prefill={prefill_attn_backend!r}, "
+                    f"decode={decode_attn_backend!r}."
+                )
             assert (
                 prefill_attn_backend in supported_backends
                 and decode_attn_backend in supported_backends
