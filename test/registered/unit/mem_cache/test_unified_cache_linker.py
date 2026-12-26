@@ -306,9 +306,11 @@ class TestMooncakePrefetch(CustomTestCase):
         self.addCleanup(stop)
         return linker, buffers
 
-    def _prefetch(self, linker, synchronize=lambda: None, indices=(4, 5)):
+    def _prefetch(
+        self, linker, synchronize=lambda: None, indices=(4, 5), keys=("page",)
+    ):
         transfer = PoolTransfer(
-            name=PoolName.KV, keys=["page"], device_indices=torch.tensor(indices)
+            name=PoolName.KV, keys=list(keys), device_indices=torch.tensor(indices)
         )
         ready = TransferReady(SimpleNamespace(synchronize=synchronize))
         with patch.object(linker, "record_transfer_ready", return_value=ready):
@@ -366,10 +368,41 @@ class TestMooncakePrefetch(CustomTestCase):
             reset.result(timeout=5)
         assert future.result(timeout=5) and later.result(timeout=5)
         assert canceled.cancelled()
+        # Both completed destinations count, even for the same key; the
+        # cancelled transfer never reached the store.
+        assert linker.total_prefetch_reqs == 2
+        assert linker.total_prefetch_tokens == 4
         assert linker.layer_done_counter.producer_index == -1
         for layer, buffer in enumerate(buffers):
             assert buffer[4:].tolist() == [[layer + 1] * 2] * 4
             assert not torch.any(buffer[:4])
+
+    def test_partial_transfer_does_not_count_as_a_completed_prefetch(self):
+        """A complete shared page cannot make up for a short private tail."""
+
+        def read(keys, pointers, sizes):
+            received = []
+            for key, ptrs, widths in zip(keys, pointers, sizes, strict=True):
+                copied = 0
+                for layer, (ptr, width) in enumerate(zip(ptrs, widths, strict=True)):
+                    if layer == 1 and key.startswith("short"):
+                        break
+                    ctypes.memset(ptr, layer + 1, width)
+                    copied += width
+                received.append(copied)
+            return received
+
+        linker, buffers = self._linker(read)
+        first = self._prefetch(linker, indices=range(4), keys=("shared", "full"))
+        second = self._prefetch(linker, indices=range(4, 8), keys=("shared", "short"))
+
+        assert first.result(timeout=5)
+        assert not second.result(timeout=5)
+        assert torch.all(buffers[0] == 1)
+        assert torch.all(buffers[1][:6] == 2)
+        assert not torch.any(buffers[1][6:])
+        assert linker.total_prefetch_reqs == 1
+        assert linker.total_prefetch_tokens == 4
 
     def test_short_read_or_exception_returns_failure(self):
         for failure in ("short", "exception"):
