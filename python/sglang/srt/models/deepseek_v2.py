@@ -189,6 +189,9 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.models.deepseek_common.amd import (
+    deepseek_v4_token_parallel as token_parallel,
+)
 from sglang.srt.models.deepseek_common.attention_backend_handler import (
     AttentionBackendRegistry,
     resolve_rocm_forward_method,
@@ -877,7 +880,7 @@ class DeepseekV2MoE(nn.Module):
         num_redundant_experts = (
             get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
         )
-        self.experts = get_moe_impl_class(quant_config)(
+        experts_kwargs = dict(
             num_experts=num_experts_for_moe + num_redundant_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
             top_k=top_k_for_moe,
@@ -896,6 +899,19 @@ class DeepseekV2MoE(nn.Module):
             # Mistral Large 4 can use the Qwen3.5 block-FP8 finalize path.
             enable_qwen35_fp8_deferred_finalize=self.is_mistral_large_4,
         )
+        self.experts = get_moe_impl_class(quant_config)(**experts_kwargs)
+        # The same experts, whole on every rank: token-parallel prefill runs them on
+        # the rank's own rows instead of gathering rows for the sharded set.
+        self.experts_local = None
+        if (
+            is_deepseek_v4
+            and not is_nextn
+            and token_parallel.keeps_local_experts(config, self.layer_id)
+        ):
+            self.experts_local = FusedMoE(
+                **experts_kwargs
+                | dict(prefix=add_prefix("experts_local", prefix), moe_tp_shard=(1, 0))
+            )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
             self.topk = HashTopK(

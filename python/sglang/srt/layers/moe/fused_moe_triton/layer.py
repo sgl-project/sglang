@@ -480,6 +480,7 @@ class FusedMoE(torch.nn.Module):
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
         host_backed_weights: bool = False,
+        moe_tp_shard: Optional[Tuple[int, int]] = None,
     ):
         super().__init__()
         if params_dtype is None:
@@ -506,8 +507,13 @@ class FusedMoE(torch.nn.Module):
         )
         self.moe_ep_size = get_parallel().moe_ep_size
         self.moe_ep_rank = get_parallel().moe_ep_rank
-        self.moe_tp_size = get_parallel().moe_tp_size
-        self.moe_tp_rank = get_parallel().moe_tp_rank
+        # (size, rank) of the intermediate-dim shard this module holds; (1, 0) is the
+        # whole expert on every rank.
+        self.moe_tp_size, self.moe_tp_rank = (
+            (get_parallel().moe_tp_size, get_parallel().moe_tp_rank)
+            if moe_tp_shard is None
+            else moe_tp_shard
+        )
 
         # For fused shared experts, DeepEP-class and MegaMOE backends use
         # per-rank physical shared slots, while other backends keep fused
