@@ -139,17 +139,18 @@ def load_otel_data(path: str | Path):
 def extract_all_otel_spans(otel_data):
     engine_otel_spans = []
     for line_data in otel_data:
-        for resource_spans in line_data["resourceSpans"]:
+        for resource_spans in line_data.get("resourceSpans") or ():
+            resource = resource_spans.get("resource") or {}
             service_name = ""
-            for attr in resource_spans["resource"]["attributes"]:
+            for attr in resource.get("attributes") or ():
                 if attr["key"] == "service.name":
                     service_name = attr["value"]["stringValue"]
 
             if service_name != "sglang":
                 continue
 
-            for scope_spans in resource_spans["scopeSpans"]:
-                for span in scope_spans["spans"]:
+            for scope_spans in resource_spans.get("scopeSpans") or ():
+                for span in scope_spans.get("spans") or ():
                     if "attributes" in span:
                         attributes_dict = {
                             attr.get("key"): next(
