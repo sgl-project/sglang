@@ -50,7 +50,6 @@
 --linear-replayssm-cache-len
 --max-ep-size
 --min-free-slots-delay
---mm-feature-transport
 --mm-global-cache-backend
 --mm-io-worker-num
 --mm-processor-worker-num

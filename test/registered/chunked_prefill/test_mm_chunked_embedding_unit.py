@@ -11,6 +11,7 @@ CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 
 from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -1411,7 +1412,7 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
         return out
 
     with (
-        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(1),
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(0),
         mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(1),
     ):
         image_rows = run(
@@ -1421,6 +1422,10 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
             [8, 10],
             [[(1, 3), (5, 6)], [(2, 5), (7, 9)]],
         )
+    with (
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(1),
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(1),
+    ):
         video_rows = run([video], [0, 1], [0], [14], [video.offsets])
 
     def rows(item):
@@ -1451,6 +1456,279 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
         ("set", "combined", 0, (), (8, HIDDEN)),
     ]
     reconstruct.assert_not_called()
+
+
+def _sized_image(seed, start, tokens, grid_key="image_grid_thw", grid=None):
+    gen = torch.Generator().manual_seed(seed)
+    meta = {}
+    if grid_key is not None:
+        meta[grid_key] = (
+            grid
+            if grid is not None
+            else torch.tensor([[1, tokens, 4]], dtype=torch.long)
+        )
+    return MultimodalDataItem(
+        modality=Modality.IMAGE,
+        hash=7000 + seed,
+        feature=torch.randn(tokens, HIDDEN, generator=gen),
+        offsets=[(start, start + tokens - 1)],
+        model_specific_data=meta,
+    )
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+@pytest.mark.parametrize("returns_list", [False, True])
+def test_image_vit_chunking_splits_by_patch_budget_and_matches_unchunked(
+    monkeypatch, per_request, returns_list
+):
+    """Per-image ViT misses are partitioned by patch budget with bitwise-identical output."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    # 6 images * 8192 patches each (grid [1, 64, 128]) -> under 16384 cap: [2, 2, 2];
+    # under default 40960 cap: [5, 1] (5 images stay unsplit, 6th splits).
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(6)]
+    offsets = [item.offsets[0] for item in items]
+    total_len = 28
+    input_ids = torch.zeros(total_len, dtype=torch.long)
+
+    def run_with_cap(cap):
+        mm_schedule.init_mm_embedding_cache(0)
+        call_sizes = []
+
+        def encoder(batch_items):
+            call_sizes.append(len(batch_items))
+            embs = [item.feature for item in batch_items]
+            return embs if returns_list else torch.cat(embs, dim=0)
+
+        with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(cap):
+            out, _ = mm_schedule._get_chunked_prefill_embedding(
+                encoder,
+                items,
+                [0, len(items)],
+                [0],
+                [total_len],
+                [offsets],
+                input_ids,
+                owner_rids=["r0"],
+            )
+        return out, call_sizes
+
+    unchunked, unchunked_calls = run_with_cap(0)
+    chunked_16k, calls_16k = run_with_cap(16384)
+    chunked_default, calls_default = run_with_cap(None)
+
+    assert unchunked_calls == [6]
+    assert calls_16k == [2, 2, 2]
+    assert calls_default == [5, 1]
+    assert (
+        max(calls_default) * 8192 <= mm_schedule._DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
+    )
+    torch.testing.assert_close(chunked_16k, unchunked, rtol=0, atol=0)
+    torch.testing.assert_close(chunked_default, unchunked, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "grid_key, grid_val, expected_patches",
+    [
+        ("image_grid_thw", torch.tensor([[1, 60, 136]]), 8160),
+        ("grid_thws", torch.tensor([[1, 48, 64]]), 3072),
+        ("image_grid_hws", [[40, 80]], 3200),
+        ("image_grid_hws", np.array([[40, 60]]), 2400),
+        ("image_grid_hws", np.array([40, 60]), 2400),
+        ("image_grid_hws", [np.array([40, 60]), np.array([30, 50])], 3900),
+        (None, None, 4000),  # fallback: expected_token_count (1000) * 4
+    ],
+)
+def test_item_vision_patches_supports_grid_keys_and_fallback(
+    grid_key, grid_val, expected_patches
+):
+    item = _sized_image(1, 0, 10, grid_key=grid_key, grid=grid_val)
+    assert mm_schedule._item_vision_patches(item, expected_token_count=1000) == (
+        expected_patches
+    )
+
+
+def test_numpy_image_grid_hws_chunks_without_error():
+    """LocateAnything-style NumPy image_grid_hws arrays partition cleanly."""
+    items = [
+        _sized_image(
+            i,
+            i * 4,
+            3,
+            grid_key="image_grid_hws",
+            grid=np.array([[100, 100]], dtype=np.int64),
+        )
+        for i in range(3)
+    ]
+    assert mm_schedule._partition_image_miss_chunks(items, [3, 3, 3], 15000) == [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+    ]
+
+
+def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_image(
+    monkeypatch,
+):
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    grid_18k = torch.tensor([[1, 144, 128]], dtype=torch.long)  # 18,432 patches
+    grid_24k = torch.tensor([[1, 192, 128]], dtype=torch.long)
+    items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(5)]
+
+    class _DpShardedEncoder:
+        use_data_parallel = True
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    class _FullBatchEncoder:
+        """Model like LocateAnything that runs the full batch on every rank."""
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    dp_model = _DpShardedEncoder()
+    full_batch_model = _FullBatchEncoder()
+
+    with (
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(16384),
+        get_mm().override(mm_enable_dp_encoder=True),
+        _ranks(2),
+    ):
+        assert mm_schedule._image_vit_max_patches_per_rank() == 16384
+        assert mm_schedule._image_vit_dp_shards(dp_model.get_image_feature) == 2
+        # Non-DP encoders stay on the single-rank cap even with mm_enable_dp_encoder.
+        assert mm_schedule._image_vit_dp_shards(full_batch_model.get_image_feature) == 1
+        assert mm_schedule._partition_image_miss_chunks(
+            items,
+            [3] * 5,
+            mm_schedule._image_vit_max_patches_per_rank(),
+            dp_shards=mm_schedule._image_vit_dp_shards(dp_model.get_image_feature),
+        ) == [(0, 4), (4, 5)]
+        assert mm_schedule._partition_image_miss_chunks(
+            items,
+            [3] * 5,
+            mm_schedule._image_vit_max_patches_per_rank(),
+            dp_shards=mm_schedule._image_vit_dp_shards(
+                full_batch_model.get_image_feature
+            ),
+        ) == [(0, 2), (2, 4), (4, 5)]
+
+    # Fast path & full-candidate check avoid running DP LB on every prefix.
+    lb_calls = 0
+    real_lb = mm_schedule.get_dp_encoder_lb_assignment
+
+    def counting_lb(*args, **kwargs):
+        nonlocal lb_calls
+        lb_calls += 1
+        return real_lb(*args, **kwargs)
+
+    monkeypatch.setattr(mm_schedule, "get_dp_encoder_lb_assignment", counting_lb)
+
+    # Total patches <= single-rank cap: zero DP LB calls.
+    small_batch = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    assert mm_schedule._partition_image_miss_chunks(
+        small_batch, [3] * 4, 32768, dp_shards=2
+    ) == [(0, 4)]
+    assert lb_calls == 0
+
+    # Fits across 2 ranks well within greedy LPT upper bound: zero planner LB calls.
+    fit_two_ranks = [_sized_image(10 + i, i * 4, 3, grid=grid_8k) for i in range(6)]
+    assert mm_schedule._partition_image_miss_chunks(
+        fit_two_ranks, [3] * 6, 32768, dp_shards=2
+    ) == [(0, 6)]
+    assert lb_calls == 0
+
+    # Tight fit at exact 2 * 16,384 boundary runs exactly one DP LB call on full batch.
+    tight_fit = [_sized_image(100 + i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    assert mm_schedule._partition_image_miss_chunks(
+        tight_fit, [3] * 4, 16384, dp_shards=2
+    ) == [(0, 4)]
+    assert lb_calls == 1
+
+    # Uneven split: three 18,432-patch images fit 2 * 32,768 aggregate, but
+    # greedy DP LB assigns two (36,864 > 32,768) to one rank, so split [2, 1].
+    uneven = [_sized_image(20 + i, i * 4, 3, grid=grid_18k) for i in range(3)]
+    assert mm_schedule._partition_image_miss_chunks(
+        uneven, [3, 3, 3], 32768, dp_shards=2
+    ) == [(0, 2), (2, 3)]
+
+    oversized = [
+        _sized_image(10, 0, 3, grid=grid_24k),
+        _sized_image(11, 4, 3, grid=grid_8k),
+    ]
+    assert mm_schedule._partition_image_miss_chunks(oversized, [3, 3], 16384) == [
+        (0, 1),
+        (1, 2),
+    ]
+
+    # Empty DP loads expose an unexpected assignment instead of silently returning 0.
+    monkeypatch.setattr(
+        mm_schedule, "get_dp_encoder_lb_assignment", lambda *_a, **_kw: ([], [], [])
+    )
+    with pytest.raises(ValueError):
+        mm_schedule._dp_chunk_peak_rank_load([8192], None, 2)
+
+
+def test_non_image_and_single_miss_skip_image_patch_planner(monkeypatch):
+    """Audio/single-miss batches take the direct path using an O(1) modality check."""
+    planner = Mock(side_effect=AssertionError("planner should not run"))
+    monkeypatch.setattr(mm_schedule, "_partition_image_miss_chunks", planner)
+
+    class _NoTouchItem(MultimodalDataItem):
+        def is_image(self):
+            raise AssertionError("trailing non-image items should not be scanned")
+
+    audio_items = [
+        MultimodalDataItem(
+            modality=Modality.AUDIO, hash=800, feature=torch.ones(2, HIDDEN)
+        ),
+        _NoTouchItem(modality=Modality.AUDIO, hash=801, feature=torch.ones(2, HIDDEN)),
+        _NoTouchItem(modality=Modality.AUDIO, hash=802, feature=torch.ones(2, HIDDEN)),
+    ]
+    out_audio = mm_schedule._encode_image_misses_in_chunks(
+        lambda items: [item.feature for item in items],
+        audio_items,
+        [2, 2, 2],
+        _CPU,
+    )
+    assert len(out_audio) == 3
+
+    single_img = [_sized_image(99, 0, 3)]
+    out_single = mm_schedule._encode_image_misses_in_chunks(
+        lambda items: [item.feature for item in items],
+        single_img,
+        [3],
+        _CPU,
+    )
+    assert len(out_single) == 1
+    planner.assert_not_called()
+
+
+def test_zero_image_cap_preserves_existing_video_frame_group_packing():
+    """SGLANG_MM_VIT_MAX_PATCHES_PER_CALL=0 disables image chunking without
+    changing video frame-group packing (still 1 group per call)."""
+    with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(0):
+        assert mm_schedule._image_vit_max_patches_per_rank() is None
+        packs = mm_schedule._frame_group_packs(
+            range(0, 4), num_groups=4, group_patches=100
+        )
+    assert packs == [range(0, 1), range(1, 2), range(2, 3), range(3, 4)]
+
+
+def test_image_vit_chunking_plan_reads_no_feature():
+    """Chunk boundaries rely only on replicated metadata so TP/DP ranks agree."""
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    tensor_items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    unreadable_items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    for item in unreadable_items:
+        item.feature = _Unreadable()
+
+    plan_tensor = mm_schedule._partition_image_miss_chunks(tensor_items, [3] * 4, 16384)
+    plan_unreadable = mm_schedule._partition_image_miss_chunks(
+        unreadable_items, [3] * 4, 16384
+    )
+    assert plan_tensor == plan_unreadable == [(0, 2), (2, 4)]
 
 
 class _DeferredFeature:

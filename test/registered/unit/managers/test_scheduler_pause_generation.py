@@ -123,6 +123,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
         scheduler.kv_release_gate = None
+        scheduler.mm_feature_receive_budget = None
         scheduler.enable_skip_finishing_decode = False
         self._publish_overlap(False)
         scheduler.enable_overlap_mlx = False

@@ -158,11 +158,16 @@ class OpenAIServingTokenize(OpenAIServingBase):
             raise ValueError(
                 "Image chat tokenization requires the multimodal processor."
             )
-        mm_inputs = await mm_processor.process_mm_data_async(
-            image_data=image_data,
-            input_text=prompt_ids,
-            request_obj=None,
+        from sglang.srt.multimodal.multimodal_processor_mixin import (
+            gpu_mm_request_slot,
         )
+
+        async with gpu_mm_request_slot(mm_processor):
+            mm_inputs = await mm_processor.process_mm_data_async(
+                image_data=image_data,
+                input_text=prompt_ids,
+                request_obj=None,
+            )
         return mm_inputs.input_ids
 
 

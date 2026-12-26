@@ -193,6 +193,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.multimodal_processor_mixin import gpu_mm_request_slot
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -1929,12 +1930,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                     "Encoder embedding not available, "
                                     "falling back to local mm processing"
                                 )
-                            mm_inputs = await self.mm_processor.process_mm_data_async(
-                                image_data=obj.image_data,
-                                audio_data=obj.audio_data,
-                                input_text=mm_processor_input,
-                                request_obj=obj,
-                            )
+                            async with gpu_mm_request_slot(self.mm_processor):
+                                mm_inputs = (
+                                    await self.mm_processor.process_mm_data_async(
+                                        image_data=obj.image_data,
+                                        audio_data=obj.audio_data,
+                                        input_text=mm_processor_input,
+                                        request_obj=obj,
+                                    )
+                                )
                             published_mm_inputs = mm_inputs
                     elif (
                         get_disagg().language_only
@@ -1947,12 +1951,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         _reject_local_mm_without_encoder(
                             mm_needs_remote_encoder=self.mm_needs_remote_encoder
                         )
-                        mm_inputs = await self.mm_processor.process_mm_data_async(
-                            image_data=obj.image_data,
-                            audio_data=obj.audio_data,
-                            input_text=mm_processor_input,
-                            request_obj=obj,
-                        )
+                        async with gpu_mm_request_slot(self.mm_processor):
+                            mm_inputs = await self.mm_processor.process_mm_data_async(
+                                image_data=obj.image_data,
+                                audio_data=obj.audio_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                            )
                         published_mm_inputs = mm_inputs
 
                     if mm_inputs and mm_inputs.input_ids is not None:

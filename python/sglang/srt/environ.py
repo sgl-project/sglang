@@ -2152,9 +2152,13 @@ class Envs:
     # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
     # declare it. Unset is the chunk size; <= 0 turns it off.
     SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
-    # Vision patches one encoder call takes when a video is encoded by frame group, in
-    # whole groups. Unset is one call per request and chunk, or four groups per call
-    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
+    # Vision patches one encoder call takes per encoder rank (under
+    # --mm-enable-dp-encoder, chunking enforces the per-rank limit using the DP
+    # encoder's load-balanced rank assignment). For per-image batches, unset
+    # defaults to 40960 patches per rank to keep normal chunked-prefill batches
+    # unsplit while bounding peak ViT activation memory and allocator
+    # fragmentation on larger multi-image bursts; <= 0 disables per-image
+    # chunking without altering existing frame-group video packing.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     # XPU: cap tiles per InternVL ViT forward for stable tp>1 execution.
     # 12 = InternVL per-image tile cap (IMAGE_MAX_NUM); 0 = off.

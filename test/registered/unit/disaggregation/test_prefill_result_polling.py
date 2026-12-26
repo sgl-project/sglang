@@ -207,6 +207,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
         self.kv_release_gate = None
+        self.mm_feature_receive_budget = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False

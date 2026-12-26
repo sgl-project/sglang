@@ -3210,6 +3210,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`auto`, `cpu`, `cuda`</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-feature-transport`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Transport multimodal features through CPU memory, a bounded CUDA IPC pool, or a bounded CUDA VMM pool. Unset uses `cpu` except for validated multi-node GB200/GB300 MNNVL models (which use `cuda_vmm` when an IMEX channel is available) and Qwen3-VL on large single-node Hopper GPUs with the VLM embedding cache disabled (which auto-selects `cuda_ipc` and defaults `SGLANG_MM_FEATURE_CACHE_MB` to `3072` MiB at `--max-running-requests >= 400`). Select `cuda_ipc` explicitly for single-node GPU transport on other models. GPU transports reserve `SGLANG_MM_FEATURE_CACHE_MB` (default `1024` MiB) on the base GPU, fall back to CPU transport when the pool is full, bound scheduler receive-time GPU copies by staging queued overflow in pinned host memory, and cannot be combined with `--enable-broadcast-mm-inputs-process`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`cpu`, `cuda_ipc`, `cuda_vmm`</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-return-hidden-states`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable returning hidden states with responses.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>

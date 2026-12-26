@@ -297,6 +297,7 @@ def _loop_worker(rank, path, level, drift_round):
             self.enable_unified_cache_external_linker = False
             self.recv_skipper = None
             self.uocr_runtime = None
+            self.mm_feature_receive_budget = None
             self.device = "cpu"
             self.spec_algorithm = NS(is_none=lambda: True)
             self.pp_group = NS(

@@ -65,6 +65,9 @@ from sglang.srt.multimodal.media_io import (
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    attach_task_to_active_gpu_mm_slot,
+)
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -542,7 +545,7 @@ class MediaArtifactCacheMixin:
             probe.hit or probe.seen_before for probe in probes.values()
         )
         claimed = []
-        for index, probe in probes.items():
+        for index, probe in list(probes.items()):
             if probe.hit:
                 artifacts[index] = probe.result.value
             elif probe.owns_claim:
@@ -558,9 +561,15 @@ class MediaArtifactCacheMixin:
                         ),
                     )
                 )
+                # Drop the decoded media (potentially a CUDA tensor) from probes
+                # now that claimed owns it; steps 4-5 only read probe metadata.
+                if probe.media is not None:
+                    probes[index] = msgspec.structs.replace(probe, media=None)
+        probe = None
         resolved_by_key: dict[str, MediaArtifact] = {}
         if claimed:
             await self._compute_shared_misses(claimed, resolved_by_key, modality)
+            claimed.clear()
 
         # 4. wait for the claims other requests own
         await self._resolve_joined_claims(
@@ -806,13 +815,16 @@ class MediaArtifactCacheMixin:
 
     async def _compute_shared_misses(
         self,
-        claimed: Sequence[_ClaimedMiss],
+        claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
         task = self.mm_preprocess_cache.create_background_task(
             self._compute_cache_misses(claimed, resolved_by_key, modality)
         )
+        # Keep the caller's GPU request slot occupied until this shielded task
+        # finishes even if the owner request is cancelled mid-preprocessing.
+        attach_task_to_active_gpu_mm_slot(task)
         # shared work outlives cancellation of this request
         await asyncio.shield(task)
 
@@ -1126,7 +1138,7 @@ class MediaArtifactCacheMixin:
 
     async def _compute_cache_misses(
         self,
-        claimed: Sequence[_ClaimedMiss],
+        claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
@@ -1173,7 +1185,17 @@ class MediaArtifactCacheMixin:
 
             # 2. preprocess all decoded misses as one model batch
             failing_key = claimed[0].miss.key if len(claimed) == 1 else None
+            # Drop decoded media (potentially CUDA tensors) from claims and
+            # decode futures immediately so only ``entries`` holds them during
+            # preprocessing, then clear ``entries`` as soon as artifacts return.
+            for idx, claim in enumerate(claimed):
+                if claim.media is not None:
+                    claimed[idx] = msgspec.structs.replace(claim, media=None)
+            claim = None
+            decoded_media.clear()
+            decodes.clear()
             artifacts = await self._run_preprocess_and_build_artifact_batch(entries)
+            entries = [dataclasses.replace(entry, media=None) for entry in entries]
             if len(artifacts) != len(claimed):
                 raise RuntimeError(
                     "prepare_artifact_batch must return one artifact per cache miss"
