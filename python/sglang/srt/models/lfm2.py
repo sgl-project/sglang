@@ -22,13 +22,13 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update as causal_conv1d_update_triton,
 )
 from sglang.srt.configs.lfm2 import Lfm2Config
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.mamba.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
@@ -61,6 +61,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_LFM2_STACKED_PARAMS_MAPPING = (
+    *STANDARD_QKV_MAPPING.mappings,
+    ("feed_forward.gate_up_proj.", "feed_forward.w1.", 0),
+    ("feed_forward.gate_up_proj.", "feed_forward.w3.", 1),
+)
+
 
 class Lfm2MLP(nn.Module):
     """MLP with SwiGLU activation."""
@@ -85,19 +91,12 @@ class Lfm2MLP(nn.Module):
                     // config.block_multiple_of
                 )
 
-        self.w1 = ColumnParallelLinear(
+        self.gate_up_proj = MergedColumnParallelLinear(
             config.hidden_size,
-            intermediate_size,
+            [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
-            prefix=add_prefix("w1", prefix),
-        )
-        self.w3 = ColumnParallelLinear(
-            config.hidden_size,
-            intermediate_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("w3", prefix),
+            prefix=add_prefix("gate_up_proj", prefix),
         )
         self.w2 = RowParallelLinear(
             intermediate_size,
@@ -106,11 +105,12 @@ class Lfm2MLP(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("w2", prefix),
         )
+        self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, _ = self.w1(x)
-        up, _ = self.w3(x)
-        out, _ = self.w2(F.silu(gate) * up)
+        gate_up, _ = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
+        out, _ = self.w2(x)
         return out
 
 
@@ -594,6 +594,11 @@ class Lfm2BidirectionalModel(Lfm2Model):
 
     fall_back_to_pt_during_load = False
 
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["w1", "w3"],
+    }
+
     def __init__(
         self,
         config: Lfm2Config,
@@ -635,7 +640,7 @@ class Lfm2BidirectionalModel(Lfm2Model):
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ) -> Set[str]:
-        stacked_params_mapping = STANDARD_QKV_MAPPING.mappings
+        stacked_params_mapping = _LFM2_STACKED_PARAMS_MAPPING
 
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
@@ -651,7 +656,7 @@ class Lfm2BidirectionalModel(Lfm2Model):
             if ".conv.conv.bias" in name:
                 name = name.replace(".conv.conv.bias", ".conv.conv_bias")
 
-            # Handle QKV stacking
+            # Handle QKV and dense MLP gate/up stacking
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
@@ -683,6 +688,11 @@ class Lfm2ForCausalLM(nn.Module):
     """LFM2 for causal language modeling with hybrid attention/conv architecture."""
 
     fall_back_to_pt_during_load = False
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["w1", "w3"],
+    }
 
     def __init__(
         self,
@@ -752,7 +762,7 @@ class Lfm2ForCausalLM(nn.Module):
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ) -> Set[str]:
-        stacked_params_mapping = STANDARD_QKV_MAPPING.mappings
+        stacked_params_mapping = _LFM2_STACKED_PARAMS_MAPPING
 
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
@@ -772,7 +782,7 @@ class Lfm2ForCausalLM(nn.Module):
             if ".conv.conv.bias" in name:
                 name = name.replace(".conv.conv.bias", ".conv.conv_bias")
 
-            # Handle QKV stacking
+            # Handle QKV and dense MLP gate/up stacking
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
