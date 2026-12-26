@@ -177,12 +177,9 @@ pub fn to_chat(
         .and_then(|c| c.get("effort"))
         .filter(|v| !v.is_null())
     {
-        // The engine's own Messages adapter folds `xhigh` into `max`.
+        // Preserve model-visible effort tiers, matching the engine's Messages adapter.
         match effort.as_str() {
-            Some("xhigh") => {
-                chat.insert("reasoning_effort".into(), "max".into());
-            }
-            Some(e @ ("minimal" | "low" | "medium" | "high" | "max")) => {
+            Some(e @ ("minimal" | "low" | "medium" | "high" | "xhigh" | "max")) => {
                 chat.insert("reasoning_effort".into(), e.into());
             }
             _ => {
@@ -842,7 +839,7 @@ mod tests {
             c["chat_template_kwargs"],
             json!({"thinking": true, "enable_thinking": true})
         );
-        assert_eq!(c["reasoning_effort"], "max");
+        assert_eq!(c["reasoning_effort"], "xhigh");
         assert_eq!(
             c["response_format"],
             json!({"type": "json_schema",

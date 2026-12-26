@@ -117,6 +117,49 @@ fn sse_events(body: &[u8]) -> Vec<(String, Value)> {
 }
 
 #[tokio::test]
+async fn tokenizerless_messages_preserve_engine_deepseek_effort() {
+    for (encoding_spec, effort, expected) in [
+        (Some("dsv4"), "xhigh", "max"),
+        (Some("dsv41"), "xhigh", "max"),
+        (Some("dsv41"), "low", "low"),
+        (Some("kimi_k3"), "xhigh", "xhigh"),
+        (None, "xhigh", "xhigh"),
+    ] {
+        let mock = MockWorker::start(vec![]).await;
+        let mut cfg = config();
+        cfg.model.tokenizer_path = None;
+        let settings = serde_json::from_value(json!({"chat_encoding_spec": encoding_spec}))
+            .expect("worker settings parse");
+        let profile = EngineProfile {
+            openai: Some(Arc::new(settings)),
+            ..WireProtocol::default().into()
+        };
+        let ctx = build_ctx_with_workers(cfg, [(mock.url.clone(), profile)]);
+        let messages = json!([{"role": "user", "content": "hello"}]);
+
+        let (status, _, body) = post(
+            ctx.clone(),
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 16, "messages": messages,
+                   "output_config": {"effort": effort}, "thinking": {"type": "adaptive"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(captured(&mock).unwrap()["reasoning_effort"], expected);
+
+        let (status, _, body) = post(
+            ctx,
+            "/v1/chat/completions",
+            json!({"model": MODEL, "max_tokens": 16, "messages": messages,
+                   "reasoning_effort": "xhigh"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(captured(&mock).unwrap()["reasoning_effort"], "xhigh");
+    }
+}
+
+#[tokio::test]
 async fn buffered_message() {
     let mock = MockWorker::start(vec![]).await;
     let (status, ct, body) = post(

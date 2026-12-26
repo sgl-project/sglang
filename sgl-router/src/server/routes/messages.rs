@@ -106,9 +106,40 @@ fn parse(
         .workers_for(&ModelId(ctx.config.model.id.clone()));
     let mistral_common = Worker::all_support_mistral_common_thinking(&workers);
     let inline_system = !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system());
-    let converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
+    let mut converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
         .map_err(ApiError::BadRequest)?;
+    let tokenizers = ctx.preprocessor.tokenizers();
+    let model = ctx.config.model.id.as_str();
+    let uses_deepseek_recipe = tokenizers.uses_deepseek_v4_recipe(model)
+        || (!tokenizers.has_chat_formatter(model)
+            && Worker::all_report_deepseek_v4_recipe(&workers));
+    apply_deepseek_messages_effort(&mut converted.chat, uses_deepseek_recipe);
     Ok((converted, mistral_common))
+}
+
+fn apply_deepseek_messages_effort(chat: &mut serde_json::Value, uses_deepseek_recipe: bool) {
+    if uses_deepseek_recipe && chat["reasoning_effort"].as_str() == Some("xhigh") {
+        chat["reasoning_effort"] = "max".into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_deepseek_messages_effort;
+    use serde_json::json;
+
+    #[test]
+    fn applies_xhigh_alias_only_for_deepseek_messages() {
+        let mut request = json!({"reasoning_effort": "xhigh"});
+        apply_deepseek_messages_effort(&mut request, false);
+        assert_eq!(request["reasoning_effort"], "xhigh");
+        apply_deepseek_messages_effort(&mut request, true);
+        assert_eq!(request["reasoning_effort"], "max");
+
+        let mut low = json!({"reasoning_effort": "low"});
+        apply_deepseek_messages_effort(&mut low, true);
+        assert_eq!(low["reasoning_effort"], "low");
+    }
 }
 
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.

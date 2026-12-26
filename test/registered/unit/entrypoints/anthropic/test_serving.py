@@ -900,14 +900,16 @@ class TestAnthropicServing(unittest.TestCase):
             )
         self.assertIn("display", str(ctx.exception))
 
-    def test_request_output_config_xhigh_effort_maps_to_max(self):
-        """The OpenAI effort Literal has no ``xhigh``."""
+    def test_request_output_config_effort_is_preserved(self):
+        """All Anthropic effort tiers are valid OpenAI reasoning_effort values."""
         serving = self._serving()
-        request = self._anthropic_request(
-            output_config={"effort": "xhigh"}, stream=False
-        )
-        chat_request = serving._convert_to_chat_completion_request(request)
-        self.assertEqual(chat_request.reasoning_effort, "max")
+        for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                request = self._anthropic_request(
+                    output_config={"effort": effort}, stream=False
+                )
+                chat_request = serving._convert_to_chat_completion_request(request)
+                self.assertEqual(chat_request.reasoning_effort, effort)
 
     def test_json_output_reaches_sampling_constraints(self):
         schema = {

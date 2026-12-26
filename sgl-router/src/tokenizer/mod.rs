@@ -369,6 +369,19 @@ impl TokenizerRegistry {
             .is_some_and(|e| e.formatter.is_minimax_m31())
     }
 
+    /// Whether this model uses the DeepSeek-V4 or V4.1 processor.
+    pub(crate) fn uses_deepseek_v4_recipe(&self, model_id: &str) -> bool {
+        self.formatters.get(model_id).is_some_and(|entry| {
+            matches!(
+                entry.formatter.processor(),
+                Some(
+                    sglang_processor::ChatFormatter::DeepSeekV4(_)
+                        | sglang_processor::ChatFormatter::DeepSeekV41(_)
+                )
+            )
+        })
+    }
+
     pub fn forwarding_scope(&self, model_id: &str) -> ForwardingScope {
         self.formatters
             .get(model_id)

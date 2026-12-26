@@ -970,6 +970,7 @@ async def server_info(request: Request):
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": chat.supports_inline_system,
+                "chat_encoding_spec": chat.chat_encoding_spec,
                 "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
             }
         )

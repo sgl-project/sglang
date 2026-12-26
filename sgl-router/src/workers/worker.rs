@@ -394,6 +394,16 @@ impl Worker {
             })
     }
 
+    pub(crate) fn all_report_deepseek_v4_recipe(workers: &[Arc<Worker>]) -> bool {
+        !workers.is_empty()
+            && workers.iter().all(|worker| {
+                let encoding = worker
+                    .openai_settings()
+                    .and_then(|settings| settings.chat_encoding_spec.as_deref());
+                matches!(encoding, Some("dsv4" | "dsv41"))
+            })
+    }
+
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
     }
