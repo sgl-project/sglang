@@ -51,6 +51,103 @@ _QUOTE_FOLLOWERS = {",", ")", "]", "}", ":"}
 _RESERVED_KW_SUFFIX = "_pyreservedkw_"
 
 
+def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool, str]:
+    """Make hyphenated LFM2 tool/keyword identifiers valid Python identifiers.
+
+    Only call targets and keyword names are rewritten, and only outside
+    string literals and comments. The unique marker is reversed after AST
+    decoding.
+    """
+    marker = "__sglang_hyphen_"
+    while marker in text:
+        marker = "_" + marker
+
+    out: List[str] = []
+    quote: Optional[str] = None
+    triple_quoted = False
+    last_sig = ""
+    index = 0
+    changed = False
+
+    while index < len(text):
+        char = text[index]
+
+        # Preserve comments verbatim. A '#' inside a string is handled by the
+        # string branch below and therefore never reaches this branch.
+        if quote is None and char == "#":
+            end = text.find("\n", index)
+            if end == -1:
+                out.append(text[index:])
+                break
+            out.append(text[index:end])
+            index = end
+            continue
+
+        if quote is not None:
+            delimiter = quote * (3 if triple_quoted else 1)
+            if char == "\\" and index + 1 < len(text):
+                out.append(text[index : index + 2])
+                index += 2
+                continue
+            if text.startswith(delimiter, index):
+                out.append(delimiter)
+                index += len(delimiter)
+                quote = None
+                triple_quoted = False
+                continue
+            out.append(char)
+            index += 1
+            continue
+
+        if char in {"'", '"'}:
+            triple_quoted = text.startswith(char * 3, index)
+            delimiter = char * (3 if triple_quoted else 1)
+            quote = char
+            out.append(delimiter)
+            index += len(delimiter)
+            last_sig = char
+            continue
+
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < len(text) and (
+                text[end].isalnum() or text[end] in {"_", "-", "."}
+            ):
+                end += 1
+            token = text[index:end]
+            look = end
+            while look < len(text) and text[look].isspace():
+                look += 1
+            is_call_target = look < len(text) and text[look] == "("
+            is_keyword = (
+                look < len(text)
+                and text[look] == "="
+                and (look + 1 >= len(text) or text[look + 1] != "=")
+                and last_sig in {"(", ","}
+                and "." not in token
+            )
+            if "-" in token and (is_call_target or is_keyword):
+                out.append(token.replace("-", marker))
+                changed = True
+            else:
+                out.append(token)
+            last_sig = token[-1]
+            index = end
+            continue
+
+        out.append(char)
+        if not char.isspace():
+            last_sig = char
+        index += 1
+
+    return "".join(out), changed, marker
+
+
+def _restore_hyphenated_identifier(name: str, marker: str) -> str:
+    """Restore the private marker introduced by _rename_hyphenated_identifiers."""
+    return name.replace(marker, "-")
+
+
 def _rename_reserved_kwargs(text: str) -> Tuple[str, bool]:
     """Rename Python-keyword parameter names so the text parses.
 
@@ -533,6 +630,7 @@ class Lfm2Detector(BaseFormatDetector):
         tool_indices: Dict[str, int],
         *,
         restore_reserved_kwarg: bool = False,
+        hyphen_marker: Optional[str] = None,
     ) -> Optional[ToolCallItem]:
         """
         Parse a single AST Call node into a ToolCallItem.
@@ -548,6 +646,8 @@ class Lfm2Detector(BaseFormatDetector):
             ToolCallItem if successful, None if the call should be skipped
         """
         function_name = self._get_function_name(call.func)
+        if function_name is not None and hyphen_marker is not None:
+            function_name = _restore_hyphenated_identifier(function_name, hyphen_marker)
         if function_name is None:
             logger.warning(
                 f"Tool call function must be a name or dotted name, got: {type(call.func).__name__}"
@@ -589,7 +689,12 @@ class Lfm2Detector(BaseFormatDetector):
                 arguments.update(unpacked)
                 continue
             try:
-                arguments[keyword.arg] = self._get_parameter_value(keyword.value)
+                argument_name = keyword.arg
+                if hyphen_marker is not None:
+                    argument_name = _restore_hyphenated_identifier(
+                        argument_name, hyphen_marker
+                    )
+                arguments[argument_name] = self._get_parameter_value(keyword.value)
             except ValueError as e:
                 logger.warning(f"Failed to parse argument {keyword.arg}: {e}")
                 return None
@@ -628,6 +733,7 @@ class Lfm2Detector(BaseFormatDetector):
             Tuple of (list of parsed calls, error message if any)
         """
         content = content.strip()
+        content, hyphen_renamed, hyphen_marker = _rename_hyphenated_identifiers(content)
         tool_indices = self._get_tool_indices(tools)
 
         try:
@@ -658,6 +764,7 @@ class Lfm2Detector(BaseFormatDetector):
                             call_index,
                             tool_indices,
                             restore_reserved_kwarg=segment_kw_renamed,
+                            hyphen_marker=hyphen_marker if hyphen_renamed else None,
                         )
                         if item is not None:
                             calls.append(item)
@@ -689,6 +796,7 @@ class Lfm2Detector(BaseFormatDetector):
                     call_index,
                     tool_indices,
                     restore_reserved_kwarg=kw_renamed,
+                    hyphen_marker=hyphen_marker if hyphen_renamed else None,
                 )
                 if item is not None:
                     calls.append(item)

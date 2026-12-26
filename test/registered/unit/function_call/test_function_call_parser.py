@@ -951,7 +951,7 @@ class TestMistralDetector(unittest.TestCase):
         was incorrectly truncating JSON when it contained nested brackets like [City Name].
         """
         # This is the exact problematic text from the original test failure
-        test_text = '[TOOL_CALLS] [{"name":"make_next_step_decision", "arguments":{"decision":"","content":"```\\nTOOL: Access a weather API or service\\nOBSERVATION: Retrieve the current weather data for the top 5 populated cities in the US\\nANSWER: The weather in the top 5 populated cities in the US is as follows: [City Name] - [Weather Conditions] - [Temperature]\\n```"}}]'
+        test_text = '[TOOL_CALLS] [{"name":"make_next_step_decision", "arguments":{"decision":"","content":"```\nTOOL: Access a weather API or service\nOBSERVATION: Retrieve the current weather data for the top 5 populated cities in the US\nANSWER: The weather in the top 5 populated cities in the US is as follows: [City Name] - [Weather Conditions] - [Temperature]\n```"}}]'
 
         result = self.detector.detect_and_parse(test_text, self.tools)
 
@@ -1578,8 +1578,8 @@ def _check_structural_tags(case, named_tool, *, check_dsml=False):
     tag = check(True)
     if check_dsml:
         serialized = tag.model_dump_json()
-        case.assertIn("</｜DSML｜invoke>\\n", serialized)
-        case.assertNotIn("</｜DSML｜invoke>\\n\\n", serialized)
+        case.assertIn("</｜DSML｜invoke>\n", serialized)
+        case.assertNotIn("</｜DSML｜invoke>\n\n", serialized)
     check(False)
     check(True, tool_choice="required")
     check(False, tool_choice="required")
@@ -2625,7 +2625,7 @@ def _check_glm_todo_arguments(case, separator):
     check(
         r'[{"id": "1", "task": "Check file at C:\\Users\\test.txt", "status": "pending"}]'
     )
-    check(r'[{"id": "1", "task": "Print \\n to see newline","status": "pending"}]')
+    check(r'[{"id": "1", "task": "Print \n to see newline","status": "pending"}]')
 
 
 class TestGlm4MoeDetector(CustomTestCase):
@@ -3491,7 +3491,7 @@ class TestGlm47FullAssistantGrammar(unittest.TestCase):
             self.assertEqual(self._accepts(grammar, text), accepted)
 
     def test_escaped_property_names(self):
-        for key in ['a"b', "path\\name", "line\nbreak", "tab\tkey", "control\x01key"]:
+        for key in ['a"b', "path\name", "line\nbreak", "tab\tkey", "control\x01key"]:
             with self.subTest(key=key):
                 grammar = self._compile({"properties": {key: {"type": "string"}}})
                 text = f"<tool_call>alpha<arg_key>{key}</arg_key><arg_value>v</arg_value></tool_call>"
@@ -6043,6 +6043,113 @@ class TestRemovedToolCallParser(unittest.TestCase):
             ValueError, "qwen25 was removed in SGLang 1.0; use qwen"
         ):
             FunctionCallParser([], "qwen25")
+
+
+class TestLfm2HyphenatedIdentifiers(CustomTestCase):
+    def setUp(self):
+        self.tools = [
+            function_tool(
+                name="get-weather",
+                parameters={"type": "object"},
+            ),
+            function_tool(
+                name="get_weather",
+                parameters={"type": "object"},
+            ),
+        ]
+
+    def _parse(self, text):
+        detector = Lfm2Detector()
+        return detector.detect_and_parse(
+            f"<|tool_call_start|>[{text}]<|tool_call_end|>", self.tools
+        )
+
+    def test_hyphenated_tool_name_and_argument(self):
+        result = self._parse('get-weather(city-name="New York")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get-weather")
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"city-name": "New York"}
+        )
+
+    def test_hyphenated_argument_with_ordinary_tool_name(self):
+        result = self._parse('get_weather(city-name="New York")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get_weather")
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"city-name": "New York"}
+        )
+
+    def test_hyphenated_call_does_not_drop_valid_sibling(self):
+        result = self._parse(
+            'get_weather(city="Paris"), get-weather(city-name="New York")'
+        )
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "get-weather"]
+        )
+        self.assertEqual(
+            [json.loads(call.parameters) for call in result.calls],
+            [{"city": "Paris"}, {"city-name": "New York"}],
+        )
+
+    def test_hyphens_inside_values_are_not_rewritten(self):
+        result = self._parse(
+            'get-weather(query="front-end tools", city="Winston-Salem")'
+        )
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"query": "front-end tools", "city": "Winston-Salem"},
+        )
+
+    def test_hyphenated_identifier_with_reserved_keyword_argument(self):
+        result = self._parse('get-weather(from="New-York", city-name="New York")')
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"from": "New-York", "city-name": "New York"},
+        )
+
+    def test_hyphens_in_triple_quoted_values_are_preserved(self):
+        result = self._parse(
+            'get-weather(query="""front-end tools\n'
+            "fake-tool(fake-arg=1)\n"
+            'Winston-Salem""")'
+        )
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"query": "front-end tools\nfake-tool(fake-arg=1)\nWinston-Salem"},
+        )
+
+    def test_hyphenated_text_in_comments_is_not_rewritten(self):
+        from sglang.srt.function_call.lfm2_detector import (
+            _rename_hyphenated_identifiers,
+        )
+
+        source = (
+            "get_weather(\n"
+            "    # fake-tool(fake-arg=1) must remain a comment\n"
+            '    city_name="Paris"\n'
+            ")"
+        )
+        rewritten, changed, marker = _rename_hyphenated_identifiers(source)
+        self.assertFalse(changed)
+        self.assertEqual(rewritten, source)
+        self.assertIn("fake-tool(fake-arg=1)", rewritten)
+        self.assertTrue(marker)
+
+    def test_streaming_hyphenated_tool_and_argument(self):
+        detector = Lfm2Detector()
+        text = '<|tool_call_start|>[get-weather(city-name="New York")]<|tool_call_end|>'
+        calls = []
+        for i in range(0, len(text), 3):
+            calls.extend(
+                detector.parse_streaming_increment(text[i : i + 3], self.tools).calls
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get-weather")
+        self.assertEqual(json.loads(calls[0].parameters), {"city-name": "New York"})
 
 
 if __name__ == "__main__":
