@@ -345,6 +345,7 @@ _EXPORTS: dict[str, str] = {
     "MINIMAX_H3_NORM_MODULATE": "sites.minimax_h3_norm_modulate_site",
     "NVFP4_BIAS_GELU": "sites.nvfp4_bias_gelu_site",
     "QWEN_IMAGE_ADDED_QKV": "sites.qwen_image_added_qkv_site",
+    "QWEN_IMAGE_SM90_TAIL_ATTN": "sites.qwen_image_sm90_tail_attn_site",
     "SANA_VIDEO_LINEAR_ATTENTION": "sites.sana_video_linear_attention_site",
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",

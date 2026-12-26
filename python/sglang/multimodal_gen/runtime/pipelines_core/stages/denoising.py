@@ -35,6 +35,7 @@ from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_IMAGE_SM90_TAIL_ATTN,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
@@ -212,6 +213,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
+    ("lossless", QWEN_IMAGE_SM90_TAIL_ATTN),
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
@@ -1839,6 +1841,11 @@ class DenoisingStage(PipelineStage):
                 server_args=server_args,
                 guidance=ctx.guidance,
                 latents=ctx.latents,
+                precomputed_mod_step=(
+                    ctx.extra["_precomputed_modulations"][step.step_index]
+                    if ctx.extra.get("_precomputed_modulations") is not None
+                    else None
+                ),
             )
         if server_args.comfyui_mode:
             batch.noise_pred = noise_pred
@@ -2298,6 +2305,26 @@ class DenoisingStage(PipelineStage):
             maybe_nvtx_range("denoising_loop", use_nvtx),
             self._step_precision_scope(),
         ):
+            precomputed_mods = None
+            transformer = getattr(self, "transformer", None)
+            transformer_2 = getattr(self, "transformer_2", None)
+            if (
+                transformer is not None
+                and transformer_2 is None
+                and hasattr(transformer, "precompute_timestep_modulations")
+                and quality_allows(batch.sampling_params.quality, "lossless")
+                and ctx.latents.shape[0] == 1
+                and not self._explicit_dit_layerwise_offload()
+                and not self._dit_streams_when_serving(transformer)
+                and all(
+                    b.kwargs.get("additional_t_cond") is None
+                    for b in ctx.cfg_policy.branches
+                )
+            ):
+                precomputed_mods = transformer.precompute_timestep_modulations(
+                    ctx.timesteps, dtype=ctx.target_dtype
+                )
+            ctx.extra["_precomputed_modulations"] = precomputed_mods
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
@@ -2345,6 +2372,7 @@ class DenoisingStage(PipelineStage):
                         if not ctx.is_warmup:
                             self.step_profile()
 
+        ctx.extra.pop("_precomputed_modulations", None)
         denoising_end_time = time.time()
 
         if num_timesteps > 0 and not ctx.is_warmup:
@@ -2507,6 +2535,7 @@ class DenoisingStage(PipelineStage):
         server_args: ServerArgs,
         guidance: torch.Tensor,
         latents: torch.Tensor,
+        precomputed_mod_step: torch.Tensor | None = None,
     ) -> "torch.Tensor | tuple[torch.Tensor, ...]":
         """Run all CFG branch forward passes and combine into the final noise estimate."""
         cfg_scale = server_args.pipeline_config.get_classifier_free_guidance_scale(
@@ -2521,13 +2550,20 @@ class DenoisingStage(PipelineStage):
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
             ):
+                step_kwargs = branch.kwargs
+                if precomputed_mod_step is not None and current_model is getattr(
+                    self, "transformer", None
+                ):
+                    step_kwargs = dict(
+                        step_kwargs, precomputed_modulations=precomputed_mod_step
+                    )
                 raw = self._predict_noise(
                     current_model=current_model,
                     latent_model_input=latent_model_input,
                     timestep=timestep,
                     target_dtype=target_dtype,
                     guidance=guidance,
-                    **branch.kwargs,
+                    **step_kwargs,
                 )
             pred_t = _wrap(raw)
             if len(pred_t) == 1:
