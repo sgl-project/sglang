@@ -56,6 +56,7 @@ from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
     dp_gather_replicate,
     dp_scatter,
+    dp_slot_in,
     get_dp_device,
     get_dp_dtype,
     get_dp_hidden_size,
@@ -2004,6 +2005,14 @@ class LogitsProcessor(nn.Module):
         self, hidden_states: torch.Tensor, logits_metadata: LogitsMetadata
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.do_tensor_parallel_all_gather_dp_attn:
+            counts_cpu = logits_metadata.global_num_tokens_for_logprob_cpu
+            if counts_cpu is not None:
+                expected_local_tokens = counts_cpu[dp_slot_in(counts_cpu)]
+                assert expected_local_tokens <= hidden_states.shape[0], (
+                    f"DP logits row count mismatch: expected {expected_local_tokens} "
+                    f"from global_num_tokens_for_logprob_cpu={counts_cpu}, "
+                    f"got local_hidden_states.shape={tuple(hidden_states.shape)}"
+                )
             _trace_e2e_logits(
                 "dp_metadata_enter",
                 local_shape=tuple(hidden_states.shape),

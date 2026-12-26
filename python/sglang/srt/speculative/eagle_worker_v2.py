@@ -1873,6 +1873,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     *batch.dp_spec_prefill_coordination_metadata,
                     draft_width=self.topk,
                     verify_width=self.speculative_num_draft_tokens,
+                    draft_logprob_counts=getattr(
+                        batch, "dp_spec_prefill_coordination_draft_logprob_counts", None
+                    ),
                 )
                 if not plan.heterogeneous:
                     return self._forward_prefill_batch(

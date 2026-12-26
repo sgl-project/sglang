@@ -624,6 +624,32 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                 [2, 1],
             ),
             (
+                "draft_worker_logprob_counts_without_draft_global_num_tokens",
+                None,
+                self._make_batch(
+                    [1024, 1024],
+                    [1, 1024],
+                    draft_global_num_tokens=None,
+                    draft_global_num_tokens_for_logprob=[1, 1],
+                ),
+                True,
+                [1024, 1024],
+                [1, 1],
+            ),
+            (
+                "target_worker_keeps_prompt_logprob_counts",
+                None,
+                self._make_batch(
+                    [1024, 1024],
+                    [1, 1024],
+                    draft_global_num_tokens=None,
+                    draft_global_num_tokens_for_logprob=[1, 1],
+                ),
+                False,
+                [1024, 1024],
+                [1, 1024],
+            ),
+            (
                 "no_dp_counts",
                 None,
                 self._make_batch(None, None),
@@ -915,6 +941,78 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                     self.assertEqual(
                         fb.global_num_tokens_for_logprob_gpu.tolist(), [2, 0, 1, 1]
                     )
+
+
+class TestDraftWorkerLogprobGuards(CustomTestCase):
+    def test_gather_dp_attn_hidden_states_rejects_under_sized_local_rows(self):
+        from sglang.srt.layers import logits_processor as lp_mod
+
+        proc = SimpleNamespace(do_tensor_parallel_all_gather_dp_attn=True)
+        local_hidden = torch.zeros((1, 16), dtype=torch.bfloat16)
+
+        bad_meta = SimpleNamespace(
+            global_num_tokens_for_logprob_cpu=[1, 1024],
+            compute_dp_attention_metadata=MagicMock(),
+            gathered_buffer=torch.zeros((1025, 16), dtype=torch.bfloat16),
+            dp_local_start_pos=None,
+            dp_local_num_tokens=None,
+        )
+        with (
+            patch.object(lp_mod, "dp_slot_in", return_value=1),
+            self.assertRaisesRegex(AssertionError, "DP logits row count mismatch"),
+        ):
+            lp_mod.LogitsProcessor._gather_dp_attn_hidden_states(
+                proc, local_hidden, bad_meta
+            )
+        bad_meta.compute_dp_attention_metadata.assert_not_called()
+
+        ok_meta = SimpleNamespace(
+            global_num_tokens_for_logprob_cpu=[1, 1],
+            compute_dp_attention_metadata=MagicMock(),
+            gathered_buffer=torch.zeros((2, 16), dtype=torch.bfloat16),
+            dp_local_start_pos=None,
+            dp_local_num_tokens=None,
+        )
+        with (
+            patch.object(lp_mod, "dp_slot_in", return_value=1),
+            patch.object(lp_mod, "dp_gather_replicate") as mock_gather,
+        ):
+            gathered, local = lp_mod.LogitsProcessor._gather_dp_attn_hidden_states(
+                proc, local_hidden, ok_meta
+            )
+        self.assertIs(gathered, ok_meta.gathered_buffer)
+        self.assertIs(local, local_hidden)
+        mock_gather.assert_called_once_with(
+            ok_meta.gathered_buffer, local_hidden, ok_meta
+        )
+
+    def test_split_prefill_batch_for_draft_updates_draft_logprob_counts(self):
+        from sglang.srt.speculative.eagle_utils import split_prefill_draft_extend
+
+        batch = SimpleNamespace(
+            input_ids=torch.arange(6, dtype=torch.int64),
+            out_cache_loc=torch.arange(6, dtype=torch.int64),
+            prefix_lens=[0, 2],
+            extend_lens=[4, 2],
+            extend_num_tokens=6,
+            seq_lens=torch.tensor([4, 4], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([4, 4], dtype=torch.int64),
+            seq_lens_sum=8,
+            return_logprob=True,
+            extend_input_logprob_token_ids=torch.arange(6),
+            global_num_tokens=[6, 6],
+            global_num_tokens_for_logprob=[6, 6],
+            draft_global_num_tokens=None,
+            draft_global_num_tokens_for_logprob=[2, 2],
+        )
+        kv_batch, last_batch, _, _ = split_prefill_draft_extend(
+            batch, tail_tokens=torch.tensor([10, 11], dtype=torch.int64)
+        )
+        for sub_batch in (kv_batch, last_batch):
+            self.assertFalse(sub_batch.return_logprob)
+            self.assertIsNone(sub_batch.extend_input_logprob_token_ids)
+            self.assertEqual(sub_batch.global_num_tokens_for_logprob, [2])
+            self.assertEqual(sub_batch.draft_global_num_tokens_for_logprob, [2])
 
 
 if __name__ == "__main__":

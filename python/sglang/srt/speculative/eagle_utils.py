@@ -257,6 +257,7 @@ def split_prefill_draft_extend(
             sub_batch.global_num_tokens_for_logprob = [bs]
         if batch.draft_global_num_tokens is not None:
             sub_batch.draft_global_num_tokens = [sub_batch.extend_num_tokens]
+        if batch.draft_global_num_tokens_for_logprob is not None:
             sub_batch.draft_global_num_tokens_for_logprob = [bs]
     return kv_batch, last_batch, kv_rows, last_rows
 
