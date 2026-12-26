@@ -155,6 +155,13 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
     def forward_metadata(self, value):
         self._active_backend.forward_metadata = value
 
+    def snapshot_forward_metadata(self):
+        return self._active_backend, self.backend.snapshot_forward_metadata()
+
+    def restore_forward_metadata(self, snapshot) -> None:
+        self._active_backend, inner = snapshot
+        self.backend.restore_forward_metadata(inner)
+
     @property
     def verify_mask(self):
         return self.backend.verify_mask
