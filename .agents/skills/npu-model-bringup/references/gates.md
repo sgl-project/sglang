@@ -68,7 +68,8 @@ Check:
 - Run identical prompts on target with deterministic decoding; record output tokens, logprobs/logits where available, or output text/scores if logits are unavailable (state which).
 - No NaN/Inf; check repeatability before reference parity. Compare the same token IDs at the same step, layer and TP shard or after reduction. Use separate dumps per rank/request/step. A deterministic repeat is not a G2 pass.
 - Compare against the declared reference; write raw comparison files and summary metrics; verdict pass/fail against pre-registered thresholds.
-- If no reference is feasible in the current scope, record the gap explicitly as a blocker/waiver — never mark G2 as passed.
+- `fail`: keep S3 active. Reuse the failed inputs, check reference equivalence and the first divergent operation, fix one cause and rerun the original thresholds. If the reference itself is wrong, preserve the failed verdict and document the corrected reference before comparing again. A stable output or a completed performance run does not clear failure.
+- `unverifiable`: no independent reference is feasible. Continue basic adaptation and baseline work. Only this missing-reference case can proceed to tuning with explicit user acceptance; it is never a pass.
 
 Evidence: harness script, raw outputs/logits, metrics JSON/table, run parameters/seed.
 

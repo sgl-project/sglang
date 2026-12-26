@@ -66,7 +66,9 @@ Assign each independent gap to a [CPU adaptation worker](references/adaptation.m
 
 ### S3 BASELINE
 
-Assign [minimal launch and evidence](references/adaptation.md#s3-service-and-evidence) to one service owner. Split substantial diagnosis, independent reference checks and results analysis from service control. PM decides [G1–G4](references/gates.md#g1-loader--config) and records an unprofiled baseline. Missing independent evidence means **G2 unverifiable**, not passed. Continue basic adaptation and baseline; require explicit user acceptance before tuning. A latency miss is not a blocker.
+Assign [minimal launch and evidence](references/adaptation.md#s3-service-and-evidence) to one service owner. Split substantial diagnosis, independent reference checks and results analysis from service control. PM records [G1–G4](references/gates.md#g1-loader--config) and an unprofiled baseline. Latency misses are tuning inputs, not correctness failures.
+
+**S4/S5 entry check, including resume:** before delegating or starting any tuning probe, verify baseline G1, G3 and G4 pass, and G2 passes or is `unverifiable` with explicit user acceptance recorded for this run. Check `reports/gates.md` and the raw verdict, not just the stage label. Otherwise stay in S3. G2 `fail` means diagnose, repair and rerun the locked comparison. Never relabel a failed comparison as a missing reference, waive it or tune in parallel. Record the decision and evidence in `STATE.md`.
 
 ### Measurement contract (S3–S5)
 
