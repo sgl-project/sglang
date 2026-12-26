@@ -28,7 +28,11 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.linear import _resolve_linear_group
-from sglang.srt.layers.parameter import BasevLLMParameter
+from sglang.srt.layers.parameter import (
+    BasevLLMParameter,
+    BlockQuantScaleParameter,
+    copy_with_check,
+)
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -433,6 +437,32 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Shard indexes for loading the weight
         start_idx = self.shard_indices.org_vocab_start_index
         shard_size = self.shard_indices.org_vocab_end_index - start_idx
+
+        if isinstance(param, BlockQuantScaleParameter):
+            block_n = self.weight_block_size[0]
+            if start_idx % block_n != 0 or shard_size % block_n != 0:
+                raise ValueError(
+                    f"Block-quantized ParallelLMHead requires vocab shard "
+                    f"[{start_idx}, {start_idx + shard_size}) aligned to "
+                    f"block_n={block_n}."
+                )
+            scale_start = start_idx // block_n
+            scale_size = shard_size // block_n
+            expected_rows = (self.org_vocab_size + block_n - 1) // block_n
+            if self.use_presharded_weights:
+                expected_rows //= self.tp_size
+            if loaded_weight.shape[output_dim] != expected_rows:
+                raise ValueError(
+                    f"Block-quantized ParallelLMHead scale shape mismatch: "
+                    f"{expected_rows=} {self.use_presharded_weights=} "
+                    f"{loaded_weight.shape[output_dim]=}"
+                )
+            if not self.use_presharded_weights:
+                loaded_weight = loaded_weight.narrow(
+                    output_dim, scale_start, scale_size
+                )
+            copy_with_check(param.data, loaded_weight)
+            return
 
         # If param packed on the same dim we are sharding on, then
         # need to adjust offsets of loaded weight by pack_factor.
