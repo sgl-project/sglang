@@ -2777,6 +2777,167 @@ class ErgoReasoningDetector(BaseReasoningFormatDetector):
         return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
 
 
+class SolarOpenReasoningDetector(BaseReasoningFormatDetector):
+    """Solar Open emits separate reasoning, answer and tool-call messages."""
+
+    _ASSISTANT = "<|begin|>assistant"
+    _CONTENT = "<|content|>"
+    _TOOLS = ("<|tool_calls|>", "<|tool_call:begin|>")
+    _FLUSH = "<|flush|>"
+
+    def __init__(self, force_reasoning=False, stream_reasoning=True, **kwargs):
+        super().__init__(
+            think_start_token="<|think|>",
+            think_end_token="<|end|>",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            **kwargs,
+        )
+        self._phase = "initial"
+        self._reasoning_parts: list[str] = []
+        # Solar Open's normal generation prompt ends at the assistant role.
+        # Thinking is self-opened even when the requested effort is high, so
+        # unframed output (including constrained JSON) is an answer.
+        self._in_reasoning = self.previous_content.rfind(
+            self.think_start_token
+        ) > self.previous_content.rfind(self.think_end_token)
+        if self.continue_final_message and self.previous_content:
+            self._phase = "reasoning" if self.in_reasoning else "content"
+
+    def get_optional_think_start_token_id(self, tokenizer):
+        ids = tokenizer.encode(self.think_start_token, add_special_tokens=False)
+        return ids[0] if len(ids) == 1 else None
+
+    def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
+        return (
+            (self._ASSISTANT, True),
+            (self._CONTENT, True),
+            *((marker, False) for marker in self._TOOLS),
+        )
+
+    def _feed(self, new_text: str, *, finished: bool = False) -> StreamingParseResult:
+        self._buffer += new_text
+        reasoning: list[str] = []
+        content: list[str] = []
+        while self._buffer:
+            if self._phase in ("initial", "answer_header"):
+                if self._buffer.startswith(self._ASSISTANT):
+                    self._buffer = self._buffer[len(self._ASSISTANT) :]
+                    continue
+                markers = (
+                    self._ASSISTANT,
+                    self.think_start_token,
+                    self._CONTENT,
+                    *self._TOOLS,
+                )
+                if self._buffer.startswith(self.think_start_token):
+                    self._buffer = self._buffer[len(self.think_start_token) :]
+                    self._phase = "reasoning"
+                    self._in_reasoning = True
+                elif self._buffer.startswith(self._CONTENT):
+                    self._buffer = self._buffer[len(self._CONTENT) :]
+                    self._phase = "content"
+                    self._in_reasoning = False
+                elif self._buffer.startswith(self._TOOLS):
+                    self._phase = "tools"
+                    self._in_reasoning = False
+                elif not finished and any(
+                    marker.startswith(self._buffer) for marker in markers
+                ):
+                    break
+                else:
+                    self._phase = "plain"
+                    self._in_reasoning = False
+                continue
+
+            if self._phase in ("tools", "plain"):
+                # Preserve tool framing and unframed answer/JSON text verbatim.
+                content.append(self._buffer)
+                self._buffer = ""
+                break
+
+            if self._phase == "done":
+                # End-of-turn <|flush|> is optional in decoded output.
+                if self._buffer.startswith(self._FLUSH):
+                    self._buffer = self._buffer[len(self._FLUSH) :]
+                    continue
+                next_message = (self._ASSISTANT, self._CONTENT, *self._TOOLS)
+                if self._buffer.startswith(next_message):
+                    self._phase = "answer_header"
+                    continue
+                if not finished and any(
+                    marker.startswith(self._buffer)
+                    for marker in (self._FLUSH, *next_message)
+                ):
+                    break
+                self._phase = "content"
+                continue
+
+            # The reference parser also closes reasoning at the next answer or
+            # tool header when the model omits <|end|>. Hold partial boundaries
+            # so the choice is identical across detokenization chunk splits.
+            in_reasoning = self._phase == "reasoning"
+            destination = reasoning if in_reasoning else content
+            markers = [self.think_end_token]
+            if in_reasoning:
+                markers.extend(
+                    marker for marker, _ in self.get_think_implicit_end_tokens()
+                )
+            else:
+                markers.append(self._FLUSH)
+            boundary = min(
+                (
+                    (pos, marker)
+                    for marker in markers
+                    if (pos := self._buffer.find(marker)) >= 0
+                ),
+                default=None,
+            )
+            if boundary is not None:
+                end, marker = boundary
+                destination.append(self._buffer[:end])
+                # Leave an implicit header for answer_header to consume, or
+                # pass through to the tool parser when it is a tool opener.
+                if not in_reasoning or marker == self.think_end_token:
+                    end += len(marker)
+                self._buffer = self._buffer[end:]
+                self._phase = "answer_header" if in_reasoning else "done"
+                self._in_reasoning = False
+                continue
+            hold = 0 if finished else partial_suffix_len(self._buffer, markers)
+            end = len(self._buffer) - hold
+            destination.append(self._buffer[:end])
+            self._buffer = self._buffer[end:]
+            break
+
+        if not self.stream_reasoning:
+            self._reasoning_parts.extend(reasoning)
+            if not self._in_reasoning or finished:
+                reasoning = self._reasoning_parts
+                self._reasoning_parts = []
+            else:
+                reasoning = []
+        return StreamingParseResult(
+            normal_text="".join(content), reasoning_text="".join(reasoning)
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        return self._feed(new_text)
+
+    def finish(self) -> StreamingParseResult:
+        return self._feed("", finished=True)
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        first = self._feed(text)
+        last = self.finish()
+        return self._maybe_apply_force_nonempty_content(
+            StreamingParseResult(
+                normal_text=first.normal_text + last.normal_text,
+                reasoning_text=first.reasoning_text + last.reasoning_text,
+            )
+        )
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -2835,6 +2996,7 @@ class ReasoningParser:
         "ergo": ErgoReasoningDetector,
         "cohere_command4": CohereCommand4Detector,
         "response_template": ResponseTemplateReasoningDetector,
+        "solar_open": SolarOpenReasoningDetector,
         "xing4_0": Xing4_0Detector,
     }
 

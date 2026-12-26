@@ -3757,6 +3757,13 @@ class OpenAIServingChat(OpenAIServingBase):
                     media_placeholders=media_placeholders,
                 )
 
+                if (
+                    self.reasoning_parser == "solar_open"
+                    and processed_msg.get("reasoning_content") is not None
+                ):
+                    # The public Solar Open Jinja template reads message.reasoning.
+                    processed_msg["reasoning"] = processed_msg["reasoning_content"]
+
                 if not self.is_gigachat4:
                     processed_msg["content"] = normalize_tool_content(
                         processed_msg["role"], processed_msg.get("content")
@@ -4995,6 +5002,8 @@ class OpenAIServingChat(OpenAIServingBase):
         history_tool_calls_cnt: int,
     ) -> str:
         """Process for generating a new and unique `tool_call_id`"""
+        if self.tool_call_parser == "solar_open":
+            return call_item.tool_call_id or uuid.uuid4().hex[:10]
         if self.tool_call_parser != "kimi_k2":
             # A simple uuid is sufficient for all models except Kimi-K2, whose
             # chat template requires `functions.{name}:{idx}`.
@@ -5236,7 +5245,16 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         parser = self.reasoning_parser
         if (
-            parser in ("apertus2509", "kimi_k3", "xing4_0", "inkling", "muse", "qwen4")
+            parser
+            in (
+                "apertus2509",
+                "kimi_k3",
+                "xing4_0",
+                "inkling",
+                "muse",
+                "qwen4",
+                "solar_open",
+            )
             or self.chat_encoding_spec == "kimi_k3"
             or (
                 (parser == "mistral" or self._uses_mistral_common_tokenizer)
@@ -5260,7 +5278,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 self.is_qwen4_tokenizer
                 or (
                     self._reasoning_detector is not None
-                    and self._template_reads_reasoning_content
+                    and (
+                        self._template_reads_reasoning_content
+                        or self.reasoning_parser == "solar_open"
+                    )
                 )
             )
         )
@@ -5462,6 +5483,13 @@ class OpenAIServingChat(OpenAIServingBase):
             return IQuestQ1ReasoningDetector.thinking_enabled(
                 request.chat_template_kwargs or {}
             )
+
+        if self.reasoning_parser == "solar_open":
+            effort = (request.chat_template_kwargs or {}).get(
+                "reasoning_effort", request.reasoning_effort
+            )
+            # Low and minimal effort prefill an empty think block.
+            return effort not in ("low", "minimal")
 
         if self.reasoning_parser == "minimax-m3":
             # M3 template prefills <mm:think> for thinking_mode=enabled, so it never

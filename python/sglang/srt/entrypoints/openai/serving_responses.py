@@ -1568,13 +1568,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         tool_names: dict[str, dict[str, str]],
         *,
         client_tool_search: bool = False,
+        call_id: Optional[str] = None,
     ) -> Union[
         ResponseFunctionToolCall, ResponseCustomToolCall, ResponseToolSearchCall
     ]:
         """A call against a ``custom`` tool reports its freeform payload rather
         than the JSON arguments of the shim function tool. A call against a
         namespace member reports ``namespace`` and the bare function ``name``."""
-        call_id = f"call_{random_uuid()[:24]}"
+        call_id = call_id or f"call_{random_uuid()[:24]}"
         if client_tool_search and name == TOOL_SEARCH:
             return _tool_search_call(f"tsc_{random_uuid()[:8]}", call_id, arguments)
         if name in custom_names:
@@ -1868,6 +1869,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 custom_names,
                 tool_names,
                 client_tool_search=client_tool_search,
+                call_id=(
+                    self._process_tool_call_id(call, 0)
+                    if self.tool_call_parser == "solar_open"
+                    else None
+                ),
             )
             if isinstance(item, ResponseFunctionToolCall) and (
                 call.tool_index in incomplete_calls
@@ -3867,7 +3873,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                             state = {
                                 "item_id": f"{prefix}_{random_uuid()[:8]}",
-                                "call_id": f"call_{random_uuid()[:24]}",
+                                "call_id": (
+                                    self._process_tool_call_id(call, 0)
+                                    if self.tool_call_parser == "solar_open"
+                                    else f"call_{random_uuid()[:24]}"
+                                ),
                                 "output_index": current_output_index,
                                 "name": name,
                                 "namespace": namespace,
