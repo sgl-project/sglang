@@ -124,6 +124,13 @@ class TestModelConfigShapes(CustomTestCase):
                 _make_external_mla_config(qk_nope_head_dim=0, qk_rope_head_dim=0)
             )
 
+    def test_step3p5_window_layers_set_the_max_head_count(self):
+        config = _make_text_config(
+            num_attention_heads=64, attention_other_setting={"num_attention_heads": 96}
+        )
+        shapes = self._derive_shapes(config)
+        self.assertEqual(shapes.get_max_num_attention_heads(), 96)
+
     def test_bailing_nextn_draft_keeps_the_target_attention(self):
         """A Bailing draft is renamed BailingMoeForCausalLMNextN: the V2.5 one is
         MLA, the V2 one keeps the GQA shapes of its target."""
