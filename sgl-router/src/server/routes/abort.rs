@@ -9,11 +9,13 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures::stream::{self, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Cap on concurrent in-flight `/abort_request` fan-out requests.
 const MAX_CONCURRENT_ABORT: usize = 32;
@@ -75,7 +77,11 @@ impl AbortResult {
 /// The router does not track which worker owns a given `rid`, so the abort
 /// is sent to the whole fleet; engines that do not hold the request ignore
 /// it. Like `/flush_cache`, this deliberately bypasses the circuit breaker
-/// and forwards the caller's `Authorization` header.
+/// and forwards the caller's `Authorization` header. The whole fan-out is
+/// bounded by one `request_timeout` window: workers that have not
+/// acknowledged by that deadline (including ones still queued behind the
+/// concurrency cap) are reported as failed rather than extending the call
+/// by a timeout window per batch.
 ///
 /// Status: `200 OK` when every worker acknowledged (or the fleet is
 /// empty); `400 BAD_REQUEST` when neither `rid` nor `abort_all` is given;
@@ -144,6 +150,13 @@ pub async fn abort_request(
         .into_response()
 }
 
+/// POST `/abort_request` to each worker concurrently (bounded by
+/// [`MAX_CONCURRENT_ABORT`]) and partition the outcomes into (successful
+/// URLs, failed workers). `timeout` bounds the whole fan-out, not each
+/// batch: without an overall deadline, a fleet with several batches of
+/// unresponsive workers would keep one abort call open for a timeout
+/// window per batch. Workers still outstanding at the deadline — in
+/// flight or queued behind the concurrency cap — are reported as failed.
 async fn fan_out_abort(
     workers: &[Arc<Worker>],
     client: &Client,
@@ -154,35 +167,68 @@ async fn fan_out_abort(
 ) -> (Vec<String>, Vec<FailedWorker>) {
     let urls: Vec<String> = workers.iter().map(|w| w.url.clone()).collect();
     let body = serde_json::json!({ "rid": rid, "abort_all": abort_all });
+    let deadline = tokio::time::Instant::now() + timeout;
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_ABORT));
 
-    let outcomes = stream::iter(urls)
-        .map(|url| {
-            let mut request = client
-                .post(format!("{}/abort_request", url.trim_end_matches('/')))
-                .json(&body)
-                .timeout(timeout);
-            if let Some(auth) = auth {
-                request = request.header(header::AUTHORIZATION, auth);
+    let mut pending: HashSet<usize> = (0..urls.len()).collect();
+    let mut tasks: FuturesUnordered<_> = urls
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(idx, url)| {
+            let client = client.clone();
+            let auth = auth.cloned();
+            let body = body.clone();
+            let semaphore = Arc::clone(&semaphore);
+            async move {
+                // The semaphore is never closed, so acquiring cannot fail.
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("abort semaphore never closed");
+                let mut request = client
+                    .post(format!("{}/abort_request", url.trim_end_matches('/')))
+                    .json(&body)
+                    .timeout(timeout);
+                if let Some(auth) = &auth {
+                    request = request.header(header::AUTHORIZATION, auth);
+                }
+                (idx, url, request.send().await)
             }
-            async move { (url, request.send().await) }
         })
-        .buffer_unordered(MAX_CONCURRENT_ABORT)
-        .collect::<Vec<_>>()
-        .await;
+        .collect();
 
     let mut successful = Vec::new();
     let mut failed = Vec::new();
-    for (url, result) in outcomes {
-        match result {
-            Ok(resp) if resp.status().is_success() => successful.push(url),
-            Ok(resp) => failed.push(FailedWorker {
-                worker: url,
-                error: format!("HTTP {}", resp.status()),
-            }),
-            Err(e) => failed.push(FailedWorker {
-                worker: url,
-                error: format!("{:#}", anyhow::Error::new(e)),
-            }),
+    loop {
+        match tokio::time::timeout_at(deadline, tasks.next()).await {
+            Ok(Some((idx, url, result))) => {
+                pending.remove(&idx);
+                match result {
+                    Ok(resp) if resp.status().is_success() => successful.push(url),
+                    Ok(resp) => failed.push(FailedWorker {
+                        worker: url,
+                        error: format!("HTTP {}", resp.status()),
+                    }),
+                    Err(e) => failed.push(FailedWorker {
+                        worker: url,
+                        error: format!("{:#}", anyhow::Error::new(e)),
+                    }),
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                // Dropping `tasks` cancels the outstanding requests.
+                for idx in pending.drain() {
+                    failed.push(FailedWorker {
+                        worker: urls[idx].clone(),
+                        error: format!(
+                            "abort fan-out deadline of {timeout:?} exceeded before this worker acknowledged"
+                        ),
+                    });
+                }
+                break;
+            }
         }
     }
     (successful, failed)
@@ -205,6 +251,22 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let app = Router::new().route("/abort_request", post(move || async move { status }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    async fn spawn_hanging_abort_worker() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/abort_request",
+            post(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                StatusCode::OK
+            }),
+        );
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -279,6 +341,30 @@ mod tests {
     async fn missing_rid_and_abort_all_returns_400() {
         let (status, _) = post_abort(Arc::new(AppContext::stub()), serde_json::json!({})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn fan_out_deadline_bounds_all_batches() {
+        // More unresponsive workers than the concurrency cap: the queued
+        // batch must not add a second timeout window to the call.
+        let url = spawn_hanging_abort_worker().await;
+        let urls: Vec<&str> = vec![&url; MAX_CONCURRENT_ABORT + 1];
+        let ctx = ctx_with_workers(&urls);
+        let workers = ctx.registry.all();
+        let timeout = Duration::from_millis(200);
+        let started = tokio::time::Instant::now();
+        let (successful, failed) =
+            fan_out_abort(&workers, &Client::new(), timeout, None, "r1", false).await;
+        assert!(
+            started.elapsed() < timeout * 5,
+            "fan-out took {:?}, expected about one {timeout:?} window",
+            started.elapsed()
+        );
+        assert!(successful.is_empty());
+        assert_eq!(failed.len(), MAX_CONCURRENT_ABORT + 1);
+        // In-flight workers may report their own request timeout instead;
+        // the queued one can only be cut off by the fan-out deadline.
+        assert!(failed.iter().any(|f| f.error.contains("deadline")));
     }
 
     #[tokio::test]
