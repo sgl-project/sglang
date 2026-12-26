@@ -98,6 +98,8 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.metrics_reporter = MagicMock()
         scheduler.invariant_checker = MagicMock()
         scheduler.gc_controller = MagicMock()
+        scheduler.head_prefix_lock = None
+        scheduler.prefill_lookahead = None
         return scheduler
 
     def test_paused_flush_refuses_waiting_req_holding_kv(self):

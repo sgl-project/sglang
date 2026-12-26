@@ -470,6 +470,14 @@ class PrefillAdder:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
+    def charge_head_prefix_pin(self, tokens: int) -> None:
+        """Charge pinned head-prefix KV the cache has not already taken out of
+        its evictable size, so later candidates of the pass cannot be sold it."""
+        if tokens <= 0:
+            return
+        self.memory_budget.total_offset += tokens
+        self.memory_budget.current_offset += tokens
+
     @capacity_decision
     def budget_state(self):
         no_token = self.chunked_req_waits or not self.memory_budget.admits_more()

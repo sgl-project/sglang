@@ -117,6 +117,8 @@ class TestHeldRowAdmission(CustomTestCase):
         )
         s.schedule_planner.next_chunk_tokens.return_value = 8192
         s.processed_tokens_counter = 0
+        s.head_prefix_lock = None
+        s.prefill_lookahead = None
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
         s.tp_worker = SimpleNamespace(

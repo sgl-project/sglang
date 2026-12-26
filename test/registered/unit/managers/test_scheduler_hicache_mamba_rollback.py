@@ -152,6 +152,8 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.enable_lmcache = False
         sched.enable_unified_cache_external_linker = False
         sched.enable_lora = False
+        sched.head_prefix_lock = None
+        sched.prefill_lookahead = None
         sched.enable_overlap = False
         sched.enable_priority_preemption = False
         sched.priority_scheduling_preemption_threshold = 10
