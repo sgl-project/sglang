@@ -23,8 +23,8 @@ register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-l
 pytestmark = pytest.mark.skipif(
     torch.version.cuda is None
     or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() != (9, 0),
-    reason="MAGI-2 BF16 refiner fusions require Hopper",
+    or torch.cuda.get_device_capability()[0] < 9,
+    reason="MAGI-2 BF16 refiner fusions require SM90+",
 )
 
 
