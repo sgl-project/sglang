@@ -17,6 +17,8 @@ class TestGptOss4GpuMxfp4(BaseTestGptOss):
             other_args=[
                 "--tp",
                 "4",
+                "--cuda-graph-backend-prefill",
+                "breakable",
                 "--cuda-graph-max-bs-decode",
                 "200",
             ],
