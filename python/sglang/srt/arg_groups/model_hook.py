@@ -40,6 +40,7 @@ from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+from sglang.srt.hf_transformers.common import get_context_length
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -834,6 +835,25 @@ def handle_model_capability_adjustments(server_args: Any):
             "_handle_model_capability_adjustments",
             chunked_prefill_size=-1,
         )
+        if embedding_model_spec.cap_context_at_prefill_budget:
+            declared = get_context_length(model_config.hf_text_config)
+            cap = min(cfg.max_prefill_tokens, declared)
+            # A declared 0 or a non-positive budget leaves the launch as it
+            # was: a 0-token context fails the worker.
+            if cap >= 1 and model_config.context_len > cap:
+                declare_resolution(
+                    server_args,
+                    "_handle_model_capability_adjustments",
+                    context_length=cap,
+                )
+                logger.warning(
+                    "This model prefills a whole request in one forward, so the "
+                    "served context is capped at %d tokens (the checkpoint declares "
+                    "%d and --max-prefill-tokens is %d); a longer input gets a 400.",
+                    cap,
+                    declared,
+                    cfg.max_prefill_tokens,
+                )
     # Encoder-only embedding models run one bidirectional prefill per request,
     # so the KV pool is never read back; the FA backend then uses raw K/V.
     if (

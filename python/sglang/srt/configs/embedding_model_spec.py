@@ -99,6 +99,10 @@ class EmbeddingModelSpec:
     # Every attention layer is AttentionType.ENCODER_ONLY; with
     # safe_disable_kv_cache, the FA prefill backend runs without a KV pool.
     encoder_only_attention: bool = False
+    # With chunking off the prefill adder admits the first request whole even
+    # above the prefill budget, so the served context has to stop at the
+    # checkpoint's own window and at the budget.
+    cap_context_at_prefill_budget: bool = False
 
     @property
     def bcg_eligibility(self) -> BCGEligibility:
@@ -131,6 +135,7 @@ class EmbeddingModelSpec:
             "safe_disable_radix_cache": self.safe_disable_radix_cache,
             "safe_disable_chunked_prefill": self.safe_disable_chunked_prefill,
             "encoder_only_attention": self.encoder_only_attention,
+            "cap_context_at_prefill_budget": self.cap_context_at_prefill_budget,
         }
 
 
@@ -235,6 +240,35 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
         safe_disable_chunked_prefill=True,
         safe_disable_kv_cache=True,
         encoder_only_attention=True,
+    )
+
+
+def _modernbert_spec() -> EmbeddingModelSpec:
+    """ModernBERT windows inside its attention module."""
+    return EmbeddingModelSpec(
+        family="modernbert",
+        task=EmbeddingTask.EMBED,
+        execution=EmbeddingExecution.ENCODER_ONLY,
+        attention=AttentionPattern.BIDIRECTIONAL,
+        pooling=PoolingStrategy.MODEL_DEFINED,
+        normalize=True,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=False,
+        bidirectional_attention=True,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        # The local layers run SDPA over the current extend batch and never read
+        # the KV pool, so a cached prefix or a prefill chunk would leave them
+        # blind to the tokens outside it. The global layers do read the pool, so
+        # safe_disable_kv_cache stays off, and auto_enable_embedding stays off
+        # because ModelConfig already serves this architecture as non-generative.
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
+        cap_context_at_prefill_budget=True,
     )
 
 
@@ -399,6 +433,9 @@ def resolve_embedding_model_spec(
 
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
+
+    if architecture_set & {"ModernBertModel", "ModernBertForMaskedLM"}:
+        return _modernbert_spec()
 
     if architecture_set == {"BeamForTokenClassification"}:
         return _beam_token_classification_spec()
