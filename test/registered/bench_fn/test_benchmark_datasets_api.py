@@ -444,6 +444,8 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
                     {"messages": []},
                 ],
                 [
+                    # A skipped turn must not supply the first replayed prompt length.
+                    {"messages": []},
                     {
                         "messages": [{"role": "user", "content": "Run the tests."}],
                         "prompt_tokens": 50,
