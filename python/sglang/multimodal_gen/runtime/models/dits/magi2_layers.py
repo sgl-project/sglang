@@ -214,19 +214,16 @@ def pad_rows_to_multiple(
     return padded, num_pad
 
 
+def sharded_cu_seqlens_host(*, plan) -> tuple[int, ...]:
+    total = plan.sp_size * plan.local_len
+    return (0, total) if plan.num_pad == 0 else (0, plan.orig_len, total)
+
+
 def sharded_cu_seqlens(*, plan, device: torch.device) -> tuple[torch.Tensor, int]:
     """Pad rows become their own varlen segment so real tokens cannot attend to them."""
-    total = plan.sp_size * plan.local_len
-    if plan.num_pad == 0:
-        return (
-            torch.tensor([0, total], dtype=torch.int32, device=device),
-            total,
-        )
-    valid = plan.orig_len
-    return (
-        torch.tensor([0, valid, total], dtype=torch.int32, device=device),
-        max(valid, plan.num_pad),
-    )
+    bounds = sharded_cu_seqlens_host(plan=plan)
+    max_seqlen = bounds[-1] if plan.num_pad == 0 else max(plan.orig_len, plan.num_pad)
+    return torch.tensor(bounds, dtype=torch.int32, device=device), max_seqlen
 
 
 def gather_packed_rows(local: torch.Tensor, *, plan) -> torch.Tensor:
