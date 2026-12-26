@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import re
 import uuid
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse
 
@@ -194,11 +195,20 @@ def _pick_non_colliding_name(preferred: str, taken_names: set[str]) -> str:
     return candidate
 
 
-def _domain_matches(host: str, rules: list[str]) -> bool:
-    """``host`` is already lowercased and root-dot-stripped by the caller."""
+def _domain_matches(host: str, path: str | None, rules: list[str]) -> bool:
+    """``host`` is already lowercased and root-dot-stripped by the caller. A rule
+    with a path covers the pages below it; it never matches a None ``path``."""
     for rule in rules:
-        rule = rule.lower().strip().lstrip(".").rstrip(".")
-        if rule and (host == rule or host.endswith("." + rule)):
+        domain, _, rule_path = rule.strip().partition("/")
+        domain = domain.lower().strip(".")
+        if not domain or not (host == domain or host.endswith("." + domain)):
+            continue
+        rule_path = rule_path.strip("/")
+        if not rule_path:
+            return True
+        if path is not None and (
+            fnmatchcase(path, rule_path) or fnmatchcase(path, f"{rule_path}/*")
+        ):
             return True
     return False
 
@@ -207,6 +217,8 @@ def _check_url_policy(
     url: str,
     allowed_domains: list[str] | None,
     blocked_domains: list[str] | None,
+    *,
+    match_paths: bool = False,
 ) -> str | None:
     try:
         parsed = urlparse(url)
@@ -228,9 +240,11 @@ def _check_url_policy(
         is_public = True
     if not is_public:
         return f"URL {url!r} must name a public host."
-    if allowed_domains and not _domain_matches(host, allowed_domains):
+    # Anthropic scopes only web_search by path; web_fetch matches the domain alone.
+    path = parsed.path.strip("/") if match_paths else None
+    if allowed_domains and not _domain_matches(host, path, allowed_domains):
         return f"URL {url!r} is not in allowed_domains."
-    if blocked_domains and _domain_matches(host, blocked_domains):
+    if blocked_domains and _domain_matches(host, path, blocked_domains):
         return f"URL {url!r} is blocked by blocked_domains."
     return None
 
@@ -752,7 +766,10 @@ async def _execute_search(
             result
             for result in results
             if _check_url_policy(
-                str(result.get("url") or ""), allowed_domains, blocked_domains
+                str(result.get("url") or ""),
+                allowed_domains,
+                blocked_domains,
+                match_paths=True,
             )
             is None
         ]
