@@ -29,7 +29,7 @@ class Ling3Detector(Glm4MoeDetector):
         self._after_tool_call = False
         self.func_detail_regex = re.compile(
             r"\A<tool_call>\s*(.*?)(?:(?:\\n|\n)\s*|(?=<arg_key>)|(?=</tool_call>))"
-            r"(<arg_key>.*?)?</tool_call>",
+            r"(<arg_key>.*)?</tool_call>",
             re.DOTALL,
         )
 
@@ -44,9 +44,9 @@ class Ling3Detector(Glm4MoeDetector):
         # before a call is framing, as it is in the streaming parser.
         parts = []
         end = 0
-        for match in re.finditer(self.func_call_regex, text, re.DOTALL):
-            parts.append(text[end : match.start()].replace(self.eot_token, "").rstrip())
-            end = match.end()
+        for start, stop in self._call_spans(text):
+            parts.append(text[end:start].replace(self.eot_token, "").rstrip())
+            end = len(text) if stop is None else stop
         tail = text[end:].replace(self.eot_token, "")
         if tail.strip():
             parts.append(tail)

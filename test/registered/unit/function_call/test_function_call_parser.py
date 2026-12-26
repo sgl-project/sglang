@@ -2763,6 +2763,22 @@ class TestGlm4MoeDetector(CustomTestCase):
             tool_calls[1]["parameters"], '{"city": "Shanghai", "date": "2024-06-28"}'
         )
 
+    def test_unclosed_value_does_not_absorb_next_call(self):
+        """An incomplete value must not mix arguments from separate calls."""
+        text = (
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>\n"
+            "<arg_key>date</arg_key><arg_value>unfinished\n</tool_call>\n"
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key><arg_value>Shanghai</arg_value>\n"
+            "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value>\n</tool_call>"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [json.loads(call.parameters) for call in result.calls],
+            [{"city": "Beijing"}, {"city": "Shanghai", "date": "2024-06-27"}],
+        )
+
     def test_call_end_tag_inside_string_argument(self):
         """A literal closing tag in a value must not drop it or the next argument."""
         text = (

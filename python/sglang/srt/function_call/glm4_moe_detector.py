@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -314,6 +314,7 @@ class Glm4MoeDetector(BaseFormatDetector):
         r"\A(?:(?!<tool_call>).)*<tool_call>(.*?)(?:\\n|\n)(.*?)(</tool_call>|$)",
         re.DOTALL,
     )
+    _VALUE_BOUNDARY = re.compile(r"</arg_value>|<tool_call>")
     _ARG_OR_CALL_END_PATTERN = re.compile(r"<arg_value>|</tool_call>")
 
     def __init__(self):
@@ -342,14 +343,19 @@ class Glm4MoeDetector(BaseFormatDetector):
         """Return the closing tag offset or a resume position for the next chunk."""
         while True:
             if in_value:
-                end = text.find(_ARG_VALUE_END_TAG, pos)
-                if end == -1:
-                    return (
-                        max(pos, len(text) - len(_ARG_VALUE_END_TAG) + 1),
-                        True,
-                        False,
-                    )
-                pos = end + len(_ARG_VALUE_END_TAG)
+                boundary = self._VALUE_BOUNDARY.search(text, pos)
+                if boundary is None:
+                    resume = max(pos, len(text) - len(_ARG_VALUE_END_TAG) + 1)
+                    return resume, True, False
+                pos = boundary.end()
+                if boundary.group() == self.bot_token:
+                    # Recover at adjacent calls when the model omitted </arg_value>.
+                    end = boundary.start()
+                    while end and text[end - 1].isspace():
+                        end -= 1
+                    if text.endswith(self.eot_token, 0, end):
+                        return end - len(self.eot_token), False, True
+                    continue
                 in_value = False
             tag = self._ARG_OR_CALL_END_PATTERN.search(text, pos)
             if tag is None:
@@ -406,6 +412,20 @@ class Glm4MoeDetector(BaseFormatDetector):
         """Check if the text contains a glm-4.5 / glm-4.6 format tool call."""
         return self.bot_token in text
 
+    def _call_spans(self, text: str) -> Iterator[Tuple[int, Optional[int]]]:
+        """Yield call boundaries, including an unfinished final call with no end."""
+        start = text.find(self.bot_token)
+        while start != -1:
+            end, _, closed = self._scan_call_end(
+                text, start + len(self.bot_token), False
+            )
+            if not closed:
+                yield start, None
+                return
+            end += len(self.eot_token)
+            yield start, end
+            start = text.find(self.bot_token, end)
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses tool calls in the provided text.
@@ -420,15 +440,10 @@ class Glm4MoeDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=[])
         calls = []
         try:
-            while idx != -1:
-                end, _, closed = self._scan_call_end(
-                    text, idx + len(self.bot_token), False
-                )
-                if not closed:
+            for start, end in self._call_spans(text):
+                if end is None:
                     break
-                end += len(self.eot_token)
-                match_result = text[idx:end]
-                idx = text.find(self.bot_token, end)
+                match_result = text[start:end]
                 # Get function name
                 func_detail = self.func_detail_regex.search(match_result)
                 if func_detail is None:
