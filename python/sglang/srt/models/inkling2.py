@@ -8,12 +8,29 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
+from sglang.kernels.ops.communication.inkling2_comm import all_reduce
 from sglang.kernels.ops.layernorm import inkling2_norm_ctrl_sm120 as norm_ctrl_sm120
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.layer_boundary import (
+    ProducerReduction,
+    SumGroup,
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.factories import residual_row_transport
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    REPLACE_AT_EXIT,
+    ReplaceAtExit,
+)
+from sglang.srt.layers.layer_boundary.residual.post_norm import PLAIN_READOUT
+from sglang.srt.layers.layer_boundary.row_transport import ComputeTransport
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -70,6 +87,52 @@ from sglang.srt.runtime_context import (
 )
 
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
+
+
+class _AttentionRows(ComputeTransport):
+    sum_in_return = True
+
+    def __init__(self, partial, batch, context, rows, overlapped_rows):
+        self.rows, self.batch = rows, batch
+        self.layer, self.positions, state, messages = context
+        self.input = self.layer._read_attention(state, messages)
+
+    def return_output(self, output):
+        attention = self.layer.attn.project_and_reduce(output, self.batch)
+        return self.layer.attn_sconv(attention, self.positions, self.batch)
+
+
+class _ExpertRows(ComputeTransport):
+    def __init__(self, attention, batch, context, rows, overlapped_rows):
+        self.rows = rows
+        self.sum_in_return = rows.group is not None
+        layer, state, messages, mlp_msg = context
+        self.input = layer._read_mlp(state, attention, batch, messages, mlp_msg)
+
+    def return_output(self, output):
+        if self.sum_in_return:
+            return all_reduce(output, get_parallel().moe_tp_group)
+        return output
+
+
+class _BlockUpdate(ReplaceAtExit):
+    writes_stream = False
+    outlives_layer = False
+
+    def bind(self, batch, context):
+        return _BlockInvocation(batch, *context)
+
+
+class _BlockInvocation(_BlockUpdate):
+    bind = None
+
+    def __init__(self, batch, layer, state, positions):
+        self.batch, self.layer = batch, layer
+        self.state, self.positions = state, positions
+
+    def update(self, mlp, attention):
+        self.layer._finalize(self.state, attention, mlp, self.positions, self.batch)
+        return self.state.partial
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -135,6 +198,26 @@ class Inkling2DecoderLayer(nn.Module):
         )
         self.controller_weights = None
         self._qkv_norm_weight = None
+        # The convolution needs a complete attention projection. The MoE's
+        # EP combine is internal, only TP leaves a pending output sum.
+        attn = declare_attn(
+            read=PLAIN_READOUT,
+            update=REPLACE_AT_EXIT,
+            reduction=ProducerReduction.EXIT_SCOPED,
+            row_transport=residual_row_transport(
+                _AttentionRows, group=SumGroup.ATTN_TP
+            ),
+        )
+        ffn = declare_ffn(
+            sparse=True,
+            read=PLAIN_READOUT,
+            update=_BlockUpdate(),
+            row_transport=residual_row_transport(
+                _ExpertRows,
+                group=SumGroup.MOE_OUTPUT if get_parallel().moe_tp_size > 1 else None,
+            ),
+        )
+        self.attn_boundary, self.ffn_boundary = append_stages((attn, None), (ffn, None))
 
     def _scaled_attn_res_query(self, state, kind):
         q = state.attn_res.scaled_query(kind, self.layer_id)
@@ -290,9 +373,26 @@ class Inkling2DecoderLayer(nn.Module):
             self.attn_sconv.state_layer_override(conv_layer_id),
             self.mlp_sconv.state_layer_override(conv_layer_id),
         ):
-            self._forward(state, positions, forward_batch, pass_idx, messages)
+            attn_input, mlp_msg = self.attn_boundary.prepare(
+                state.partial,
+                forward_batch,
+                read_context=(self, positions, state, messages),
+            )
+            attention = self.attn(
+                attn_input, positions, forward_batch, pass_idx=pass_idx
+            )
+            attention = self.attn_boundary.finish(attention, forward_batch)
+            mlp_input, combine, total_tokens = self.ffn_boundary.prepare(
+                attention, forward_batch, read_context=(self, state, messages, mlp_msg)
+            )
+            mlp = self.mlp(
+                mlp_input, forward_batch, combine=combine, total_tokens=total_tokens
+            )
+            self.ffn_boundary.finish(
+                mlp, forward_batch, update_context=(self, state, positions)
+            )
 
-    def _forward(self, state, positions, forward_batch, pass_idx, messages):
+    def _read_attention(self, state, messages):
         fused_norms = self.fused_norms and messages is None
         if fused_norms:
             attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
@@ -302,8 +402,10 @@ class Inkling2DecoderLayer(nn.Module):
             attn_input = self._attention_input(
                 state.attention_input(self.layer_id), messages
             )
-        attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
-        attention = self.attn_sconv(attention, positions, forward_batch)
+        return attn_input, mlp_msg
+
+    def _read_mlp(self, state, attention, forward_batch, messages, mlp_msg):
+        fused_norms = self.fused_norms and messages is None
         routed = self.routed_epilogue and (
             forward_batch.forward_mode.is_decode()
             or (
@@ -334,12 +436,9 @@ class Inkling2DecoderLayer(nn.Module):
                     "mlp",
                 )[0]
             mlp_input = self.mlp_norm(mlp_input)
-        mlp = self.mlp(
-            mlp_input,
-            forward_batch,
-            combine=not routed,
-            total_tokens=tokens if rows is not None else None,
-        )
+        return mlp_input, not routed, tokens if rows is not None else None
+
+    def _finalize(self, state, attention, mlp, positions, forward_batch):
         if (
             isinstance(mlp, torch.Tensor)
             and self.routed_epilogue
@@ -434,14 +533,15 @@ class Inkling2CausalLLM(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
         self.embed_norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.layers = nn.ModuleList(
-            [
-                Inkling2DecoderLayer(
-                    config, i, quant_config, add_prefix(f"layers.{i}", prefix)
-                )
-                for i in range(config.num_hidden_layers)
-            ]
-        )
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                [
+                    Inkling2DecoderLayer(
+                        config, i, quant_config, add_prefix(f"layers.{i}", prefix)
+                    )
+                    for i in range(config.num_hidden_layers)
+                ]
+            )
         self.attn_res = Inkling2AttnRes(
             config.num_hidden_layers,
             config.hidden_size,
@@ -501,6 +601,7 @@ class Inkling2CausalLLM(nn.Module):
                     captures.append(hidden.to(self.lm_head.weight.dtype))
                 return hidden, captures.finalize()
             return hidden
+        residual_batch.start(forward_batch)
         state = Inkling2AttnResState(self.attn_res, hidden)
         if self.config.loop_config is None:
             for i, layer in enumerate(self.layers):
@@ -508,6 +609,7 @@ class Inkling2CausalLLM(nn.Module):
                 layer(state, positions, forward_batch)
         else:
             state = self._run_loop(state, positions, forward_batch, captures)
+        residual_batch.take_output(state.partial, forward_batch)
         hidden = None
         if get_platform().is_sm120:
             out_q = self.attn_res.scaled_query("output", 0)
@@ -584,6 +686,7 @@ class Inkling2CausalLLM(nn.Module):
             if pass_idx:
                 bank = (*state.blocks[len(prelude_blocks) + 1 :], state.partial)
                 messages = LoopMessageBank(bank, self.loop_scaled_queries)
+                residual_batch.set_written(prelude_partial, forward_batch)
                 state = Inkling2AttnResState(
                     self.attn_res, prelude_partial, list(prelude_blocks)
                 )

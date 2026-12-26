@@ -50,7 +50,6 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_key_dim,
     gdp_value_dim,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -58,6 +57,15 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.layer_boundary import (
+    StageKind,
+    SumGroup,
+    append_stages,
+    declare_stream_stage,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -106,6 +114,7 @@ from sglang.srt.models.nemotron_shortcut_vision import (
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
 from sglang.srt.runtime_context import (
+    get_forward,
     get_parallel,
     get_stream,
     should_skip_vision_tower,
@@ -187,6 +196,13 @@ class NemotronShortcutWideResidualConnection(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _sum_projection(stage, output, forward_batch, group, comm=None):
+    # The wide kernel consumes a partial. SP linears already reduce-scatter.
+    if comm is not None or get_forward().sp_active:
+        return output
+    return stage.sum_part(output, forward_batch, group)
+
+
 class NemotronShortcutMLP(nn.Module):
     def __init__(
         self,
@@ -213,6 +229,7 @@ class NemotronShortcutMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             parallel_group=parallel_group,
+            reduce_results=False,
             use_dp_attention_reduce=(
                 parallel_group == "attn_tp" and is_dp_attention_enabled()
             ),
@@ -294,6 +311,7 @@ class NemotronShortcutGDPMixer(nn.Module):
             bias=False,
             quant_config=quant_config,
             parallel_group="attn_tp",
+            reduce_results=False,
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("out_proj", prefix),
         )
@@ -409,6 +427,7 @@ class NemotronShortcutAttention(nn.Module):
             bias=False,
             quant_config=quant_config,
             parallel_group="attn_tp",
+            reduce_results=False,
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
@@ -560,8 +579,10 @@ class NemotronShortcutMoE(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        boundary: StageBoundary,
     ):
         super().__init__()
+        self.boundary = boundary
         self.routed_scaling_factor = config.routed_scaling_factor
         self.gate = ReplicatedLinear(
             config.hidden_size,
@@ -665,7 +686,7 @@ class NemotronShortcutMoE(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         if not self.gather_tokens:
-            return self._forward(routed_input, shared_input)
+            return self._forward(routed_input, shared_input, forward_batch)
         same_input = shared_input is routed_input
         routed_input = _gather_dp_tokens(routed_input, forward_batch)
         shared_input = (
@@ -673,16 +694,25 @@ class NemotronShortcutMoE(nn.Module):
             if same_input
             else _gather_dp_tokens(shared_input, forward_batch)
         )
-        out = self._forward(routed_input, shared_input)
+        out = self._forward(routed_input, shared_input, forward_batch)
         local = get_local_dp_buffer(get_parallel().tp_group)
         dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
         return local
 
     def _forward(
-        self, routed_input: torch.Tensor, shared_input: torch.Tensor
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         local = self.routed_local(routed_input)
-        return self.finish_routed(local) + self.shared_experts(shared_input)
+        return self.finish_routed(local, forward_batch) + self.shared(
+            shared_input, forward_batch
+        )
+
+    def shared(self, x, forward_batch, comm=None):
+        update = self.shared_experts(x, skip_all_reduce=comm is not None)
+        return _sum_projection(self.boundary, update, forward_batch, SumGroup.TP, comm)
 
     def routed_local(self, routed_input: torch.Tensor) -> torch.Tensor:
         if (
@@ -715,9 +745,10 @@ class NemotronShortcutMoE(nn.Module):
             latent, _ = self.fc1_latent_proj(routed_input)
         return self.experts(latent, topk_output)
 
-    def finish_routed(self, routed: torch.Tensor) -> torch.Tensor:
-        if self.reduce_routed:
-            routed = tensor_model_parallel_all_reduce(routed)
+    def finish_routed(
+        self, routed: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        routed = self.boundary.sum_part(routed, forward_batch, SumGroup.TP)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
         return out
 
@@ -757,6 +788,10 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.residual_connection = NemotronShortcutWideResidualConnection(config)
         self.is_mlp = layer_type == "mlp"
+        stage = declare_stream_stage(
+            StageKind.FFN if self.is_mlp else StageKind.ATTENTION
+        )
+        (self.boundary,) = append_stages((stage, None))
         if self.is_mlp:
             # Local tokens: no DP gather, so the MLP shards over attention TP.
             self.mlp = NemotronShortcutMLP(
@@ -774,14 +809,21 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        if forward_batch.forward_mode.is_idle():
-            return streams
-        branch_input = self.input_layernorm(self.residual_connection.read(streams))
+        streams = self.boundary.prepare(streams, forward_batch)
+        if not forward_batch.forward_mode.is_idle():
+            branch_input = self.input_layernorm(self.residual_connection.read(streams))
+            update = self.branch(branch_input, forward_batch)
+            streams = self.residual_connection.write(streams, update)
+        return self.boundary.finish(streams, forward_batch)
+
+    def branch(self, x, forward_batch, comm=None):
         if self.is_mlp:
-            update = self.mlp(branch_input)
+            update = self.mlp(x, skip_all_reduce=comm is not None)
         else:
-            update = self.mixer(branch_input, forward_batch)
-        return self.residual_connection.write(streams, update)
+            update = self.mixer(x, forward_batch, skip_all_reduce=comm is not None)
+        return _sum_projection(
+            self.boundary, update, forward_batch, SumGroup.ATTN_TP, comm
+        )
 
 
 _MISTRAL5_AR_MAX_TOKENS = 1280
@@ -845,8 +887,16 @@ class ShortcutMoELayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mixer_residual_connection = NemotronShortcutWideResidualConnection(config)
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (declare_stream_stage(StageKind.ATTENTION), None),
+            (declare_stream_stage(StageKind.FFN, sparse=True), None),
+        )
         self.moe = NemotronShortcutMoE(
-            config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
+            config,
+            layer_id,
+            quant_config,
+            prefix=add_prefix("moe", prefix),
+            boundary=self.ffn_boundary,
         )
         self.moe_residual_connection = NemotronShortcutWideResidualConnection(config)
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
@@ -860,29 +910,41 @@ class ShortcutMoELayer(nn.Module):
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        streams = self.attn_boundary.prepare(streams, forward_batch)
         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
         mixer = self.mixer if self.uses_gdp else self.self_attn
         # An idle attention-DP rank has no tokens, but joins the MoE gather.
         if not forward_batch.forward_mode.is_idle():
-            streams = self.mixer_residual_connection.write(
-                streams, mixer(mixer_input, forward_batch)
+            update = _sum_projection(
+                self.attn_boundary,
+                mixer(mixer_input, forward_batch),
+                forward_batch,
+                SumGroup.ATTN_TP,
             )
+            streams = self.mixer_residual_connection.write(streams, update)
+        streams = self.attn_boundary.finish(streams, forward_batch)
+        streams = self.ffn_boundary.prepare(streams, forward_batch)
         shared_input = self.pre_moe_layernorm(
             self.moe_residual_connection.read(streams)
         )
         update = self.moe(routed_input, shared_input, forward_batch)
-        return self.moe_residual_connection.write(streams, update)
+        streams = self.moe_residual_connection.write(streams, update)
+        return self.ffn_boundary.finish(streams, forward_batch)
 
     def forward_wide(self, streams, first, routed, forward_batch, comm, alt):
         # A breakable graph can end a segment inside the mixer. Fork after
         # that boundary so the reduction and both expert branches still overlap.
+        first = self.attn_boundary.prepare(streams, forward_batch, read_context=first)
         defer_route = alt is not None and is_in_breakable_cuda_graph()
         if alt is not None and not defer_route:
             local = _route_async(self.moe, routed, alt)
 
         mixer = self.mixer if self.uses_gdp else self.self_attn
         partial = mixer(first, forward_batch, skip_all_reduce=comm is not None)
+        partial = _sum_projection(
+            self.attn_boundary, partial, forward_batch, SumGroup.ATTN_TP, comm
+        )
         if defer_route:
             local = _route_async(self.moe, routed, alt)
         shared, _ = _wide_step(
@@ -892,26 +954,26 @@ class ShortcutMoELayer(nn.Module):
             update=partial,
             connection=self.mixer_residual_connection,
         )
+        streams = self.attn_boundary.finish(streams, forward_batch)
+        shared = self.ffn_boundary.prepare(streams, forward_batch, read_context=shared)
         if alt is None:
-            extra = self.moe.finish_routed(self.moe.routed_local(routed))
-            return self.moe.shared_experts(
-                shared, skip_all_reduce=comm is not None
-            ), extra
+            extra = self.moe.finish_routed(self.moe.routed_local(routed), forward_batch)
+            return self.moe.shared(shared, forward_batch, comm), extra
 
         # Mixer, latent and shared reductions reuse the same push plane. Only
         # the latent reduction waits here, so it can run alongside shared GEMMs.
         main = torch.cuda.current_stream()
         mixer_done = main.record_event() if comm is not None else None
-        update = self.moe.shared_experts(shared, skip_all_reduce=comm is not None)
+        update = self.moe.shared(shared, forward_batch, comm)
         if comm is None and self.moe.reduce_routed:
             main.wait_stream(alt)
             local.record_stream(main)
-            extra = self.moe.finish_routed(local)
+            extra = self.moe.finish_routed(local, forward_batch)
         else:
             with torch.cuda.stream(alt):
                 if mixer_done is not None:
                     alt.wait_event(mixer_done)
-                extra = self.moe.finish_routed(local)
+                extra = self.moe.finish_routed(local, forward_batch)
             main.wait_stream(alt)
             extra.record_stream(main)
         return update, extra
@@ -934,8 +996,16 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
             use_indexer=is_mistral_large_5_text_config(config),
         )
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (declare_stream_stage(StageKind.ATTENTION), None),
+            (declare_stream_stage(StageKind.FFN, sparse=True), None),
+        )
         self.moe = NemotronShortcutMoE(
-            config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
+            config,
+            layer_id,
+            quant_config,
+            prefix=add_prefix("moe", prefix),
+            boundary=self.ffn_boundary,
         )
 
         self._alt_stream = (
@@ -954,6 +1024,8 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
         forward_batch: ForwardBatch,
         output_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        residual_batch.start(forward_batch)
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         residual = hidden_states if output_rows is None else hidden_states[output_rows]
         routed_input = (
             None
@@ -971,24 +1043,32 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
         if alt is not None and routed_input is not None:
             local = _route_async(self.moe, routed_input, alt)
         if not mode.is_idle():
-            residual = residual + self.self_attn(
+            update = self.self_attn(
                 self.input_layernorm(hidden_states),
                 forward_batch,
                 output_rows=output_rows,
             )
+            residual = residual + _sum_projection(
+                self.attn_boundary, update, forward_batch, SumGroup.ATTN_TP
+            )
+        residual = self.attn_boundary.finish(residual, forward_batch)
+        residual = self.ffn_boundary.prepare(residual, forward_batch)
         shared = self.pre_moe_layernorm(residual)
         if alt is None:
-            return residual + self.moe(
+            update = self.moe(
                 shared if routed_input is None else routed_input, shared, forward_batch
             )
-        if routed_input is None:
-            local = _route_async(self.moe, shared, alt)
-        # All TP collectives stay on the main stream in the same order on every rank.
-        update = self.moe.shared_experts(shared)
-        main = torch.cuda.current_stream()
-        main.wait_stream(alt)
-        local.record_stream(main)
-        return residual + (self.moe.finish_routed(local) + update)
+        else:
+            if routed_input is None:
+                local = _route_async(self.moe, shared, alt)
+            # All TP collectives stay on the main stream in the same order on every rank.
+            update = self.moe.shared(shared, forward_batch)
+            main = torch.cuda.current_stream()
+            main.wait_stream(alt)
+            local.record_stream(main)
+            update = self.moe.finish_routed(local, forward_batch) + update
+        result = self.ffn_boundary.finish(residual + update, forward_batch)
+        return residual_batch.take_output(result, forward_batch)
 
 
 def _route_async(moe, x, alt):
@@ -1066,22 +1146,23 @@ class NemotronShortcutTextModel(nn.Module):
             use_attn_tp_group=is_dp_attention_enabled(),
             prefix=add_prefix("embed_tokens", prefix),
         )
-        layers = []
-        for layer_id, layer_type in enumerate(config.layer_types):
-            layer_cls = (
-                ShortcutMoELayer
-                if layer_type in MOE_LAYER_TYPES
-                else NemotronShortcutSingleBranchLayer
-            )
-            layers.append(
-                layer_cls(
-                    config,
-                    layer_type,
-                    layer_id,
-                    quant_config,
-                    prefix=add_prefix(f"layers.{layer_id}", prefix),
+        with layer_stack():
+            layers = []
+            for layer_id, layer_type in enumerate(config.layer_types):
+                layer_cls = (
+                    ShortcutMoELayer
+                    if layer_type in MOE_LAYER_TYPES
+                    else NemotronShortcutSingleBranchLayer
                 )
-            )
+                layers.append(
+                    layer_cls(
+                        config,
+                        layer_type,
+                        layer_id,
+                        quant_config,
+                        prefix=add_prefix(f"layers.{layer_id}", prefix),
+                    )
+                )
         self.layers = nn.ModuleList(layers)
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1132,15 +1213,12 @@ class NemotronShortcutTextModel(nn.Module):
                 update, extra = layer.forward_wide(
                     streams, first, routed, forward_batch, comm, self._alt_stream
                 )
+                boundary = layer.ffn_boundary
                 connection = layer.moe_residual_connection
             else:
-                update = (
-                    layer.mlp(first, skip_all_reduce=comm is not None)
-                    if layer.is_mlp
-                    else layer.mixer(
-                        first, forward_batch, skip_all_reduce=comm is not None
-                    )
-                )
+                boundary = layer.boundary
+                first = boundary.prepare(streams, forward_batch, read_context=first)
+                update = layer.branch(first, forward_batch, comm)
                 connection = layer.residual_connection
             following = (
                 self.layers[i + 1]
@@ -1155,6 +1233,8 @@ class NemotronShortcutTextModel(nn.Module):
                 connection=connection,
                 extra=extra,
             )
+            streams = boundary.finish(streams, forward_batch)
+        residual_batch.take_output(streams, forward_batch)
         return first
 
     def _prepare_ar_comm(self, input_embeds: torch.Tensor):
@@ -1201,6 +1281,7 @@ class NemotronShortcutTextModel(nn.Module):
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
+        residual_batch.set_written(streams, forward_batch)
         if (
             self.residual_readout.read_weight is not None
             and self.num_streams == 3
@@ -1216,6 +1297,7 @@ class NemotronShortcutTextModel(nn.Module):
             )
         for layer in self.layers:
             streams = layer(streams, forward_batch)
+        streams = residual_batch.take_output(streams, forward_batch)
         return self.norm(self.residual_readout(streams))
 
 

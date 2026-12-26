@@ -822,14 +822,25 @@ class Inkling2Attention(nn.Module):
                 output_dtype=output_dtype,
                 head_groups=head_groups,
             )
+        return output
+
+    def project_and_reduce(self, output, forward_batch):
+        # A one-shot sum needs the projection to write its communication buffer.
         parallel = get_parallel()
+        if self.hip:
+            from sglang.srt.models.inkling_common.inkling2_attn_hip import apply_wo_ud
+
+            return parallel.attn_tp_group.all_reduce(apply_wo_ud(self.wo_ud, output))
+        mode = forward_batch.forward_mode
         multicast = parallel.moe_ep_size > 1
-        if self.group_all_reduce or (multicast and (mode.is_decode() or verify)):
+        if self.group_all_reduce or (
+            multicast and (mode.is_decode() or mode.is_target_verify())
+        ):
             output, _ = self.wo_ud(output)
             return parallel.attn_tp_group.all_reduce(output)
         buffer = (
             oneshot_all_reduce_input(
-                parallel.attn_tp_group, tokens, self.hidden_size, output.dtype
+                parallel.attn_tp_group, output.shape[0], self.hidden_size, output.dtype
             )
             if multicast
             else None
