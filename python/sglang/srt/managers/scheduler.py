@@ -1725,7 +1725,7 @@ class Scheduler(
         self.forward_ct = 0
         self.return_health_check_ipcs: Deque[Optional[str]] = deque()
         self.flush_wrapper = SchedulerFlushWrapper(
-            flush_cache=self.flush_cache,
+            flush_cache=partial(self.flush_cache, empty_cache=False),
             is_fully_idle=self.is_fully_idle,
             send_output=self.send_control_output,
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,

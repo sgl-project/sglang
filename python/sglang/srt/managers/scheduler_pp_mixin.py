@@ -1033,7 +1033,7 @@ class SchedulerPPMixin:
         (idle,) = self._pp_flush_vote([self._pp_flush_idle()], across_stages=True)
         if idle:
             # Fence every reset before PP0 can enqueue another storage ticket.
-            success = self.flush_cache(pp_all_idle=True)
+            success = self.flush_cache(empty_cache=False, pp_all_idle=True)
             (idle,) = self._pp_flush_vote([success], across_stages=True)
         if self.pp_group.is_first_rank:
             self.flush_wrapper.finish_pp_probe(bool(idle))

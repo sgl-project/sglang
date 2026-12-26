@@ -142,7 +142,7 @@ print_highlight(response.text)
 
 ## Flush Cache
 
-Flush the radix cache. It will be automatically triggered when the model weights are updated by the `/update_weights_from_disk` API.
+Flush the radix cache. The device allocator keeps unused blocks for reuse by subsequent requests, so reported GPU memory usage may stay the same. Updating model weights through `/update_weights_from_disk` also flushes the radix cache.
 
 Parameters:
 - `timeout` (query, float, default `0`, unit: seconds): Wait time for idle state before flushing. `0` means fail fast if not idle. When HiCache async operations are in-flight, a non-zero timeout allows the server to wait until idle before flushing, avoiding unnecessary 400 errors.
