@@ -438,8 +438,12 @@ def kda_decode_mtp_kernel(
                                 e1 = cute.math.exp(-r_conv_1, fastmath=True)
                                 sig_0 = cute.arch.rcp_approx(cutlass.Float32(1.0) + e0)
                                 sig_1 = cute.arch.rcp_approx(cutlass.Float32(1.0) + e1)
-                                r_q[i0] = r_conv_0 * sig_0
-                                r_q[i1] = r_conv_1 * sig_1
+                                r_q[i0] = cutlass.Float32(
+                                    cutlass.BFloat16(r_conv_0 * sig_0)
+                                )
+                                r_q[i1] = cutlass.Float32(
+                                    cutlass.BFloat16(r_conv_1 * sig_1)
+                                )
                                 r_state[0 * VEC_SIZE + i0] = r_state[1 * VEC_SIZE + i0]
                                 r_state[0 * VEC_SIZE + i1] = r_state[1 * VEC_SIZE + i1]
                                 r_state[1 * VEC_SIZE + i0] = r_state[2 * VEC_SIZE + i0]
@@ -498,7 +502,7 @@ def kda_decode_mtp_kernel(
                                     cutlass.Float32(1.0)
                                     + cute.math.exp(-r_conv, fastmath=True)
                                 )
-                                r_k[i] = r_conv
+                                r_k[i] = cutlass.Float32(cutlass.BFloat16(r_conv))
                                 r_state[
                                     (KERNEL_WIDTH - 1) * VEC_SIZE + 0 * VEC_SIZE + i
                                 ] = r_state[
@@ -661,7 +665,8 @@ def kda_decode_mtp_kernel(
                 _vconv = _vconv * cute.arch.rcp_approx(
                     cutlass.Float32(1.0) + cute.math.exp(-_vconv, fastmath=True)
                 )
-                sVall[_t * HEAD_DIM + _v_idx] = _vconv
+                _v_bf16 = cutlass.BFloat16(_vconv)
+                sVall[_t * HEAD_DIM + _v_idx] = cutlass.Float32(_v_bf16)
                 if cutlass.const_expr(APPLY_ONORM):
                     gate_raw = _ld_p1(
                         P1_NC,
@@ -672,7 +677,7 @@ def kda_decode_mtp_kernel(
                         cutlass.Float32(1.0) + cute.math.exp(-gate_raw, fastmath=True)
                     )
                 if cutlass.const_expr(CACHE_RING):
-                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = cutlass.BFloat16(_vconv)
+                    ring_rawv[ring_slot, i_hv, _t, _v_idx] = _v_bf16
                 for _w in cutlass.range_constexpr(KERNEL_WIDTH - 1):
                     intermediate_conv_v[scratch_row, _t, head_off + _v_idx, _w] = (
                         cutlass.BFloat16(_win[_t + 1 + _w])
