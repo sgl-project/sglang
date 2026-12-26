@@ -1814,6 +1814,11 @@ class VisionAttention(nn.Module):
             else:
                 self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](**backend_kwargs)
 
+        # Graph runners that warm up every captured shape eagerly can keep the
+        # compiled rotary kernel (see forward); the others must not compile
+        # inside a capture.
+        self.compiled_rotary_in_cuda_graph = False
+
         self.use_qkv_parallel = use_qkv_parallel
         # `qkv_proj` writes q, k and v interleaved into a single buffer, so slicing
         # it back apart yields views whose only non-unit stride is over tokens.
@@ -2150,7 +2155,11 @@ class VisionAttention(nn.Module):
                 k,
                 cos,
                 sin,
-                use_eager=self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get(),
+                use_eager=self.eager_rotary
+                or (
+                    envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                    and not self.compiled_rotary_in_cuda_graph
+                ),
                 allow_fused=not self._rl_on_policy_target and not self.eager_rotary,
                 eager_fn=apply_rotary_pos_emb_native_eager,
             )
@@ -2286,7 +2295,9 @@ class VisionAttention(nn.Module):
                 k,
                 cos,
                 sin,
-                use_eager=self._rotary_eager,
+                use_eager=self.eager_rotary
+                or (self._rotary_eager and not self.compiled_rotary_in_cuda_graph),
+                eager_fn=_apply_rotary_pos_emb_eager,
                 allow_fused=not self.eager_rotary,
             )
 
