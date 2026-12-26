@@ -81,41 +81,57 @@ static __device__ __forceinline__ void st4_zero(u64 a) {
   asm volatile("st.global.v4.u32 [%0], {%1,%1,%1,%1};" :: "l"(a), "r"(0u) : "memory");
 }
 
-// eh_norm_sm103_bf16_kernel<4>'s reduction (128 threads: vec ids t + 128 i, fma in element order, xor warp sum,
-// warps 0..3 in order), then the slice's outputs bf16(x * rstd * w). Threads 0..127 take part; xs gets KS values.
-static __device__ __forceinline__ void norm_slice(const u16* x, const u16* w, int koff, float eps, u16* xs,
-                                                  float* s_ws, int tid) {
-  if (tid < 128) {
-    float ss = 0.f;
+// eh_norm_sm103_bf16_kernel<4>'s reduction, one row per warp: lane l plays threads l + 32 m (m = 0..3) of the served
+// 128-thread block (vec ids t + 128 i, fma in element order), each m's xor tree is the served warp m's, and the four
+// warp sums are added in order 0..3: bit-identical. Then the slice's outputs bf16(x * rstd * w).
+static __device__ __forceinline__ void norm_rows(const Params& p, bool ehalf, int koff, const long long* s_tok,
+                                                 int rows, u16* xsm, float* s_rstd, int tid) {
+  const int lane = tid & 31, warp = tid >> 5;
+  const u16* const w = ehalf ? p.enw : p.hnw;
+  for (int r = warp; r < rows; r += NT / 32) {
+    const u16* const x = ehalf ? p.emb + (u64)s_tok[r] * HID : p.prev + (u64)r * p.pstride;
+    uint4 v[4][4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const uint4 v = ((const uint4*)x)[tid + 128 * i];
-      const u32 q[4] = {v.x, v.y, v.z, v.w};
+    for (int m = 0; m < 4; ++m)
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float a = __uint_as_float(q[j] << 16), b = __uint_as_float(q[j] & 0xffff0000u);
-        ss = fmaf(a, a, ss); ss = fmaf(b, b, ss);
+      for (int i = 0; i < 4; ++i) v[m][i] = ((const uint4*)x)[lane + 32 * m + 128 * i];
+    float wsum[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const u32 q[4] = {v[m][i].x, v[m][i].y, v[m][i].z, v[m][i].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float a = __uint_as_float(q[j] << 16), b = __uint_as_float(q[j] & 0xffff0000u);
+          ss = fmaf(a, a, ss); ss = fmaf(b, b, ss);
+        }
       }
+      ss += __shfl_xor_sync(0xffffffffu, ss, 16); ss += __shfl_xor_sync(0xffffffffu, ss, 8);
+      ss += __shfl_xor_sync(0xffffffffu, ss, 4); ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+      ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+      wsum[m] = ss;
     }
-    ss += __shfl_xor_sync(0xffffffffu, ss, 16); ss += __shfl_xor_sync(0xffffffffu, ss, 8);
-    ss += __shfl_xor_sync(0xffffffffu, ss, 4); ss += __shfl_xor_sync(0xffffffffu, ss, 2);
-    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
-    if ((tid & 31) == 0) s_ws[tid >> 5] = ss;
+    const float tot = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    if (lane == 0) s_rstd[r] = rsqrtf(tot * (1.0f / 4096.0f) + p.eps);
   }
   __syncthreads();
-  const float tot = s_ws[0] + s_ws[1] + s_ws[2] + s_ws[3];
-  const float rstd = rsqrtf(tot * (1.0f / 4096.0f) + eps);
-  for (int v = tid; v < KS / 8; v += NT) {
-    const uint4 a = ((const uint4*)x)[koff / 8 + v], b = ((const uint4*)w)[koff / 8 + v];
+  // the slices, every thread
+  for (int j = tid; j < rows * (KS / 8); j += NT) {
+    const int r = j / (KS / 8), c = j % (KS / 8);
+    const u16* const x = ehalf ? p.emb + (u64)s_tok[r] * HID : p.prev + (u64)r * p.pstride;
+    const float rstd = s_rstd[r];
+    const uint4 a = ((const uint4*)x)[koff / 8 + c], b = ((const uint4*)w)[koff / 8 + c];
     const u32 qa[4] = {a.x, a.y, a.z, a.w}, qb[4] = {b.x, b.y, b.z, b.w};
     u32 o[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float x0 = __uint_as_float(qa[j] << 16), x1 = __uint_as_float(qa[j] & 0xffff0000u);
-      const float w0 = __uint_as_float(qb[j] << 16), w1 = __uint_as_float(qb[j] & 0xffff0000u);
-      o[j] = f2bf(x0 * rstd * w0) | (f2bf(x1 * rstd * w1) << 16);
+    for (int jj = 0; jj < 4; ++jj) {
+      const float x0 = __uint_as_float(qa[jj] << 16), x1 = __uint_as_float(qa[jj] & 0xffff0000u);
+      const float w0 = __uint_as_float(qb[jj] << 16), w1 = __uint_as_float(qb[jj] & 0xffff0000u);
+      o[jj] = f2bf(x0 * rstd * w0) | (f2bf(x1 * rstd * w1) << 16);
     }
-    ((uint4*)xs)[v] = make_uint4(o[0], o[1], o[2], o[3]);
+    ((uint4*)(xsm + r * KS))[c] = make_uint4(o[0], o[1], o[2], o[3]);
   }
   __syncthreads();
 }
@@ -125,8 +141,8 @@ static __device__ __forceinline__ void norm_slice(const u16* x, const u16* w, in
 #define MAXC 1024
 // The reader CTA: poll the W*S candidates of each row, finalize like draft_topk1_postprocess_from_partials (leftmost
 // max), clear the slots, write the sink.
-static __device__ __forceinline__ void read_tokens(const Params& p, u64 ebase, u32* s_c, long long* s_tok, int rows,
-                                                int tid) {
+static __device__ __forceinline__ void read_tokens(const Params& p, u64 ebase, u32* s_c, int rows, int tid,
+                                                bool publish, u32 tag, long long pos0) {
   const int nc = W * p.S;
   for (int j = tid; j < rows * nc; j += NT) {
     const int row = j / nc, c = j % nc, owner = c / p.S, s = c % p.S;
@@ -156,12 +172,14 @@ static __device__ __forceinline__ void read_tokens(const Params& p, u64 ebase, u
     if (bj == 0x7fffffff) bj = 0;  // every candidate -inf (the served loop keeps index 0)
     if (lane == 0) {
       const long long t = (long long)__uint_as_float(s_c[(row * nc + bj) * 4 + 2]);
-      s_tok[row] = t;
+      // the GEMV CTAs of an embedding-half rank acquire (tag << 32 | token) per row: one 8 B release, no fence
+      if (publish)
+        asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p.ctl + 16 + 2 * row), "l"(((u64)tag << 32) | (u64)t) : "memory");
       p.tidx[row] = t; p.tp[row] = 1.0f;
       if (p.dtok) p.dtok[(u64)row * p.dtstride + p.dtcol] = t;
-      if (p.pos) p.pos[row] = p.pos[row] + 1;
     }
   }
+  if (p.pos && tid < rows) p.pos[tid] = pos0 + 1;  // loaded at the reader's start
   __syncthreads();
 }
 
@@ -179,12 +197,10 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
   extern __shared__ __align__(16) uint4 smem4[];
   u16* const wsm = (u16*)smem4;                 // [RPC][KS]
   u16* const xsm = wsm + RPC * KS;              // [MAXR][KS]
-  __shared__ float s_ws[4];
   __shared__ float s_wv[NT / 32]; __shared__ int s_wi[NT / 32], s_wn[NT / 32];
-  __shared__ u32 s_c[MAXC * 4];                 // candidates (rows * W * S <= MAXC)
   __shared__ long long s_tok[MAXR];
+  __shared__ float s_rstd[MAXR];
   __shared__ float s_part[MAXR][RPC];
-  __shared__ float s_in[W][RPC];
   const int cta = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int n0 = cta * RPC, rows = p.rows;
   const bool reader = cta == GRID;
@@ -202,15 +218,10 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
   const bool ehalf = kglob < HID;                // this rank's slice is in enorm(embed)
   const int koff = ehalf ? kglob : kglob - HID;
   const bool full = p.logits != nullptr;
-  volatile long long* const gtok = (volatile long long*)(p.ctl + 16);
   if (reader) {
     if (full) {
-      read_tokens(p, ebase, s_c, s_tok, rows, tid);
-      if (ehalf) {
-        if (tid < rows) gtok[tid] = s_tok[tid];
-        __syncthreads();
-        if (tid == 0) { __threadfence(); asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p.ctl + 8), "r"(tag) : "memory"); }
-      }
+      const long long pos0 = (p.pos && tid < rows) ? p.pos[tid] : 0;  // issued before the poll
+      read_tokens(p, ebase, (u32*)smem4, rows, tid, ehalf, tag, pos0);  // candidates in the reader's dynamic smem
     }
     TS(9);
   } else {
@@ -262,12 +273,11 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
     // 2b. tokens (embedding-half ranks only: the hidden-half slice does not depend on them)
     if (ehalf) {
       if (full) {
-        if (tid == 0) {
-          u32 f; int spin_ = 0;
-          do { asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(f) : "l"(p.ctl + 8) : "memory"); SPIN_GUARD(2) } while (f != tag);
+        if (tid < rows) {
+          u64 v; int spin_ = 0;
+          do { asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p.ctl + 16 + 2 * tid) : "memory"); SPIN_GUARD(2) } while ((u32)(v >> 32) != tag);
+          s_tok[tid] = (long long)(v & 0xffffffffull);
         }
-        __syncthreads();
-        if (tid < rows) s_tok[tid] = gtok[tid];
       } else if (tid < rows) {
         s_tok[tid] = p.ids[tid];
       }
@@ -275,10 +285,7 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
     __syncthreads();
     TS(3);
     // 3. slice inputs
-    for (int r = 0; r < rows; ++r) {
-      const u16* x = ehalf ? p.emb + (u64)s_tok[r] * HID : p.prev + (u64)r * p.pstride;
-      norm_slice(x, ehalf ? p.enw : p.hnw, koff, p.eps, xsm + r * KS, s_ws, tid);
-    }
+    norm_rows(p, ehalf, koff, s_tok, rows, xsm, s_rstd, tid);
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
     TS(4);
@@ -306,34 +313,31 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
     }
     __syncthreads();
     TS(5);
-    // 5. one-shot all-reduce of the fp32 partials: push RPC floats per row to every rank, poll, sum in rank order
-    for (int r = 0; r < rows; ++r) {
-      if (tid < W * (RPC / 4)) {
-        const int d = tid / (RPC / 4), v = tid % (RPC / 4);
-        const u64 off = ebase + (u64)p.rank * p.slot_bytes + AR_OFF + ((u64)r * HID + n0) * 4 + v * 16;
-        st4_sys(p.ws[d] + off, nz(__float_as_uint(s_part[r][4 * v])), nz(__float_as_uint(s_part[r][4 * v + 1])),
-                nz(__float_as_uint(s_part[r][4 * v + 2])), nz(__float_as_uint(s_part[r][4 * v + 3])));
-      }
+    // 5. one-shot all-reduce of the fp32 partials: push RPC floats per row to every rank, poll every (row, source)
+    // at once into the free xsm buffer, sum in rank order
+    for (int j = tid; j < rows * W * (RPC / 4); j += NT) {
+      const int r = j / (W * (RPC / 4)), d = (j / (RPC / 4)) % W, v = j % (RPC / 4);
+      const u64 off = ebase + (u64)p.rank * p.slot_bytes + AR_OFF + ((u64)r * HID + n0) * 4 + v * 16;
+      st4_sys(p.ws[d] + off, nz(__float_as_uint(s_part[r][4 * v])), nz(__float_as_uint(s_part[r][4 * v + 1])),
+              nz(__float_as_uint(s_part[r][4 * v + 2])), nz(__float_as_uint(s_part[r][4 * v + 3])));
     }
     TS(6);
-    for (int r = 0; r < rows; ++r) {
-      if (tid < W * (RPC / 4)) {
-        const int s = tid / (RPC / 4), v = tid % (RPC / 4);
-        const u64 a = p.ws[p.rank] + ebase + (u64)s * p.slot_bytes + AR_OFF + ((u64)r * HID + n0) * 4 + v * 16;
-        u32 x0, x1, x2, x3; int spin_ = 0;
-        do { ld4_sys(a, x0, x1, x2, x3); SPIN_GUARD(1) } while (x0 == 0u || x1 == 0u || x2 == 0u || x3 == 0u);
-        st4_zero(a);
-        s_in[s][4 * v] = __uint_as_float(x0); s_in[s][4 * v + 1] = __uint_as_float(x1);
-        s_in[s][4 * v + 2] = __uint_as_float(x2); s_in[s][4 * v + 3] = __uint_as_float(x3);
-      }
-      __syncthreads();
-      if (tid < RPC) {
-        float acc = s_in[0][tid];
+    float* const s_rx = (float*)xsm;              // [rows][W][RPC] (W * RPC * 4 <= KS * 2)
+    for (int j = tid; j < rows * W * (RPC / 4); j += NT) {
+      const int r = j / (W * (RPC / 4)), src = (j / (RPC / 4)) % W, v = j % (RPC / 4);
+      const u64 a = p.ws[p.rank] + ebase + (u64)src * p.slot_bytes + AR_OFF + ((u64)r * HID + n0) * 4 + v * 16;
+      u32 x0, x1, x2, x3; int spin_ = 0;
+      do { ld4_sys(a, x0, x1, x2, x3); SPIN_GUARD(1) } while (x0 == 0u || x1 == 0u || x2 == 0u || x3 == 0u);
+      st4_zero(a);
+      ((uint4*)s_rx)[j] = make_uint4(x0, x1, x2, x3);
+    }
+    __syncthreads();
+    for (int j = tid; j < rows * RPC; j += NT) {
+      const int r = j / RPC, k = j % RPC;
+      float acc = s_rx[(r * W) * RPC + k];
 #pragma unroll
-        for (int s = 1; s < W; ++s) acc += s_in[s][tid];
-        p.out[(u64)r * p.ostride + n0 + tid] = (u16)f2bf(acc);
-      }
-      __syncthreads();
+      for (int src = 1; src < W; ++src) acc += s_rx[(r * W + src) * RPC + k];
+      p.out[(u64)r * p.ostride + n0 + k] = (u16)f2bf(acc);
     }
   }
   TS(7);
