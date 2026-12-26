@@ -1,4 +1,4 @@
-"""gfx950 small-M MXFP4/FP8 fused-MoE kernel for the ROCm aiter MoE path (Qwen3.5-397B-A17B TP4 shape: hidden 4096, per-rank intermediate 256).
+"""gfx950 small-M MXFP4/FP8 fused-MoE kernel for the ROCm aiter MoE path (Qwen3.5-397B-A17B TP4 / TP8 shapes: hidden 4096, per-rank intermediate 256 / 128).
 
 Two HIP kernels (source `smallm_moe.hip` next to this file, compiled with hipcc at first use) replace
 aiter.fused_moe for small token counts:
@@ -35,14 +35,16 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_DIR, "smallm_moe.hip")
 DIM = 4096
 MAX_TOK = 64  # kernel list capacity (tokens per expert) and workspace size
-# Dispatch cap: above this token count aiter's flydsl path is faster (crossover ~44
-# tokens at per-rank intermediate 256 / TP4). Intermediate 512 has a lower crossover;
+# Dispatch cap per per-rank intermediate: above it aiter's flydsl path is faster
+# (crossover ~44 tokens at 256 / TP4). At 128 (TP8), on topk_ids captured from a
+# serving run, the crossover lies between 56 and 64 tokens (at most 0.96x of aiter's
+# time at 56, 1.03x at 64 MTP-verify tokens). Intermediate 512 has a lower crossover;
 # its GLM-5.3-Flash TP4 shape (8 or 9 slots) is dispatched up to 16 tokens, and its
 # Qwen3.5 TP2 shape (10 or 11) not at all.
-MAX_TOK_DISPATCH = {256: 40, 512: 16}
+MAX_TOK_DISPATCH = {256: 40, 512: 16, 128: 56}
 MAX_TOK_DISPATCH_FP8 = {256: 20, 128: 48}  # crossover vs aiter's per_128x128 asm/CK
 # topk widths (routed + fused shared) dispatched per intermediate, each with a compiled p2.
-# Intermediate 128 is FP8 TP8 only.
+# Intermediate 128 is Qwen3.5-397B-A17B at TP8, MXFP4 and FP8.
 DISPATCH_SLOTS = {256: (10, 11), 512: (8, 9), 128: (10, 11)}
 
 _kernels: dict = {}
@@ -92,10 +94,10 @@ def smallm_moe_enabled() -> bool:
     failure has disabled the kernel in this process. Numerics differ slightly from the aiter path (bf16 activations
     instead of MXFP4 a4w4); GSM8K matches within run-to-run noise.
 
-    Model coverage: hidden 4096. MXFP4 covers per-rank intermediate 256 with 10 or 11 topk slots
-    (Qwen3.5-397B-A17B at TP4) and intermediate 512 with 8 or 9 slots (GLM-5.3-Flash at TP4), top-k plus the
-    optional fused shared expert. FP8 block-scale covers Qwen3.5-397B-A17B at TP4/TP8 (intermediate 256 / 128,
-    10 or 11 slots). There is no model-name check;
+    Model coverage: hidden 4096. MXFP4 covers per-rank intermediate 256 / 128 with 10 or 11 topk slots
+    (Qwen3.5-397B-A17B at TP4 / TP8) and intermediate 512 with 8 or 9 slots (GLM-5.3-Flash at TP4), top-k
+    plus the optional fused shared expert. FP8 block-scale covers Qwen3.5-397B-A17B at TP4/TP8 (intermediate
+    256 / 128, 10 or 11 slots). There is no model-name check;
     smallm_moe_supported() enforces the shape, and every other model or parallel layout keeps aiter fused_moe."""
     global _available
     if not envs.SGLANG_ROCM_SMALLM_MOE.get():
