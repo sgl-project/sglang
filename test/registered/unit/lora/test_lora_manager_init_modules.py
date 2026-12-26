@@ -18,16 +18,24 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.linear import LinearBase
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.lora import lora_manager as lora_manager_module
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.utils import auto_detect_lora_target_modules
+from sglang.srt.models.inkling_common.dense_mlp import InklingBatchDenseMLP
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -98,28 +106,37 @@ class TestTiedLMHeadLoRA(CustomTestCase):
         set_lora_module.assert_called_once_with("lm_head", model.lm_head)
 
 
+def _module_manager(modules, target_modules, num_layers=1):
+    manager = LoRAManager.__new__(LoRAManager)
+    manager.base_model = SimpleNamespace(named_modules=lambda: modules)
+    manager.base_hf_config = SimpleNamespace(num_hidden_layers=num_layers)
+    manager.target_modules = target_modules
+    return manager
+
+
 class TestShouldApplyLoRAGate(CustomTestCase):
     """init_lora_modules wraps only modules that should_apply_lora admits."""
 
-    @staticmethod
-    def _manager(modules, target_modules):
-        manager = LoRAManager.__new__(LoRAManager)
-        manager.base_model = SimpleNamespace(
-            named_modules=lambda: modules,
-            should_apply_lora=lambda name: name.startswith(
-                "language_model.model.layers."
-            ),
+    def test_dsv41_regex_cannot_alias_indexer_to_attention(self):
+        """A hot-loaded indexer adapter must never update main attention."""
+        config = SimpleNamespace(model_type="deepseek_v41")
+        model = SimpleNamespace(
+            config=config,
+            named_modules=lambda: [
+                ("model.layers.0.self_attn.indexer.wq_b", Mock(spec=LinearBase)),
+            ],
         )
-        manager.base_hf_config = SimpleNamespace(num_hidden_layers=1)
-        manager.target_modules = target_modules
-        return manager
+        with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1"):
+            get_normalized_target_modules(
+                r".*\.indexer\.wq_b", config, base_model=model
+            )
 
     def test_vision_tower_module_sharing_a_target_name_is_skipped(self):
         """The vision tower's qkv_proj is skipped while the decoder's is wrapped,
         and the gate stays below the embed_tokens / lm_head handling, which sits
         outside the gated prefix and must still be wrapped."""
-        embed_tokens = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
-        manager = self._manager(
+        embed_tokens = Mock(spec=VocabParallelEmbedding)
+        manager = _module_manager(
             modules=[
                 (LANGUAGE_QKV, torch.nn.Module()),
                 (VISION_QKV, torch.nn.Module()),
@@ -128,11 +145,186 @@ class TestShouldApplyLoRAGate(CustomTestCase):
             target_modules={"qkv_proj", "embed_tokens"},
         )
 
+        manager.base_model.should_apply_lora = lambda name: name.startswith(
+            "language_model.model.layers."
+        )
         with patch.object(manager, "set_lora_module", side_effect=lambda name, _: name):
             manager.init_lora_modules()
 
         self.assertEqual(list(manager.lora_modules[0]), [LANGUAGE_QKV])
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
+
+    def test_auto_detect_keeps_embeddings_outside_the_gate(self):
+        """An adapter declaring `all` still resolves embed_tokens and lm_head when
+        should_apply_lora admits only decoder layers (Qwen3-VL)."""
+        model = SimpleNamespace(
+            named_modules=lambda: [
+                (
+                    "model.embed_tokens",
+                    Mock(spec=VocabParallelEmbedding),
+                ),
+                ("lm_head", Mock(spec=ParallelLMHead)),
+            ],
+            should_apply_lora=lambda name: name.startswith("model.layers."),
+        )
+        self.assertLessEqual(
+            {"embed_tokens", "lm_head"}, auto_detect_lora_target_modules(model)
+        )
+
+    def test_regex_keeps_embeddings_outside_the_gate(self):
+        model = SimpleNamespace(
+            named_modules=lambda: [
+                ("model.embed_tokens", Mock(spec=VocabParallelEmbedding)),
+                ("lm_head", Mock(spec=ParallelLMHead)),
+                ("model.layers.0.self_attn.o_proj", Mock(spec=LinearBase)),
+            ],
+            should_apply_lora=lambda name: name.startswith("model.layers."),
+        )
+        self.assertEqual(
+            get_normalized_target_modules(
+                r"^(lm_head|model\.embed_tokens|model\.layers\.0\.self_attn\.o_proj)$",
+                base_model=model,
+            ),
+            {"embed_tokens", "lm_head", "o_proj"},
+        )
+
+    def test_regex_selects_tied_head_without_input_embeddings(self):
+        embedding = Mock(spec=VocabParallelEmbedding)
+        model = SimpleNamespace(
+            lm_head=embedding,
+            named_modules=lambda: [("model.embed_tokens", embedding)],
+        )
+        self.assertEqual(
+            get_normalized_target_modules("^lm_head$", base_model=model), {"lm_head"}
+        )
+
+
+class _SharedSink(InklingBatchDenseMLP):
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.lora_backends = []
+
+    def initialize_lora(self, lora_backend):
+        self.lora_backends.append(lora_backend)
+
+
+class _RoutedMoE(FusedMoE):
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.moe_runner_config = MoeRunnerConfig()
+
+
+class TestNativeRoutedExperts(CustomTestCase):
+    @staticmethod
+    def _init_modules(named_modules, targets=None) -> LoRAManager:
+        manager = _module_manager(
+            named_modules,
+            targets or {"gate_up_proj", "down_proj", "o_proj"},
+            num_layers=2,
+        )
+        manager.target_routed_moe = False
+        manager.lora_backend = SimpleNamespace(name="triton")
+        manager.experts_shared_outer_loras = False
+        manager.max_lora_rank = 8
+        manager.lora_use_virtual_experts = False
+        with patch.object(
+            manager,
+            "set_lora_module",
+            side_effect=lambda name, *_, **__: SimpleNamespace(name=name),
+        ):
+            manager.init_lora_modules()
+        return manager
+
+    def test_mixtral_up_without_gate_packs_zero_gate_slice(self):
+        """A gated expert has no gate_up_proj child, but still needs both slices."""
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        layer = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([layer])
+        layer.block_sparse_moe = torch.nn.Module()
+        experts = layer.block_sparse_moe.experts = _RoutedMoE()
+        experts.num_experts = 8
+        adapter = LoRAAdapter(
+            uid="mixtral",
+            config=LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=2,
+                    lora_alpha=2,
+                    target_modules=r".*\.experts\.7\.(up|down)_proj",
+                )
+            ),
+            base_hf_config=SimpleNamespace(num_hidden_layers=1),
+            load_config=None,
+            lora_backend=None,
+            base_model=model,
+        )
+        prefix = "model.layers.0.block_sparse_moe.experts.7."
+        factors = {"A": torch.ones(2, 8), "B": torch.ones(4, 2)}
+        adapter.initialize_weights_from_tensors(
+            {f"{prefix}up_proj.lora_{k}.weight": v for k, v in factors.items()}
+        )
+        for name, up in factors.items():
+            torch.testing.assert_close(
+                adapter.layers[0].weights[f"{prefix}gate_up_proj.lora_{name}.weight"],
+                torch.cat((torch.zeros_like(up), up)),
+            )
+
+    def test_native_routed_experts_do_not_overwrite_hidden_states(self):
+        """Native experts preserve hidden states when a shared expert uses LoRA."""
+        with_shared_lora, without_shared_lora = _RoutedMoE(), _RoutedMoE()
+        shared_gate_up = "model.layers.0.mlp.shared_experts.gate_up_proj"
+        o_proj = "model.layers.1.self_attn.o_proj"
+        manager = self._init_modules(
+            [
+                ("model.layers.0.mlp.experts", with_shared_lora),
+                (shared_gate_up, torch.nn.Identity()),
+                (o_proj, torch.nn.Identity()),
+                ("model.layers.1.mlp.experts", without_shared_lora),
+            ]
+        )
+        self.assertFalse(with_shared_lora.moe_runner_config.inplace)
+        self.assertTrue(without_shared_lora.moe_runner_config.inplace)
+        self.assertEqual(
+            [set(modules) for modules in manager.lora_modules],
+            [{shared_gate_up}, {o_proj}],
+        )
+
+    def test_single_shared_projection_preserves_hidden_states(self):
+        for projection in ("gate_up_proj", "down_proj"):
+            with self.subTest(projection=projection):
+                routed = _RoutedMoE()
+                self._init_modules(
+                    [
+                        ("model.layers.0.mlp.experts", routed),
+                        (
+                            f"model.layers.0.mlp.shared_experts.{projection}",
+                            torch.nn.Identity(),
+                        ),
+                    ],
+                    {projection},
+                )
+                self.assertFalse(routed.moe_runner_config.inplace)
+
+    def test_shared_sinks_take_lora_without_routed_targets(self):
+        """A shared-sink-only adapter leaves the routed experts native but still
+        attaches LoRA to both Inkling sink forms."""
+        shared_fused = _RoutedMoE()
+        shared_fused.is_shared_fused_moe = True
+        sink = _SharedSink()
+        manager = self._init_modules(
+            [
+                ("model.layers.0.mlp.shared_fused", shared_fused),
+                ("model.layers.0.mlp.shared_experts", sink),
+            ]
+        )
+        self.assertEqual(sink.lora_backends, [manager.lora_backend])
+        modules = manager.lora_modules[0]
+        self.assertEqual(
+            set(modules),
+            {"model.layers.0.mlp.shared_fused", "model.layers.0.mlp.shared_experts"},
+        )
+        self.assertIs(modules["model.layers.0.mlp.shared_experts"], sink)
 
 
 class TestLoRAWeightLoading(CustomTestCase):

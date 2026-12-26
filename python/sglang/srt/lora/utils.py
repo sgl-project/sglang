@@ -197,6 +197,11 @@ def get_hidden_dim(
         )
 
 
+def _is_nope_layer(config: AutoConfig, layer_idx: int) -> bool:
+    nope_flags = getattr(config, "nope_layer_flags", None)
+    return bool(nope_flags[layer_idx]) if nope_flags is not None else False
+
+
 def get_default_hidden_dim(
     module_name: str,
     config: AutoConfig,
@@ -248,6 +253,23 @@ def get_default_hidden_dim(
             if moe_inter is not None and n_shared is not None:
                 inter = moe_inter * n_shared
         return inter, config.hidden_size
+    elif module_name == "q_proj":
+        qk_nope = getattr(config, "qk_nope_head_dim", None)
+        qk_rope = getattr(config, "qk_rope_head_dim", None)
+        qk_dim = (
+            (qk_nope + qk_rope)
+            if (qk_nope is not None and qk_rope is not None)
+            else head_dim
+        )
+        return config.hidden_size, config.num_attention_heads * qk_dim
+    elif module_name == "kv_a_proj_with_mqa":
+        is_nope = _is_nope_layer(config, layer_idx)
+        out_dim = (
+            config.kv_lora_rank
+            if is_nope
+            else config.kv_lora_rank + config.qk_rope_head_dim
+        )
+        return config.hidden_size, out_dim
     elif module_name == "fused_qkv_a_proj_with_mqa":
         q_lora_rank = getattr(config, "q_lora_rank", None) or 0
         kv_lora_rank = config.kv_lora_rank
@@ -263,9 +285,15 @@ def get_default_hidden_dim(
             * (config.qk_nope_head_dim + config.qk_rope_head_dim),
         )
     elif module_name == "kv_b_proj":
+        is_nope = _is_nope_layer(config, layer_idx)
+        qk_nope = (
+            config.qk_nope_head_dim + config.qk_rope_head_dim
+            if is_nope
+            else config.qk_nope_head_dim
+        )
         return (
             config.kv_lora_rank,
-            config.num_attention_heads * (config.qk_nope_head_dim + config.v_head_dim),
+            config.num_attention_heads * (qk_nope + config.v_head_dim),
         )
     elif module_name == "self_attn.wq_a":
         return config.hidden_size, config.q_lora_rank
@@ -377,6 +405,7 @@ DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
 )
 REPLICATED_LINEAR_LORA_NAMES = [
+    "kv_a_proj_with_mqa",
     "fused_qkv_a_proj_with_mqa",
     "fc1_latent_proj",
     "fc2_latent_proj",
@@ -392,6 +421,7 @@ REPLICATED_LINEAR_LORA_NAMES = [
 # qwen3_5.py take tp_size/tp_rank from attn_tp when dp attention is enabled).
 ATTN_TP_LORA_MODULE_NAMES = frozenset(
     {
+        "q_proj",
         "qkv_proj",
         "qkvr",
         "q_b_proj",
@@ -412,6 +442,7 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
 # (i.e. get_hidden_dim, init_buffers, and init_lora_modules can handle them).
 _KNOWN_LORA_TARGET_MODULES = frozenset(
     {
+        "q_proj",
         "qkv_proj",
         "qkvr",
         "o_proj",
@@ -426,6 +457,7 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "fc2_latent_proj",
         "embed_tokens",
         "lm_head",
+        "kv_a_proj_with_mqa",
         "fused_qkv_a_proj_with_mqa",
         "q_b_proj",
         "kv_b_proj",
@@ -457,16 +489,20 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
     dsa_indexer_leaf_names = {
         target_name.split(".")[-1] for target_name in DSA_INDEXER_LORA_NAMES
     }
+    should_apply_lora = getattr(model, "should_apply_lora", None)
     for name, module in model.named_modules():
         if dsv41 and name.startswith(("vision.", "aligner.")):
             continue
-        if isinstance(module, FusedMoE):
-            raw_names.add("gate_up_proj")
-            raw_names.add("down_proj")
-        elif isinstance(module, ParallelLMHead):
+        # Embeddings sit outside the gate, as in LoRAManager.init_lora_modules.
+        if isinstance(module, ParallelLMHead):
             raw_names.add("lm_head")
         elif isinstance(module, VocabParallelEmbedding):
             raw_names.add("embed_tokens")
+        elif should_apply_lora is not None and not should_apply_lora(name):
+            continue
+        elif isinstance(module, FusedMoE):
+            raw_names.add("gate_up_proj")
+            raw_names.add("down_proj")
         elif dsv41 and getattr(module, "is_dsv41_compressor_linear", False):
             if name.endswith(".wkv_gate"):
                 raw_names.update(("compressor.wkv", "compressor.wgate"))
@@ -495,7 +531,7 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             else:
                 raw_names.add(leaf_name)
 
-    normalized = get_normalized_target_modules(raw_names, config)
+    normalized = get_normalized_target_modules(raw_names, config, base_model=model)
     result = normalized & _KNOWN_LORA_TARGET_MODULES
 
     # Allow models to declare additional LoRA-compatible modules that

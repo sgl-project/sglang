@@ -18,6 +18,7 @@
 # LoRA layers class inheritance adapted from:
 # https://github.com/vllm-project/vllm/blob/4abf6336ec65c270343eb895e7b18786e9274176/vllm/lora/layers.py
 
+import dataclasses
 import logging
 import re
 from typing import Dict, List, Optional
@@ -25,16 +26,18 @@ from typing import Dict, List, Optional
 import torch
 from torch import nn
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.lora_config import (
     PRESERVED_LORA_TARGET_NAMES,
     LoRAConfig,
+    get_lora_leaf_names,
     get_normalized_target_modules,
     is_dsv41_lora_config,
 )
+from sglang.srt.lora.utils import get_hidden_dim
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer
@@ -84,6 +87,7 @@ class LoRAAdapter(nn.Module):
             "_moe_is_gated_by_layer",
             self._build_moe_gated_map(base_model) if base_model is not None else {},
         )
+        self._base_leaf_names: set[str] = get_lora_leaf_names(base_model)
 
         self.layers: List[LoRALayer] = nn.ModuleList(
             [
@@ -147,12 +151,18 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights(self):
         model_path = self.config.path
-        loader = DefaultModelLoader(self.load_config)
+        # PEFT adapters use standard adapter_model.* files, not Mistral consolidated*.safetensors.
+        lora_load_config = self.load_config
+        if lora_load_config.load_format == LoadFormat.MISTRAL:
+            lora_load_config = dataclasses.replace(
+                lora_load_config, load_format=LoadFormat.AUTO
+            )
+        loader = DefaultModelLoader(lora_load_config)
         revision = getattr(self.config.hf_config, "revision", None)
 
         # Get normalized target modules for filtering
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules, self.base_hf_config
+            self.config.target_modules, self.base_hf_config, base_model=self.base_model
         )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
@@ -165,7 +175,7 @@ class LoRAAdapter(nn.Module):
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
         normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules, self.base_hf_config
+            self.config.target_modules, self.base_hf_config, base_model=self.base_model
         )
         for name, tensor in tensors.items():
             self._process_weight(name, tensor, normalized_target_modules)
@@ -304,33 +314,52 @@ class LoRAAdapter(nn.Module):
                 target_module.add("qkv_proj")
         if len(target_module) == 0:
             return
+        if (
+            "qkv_proj" in self._base_leaf_names
+            and "qkv_proj" not in target_module
+            and "v_proj" not in target_module
+        ):
+            raise ValueError(
+                f"LoRA adapter {self.uid} targets {sorted(target_module)} without "
+                "v_proj, but the base model fuses them into qkv_proj."
+            )
+        # Only an entirely absent projection is zero-filled below.
+        for weight_name in weight_names:
+            if not any(p in weight_name for p in (".q_proj.", ".k_proj.", ".v_proj.")):
+                continue
+            pair = (
+                weight_name.replace("lora_A", "lora_B")
+                if "lora_A" in weight_name
+                else weight_name.replace("lora_B", "lora_A")
+            )
+            if pair not in weights:
+                raise ValueError(
+                    f"LoRA adapter {self.uid} has {weight_name} without {pair}."
+                )
 
         for weight_name in weight_names:
-            # We assume every lora adaptor should contain lora modules for q_proj
-            if "q_proj" in weight_name:
-                q_name = weight_name
-                k_name = weight_name.replace("q_proj", "k_proj")
-                v_name = weight_name.replace("q_proj", "v_proj")
-                qkv_name = weight_name.replace("q_proj", "qkv_proj")
-
-                # If k_proj doesn't have lora, initialize it to zero
-                k_proj_weight = (
-                    weights[k_name]
-                    if "k_proj" in target_module
-                    else torch.zeros_like(weights[v_name])
+            # Keyed on v_proj, so a standalone q_proj (Mistral Large 4 MLA) stays unpacked.
+            if ".v_proj." in weight_name:
+                v_name = weight_name
+                v = weights.pop(v_name)
+                k = weights.pop(v_name.replace(".v_proj.", ".k_proj."), None)
+                q = weights.pop(v_name.replace(".v_proj.", ".q_proj."), None)
+                # A missing q or k slice is zero, so only the targeted slices update.
+                if k is None:
+                    k = torch.zeros_like(v)
+                if q is None and "lora_A" in v_name:
+                    q = torch.zeros_like(v)
+                elif q is None:
+                    _, qkv_dim = get_hidden_dim(
+                        "qkv_proj",
+                        self.base_hf_config,
+                        self.base_model,
+                        get_layer_id(v_name),
+                    )
+                    q = v.new_zeros(qkv_dim - k.shape[0] - v.shape[0], v.shape[1])
+                weights[v_name.replace(".v_proj.", ".qkv_proj.")] = torch.cat(
+                    (q, k, v), 0
                 )
-                weights[qkv_name] = torch.cat(
-                    (
-                        weights[q_name],
-                        k_proj_weight,
-                        weights[v_name],
-                    ),
-                    0,
-                )
-                weights.pop(q_name)
-                if "k_proj" in target_module:
-                    weights.pop(k_name)
-                weights.pop(v_name)
             elif "qkv_proj" in weight_name:
                 # If qkv_proj is already stacked, we normalize it following the SGL convention.
                 qkv_name = weight_name
@@ -526,9 +555,24 @@ class LoRAAdapter(nn.Module):
                     repeat_dims[ndim - 2] = 2
                     weights[gate_up_name] = weights[gate_up_name].repeat(*repeat_dims)
                 # else: no-op as LoRA B weight is already stacked.
-        # Orphan up_proj weights (no matching gate_proj) are kept as-is.
-        # Models with non-gated MLP/shared-experts declare up_proj in
-        # supported_lora_modules so they get their own buffer and wrapping.
+        # FusedMoE has no gate_up_proj child. Its per-layer gating determines
+        # the expert buffer layout independently of the dense MLPs.
+        fused_mlp = (
+            "gate_up_proj" in self._base_leaf_names
+            and "up_proj" not in self._base_leaf_names
+        )
+        for up_name in [name for name in weights if ".up_proj." in name]:
+            if _ROUTED_EXPERT_PATTERN.search(up_name):
+                if not self._moe_is_gated_by_layer.get(
+                    get_layer_id(up_name), fused_mlp
+                ):
+                    continue
+            elif not fused_mlp:
+                continue
+            up = weights.pop(up_name)
+            weights[up_name.replace(".up_proj.", ".gate_up_proj.")] = torch.cat(
+                (torch.zeros_like(up), up), up.dim() - 2
+            )
 
     def normalize_fused_qkv_a_proj(
         self, weight_names: List[str], weights: Dict[str, torch.Tensor]

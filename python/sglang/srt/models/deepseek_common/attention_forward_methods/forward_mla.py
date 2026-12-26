@@ -371,7 +371,7 @@ class DeepseekMLAForwardMixin:
         # plain torch.bmm branch of forward_absorb_prepare's absorb chain.
         if _ENABLE_DSA_Q8KV8_BORN_FP8_Q or _SGLANG_EXPERIMENTAL_LORA_OPTI:
             return False
-        if is_kv_b_lora_active(self):
+        if kv_b_lora_correction(self) == "v2":
             return False
         if getattr(self, "_kimi_split_gguf_kv_b", False):
             return False
@@ -419,6 +419,12 @@ class DeepseekMLAForwardMixin:
             q_all[..., self.kv_lora_rank :].copy_(q_pe)
             q_nope_out = q_all[..., : self.kv_lora_rank]
             q_pe = q_all[..., self.kv_lora_rank :]
+        if kv_b_lora_correction(self) == "legacy":
+            from sglang.srt.lora import deepseek_mla_correction
+
+            q_nope_out = deepseek_mla_correction.apply_q_correction(
+                self, q_nope, q_nope_out
+            )
         if save_kv_early:
             get_token_to_kv_pool().set_mla_kv_buffer(
                 self.attn_mqa, KVWriteLoc.for_batch(forward_batch), k_nope, k_pe

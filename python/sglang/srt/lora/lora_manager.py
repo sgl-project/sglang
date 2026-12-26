@@ -38,6 +38,7 @@ from sglang.srt.lora.lora_config import (
     DSV41_ATTN_LORA_NAMES,
     LoRAConfig,
     get_normalized_target_modules,
+    is_routed_moe_lora_factor,
 )
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
@@ -72,6 +73,8 @@ logger = logging.getLogger(__name__)
 
 
 class LoRAManager:
+    target_routed_moe: bool = True
+
     def __init__(
         self,
         base_model: torch.nn.Module,
@@ -128,8 +131,12 @@ class LoRAManager:
         self._experts_shared_outer_override: Optional[bool] = (
             get_lora().experts_shared_outer_loras
         )
-        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+        from sglang.srt.layers.moe.utils import (
+            current_shared_experts,
+            get_moe_runner_backend,
+        )
 
+        self.shared_experts = current_shared_experts()
         self.moe_lora_runner_backend = get_moe_runner_backend()
         self.lora_use_virtual_experts: bool = get_lora().lora_use_virtual_experts
         self.lora_strict_loading: bool = get_lora().lora_strict_loading
@@ -368,8 +375,13 @@ class LoRAManager:
         return self.create_lora_update_result(success=True)
 
     def _validate_replicated_q_targets(self, target_modules):
-        # q_proj adapter targets normalize to qkv_proj.
-        unsupported = set(target_modules) & {"q_b_proj", "qkv_proj", "kv_b_proj"}
+        # q_proj normalizes to qkv_proj, or stays q_proj on standalone-Q MLA models.
+        unsupported = set(target_modules) & {
+            "q_proj",
+            "q_b_proj",
+            "qkv_proj",
+            "kv_b_proj",
+        }
         if unsupported and get_parallel().dcp_replicate_q_proj:
             raise ValueError(
                 f"Replicated-Q decode is incompatible with LoRA targets {sorted(unsupported)}; "
@@ -807,6 +819,27 @@ class LoRAManager:
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
                 "down lora_B will be shared across experts (expert_dim=1)."
             )
+        has_routed_moe_loras = self._detect_routed_moe_loras()
+        targets_mlp = {"gate_up_proj", "down_proj"} <= self.target_modules
+        if has_routed_moe_loras and not targets_mlp:
+            raise ValueError(
+                "Routed MoE LoRA needs both gate_up_proj and down_proj targets, "
+                f"got {sorted(self.target_modules)}."
+            )
+        # Explicit --lora-target-modules reserve the routed experts for later adapters.
+        self.target_routed_moe: bool = targets_mlp and (
+            (
+                self.moe_lora_runner_backend is not None
+                and self.moe_lora_runner_backend.is_lora()
+            )
+            or target_modules is not None
+            or has_routed_moe_loras
+        )
+        if not self.target_routed_moe:
+            logger.info(
+                "No loaded LoRA adapter targets routed MoE experts; "
+                "preserving native FusedMoE execution."
+            )
 
         self.init_lora_modules()
         self.init_memory_pool()
@@ -832,6 +865,20 @@ class LoRAManager:
                     raise RuntimeError(
                         f"Failed to load LoRA adapter {lora_ref.lora_name}: {result.error_message}"
                     )
+
+    @staticmethod
+    def _adapter_has_routed_moe_weights(adapter: LoRAAdapter) -> bool:
+        return any(
+            is_routed_moe_lora_factor(name, weight.dim())
+            for layer in adapter.layers
+            for name, weight in layer.weights.items()
+        )
+
+    def _detect_routed_moe_loras(self) -> bool:
+        return any(
+            self._adapter_has_routed_moe_weights(adapter)
+            for adapter in self.loras.values()
+        )
 
     def _check_shared_outer_loras(
         self, adapters: Iterable[LoRAAdapter], shared_outer: Optional[bool]
@@ -915,53 +962,34 @@ class LoRAManager:
             target_modules = self.target_modules
         elif target_modules:
             self.target_modules = get_normalized_target_modules(
-                target_modules, self.base_hf_config
+                target_modules, self.base_hf_config, base_model=self.base_model
             )
         else:
             self.target_modules = set()
 
         for lora_id, config in self.configs.items():
-            # Handle PEFT shorthand strings like "all-linear" or "all".
-            if isinstance(config.target_modules, str):
-                if config.target_modules in ("all-linear", "all"):
-                    if target_modules is not None:
-                        # CLI --lora-target-modules already provided; skip
-                        # per-adapter inference for this adapter.
-                        continue
-                    else:
-                        # Resolve by scanning the base model for all
-                        # LoRA-compatible linear modules.
-                        adapter_target_modules = auto_detect_lora_target_modules(
-                            self.base_model
-                        )
-                        logger.info(
-                            "LoRA adapter '%s' uses target_modules='%s'. "
-                            "Resolved to %s by inspecting the base model.",
-                            self.lora_refs[lora_id].lora_name,
-                            config.target_modules,
-                            sorted(adapter_target_modules),
-                        )
-                        self.target_modules.update(adapter_target_modules)
-                        continue
-                else:
-                    raise ValueError(
-                        f"SGLang does not recognize target_modules="
-                        f"'{config.target_modules}'. Please use a list of module "
-                        "name suffixes in the adapter's PEFT config, or explicitly "
-                        "specify --lora-target-modules during server startup."
-                    )
-
-            if not isinstance(config.target_modules, list):
-                raise ValueError(
-                    f"SGLang currently only supports inferring LoRA target modules when a list of "
-                    "suffixes is provided in `target_modules` field of PEFT config. Please explicitly "
-                    "specify `--lora-target-modules` during server startup. You can specify `all` to "
-                    "enable all support modules types. "
+            if config.target_modules in ("all-linear", "all"):
+                if target_modules is not None:
+                    continue
+                adapter_target_modules = auto_detect_lora_target_modules(
+                    self.base_model
                 )
-
-            adapter_target_modules = get_normalized_target_modules(
-                config.target_modules, self.base_hf_config
-            )
+                logger.info(
+                    "LoRA adapter '%s' uses target_modules='%s'. Resolved to %s by inspecting the base model.",
+                    self.lora_refs[lora_id].lora_name,
+                    config.target_modules,
+                    sorted(adapter_target_modules),
+                )
+            elif isinstance(config.target_modules, (str, list)):
+                adapter_target_modules = get_normalized_target_modules(
+                    config.target_modules,
+                    self.base_hf_config,
+                    base_model=self.base_model,
+                )
+            else:
+                raise ValueError(
+                    "LoRA target_modules must be a list of suffixes or a PEFT string"
+                )
 
             if target_modules is not None:
                 # When `--lora-target-modules` is provided, validate adapter target modules is a subset of the specified target modules.
@@ -1051,6 +1079,23 @@ class LoRAManager:
         self._register_lora_weights(lora_ref, lora_adapter)
 
     def _register_lora_weights(self, lora_ref: LoRARef, lora_adapter: LoRAAdapter):
+        for layer_id, layer in enumerate(lora_adapter.layers):
+            if not self.shared_experts.for_layer(layer_id).num_fused_shared_experts:
+                continue
+            if any(re.search(r"\.shared_experts?\.", name) for name in layer.weights):
+                raise ValueError(
+                    f"LoRA adapter '{lora_ref.lora_name}' targets shared experts "
+                    f"fused with routed experts in layer {layer_id}. "
+                    "Restart with --disable-shared-experts-fusion."
+                )
+        if not self.target_routed_moe and self._adapter_has_routed_moe_weights(
+            lora_adapter
+        ):
+            self.configs.pop(lora_ref.lora_id, None)
+            raise ValueError(
+                f"LoRA adapter '{lora_ref.lora_name}' targets routed MoE experts, "
+                "which were not wrapped at startup."
+            )
         # Config alone cannot distinguish shared from per-expert outer factors.
         pool = getattr(self, "memory_pool", None)
         if pool is not None:
@@ -1201,6 +1246,7 @@ class LoRAManager:
             {"gate_up_proj", "down_proj"}
         )
 
+        native_moes = []
         for module_name, module in self.base_model.named_modules():
             if base_only_moe and isinstance(module, FusedMoE):
                 # This layer needs a runner, but has no adapter weights to register.
@@ -1291,15 +1337,22 @@ class LoRAManager:
                 )
                 continue
 
-            if isinstance(module, (FusedMoE, InklingBatchDenseMLP)) and all(
-                x in self.target_modules for x in ["gate_up_proj", "down_proj"]
-            ):
+            if isinstance(module, (FusedMoE, InklingBatchDenseMLP)):
                 layer_id = get_layer_id(module_name)
                 if layer_id is None:
                     # FusedMoE submodules outside the decoder layer hierarchy
                     # (e.g. nested helpers under non-".layers." prefixes) have
                     # no resolvable layer id; skip them so we don't index
                     # `self.lora_modules` with `None`.
+                    continue
+                if (
+                    isinstance(module, FusedMoE)
+                    and not module.is_shared_fused_moe
+                    and not self.target_routed_moe
+                ):
+                    native_moes.append((layer_id, module_name, module))
+                    continue
+                if not {"gate_up_proj", "down_proj"} <= self.target_modules:
                     continue
                 if isinstance(module, InklingBatchDenseMLP):
                     module.initialize_lora(self.lora_backend)
@@ -1318,6 +1371,12 @@ class LoRAManager:
                     )
                     lora_module.lora_use_virtual_experts = self.lora_use_virtual_experts
                 self.lora_modules[layer_id][module_name] = lora_module
+
+        for layer_id, module_name, module in native_moes:
+            moe_prefix = module_name.rsplit(".", 1)[0] + "."
+            # A LoRA-wrapped shared expert of this MoE reads hidden_states on the alt stream.
+            if any(name.startswith(moe_prefix) for name in self.lora_modules[layer_id]):
+                module.moe_runner_config.inplace = False
 
         if use_lora_moe_runner:
             modules = list(self.base_model.modules())

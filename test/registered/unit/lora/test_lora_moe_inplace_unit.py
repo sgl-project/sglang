@@ -107,5 +107,37 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
                     self.assertIsNone(error)
 
 
+class SM120ContiguousPrePermuteTest(CustomTestCase):
+    def test_out_of_place_runner_keeps_hidden_states(self):
+        # A deferred shared expert reads hidden_states after the routed experts.
+        from sglang.kernels.ops.moe import ep_moe_kernels
+        from sglang.kernels.ops.quantization import fp8_kernel
+        from sglang.srt.layers.moe.moe_runner.deep_gemm_sm120 import (
+            _pre_permute_standard_contig,
+        )
+
+        for inplace in (True, False):
+            hidden_states = torch.ones(4, 128)
+            with (
+                self.subTest(inplace=inplace),
+                mock.patch.object(ep_moe_kernels, "ep_scatter"),
+                mock.patch.object(
+                    fp8_kernel,
+                    "sglang_per_token_group_quant_fp8",
+                    side_effect=lambda x, *_, **__: (x.clone(), None),
+                ),
+            ):
+                _pre_permute_standard_contig(
+                    hidden_states,
+                    topk_ids=torch.zeros(4, 2, dtype=torch.int32),
+                    topk_weights=torch.ones(4, 2),
+                    runner_config=MoeRunnerConfig(
+                        num_local_experts=2, top_k=2, inplace=inplace
+                    ),
+                    running_state={},
+                )
+                self.assertEqual(hidden_states.numel(), 0 if inplace else 4 * 128)
+
+
 if __name__ == "__main__":
     unittest.main()

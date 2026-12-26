@@ -15,7 +15,8 @@
 import json
 import logging
 import os
-from typing import Dict, Iterable, Optional, Union
+import re
+from typing import Dict, Iterable, Optional, Tuple, Union
 
 from huggingface_hub import snapshot_download
 
@@ -124,9 +125,111 @@ def is_dsv41_lora_config(config) -> bool:
     return getattr(config, "model_type", None) == "deepseek_v41"
 
 
+MOE_LORA_PROJECTIONS = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+
+# Fused base projections and the PEFT names a regex selects them by.
+_VIRTUAL_LORA_SUBMODULES = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
+
+
+def is_routed_moe_lora_factor(name: str, ndim: int) -> bool:
+    """Per-expert routed keys, or packed 3D factors outside the shared experts."""
+    if ndim == 3 and "shared_experts." not in name:
+        return True
+    return re.search(r"(?:^|\.)experts\.", name) is not None
+
+
+def get_lora_leaf_names(base_model) -> set[str]:
+    if base_model is None:
+        return set()
+    should_apply = getattr(base_model, "should_apply_lora", None)
+    return {
+        name.rsplit(".", 1)[-1]
+        for name, _ in base_model.named_modules()
+        if should_apply is None or should_apply(name)
+    }
+
+
+def _model_has_standalone_targets(base_model) -> Tuple[bool, bool]:
+    leaves = get_lora_leaf_names(base_model)
+    return (
+        "q_proj" in leaves and "qkv_proj" not in leaves,
+        "kv_a_proj_with_mqa" in leaves and "fused_qkv_a_proj_with_mqa" not in leaves,
+    )
+
+
+def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
+    """Match a PEFT regex ``target_modules`` string against ``base_model``."""
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from sglang.srt.lora.layers import unwrap_lora_layer
+
+    regex = re.compile(pattern)
+    should_apply = getattr(base_model, "should_apply_lora", None)
+    matched_raw: set[str] = set()
+
+    # PEFT full-matches the module name.
+    def _matches(mod_name: str) -> bool:
+        return bool(
+            regex.fullmatch(mod_name)
+            or regex.fullmatch(mod_name.removeprefix("language_model."))
+        )
+
+    for name, module in base_model.named_modules():
+        if "base_layer" in name.split("."):
+            continue
+        unwrapped = unwrap_lora_layer(module)
+        if isinstance(unwrapped, VocabParallelEmbedding):
+            # named_modules omits the lm_head alias of tied embeddings.
+            if getattr(base_model, "lm_head", None) is module and _matches("lm_head"):
+                matched_raw.add("lm_head")
+            if _matches(name):
+                matched_raw.add(
+                    "lm_head"
+                    if isinstance(unwrapped, ParallelLMHead)
+                    else "embed_tokens"
+                )
+            continue
+        if should_apply is not None and not should_apply(name):
+            continue
+        if isinstance(unwrapped, FusedMoE):
+            for proj in MOE_LORA_PROJECTIONS:
+                if _matches(f"{name}.{proj}") or any(
+                    _matches(f"{name}.{expert_id}.{proj}")
+                    for expert_id in range(unwrapped.num_experts)
+                ):
+                    matched_raw.add(proj)
+            continue
+        if not isinstance(unwrapped, LinearBase):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if _matches(name):
+            qualified = ".".join(name.split(".")[-2:])
+            matched_raw.add(
+                qualified if qualified in PRESERVED_LORA_TARGET_NAMES else leaf
+            )
+        elif leaf in _VIRTUAL_LORA_SUBMODULES:
+            prefix = name.rsplit(".", 1)[0]
+            for virtual in _VIRTUAL_LORA_SUBMODULES[leaf]:
+                if _matches(f"{prefix}.{virtual}"):
+                    matched_raw.add(virtual)
+
+    return get_normalized_target_modules(
+        matched_raw, getattr(base_model, "config", None), base_model=base_model
+    )
+
+
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
     base_hf_config=None,
+    *,
+    base_model=None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
@@ -140,21 +243,34 @@ def get_normalized_target_modules(
     maps only to the MLP/MoE gate_up_proj.
 
     Also handles PEFT shorthand strings like "all-linear" or "all" by returning
-    {"all"} as a sentinel value.  Callers that need a concrete module set
-    should use :func:`auto_detect_lora_target_modules` to resolve the shorthand
-    against the loaded base model.
+    {"all"} as a sentinel value, and PEFT regex strings when ``base_model`` is
+    provided.
     """
     # Handle PEFT shorthand strings — return {"all"} as sentinel.
     # Callers can resolve to concrete names via auto_detect_lora_target_modules().
     if isinstance(target_modules, str):
-        if target_modules not in ["all", "all-linear"]:
+        if target_modules in ["all", "all-linear"]:
+            return {"all"}
+        # V4.1 selects attention fusion before the module tree exists.
+        if is_dsv41_lora_config(base_hf_config):
             raise ValueError(
-                "Only 'all' or 'all-linear' can be used as the string for target module"
+                "DeepSeek-V4.1 requires a list of LoRA targets or 'all-linear' "
+                "instead of a target_modules regex."
             )
-        return {"all"}
+        if base_model is not None:
+            resolved = resolve_regex_target_modules(target_modules, base_model)
+            if resolved:
+                return resolved
+            raise ValueError(
+                f"LoRA target_modules regex {target_modules!r} matched no supported modules"
+            )
+        raise ValueError(
+            "Only 'all' or 'all-linear' can be used as the string for target module"
+        )
 
+    standalone_q, standalone_kv_a = _model_has_standalone_targets(base_model)
     params_mapping = {
-        "q_proj": "qkv_proj",
+        "q_proj": "q_proj" if standalone_q else "qkv_proj",
         "k_proj": "qkv_proj",
         "v_proj": "qkv_proj",
         "gate_proj": "gate_up_proj",
@@ -168,7 +284,9 @@ def get_normalized_target_modules(
         "output": "lm_head",
         "unembed_tokens": "lm_head",
         "q_a_proj": "fused_qkv_a_proj_with_mqa",
-        "kv_a_proj_with_mqa": "fused_qkv_a_proj_with_mqa",
+        "kv_a_proj_with_mqa": (
+            "kv_a_proj_with_mqa" if standalone_kv_a else "fused_qkv_a_proj_with_mqa"
+        ),
         # DSA indexer projections are qualified with their parent module name
         # because the bare leaf names collide with unrelated modules in other
         # models (e.g. DeepSeek-V4 attention `wq_b`, Pixtral vision `wk`).
