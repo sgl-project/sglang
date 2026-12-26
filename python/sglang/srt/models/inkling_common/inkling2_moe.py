@@ -285,6 +285,7 @@ class Inkling2Experts(nn.Module):
         self._mega_padded = None
         self.w13_cutlass_scale = None
         self.w2_cutlass_scale = None
+        self._sm100_mxfp8_cute = False
         self.w13_cute_scale = None
         self.w2_cute_scale = None
         aligned = all(
@@ -394,14 +395,34 @@ class Inkling2Experts(nn.Module):
         if not self._mega_covers(routed_tokens + 1, prefill_tokens):
             prepare_prefill_exchange(group, prefill_tokens, self.top_k, hidden)
 
-    def prepare_mxfp8_cutlass_scales(self):
-        """CUTLASS-layout copies of the MXFP8 weight scales for MegaMoE,
-        rewritten in place on reload (captured CUDA graphs hold the addresses)."""
-        if not (
-            self.moe_a2a_backend.is_megamoe()
-            and self.ep_size > 1
+    def _can_use_sm100_mxfp8_cute(self) -> bool:
+        return (
+            self._routed_kernels == torch.float8_e4m3fn
+            and not self.hip
             and not self.use_marlin
+            and not self.native_sm120
+            and self.w13_weight.is_cuda
+            and self.w13_weight.shape[0] <= 256
+            and torch.cuda.get_device_capability(self.w13_weight.device)
+            in ((10, 0), (10, 3), (10, 7))
+            and all(
+                w.shape[1] % 128 == 0 and w.shape[2] % 128 == 0 and w.shape[2] <= 16384
+                for w in (self.w13_weight, self.w2_weight)
+            )
+        )
+
+    def prepare_mxfp8_cutlass_scales(self):
+        """CUTLASS-layout copies of the MXFP8 weight scales for MegaMoE and
+        SM100 CuTeDSL routed GEMM, rewritten in place on reload (captured CUDA
+        graphs hold the addresses)."""
+        if not (
+            not self.use_marlin
+            and not self.hip
             and self.w13_weight.dtype == self.w2_weight.dtype == torch.float8_e4m3fn
+            and (
+                (self.moe_a2a_backend.is_megamoe() and self.ep_size > 1)
+                or self._can_use_sm100_mxfp8_cute()
+            )
         ):
             return
         for name in ("w13", "w2"):
@@ -413,6 +434,7 @@ class Inkling2Experts(nn.Module):
                 setattr(self, name + "_cutlass_scale", swizzled)
             else:
                 current.copy_(swizzled)
+        self._sm100_mxfp8_cute = self._can_use_sm100_mxfp8_cute()
 
     def prepare_mega_moe(self):
         """DeepGEMM MegaMoE over the loaded expert tensors in place
@@ -1140,8 +1162,18 @@ class Inkling2Experts(nn.Module):
         )
 
     def _mxfp8_routed(self, x, dst2src, top_k, gammas, metadata, tokens):
+        use_cute = self._sm100_mxfp8_cute and x.dtype == torch.bfloat16
+        w13_scale = self.w13_cutlass_scale if use_cute else self.w13_scale
+        w2_scale = self.w2_cutlass_scale if use_cute else self.w2_scale
         gate_up = mxfp8_routed_matmul(
-            x, dst2src, top_k, self.w13_weight, self.w13_scale, metadata
+            x,
+            dst2src,
+            top_k,
+            self.w13_weight,
+            w13_scale,
+            metadata,
+            swizzled_scales=use_cute,
+            max_expert_rows=tokens if use_cute else None,
         )
         return mxfp8_routed_swiglu_matmul(
             gate_up,
@@ -1149,9 +1181,11 @@ class Inkling2Experts(nn.Module):
             self.gate_cap,
             self.up_cap,
             self.w2_weight,
-            self.w2_scale,
+            w2_scale,
             metadata,
             tokens,
+            swizzled_scales=use_cute,
+            max_expert_rows=tokens if use_cute else None,
         )
 
     def _forward_sm120_lowm(self, x, ids, src2dst, dst2src, gammas, offsets, combine):

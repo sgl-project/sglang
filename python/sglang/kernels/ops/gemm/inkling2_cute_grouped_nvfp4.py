@@ -215,7 +215,9 @@ class MaskedScheduler:
         self,
         current_work_linear_idx: Int32,
     ) -> WorkTileInfo:
-        num_tiles_n = self.params.problem_shape_ntile_mnl[0]
+        num_tiles_n = (
+            self.params.problem_shape_ntile_mnl[0] // self.params.cluster_shape_mn[0]
+        )
         # schedule[b] = (block << 16) | expert for 128-row token blocks, -1 past the end
         token_block = current_work_linear_idx // num_tiles_n
         is_valid = token_block < cute.size(self.params.schedule)
@@ -824,6 +826,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
         )
 
+        if cutlass.const_expr(use_2cta_instrs):
+            if warp_idx == self.tma_warp_id:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(
+                        storage.tmem_dealloc_mbar_ptr.ptr,
+                        self.threads_per_warp * len(self.epilog_warp_id) * 2,
+                    )
         cute.arch.mbarrier_init_fence()
 
         #
@@ -856,6 +865,19 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         b_full_mcast_mask = None
         sfa_full_mcast_mask = None
         sfb_full_mcast_mask = None
+        if cutlass.const_expr(
+            self.num_mcast_ctas_a > 1 or self.num_mcast_ctas_b > 1 or use_2cta_instrs
+        ):
+            a_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
+            )
+            b_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1
+            )
+            sfa_full_mcast_mask = a_full_mcast_mask
+            sfb_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_sfb_vmnk, block_in_cluster_coord_sfb_vmnk, mcast_mode=1
+            )
 
         #
         # Local_tile partition global tensors
@@ -977,9 +999,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         #
         # Cluster wait before tensor memory alloc
         #
-        cute.arch.barrier(
-            barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta
-        )
+        if cutlass.const_expr(cute.size(self.cluster_shape_mn) > 1):
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
+        else:
+            cute.arch.barrier(
+                barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta
+            )
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
 
@@ -1059,12 +1085,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     )
 
                     # TMA load A/B/SFA/SFB
+                    evict_first = cutlass.Int64(0x12F0000000000000)
+                    evict_last = cutlass.Int64(0x14F0000000000000)
                     cute.copy(
                         tma_atom_a,
                         tAgA_slice[(None, ab_producer_state.count)],
                         tAsA[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=a_full_mcast_mask,
+                        cache_policy=evict_first,
                     )
                     cute.copy(
                         tma_atom_b,
@@ -1072,6 +1101,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         tBsB[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=b_full_mcast_mask,
+                        cache_policy=evict_last,
                     )
                     cute.copy(
                         tma_atom_sfa,
@@ -1079,6 +1109,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         tAsSFA[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=sfa_full_mcast_mask,
+                        cache_policy=evict_first,
                     )
                     cute.copy(
                         tma_atom_sfb,
@@ -1086,6 +1117,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         tBsSFB[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=sfb_full_mcast_mask,
+                        cache_policy=evict_last,
                     )
 
                     # Peek (try_wait) AB buffer empty for k_block = prefetch_k_block_cnt + k_block + 1
@@ -1311,7 +1343,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Wait for accumulator buffer empty
             #
-            acc_pipeline.producer_tail(acc_producer_state)
+            if is_leader_cta:
+                acc_pipeline.producer_tail(acc_producer_state)
         #
         # Specialized epilogue warps
         #
@@ -1433,7 +1466,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
-                cur_tile_dim0_offset = cur_tile_coord[0] * self.mma_inst_shape_mnk[0]
+                cur_tile_dim0_offset = cur_tile_coord[0] * self.cta_tile_shape_mnk[0]
                 cur_tile_dim1_offset = cur_tile_coord[1] * self.mma_inst_shape_mnk[1]
                 #
                 # Store accumulator to global memory in subtiles
@@ -1542,13 +1575,22 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=use_2cta_instrs)
-            cute.arch.barrier(
-                barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
-            )
-            if warp_idx == self.epilog_warp_id[0]:
-                cute.arch.dealloc_tmem(
-                    acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=use_2cta_instrs
+            if cutlass.const_expr(use_2cta_instrs):
+                cute.arch.mbarrier_arrive(storage.tmem_dealloc_mbar_ptr.ptr, 0)
+                cute.arch.mbarrier_arrive(storage.tmem_dealloc_mbar_ptr.ptr, 1)
+                cute.arch.mbarrier_wait(storage.tmem_dealloc_mbar_ptr.ptr, 0)
+                if warp_idx == self.epilog_warp_id[0]:
+                    cute.arch.dealloc_tmem(
+                        acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=True
+                    )
+            else:
+                cute.arch.barrier(
+                    barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
                 )
+                if warp_idx == self.epilog_warp_id[0]:
+                    cute.arch.dealloc_tmem(
+                        acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False
+                    )
             #
             # Wait for C store complete
             #
@@ -1561,6 +1603,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cute.arch.barrier(
                 barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
             )
+
+        if cutlass.const_expr(cute.size(self.cluster_shape_mn) > 1):
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
 
     def mainloop_s2t_copy_and_partition(
         self,
@@ -1739,6 +1785,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         num_ab_stage = (
             smem_capacity // occupancy - (mbar_helpers_bytes + c_bytes)
         ) // ab_bytes_per_stage
+        # Keep the pipeline ring power-of-two sized (<= 8 stages) to avoid
+        # non-power-of-two modulo overhead on smaller BF16 tiles.
+        if num_ab_stage > 8:
+            num_ab_stage = 8
 
         # Refine epilogue stages:
         # Calculate remaining smem after allocating for A/B/SFA/SFB stages and reserved bytes
