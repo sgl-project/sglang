@@ -365,8 +365,7 @@ class TokenSpaceSGLangProcessor:
             {
                 name: torch.as_tensor(value)
                 for name, value in item.model_specific_data.items()
-                if item_fields.get(name) == item.modality
-                and name not in timing_fields
+                if item_fields.get(name) == item.modality and name not in timing_fields
             }
             for item in mm_items
         ]

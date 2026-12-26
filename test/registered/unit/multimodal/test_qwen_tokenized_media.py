@@ -2270,7 +2270,10 @@ class TestQwenTokenizedMedia(CustomTestCase):
         ):
             with self.subTest(fallback_timing=label):
                 results = {}
-                for path_name, proc in (("legacy", legacy), ("token_space", token_space)):
+                for path_name, proc in (
+                    ("legacy", legacy),
+                    ("token_space", token_space),
+                ):
                     item = MultimodalDataItem(
                         modality=Modality.VIDEO,
                         feature=torch.ones((48, 16), dtype=torch.float32),
@@ -2387,7 +2390,9 @@ class TestQwenTokenizedMedia(CustomTestCase):
             feature=torch.ones((32, 16), dtype=torch.float32),
             model_specific_data={
                 "video_grid_thw": torch.tensor([[2, 4, 4]]),
-                "video_second_per_grid": torch.tensor([0.99999999], dtype=torch.float64),
+                "video_second_per_grid": torch.tensor(
+                    [0.99999999], dtype=torch.float64
+                ),
             },
         )
         v3_py = MultimodalDataItem(
