@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention import (
     inkling2_decode_attention_sm90,
     inkling2_rel_verify_mxfp8_sm120,
 )
+from sglang.kernels.ops.attention.dsa import triton_sparse_mla_decode
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -59,6 +60,34 @@ def fake_arch(monkeypatch):
         )
 
     return install
+
+
+@pytest.mark.parametrize("cuda_version", [None, "12.8"])
+def test_sparse_mla_decode_tile_cache(monkeypatch, cuda_version):
+    # ROCm exposes torch.cuda too. Only CUDA should probe the device's SM.
+    probes = []
+
+    def capability(device):
+        probes.append(device)
+        return [(10, 0), (12, 1)][device]
+
+    monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(
+        triton_sparse_mla_decode, "_max_shared_memory", lambda _: 64 * 1024
+    )
+    block_k = triton_sparse_mla_decode._decode_block_k
+    block_k.cache_clear()
+    try:
+        for _ in range(2):
+            assert block_k(0, 576, 1) == 64
+            assert block_k(0, 576, 2) == 32
+            assert block_k(0, 256, 2) == 64
+            assert block_k(1, 576, 1) == (32 if cuda_version else 64)
+        assert block_k.cache_info().hits == 4
+        assert probes == ([0, 0, 0, 1] if cuda_version else [])
+    finally:
+        block_k.cache_clear()
 
 
 @pytest.mark.parametrize(
