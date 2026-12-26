@@ -1268,13 +1268,40 @@ class USPAttention(nn.Module):
                 raise NotImplementedError(
                     "Varlen USPAttention does not support ring parallelism yet."
                 )
-            qkv = torch.cat([q, k, v], dim=0)
-            qkv = _usp_input_all_to_all_varlen(qkv, seq_lens, head_dim=2)
-            qkv = self.attn_impl.preprocess_qkv(qkv, ctx_attn_metadata)
-            q, k, v = qkv.chunk(3, dim=0)
-            out = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
-            out = self.attn_impl.postprocess_output(out, ctx_attn_metadata)
-            return _usp_output_all_to_all_varlen(out, seq_lens, head_dim=2)
+
+            def sequential():
+                qkv = torch.cat([q, k, v], dim=0)
+                qkv = _usp_input_all_to_all_varlen(qkv, seq_lens, head_dim=2)
+                qkv = self.attn_impl.preprocess_qkv(qkv, ctx_attn_metadata)
+                q_, k_, v_ = qkv.chunk(3, dim=0)
+                out_ = self.attn_impl.forward(q_, k_, v_, ctx_attn_metadata)
+                out_ = self.attn_impl.postprocess_output(out_, ctx_attn_metadata)
+                return _usp_output_all_to_all_varlen(out_, seq_lens, head_dim=2)
+
+            if (
+                not self.enable_packed_qkv_input_a2a
+                and type(self.attn_impl).preprocess_qkv is AttentionImpl.preprocess_qkv
+                and type(self.attn_impl).postprocess_output
+                is AttentionImpl.postprocess_output
+            ):
+                out = self._pipelined_ulysses(
+                    q,
+                    k,
+                    v,
+                    lambda q_g, k_g, v_g: self.attn_impl.forward(
+                        q_g, k_g, v_g, ctx_attn_metadata
+                    ),
+                    sequential,
+                    layout="varlen-dense",
+                    uses_dense_impl=True,
+                    attend_into=lambda q_g, k_g, v_g, dst: self.attn_impl.forward_into(
+                        q_g, k_g, v_g, dst, ctx_attn_metadata
+                    ),
+                    seq_lens=seq_lens,
+                )
+                if out is not None:
+                    return out
+            return sequential()
 
         # Under BCG each attention break point snapshots its own kwargs, so
         # per-segment mask buffers differ while this meta object is shared by
@@ -2003,6 +2030,7 @@ class USPAttention(nn.Module):
         attend_into=None,
         fill_all=None,
         uses_dense_impl: bool = False,
+        seq_lens: list[int] | None = None,
     ) -> torch.Tensor | None:
         """Ulysses attention with the exchange pipelined over head groups.
 
@@ -2036,11 +2064,15 @@ class USPAttention(nn.Module):
                 h_kv_local = k.shape[2] // world
                 rep_q = 0 if replicated[0] is None else replicated[0].shape[1]
                 rep_k = 0 if replicated[1] is None else replicated[1].shape[1]
+                total_seq = (
+                    sum(seq_lens) if seq_lens is not None else world * q.shape[1]
+                )
                 route = get_pipeline_routing_decision(
                     self.attn_impl,
                     batch=q.shape[0],
-                    sq=world * q.shape[1] + rep_q,
-                    skv=world * k.shape[1] + rep_k,
+                    sq=total_seq + rep_q,
+                    skv=(total_seq if seq_lens is not None else world * k.shape[1])
+                    + rep_k,
                     num_heads=h_local,
                     num_kv_heads=h_kv_local,
                     head_dim=q.shape[3],
@@ -2063,6 +2095,7 @@ class USPAttention(nn.Module):
             v.stride(),
             tuple(None if t is None else (t.shape, t.stride()) for t in replicated),
             replicated_first,
+            None if seq_lens is None else tuple(int(s) for s in seq_lens),
         )
         if route is not None:
             key = (*key, route)
@@ -2129,6 +2162,7 @@ class USPAttention(nn.Module):
                 replicated_first=replicated_first,
                 attend_into=attend_into,
                 fill_all=fill_all,
+                seq_lens=seq_lens,
             )
         if ipc_state is not None and prev_mismatched is not None:
             newly_mismatched = ipc_state.mismatched - prev_mismatched
