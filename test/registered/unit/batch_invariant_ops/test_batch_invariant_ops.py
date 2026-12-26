@@ -523,5 +523,19 @@ class TestMeanDim(CustomTestCase):
             )
 
 
+class TestRmsNormAtenCompat(CustomTestCase):
+    def test_default_eps_matches_aten_for_low_precision(self):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            with self.subTest(dtype=dtype):
+                x = torch.full((4, 64), 1e-3, dtype=dtype)
+                with set_batch_invariant_mode(False):
+                    ref = torch.nn.functional.rms_norm(x, (64,), eps=None)
+                with set_batch_invariant_mode(True):
+                    got = torch.nn.functional.rms_norm(x, (64,), eps=None)
+                    got_single = torch.nn.functional.rms_norm(x[:1], (64,), eps=None)
+                torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-3)
+                self.assertTrue(torch.equal(got_single[0], got[0]))
+
+
 if __name__ == "__main__":
     unittest.main()
