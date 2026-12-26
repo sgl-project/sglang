@@ -23,7 +23,9 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 SLOTS, PAGE, LAYERS, ROW, SCALE_ROW = 64, 4, 2, 8, 2
 
 
-def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
+def _pool(
+    scales: bool = True, chunk_size: int = 3, native: bool = False
+) -> MHATokenToKVPool:
     """A plain MHA pool with FP4-style per-token scale rows; only the buffers
     get/load_cpu_copy and the PD registration read are set up."""
     pool = object.__new__(MHATokenToKVPool)
@@ -45,6 +47,16 @@ def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
         ]
         pool.v_scale_buffer = [
             torch.zeros(SLOTS, SCALE_ROW, dtype=torch.uint8) for _ in range(LAYERS)
+        ]
+    pool.native_k_scale_buffer = pool.native_v_scale_buffer = None
+    if native:
+        # Native TRT-LLM NVFP4 scales are page-major: [pages, heads, page, row].
+        shape = (SLOTS // PAGE, 1, PAGE, SCALE_ROW)
+        pool.native_k_scale_buffer = [
+            torch.zeros(shape, dtype=torch.uint8) for _ in range(LAYERS)
+        ]
+        pool.native_v_scale_buffer = [
+            torch.zeros(shape, dtype=torch.uint8) for _ in range(LAYERS)
         ]
     return pool
 
@@ -96,6 +108,18 @@ class TestFP4KVScales(CustomTestCase):
         self.assertEqual(kv_args.state_data_ptrs[i], [t.data_ptr() for t in tensors])
         self.assertEqual(kv_args.state_data_lens[i], [t.nbytes for t in tensors])
         self.assertEqual(kv_args.state_item_lens[i], [SCALE_ROW * PAGE] * len(tensors))
+
+    def test_pd_registers_native_nvfp4_scales_one_page_per_item(self):
+        """Native NVFP4 scales keep one page per row; each item must be one
+        page, or decode reads another page's scales."""
+        pool = _pool(scales=False, native=True)
+        kv_args = KVArgs()
+        setup_state_kv_args(kv_args, _static_storage(pool))
+
+        i = kv_args.state_types.index(StateType.BLOCK_SCALE)
+        tensors = pool.native_k_scale_buffer + pool.native_v_scale_buffer
+        self.assertEqual(kv_args.state_data_ptrs[i], [t.data_ptr() for t in tensors])
+        self.assertEqual(kv_args.state_item_lens[i], [PAGE * SCALE_ROW] * len(tensors))
 
     def test_unquantized_pool_registers_no_block_scales(self):
         kv_args = KVArgs()
