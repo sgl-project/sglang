@@ -50,6 +50,7 @@ from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_t
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_num_fused_shared_experts,
+    has_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -211,8 +212,17 @@ class MiniCPM5Moe(nn.Module):
         super().__init__()
         self.top_k = config.num_experts_per_tok
         self.tp_size = get_parallel().tp_size
+        self.moe_ep_size = get_parallel().moe_ep_size
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        # Standard EP all-reduces per-rank shared outputs, so pre-scale by 1 / ep_size.
+        fused_shared_experts_scaling_factor = None
+        if (
+            self.moe_ep_size > 1
+            and self.num_fused_shared_experts > 0
+            and not has_per_rank_fused_shared_slots(self.num_fused_shared_experts)
+        ):
+            fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
         self.layer_id = layer_id
         self.alt_stream = alt_stream
@@ -255,7 +265,7 @@ class MiniCPM5Moe(nn.Module):
             apply_routed_scaling_factor_on_output=getattr(
                 self.experts, "should_fuse_routed_scaling_factor_in_topk", False
             ),
-            fused_shared_experts_scaling_factor=1,
+            fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
             scoring_func="sigmoid",
         )
 
