@@ -209,6 +209,14 @@ def unshuffle_fp8_weight(weight: torch.Tensor) -> torch.Tensor:
     return unshuffle_aiter_fp8_weight(weight)
 
 
+def _unshuffle_gfx950_weight(weight: torch.Tensor) -> None:
+    """Put a weight AITER shuffled at load back in checkpoint order: the post-load
+    pass shuffles every weight, also those an update leaves as they are."""
+    if getattr(weight, "is_shuffled", False) and weight.dtype == torch.float8_e4m3fn:
+        weight.data.copy_(unshuffle_aiter_fp8_weight(weight.data))
+        weight.is_shuffled = False
+
+
 if _use_aiter or _use_hip_int4:
     from aiter.ops.shuffle import (
         moe_shuffle_scale,
@@ -1437,6 +1445,8 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.cpu_fp8_packed = True
 
     def restore_weights_before_loading(self, layer: Module) -> None:
+        if self.block_quant and _use_aiter_bpreshuffle_gfx95:
+            _unshuffle_gfx950_weight(layer.weight)
         if not _is_cpu or not layer.cpu_fp8_packed:
             return
 
@@ -3097,6 +3107,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self.block_quant and not self.use_mxfp8 and is_gfx95_supported():
+            _unshuffle_gfx950_weight(layer.w13_weight)
+            _unshuffle_gfx950_weight(layer.w2_weight)
         if not self._stages_deepgemm_scales():
             return
         for p in ("w13", "w2"):
