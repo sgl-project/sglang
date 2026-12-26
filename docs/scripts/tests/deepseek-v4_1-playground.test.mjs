@@ -85,6 +85,25 @@ const envValues = {
   HF_TOKEN: "test-token",
 };
 
+test("A3 Flash-1017 renders the reduced W8A8 launch command", () => {
+  const sel = { ...selection, hw: "a3", quant: "w8a8" };
+  const recipe = config.cells.find(({ match }) =>
+    Object.entries(sel).every(([key, value]) => match[key] === value),
+  );
+  assert.ok(recipe);
+  const command = renderCommandLines(recipe, recipe.flags, recipe.env, sel,
+    { ...envValues, A3_MODEL_PATH: "/models/w8a8" }, null, "python");
+  for (const part of [
+    "source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh",
+    "TORCH_EXTENSIONS_DIR=", "python3 -m sglang.launch_server",
+    "--model-path /models/w8a8", "--tp-size 16", "--attn-dp-size 8",
+    "--speculative-draft-model-path /models/w8a8",
+    "--speculative-draft-model-quantization modelslim",
+    "--speculative-algorithm DSPARK",
+  ]) assert.ok(command.includes(part), part);
+  assert.doesNotMatch(command, /SGLANG_DEFAULT_THINKING|DEEPEP_NORMAL_LONG_SEQ_ROUND|pkill/);
+});
+
 for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
   test(`Flash-1214 ${hw} uses the local checkpoint for static DSpark`, () => {
     const sel = { ...selection, hw, variant: "flash-1214", quant };

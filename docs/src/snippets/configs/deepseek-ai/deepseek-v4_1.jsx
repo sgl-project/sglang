@@ -87,7 +87,13 @@ export const config = {
 
   dockerHostNetworkWhen: (sel) => sel.hw === "vera-rubin",
 
-  pythonSetupCommand: (sel) => sel.hw === "a5" || (sel.hw === "a3" && sel.variant === "flash-1214")
+  pythonSetupCommand: (sel) => sel.hw === "a3" && sel.variant === "flash-1017"
+    ? `source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
+source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
+source /usr/local/Ascend/nnal/atb/set_env.sh 2>/dev/null || true
+export TORCH_EXTENSIONS_DIR="$(mktemp -d /tmp/dsv41-jit.XXXXXX)"`
+    : sel.hw === "a5" || (sel.hw === "a3" && sel.variant === "flash-1214")
     ? `source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh &&
 source /usr/local/Ascend/nnal/atb/set_env.sh &&
 if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfabric_hybrid/set_env.sh; fi`
@@ -967,19 +973,18 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
       verified: true,
       verificationStatus: "verified",
       env: [
+        "CANN_OP_BUILDER_NO_FPRINT_CACHE=1",
+        "SGLANG_DSV4_GRAPH_MAX_SEQ=131072",
+        "SGLANG_DSV4_NATIVE_ATTN=0",
+        "SGLANG_SHALLOW_FUSED_ROPE_FQ4=0",
+        "SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1",
+        "SGLANG_COMPRESSOR_DECODE_USE_TRITON=1",
+        "SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0",
+        "FORCE_DRAFT_MODEL_NON_QUANT=1",
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
-        "STREAMS_PER_DEVICE=32",
-        "SGLANG_SET_CPU_AFFINITY=1",
-        "TASK_QUEUE_ENABLE=1",
-        "INF_NAN_MODE_FORCE_DISABLE=1",
-        "SGLANG_DEFAULT_THINKING=1",
-        "SGLANG_DSV4_REASONING_EFFORT=max",
         "HCCL_BUFFSIZE=128",
         "HCCL_SOCKET_IFNAME=lo",
         "GLOO_SOCKET_IFNAME=lo",
-        "DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1",
-        "DEEPEP_NORMAL_LONG_SEQ_ROUND=16",
-        "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=2048",
         "SGLANG_OPT_USE_OVERLAP_STORE_CACHE=False",
         "SGLANG_DSV4_FP4_EXPERTS=True",
         "SGLANG_OPT_FUSE_WQA_WKV=0",
@@ -989,7 +994,6 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "SGLANG_OPT_DEEPGEMM_HC_PRENORM=False",
         "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
         "SGLANG_OPT_FP8_WO_A_GEMM=False",
-        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
         "SGLANG_RAGGED_VERIFY_MODE=static",
       ],
       flags: [
