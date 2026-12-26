@@ -175,7 +175,6 @@ def _build_token_view(
     sub_pool: PlannedSubPool,
     arena: KVArena,
     plan: KVStoragePlan,
-    ctx: UnifiedBuildContext,
 ):
     """A token sub-pool's view in its layout; a composite's other parts are
     bound by `_bind_unit_parts`."""
@@ -260,9 +259,11 @@ def build_kv_storage(
     window = plan.primary_window()
     state = plan.of_lifetime(StateLifetime)
     for s in plan.sub_pools:
-        expected = None if plan.fused_draft is None else plan.fused_draft.region(s.name)
-        assert s.spec.draft_region is expected, (
-            f"sub-pool {s.name!r}: draft_region {s.spec.draft_region} does not "
+        expected = (
+            None if plan.fused_draft is None else plan.fused_draft.parts.get(s.name)
+        )
+        assert s.spec.draft_part is expected, (
+            f"sub-pool {s.name!r}: draft_part {s.spec.draft_part} does not "
             f"match the fused draft placement's {expected}"
         )
     arena = KVArena(
@@ -278,7 +279,7 @@ def build_kv_storage(
         for s in plan.owner_first()
         if s is not state and not isinstance(s.lifetime, RequestLifetime)
     ]
-    views = {s.name: _build_token_view(s, arena, plan, ctx) for s in token_sub_pools}
+    views = {s.name: _build_token_view(s, arena, plan) for s in token_sub_pools}
     # Without a window, capacity uses the configured cap;
     # window chains use the owner's current arena slots.
     kv_size = sized.full_tokens if window is None else arena.num_entries(owner.name) - 1

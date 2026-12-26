@@ -28,6 +28,7 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
     kill_process_group,
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.test_utils import (
     CustomTestCase,
     dump_metric,
@@ -183,6 +184,9 @@ DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH = (
 DEEPSEEK_V4_PRO_0813_W4A8_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Eco-Tech/DeepSeek-V4-Pro-0813-w4a8"
 )
+DEEPSEEK_V4_1_FLASH_1017_W4A8_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8"
+)
 # DeepSeek-V4-Flash default model for Ascend 950 testcase
 DEEPSEEK_V4_FLASH_DEFAULT_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-V4-Flash-0731"
@@ -243,6 +247,22 @@ def _get_spec_num_draft_tokens(other_args):
     return int(args[idx + 1])
 
 
+def _get_spec_num_draft_tokens_from_model_config(model_config):
+    """Read --speculative-num-draft-tokens from a multi-node ``model_config``.
+
+    Multi-node PD-separation cases describe their servers with per-node arg
+    lists (``prefill_args`` / ``decode_args``) instead of a flat ``other_args``;
+    speculative decoding runs on the decode side, with prefill as a fallback.
+    """
+    if not isinstance(model_config, dict):
+        return None
+    for key in ("decode_args", "prefill_args"):
+        value = _get_spec_num_draft_tokens(model_config.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 # Package filtering keywords
 PACKAGE_FILTER_KEYWORDS = [
     "sglang",
@@ -252,14 +272,19 @@ PACKAGE_FILTER_KEYWORDS = [
     "memfabric_hybrid",
 ]
 
-if os.environ.get("ASCEND_RT_VISIBLE_DEVICES"):
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0")[0]) * 100
+
+def _visible_device_index() -> int:
+    # ASCEND_RT_VISIBLE_DEVICES is a numeric CSV, but the offline cluster injects
+    # device names (e.g. "Ascend1980-10") into ASCEND_VISIBLE_DEVICES. Keep the
+    # historical first-character behaviour for numeric values and fall back to the
+    # trailing digits of a device name so the import never fails.
+    value = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
+        "ASCEND_VISIBLE_DEVICES", ""
     )
-else:
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_VISIBLE_DEVICES", "0")[0]) * 100
-    )
+    return parse_visible_device_index(value, first_char_for_numeric=True)
+
+
+DEFAULT_SERVER_PORT_FOR_TEST = 20000 + _visible_device_index() * 100
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_SERVER_PORT_FOR_TEST + 66}"
 
 
@@ -1044,6 +1069,10 @@ def assert_metrics(self, metrics):
     spec_num_draft_tokens = _get_spec_num_draft_tokens(
         getattr(self, "other_args", None)
     )
+    if spec_num_draft_tokens is None:
+        spec_num_draft_tokens = _get_spec_num_draft_tokens_from_model_config(
+            getattr(self, "model_config", None)
+        )
     # accept_rate = accept_length / --speculative-num-draft-tokens.
     # Dump only when all inputs are present; the mandatory checks below
     # decide pass/fail when the baseline is set.

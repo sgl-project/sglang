@@ -1,6 +1,6 @@
 ---
 name: sglang-diffusion-benchmark-profile
-description: Use when benchmarking denoise latency or profiling a diffusion bottleneck in SGLang.
+description: Benchmark denoise latency and profile diffusion bottlenecks in sglang.multimodal_gen.
 ---
 
 # SGLang Diffusion Benchmark and Profile
@@ -95,8 +95,7 @@ Always rule out these existing families first:
 - dual-stream diffusion execution
 
 The checked-in helper defaults to eager. Use `--torch-compile` only for a
-controlled comparator, never for the eager ground truth. The legacy
-`--no-torch-compile` spelling remains accepted but is redundant.
+controlled comparator, never for the eager ground truth.
 
 For kernel/BCG discovery, run `--quality-bcg-matrix`. It executes Eager/BCG as
 A-B-B-A at `exact`, then repeats the pair at `lossless` and `high`, on

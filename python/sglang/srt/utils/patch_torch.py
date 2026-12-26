@@ -83,6 +83,8 @@ def register_sgl_tp_rank(rank: int):
 
 def _reduce_tensor_modified(*args, **kwargs):
     output_fn, output_args = reductions._reduce_tensor_original(*args, **kwargs)
+    if output_fn is not reductions.rebuild_cuda_tensor:
+        return output_fn, output_args
     output_args = _modify_tuple(
         output_args, _REDUCE_TENSOR_ARG_DEVICE_INDEX, _device_to_uuid
     )
