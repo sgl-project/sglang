@@ -115,6 +115,8 @@ class AttentionBackend(ABC):
 
     supports_ragged_verify_graph: bool = False
     supports_retained_recurrent_state: bool = False
+    # Whether decode runs faster when the scheduler orders rows longest KV first.
+    prefers_longest_kv_first: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 

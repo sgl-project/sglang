@@ -36,8 +36,6 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
                 draft_runner_list=[SimpleNamespace(attn_backend=b) for b in backends],
                 device="cpu",
                 gpu_id=0,
-                _specialized_graph_memory_usage={},
-                _specialized_graph_time_usage={},
             )
             with (
                 self.subTest(npu=npu, expected=expected),
