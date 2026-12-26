@@ -3072,6 +3072,38 @@ class TestPortArgs(unittest.TestCase):
         self._assert_endpoint_ports_checked(port_args, wait_port_available)
 
     @patch("sglang.srt.server_args.wait_port_available")
+    def test_dp_attention_follower_skips_leader_ports(self, wait_port_available):
+        """A local listener on a leader port must not block follower startup."""
+        leader_ports = (25001, 25005, 25006)
+        for metrics_server_port in (None, *leader_ports):
+            with (
+                self.subTest(metrics_server_port=metrics_server_port),
+                envs.SGLANG_RUST_SERVER.override(False),
+                envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.override(None),
+            ):
+                wait_port_available.reset_mock()
+                args = ServerArgs(
+                    model_path="dummy",
+                    attn_dp_size=2,
+                    nnodes=2,
+                    node_rank=1,
+                    dist_init_addr="192.0.2.1:25000",
+                    nccl_port=26000,
+                    enable_metrics=metrics_server_port is not None,
+                    metrics_server_port=metrics_server_port,
+                )
+                ports = PortArgs.init_new(args)
+
+                checked = {c.args[0] for c in wait_port_available.call_args_list}
+                self.assertFalse(checked.intersection(leader_ports))
+                self.assertIn(26000, checked)
+                self.assertEqual(ports.tokenizer_ipc_name, "tcp://192.0.2.1:25001")
+                self.assertEqual(
+                    ports.scheduler_input_ipc_name, "tcp://192.0.2.1:25005"
+                )
+                self.assertEqual(ports.load_collector_ipc_name, "tcp://192.0.2.1:25006")
+
+    @patch("sglang.srt.server_args.wait_port_available")
     def test_init_new_with_dp_rank(self, wait_port_available):
         # The Python server's DataParallelController hands rank 2 its port in
         # worker_ports, already bound. Rust-server mode has none, so it derives
@@ -3136,6 +3168,7 @@ class TestPortArgs(unittest.TestCase):
         self.assertTrue(port_args.detokenizer_ipc_name.startswith("tcp://192.168.1.1:"))
         self.assertIsInstance(port_args.nccl_port, int)
         self._assert_endpoint_ports_checked(port_args, wait_port_available)
+        wait_port_available.assert_any_call(25006, "load_collector_port")
 
     def test_init_new_with_malformed_ipv4_address(self):
         server_args = ServerArgs(model_path="dummy")

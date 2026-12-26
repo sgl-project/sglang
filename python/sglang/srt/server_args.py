@@ -1036,6 +1036,15 @@ class PortArgs:
             dist_init_overridden = bool(
                 envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
             )
+            # Only node 0 binds the Python tokenizer, controller input and load
+            # collector endpoints. A follower can use the same ports locally.
+            is_python_follower = (
+                cfg.nnodes > 1
+                and cfg.node_rank > 0
+                and not is_rust_server
+                and not cfg.use_ray
+                and not is_joiner
+            )
             # Keep this explicit deterministic collision check even though
             # _launch_subprocesses pre-binds --metrics-server-port: Linux allows
             # is_port_available()'s SO_REUSEADDR wildcard bind alongside a
@@ -1043,15 +1052,21 @@ class PortArgs:
             # would otherwise sleep 30s before failing with a less clear error.
             if metrics_server_port is not None and not reuses_primary_ports:
                 internal_ports = [
-                    ("port_base", port_base),
                     ("detokenizer_port", detokenizer_port),
                     ("metrics_port", metrics_port),
-                    ("scheduler_input_port", scheduler_input_port),
                 ]
+                if not is_python_follower:
+                    internal_ports.append(("port_base", port_base))
+                    if cfg.nnodes > 1:
+                        internal_ports.append(
+                            ("load_collector_port", load_collector_port)
+                        )
+                if dp_rank is not None or not is_python_follower:
+                    internal_ports.append(
+                        ("scheduler_input_port", scheduler_input_port)
+                    )
                 if not (is_joiner or dist_init_overridden):
                     internal_ports.append(("dist_init_port", dist_init_port))
-                if server_args.nnodes > 1:
-                    internal_ports.append(("load_collector_port", load_collector_port))
                 for port_name, internal_port in internal_ports:
                     if metrics_server_port == internal_port:
                         raise ValueError(
@@ -1062,18 +1077,21 @@ class PortArgs:
                 if dp_rank is None and not reuses_primary_ports:
                     if not (is_joiner or dist_init_overridden):
                         wait_port_available(dist_init_port, "dist_init_port")
-                    wait_port_available(port_base, "port_base")
+                    if not is_python_follower:
+                        wait_port_available(port_base, "port_base")
                     wait_port_available(detokenizer_port, "detokenizer_port")
                     if not dist_init_overridden:
                         wait_port_available(nccl_port, "nccl_port")
                     wait_port_available(metrics_port, "metrics_port")
-                    if server_args.nnodes > 1:
+                    if cfg.nnodes > 1 and not is_python_follower:
                         wait_port_available(load_collector_port, "load_collector_port")
                 # Check scheduler_input_port only for dp.
                 # Skip check when using worker_ports since the port is already bound by our ZMQ socket
                 if (
-                    dp_rank is None or worker_ports is None
-                ) and not reuses_primary_ports:
+                    (dp_rank is None or worker_ports is None)
+                    and not reuses_primary_ports
+                    and not is_python_follower
+                ):
                     wait_port_available(scheduler_input_port, "scheduler_input_port")
             except ValueError:
                 logger.exception(
