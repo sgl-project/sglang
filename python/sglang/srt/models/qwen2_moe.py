@@ -47,6 +47,7 @@ from sglang.srt.layers.aux_hidden_states import (
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.dual_gemm import DualGemm
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     append_stages,
@@ -298,6 +299,10 @@ class Qwen2MoeMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        # SM100 / SM90: QuACK gate_up GEMM with SwiGLU in its epilogue, prefill batches only.
+        self.dual_gemm = DualGemm(
+            self.gate_up_proj, self.down_proj, hidden_size, prefill_only=True
+        )
         # Set externally (see qwen3_5.py) when both projections are NVFP4 and
         # the FlashInfer fused SiLU+mul+FP4-quant kernel is available. The
         # fused path replaces act_fn + the down_proj input quantization with a
@@ -312,6 +317,12 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        # dual_gemm off (shared experts, ineligible layers): skip select()'s module lookups.
+        if self.dual_gemm.enabled:
+            choice = self.dual_gemm.select(x, self.gate_up_proj, self.act_fn)
+            if choice is not None:
+                x, _ = self.down_proj(self.dual_gemm(x, self.gate_up_proj, choice))
+                return x
         if self.gate_up_proj is None:
             gate, _ = self.gate_proj(x)
             up, _ = self.up_proj(x)
@@ -484,6 +495,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     else {}
                 ),
             )
+            # Narrow gate_up (shared_expert_intermediate_size / TP columns): on B200 the
+            # QuACK prefill GEMM loses to cuBLAS + silu_and_mul below about 4M gate_up
+            # outputs per call, which covers these shapes at common prefill sizes.
+            self.shared_expert.dual_gemm.disable()
         else:
             self.shared_expert = None
         if _is_cpu and _is_cpu_amx_available:

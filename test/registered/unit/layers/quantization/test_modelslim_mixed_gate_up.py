@@ -47,8 +47,15 @@ class TestModelSlimMixedGateUp(CustomTestCase):
             linear, "_resolve_linear_group", return_value=None
         )
         self.group_patch.start()
+        # CPU contracts: keep the fused-MLP dispatch off on hosts with a GPU, where it
+        # would read the unpublished exec config.
+        self.cuda_patch = patch(
+            "sglang.srt.layers.dual_gemm.is_cuda", return_value=False
+        )
+        self.cuda_patch.start()
 
     def tearDown(self):
+        self.cuda_patch.stop()
         self.group_patch.stop()
         torch.set_default_dtype(self.old_dtype)
 
