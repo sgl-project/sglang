@@ -1150,33 +1150,57 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         return module_name.startswith("language_model.layers.")
 
     def get_hidden_dim(self, module_name, layer_idx):
+        # LoRA buffer dims must match the per-layer shapes that
+        # Gemma4DecoderLayer / Gemma4Attention build from the SGLang-normalized
+        # text config, where base attributes describe full-attention layers and
+        # `swa_*` overrides describe sliding-window layers.
+        text_config = (
+            self.config.get_text_config()
+            if hasattr(self.config, "get_text_config")
+            else getattr(self.config, "text_config", self.config)
+        )
+        if text_config.layer_types[layer_idx] == "full_attention":
+            head_dim = text_config.head_dim
+            num_heads = text_config.num_attention_heads
+            num_kv_heads = text_config.num_key_value_heads
+        else:
+            head_dim = getattr(text_config, "swa_head_dim", text_config.head_dim)
+            num_heads = getattr(
+                text_config,
+                "swa_num_attention_heads",
+                text_config.num_attention_heads,
+            )
+            num_kv_heads = getattr(
+                text_config,
+                "swa_num_key_value_heads",
+                text_config.num_key_value_heads,
+            )
+
+        intermediate_size = text_config.intermediate_size
+        num_kv_shared_layers = getattr(text_config, "num_kv_shared_layers", 0)
+        first_kv_shared_layer_idx = text_config.num_hidden_layers - num_kv_shared_layers
+        if (
+            getattr(text_config, "use_double_wide_mlp", False)
+            and num_kv_shared_layers > 0
+            and layer_idx >= first_kv_shared_layer_idx
+        ):
+            intermediate_size *= 2
+
         # return input_dim, output_dim
         if module_name == "qkv_proj":
             return (
-                self.config.hidden_size,
-                self.config.head_dim
-                * (
-                    self.config.num_attention_heads
-                    + self.config.num_key_value_heads * 2
-                ),
+                text_config.hidden_size,
+                head_dim * (num_heads + num_kv_heads * 2),
             )
         elif module_name == "o_proj":
             return (
-                self.config.head_dim * self.config.num_attention_heads,
-                self.config.hidden_size,
+                head_dim * num_heads,
+                text_config.hidden_size,
             )
         elif module_name == "gate_up_proj":
-            assert len(set(self.config.intermediate_size)) == 1, (
-                "Currently SGLang requires uniform intermediate size for all layers. "
-                "Please file an issue if you need support for non-uniform intermediate sizes."
-            )
-            return self.config.hidden_size, self.config.intermediate_size[0] * 2
+            return text_config.hidden_size, intermediate_size * 2
         elif module_name == "down_proj":
-            assert len(set(self.config.intermediate_size)) == 1, (
-                "Currently SGLang requires uniform intermediate size for all layers. "
-                "Please file an issue if you need support for non-uniform intermediate sizes."
-            )
-            return self.config.intermediate_size[0], self.config.hidden_size
+            return intermediate_size, text_config.hidden_size
         else:
             raise NotImplementedError()
 
