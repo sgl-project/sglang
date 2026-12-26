@@ -40,9 +40,27 @@ def make_reasoning_with_tool_marker(tag: str) -> str:
     )
 
 
+def make_write_file_tool() -> Tool:
+    return Tool(
+        type="function",
+        function=Function(
+            name="write_file",
+            description="Write text to a file",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+                "required": ["path", "text"],
+            },
+        ),
+    )
+
+
 class TestK2V3Detector(CustomTestCase):
     def setUp(self):
-        self.tools = [make_weather_tool()]
+        self.tools = [make_weather_tool(), make_write_file_tool()]
 
     def test_xml_and_typed_values(self):
         text = (
@@ -292,6 +310,247 @@ class TestK2V3Detector(CustomTestCase):
             tool_call_parser="k2_horizon",
         )
         self.assertIsInstance(parser.detector, K2V3Detector)
+
+    def _collect_stream(self, wire: str, chunk_size: int):
+        parser = FunctionCallParser(self.tools, "k2_horizon")
+        normal = ""
+        calls = []
+        for idx in range(0, len(wire), chunk_size):
+            chunk = wire[idx : idx + chunk_size]
+            new_normal, new_calls = parser.parse_stream_chunk(chunk)
+            normal += new_normal
+            calls.extend(new_calls)
+        end_normal, end_calls = parser.parse_stream_end()
+        normal += end_normal
+        calls.extend(end_calls)
+        return normal, calls
+
+    def test_xml_arg_value_containing_closing_tags_non_stream_and_stream(self):
+        note_with_call_end = (
+            "the tool call ends with </ifm|tool_call>, so the parser should stop there."
+        )
+        note_with_group_end = (
+            "Close it with </ifm|tool_calls> and <ifm|tool_call> here, keeping spaces."
+        )
+        cases = [
+            (
+                "grouped_call_end",
+                (
+                    "<ifm|tool_calls>\n"
+                    "<ifm|tool_call>write_file\n"
+                    "<ifm|arg_key>path</ifm|arg_key>\n"
+                    "<ifm|arg_value>notes.txt</ifm|arg_value>\n"
+                    "<ifm|arg_key>text</ifm|arg_key>\n"
+                    f"<ifm|arg_value>{note_with_call_end}</ifm|arg_value>\n"
+                    "</ifm|tool_call>\n"
+                    "</ifm|tool_calls>"
+                ),
+                {"path": "notes.txt", "text": note_with_call_end},
+            ),
+            (
+                "grouped_group_end",
+                (
+                    "<ifm|tool_calls>\n"
+                    "<ifm|tool_call>write_file\n"
+                    "<ifm|arg_key>path</ifm|arg_key>\n"
+                    "<ifm|arg_type>string</ifm|arg_type>\n"
+                    "<ifm|arg_value>doc.md</ifm|arg_value>\n"
+                    "<ifm|arg_key>text</ifm|arg_key>\n"
+                    "<ifm|arg_type>string</ifm|arg_type>\n"
+                    f"<ifm|arg_value>{note_with_group_end}</ifm|arg_value>\n"
+                    "</ifm|tool_call>\n"
+                    "</ifm|tool_calls>"
+                ),
+                {"path": "doc.md", "text": note_with_group_end},
+            ),
+            (
+                "bare_with_group_tags_and_unmatched_quote",
+                (
+                    "<ifm|tool_call>write_file\n"
+                    "<ifm|arg_key>path</ifm|arg_key>\n"
+                    "<ifm|arg_value>bare.txt</ifm|arg_value>\n"
+                    "<ifm|arg_key>text</ifm|arg_key>\n"
+                    '<ifm|arg_value>Quote " and <ifm|tool_calls>...</ifm|tool_calls> '
+                    "plus </ifm|tool_call> inside</ifm|arg_value>\n"
+                    "</ifm|tool_call>"
+                ),
+                {
+                    "path": "bare.txt",
+                    "text": (
+                        'Quote " and <ifm|tool_calls>...</ifm|tool_calls> '
+                        "plus </ifm|tool_call> inside"
+                    ),
+                },
+            ),
+        ]
+        for label, wire, expected_args in cases:
+            with self.subTest(case=label, mode="non_stream"):
+                parser = FunctionCallParser(self.tools, "k2_horizon")
+                normal, calls = parser.parse_non_stream(wire)
+                self.assertEqual(normal, "")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].name, "write_file")
+                self.assertEqual(json.loads(calls[0].parameters), expected_args)
+
+            for chunk_size in (1, 3, 7, 19, len(wire)):
+                with self.subTest(case=label, mode="stream", chunk_size=chunk_size):
+                    normal, calls = self._collect_stream(wire, chunk_size)
+                    self.assertEqual(normal, "")
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0].name, "write_file")
+                    self.assertEqual(json.loads(calls[0].parameters), expected_args)
+
+    def test_json_argument_containing_closing_tags_non_stream_and_stream(self):
+        expected = {
+            "path": "json_notes.txt",
+            "text": (
+                'Literal "</ifm|tool_call>" and </ifm|tool_calls> '
+                "with <ifm|arg_value> inside JSON"
+            ),
+        }
+        payload = json.dumps({"name": "write_file", "arguments": expected})
+        wire = f"<ifm|tool_calls>\n<ifm|tool_call>{payload}</ifm|tool_call>\n</ifm|tool_calls>"
+
+        parser = FunctionCallParser(self.tools, "k2_horizon")
+        normal, calls = parser.parse_non_stream(wire)
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "write_file")
+        self.assertEqual(json.loads(calls[0].parameters), expected)
+
+        for chunk_size in (1, 4, 11, len(wire)):
+            with self.subTest(chunk_size=chunk_size):
+                stream_normal, stream_calls = self._collect_stream(wire, chunk_size)
+                self.assertEqual(stream_normal, "")
+                self.assertEqual(len(stream_calls), 1)
+                self.assertEqual(stream_calls[0].name, "write_file")
+                self.assertEqual(json.loads(stream_calls[0].parameters), expected)
+
+    def test_parallel_calls_with_closing_tags_in_arg_values(self):
+        first_text = "first mentions </ifm|tool_call> and </ifm|tool_calls>"
+        second_text = "second also mentions </ifm|tool_call> with spaces preserved"
+        wire = (
+            "<ifm|tool_calls>\n"
+            "<ifm|tool_call>write_file\n"
+            "<ifm|arg_key>path</ifm|arg_key>\n"
+            "<ifm|arg_value>a.txt</ifm|arg_value>\n"
+            "<ifm|arg_key>text</ifm|arg_key>\n"
+            f"<ifm|arg_value>{first_text}</ifm|arg_value>\n"
+            "</ifm|tool_call>\n"
+            "<ifm|tool_call>write_file\n"
+            "<ifm|arg_key>path</ifm|arg_key>\n"
+            "<ifm|arg_value>b.txt</ifm|arg_value>\n"
+            "<ifm|arg_key>text</ifm|arg_key>\n"
+            f"<ifm|arg_value>{second_text}</ifm|arg_value>\n"
+            "</ifm|tool_call>\n"
+            "</ifm|tool_calls>"
+        )
+        result = K2V3Detector().detect_and_parse(wire, self.tools)
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual([c.tool_index for c in result.calls], [0, 1])
+        self.assertEqual(
+            [json.loads(c.parameters) for c in result.calls],
+            [
+                {"path": "a.txt", "text": first_text},
+                {"path": "b.txt", "text": second_text},
+            ],
+        )
+        stream_normal, stream_calls = self._collect_stream(wire, 2)
+        self.assertEqual(stream_normal, "")
+        self.assertEqual([c.tool_index for c in stream_calls], [0, 1])
+        self.assertEqual(
+            [json.loads(c.parameters) for c in stream_calls],
+            [
+                {"path": "a.txt", "text": first_text},
+                {"path": "b.txt", "text": second_text},
+            ],
+        )
+
+    def test_broken_first_call_does_not_absorb_following_valid_call(self):
+        # 1. JSON with unclosed string followed by a valid JSON call
+        broken_json = (
+            '<ifm|tool_call>{"name":"write_file","arguments":'
+            '{"path":"a.txt","text":"unclosed}</ifm|tool_call>'
+        )
+        good_json = (
+            '<ifm|tool_call>{"name":"write_file","arguments":'
+            '{"path":"b.txt","text":"bye"}}</ifm|tool_call>'
+        )
+        wire_json = f"<ifm|tool_calls>\n{broken_json}\n{good_json}\n</ifm|tool_calls>"
+        stream_normal, stream_calls = self._collect_stream(wire_json, 4)
+        self.assertIn(broken_json, stream_normal)
+        self.assertEqual(len(stream_calls), 1)
+        self.assertEqual(stream_calls[0].name, "write_file")
+        self.assertEqual(
+            json.loads(stream_calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+        bare_json_res = K2V3Detector().detect_and_parse(
+            f"{broken_json}\n{good_json}", self.tools
+        )
+        self.assertIn(broken_json, bare_json_res.normal_text)
+        self.assertEqual(len(bare_json_res.calls), 1)
+        self.assertEqual(
+            json.loads(bare_json_res.calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+        # 2. XML with missing </ifm|arg_value> followed by a valid XML call
+        broken_xml = (
+            "<ifm|tool_call>write_file\n"
+            "<ifm|arg_key>path</ifm|arg_key>\n"
+            "<ifm|arg_value>a.txt</ifm|arg_value>\n"
+            "<ifm|arg_key>text</ifm|arg_key>\n"
+            "<ifm|arg_value>hello\n"
+            "</ifm|tool_call>"
+        )
+        good_xml = (
+            "<ifm|tool_call>write_file\n"
+            "<ifm|arg_key>path</ifm|arg_key>\n"
+            "<ifm|arg_value>b.txt</ifm|arg_value>\n"
+            "<ifm|arg_key>text</ifm|arg_key>\n"
+            "<ifm|arg_value>bye</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        )
+        wire_xml = f"<ifm|tool_calls>\n{broken_xml}\n{good_xml}\n</ifm|tool_calls>"
+        xml_stream_normal, xml_stream_calls = self._collect_stream(wire_xml, 3)
+        self.assertIn(broken_xml, xml_stream_normal)
+        self.assertEqual(len(xml_stream_calls), 1)
+        self.assertEqual(
+            json.loads(xml_stream_calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+        # Canonical group non-stream fails atomically rather than silently
+        # merging call 1's path with call 2's text; bare non-stream recovers call 2.
+        xml_group_res = K2V3Detector().detect_and_parse(wire_xml, self.tools)
+        self.assertEqual(xml_group_res.calls, [])
+        self.assertEqual(xml_group_res.normal_text, wire_xml)
+
+        xml_bare_res = K2V3Detector().detect_and_parse(
+            f"{broken_xml}\n{good_xml}", self.tools
+        )
+        self.assertIn(broken_xml, xml_bare_res.normal_text)
+        self.assertEqual(len(xml_bare_res.calls), 1)
+        self.assertEqual(
+            json.loads(xml_bare_res.calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+    def test_large_json_streaming_is_linear(self):
+        long_val = "x" * 15000 + " </ifm|tool_call> " + "y" * 15000
+        payload = json.dumps(
+            {"name": "write_file", "arguments": {"path": "big.txt", "text": long_val}}
+        )
+        wire = f"<ifm|tool_calls>\n<ifm|tool_call>{payload}</ifm|tool_call>\n</ifm|tool_calls>"
+        normal, calls = self._collect_stream(wire, 4)
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"path": "big.txt", "text": long_val},
+        )
 
 
 if __name__ == "__main__":
