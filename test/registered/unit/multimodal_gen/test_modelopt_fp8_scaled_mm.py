@@ -8,6 +8,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8Config,
     ModelOptFp8LinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    ModelOptFp8Config as FlatModelOptFp8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    ModelOptFp8LinearMethod as FlatModelOptFp8LinearMethod,
+)
 from sglang.srt.layers.quantization.fp8_utils import (
     cutlass_fp8_supported,
     input_to_float8,
@@ -135,6 +141,48 @@ def test_shape_correctness(m: int, n: int, k: int) -> None:
     actual = method.apply(layer, x)
     diff = _calc_diff(actual, expected.to(dtype=DTYPE))
     assert diff < MAX_FP8_DIFF, f"{m=}, {n=}, {k=}, {diff=:.6f}"
+
+
+@pytest.mark.skipif(
+    not _modelopt_fp8_supported(),
+    reason="Diffusion ModelOpt FP8 scaled mm correctness requires CUDA FP8 support",
+)
+@pytest.mark.parametrize("cutlass_supported", [True, False])
+def test_flat_modelopt_fp8_fused_shard_scales(cutlass_supported: bool) -> None:
+    """Fused flat ModelOpt FP8 linears must preserve per-shard scaling in GEMM."""
+    gen = torch.Generator(device=DEVICE).manual_seed(20261223)
+    widths = [384, 64, 64]
+    x = torch.randn((64, 512), device=DEVICE, dtype=DTYPE, generator=gen)
+    shard_weights, shard_scales = zip(
+        *(
+            input_to_float8(
+                torch.randn((w, 512), device=DEVICE, dtype=DTYPE, generator=gen) * gain
+            )
+            for w, gain in zip(widths, (1.0, 0.5, 0.25))
+        )
+    )
+    weight_q = torch.cat(shard_weights, dim=0)
+    _, input_scale = input_to_float8(x)
+
+    method = FlatModelOptFp8LinearMethod(FlatModelOptFp8Config())
+    method.cutlass_fp8_supported = cutlass_supported
+    layer = torch.nn.Module()
+    method.create_weights(layer, 512, widths, 512, sum(widths), DTYPE)
+    layer = layer.to(device=DEVICE)
+    layer.weight.data.copy_(weight_q)
+    layer.weight_scale.data.copy_(torch.stack(shard_scales))
+    layer.input_scale.data.copy_(input_scale)
+    method.process_weights_after_loading(layer)
+
+    qinput, x_scale = static_quant_fp8(
+        x.contiguous(), layer.input_scale, repeat_scale=False
+    )
+    ref_scales = torch.cat([s.expand(w) for s, w in zip(shard_scales, widths)])
+    expected = _dequantize_fp8_input(qinput, x_scale) @ _dequantize_fp8_weight(
+        weight_q.t(), ref_scales
+    )
+    diff = _calc_diff(method.apply(layer, x), expected.to(dtype=DTYPE))
+    assert diff < MAX_FP8_DIFF, f"{cutlass_supported=}, {diff=:.6f}"
 
 
 if __name__ == "__main__":
