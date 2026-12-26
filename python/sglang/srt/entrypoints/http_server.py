@@ -243,6 +243,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    http_error_type,
     loads_json,
     model_json_response,
     orjson_response,
@@ -692,7 +693,7 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     if request.url.path.startswith("/v1/responses"):
         nested_error = {
             "message": exc.detail,
-            "type": HTTPStatus(exc.status_code).phrase,
+            "type": http_error_type(exc, use_phrase=True),
             "param": None,
             "code": exc.status_code,
         }
@@ -700,8 +701,9 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
             content={"error": nested_error}, status_code=exc.status_code
         )
 
+    err_type = http_error_type(exc)
     chat_error = _chat_route_error_response(
-        request, str(exc.detail), str(exc.status_code), exc.status_code
+        request, str(exc.detail), err_type, exc.status_code
     )
     if chat_error is not None:
         return chat_error
@@ -709,7 +711,7 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     error = ErrorResponse(
         object="error",
         message=exc.detail,
-        type=str(exc.status_code),
+        type=err_type,
         code=exc.status_code,
     )
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)

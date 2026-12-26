@@ -23,7 +23,7 @@ from typing import (
 import jinja2
 import msgspec
 import openai.types.responses as openai_responses_types
-from fastapi import Request
+from fastapi import HTTPException, Request
 from openai.types.responses import (
     ResponseFunctionWebSearch,
     ResponseOutputText,
@@ -146,7 +146,12 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
-from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
+from sglang.srt.utils.json_response import (
+    ORJSONResponse,
+    dumps_json,
+    http_error_type,
+    loads_json,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
@@ -1379,6 +1384,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 pass
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
+        except HTTPException as e:
+            return self.create_error_response(
+                e.detail,
+                err_type=http_error_type(e, use_phrase=True),
+                status_code=e.status_code,
+            )
         except ValueError as e:
             return self.create_error_response(str(e))
 

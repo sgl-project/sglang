@@ -137,6 +137,12 @@ Built-in tools (`web_search`, `code_interpreter`) are also unsupported under PD:
 Serving-side capability enforcement is tracked in [#39122](https://github.com/sgl-project/sglang/pull/39122). That change introduces opt-in standalone storage with `--enable-response-store`, disallows it under PD, and rejects stateful requests with HTTP 400 before generation. These checks require a serving version containing that change; older versions must not be assumed to reject every unsupported workflow at admission. The HTTP PD router also rejects detached background requests because it does not implement their retrieval/cancel lifecycle.
 
 
+### Non-streaming errors from Python workers
+
+When a worker receives an abort explicitly tagged `KVTransferError`, its non-streaming HTTP response preserves the tag in `type` for `/generate`, `/v1/chat/completions`, and `/v1/completions`, or `error.type` for `/v1/responses`. The HTTP status and message are preserved.
+
+Untagged failures can still occur. A 500 alone does not identify a transfer failure. Routers may translate worker errors, so check the response format at the endpoint your client uses.
+
 ## Mooncake
 ### Requirements
 

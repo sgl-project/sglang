@@ -1442,6 +1442,114 @@ def response_serving():
     return build
 
 
+@pytest.mark.parametrize(
+    "status, tag, expected_type, responses_type",
+    [
+        (500, "KVTransferError", "KVTransferError", "KVTransferError"),
+        (500, "InternalServerError", "500", "Internal Server Error"),
+        (500, None, "500", "Internal Server Error"),
+        (503, None, "503", "Service Unavailable"),
+        (499, None, "499", "499"),
+    ],
+)
+def test_non_stream_abort_type(
+    response_serving, monkeypatch, status, tag, expected_type, responses_type
+):
+    """Non-streaming clients must see the abort status and explicit KV failure type."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+
+    from sglang.srt.entrypoints import http_server
+    from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+    from sglang.srt.entrypoints.openai.serving_completions import (
+        OpenAIServingCompletion,
+    )
+    from sglang.srt.managers.req_types import FINISH_ABORT
+    from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+    from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+
+    serving = response_serving(mode="decode")
+    tm = serving.tokenizer_manager
+    tm.request_logger = Mock(log_requests=False)
+    tm.rid_to_state = {}
+    tm._release_lora_once = Mock(return_value=None)
+    reason = FINISH_ABORT("generation stopped", status, err_type=tag).to_json()
+
+    async def generate(obj, *args, **kwargs):
+        assert not obj.stream
+        state = ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=obj,
+            time_stats=APIServerReqTimeStats(),
+        )
+        tm.rid_to_state[obj.rid] = state
+        yield await TokenizerManager._handle_abort_finish_reason(
+            tm, {"meta_info": {"finish_reason": reason}}, state, is_stream=obj.stream
+        )
+
+    tm.generate_request = generate
+    monkeypatch.setattr(
+        http_server, "_global_state", SimpleNamespace(tokenizer_manager=tm)
+    )
+    app = FastAPI()
+    app.add_exception_handler(
+        HTTPException, http_server.app.exception_handlers[HTTPException]
+    )
+    app.state.openai_serving_chat = OpenAIServingChat(tm, serving.template_manager)
+    app.state.openai_serving_completion = OpenAIServingCompletion(
+        tm, serving.template_manager
+    )
+    app.state.openai_serving_responses = serving
+    app.post("/generate")(http_server.generate_request)
+    app.post("/v1/chat/completions")(http_server.openai_v1_chat_completions)
+    app.post("/v1/completions")(http_server.openai_v1_completions)
+    app.post("/v1/responses")(http_server.v1_responses_request)
+
+    with TestClient(app) as client:
+        for path, body in [
+            ("/generate", {"text": "hi"}),
+            (
+                "/v1/chat/completions",
+                {"model": "x", "messages": [{"role": "user", "content": "hi"}]},
+            ),
+            ("/v1/completions", {"model": "x", "prompt": "hi"}),
+            ("/v1/responses", {"model": "x", "input": "hi"}),
+        ]:
+            response = client.post(path, json=body)
+            assert response.status_code == status, (path, response.text)
+            error = response.json()
+            if path == "/v1/responses":
+                error = error["error"]
+                assert error["type"] == responses_type
+            else:
+                assert error["type"] == expected_type
+            assert error["message"] == reason["message"]
+            assert error["code"] == status
+            assert not tm.rid_to_state
+
+
+def test_non_stream_responses_preserves_http_error(response_serving):
+    """An unavailable encoder must not look like a malformed Responses request."""
+    from fastapi import HTTPException
+
+    serving = response_serving()
+    serving.tokenizer_manager.generate_request = Mock(
+        side_effect=HTTPException(status_code=503, detail="No encoder is registered")
+    )
+    response = asyncio.run(
+        serving.create_responses(ResponsesRequest(model="x", input="hi"))
+    )
+    assert response.status_code == 503
+    assert meteorjson.loads(response.body)["error"] == {
+        "message": "No encoder is registered",
+        "type": "Service Unavailable",
+        "param": None,
+        "code": 503,
+    }
+
+
 async def create_response_result(serving, request):
     result = await serving.create_responses(request)
     if request.stream:

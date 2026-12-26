@@ -4,10 +4,12 @@ import dataclasses
 import importlib
 import json
 from enum import Enum
+from http import HTTPStatus
 from typing import Any, Union
 
 import meteorjson
 import msgspec
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
@@ -20,6 +22,26 @@ from pydantic import BaseModel
 # - Support non-string dictionary keys used in some metadata payloads.
 # - Support numpy scalars/arrays without pre-conversion.
 ORJSON_RESPONSE_OPTIONS = meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY
+
+
+class RequestAbortError(HTTPException):
+    """An HTTP error carrying the scheduler's optional abort classification."""
+
+    def __init__(self, status_code: int, detail: str, err_type: str | None):
+        super().__init__(status_code=status_code, detail=detail)
+        self.err_type = err_type
+
+
+def http_error_type(exc: HTTPException, *, use_phrase: bool = False) -> str:
+    # Keep existing wire types for generic scheduler errors such as InternalServerError.
+    if isinstance(exc, RequestAbortError) and exc.err_type == "KVTransferError":
+        return exc.err_type
+    if use_phrase:
+        try:
+            return HTTPStatus(exc.status_code).phrase
+        except ValueError:
+            pass  # Non-standard codes such as 499 have no HTTPStatus phrase.
+    return str(exc.status_code)
 
 
 def loads_json(raw: Union[str, bytes, bytearray]) -> Any:
