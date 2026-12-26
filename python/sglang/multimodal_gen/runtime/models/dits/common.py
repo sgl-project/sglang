@@ -13,13 +13,38 @@ from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
     contiguous_strided_rows,
 )
+from sglang.multimodal_gen.runtime.distributed import get_world_size
 from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_shared_input,
     convrot_int8_shares_input,
 )
+from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+def dense_cudnn_capture_mode(capability, quant_config, *, supported_sms):
+    """Opt in to USP's per-call cuDNN checks only for resident single-GPU DiTs."""
+    if (
+        quant_config is not None
+        or capability is None
+        or (capability.major, capability.minor) not in supported_sms
+        or get_world_size() != 1
+    ):
+        return False
+    try:
+        args = get_global_server_args()
+    except ValueError:
+        return False
+    if (
+        args.enable_breakable_cuda_graph
+        and args.lora_path is None
+        and not args.dit_cpu_offload
+        and not args.dit_layerwise_offload
+    ):
+        return "cudnn"
+    return False
 
 
 def modulate(

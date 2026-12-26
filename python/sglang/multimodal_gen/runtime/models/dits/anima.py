@@ -55,7 +55,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import layernorm_modulate_bitexact
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    dense_cudnn_capture_mode,
+    layernorm_modulate_bitexact,
+)
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
@@ -278,6 +282,11 @@ class AnimaAttention(nn.Module):
             global_num_heads=config.num_attention_heads,
             is_cross_attention=cross_attention,
             skip_sequence_parallel=cross_attention,
+            capture_dense_attention=dense_cudnn_capture_mode(
+                current_platform.get_device_capability(),
+                quant_config,
+                supported_sms=((10, 3),),
+            ),
             prefix=prefix,
         )
 
