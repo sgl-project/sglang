@@ -1175,6 +1175,42 @@ class TestFeatureIdentity(CustomTestCase):
             )
             self.assertEqual(len(result), 2)
 
+    def test_batched_image_reuse_respects_span_length_and_chunk_boundaries(self):
+        # The first two requests share an image, but the second starts mid-image.
+        # The third has the same identity with a different placeholder length.
+        requests = []
+        spans = [(0, 2, 0), (1, 3, 2), (0, 1, 0)]
+        for i, (start, end, prefix) in enumerate(spans):
+            item = _item(None)
+            item.set_identity(b"A" * 32)
+            item.offsets = [(start, end)]
+            requests.append(
+                mm_schedule.PerImageRequestInfo(
+                    i, [item], item.offsets, prefix, end + 1 - prefix
+                )
+            )
+
+        rows = torch.arange(24).view(3, 8)[:, ::2]
+        other = torch.full((1, 2, 4), -1)
+        expected = torch.cat([rows, rows[1:], other[0]])
+        for output in ([rows, other], torch.cat([rows, other[0]])):
+            cache = MultiModalStaticCache(0)
+            with (
+                self.subTest(output=type(output).__name__),
+                patch.object(mm_schedule, "embedding_cache", cache),
+                patch.object(cache, "get_single", wraps=cache.get_single) as lookup,
+            ):
+                embeddings = mm_schedule._batch_encode_per_image_misses(
+                    Mock(return_value=output), requests, torch.device("cpu")
+                )
+                chunks = [
+                    chunk
+                    for req in requests
+                    for chunk in mm_schedule._assemble_per_image_chunk(req, embeddings)
+                ]
+                torch.testing.assert_close(torch.cat(chunks), expected)
+                self.assertEqual(lookup.call_count, 2)
+
     def test_split_invalidates_parent_identity(self):
         item = _item(torch.tensor([[1.0], [2.0]]))
         item.offsets = [(0, 0), (2, 2)]
