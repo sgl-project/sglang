@@ -1,13 +1,15 @@
 """Sequence-length buckets for the partition count of aiter paged_attention_ragged decode.
 
 ``AiterAttnBackend`` launches the kernel with fewer partitions for batches of short
-requests, through one decode graph per bucket and a matching count in eager mode.
+requests, and launches a few long requests apart from the short ones, through one
+decode graph per variant and a matching choice in eager mode.
 Partitions past a request's length exit early, so any count that covers the longest
 request gives the same output; a count that does not drops KV silently.
 """
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -45,6 +47,15 @@ def _make_backend(context_len=131072, **flags):
     backend.max_kv_len = context_len
     backend.max_num_partitions = -(-context_len // _AITER_PARTITION_SIZE_ROCM)
     backend._decode_partition_buckets = backend._build_decode_partition_buckets()
+    with patch(
+        "sglang.srt.layers.attention.aiter_backend.get_exec",
+        return_value=SimpleNamespace(
+            overlap=SimpleNamespace(
+                enable_two_batch_overlap=flags.get("two_batch_overlap", False)
+            )
+        ),
+    ):
+        backend._decode_graph_variants = backend._build_decode_graph_variants()
     return backend
 
 
@@ -97,13 +108,16 @@ class TestDecodePartitionBucketTable(CustomTestCase):
     def test_boundaries(self):
         backend = _make_backend()
         variants = _variants(backend)
-        self.assertEqual(variants.capture_labels, ("p16", "p128", "pmax"))
+        self.assertEqual(
+            variants.capture_labels,
+            ("p16", "p128", "split1", "split4", "split16", "pmax"),
+        )
         for max_len, label in (
             (1, "p16"),
             (4096, "p16"),
             (4097, "p128"),
             (32768, "p128"),
-            (32769, "pmax"),
+            (32769, "split1"),
         ):
             batch = SimpleNamespace(seq_lens_cpu=torch.tensor([1, max_len, 7]))
             self.assertEqual(variants.select(batch), label, max_len)
@@ -116,8 +130,22 @@ class TestDecodePartitionBucketTable(CustomTestCase):
             self.assertEqual(
                 variants.select(SimpleNamespace(seq_lens_cpu=seq_lens_cpu)), "pmax"
             )
-        for max_len in (None, 0):
-            self.assertEqual(backend._partitions_for_max_seq_len(max_len), 512)
+        # A long request is launched apart when the others fit the first bucket.
+        for lens, label in (
+            ([4096, 40000, 1], "split1"),
+            ([4097, 40000, 1], "split4"),
+            ([40000] * 4 + [4096] * 60, "split4"),
+            ([40000] * 5 + [1] * 59, "split16"),
+            ([40000] * 17 + [1] * 47, "pmax"),
+        ):
+            for padding in (0, 100):
+                batch = SimpleNamespace(seq_lens_cpu=torch.tensor(lens + [1] * padding))
+                self.assertEqual(variants.select(batch), label, lens)
+        with envs.SGLANG_AITER_DECODE_SPLIT_LONG_ROWS.override(False):
+            self.assertEqual(_make_backend()._decode_graph_variants.splits, ())
+        self.assertEqual(
+            _make_backend(two_batch_overlap=True)._decode_graph_variants.splits, ()
+        )
 
 
 class _FakeKVPool:
@@ -149,6 +177,7 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
         backend._kv_indices_scratch = None
         backend.kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device=_DEVICE)
         backend.kv_last_page_len = torch.ones(bs, dtype=torch.int32, device=_DEVICE)
+        backend.decode_row_order = torch.zeros(bs, dtype=torch.int64, device=_DEVICE)
         # Each request's KV is scattered so that reading past its range is wrong.
         slots = torch.randperm(sum(seq_lens), device=_DEVICE).to(torch.int32)
         backend.req_to_token = torch.zeros(
@@ -201,7 +230,6 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
             ([1, 4095, 4096], 16),
             ([4097, 1], 128),
             ([32768, 300, 4097], 128),
-            ([32769, 5], 512),
         )
         for kv_dtype in (torch.bfloat16, fp8_dtype):
             for seq_lens, expected in cases:
@@ -213,6 +241,33 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
                     self.assertEqual(num_partitions, expected)
                     out = self._decode(backend, forward_batch, num_partitions)
                     ref = self._decode(backend, forward_batch, None)
+                    self.assertTrue(torch.equal(out, ref))
+
+    def test_eager_split_matches_one_launch(self):
+        cases = (
+            ([5, 32769, 300], "split1"),
+            ([4096, 5000, 1, 40000, 257], "split4"),
+            ([40000, 5000], "split4"),
+            ([300, 5000] * 5 + [40000] + [7] * 9, "split16"),
+        )
+        for kv_dtype in (torch.bfloat16, fp8_dtype):
+            for seq_lens, label in cases:
+                with self.subTest(kv_dtype=str(kv_dtype), seq_lens=seq_lens):
+                    backend = self._make_runnable_backend(seq_lens, kv_dtype)
+                    forward_batch = self._forward_batch(seq_lens)
+                    self.assertEqual(
+                        backend._decode_graph_variants.select(forward_batch), label
+                    )
+                    backend.init_forward_metadata(forward_batch)
+                    self.assertIsNotNone(backend.forward_metadata.decode_row_order)
+                    out = self._decode(backend, forward_batch, 512)
+                    with envs.SGLANG_AITER_DECODE_SPLIT_LONG_ROWS.override(False):
+                        backend._decode_graph_variants = (
+                            _make_backend()._decode_graph_variants
+                        )
+                    backend.init_forward_metadata(forward_batch)
+                    self.assertIsNone(backend.forward_metadata.decode_row_order)
+                    ref = self._decode(backend, forward_batch, 512)
                     self.assertTrue(torch.equal(out, ref))
 
     def test_too_few_partitions_drop_kv(self):
@@ -266,7 +321,7 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
         # The partition count is a launch argument baked in at capture; replay
         # rebuilds only the KV tables, so a graph serves only its own bucket.
         bs = 2
-        backend = self._make_runnable_backend([32769, 4097], torch.bfloat16)
+        backend = self._make_runnable_backend([32769, 32769], torch.bfloat16)
         backend.page_size = 1
         backend.cuda_graph_kv_indices = torch.zeros(
             bs * 32769, dtype=torch.int32, device=_DEVICE
@@ -306,15 +361,32 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
                 outputs[label] = decode(forward_batch)
             graphs[label], pool = graph, graph.pool()
         _set_capture_attention_variant(None)
-        self.assertEqual(captured_partitions, {"p16": 16, "p128": 128, "pmax": 512})
+        self.assertEqual(
+            captured_partitions,
+            {
+                "p16": 16,
+                "p128": 128,
+                "split1": 512,
+                "split4": 512,
+                "split16": 512,
+                "pmax": 512,
+            },
+        )
 
-        def eager_then_replay(max_len, label):
+        def eager_then_replay(max_len, label, flip=False):
             lens = torch.tensor([max_len, 5], dtype=torch.int32)
+            if flip:
+                lens = lens.flip(0)
             q.normal_()
             # Eager decode at the full count; it shares kv_indptr, so it runs first.
             eager_batch = self._forward_batch(lens.tolist())
+            variants, backend._decode_graph_variants = (
+                backend._decode_graph_variants,
+                None,
+            )
             backend.init_forward_metadata(eager_batch)
             ref = self._decode(backend, eager_batch, None, q)
+            backend._decode_graph_variants = variants
             seq_lens.copy_(lens)
             backend.init_forward_metadata_out_graph(batch(lens))
             graphs[label].replay()
@@ -324,7 +396,7 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
             (4096, "p16"),
             (4097, "p128"),
             (32768, "p128"),
-            (32769, "pmax"),
+            (32769, "split1"),
         ):
             with self.subTest(max_len=max_len):
                 lens = torch.tensor([max_len, 5])
@@ -333,6 +405,11 @@ class TestDecodePartitionBucketMetadata(CustomTestCase):
                 )
                 out, ref = eager_then_replay(max_len, label)
                 self.assertTrue(torch.equal(out, ref))
+        # The long request sits in the second row, so replay has to reorder.
+        lens = torch.tensor([5, 32769])
+        self.assertEqual(variants.select(SimpleNamespace(seq_lens_cpu=lens)), "split1")
+        out, ref = eager_then_replay(32769, "split1", flip=True)
+        self.assertTrue(torch.equal(out, ref))
         out, ref = eager_then_replay(4097, "p16")
         self.assertFalse(torch.equal(out[0], ref[0]))
 

@@ -747,6 +747,8 @@ class Envs:
     SGLANG_AITER_PAGED_PREFILL_ASM = EnvBool(True)
     # Bucket aiter paged_attention_ragged decode partitions by sequence length.
     SGLANG_AITER_DECODE_PARTITION_BUCKETS = EnvBool(True)
+    # Launch paged_attention_ragged apart for a few long requests in a batch of short ones.
+    SGLANG_AITER_DECODE_SPLIT_LONG_ROWS = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
     # Index a compact-window DFLASH draft KV pool by the hybrid-SWA target's

@@ -48,17 +48,34 @@ class DsaGraphVariants:
         return DSA_SPARSE
 
 
+class LongRowSplit(msgspec.Struct, frozen=True):
+    """A graph that runs its ``num_rows`` longest rows apart from the others, none
+    of which may be longer than ``rest_limit``."""
+
+    label: str
+    num_rows: int
+    rest_limit: int
+
+
 class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
     """Graphs keyed by the batch's longest request: the first bucket whose limit
-    covers it, else the fallback, which must serve any length."""
+    covers it, else the first split that has room for the long requests, else the
+    fallback, which must serve any length."""
 
     # (label, max_seq_len it serves), ascending.
     graph_limits: tuple[tuple[str, int], ...]
     fallback_label: str
+    # Ascending by num_rows. The choice must not depend on the batch size, which
+    # padding changes.
+    splits: tuple[LongRowSplit, ...] = ()
 
     @property
     def capture_labels(self) -> tuple[str, ...]:
-        return tuple(label for label, _ in self.graph_limits) + (self.fallback_label,)
+        return (
+            *(label for label, _ in self.graph_limits),
+            *(split.label for split in self.splits),
+            self.fallback_label,
+        )
 
     def select(self, forward_batch: ForwardBatch) -> str:
         # Only the host mirror is read: a device max would sync every replay.
@@ -68,6 +85,9 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
             for label, limit in self.graph_limits:
                 if max_seq_len <= limit:
                     return label
+            for split in self.splits:
+                if int((lengths > split.rest_limit).sum()) <= split.num_rows:
+                    return split.label
         return self.fallback_label
 
 
