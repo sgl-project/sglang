@@ -3893,6 +3893,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_lens,
                 int(sum(batch.extend_lens)),
             )
+            target_hidden, extra_hidden = self._split_target_hidden(
+                logits_output.hidden_states
+            )
             if self.draft_kv_ring is not None:
                 self.draft_kv_ring.record_floors(
                     batch.reqs,
@@ -3905,12 +3908,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                     extend_lens=ctx_lens,
                     seq_ends=draft_seq_lens + ctx_lens,
                 )
+                # Project and write only the rows the ring keeps. The corrector's
+                # window is its own, so with one every row is written.
+                kept_rows = (
+                    self.draft_kv_ring.extend_kept_rows(batch.extend_lens)
+                    if self.corrector is None
+                    else None
+                )
+                if kept_rows is not None:
+                    target_hidden = target_hidden.index_select(0, kept_rows)
+                    draft_cache_loc = draft_cache_loc[kept_rows]
+                    positions = positions[kept_rows]
+                    ctx_lens = ctx_lens.clamp(max=self.draft_kv_ring.span)
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
-            target_hidden, extra_hidden = self._split_target_hidden(
-                logits_output.hidden_states
-            )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
