@@ -144,17 +144,27 @@ fn prompts_and_labels(
     let Some(items) = request.items.as_ref().and_then(|v| v.value.as_ref()) else {
         return Err(bad("items must be provided"));
     };
-    let query = request.query.as_ref().and_then(|v| v.value.as_ref());
+    // Match Python's item-only scoring when the shared query is omitted.
+    let empty_query = match items {
+        Items::IdsList(_) => Query::Ids(Default::default()),
+        _ => Query::Text(String::new()),
+    };
+    let query = request
+        .query
+        .as_ref()
+        .and_then(|v| v.value.as_ref())
+        .unwrap_or(&empty_query);
     let prompts: Vec<Prompt> = match (query, items) {
-        (Some(Query::Text(query)), Items::Text(item)) => {
+        (_, Items::Text(item)) if item.is_empty() => Vec::new(),
+        (Query::Text(query), Items::Text(item)) => {
             vec![concat_text(query, item, request.item_first)]
         }
-        (Some(Query::Text(query)), Items::Texts(items)) => items
+        (Query::Text(query), Items::Texts(items)) => items
             .items
             .iter()
             .map(|item| concat_text(query, item, request.item_first))
             .collect(),
-        (Some(Query::Ids(query)), Items::IdsList(items)) => items
+        (Query::Ids(query), Items::IdsList(items)) => items
             .items
             .iter()
             .map(|item| {
@@ -401,6 +411,58 @@ mod tests {
         assert!((soft[0] - 0.5).abs() < 1e-9 && soft[2] == 0.0);
         let sharp = scores_from_logprobs(&[0.0, -1.0], true, 0.1);
         assert!(sharp[0] > 0.9999);
+    }
+
+    /// Omitting `query` (or sending `query: null`) defaults to an empty prefix
+    /// matching the item type, empty scalar text returns an empty batch, and
+    /// explicit type mismatches are still rejected.
+    #[test]
+    fn item_only_requests_infer_empty_query() {
+        let parse = |body: &str| {
+            let request: api::OpenAiScoreRequest = serde_json::from_str(body).unwrap();
+            prompts_and_labels(&request, 100)
+        };
+
+        let (prompts, _) = parse(r#"{"items": "candidate", "label_token_ids": [5]}"#)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prompts.as_slice(), [Prompt::Text(t)] if t == "candidate"));
+
+        let (prompts, _) = parse(r#"{"items": ["a", "b"], "label_token_ids": [5]}"#)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prompts.as_slice(),
+            [Prompt::Text(a), Prompt::Text(b)] if a == "a" && b == "b"
+        ));
+
+        let (prompts, _) =
+            parse(r#"{"query": null, "items": [[1, 2], [3]], "label_token_ids": [5]}"#)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            prompts.as_slice(),
+            [Prompt::Ids(a), Prompt::Ids(b)] if a.as_slice() == [1, 2] && b.as_slice() == [3]
+        ));
+
+        assert!(
+            parse(r#"{"items": "", "label_token_ids": [5]}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(r#"{"query": "Q", "items": "", "label_token_ids": [5]}"#)
+                .unwrap()
+                .is_none()
+        );
+
+        let Err((status, message)) =
+            parse(r#"{"query": "Q", "items": [[1, 2]], "label_token_ids": [5]}"#)
+        else {
+            panic!("expected invalid query/items combination error");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("Invalid combination"));
     }
 
     /// `/v1/score` concatenates query and item (item first when asked),
