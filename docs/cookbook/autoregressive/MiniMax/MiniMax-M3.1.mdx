@@ -151,15 +151,73 @@ The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 Mo
 
 ### AMD MI350X / MI355X
 
-- Requires ROCm 7.2 (Triton 3.7); earlier ROCm images are not supported.
+- The deployment panel uses ROCm 7.2 with Triton 3.7. The single-node AgentX example below uses a separate ROCm 10 build.
 - **NVFP4 on MI355X:** the same `MiniMaxAI/MiniMax-M3.1-Flash` checkpoint as on NVIDIA; the routed experts are requantized to MXFP4 while loading.
-- **MXFP4 on MI350X / MI355X:** `amd/MiniMax-M3.1-Flash-Quark-MXFP4` (Quark-quantized), same command as NVFP4 Low-Latency on both; select **MI350X / MXFP4** or **MI355X / MXFP4** in the panel. Only the Low-Latency recipe has been run with this checkpoint.
+- **MXFP4 on MI350X / MI355X:** `amd/MiniMax-M3.1-Flash-Quark-MXFP4` (Quark-quantized), same command as NVFP4 Low-Latency on both; select **MI350X / MXFP4** or **MI355X / MXFP4** in the panel. For long text sessions on MI355X, see [Single-node AgentX](#single-node-agentx-on-four-mi355x-gpus).
 - **One server per four GPUs.** M3.1 NVFP4 on ROCm runs at `--tp 4` or less, and the server refuses a larger TP. On an 8-GPU node, start two servers with `HIP_VISIBLE_DEVICES=0,1,2,3` and `HIP_VISIBLE_DEVICES=4,5,6,7` on different ports, and put the router in front with `--policy cache_aware`. Start each server with `--kv-events-config` on its own port (for example `tcp://*:5557` and `tcp://*:5567`), because the router learns cached prefixes only from those events.
 - **Pick the recipe by concurrency.** Low-Latency is for up to about 32 concurrent requests. High-Throughput is for 48 or more concurrent long multi-turn sessions, such as coding agents, and adds two things to Low-Latency:
   - **Hierarchical KV cache** (`--enable-hierarchical-cache`). At the default ratio of 2, the host pools (main KV, index K and draft KV) take about 350 GB per rank, so one TP4 server needs about 1.4 TB of host memory. On a host with less free memory, the server lowers the ratio until the pools fit in 80% of it. When two servers share a host, lower `--hicache-host-memory-fraction` on each.
   - **FP8 DSpark draft KV cache** (`--speculative-draft-kv-cache-dtype fp8_e4m3`). The same memory holds 9% more tokens. The draft cache only affects which draft tokens get accepted; the target model still verifies every token.
 - **`--prefill-decode-interval 16`** runs 16 decode steps after each prefill batch before the next prefill. With 64 concurrent sessions and HiCache on MI350X, it lowered P90 inter-token latency by about 10% at the cost of about 3% throughput.
-- **High-Throughput on MI355X** sets `--hicache-size 180 --hicache-write-policy write_back` and `HSA_USERPTR_FOR_PAGED_MEM=0`, and keeps the default bf16 draft KV cache. The environment variable backs the HiCache host pools with `hipHostMalloc`; without it the first HiCache write fails with a HIP illegal memory access. 180 GB per rank lets two TP4 servers share one host. With 64 concurrent sessions it reached 90,168 tokens/s per GPU with a P90 TTFT of 1.21 s.
+- **High-Throughput in the MI355X deployment panel** sets `--hicache-size 180 --hicache-write-policy write_back` and `HSA_USERPTR_FOR_PAGED_MEM=0`, and keeps the default bf16 draft KV cache. The environment variable backs the HiCache host pools with `hipHostMalloc`; without it the first HiCache write fails with a HIP illegal memory access. 180 GB per rank lets two TP4 servers share one host. With 64 concurrent sessions it reached 90,168 tokens/s per GPU with a P90 TTFT of 1.21 s.
+
+#### Single-node AgentX on four MI355X GPUs
+
+For 60 concurrent clients, run this Bash example inside the ROCm 10 container below on Linux. It uses Quark MXFP4 weights, NVFP4 target KV and FP8 draft KV. Allow the container to lock 768 GB of host RAM for HiCache, with additional RAM for the server and OS.
+
+```text
+lmsysorg/sglang-staging:nightly-rocm10-mi35x-20261223-446b984@sha256:f9adfa61c3491b9f691d9262049621b9892e8e44f52f3b3d586c09911b78f454
+```
+
+```bash
+cap=68 cache=192
+model=amd/MiniMax-M3.1-Flash-Quark-MXFP4
+export HIP_VISIBLE_DEVICES=0,1,2,3
+export SGLANG_USE_AITER=1 SGLANG_SET_CPU_AFFINITY=0 SGLANG_ROCM_RUNTIME_RESERVE_GB=10
+export SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1 SGLANG_TIMEOUT_KEEP_ALIVE=1800
+export TORCH_BLAS_PREFER_HIPBLASLT=0 ROCM_QUICK_REDUCE_QUANTIZATION=NONE
+export HSA_USERPTR_FOR_PAGED_MEM=0 HSA_NO_SCRATCH_RECLAIM=0
+export DEBUG_HIP_DYNAMIC_QUEUES=0 DEBUG_HIP_IGNORE_STREAM_PRIORITY=0
+export PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.95 RAYON_NUM_THREADS=8
+export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
+
+graphs=()
+for size in {1..16} {18..32..2} {36..96..4}; do
+  if ((size <= cap)); then graphs+=("$size"); fi
+done
+
+python3 -m sglang.launch_server \
+  --model-path "$model" --served-model-name "$model" --trust-remote-code \
+  --language-model-only --tensor-parallel-size 4 --fp8-gemm-backend aiter \
+  --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 \
+  --speculative-algorithm DSPARK --speculative-dspark-block-size 7 \
+  --speculative-use-block-verification --speculative-draft-kv-cache-dtype fp8_e4m3 \
+  --enable-hierarchical-cache --hicache-size "$cache" --hicache-write-policy write_back \
+  --schedule-policy uniboost --chunked-prefill-size 32768 --mem-fraction-static 0.89 \
+  --max-running-requests "$cap" --cuda-graph-max-bs-decode "$cap" \
+  --cuda-graph-bs-decode "${graphs[@]}" --cuda-graph-backend-prefill breakable \
+  --cuda-graph-max-bs-prefill 2048 --tokenizer-worker-num 8 --watchdog-timeout 3600 \
+  --enable-metrics --host 127.0.0.1 --port 30000
+```
+
+Set concurrency on the client. For a different load, change `cap` (active requests) and `cache` (GB per rank) at the top of the command. Total host cache is four times `cache`.
+
+| Clients | `cap` | `cache` |
+| ---: | ---: | ---: |
+| 1 or 4 | 12 | 64 |
+| 8 | 16 | 64 |
+| 16 | 24 | 128 |
+| 32 | 40 | 128 |
+| 56 | 64 | 240 |
+| 60 | 68 | 192 |
+| 62 | 72 | 192 |
+| 64 | 72 | 240 |
+| 72 | 80 | 240 |
+| 88 | 96 | 240 |
+| 112 | 60 | 350 |
+
+- **88 clients** — add `--prefill-decode-interval 2`.
+- **112 clients** — change the export to `HSA_USERPTR_FOR_PAGED_MEM=1` and add `--prefill-decode-interval 6 --min-free-slots-delay 8`. This throughput setting uses 1,400 GB of host cache and queues requests beyond the 60 active slots, increasing time to first token.
 
 ## 3. Advanced Usage
 
