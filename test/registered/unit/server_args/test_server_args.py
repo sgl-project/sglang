@@ -2099,6 +2099,37 @@ class TestLoraForwardDomains(unittest.TestCase):
                     check_lora_server_args(args)
 
 
+class TestLoraDrainWaitThreshold(CustomTestCase):
+    def test_rejects_draining_with_pipeline_parallelism(self):
+        for lora_args in (
+            dict(enable_lora=True, max_lora_rank=8, lora_target_modules=["down_proj"]),
+            dict(lora_paths=["adapter=/adapters/a"]),
+        ):
+            with self.subTest(lora_args=lora_args):
+                args = ServerArgs(
+                    model_path="dummy",
+                    pp_size=2,
+                    lora_drain_wait_threshold=0.2,
+                    **lora_args,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "--lora-drain-wait-threshold.*--pp-size"
+                ):
+                    check_lora_server_args(args)
+
+    def test_accepts_supported_parallel_configs(self):
+        for pp, tp, threshold in ((1, 2, 0.2), (2, 1, 0.0)):
+            with self.subTest(pp=pp, tp=tp, threshold=threshold):
+                args = ServerArgs(
+                    model_path="dummy",
+                    lora_paths=["adapter=/adapters/a"],
+                    pp_size=pp,
+                    tp_size=tp,
+                    lora_drain_wait_threshold=threshold,
+                )
+                check_lora_server_args(args)
+
+
 class TestLoadBalanceMethod(unittest.TestCase):
     def _load_balance_args(self, **kwargs):
         server_args = ServerArgs(model_path="dummy", **kwargs)
