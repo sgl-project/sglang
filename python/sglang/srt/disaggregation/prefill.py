@@ -731,6 +731,17 @@ class PrefillBootstrapQueue:
         else:
             self.scheduler.kv_checksum_computer = None
 
+        if self.pp_size != 1 or get_memory().enable_unified_memory:
+            self.can_send_kv_on_transfer_info = False
+        elif defers_decode_allocation():
+            self.can_send_kv_on_transfer_info = True
+        else:
+            self.can_send_kv_on_transfer_info = (
+                transfer_backend in (TransferBackend.MOONCAKE, TransferBackend.NIXL)
+                and not self.kv_manager.enable_staging
+                and scheduler.kv_checksum_computer is None
+            )
+
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
@@ -1918,19 +1929,22 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
-                if defers_decode_allocation():
-                    if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
-                        if auxiliary_output is None or answered_by_prefill(
-                            req,
-                            disaggregation_mode=self.disaggregation_mode,
-                            transfer_backend=self.transfer_backend,
-                        ):
-                            self.send_kv_on_transfer_info(req)
+                if (
+                    req.pending_bootstrap
+                    and self.disagg_prefill_bootstrap_queue.can_send_kv_on_transfer_info
+                ):
+                    if auxiliary_output is None or answered_by_prefill(
+                        req,
+                        disaggregation_mode=self.disaggregation_mode,
+                        transfer_backend=self.transfer_backend,
+                    ):
+                        self.send_kv_on_transfer_info(req)
+                        if defers_decode_allocation():
                             req.disagg_kv_sender.signal_decode_readiness()
-                        else:
-                            held_final_sends.append(req)
                     else:
-                        req.disagg_kv_sender.signal_decode_readiness()
+                        held_final_sends.append(req)
+                elif defers_decode_allocation():
+                    req.disagg_kv_sender.signal_decode_readiness()
                 if get_parallel().pp_size > 1:
                     # The checkpoint may have rebound the row to the slots of a
                     # chunk launched after this request. The request's next send,
@@ -2011,7 +2025,8 @@ class SchedulerDisaggregationPrefillMixin:
             for req in held_final_sends:
                 if req.pending_bootstrap:
                     self.send_kv_on_transfer_info(req)
-                    req.disagg_kv_sender.signal_decode_readiness()
+                    if defers_decode_allocation():
+                        req.disagg_kv_sender.signal_decode_readiness()
                 else:
                     self.send_kv(req)
 
@@ -2100,6 +2115,7 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 if (
                     poll == KVPoll.WaitingForInput
+                    and defers_decode_allocation()
                     and req.disagg_kv_sender.consume_dropped_for_decode_prefix()
                 ):
                     req.kv_sent_on_transfer_info = False
@@ -2129,8 +2145,8 @@ class SchedulerDisaggregationPrefillMixin:
                     # slot so they can prefill, including peers still waiting
                     # for a metadata buffer in the bootstrap queue.
                     # It also serves a refused admission pass: no second yield.
-                    self.prefill_admission_no_token = False
-                    self.optimistic_release_and_requeue(req)
+                    if self.optimistic_release_and_requeue(req):
+                        self.prefill_admission_no_token = False
                 elif (
                     poll == KVPoll.Bootstrapping
                     and not defers_decode_allocation()
@@ -2139,12 +2155,11 @@ class SchedulerDisaggregationPrefillMixin:
                     # Admission refused a request for lack of KV. A bootstrapped
                     # one holds its decode reservation while parked KV keeps it
                     # out: one parked request yields per refused pass.
-                    self.prefill_admission_no_token = False
                     if (
                         self.has_bootstrapped_waiting_req()
                         or self.has_bootstrapped_parked_chunk()
-                    ):
-                        self.optimistic_release_and_requeue(req)
+                    ) and self.optimistic_release_and_requeue(req):
+                        self.prefill_admission_no_token = False
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
@@ -2336,27 +2351,32 @@ class SchedulerDisaggregationPrefillMixin:
             self.handle_bootstrap_failure(req)
             return False
 
-    def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, and unified memory
-        may move the rows a held send pins."""
-        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
-
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
-        If decode reports a non-zero cached prefix, the speculative zero-prefix
-        send is dropped and rebuilt on the scheduler thread with that prefix."""
+        Early allocation trims the cached prefix on arrival. Deferred allocation
+        rebuilds the speculative send on the scheduler if decode reports a prefix."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
-        req.disagg_kv_sender.set_speculative_zero_prefix(True)
-        try:
+        sender = req.disagg_kv_sender
+        if defers_decode_allocation():
+            sender.set_speculative_zero_prefix(True)
+            try:
+                self.send_kv(req)
+            finally:
+                sender.set_speculative_zero_prefix(False)
+        else:
+            record = sender.kv_mgr.send_record(sender.bootstrap_room)
+            sender.held_sends = record.held = []
             self.send_kv(req)
-        finally:
-            req.disagg_kv_sender.set_speculative_zero_prefix(False)
         req.kv_sent_on_transfer_info = True
 
     def finish_bootstrap_after_send(self: Scheduler, req: Req) -> None:
         """The room left Bootstrapping with the held send queued, or failed; only
         the bookkeeping is left."""
+        if get_disagg().disaggregation_decode_allocation_policy == "early":
+            sender = req.disagg_kv_sender
+            if sender.kv_mgr.is_dummy_cp_rank:
+                sender.kv_mgr.update_status(sender.bootstrap_room, KVPoll.Success)
         req.time_stats.set_bootstrap_done_time()
         req.pending_bootstrap = False
 
@@ -2779,8 +2799,15 @@ class SchedulerDisaggregationPrefillMixin:
                 )
         req.start_send_idx = end_idx
 
-    def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
-        """Release KV cache and requeue an optimistic prefill request."""
+    def optimistic_release_and_requeue(self: Scheduler, req: Req) -> bool:
+        """Return whether this attempt released its KV for another request."""
+        if req.kv_sent_on_transfer_info:
+            if not req.disagg_kv_sender.try_withdraw(
+                self.attn_cp_cpu_group, self.attn_tp_cpu_group
+            ):
+                return False
+            req.kv_sent_on_transfer_info = False
+
         if not req.try_restore_grammar():
             reason = FINISH_ABORT(
                 "Cannot restore grammar for optimistic prefill retry.",
@@ -2790,7 +2817,7 @@ class SchedulerDisaggregationPrefillMixin:
             self.request_retirer.abort(
                 req, reason=reason, finished_reason=reason.to_json()
             )
-            return
+            return True
 
         max_attempts = get_disagg().optimistic_prefill_attempts
         # Publish the computed prefix before releasing it. A write-through cache
@@ -2850,3 +2877,4 @@ class SchedulerDisaggregationPrefillMixin:
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
             move([req], self.waiting_queue, at=0)
+        return True

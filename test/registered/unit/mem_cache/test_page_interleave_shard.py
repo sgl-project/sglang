@@ -1637,6 +1637,7 @@ class TestShardSendFilter(CustomTestCase):
             sender = SimpleNamespace(
                 kv_mgr=SimpleNamespace(kv_shard_rank=rank, kv_shard_size=N),
                 curr_idx=0,
+                held_sends=None,
                 num_kv_indices=len(pages),
             )
             skips = [

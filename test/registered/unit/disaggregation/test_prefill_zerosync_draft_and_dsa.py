@@ -110,6 +110,9 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             )
             sched = pf.SchedulerDisaggregationPrefillMixin()
             sched.spec_algorithm, sched.chunked_req = spec, req if chunked else None
+            sched.disagg_prefill_bootstrap_queue = NS(
+                can_send_kv_on_transfer_info=False
+            )
             sched.disagg_prefill_transfer_queue = Mock()
             sched.batch_result_processor = Mock()
             sched.batch_result_processor.snapshot_auxiliary_output_starts.return_value = []
