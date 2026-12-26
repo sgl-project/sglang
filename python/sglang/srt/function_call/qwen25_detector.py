@@ -1,6 +1,5 @@
 import json
 import logging
-import re
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -24,7 +23,8 @@ class Qwen25Detector(BaseFormatDetector):
     ```
 
     Key Components:
-    - Tool Call Tags: `<tool_call>` and `</tool_call>` wrap each individual call
+    - Tool Call Tags: `<tool_call>` and `</tool_call>` wrap each individual call.
+      The newline before the closing tag is optional.
     - Function Call Object: JSON object with "name" and "arguments" fields
 
     Reference: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct?chat_template=default
@@ -38,7 +38,7 @@ class Qwen25Detector(BaseFormatDetector):
         self.bot_token = "<tool_call>\n"
         self.eot_token = "\n</tool_call>"
         self.tool_call_separator = "\n"
-        self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        self._expecting_close = False
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a Qwen 2.5 format tool call."""
@@ -52,25 +52,40 @@ class Qwen25Detector(BaseFormatDetector):
         :param tools: List of available tools.
         :return: StreamingParseResult with normal text and parsed tool calls.
         """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-        if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+        prefix, *blocks = text.split(self.bot_token)
+        if not blocks:
+            return StreamingParseResult(normal_text=text)
 
-        # Find all <tool_call>\n...\n</tool_call> blocks
-        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
-        match_result_list = re.findall(pattern, text, re.DOTALL)
+        # A closing tag inside a JSON string is part of the argument.
+        decoder = json.JSONDecoder()
         calls = []
-        for match_result in match_result_list:
+        for block in blocks:
+            block = block.lstrip()
             try:
-                parsed_call = json.loads(match_result.strip())
-                calls.extend(self.parse_base_json(parsed_call, tools))
+                parsed_call, end = decoder.raw_decode(block)
             except json.JSONDecodeError as e:
-                logger.warning(
-                    f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}"
-                )
+                logger.warning("Failed to parse tool call: %s", e)
                 continue
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+            if block[end:].lstrip().startswith(self.eot_token.lstrip()):
+                calls.extend(self.parse_base_json(parsed_call, tools))
+        return StreamingParseResult(normal_text=prefix.strip(), calls=calls)
+
+    def _consume_close(self, *, finished: bool = False) -> bool:
+        """Wait for the end tag and distinguish a call separator from text."""
+        tail = self._buffer.lstrip()
+        close = self.eot_token.lstrip()
+        if tail.startswith(close):
+            suffix = tail[len(close) :]
+            next_call = self.tool_call_separator + self.bot_token
+            if not finished and next_call.startswith(suffix):
+                return False
+            if suffix == self.tool_call_separator or suffix.startswith(next_call):
+                suffix = suffix[len(self.tool_call_separator) :]
+            self._buffer = suffix
+        elif close.startswith(tail):
+            return False
+        self._expecting_close = False
+        return True
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
@@ -79,43 +94,41 @@ class Qwen25Detector(BaseFormatDetector):
         Streaming incremental parsing for Qwen 2.5 tool calls.
         Uses base class implementation with buffering to handle partial end tokens.
         """
-        result = super().parse_streaming_increment(new_text, tools)
+        self._buffer += new_text
+        # Only the tag immediately following a completed JSON value is markup.
+        if self._expecting_close and not self._consume_close():
+            return StreamingParseResult()
 
-        # Handle partial end tokens that are streamed character by character
-        if result.normal_text:
-            self._normal_text_buffer += result.normal_text
+        # The base parser strips end tokens from plain text. Delegate only
+        # when we have an opening tag, including for the next parallel call.
+        start = self._buffer.find(self.bot_token)
+        if start == -1:
+            if self._ends_with_partial_token(self._buffer, self.bot_token):
+                return StreamingParseResult()
+            text, self._buffer = self._buffer, ""
+            return StreamingParseResult(normal_text=text)
 
-            # Check if buffer contains complete end token (without leading newline)
-            end_token_without_newline = self.eot_token[1:]  # "</tool_call>"
-            if end_token_without_newline in self._normal_text_buffer:
-                cleaned_text = self._normal_text_buffer.replace(
-                    end_token_without_newline, ""
-                )
-                self._normal_text_buffer = ""
-                result.normal_text = cleaned_text
-            else:
-                # Check if buffer might contain partial end token at the end
-                partial_match_len = self._ends_with_partial_token(
-                    self._normal_text_buffer, end_token_without_newline
-                )
-
-                if partial_match_len:
-                    # Keep potential partial match in buffer, return the rest
-                    result.normal_text = self._normal_text_buffer[:-partial_match_len]
-                    self._normal_text_buffer = self._normal_text_buffer[
-                        -partial_match_len:
-                    ]
-                else:
-                    # No partial match, return all buffered text
-                    result.normal_text = self._normal_text_buffer
-                    self._normal_text_buffer = ""
-
+        # Text before a tagged call is content, even if it contains a literal
+        # closing tag or an untagged JSON example between two calls.
+        prefix, self._buffer = self._buffer[:start], self._buffer[start:]
+        previous_id = self.current_tool_id
+        result = super().parse_streaming_increment("", tools)
+        result.normal_text = prefix + result.normal_text
+        # The base parser advances the tool index after consuming the JSON.
+        self._expecting_close = (
+            self.current_tool_id > 0 and self.current_tool_id != previous_id
+        )
         return result
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        # The stream is over, so a held-back prefix of the end token is plain text.
-        normal_text, self._normal_text_buffer = self._normal_text_buffer, ""
-        return StreamingParseResult(normal_text=normal_text)
+        # Flush a possible opening prefix, but not trailing markup or an
+        # unfinished tool call.
+        if self._expecting_close and not self._consume_close(finished=True):
+            return StreamingParseResult()
+        if self.bot_token in self._buffer:
+            return StreamingParseResult()
+        text, self._buffer = self._buffer, ""
+        return StreamingParseResult(normal_text=text)
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
