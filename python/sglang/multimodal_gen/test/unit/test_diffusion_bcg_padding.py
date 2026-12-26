@@ -1303,6 +1303,34 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         self.assertEqual(captured_widths, {64, 128})
         self.assertEqual(len(runner.captures), 2)
 
+    def test_flux_reference_kv_stays_request_local_during_warmup_and_serving(self):
+        runner = _FakeBCGRunner()
+        model = MagicMock()
+        for warmup in (True, False):
+            for cache in ({}, {0: (torch.ones(1), torch.zeros(1))}):
+                with (
+                    self.subTest(warmup=warmup, populated=bool(cache)),
+                    patch.object(
+                        denoising_module, "in_warmup_forward", return_value=warmup
+                    ),
+                ):
+                    result = self.stage._bcg_run(
+                        runner, {"reference_kv_cache": cache}, model
+                    )
+                    self.assertIs(result, model.return_value)
+                    self.assertIs(model.call_args.kwargs["reference_kv_cache"], cache)
+        self.assertEqual(runner.capture_calls, 0)
+        self.assertIsNone(runner.last_kwargs)
+
+    def test_flux_without_reference_cache_still_uses_graphs(self):
+        runner = _FakeBCGRunner()
+        with (
+            self._patch_buckets(64),
+            patch.object(denoising_module, "in_warmup_forward", return_value=True),
+        ):
+            for kwargs in ({}, {"reference_kv_cache": None}):
+                self.assertTrue(self.stage._bcg_run(runner, kwargs, self.flux_model))
+
     def test_flux_unmasked_conditioning_keeps_one_signature_for_all_buckets(self):
         # FLUX attends to all 512 T5 tokens, including tokenizer padding.
         # Adding unmasked tokens would change attention and generated pixels.

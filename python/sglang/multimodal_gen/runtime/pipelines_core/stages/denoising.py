@@ -2871,6 +2871,11 @@ class DenoisingStage(PipelineStage):
         captured. Serving just replays (or runs eager for an uncaptured
         signature, never capturing).
         """
+        # FLUX.2 Klein fills even an initially empty cache during warmup.
+        # A replay would reuse the warmup image's K/V across requests.
+        if call_kwargs.get("reference_kv_cache") is not None:
+            return current_model(**call_kwargs)
+
         if in_warmup_forward():
             for bucket in self._bcg_text_buckets():
                 runner.capture(
