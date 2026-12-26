@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import io
 import logging
-import pickle
 import struct
 import threading
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Protocol, Tuple
@@ -708,7 +706,7 @@ class RustMmProcessor:
             MM_TRANSPORT_STATS.record_shm(stub=feature)
             # The worker placed this item's buffer in a named POSIX segment
             # (see `_use_feature_shm`). Build the stub in its
-            # post-`__setstate__` form: rank 0 never pickle-roundtrips its
+            # post-`__setstate__` form: rank 0 never transmits its
             # own copy, and `materialize()` needs the mapped view.
             stub = ShmPointerMMData.__new__(ShmPointerMMData)
             stub.__setstate__(
@@ -739,36 +737,12 @@ class RustMmProcessor:
         )
 
 
-def _tensor_from_bytes(data, dtype, shape):
-    import torch
-
-    return torch.from_numpy(data).view(dtype).reshape(shape)
-
-
-class _OutOfBandPickler(pickle.Pickler):
-    """Hands each CPU tensor's bytes to the buffer callback, in place of torch's
-    own pickling, which copies them through `torch.save` while holding the GIL."""
-
-    def reducer_override(self, obj):
-        import torch
-
-        if (
-            type(obj) is torch.Tensor
-            and obj.device.type == "cpu"
-            and obj.layout == torch.strided
-            and not obj.is_quantized
-        ):
-            data = obj.detach().contiguous().reshape(-1).view(torch.uint8).numpy()
-            return _tensor_from_bytes, (data, obj.dtype, tuple(obj.shape))
-        return NotImplemented
-
-
 class PythonMmFallback:
     """Runs SGLang's Python MM processor on the Rust MM workers, for a model with
     no Rust pipeline."""
 
-    # Payload: u64 buffer count, u64 pickle length, u64 length per buffer, the
-    # pickle, then each out-of-band buffer at an offset aligned to this.
+    # Payload: u64 buffer count, u64 metadata length, u64 length per buffer, the
+    # MessagePack metadata, then each out-of-band buffer at an offset aligned to this.
     PAYLOAD_ALIGN = 64
 
     def __init__(
@@ -829,15 +803,15 @@ class PythonMmFallback:
 
     @classmethod
     def wrap(cls, output) -> bytes:
-        buffers = []
-        stream = io.BytesIO()
-        pickler = _OutOfBandPickler(stream, protocol=5, buffer_callback=buffers.append)
-        pickler.dump(output)
-        raws = [buffer.raw() for buffer in buffers]
+        from sglang.srt.multimodal.wire import RingEncoder
+
+        encoder = RingEncoder()
+        metadata = encoder.encode(output)
+        raws = encoder.buffers
         lengths = (raw.nbytes for raw in raws)
-        header = struct.pack(f"<{2 + len(raws)}Q", len(raws), stream.tell(), *lengths)
-        parts = [header, stream.getbuffer()]
-        offset = len(header) + stream.tell()
+        header = struct.pack(f"<{2 + len(raws)}Q", len(raws), len(metadata), *lengths)
+        parts = [header, metadata]
+        offset = len(header) + len(metadata)
         for raw in raws:
             pad = -offset % cls.PAYLOAD_ALIGN
             parts += (bytes(pad), raw)
@@ -846,16 +820,21 @@ class PythonMmFallback:
 
     @classmethod
     def unwrap(cls, buffers):
-        """Rebuilds the output with its tensors viewing the ring buffer: no copy
-        and no torch unpickling on the scheduler thread."""
+        """Decode MessagePack metadata and view tensor bytes in the ring buffer."""
         payload = memoryview(buffers["mm.feature.0"]).cast("B")
-        count, pickle_len = struct.unpack_from("<2Q", payload)
+        from sglang.srt.multimodal.wire import RingDecoder
+
+        count, meta_len = struct.unpack_from("<2Q", payload)
+        if 16 + 8 * count + meta_len > len(payload):
+            raise ValueError("Truncated MM ring metadata")
         lengths = struct.unpack_from(f"<{count}Q", payload, 16)
         start = 16 + 8 * count
-        offset = start + pickle_len
+        offset = start + meta_len
         oob = []
         for length in lengths:
             offset += -offset % cls.PAYLOAD_ALIGN
+            if offset + length > len(payload):
+                raise ValueError("Truncated MM tensor")
             oob.append(payload[offset : offset + length])
             offset += length
-        return pickle.loads(payload[start : start + pickle_len], buffers=oob)
+        return RingDecoder(oob).decode(payload[start : start + meta_len])

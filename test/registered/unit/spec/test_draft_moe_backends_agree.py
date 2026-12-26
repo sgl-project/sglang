@@ -134,7 +134,7 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         )
         target_output = SimpleNamespace(
             iteration_ids=None,
-            logits_output=SimpleNamespace(hidden_states=None),
+            logits_output=SimpleNamespace(hidden_states=None, mm_input_embeds=None),
             next_token_ids=None,
             new_seq_lens=None,
         )

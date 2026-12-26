@@ -185,6 +185,21 @@ enum Decision {
     AdminKeyMissing,
 }
 
+/// Probe and scrape routes, which never carry a key: Python's `PROBE_PATHS`.
+const PROBE_PATHS: [&str; 5] = [
+    "/health",
+    "/health_generate",
+    "/liveness",
+    "/ready",
+    "/metrics",
+];
+
+/// Python's `is_probe_path`: an exact match (the metrics route also serves
+/// `/metrics/...`), so a path that only starts like a probe is still checked.
+pub(super) fn is_probe_path(path: &str) -> bool {
+    PROBE_PATHS.contains(&path) || path.starts_with("/metrics/")
+}
+
 /// Python's `decide_request_auth`.
 fn decide(
     method: &Method,
@@ -193,13 +208,7 @@ fn decide(
     authorization: Option<&str>,
     keys: &ApiKeys,
 ) -> Decision {
-    // Probes and scrapes never carry a key.
-    if method == Method::OPTIONS
-        || path.starts_with("/health")
-        || path.starts_with("/liveness")
-        || path.starts_with("/ready")
-        || path.starts_with("/metrics")
-    {
+    if method == Method::OPTIONS || is_probe_path(path) {
         return Decision::Allowed;
     }
     let required = match level {
@@ -430,6 +439,7 @@ mod tests {
             rust_server_endpoints: vec![RustServerEndpoint {
                 dp_rank: 1,
                 endpoint: url,
+                tls_endpoint: None,
                 peer_token: None,
             }],
             ..Default::default()

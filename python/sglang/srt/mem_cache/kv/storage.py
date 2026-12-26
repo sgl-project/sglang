@@ -1182,7 +1182,6 @@ class KVStorage:
             # The table gather is a fresh tensor, and so is a cat: the state
             # band's ledger keeps it without a copy of its own.
             state = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
-        self._allocator.set_latest_forward_done_event(forward_done)
         self._allocator.set_inflight_forward(
             forward_done,
             written_tokens,

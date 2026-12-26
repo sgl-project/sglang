@@ -52,7 +52,7 @@ docker run --gpus all \
 
 **AMD GPUs (ROCm)**
 
-AMD uses the daily-updated `lmsysorg/sglang-rocm` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm/tags). We recommend the ROCm 7.2 version.
+AMD uses the daily-updated `lmsysorg/sglang-rocm-nightly` images. You can find the latest images on [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang-rocm-nightly/tags); the dated tags below predate the repository split and stay in `lmsysorg/sglang-rocm`. We recommend the ROCm 7.2 version.
 
 For example:
 - **MI355X** → `lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028`
@@ -132,7 +132,7 @@ import { benchmarks } from "/src/snippets/configs/deepseek-ai/deepseek-v4-benchm
   For a runnable end-to-end example, see the [DeepSeek-V4-Flash demo notebook](https://github.com/sgl-project/sglang/blob/main/docs/demo/deepseek_v4_flash.ipynb).
 </Note>
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> (top of the command box):</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li style={{marginBottom: "0.2rem"}}><strong>Python / Docker</strong> — bare <code>sglang serve …</code> for an existing SGLang env, or a <code>docker run … sglang serve …</code> wrap against the per-hardware image from the <a href="#install">Install SGLang</a> panel above.</li>
@@ -158,7 +158,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> reuse <strong>Python / Docker</strong> · <strong>Copy</strong> · <strong>cURL</strong> · <strong>Env</strong> from the Deploy panel, plus one extra:</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li><strong>Submit ↗</strong> — opens a pre-filled GitHub issue so you can land your override combo as a new verified cookbook cell. Shown only while the badge says <strong>Not Verified</strong>; click it once you've actually run the command on your hardware and confirmed it works.</li>
@@ -206,7 +206,7 @@ import { agentx } from "/src/snippets/agentx/deepseek-ai/deepseek-v4.jsx";
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731">DeepSeek-V4-Flash-0731</a></strong></td>
-      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}><strong>304</strong></td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}><strong>304B</strong></td>
       <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>13B</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Flash Official (0731), with a bundled DSpark draft head; verified on 8×B200, 4×GB300, and 4×H200, plus A3 (ModelSlim W8A8) and 950PR/DT (FP8)</td>
     </tr>
@@ -315,7 +315,7 @@ This BF16 setting applies only to the compressed attention state pools and reduc
 **EPLB + Waterfill (Experimental)**
 
 For recorded/static EPLB reproduction, first record an expert-distribution file by following
-[Capture expert selection distribution in MoE models](../../../docs/basic_usage/native_api.mdx#capture-expert-selection-distribution-in-moe-models).
+[Capture expert selection distribution in MoE models](../../../docs/basic_usage/native_api#capture-expert-selection-distribution-in-moe-models).
 For reproduction runs, use the generated `expert_distribution_recorder_*.pt` as
 the initial expert location. **Please checkout to latest main branch for this feature.**
 
@@ -880,7 +880,7 @@ Adjustments are not in the commands below. Add them when they apply:
 
 - `--cuda-graph-backend-prefill breakable` at concurrency 1–4.
 - `--enable-amd-monokernel` at concurrency 1.
-- `--enable-prefill-cp --cp-strategy interleave --enable-cp-decode-attn-tp` on the TP-only commands at concurrency 16 and above. Prefill context parallelism splits each prompt across all eight ranks (CP size = TP size).
+- `--enable-prefill-cp --cp-strategy interleave --cp-decode-attn-mode tp` on the TP-only commands at concurrency 16 and above. Prefill context parallelism splits each prompt across all eight ranks (CP size = TP size).
 - `SGLANG_DSV4_GROUPED_ASM=1` on the TP-only commands at concurrency 16 and above — the kernel needs at least 16 requests per draft token.
 - At concurrency 384 on the MegaMoE command: `--prefill-decode-interval 20`, `SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR=1024`, and `AITER_MEGA_FIXED_SLOT_MAX_MTPR=2047`.
 
@@ -892,7 +892,7 @@ SGLANG_USE_ROCM700A=0 \
 TORCH_BLAS_PREFER_HIPBLASLT=1 \
 SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton \
 AITER_BF16_FP8_MOE_BOUND=0 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -934,7 +934,7 @@ SGLANG_SHARED_EXPERT_TP1=1 \
 SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
 SGLANG_DP_USE_GATHERV=1 \
 SGLANG_DP_USE_REDUCE_SCATTER=1 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -988,7 +988,7 @@ SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD=1 \
 SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE=7 \
 SGLANG_DP_USE_REDUCE_SCATTER=0 \
 GPU_MAX_HW_QUEUES=5 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --tp 8 \
@@ -1047,7 +1047,7 @@ docker run \
     --network host --ipc=host --shm-size 32g \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261019 \
-    python3 -m sglang.launch_server <role args below>
+    sglang serve <role args below>
 ```
 
 Use this image for the **MI355X Pro / Pro Official FP4 multi-node** workers and router, including the additional concurrency points below. The Deployment and Playground Docker outputs select it for all three PD roles. It supports the documented `SGLANG_DSV4_DENSE_MXSCALE` setting. `--network host` replaces the single-node `-p` mapping because the two roles run on different hosts.
@@ -1100,7 +1100,7 @@ MORI_SHMEM_HEAP_SIZE=8G \
 SGLANG_DSV4_UNIFIED_KV_FP8=1 \
 SGLANG_DP_USE_REDUCE_SCATTER=0 \
 UMBP_STANDALONE_ADDRESS=unix:///tmp/umbp/standalone.grpc.sock \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --host 0.0.0.0 --port 6100 \
@@ -1152,7 +1152,7 @@ SGLANG_SHARED_EXPERT_TP1=1 \
 SGLANG_DP_SHARED_EXPERT_LOCAL=1 \
 SGLANG_DP_USE_GATHERV=1 \
 MORI_MAX_DISPATCH_TOKENS_DECODE=256 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
   --trust-remote-code \
   --host 0.0.0.0 --port 6100 \

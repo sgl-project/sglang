@@ -137,6 +137,23 @@ revision returns `400`; a non-current revision returns `409` with
 `stale_revision`. Workers created by static or Kubernetes discovery are
 read-only.
 
+To start with no workers and manage all workers through this API, omit both
+`--worker-urls` and `--service-discovery`:
+
+```bash
+sgl-router --model-id Qwen/Qwen3-0.6B --policy power_of_two \
+  --worker-management-api-key "$ROUTER_MANAGEMENT_KEY"
+```
+
+The Router stays running with an empty pool; inference returns `503` until a
+worker is registered. Use `POST /workers` to add workers after startup. Removing
+the last worker leaves the API available for later registrations. The model and
+tokenizer configuration is still required as usual.
+
+Liveness stays `200` while an empty pool keeps readiness at `503`. Register the
+first worker through a per-replica address rather than a Service that excludes
+unready replicas.
+
 Worker control state is local to one Router process. It is not persisted or
 replicated, so a Router restart loses API-created records and each Router
 replica has independent state. Follow-up `GET`, `PUT`, and `DELETE` requests
@@ -190,14 +207,28 @@ under reorg) or per group in a bucket file:
   (`--session-id-header`, default `x-session-id`) on the engine they are bound
   to. Any stage, including decode via a bucket file.
 
-Both affinity policies fall back to `power_of_two` among the remaining engines
-when there is no preferred engine or it fails admission. With
+On a `cache_aware` cold miss (no admitted prefix owner), replicas with known
+coordinates (`--replica-index`/`--replica-count`, or peer-discovered via
+`--kv-peer-selector`) stripe deterministically over the full
+URL-sorted pool using Router-local in-flight load alone (unified `(pod, rank)`
+striping for unkeyed `--dp-aware` round-robin prefills on uniform multi-rank
+pools); unpositioned replicas fall back to `power_of_two`. With
 `--affinity-mode prefer` (default) the preferred engine wins whenever it is
-admitted. With `--affinity-mode balanced` the router also samples an
+admitted. With `--affinity-mode balanced` the router also checks an
 alternative and switches only when the preferred engine's load exceeds both
-`alternative * --affinity-load-factor` (default 2) and
+`alternative * --affinity-load-factor` (default 4) and
 `alternative + --affinity-load-gap`, measured by `--affinity-balanced-by`
-(`prefill-tokens` by default, or `running-requests`).
+(`prefill-tokens` by default, `running-requests`, or `queue-ms`). On pools with
+shared prefix storage, `queue-ms` checks every admitted alternative and compares
+fresh prefill queue estimates without charging for full prompt recomputation
+(default gap 1500 ms).
+
+Under `prefill-tokens` both sides include this request's own uncached tokens,
+which on the alternative is the whole prompt, so the bar is roughly
+`--affinity-load-factor * (alternative_waiting + prompt_tokens)` and scales with
+prompt length, as does the cost of a wrong move: one full re-prefill.
+Long-prompt, high-reuse traffic wants a higher factor than the default; see the
+tuning section of the [DP/DPA router guide](https://docs.sglang.ai/docs/advanced_features/dp_dpa_router_guide#tuning-balanced-affinity).
 
 Admission flags set per-engine caps; an engine at a cap is skipped:
 

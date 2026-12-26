@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32, round_bf16_to_fp32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -140,6 +141,12 @@ def flux3_video_qknorm_rope(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if not can_use_flux3_video_qknorm_rope(qkv, cos, sin):
         raise ValueError("unsupported FLUX 3 video QK-norm + RoPE input")
+    return _launch(qkv, cos, sin, eps)
+
+
+# Grad mode is not part of a launch signature. Validate it before replay.
+@replay_launches
+def _launch(qkv, cos, sin, eps):
     q, k, v = _fake(qkv, cos, sin)
     rows = q.numel() // 64
     with torch.cuda.device(qkv.device):

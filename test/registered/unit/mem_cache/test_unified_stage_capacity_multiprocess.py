@@ -12,7 +12,7 @@ from test_unified_stage_capacity import (
 
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
     build_unified_bundle,
@@ -144,10 +144,8 @@ class TestStageRequestLimits(CustomTestCase):
         reject, or auto-truncate, a prompt between their own limits alike."""
         import tempfile
 
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(_limits_worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
+            fork_ranks(_limits_worker, args=(tmp + "/rendezvous",), nprocs=2)
 
 
 # A FULL-only stage, as an uneven layer split can leave beside a FULL + window one.
@@ -237,14 +235,11 @@ class TestStageShares(CustomTestCase):
     def _spawn(self, geometries, unlike):
         import tempfile
 
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(
+            fork_ranks(
                 _stage_shares_worker,
                 args=(tmp + "/rendezvous", geometries, unlike),
                 nprocs=2,
-                join=True,
             )
 
     def test_stages_with_unlike_sub_pools_fail_alike_at_startup(self):
@@ -432,15 +427,12 @@ class TestStageCapacityInThePipelineLoop(CustomTestCase):
         requests; with invariant checks on, their decision digests match."""
         import tempfile
 
-        import torch.multiprocessing as mp
-
         for level in (0, 2):
             with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
-                mp.spawn(
+                fork_ranks(
                     _loop_worker,
                     args=(tmp + "/rendezvous", level, None),
                     nprocs=3,
-                    join=True,
                 )
 
     def test_a_stage_that_drifts_fails_its_digest_check(self):
@@ -449,12 +441,10 @@ class TestStageCapacityInThePipelineLoop(CustomTestCase):
         import os
         import tempfile
 
-        import torch.multiprocessing as mp
-
         with tempfile.TemporaryDirectory() as tmp:
             path = tmp + "/rendezvous"
             with self.assertRaises(Exception):
-                mp.spawn(_loop_worker, args=(path, 2, 5), nprocs=3, join=True)
+                fork_ranks(_loop_worker, args=(path, 2, 5), nprocs=3)
             self.assertTrue(os.path.exists(path + ".failed1"), os.listdir(tmp))
             with open(path + ".failed1") as f:
                 self.assertIn("stage_capacity_agreement", f.read())

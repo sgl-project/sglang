@@ -73,6 +73,8 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<(String, String), RenderError> {
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -100,7 +102,6 @@ pub(crate) fn render(
         .map(|message| template_message(message, content_parts, media.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
-    let continuing = continues_final_message(&request)?;
     let keeps_final_assistant = !continuing
         && messages.last().is_some_and(|last| {
             last["role"] == "assistant" && !last["reasoning_content"].is_null()

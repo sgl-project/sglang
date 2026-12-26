@@ -46,12 +46,13 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     organize_draft_results,
 )
+from sglang.srt.speculative.eagle_worker_common import EagleDraftWorkerBase
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.frozen_kv_mtp_info import (
     FrozenKVMTPContext,
@@ -222,6 +223,14 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         ):
             TpModelWorker.init_cuda_graphs(self, capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
+
+    def cuda_graph_runners(self) -> list:
+        # This worker is its own draft TpModelWorker.
+        return [
+            *TpModelWorker.cuda_graph_runners(self),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
 
     @property
     def draft_model_runner(self):
@@ -740,6 +749,9 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
         self.adaptive_controller = None
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+    def draft_model_runners(self) -> tuple:
+        return ()
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
