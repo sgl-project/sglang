@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
 from sglang.srt.models.dspark import (
     RNNHead,
     VanillaMarkov,
@@ -20,7 +21,10 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     resolve_draft_params_by_slot,
     sample_draft_block,
 )
+from sglang.srt.runtime_context import reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -146,6 +150,62 @@ class TestSampleDraftBlock(CustomTestCase):
                     greedy_draft=True,
                 )
                 self.assertTrue(bool((block.draft_tokens <= max_token).all()))
+
+
+class TestV4HeadGreedyW2Weight(CustomTestCase):
+    """DSparkV4MarkovHead.greedy_w2_weight: the fused greedy step and the int8
+    walk recompute the unsharded bias; a vocab shard must keep them off."""
+
+    def setUp(self):
+        # The head's markov_w1 is a VocabParallelEmbedding that reads the
+        # parallel context at construction; CPU tests publish a world of 1.
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
+
+    def _head(self):
+        head = DSparkV4MarkovHead(vocab_size=VOCAB, markov_rank=RANK)
+        return head.to(torch.bfloat16)
+
+    def test_unsharded_head_returns_its_own_w2_weight(self):
+        # The fused kernel recomputes the bias from this exact tensor.
+        head = self._head()
+        self.assertIs(head.greedy_w2_weight(), head.markov_w2.weight)
+
+    def test_vocab_shard_refuses(self):
+        # A rank holding a vocab slice would let the fused kernel pick a
+        # token from one slice's columns only.
+        head = self._head()
+        head.vocab_shard = SimpleNamespace()
+        self.assertIsNone(head.greedy_w2_weight())
+
+    def test_one_row_greedy_draft_takes_the_fused_step_and_matches(self):
+        # bs=1 + greedy draft is the fused step's one serving shape; its
+        # tokens must match the reference walk (near-ties aside).
+        head = self._head()
+        torch.manual_seed(0)
+        base = torch.randn(1, GAMMA, VOCAB).to(torch.bfloat16)
+        anchor = torch.randint(0, VOCAB, (1,))
+        block = sample_draft_block(
+            base_logits=base,
+            anchor_tokens=anchor,
+            draft_hidden=None,
+            sampling_info=SamplingBatchInfo.greedy(1, vocab_size=VOCAB, device="cpu"),
+            markov_head=head,
+            noise=DraftNoise(key=3, offset=torch.zeros(1, dtype=torch.int64)),
+            device="cpu",
+            tp_sync=SimpleNamespace(sync=lambda site, tokens: tokens),
+            greedy_draft=True,
+        )
+        state = head.init_state(None)
+        prev = anchor
+        for step in range(GAMMA):
+            bias, state = head.step_bias(prev, hidden_states=None, state=state)
+            row = (base[:, step] + bias).float()
+            self.assertEqual(
+                int(block.draft_tokens[0, step]), int(row.argmax(-1)[0])
+            )
+            prev = block.draft_tokens[:, step]
 
 
 def _activated_along(head, base, hidden, anchor, tokens, activation):

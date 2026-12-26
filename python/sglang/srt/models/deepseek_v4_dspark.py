@@ -522,6 +522,16 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         del base_dtype
         return torch.float32
 
+    def greedy_w2_weight(self) -> Optional[torch.Tensor]:
+        # The fused greedy step and the int8 walk recompute this head's
+        # unsharded bias, the w2 GEMV of W1[prev]. A rank holding a vocab
+        # slice (vocab_shard set) would let them pick a token from one
+        # slice's columns only, so it stays refused. _tp_shard alone is not
+        # a refusal: at TP=1 with the shard env on it spans the whole vocab.
+        if self.vocab_shard is not None:
+            return None
+        return self.markov_w2.weight
+
     def forward(self, token_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         embed = self.get_prev_embeddings(token_ids)
         logits = self.project_bias(embed)
