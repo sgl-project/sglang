@@ -565,14 +565,22 @@ def fake_dp_gather(
     *,
     is_partial,
     attn_tp_replicated=False,
+    addend=None,
+    take_reduced=False,
 ):
     state = WORLD[0].state()
     global_tokens.zero_()
     if is_partial or state.parallel.attn_tp_rank == 0:
+        if addend is not None:
+            local_tokens = local_tokens + addend
         global_tokens[state.offset : state.offset + state.rows] += local_tokens[
             : state.rows
         ]
-    global_tokens.copy_(state.parallel.tp_group.all_reduce(global_tokens))
+    reduced = state.parallel.tp_group.all_reduce(global_tokens)
+    if take_reduced:
+        return reduced
+    global_tokens.copy_(reduced)
+    return global_tokens
 
 
 def fake_dp_scatter(local_tokens, global_tokens, forward_batch, cp_shard_counts=None):
@@ -843,6 +851,19 @@ class TestTwoLayers(CustomTestCase):
         # Every rank ran the same collectives.
         self.assertEqual(len({tuple(s.calls) for s in states if s.dp == 0}), 1)
         return results
+
+    def test_gather_adds_residual_once_with_fused_row_moves(self):
+        with patch_communicator("dp_fused_row_moves", lambda tokens: True):
+            self.run_world(
+                attn_dp=2,
+                attn_tp=2,
+                rows=[3, 1],
+                padding="sum_len",
+                reduce_scatterv=False,
+                use_reduce_scatter=False,
+                sparse=(True, True),
+                a2a=False,
+            )
 
     def test_rows_come_back_to_each_rank(self):
         for (

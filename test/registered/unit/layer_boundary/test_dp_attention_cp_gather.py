@@ -139,6 +139,73 @@ def cp_replicated(forward_mode, rows, seed):
     return group
 
 
+class TestFusedDpRowMoves(CustomTestCase):
+    def test_gather_and_residual_scatter(self):
+        # Keep the real dispatch and emulate only the device kernel and collective.
+        parallel = SimpleNamespace(
+            attn_tp_rank=0, attn_cp_rank=0, attn_cp_size=1, tp_group=None
+        )
+        batch = SimpleNamespace(
+            dp_padding_mode=DpPaddingMode.SUM_LEN,
+            dp_local_start_pos=torch.tensor(1),
+            dp_local_num_tokens=torch.tensor(2),
+        )
+
+        def move(dst, src, offset, size, offset_src, addend=None):
+            self.assertEqual(dst.dtype, src.dtype)
+            if addend is not None:
+                self.assertEqual(src.dtype, addend.dtype)
+                src = src + addend
+            dst.zero_()
+            dp_attention.memcpy_cpu(dst, src, 0, offset, size, offset_src)
+
+        bf16, fp32 = torch.bfloat16, torch.float32
+        for hidden_dtype, residual_dtype, buffer_dtype, expected_moves in (
+            (bf16, bf16, bf16, 2),
+            (bf16, fp32, bf16, 0),
+            (fp32, fp32, bf16, 0),
+            (torch.double, torch.double, torch.double, 0),
+        ):
+            buf = torch.full((4, HIDDEN), PAD_VALUE, dtype=buffer_dtype)
+            hidden = torch.full((3, HIDDEN), 2, dtype=hidden_dtype)
+            residual = torch.full_like(hidden, 3, dtype=residual_dtype)
+            with (
+                self.subTest(
+                    hidden=hidden_dtype, residual=residual_dtype, buf=buffer_dtype
+                ),
+                dp_attention.envs.SGLANG_DP_FUSED_ROW_MOVES.override(True),
+                patch.object(dp_attention, "_is_cpu", False),
+                patch.object(dp_attention, "get_parallel", return_value=parallel),
+                patch_communicator("get_parallel", lambda: parallel),
+                patch_communicator("get_global_dp_buffer", lambda group: buf),
+                patch.object(dp_attention, "_note_dp_gather_in_prefill_graph"),
+                patch.object(
+                    dp_attention, "world_dp_gather_enabled", return_value=False
+                ),
+                patch.object(dp_attention, "dp_gather_is_variable", return_value=False),
+                patch.object(dp_attention, "memcpy_func", dp_attention.memcpy_cpu),
+                patch.object(
+                    dp_attention, "move_rows_zero_pad", side_effect=move
+                ) as moves,
+                patch.object(
+                    dp_attention, "tensor_model_parallel_all_reduce", lambda x: x + 1
+                ),
+            ):
+                gathered, back = comm_ops._dp_gather_sum_read(
+                    hidden, residual, batch, layernorm, gathers_residual=False
+                )
+                expected = torch.ones_like(buf)
+                expected[1:3] = 6
+                torch.testing.assert_close(gathered, expected)
+                expected_back = torch.full_like(residual, 6)
+                expected_back[2:] = 0
+                torch.testing.assert_close(back, expected_back)
+                self.assertEqual(moves.call_count, expected_moves)
+                if expected_moves:
+                    # The reduction result was consumed without a copy back.
+                    torch.testing.assert_close(buf, expected - 1)
+
+
 class TestDpCpGather(CustomTestCase):
     def run_ranks(
         self,
