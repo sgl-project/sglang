@@ -31,6 +31,38 @@ import triton.language as tl
 
 
 @triton.jit
+def _row_offsets(row, head, columns, strides: tl.constexpr):
+    return row * strides[0] + head * strides[1] + columns * strides[2]
+
+
+@triton.jit
+def _native_offsets(
+    slot,
+    head,
+    scale,
+    heads: tl.constexpr,
+    page_size: tl.constexpr,
+    scale_dim: tl.constexpr,
+):
+    page = slot // page_size
+    token = slot % page_size
+    base = (page * heads + head) * page_size * scale_dim
+    # V interleaves the same scale from four consecutive tokens.
+    k_offset = base + token * scale_dim + scale
+    v_offset = base + (token // 4) * (4 * scale_dim) + scale * 4 + token % 4
+    return k_offset, v_offset
+
+
+def _validate_native_layout(k, v, page_size, scale_dim):
+    if page_size <= 0 or page_size % 4 or scale_dim <= 0 or scale_dim % 4:
+        raise ValueError(
+            "Native NVFP4 page_size and scale_dim must be positive multiples of 4."
+        )
+    if not k.is_contiguous() or not v.is_contiguous():
+        raise ValueError("Native NVFP4 scale buffers must be contiguous.")
+
+
+@triton.jit
 def _store_nvfp4_kv_kernel(
     k_src,
     v_src,
@@ -43,7 +75,10 @@ def _store_nvfp4_kv_kernel(
     v_scale_linear_dst,
     k_scale_native_dst,
     v_scale_native_dst,
+    num_slots,
     loc_stride: tl.constexpr,
+    src_strides: tl.constexpr,
+    dst_strides: tl.constexpr,
     num_heads: tl.constexpr,
     packed_dim: tl.constexpr,
     scale_dim: tl.constexpr,
@@ -53,55 +88,56 @@ def _store_nvfp4_kv_kernel(
     STORE_LINEAR: tl.constexpr,
     STORE_NATIVE: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    slot = tl.load(loc + token_idx * loc_stride).to(tl.int64)
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    slot = tl.load(loc + token * loc_stride).to(tl.int64)
+    valid = (slot >= 0) & (slot < num_slots)
 
-    packed_offsets = tl.arange(0, BLOCK_PACKED)
-    packed_mask = packed_offsets < packed_dim
-    src_packed_base = (token_idx * num_heads + head_idx) * packed_dim
-    dst_packed_base = (slot * num_heads + head_idx) * packed_dim
-    k_packed = tl.load(k_src + src_packed_base + packed_offsets, mask=packed_mask)
-    v_packed = tl.load(v_src + src_packed_base + packed_offsets, mask=packed_mask)
-    tl.store(k_dst + dst_packed_base + packed_offsets, k_packed, mask=packed_mask)
-    tl.store(v_dst + dst_packed_base + packed_offsets, v_packed, mask=packed_mask)
+    packed = tl.arange(0, BLOCK_PACKED).to(tl.int64)
+    packed_mask = packed < packed_dim
+    k = tl.load(
+        k_src + _row_offsets(token, head, packed, src_strides[0]), mask=packed_mask
+    )
+    v = tl.load(
+        v_src + _row_offsets(token, head, packed, src_strides[1]), mask=packed_mask
+    )
+    tl.store(
+        k_dst + _row_offsets(slot, head, packed, dst_strides[0]),
+        k,
+        mask=valid & packed_mask,
+    )
+    tl.store(
+        v_dst + _row_offsets(slot, head, packed, dst_strides[1]),
+        v,
+        mask=valid & packed_mask,
+    )
 
-    scale_offsets = tl.arange(0, BLOCK_SCALE)
-    scale_mask = scale_offsets < scale_dim
-    src_scale_base = (token_idx * num_heads + head_idx) * scale_dim
-    k_scale = tl.load(k_scale_src + src_scale_base + scale_offsets, mask=scale_mask)
-    v_scale = tl.load(v_scale_src + src_scale_base + scale_offsets, mask=scale_mask)
-
+    scale = tl.arange(0, BLOCK_SCALE).to(tl.int64)
+    mask = scale < scale_dim
+    k_scale = tl.load(
+        k_scale_src + _row_offsets(token, head, scale, src_strides[2]), mask=mask
+    )
+    v_scale = tl.load(
+        v_scale_src + _row_offsets(token, head, scale, src_strides[3]), mask=mask
+    )
     if STORE_LINEAR:
-        dst_scale_base = (slot * num_heads + head_idx) * scale_dim
         tl.store(
-            k_scale_linear_dst + dst_scale_base + scale_offsets,
+            k_scale_linear_dst + _row_offsets(slot, head, scale, dst_strides[2]),
             k_scale,
-            mask=scale_mask,
+            mask=valid & mask,
         )
         tl.store(
-            v_scale_linear_dst + dst_scale_base + scale_offsets,
+            v_scale_linear_dst + _row_offsets(slot, head, scale, dst_strides[3]),
             v_scale,
-            mask=scale_mask,
+            mask=valid & mask,
         )
 
     if STORE_NATIVE:
-        page = slot // page_size
-        token_offset = slot % page_size
-        native_page_head_base = (page * num_heads + head_idx) * page_size * scale_dim
-
-        k_native_offset = (
-            native_page_head_base + token_offset * scale_dim + scale_offsets
+        k_offset, v_offset = _native_offsets(
+            slot, head, scale, num_heads, page_size, scale_dim
         )
-        tl.store(k_scale_native_dst + k_native_offset, k_scale, mask=scale_mask)
-
-        scale_group = scale_dim // 4
-        swizzled_token = (token_offset // 4) * 4 + scale_offsets // scale_group
-        swizzled_scale = (scale_offsets % scale_group) * 4 + token_offset % 4
-        v_native_offset = (
-            native_page_head_base + swizzled_token * scale_dim + swizzled_scale
-        )
-        tl.store(v_scale_native_dst + v_native_offset, v_scale, mask=scale_mask)
+        tl.store(k_scale_native_dst + k_offset, k_scale, mask=valid & mask)
+        tl.store(v_scale_native_dst + v_offset, v_scale, mask=valid & mask)
 
 
 def store_nvfp4_kv_cache(
@@ -130,16 +166,23 @@ def store_nvfp4_kv_cache(
 
     num_tokens, num_heads, packed_dim = k_src.shape
     scale_dim = k_scale_src.shape[-1]
+    num_slots = k_dst.shape[0]
+    if k_dst.shape != (num_slots, num_heads, packed_dim) or k_dst.shape != v_dst.shape:
+        raise ValueError("Expected matching slot-major NVFP4 data buffers.")
+    if store_linear:
+        linear_shape = (num_slots, num_heads, scale_dim)
+        if (
+            k_scale_linear_dst.shape != linear_shape
+            or v_scale_linear_dst.shape != linear_shape
+        ):
+            raise ValueError("Unexpected linear NVFP4 scale shape.")
     if store_native:
-        if page_size % 4 != 0:
-            raise ValueError(
-                f"Native NVFP4 requires page_size divisible by 4, got {page_size}."
-            )
-        if scale_dim % 4 != 0:
-            raise ValueError(
-                "Native NVFP4 requires head_dim divisible by 64; "
-                f"got scale_dim={scale_dim} (head_dim={scale_dim * 16})."
-            )
+        _validate_native_layout(
+            k_scale_native_dst, v_scale_native_dst, page_size, scale_dim
+        )
+        shape = (triton.cdiv(num_slots, page_size), num_heads, page_size, scale_dim)
+        if k_scale_native_dst.shape != shape or v_scale_native_dst.shape != shape:
+            raise ValueError("Unexpected native NVFP4 scale shape.")
     expected_data_shape = (num_tokens, num_heads, packed_dim)
     expected_scale_shape = (num_tokens, num_heads, scale_dim)
     if v_src.shape != expected_data_shape:
@@ -152,8 +195,11 @@ def store_nvfp4_kv_cache(
             "Unexpected NVFP4 scale shapes: "
             f"K={k_scale_src.shape}, V={v_scale_src.shape}, expected={expected_scale_shape}."
         )
-    if loc.numel() != num_tokens:
+    if loc.ndim != 1 or loc.numel() != num_tokens:
         raise ValueError(f"loc has {loc.numel()} entries for {num_tokens} KV rows.")
+
+    if num_tokens == 0 or num_heads == 0:
+        return
 
     # Compile-time-false branches do not dereference these placeholder pointers.
     linear_k = k_scale_linear_dst if store_linear else k_dst
@@ -172,7 +218,20 @@ def store_nvfp4_kv_cache(
         linear_v,
         native_k,
         native_v,
+        num_slots,
         loc_stride=loc.stride(0),
+        src_strides=(
+            k_src.stride(),
+            v_src.stride(),
+            k_scale_src.stride(),
+            v_scale_src.stride(),
+        ),
+        dst_strides=(
+            k_dst.stride(),
+            v_dst.stride(),
+            linear_k.stride(),
+            linear_v.stride(),
+        ),
         num_heads=num_heads,
         packed_dim=packed_dim,
         scale_dim=scale_dim,
@@ -181,7 +240,7 @@ def store_nvfp4_kv_cache(
         BLOCK_SCALE=triton.next_power_of_2(scale_dim),
         STORE_LINEAR=store_linear,
         STORE_NATIVE=store_native,
-        num_warps=4,
+        num_warps=1,
     )
 
 
@@ -191,52 +250,45 @@ def _move_nvfp4_native_scales_kernel(
     v_scale,
     tgt_loc,
     src_loc,
-    num_heads: tl.constexpr,
+    scratch,
+    count,
+    num_slots,
+    tgt_stride: tl.constexpr,
+    src_stride: tl.constexpr,
+    heads: tl.constexpr,
     scale_dim: tl.constexpr,
     page_size: tl.constexpr,
-    BLOCK_SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SCATTER: tl.constexpr,
 ):
-    move_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    target = tl.load(tgt_loc + move_idx).to(tl.int64)
-    source = tl.load(src_loc + move_idx).to(tl.int64)
-    target_page, target_token = target // page_size, target % page_size
-    source_page, source_token = source // page_size, source % page_size
+    # A head/scale column is disjoint from every other column even in V.
+    column = tl.program_id(1)
+    head = column // scale_dim
+    scale = column % scale_dim
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    src = tl.load(src_loc + row * src_stride, mask=row < count, other=-1).to(tl.int64)
+    tgt = tl.load(tgt_loc + row * tgt_stride, mask=row < count, other=-1).to(tl.int64)
+    valid = (src >= 0) & (src < num_slots) & (tgt >= 0) & (tgt < num_slots)
+    if scratch is not None:
+        temp = column.to(tl.int64) * count + row
+        plane = count.to(tl.int64) * heads * scale_dim
+    if SCATTER:
+        k = tl.load(scratch + temp, mask=valid)
+        v = tl.load(scratch + plane + temp, mask=valid)
+    else:
+        sk, sv = _native_offsets(src, head, scale, heads, page_size, scale_dim)
+        k = tl.load(k_scale + sk, mask=valid)
+        v = tl.load(v_scale + sv, mask=valid)
 
-    scale_offsets = tl.arange(0, BLOCK_SCALE)
-    mask = scale_offsets < scale_dim
-    source_base = (source_page * num_heads + head_idx) * page_size * scale_dim
-    target_base = (target_page * num_heads + head_idx) * page_size * scale_dim
-
-    k_values = tl.load(
-        k_scale + source_base + source_token * scale_dim + scale_offsets, mask=mask
-    )
-    tl.store(
-        k_scale + target_base + target_token * scale_dim + scale_offsets,
-        k_values,
-        mask=mask,
-    )
-
-    scale_group = scale_dim // 4
-    source_swizzled_token = (source_token // 4) * 4 + scale_offsets // scale_group
-    source_swizzled_scale = (scale_offsets % scale_group) * 4 + source_token % 4
-    target_swizzled_token = (target_token // 4) * 4 + scale_offsets // scale_group
-    target_swizzled_scale = (scale_offsets % scale_group) * 4 + target_token % 4
-    v_values = tl.load(
-        v_scale
-        + source_base
-        + source_swizzled_token * scale_dim
-        + source_swizzled_scale,
-        mask=mask,
-    )
-    tl.store(
-        v_scale
-        + target_base
-        + target_swizzled_token * scale_dim
-        + target_swizzled_scale,
-        v_values,
-        mask=mask,
-    )
+    if scratch is not None and not SCATTER:
+        tl.store(scratch + temp, k, mask=valid)
+        tl.store(scratch + plane + temp, v, mask=valid)
+    else:
+        if scratch is None:
+            tl.debug_barrier()
+        dk, dv = _native_offsets(tgt, head, scale, heads, page_size, scale_dim)
+        tl.store(k_scale + dk, k, mask=valid)
+        tl.store(v_scale + dv, v, mask=valid)
 
 
 def move_nvfp4_native_scales(
@@ -245,23 +297,44 @@ def move_nvfp4_native_scales(
     tgt_loc: torch.Tensor,
     src_loc: torch.Tensor,
 ) -> None:
-    """Move logical token scale rows between native HND/swizzled slots."""
-    if tgt_loc.numel() == 0:
+    """Copy from a snapshot of the source slots. Valid targets must be unique."""
+    if tgt_loc.ndim != 1 or tgt_loc.shape != src_loc.shape:
+        raise ValueError("Expected equally sized source and target slot vectors.")
+    if (
+        k_scale.shape != v_scale.shape
+        or k_scale.ndim != 4
+        or k_scale.dtype != v_scale.dtype
+    ):
+        raise ValueError("Expected matching [pages, heads, page, scales] tensors.")
+    pages, heads, page_size, scale_dim = k_scale.shape
+    _validate_native_layout(k_scale, v_scale, page_size, scale_dim)
+    count = tgt_loc.numel()
+    if not count or not heads:
         return
-    if k_scale.shape != v_scale.shape or k_scale.ndim != 4:
-        raise ValueError(
-            f"Expected matching [pages, heads, page, scales] tensors, got "
-            f"{k_scale.shape} and {v_scale.shape}."
+
+    # One CTA can synchronize all reads of a short column. Longer moves
+    # need a kernel boundary between gathering and scattering.
+    block = min(triton.next_power_of_2(count), 1024)
+    grid = (triton.cdiv(count, block), heads * scale_dim)
+    scratch = None
+    if count > block:
+        scratch = k_scale.new_empty((2, heads, scale_dim, count))
+    passes = (False, True) if scratch is not None else (False,)
+    for scatter in passes:
+        _move_nvfp4_native_scales_kernel[grid](
+            k_scale,
+            v_scale,
+            tgt_loc,
+            src_loc,
+            scratch,
+            count,
+            pages * page_size,
+            tgt_loc.stride(0),
+            src_loc.stride(0),
+            heads,
+            scale_dim,
+            page_size,
+            block,
+            scatter,
+            num_warps=min(8, max(1, block // 32)),
         )
-    _, num_heads, page_size, scale_dim = k_scale.shape
-    _move_nvfp4_native_scales_kernel[(tgt_loc.numel(), num_heads)](
-        k_scale,
-        v_scale,
-        tgt_loc,
-        src_loc,
-        num_heads=num_heads,
-        scale_dim=scale_dim,
-        page_size=page_size,
-        BLOCK_SCALE=triton.next_power_of_2(scale_dim),
-        num_warps=1,
-    )
