@@ -228,6 +228,7 @@ _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
 _hopper_bf16_tiny_gemv = None
 _use_hopper_bf16_tiny_gemv = None
+_gfx1100_linear = None
 _sm12x_bf16_gemv = None
 _use_sm12x_bf16_gemv = None
 _b12x_bf16_gemv = None
@@ -508,6 +509,7 @@ def precompile_sm107_splitk_tactics() -> bool:
 
 
 def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None:
+    global _gfx1100_linear
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
     global _splitk_tactic
@@ -536,6 +538,20 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         )
 
     backend = Bf16GemmBackend(backend_str)
+
+    _gfx1100_linear = None
+    if (
+        _is_hip
+        and backend.is_auto()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).gcnArchName.split(":")[0]
+        == "gfx1100"
+    ):
+        from sglang.kernels.ops.gemm.gfx1100_bf16_gemv import gfx1100_linear
+
+        _gfx1100_linear = gfx1100_linear
 
     if backend.is_gemv():
         if torch.cuda.get_device_capability()[0] not in (9, 12):
@@ -1250,6 +1266,12 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.
             _bf16_low_m_autotune(x, layer.weight, bias)
+        if (
+            _gfx1100_linear is not None
+            and bias is None
+            and not torch.compiler.is_compiling()
+        ):
+            return _gfx1100_linear(x, layer.weight)
         return F.linear(x, layer.weight, bias)
 
     def apply_with_addend(
