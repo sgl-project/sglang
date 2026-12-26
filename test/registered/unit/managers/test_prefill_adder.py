@@ -1204,6 +1204,98 @@ class TestPrefillAdder(CustomTestCase):
                 running = req("running", 1000, True)
                 self.assertEqual(admits(1003, running, candidate, 1.0), admitted)
 
+    def test_chunked_exact_request_is_not_admitted_by_decode_projection(self):
+        """A chunked ignore_eos request must not be admitted through the decode
+        projection: the projection prices its whole prompt and decode as if it
+        finished in one piece, while its continuation is parked behind the
+        running decode it was admitted beside."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = self.create_mock_req(
+            "decode", priority=0, max_new_tokens=3000, output_len=1
+        )
+        running.sampling_params.ignore_eos = True
+        running.origin_input_ids = running.full_untruncated_fill_ids = list(range(64))
+        # 4032 tokens remain free beside the running prompt; its remaining
+        # 2999 decode tokens are charged in total_offset, leaving 1033.
+        cases = (
+            (4032, 2000, True, 1536, False, False),
+            (4032, 1000, True, 1536, True, False),
+            (4032, 2000, False, 1536, False, False),
+            (5065, 2000, True, 1536, True, True),
+            (10000, 2000, True, 1536, True, True),
+        )
+        for (
+            available,
+            prompt_len,
+            ignore_eos,
+            chunk_limit,
+            admitted,
+            chunked,
+        ) in cases:
+            with self.subTest(
+                available=available,
+                prompt_len=prompt_len,
+                ignore_eos=ignore_eos,
+                chunk_limit=chunk_limit,
+            ):
+                self.mock_token_allocator.available_size.return_value = available
+                req = self.create_mock_req("candidate", priority=0, max_new_tokens=64)
+                req.sampling_params.ignore_eos = ignore_eos
+                req.origin_input_ids = req.full_untruncated_fill_ids = list(
+                    range(prompt_len)
+                )
+                adder = self.create_adder(
+                    self.create_running_batch([running]),
+                    page_size=1,
+                    rem_chunk_tokens=chunk_limit,
+                )
+                _add_req(adder, req)
+                self.assertEqual(req in adder.can_run_list, admitted)
+                self.assertIs(adder.new_chunked_req is req, chunked)
+
+    def test_chunked_exact_request_keeps_projection_when_continuation_fits(self):
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = self.create_mock_req(
+            "decode", priority=0, max_new_tokens=3000, output_len=1
+        )
+        running.sampling_params.ignore_eos = True
+        running.origin_input_ids = running.full_untruncated_fill_ids = list(range(64))
+        for available, admitted, chunked in (
+            (4032, True, True),
+            (3999, True, True),
+            (3998, False, False),
+        ):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                req = self.create_mock_req("candidate", priority=0, max_new_tokens=64)
+                req.sampling_params.ignore_eos = True
+                req.origin_input_ids = req.full_untruncated_fill_ids = list(range(1000))
+                adder = self.create_adder(
+                    self.create_running_batch([running]),
+                    page_size=1,
+                    rem_chunk_tokens=512,
+                )
+                _add_req(adder, req)
+                self.assertEqual(req in adder.can_run_list, admitted)
+                self.assertIs(adder.new_chunked_req is req, chunked)
+                if not admitted:
+                    continue
+                first_chunk = req.extend_end
+                req.prefix_len = first_chunk
+                next_adder = self.create_adder(
+                    self.create_running_batch([running]),
+                    page_size=1,
+                    rem_chunk_tokens=512,
+                )
+                self.mock_token_allocator.available_size.return_value = (
+                    available - first_chunk
+                )
+                self.assertIsNone(next_adder.add_chunked_req(req, 512))
+                self.assertEqual(req.extend_end, 1000)
+                self.assertFalse(next_adder.chunked_req_waits)
+
     def create_sharded_adder(
         self,
         *,
