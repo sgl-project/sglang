@@ -88,6 +88,7 @@ from sglang.srt.arg_groups.parallel_hook import (
     handle_context_parallelism,
     handle_data_parallelism,
     handle_eplb_and_dispatch,
+    handle_expert_distribution_metrics,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.arg_groups.platform_hook import handle_xpu_backends
@@ -717,6 +718,51 @@ class TestPrepareServerArgs(CustomTestCase):
         for mode in (None, "stat", "stat_approx"):
             with self.subTest(mode=mode):
                 handle_eplb_and_dispatch(make_args(mode))
+
+    def test_eplb_rebalance_iterations_buffer_size_validation(self):
+        invalid = ServerArgs(
+            model_path="dummy",
+            tp_size=2,
+            ep_size=2,
+            enable_eplb=True,
+            eplb_rebalance_num_iterations=600,
+            expert_distribution_recorder_buffer_size=1000,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "--eplb-rebalance-num-iterations"
+        ):
+            handle_expert_distribution_metrics(invalid)
+
+        for kwargs in (
+            dict(
+                enable_eplb=True,
+                eplb_rebalance_num_iterations=600,
+                expert_distribution_recorder_buffer_size=600,
+            ),
+            dict(
+                enable_eplb=True,
+                eplb_rebalance_num_iterations=600,
+                expert_distribution_recorder_buffer_size=500,
+            ),
+            dict(
+                enable_eplb=True,
+                eplb_rebalance_num_iterations=600,
+                expert_distribution_recorder_buffer_size=-1,
+            ),
+            dict(
+                enable_eplb=False,
+                eplb_rebalance_num_iterations=600,
+                expert_distribution_recorder_buffer_size=1000,
+            ),
+        ):
+            with self.subTest(kwargs=kwargs):
+                args = ServerArgs(
+                    model_path="dummy",
+                    tp_size=2,
+                    ep_size=2,
+                    **kwargs,
+                )
+                handle_expert_distribution_metrics(args)
 
     def test_instanttensor_requires_cuda_device(self):
         for device in ("cpu", "xpu", "npu", "musa", "hpu", "mps"):

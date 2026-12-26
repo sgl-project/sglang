@@ -1082,6 +1082,18 @@ def handle_expert_distribution_metrics(server_args: Any):
                 "_handle_expert_distribution_metrics",
                 expert_distribution_recorder_buffer_size=1000,
             )
+    elif (
+        cfg.enable_eplb
+        and cfg.eplb_rebalance_num_iterations is not None
+        and cfg.eplb_rebalance_num_iterations
+        < cfg.expert_distribution_recorder_buffer_size
+    ):
+        raise ValueError(
+            "--eplb-rebalance-num-iterations "
+            f"({cfg.eplb_rebalance_num_iterations}) must be greater than or "
+            "equal to --expert-distribution-recorder-buffer-size "
+            f"({cfg.expert_distribution_recorder_buffer_size})."
+        )
 
 
 def validate_prefill_cp_platform(server_args: Any):
