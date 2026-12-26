@@ -861,7 +861,7 @@ class MultimodalInputs:
         return torch.cat([positions, text + start], dim=1)
 
     def release_features(self):
-        """Release feature tensors to free GPU memory."""
+        """Release feature and precomputed embedding tensors to free memory."""
         for item in self.mm_items:
             try:
                 # Release both deferred features that were never used and
@@ -874,6 +874,7 @@ class MultimodalInputs:
                 )
             finally:
                 item.feature = None
+                item.precomputed_embeddings = None
 
     def offload_embedding_pool_views(self) -> None:
         """Copy pool-backed embeddings to host and free their EmbeddingPool slots."""

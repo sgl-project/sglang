@@ -6,6 +6,7 @@ import gc
 import threading
 import time
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -22,6 +23,7 @@ from sglang.srt.disaggregation.encoder.receiver import (
     WaitingMMRequestStatus,
     WaitingRDMARequest,
     WaitingZmqRequest,
+    _ReceiveRegistrationRunner,
 )
 from sglang.srt.managers.io_struct import AbortReq, TokenizedGenerateReqInput
 from sglang.srt.managers.mm_utils import prepare_mm_inputs
@@ -877,6 +879,167 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         self.assertEqual(len(pool._pending_free), 1)
         fake_event.query.return_value = True
         self.assertIsNotNone(pool.try_alloc(64 * 128 * 2))
+
+
+class TestWaitingZmqRequestMemoryCleanup(CustomTestCase):
+    def test_waiting_zmq_request_freed_by_refcount_after_success(self):
+        """A succeeded WaitingZmqRequest must not form a reference cycle with
+        its registration Future and must drop raw received parts after assembly."""
+        runner = _ReceiveRegistrationRunner(name="test-reg-runner")
+        gate = threading.Event()
+        done_event = threading.Event()
+        gc_was_enabled = gc.isenabled()
+        try:
+            recv_req = SimpleNamespace(
+                rid="r-leak",
+                input_text="hello",
+                input_ids=None,
+                num_items_assigned={},
+                token_indices_to_pool=None,
+                mm_routing_labels=None,
+                mm_inputs=None,
+            )
+            mm_processor = SimpleNamespace(
+                prefer_tokenized_input=False,
+                get_validated_mm_data=lambda prompt, embeddings, **kw: SimpleNamespace(
+                    input_ids=[1, 2],
+                    mm_items=[
+                        MultimodalDataItem(
+                            modality=Modality.IMAGE,
+                            precomputed_embeddings=embeddings[Modality.IMAGE],
+                        )
+                    ],
+                ),
+            )
+            waiting_req = WaitingZmqRequest(
+                rid="r-leak",
+                recv_req=recv_req,
+                mm_processor=mm_processor,
+                encoder_urls=["http://encoder"],
+                model_type=None,
+                host_name="127.0.0.1",
+                receive_count=1,
+                zmq_context=SimpleNamespace(),
+                embedding_port=0,
+                registration_runner=runner,
+            )
+
+            async def _register():
+                # Yield until the caller has attached the done callback while
+                # the Future is still pending (otherwise Future does not store
+                # the callback in _done_callbacks).
+                await asyncio.to_thread(gate.wait, 5.0)
+                return "ok"
+
+            waiting_req._start_registration(_register())
+            reg_future = waiting_req.registration_future
+            self.assertIsNotNone(reg_future)
+            reg_future.add_done_callback(lambda _: done_event.set())
+            gate.set()
+            reg_future.result(timeout=5.0)
+            self.assertTrue(done_event.wait(timeout=5.0))
+            del reg_future
+
+            part_tensor = torch.ones((4, 8), dtype=torch.bfloat16)
+            part = EmbeddingData(
+                req_id="r-leak",
+                num_parts=1,
+                part_idx=0,
+                grid_dim=torch.tensor([[1, 2, 2]]),
+                modality=Modality.IMAGE,
+                embedding=part_tensor,
+                embedding_shape=[4, 8],
+                dtype=torch.bfloat16,
+            )
+            waiting_req.recv_embedding_data = (
+                MultiModalEmbeddingData.from_embedding_data(part)
+            )
+            self.assertTrue(waiting_req._assemble_mm_inputs_from_embeddings())
+            self.assertEqual(waiting_req.status, WaitingMMRequestStatus.SUCCESS)
+            self.assertIsNone(waiting_req.recv_embedding_data)
+            self.assertIsNone(waiting_req.registration_future)
+
+            receiver = _abort_test_receiver()
+            receiver.waiting_list = [waiting_req]
+            receiver.waiting_by_rid = {"r-leak": waiting_req}
+            with patch("torch.distributed.all_reduce"):
+                new_recv_reqs, abort_reqs = receiver._process_waiting_requests([], None)
+
+            self.assertEqual(new_recv_reqs, [recv_req])
+            self.assertEqual(abort_reqs, [])
+            self.assertEqual(receiver.waiting_list, [])
+            self.assertEqual(receiver.waiting_by_rid, {})
+
+            gc.collect()
+            gc.disable()
+            req_ref = weakref.ref(waiting_req)
+            del waiting_req
+            self.assertIsNone(
+                req_ref(),
+                "WaitingZmqRequest remained alive without cyclic GC (reference cycle)",
+            )
+        finally:
+            gate.set()
+            if gc_was_enabled:
+                gc.enable()
+            runner.loop.call_soon_threadsafe(runner.loop.stop)
+            runner.thread.join(timeout=2.0)
+            runner.loop.close()
+
+    def test_get_embedding_avoids_copy_for_single_part(self):
+        t0 = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+        part0 = EmbeddingData(
+            req_id="r-single",
+            num_parts=1,
+            part_idx=0,
+            grid_dim=torch.tensor([[1, 2, 2]]),
+            modality=Modality.IMAGE,
+            embedding=t0,
+            embedding_shape=[4, 8],
+            dtype=torch.bfloat16,
+        )
+        single = MultiModalEmbeddingData.from_embedding_data(part0)
+        out = single.get_embedding(is_concat=True)
+        self.assertEqual(out[Modality.IMAGE].data_ptr(), t0.data_ptr())
+
+        t1 = torch.arange(32, 64, dtype=torch.bfloat16).reshape(4, 8)
+        multi = MultiModalEmbeddingData.from_embedding_data(
+            EmbeddingData(
+                req_id="r-multi",
+                num_parts=2,
+                part_idx=0,
+                grid_dim=torch.tensor([[1, 2, 2]]),
+                modality=Modality.IMAGE,
+                embedding=t0,
+                embedding_shape=[4, 8],
+                dtype=torch.bfloat16,
+            )
+        )
+        multi.add(
+            EmbeddingData(
+                req_id="r-multi",
+                num_parts=2,
+                part_idx=1,
+                grid_dim=torch.tensor([[1, 2, 2]]),
+                modality=Modality.IMAGE,
+                embedding=t1,
+                embedding_shape=[4, 8],
+                dtype=torch.bfloat16,
+            )
+        )
+        concat_out = multi.get_embedding(is_concat=True)[Modality.IMAGE]
+        self.assertTrue(torch.equal(concat_out, torch.cat([t0, t1], dim=0)))
+
+    def test_release_features_clears_precomputed_embeddings(self):
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros((2, 4)),
+            precomputed_embeddings=torch.ones((4, 8), dtype=torch.bfloat16),
+        )
+        mm_inputs = MultimodalInputs(mm_items=[item])
+        mm_inputs.release_features()
+        self.assertIsNone(item.feature)
+        self.assertIsNone(item.precomputed_embeddings)
 
 
 if __name__ == "__main__":
