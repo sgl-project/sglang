@@ -68,7 +68,7 @@ When enabling dynamic chunking, we first scale the optimal fixed chunked prefill
 #### DeepSeek-V3.1 with 128K Input Token Length
 ```bash Command
 # prefill node 0 (fixed chunked prefill size)
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.1 --trust-remote-code \
   --nnodes 4 --node-rank 0 --tp 8 --pp-size 4 \
   --port 30000 --dist-init-addr <MASTER_NODE_IP> \
@@ -80,7 +80,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 # prefill node 0 (with dynamic chunking)
 export SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR=0.65
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3.1 --trust-remote-code \
   --nnodes 4 --node-rank 0 --tp 8 --pp-size 4 \
   --port 30000 --dist-init-addr <MASTER_NODE_IP> \
@@ -92,7 +92,7 @@ python3 -m sglang.launch_server \
 #### Qwen3-235B-A22B-FP8 with 128K Input Token Length
 ```bash Command
 # prefill node 0 (fixed chunked prefill size)
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-235B-A22B-FP8 --trust-remote-code \
   --nnodes 4 --node-rank 0 --tp 4 --pp-size 8 \
   --port 30000 --dist-init-addr <MASTER_NODE_IP> \
@@ -104,7 +104,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 # prefill node 0 (with dynamic chunking)
 export SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR=0.8
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-235B-A22B-FP8 --trust-remote-code \
   --nnodes 4 --node-rank 0 --tp 4 --pp-size 8 \
   --port 30000 --dist-init-addr <MASTER_NODE_IP> \

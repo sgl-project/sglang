@@ -4,6 +4,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import base64
 import os
 import tempfile
 import time
@@ -22,13 +23,18 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 from sglang.srt.mem_cache.storage.supernode.linker import (
     SupernodeLinker,
     _join_transfers,
-    _parse_fallback_specs,
 )
-from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
+from sglang.srt.mem_cache.storage.supernode.peer import PeerTier, SlotGuard
 from sglang.srt.mem_cache.storage.supernode.transport import (
     ControlService,
+    NVLinkTransport,
     _row_runs,
+    create_peer_transport,
     rpc,
+)
+from sglang.srt.mem_cache.unified_cache.linker_config import (
+    parse_supernode_fallbacks,
+    requires_fabric_backend,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LookupCoverage,
@@ -124,8 +130,8 @@ class TestSlotGuard(CustomTestCase):
             ]
         )
 
-        expires = time.time() + 10
-        rows = guard.pin("lease-1", expires, {PoolName.MAMBA: ["k1"]})
+        ttl = 10.0
+        rows = guard.pin("lease-1", ttl, {PoolName.MAMBA: ["k1"]})
         self.assertEqual(rows, {PoolName.MAMBA: [10]})
         self.assertEqual(guard.pinned_slots_by_pool[PoolName.MAMBA], 1)
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.MAMBA], 1)
@@ -139,7 +145,7 @@ class TestSlotGuard(CustomTestCase):
         self.assertIn((PoolName.MAMBA, 10), guard.deferred)
 
         # Unpinning releases the lease; next allocator drain returns slot 10.
-        guard.unpin("lease-1", expires)
+        guard.unpin("lease-1", ttl)
         self.assertEqual(guard.pinned_slots_by_pool[PoolName.MAMBA], 0)
         self.assertEqual(guard.resident_pinned_slots_by_pool[PoolName.MAMBA], 0)
         allocator.available_size()
@@ -149,28 +155,53 @@ class TestSlotGuard(CustomTestCase):
     def test_unpin_fences_late_or_duplicate_pin_and_clear_rejects_active_pin(self):
         guard = SlotGuard(lambda _: None)
         guard.publish([(PoolName.KV, "k1", 0, (PoolName.KV, 0))])
-        expires = time.time() + 10
+        ttl = 10.0
 
         # Pre-cancelling a lease via unpin must fence a late-arriving pin.
-        guard.unpin("late-lease", expires)
+        guard.unpin("late-lease", ttl)
         with self.assertRaisesRegex(ValueError, "cancelled"):
-            guard.pin("late-lease", expires, {PoolName.KV: ["k1"]})
+            guard.pin("late-lease", ttl, {PoolName.KV: ["k1"]})
 
         # Active lease rejects duplicate pin and refuses pool/full clear.
-        guard.pin("active", expires, {PoolName.KV: ["k1"]})
+        guard.pin("active", ttl, {PoolName.KV: ["k1"]})
         with self.assertRaisesRegex(ValueError, "Duplicate"):
-            guard.pin("active", expires, {PoolName.KV: ["k1"]})
+            guard.pin("active", ttl, {PoolName.KV: ["k1"]})
         with self.assertRaisesRegex(RuntimeError, "active remote readers"):
             guard.clear(PoolName.KV)
         with self.assertRaisesRegex(RuntimeError, "active remote readers"):
             guard.clear()
 
-        guard.unpin("active", expires)
+        guard.unpin("active", ttl)
         guard.clear(PoolName.KV)
         self.assertFalse(guard.catalog)
 
 
 class TestSupernodeTransport(CustomTestCase):
+    def test_transport_and_pool_agree_on_aliases(self):
+        for spec, fabric in (
+            ("nvlink_ipc", False),
+            ("ipc", False),
+            ({"backend": " IPC "}, False),
+            ("nvlink_fabric", True),
+            ("fabric", True),
+            ({"backend": " FABRIC "}, True),
+        ):
+            peer = {"transport": spec}
+            memory = SimpleNamespace(
+                enable_unified_cache_external_linker=True,
+                unified_cache_external_linker_backend="supernode",
+                unified_cache_external_linker_config={"peer": peer},
+            )
+            with (
+                self.subTest(spec=spec),
+                patch(
+                    "sglang.srt.mem_cache.storage.supernode.transport.NVLinkTransport"
+                ) as transport,
+            ):
+                self.assertIs(requires_fabric_backend(memory), fabric)
+                create_peer_transport(0, peer)
+                transport.assert_called_once_with(0, fabric=fabric)
+
     def test_control_service_unix_socket_roundtrip_and_refusal(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o700)
@@ -254,7 +285,7 @@ class TestSupernodeLinker(CustomTestCase):
         self.assertTrue(linker.supports_peer_hint)
 
         with self.assertRaisesRegex(ValueError, "at most one"):
-            _parse_fallback_specs(
+            parse_supernode_fallbacks(
                 {"mooncake": {}, "fallback_linker": {"backend": "mori"}}
             )
 
@@ -372,6 +403,295 @@ class TestMooncakeCoverageAndPackedNamespace(CustomTestCase):
         coverage = linker.lookup_coverage([], ["h1", "h2", "h3", "h4"])
         self.assertEqual(coverage.available_pages, [2, 3, 4])
         self.assertEqual(coverage.valid_end_pages, [3, 4])
+
+
+class TestFabricImport(CustomTestCase):
+    @staticmethod
+    def _fabric_transport() -> NVLinkTransport:
+        with patch("sglang.srt.mem_cache.storage.supernode.transport.C.CDLL"):
+            return NVLinkTransport(device=0, fabric=True)
+
+    def test_open_passes_the_raw_64_byte_handle_to_the_driver(self):
+        handle = base64.b64encode(bytes(range(64))).decode()
+        seen = {}
+
+        class _FakeDriver:
+            class CUmemAllocationHandleType:
+                CU_MEM_HANDLE_TYPE_FABRIC = 8
+
+            def cuMemImportFromShareableHandle(self, data, handle_type):
+                seen["data"] = data
+                seen["type"] = handle_type
+                raise RuntimeError("stop here: the import argument is what matters")
+
+        transport = self._fabric_transport()
+        with (
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils._get_cuda_driver",
+                return_value=_FakeDriver(),
+            ),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.check_drv",
+                side_effect=lambda value, msg: value,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                transport._open(handle, size=4096)
+        # Raw decoded 64 bytes go to cuMemImportFromShareableHandle, not a wrapped struct.
+        self.assertEqual(seen["data"], bytes(range(64)))
+        self.assertEqual(len(seen["data"]), 64)
+
+    def test_open_falls_back_to_fabric_handle_struct_on_type_error(self):
+        handle = base64.b64encode(bytes(range(64))).decode()
+        calls = []
+
+        class _FakeStruct:
+            def __init__(self):
+                self.data = None
+
+        class _FakeDriver:
+            class CUmemAllocationHandleType:
+                CU_MEM_HANDLE_TYPE_FABRIC = 8
+
+            CUmemFabricHandle = _FakeStruct
+
+            def cuMemImportFromShareableHandle(self, arg, handle_type):
+                calls.append(arg)
+                if isinstance(arg, (bytes, bytearray)):
+                    raise TypeError("older cuda-bindings expects CUmemFabricHandle")
+                raise RuntimeError("stop after verifying struct fallback")
+
+        transport = self._fabric_transport()
+        with (
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils._get_cuda_driver",
+                return_value=_FakeDriver(),
+            ),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.check_drv",
+                side_effect=lambda value, msg: value,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                transport._open(handle, size=4096)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], bytes(range(64)))
+        self.assertIsInstance(calls[1], _FakeStruct)
+        self.assertEqual(calls[1].data, bytes(range(64)))
+
+    def test_open_rejects_a_handle_of_the_wrong_size(self):
+        transport = self._fabric_transport()
+        with self.assertRaises(ValueError):
+            transport._open(base64.b64encode(b"short").decode(), size=4096)
+
+
+class TestSlotGuardTTL(CustomTestCase):
+    """Relative TTL pin/unpin is immune to wall-clock skew."""
+
+    def _guard(self):
+        guard = SlotGuard(on_change=lambda changes: None)
+        guard.publish([(PoolName.KV, "k1", 0, (PoolName.KV, 0))])
+        return guard
+
+    def test_pin_accepts_valid_ttl_regardless_of_wall_clock(self):
+        transfers = {PoolName.KV: ["k1"]}
+        # Simulate the caller's wall clock being 30 s ahead or behind: the
+        # server uses only the relative ttl, so both pins behave identically.
+        for skew in (+30.0, -30.0):
+            guard = self._guard()
+            with patch(
+                "sglang.srt.mem_cache.storage.supernode.peer.time.time",
+                return_value=1_700_000_000.0 + skew,
+            ):
+                rows = guard.pin("lease-a", 15.0, transfers)
+            self.assertIn(PoolName.KV, rows)
+            self.assertEqual(guard.refs[(PoolName.KV, 0)], 1)
+
+    def test_invalid_ttl_is_refused(self):
+        guard = self._guard()
+        for bad in (0.0, -1.0, 15.0 + 0.1, 100.0):
+            with self.assertRaises(ValueError):
+                guard.pin("lease-b", bad, {PoolName.KV: ["k1"]})
+
+    def test_unpin_fences_the_lease_against_duplicate_pin(self):
+        guard = self._guard()
+        guard.pin("lease-c", 15.0, {PoolName.KV: ["k1"]})
+        guard.unpin("lease-c", 15.0)
+        self.assertEqual(guard.refs[(PoolName.KV, 0)], 0)
+        with self.assertRaises(ValueError):
+            guard.pin("lease-c", 15.0, {PoolName.KV: ["k1"]})
+
+    def _dispatch_peer(self):
+        return SimpleNamespace(
+            domain="dom0",
+            layout_id=1,
+            guard=self._guard(),
+            full_pools={PoolName.KV},
+            terminal_pools={PoolName.KV},
+            identity="id",
+            buffers={},
+            _resolve_ttl_and_deadline=PeerTier._resolve_ttl_and_deadline,
+        )
+
+    def test_dispatch_uses_ttl_and_rejects_missing_ttl(self):
+        tier = self._dispatch_peer()
+        message = {
+            "domain": "dom0",
+            "layout": 1,
+            "action": "pin",
+            "lease": "lease-d",
+            "ttl": 15.0,
+            "expires": 0.0,  # Skewed legacy timestamp is ignored when ttl is present.
+            "transfers": {PoolName.KV: ["k1"]},
+        }
+        response = PeerTier._dispatch(tier, dict(message))
+        self.assertIn("rows", response)
+        PeerTier._dispatch(tier, {**message, "action": "unpin"})
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+        del message["ttl"]
+        del message["expires"]
+        with self.assertRaises(KeyError):
+            PeerTier._dispatch(tier, dict(message))
+
+    def test_dispatch_accepts_legacy_expires_for_mixed_version_peers(self):
+        tier = self._dispatch_peer()
+        now = 1_700_000_000.0
+        legacy_msg = {
+            "domain": "dom0",
+            "layout": 1,
+            "action": "pin",
+            "lease": "lease-legacy",
+            "expires": now + 10.0,
+            "transfers": {PoolName.KV: ["k1"]},
+        }
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.time",
+            return_value=now,
+        ):
+            response = PeerTier._dispatch(tier, dict(legacy_msg))
+            self.assertIn("rows", response)
+            self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 1)
+            PeerTier._dispatch(tier, {**legacy_msg, "action": "unpin"})
+            self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+
+    def test_dispatch_server_monotonic_deadline_rejects_delayed_pin(self):
+        tier = self._dispatch_peer()
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=1000.0,
+        ):
+            lookup = PeerTier._dispatch(
+                tier,
+                {"domain": "dom0", "layout": 1, "action": "lookup", "keys": ["k1"]},
+            )
+        self.assertEqual(lookup["identity"], tier.identity)
+        self.assertEqual(lookup["server_mono"], 1000.0)
+        delayed_pin = {
+            "domain": "dom0",
+            "layout": 1,
+            "action": "pin",
+            "lease": "lease-delayed",
+            "ttl": 15.0,
+            "deadline_identity": lookup["identity"],
+            "deadline": lookup["server_mono"] + 15.0,
+            "transfers": {PoolName.KV: ["k1"]},
+        }
+        # Server clock moved 20s forward while the RPC sat delayed: refused!
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=1020.0,
+        ):
+            with self.assertRaises(ValueError):
+                PeerTier._dispatch(tier, dict(delayed_pin))
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+
+    def test_unpin_fence_outlives_pin_valid_seconds_and_reply_fail_rolls_back(self):
+        tier = self._dispatch_peer()
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=100.0,
+        ):
+            tier.guard.unpin("early-unpin", 15.0)
+        # 25s later (> PIN_VALID_SECONDS=15s) the delayed Pin is still fenced.
+        with patch(
+            "sglang.srt.mem_cache.storage.supernode.peer.time.monotonic",
+            return_value=125.0,
+        ):
+            with self.assertRaises(ValueError):
+                tier.guard.pin("early-unpin", 15.0, {PoolName.KV: ["k1"]})
+        # Reply failure rolls back the granted pin and fences its lease.
+        tier.guard.pin("reply-fail", 15.0, {PoolName.KV: ["k1"]})
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 1)
+        PeerTier._on_control_reply_failed(
+            tier, {"action": "pin", "lease": "reply-fail"}
+        )
+        self.assertEqual(tier.guard.refs[(PoolName.KV, 0)], 0)
+        with self.assertRaises(ValueError):
+            tier.guard.pin("reply-fail", 15.0, {PoolName.KV: ["k1"]})
+
+
+class TestZeroSyncRelease(CustomTestCase):
+    """Eviction inside unpublishing_keys never copies batches to host."""
+
+    def _guard(self, num_slots: int = 4, pool: PoolName = PoolName.KV):
+        guard = SlotGuard(on_change=lambda changes: None)
+        for i in range(num_slots):
+            guard.publish([(pool, f"k{i}", 0, (pool, i))])
+        self.released = []
+        guard.releasers[pool] = lambda *batches, **kw: self.released.extend(batches)
+        return guard
+
+    def test_pin_rejects_mismatched_deadline_identity_and_expired_deadline(self):
+        guard = self._guard()
+        pool = PoolName.KV
+        guard.publish([(pool, "k0", 0, (pool, 0))])
+        peer = SimpleNamespace(
+            domain="dom0",
+            layout_id="lay0",
+            identity="inst-2",
+            guard=guard,
+            full_pools={pool},
+            terminal_pools={pool},
+            buffers={},
+            _resolve_ttl_and_deadline=PeerTier._resolve_ttl_and_deadline,
+        )
+        with self.assertRaisesRegex(ValueError, "identity mismatch"):
+            PeerTier._dispatch(
+                peer,
+                {
+                    "domain": "dom0",
+                    "layout": "lay0",
+                    "action": "pin",
+                    "lease": "l-old",
+                    "ttl": 10.0,
+                    "deadline_identity": "inst-1",
+                    "deadline": time.monotonic() + 10.0,
+                    "transfers": {pool: ["k0"]},
+                },
+            )
+        # Unpin targeting an older restarted peer instance is a safe no-op.
+        self.assertEqual(
+            PeerTier._dispatch(
+                peer,
+                {
+                    "domain": "dom0",
+                    "layout": "lay0",
+                    "action": "unpin",
+                    "lease": "l-old",
+                    "ttl": 10.0,
+                    "deadline_identity": "inst-1",
+                    "deadline": time.monotonic() + 10.0,
+                },
+            ),
+            {},
+        )
+        with self.assertRaisesRegex(ValueError, "Expired or invalid Pin"):
+            guard.pin(
+                "l-expired",
+                10.0,
+                {pool: ["k0"]},
+                deadline=time.monotonic() - 0.1,
+            )
 
 
 if __name__ == "__main__":
