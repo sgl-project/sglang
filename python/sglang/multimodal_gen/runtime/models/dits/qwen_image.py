@@ -805,9 +805,9 @@ class QwenImageCrossAttention(nn.Module):
         self.inner_kv_dim = self.inner_dim
 
         tp_size = get_tp_world_size()
-        assert self.num_heads % tp_size == 0, (
-            f"num_heads ({self.num_heads}) must be divisible by tp_size ({tp_size})"
-        )
+        assert (
+            self.num_heads % tp_size == 0
+        ), f"num_heads ({self.num_heads}) must be divisible by tp_size ({tp_size})"
         self.local_num_heads = self.num_heads // tp_size
         self._unquantized_added_qkv_is_packed = False
         self.separate_unquantized_qkv_proj = False
@@ -2524,7 +2524,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         ):
             return None
         first_block = self.transformer_blocks[0]
-        if first_block.quant_config is not None:
+        if first_block.quant_config is not None or first_block._shard_modulation:
             return None
         for block in self.transformer_blocks:
             for mod in (
@@ -2537,7 +2537,13 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     return None
 
         t_scaled = (timesteps / 1000).to(dtype=dtype)
-        temb_all = self.time_text_embed(t_scaled, t_scaled)
+        temb_all = torch.cat(
+            [
+                self.time_text_embed(t_scaled[s : s + 1], t_scaled[s : s + 1])
+                for s in range(int(timesteps.numel()))
+            ],
+            dim=0,
+        )
         temb_silu_all = F.silu(temb_all)
         num_steps = int(timesteps.numel())
         num_blocks = len(self.transformer_blocks)
