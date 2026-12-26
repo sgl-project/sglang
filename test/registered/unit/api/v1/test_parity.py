@@ -273,6 +273,10 @@ def codec(type_name):
 # SamplingParams never receives them.
 SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice", "use_remaining_context"})
 
+# A native Decode gRPC option. Rust rejects it when enabled over HTTP, and
+# it is consumed at gRPC ingress before the request reaches the scheduler.
+GRPC_ONLY_REQUEST_FIELDS = frozenset({"enable_resume"})
+
 
 class TestCrossLanguageFixtures(CustomTestCase):
     def test_fixtures_decode_to_their_canonical_bytes(self):
@@ -322,13 +326,11 @@ class TestHiCacheRequestParity(CustomTestCase):
 
 
 class TestRequestFieldParity(CustomTestCase):
-    def test_schema_request_fields_are_a_subset_of_the_dataclass(self):
-        """Every schema field is a `GenerateReqInput` field, so a schema body
-        constructs the dataclass as-is, and the dataclass-only fields are
-        exactly the classified ones."""
+    def test_schema_request_fields_match_the_dataclass_except_grpc_options(self):
+        """Pin both the native gRPC options and the Python-only request fields."""
         schema = set(GenerateRequest.__struct_fields__)
         dataclass_fields = {f.name for f in dataclasses.fields(GenerateReqInput)}
-        self.assertEqual(schema - dataclass_fields, set())
+        self.assertEqual(schema - dataclass_fields, GRPC_ONLY_REQUEST_FIELDS)
         self.assertEqual(
             dataclass_fields - schema,
             set(PYTHON_ONLY_REQUEST_FIELDS),

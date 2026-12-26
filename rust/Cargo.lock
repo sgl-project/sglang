@@ -4461,7 +4461,7 @@ dependencies = [
 
 [[package]]
 name = "sglang-api-types"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "prost",
@@ -4562,6 +4562,7 @@ dependencies = [
  "itertools 0.14.0",
  "mime",
  "numpy",
+ "prost",
  "pyo3",
  "regex-syntax",
  "reqwest",

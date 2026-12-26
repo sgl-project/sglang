@@ -9,6 +9,9 @@ mod disaggregation;
 pub(crate) mod grpc;
 pub(crate) mod handlers;
 pub(crate) mod http;
+mod load_snapshot;
+#[cfg(test)]
+pub(crate) use load_snapshot::test_support::SnapshotFile;
 mod log;
 pub(crate) mod ollama;
 pub(crate) mod responses;

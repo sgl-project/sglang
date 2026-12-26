@@ -94,6 +94,10 @@ message GenerateRequest {
   // Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
   // kept separate from `require_reasoning` (grammar gate).
   optional string initial_reasoning_state = 42;
+  // Native gRPC Decode only. Requires one streaming text sequence. Check
+  // GetServerInfo for support and wait for GenerationAttached before using
+  // ResumeGenerate. If the handshake is lost the initial outcome is unknown.
+  optional bool enable_resume = 43;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and
@@ -262,14 +266,46 @@ message GenerateStreamError {
   optional uint32 index = 2;
 }
 
-// One item of the gRPC Generate stream: a frame, or one request's failure
-// (the stream continues — other batch items may still be running). On HTTP
-// the same failure is an in-stream SSE error frame.
+// An opaque capability scoped to one listener's boot and DP rank.
+message GenerationHandle {
+  string id = 1;
+  string instance_id = 2;
+  uint32 dp_rank = 3;
+}
+
+message GenerationLease {
+  GenerationHandle handle = 1;
+  // Increases on every successful resume. Only the current fence can ACK or
+  // cancel this execution.
+  uint64 fence = 2;
+}
+
+message GenerationAttached {
+  GenerationLease lease = 1;
+  uint64 acknowledged_through = 2;
+}
+
+// Non-terminal signal from Prefill for a single request under prefill_start.
+// It precedes output and never advances a Decode replay cursor.
+message PrefillStarted {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_GRPC_ONLY;
+}
+
+// Control messages and output share the gRPC stream. A per-request failure
+// does not end other items in a batch.
 message GenerateStreamItem {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_GRPC_ONLY;
   oneof item {
     GenerateResponse frame = 1;
     GenerateStreamError error = 2;
+    PrefillStarted prefill_started = 3;
+    // The first message on an opted-in Generate or a successful resume.
+    GenerationAttached attached = 5;
   }
+  // One cursor per frame, including in-stream failures and terminal frames.
+  // Starts at 1 on resumable executions. Zero on the handshake and on all
+  // ordinary streams. A frame may contain any number of token IDs.
+  uint64 sequence = 4;
 }
 
 // ---- Media inputs ----------------------------------------------------------

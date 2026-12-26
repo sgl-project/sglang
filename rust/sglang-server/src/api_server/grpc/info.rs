@@ -74,6 +74,7 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("internal_states are not JSON: {error}"))?;
     Ok(api::GetServerInfoResponse {
+        decode_resume: None,
         model_path,
         served_model_name,
         tokenizer_path,
@@ -125,6 +126,8 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                     block_size: source.block_size,
                 })
                 .collect(),
+            // Only advertise a policy once the runtime can emit its signal.
+            disaggregation_decode_allocation_policy: None,
             grpc_kv_events_block_size: deployment_info
                 .kv_event_relay
                 .as_ref()
