@@ -4,6 +4,7 @@ import unittest
 
 import aiohttp
 import numpy as np
+import requests
 
 from sglang.srt.state_capturer.indexer_topk import (
     extract_indexer_topk_from_meta_info,
@@ -17,7 +18,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=250, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=260, stage="extra-b", runner_config="8-gpu-h200")
 
 DEEPSEEK_V32_MODEL_PATH = "deepseek-ai/DeepSeek-V3.2"
 
@@ -75,6 +76,8 @@ class TestReturnIndexerTopk(CustomTestCase):
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=cls.other_args,
+            # Keep the short prompts on MHA and exercise sparse capture for the page.
+            env={"SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD": "32"},
         )
         try:
             cls.captured = asyncio.run(cls._collect_async())
@@ -90,6 +93,40 @@ class TestReturnIndexerTopk(CustomTestCase):
         for topk in self.captured:
             self._check_shape_and_range(topk)
             self._check_skip_topk_equality(topk)
+
+    def test_cached_prefix_rows_come_from_the_request_that_computed_them(self):
+        """A radix prefix hit skips the indexer for the cached tokens, so their
+        rows are the ones the earlier request captured."""
+        # V3.2 on H200 reuses complete 64-token pages.
+        prefix = list(range(1000, 1064))
+        first, _ = self._generate_on_dp_rank_0(prefix + [2000])
+        second_prompt = prefix + [3000, 3001]
+        second, cached_tokens = self._generate_on_dp_rank_0(second_prompt)
+
+        self.assertEqual(cached_tokens, len(prefix))
+        np.testing.assert_array_equal(second[:cached_tokens], first[:cached_tokens])
+        # Each short row contains every visible key once, including the new suffix.
+        valid = (second[: len(second_prompt)] >= 0).sum(axis=-1)
+        expected = np.arange(1, len(second_prompt) + 1)[:, None]
+        np.testing.assert_array_equal(valid, np.broadcast_to(expected, valid.shape))
+        self._check_shape_and_range(second)
+        self._check_skip_topk_equality(second)
+
+    def _generate_on_dp_rank_0(self, input_ids: list[int]):
+        # Each DP rank keeps its own radix cache.
+        res = requests.post(
+            f"{DEFAULT_URL_FOR_TEST}/generate",
+            json={
+                "input_ids": input_ids,
+                "sampling_params": self.sampling_args,
+                "return_indexer_topk": True,
+                "routed_dp_rank": 0,
+            },
+        ).json()
+        topk = extract_indexer_topk_from_meta_info(res).reshape(
+            -1, NUM_INDEXER_LAYERS, INDEX_TOPK
+        )
+        return topk, res["meta_info"]["cached_tokens"]
 
     def _check_shape_and_range(self, topk: np.ndarray):
         self.assertEqual(topk.ndim, 3)
