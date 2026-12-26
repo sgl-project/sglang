@@ -395,6 +395,29 @@ async fn generate_batch_context_limit_pairs_each_prompt_with_its_output_budget()
 }
 
 #[tokio::test]
+async fn passthrough_completions_fit_by_prompt_ids_not_json_bytes() {
+    let worker = MockWorker::start(vec![]).await;
+    let policy = Arc::new(FirstPolicy::default());
+    let mut bucket = Bucket::new("short", BucketGroups::Plain(group("w", policy)));
+    bucket.max_context_tokens = Some(64);
+    let app = build_router(context(&[("w", Stage::Plain, &worker)], vec![bucket]));
+    for (prompt, status) in [
+        (
+            serde_json::json!([vec![12345; 60], vec![1; 40]]),
+            StatusCode::OK,
+        ),
+        (serde_json::json!(vec![1; 61]), StatusCode::BAD_REQUEST),
+    ] {
+        let body = serde_json::json!({"model": "tiny", "prompt": prompt, "max_tokens": 4});
+        let request = Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+    }
+}
+
+#[tokio::test]
 async fn rejects_unsupported_length_and_overflow_before_policy() {
     let worker = MockWorker::start(vec![]).await;
     let policy = Arc::new(FirstPolicy::default());

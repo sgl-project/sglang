@@ -387,7 +387,16 @@ impl Preprocessor {
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
-        let input_tokens = input_token_count(tokens.as_ref(), &body);
+        let (input_tokens, sequence_tokens) = match (path, fields.prompt_token_counts) {
+            (COMPLETIONS_PATH, Some((total, longest))) => {
+                let samples = sample_count(&fields, &sampling_defaults) as usize;
+                (total.saturating_mul(samples), longest)
+            }
+            _ => {
+                let input = input_token_count(tokens.as_ref(), &body);
+                (input, input)
+            }
+        };
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -403,9 +412,9 @@ impl Preprocessor {
             streaming,
             output_tokens,
             input_token_count: input_tokens,
-            sequence_token_count: input_tokens,
+            sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: output_tokens
-                .map(|output| (input_tokens as u64).saturating_add(output)),
+                .map(|output| (sequence_tokens as u64).saturating_add(output)),
             body,
             tokens,
             cache_namespace: parsed_body
@@ -922,6 +931,28 @@ fn caller_token_rows(input: &Value) -> Option<Vec<Vec<u32>>> {
     }
 }
 
+/// Count `prompt` IDs without copying them. Text and malformed rows keep the
+/// existing fallback, leaving validation to the engine.
+fn prompt_token_counts(prompt: &Value) -> Option<(usize, usize)> {
+    let count = |row: &Value| {
+        let ids = row.as_array()?;
+        let valid = |id: &Value| id.as_u64().is_some_and(|n| u32::try_from(n).is_ok());
+        (!ids.is_empty() && ids.iter().all(valid)).then_some(ids.len())
+    };
+    if prompt.get(0)?.is_array() {
+        prompt
+            .as_array()?
+            .iter()
+            .try_fold((0, 0), |(total, longest), row| {
+                let len = count(row)?;
+                Some((total + len, longest.max(len)))
+            })
+    } else {
+        let len = count(prompt)?;
+        Some((len, len))
+    }
+}
+
 /// Routing and sampling fields retained by the lightweight request parser.
 #[derive(Debug, Default)]
 pub(super) struct RoutingFields {
@@ -934,6 +965,8 @@ pub(super) struct RoutingFields {
     caller_set_rid: bool,
     /// A completions `prompt` listing several prompts, as strings or id lists.
     prompt_batch: bool,
+    /// Total and longest prompt for token-ID completions, including load-only routing.
+    prompt_token_counts: Option<(usize, usize)>,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
     return_routed_experts: bool,
@@ -1187,6 +1220,7 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     let prompt = map.next_value::<Value>()?;
                     fields.prompt_batch =
                         prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
+                    fields.prompt_token_counts = prompt_token_counts(&prompt);
                 }
                 RequestKey::Messages => {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
@@ -2213,6 +2247,45 @@ mod tests {
             assert_eq!(
                 (r.input_token_count, r.sequence_token_count),
                 (total, longest)
+            );
+        }
+    }
+
+    #[test]
+    fn passthrough_completions_count_samples_only_for_total_input() {
+        let ctx = tokenizer_ctx();
+        let prepare = |body: &str| {
+            ctx.openai(
+                None,
+                false,
+                COMPLETIONS_PATH,
+                ModelId("tiny".into()),
+                fields_of(body),
+                &HeaderMap::new(),
+                Bytes::copy_from_slice(body.as_bytes()),
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        let body = r#"{"prompt":[[1,2,3],[4]],"n":2,"max_tokens":5}"#;
+        let prepared = prepare(body);
+        assert_eq!(prepared.input_token_count, 8);
+        assert_eq!(prepared.sequence_token_count, 3);
+        assert_eq!(prepared.expected_peak_sequence_tokens, Some(8));
+        assert_eq!(prepared.body, body);
+        for prompt in [
+            json!("text"),
+            json!(["text"]),
+            json!([]),
+            json!([[1], []]),
+            json!([-1]),
+            json!([4294967296_u64]),
+        ] {
+            let body = json!({"prompt":prompt}).to_string();
+            assert_eq!(
+                prepare(&body).input_token_count,
+                estimate_prefill_tokens(body.len())
             );
         }
     }
