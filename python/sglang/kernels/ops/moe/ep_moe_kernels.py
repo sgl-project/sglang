@@ -1950,8 +1950,18 @@ def _fwd_kernel_ep_scatter_1(
     num_experts: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
+    TAIL_SPLITS: tl.constexpr = 1,
 ):
-    cur_expert = tl.program_id(0)
+    pid = tl.program_id(0)
+    if TAIL_SPLITS == 1:
+        cur_expert = pid
+        first = 0
+        stride = BLOCK_E
+    else:
+        # Compact EP assigns all unused graph capacity to the last expert.
+        cur_expert = tl.minimum(pid, num_experts - 1)
+        first = (pid - cur_expert) * BLOCK_E
+        stride = tl.where(cur_expert == num_experts - 1, TAIL_SPLITS, 1) * BLOCK_E
 
     offset_cumsum = tl.arange(0, BLOCK_EXPERT_NUM)
     tokens_per_expert = tl.load(
@@ -1963,15 +1973,16 @@ def _fwd_kernel_ep_scatter_1(
     cur_expert_start = tl.sum(
         tl.where(offset_cumsum < cur_expert, tokens_per_expert, 0), axis=0
     )
-    # Each program owns one entry, consumed by the subsequent scatter kernel.
-    tl.store(expert_start_loc + cur_expert, cur_expert_start)
+    # Only the first CTA per expert publishes the cursor for stage two.
+    if TAIL_SPLITS == 1 or pid < num_experts:
+        tl.store(expert_start_loc + cur_expert, cur_expert_start)
     cur_expert_padded_token_num = tl.load(num_recv_tokens_per_expert + cur_expert)
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
     m_indices_start_ptr = m_indices + cur_expert_start
     off_expert = tl.arange(0, BLOCK_E)
 
-    for start_m in tl.range(0, cur_expert_padded_token_num, BLOCK_E, num_stages=4):
+    for start_m in tl.range(first, cur_expert_padded_token_num, stride, num_stages=4):
         offsets = start_m + off_expert
         tl.store(
             m_indices_start_ptr + offsets,
@@ -2239,6 +2250,7 @@ def ep_scatter(
     quant_block_size: int = 128,
     expert_alignment: int = 128,
     expert_start: int = 0,
+    tail_splits: int = 1,
 ):
     # tl.arange needs pow2, and the kernel's unmasked stores need BLOCK_E to
     # divide the expert_alignment-padded segments; lowbit satisfies both.
@@ -2247,8 +2259,7 @@ def ep_scatter(
     num_warps = 8
     num_experts = num_recv_tokens_per_expert.shape[0]
     hidden_size = recv_x.shape[1]
-    # grid = (triton.cdiv(hidden_size, BLOCK_D), num_experts)
-    grid = num_experts
+    grid = num_experts - 1 + tail_splits
 
     scale_hidden_size = hidden_size // BLOCK_D
     if scale_ue8m0:
@@ -2276,6 +2287,7 @@ def ep_scatter(
         num_warps=num_warps,
         BLOCK_E=BLOCK_E,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
+        TAIL_SPLITS=tail_splits,
     )
 
     grid = min(recv_topk.shape[0], 1024 * 8)
