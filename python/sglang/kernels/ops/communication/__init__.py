@@ -152,3 +152,8 @@ for _fn in ("reduce_scatter", "all_gather"):
         target=f"sglang.kernels.ops.communication.quick_rs_ag_hip:QuickRsAg.{_fn}",
     )
 del _fn
+
+# Dim-0 all-gather of the TP group: one-shot pushes into symmetric memory, raw bytes.
+register_op(
+    "communication.push_all_gather", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103
+)

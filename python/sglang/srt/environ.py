@@ -2030,6 +2030,8 @@ class Envs:
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
+    # Kill switch: route the TP group's all-gather back to NCCL on SM100 / SM103 GPUs.
+    SGLANG_DISABLE_PUSH_ALL_GATHER = EnvBool(False)
 
     # ===================================================================
     # RoPE cache
