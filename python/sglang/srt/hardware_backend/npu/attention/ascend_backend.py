@@ -820,11 +820,7 @@ class AscendAttnBackend(AttentionBackend):
                 forward_batch.seq_lens,
                 forward_batch.out_cache_loc,
             )
-        metadata = self.graph_metadata[bs]
-        if (
-            self.needs_cpu_seq_lens
-            and metadata.attention_path is not _AttentionPath.FLASH_ATTN
-        ):
+        if self.needs_cpu_seq_lens:
             seq_lens_cpu = (
                 forward_batch.seq_lens.cpu()
                 if in_capture
@@ -1531,11 +1527,7 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.uniform_query_len = self.speculative_num_draft_tokens
             else:
                 metadata.uniform_query_len = 1
-        if (
-            self.needs_cpu_seq_lens
-            and not self.dense_mla_dcp_target
-            and metadata.attention_path is not _AttentionPath.FLASH_ATTN
-        ):
+        if self.needs_cpu_seq_lens and not self.dense_mla_dcp_target:
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if metadata.attention_path is not _AttentionPath.FIA or self.use_paged_mtp:
             # These backends update their KV lengths in place before replay.
