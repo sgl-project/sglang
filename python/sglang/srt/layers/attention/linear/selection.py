@@ -150,7 +150,7 @@ def select_linear_attn_backends(
     prefill = LinearAttnKernelBackend(
         launch.prefill_backend or prefill_default or launch.backend
     )
-    chosen_verify = verify = _verify_backend(launch)
+    verify = _verify_backend(launch)
     if model.runs_gdn_kernels:
         prefill = _gdn_prefill_backend(prefill, platform=platform)
         verify = _gdn_verify_backend(
@@ -160,7 +160,6 @@ def select_linear_attn_backends(
         decode=decode,
         prefill=prefill,
         verify=verify,
-        verify_substituted=verify is not chosen_verify,
     )
 
 
