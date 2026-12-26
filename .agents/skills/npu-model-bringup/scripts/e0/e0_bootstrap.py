@@ -311,8 +311,8 @@ def check_mounts(info, c):
         raise ValueError("Expected an exact read-only weight mount")
 
 
-def bound_container(t, c, h, action, state, docker):
-    binding = dict(
+def container_binding(t, c):
+    return dict(
         target=t["alias"],
         host=t.get("host"),
         port=t.get("port"),
@@ -322,6 +322,10 @@ def bound_container(t, c, h, action, state, docker):
         work_root=c["work_root"],
         privileged=True,
     )
+
+
+def bound_container(t, c, h, action, state, docker):
+    binding = container_binding(t, c)
     if state.is_symlink():
         raise ValueError("Invalid binding path")
     if state.exists():
@@ -718,6 +722,86 @@ def prepare(cfg, action, result, directory, scratch):
             e[step] = kb(cfg.get("kb", {}), action, directory)
 
 
+def handoff(config_path, digest):
+    """Check the worker's saved evidence locally, without replaying any E0 side effects."""
+    path = config_path.resolve().with_name("E0_RESULT.json")
+    if path.is_symlink():
+        raise ValueError("Unsafe receipt path")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("Receipt digest mismatch")
+    receipt = json.loads(raw)
+    config = config_path.read_bytes()
+    if (
+        receipt["schema"] != SCHEMA
+        or receipt["config_sha256"] != hashlib.sha256(config).hexdigest()
+        or receipt["phase"] != "all"
+        or receipt["action"] not in ("apply", "check")
+        or receipt["status"] != "ok"
+        or receipt["blockers"]
+        or receipt["steps"] != list(PHASES)
+    ):
+        raise ValueError("Expected a successful full E0 receipt for this configuration")
+    cfg = json.loads(config)
+    target, container = cfg["target"], cfg["container"]
+    evidence = receipt["evidence"]
+    host, actual = evidence["host"], evidence["container"]
+    ids = host["device_ids"]
+    if (
+        evidence["local"]["doctor_ok"] is not True
+        or evidence["benchmark"]["cli_ok"] is not True
+        or not all(evidence["repos"][name]["commit"] for name in (*RUNTIME, *BENCH))
+        or not all(evidence["kb"][name]["commit"] for name in KNOWLEDGE)
+        or host["alias"] != target["alias"]
+        or host["machine_type"] != target["machine_type"]
+        or host["npu_mode"] != target.get("npu_mode", "static-only")
+        or not ids
+        or host["physical_cards"] <= 0
+        or actual["device_ids"] != ids
+        or actual["torch_npu_count"] != len(ids)
+        or actual["runtime_verified"] is not True
+        or actual["weights_ro"] is not True
+        or actual["weights_path"] != container["weights_path"]
+        or actual["work_root"] != container["work_root"]
+        or not re.fullmatch(r"[0-9a-f]{64}", actual["id"])
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", actual["image_id"])
+    ):
+        raise ValueError("Incomplete or mismatched E0 evidence")
+    if container.get("name"):
+        if actual["name"] != container["name"] or actual["provider"] != "existing":
+            raise ValueError("Named container mismatch")
+    else:
+        binding = path.with_name("E0_CONTAINER.json")
+        if binding.is_symlink():
+            raise ValueError("Unsafe binding path")
+        saved = json.loads(binding.read_bytes())
+        if (
+            saved["binding"] != container_binding(target, container)
+            or any(saved[k] != actual[k] for k in ("id", "name", "image_id"))
+            or actual["provider"] != "docker"
+            or container["privileged"] is not True
+        ):
+            raise ValueError("Container binding mismatch")
+    return dict(
+        phase="all",
+        status="ok",
+        receipt_sha256=digest,
+        action=receipt["action"],
+        target=host["alias"],
+        platform=host["machine_type"],
+        npu_mode=host["npu_mode"],
+        container=actual["name"],
+        id=actual["id"],
+        image=container.get("image"),
+        image_id=actual["image_id"],
+        work_root=actual["work_root"],
+        weights_path=actual["weights_path"],
+        logical_devices=len(ids),
+        physical_cards=host["physical_cards"],
+        busy=host["busy"],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("e0.json"))
@@ -731,8 +815,21 @@ def main():
         action="store_true",
         help="Only validate and plan, no remote commands or writes",
     )
+    mode.add_argument(
+        "--handoff", metavar="SHA256", help="Read-only check of a completed E0 receipt"
+    )
     parser.add_argument("--json", action="store_true", help="Print a compact JSON receipt")
     args = parser.parse_args()
+    if args.handoff is not None:
+        if args.phase != "all":
+            parser.error("Handoff requires the full E0 result")
+        try:
+            summary = handoff(args.config, args.handoff)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            print(json.dumps(dict(status="blocked", step="handoff", error=str(exc)[:200])))
+            return 1
+        print(json.dumps(summary))
+        return 0
     phases = list(PHASES) if args.phase == "all" else [args.phase]
     if args.phase in ("container", "repos", "benchmark"):
         phases = list(PHASES[1 : PHASES.index(args.phase) + 1])
@@ -749,13 +846,16 @@ def main():
     output = args.config.resolve().with_name(filename)
     rc = 0
     try:
-        cfg = json.loads(args.config.read_bytes())
+        config = args.config.read_bytes()
+        cfg = json.loads(config)
+        result["config_sha256"] = hashlib.sha256(config).hexdigest()
+        result["action"] = "apply" if args.apply else "check" if not args.dry_run else "plan"
         validate(cfg)
         if output == args.config.resolve() or output.is_symlink():
             raise ValueError("Unsafe result path")
         if not args.dry_run:
             with tempfile.TemporaryDirectory(prefix="e0-") as temp:
-                prepare(cfg, "apply" if args.apply else "check", result, output.parent, Path(temp))
+                prepare(cfg, result["action"], result, output.parent, Path(temp))
             result["status"] = "blocked" if result["blockers"] else "ok"
             rc = int(bool(result["blockers"]))
     except (

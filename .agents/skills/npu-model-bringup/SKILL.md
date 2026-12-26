@@ -1,163 +1,112 @@
 ---
 name: npu-model-bringup
-description: "Bring up text models on SGLang Ascend NPU: prepare the environment, adapt and verify the model, then tune applicable features and fused operators under latency constraints."
+description: "Coordinate isolated workers to bring up, verify and tune a text model on SGLang Ascend NPU."
 disable-model-invocation: true
 ---
 
-# SGLang Ascend Model Bring-up (PM State Machine)
+# SGLang Ascend text model bring-up
 
-Act as PM for one model on one authorized target. Own the correctness gates, tuning order, evidence and recovery. Delegate a bounded experiment, not the entire optimization strategy. The skill is self-contained.
+You are the PM. Own authorization, stage transitions, resource scheduling, acceptance and recovery. **Delegate the whole E0 to one worker before any setup or probes.** Do not read the installer, enumerate the skill tree or run a second bootstrap. If you are already a worker, do only your assignment; never delegate again.
+
+`E0 ENVIRONMENT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S4 FEATURES → S5 FUSION & PROFILE → S6 DELIVER`
 
 ## Intake and defaults
 
-For a continuation, start at [resume](#resume--failure-rules) with the existing binding. For a new run, ask once for missing required inputs, then fill the example config and run `scripts/e0/e0_bootstrap.py` before any manual probes. Do not dump the environment or read installer internals to prepare a normal invocation.
+For a continuation, [resume](#resume--failure-rules) the existing run. Otherwise ask once for missing inputs, not installed tools:
 
-- **Required**:
-  - model full name (with quant suffix, e.g. `<ModelName>` / `<ModelName>-<Quant>`)
-  - target host alias or `[user@]host:port` and platform (`A3` or `A5`); never infer the address from a platform
-  - weights directory on target (or a weights source: Hugging Face / ModelScope repo id/URL + revision)
-  - execution environment: either an existing container name, **or** an image reference the user authorizes to use for creating a new isolated container
-  - Repository URLs/refs are optional overrides. E0 supplies the defaults; runtime and AISBench live inside the target container, both knowledge checkouts on the coordinator.
-- Scope: use `target.npu_mode=direct` for authorized NPU work. For setup, no-compute requests or unclear permission use `static-only` (default): no model load, service, NPU computation, profiling or benchmark. Never infer compute permission from an idle card. Honor `stop_after` and narrower user limits.
-- Optional: workload, SLO, accuracy slices and user-defined budget. Default to 16,384 input / 1,024 output, starting at concurrency 32 with 64 requests. Maximize measured throughput subject to pure P TTFT p95 < 6 s and pure D TPOT p95 < 20 ms. Fix the workload, sampling, latency limits, percentile and allowed concurrency search at intake. Record these in `ENDSTATE.md` when the run directory is created.
-- **New container**: use the explicitly approved, trusted image with privileged native Docker, host networking and host IPC. Confirm this access if not already authorized. Never reuse, recreate or delete another container. A named container is inspected only.
-- **Defaults**: use all authorized logical devices. Choose topology from the S1 contract and E0 inventory, not the example. Record host and container counts in `CONTEXT.md`; resolve mismatches without silently reducing the device set. Use fewer devices only on explicit request. Bring up the native text path first, document excluded weights and defer other modalities unless requested.
-- **Mount policy (hard rule)**: when creating a new container, the **only** user-data host bind mount by default is the user-specified model/weights directory mounted read-only (e.g. `<weights_path>:<weights_path>:ro`). Do **not** mount host `/home`, host home directories, work dirs, repo dirs, or other host paths by default. For a named container, verify any extra cache mounts against the approved mount list. All run state, logs, evidence, and cloned repos stay inside the container filesystem (passing evidence back requires an explicit export/pull or a user-authorized extra mount). If the user explicitly asks for a host-persisted work dir or extra mount, require their exact mount spec, keep it minimal, and record it in `CONTEXT.md`.
-- **Hard rule**: write target, container, image ID/labels, timezone, repo commit/status (incl. dirty state), weights path, mounts, work root (container-local) and script hashes into `CONTEXT.md` before any write to the model/server. Do not hardcode machine-specific IPs, proxy settings, container names, or directories in this skill; take them from the user/target config.
+- Full model name and precision, platform (A3/A5), SSH alias or `[user@]host:port`, dedicated target weights directory, existing container or trusted image. For missing weights require an approved source, revision and destination; never broaden the mount. Repository and image choices must not depend on private defaults.
+- New container: require explicit approval for that image, privileged mode, host network and IPC. Only the exact model directory is mounted read-only as user data by default; never bind a host home, workspace or parent weights directory. Existing container: verify its ID and approved mounts; do not recreate or restart it.
+- `static-only` by default: no model load, service, device compute, profiling or benchmark. Use `direct` only for authorized NPU work, using all authorized logical devices unless explicitly limited. Idle is not authorization. Honor `stop_after`, inspection-only and any narrower scope.
+- Fix workload, sampling, quality, percentile, concurrency policy and any user budget. Defaults below. Choose a unique run ID and private coordinator directory. Record the skill `VERSION` and commit or snapshot hash separately from the serving revision.
 
-## Workspace (container-local `<work_root>`)
+## Dispatch and ownership
 
-Create `<work_root>/<run_id>/` **inside the declared target container** (resolve `<work_root>` in E0 as a writable container-local directory; never host-mount `/home` or other host paths by default; record it in `CONTEXT.md`) with:
+Use the client's native subagents. **PM chooses whether to inherit history for each task.** Paths and a short brief often suffice for independent work; inheriting prior investigation can help when a failure depends on earlier experiments. Share only authorized context. Wait for the assigned worker and close after handoff. Do not launch nested CLIs or change permissions. If delegation is prohibited or unavailable, record why and execute the same bounded tasks serially. Reconcile uncertain dispatches before retrying.
 
-```
-STATE.md          # PM-only: stage, gate status, next action, blockers, waivers
-CONTEXT.md        # skill VERSION and commit or snapshot SHA256, target/container/image digest, repo commits, weights path, mounts, work_root, script hashes and KB refs
-KNOWLEDGE_LOG.md  # knowledge retrieval audit: queries/conditions/refs/hits/misses + knowledge_gap entries for knowledge engineering
-MODEL_CONTRACT.md # S1: model structure/driving contract + provenance/confidence + gap list
-REFERENCES.md     # S1: reference-output source matrix, golden prompts, tolerances, gaps
-OPERATOR_CATALOG.md # S1/S2: required ops vs available APIs/kernels + constraints + gap/work orders
-ENDSTATE.md       # workload, latency criteria, reference plan, quality thresholds and topology
-BOTTLENECKS.md    # profile evidence + prefill/decode gap decomposition
-trials/<id>/      # meta.json, serve/{startup.log,server.pid,start.argv}, profiles/, results/
-reports/          # gates.md, final-report.md
-scripts/          # exact scripts used this run
+Give each worker **one objective**, its guide section by absolute path, relevant coordinator or container paths, verified target and revision if known, writable scope, test, stop point and applicable constraints below. Do not require rereading the entire skill. Require: **no further delegation; at most 200 words plus evidence paths**, covering outcome, tested scope, blocker and next action. Keep raw outputs in files. Verify the worker ID, result, hashes and a decisive measurement or failure before accepting. Do not redo its investigation.
+
+- PM owns `STATE.md`, `ENDSTATE.md`, `reports/gates.md`, `BOTTLENECKS.md` and final decisions. E0 creates the initial `CONTEXT.md`, then PM owns it. PM runs the S1 collector. Workers write separate `trials/<trial-id>/` subdirectories or explicitly assigned patches. Only PM integrates shared files. Record worker ID, scope, evidence and pending jobs in the checkpoint. Give simple checks to the current owner instead of spawning more workers.
+- Parallelize independent, read-only or CPU tasks within resource limits. **One owner at a time** for a source edit, shared build cache, device set, service, port or AISBench tools directory. Only PM may assign device work. Recheck container ID, mounts, code revision, device health/occupancy and ports before each job. Never reset, preempt, modify the host, shrink the device set silently or touch unrelated tasks. Transfer a live service only by explicit acknowledgement of its PID, group, port, logs and container ID. Closing a worker does not stop a remote job.
+- Use strict SSH and native Docker by ID. No secrets, environment dumps or unapproved checkpoint code. After local installation and verification, MindIE-Agent is **only for KB lookup**. In S1, on failures and before S4/S5 changes, the assigned worker checks MindIE KB plus both coordinator KBs. Record queries, pinned refs, matches and gaps; reuse unchanged evidence.
+- Never lower precision, workload or gates. Ask only for missing required inputs, permission changes, user budget decisions or explicit waivers. Stop at the requested boundary; do not dispatch the next stage early.
+
+## Stage assignments
+
+### E0 ENVIRONMENT
+
+First dispatch **one environment worker** with [E0 instructions](references/environment.md), intake, setup vs inspection, run ID and coordinator directory. It owns configuration, execution, recovery and environment handoff. Wait; do not launch a second worker. For a plan only, report `planned` and stop. For completed setup or inspection, set `$SKILL` to this skill directory and `$RECEIPT_SHA256` to the returned hash. PM verifies locally from the assigned directory:
+
+```bash
+python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --handoff "$RECEIPT_SHA256" --json
 ```
 
-Read only the relevant section of [gates.md](references/gates.md) for state, failures or G1–G4. Use the operator guide before kernel work.
-
-## Non-negotiable rules
-
-1. **Own container only**: operate only in the container declared by the user/target config; never touch other users' files/processes/containers; never recreate/delete containers without explicit user approval; weights are read-only.
-2. **Direct execution**: before each device job verify authorization, container ID, all required device IDs, health and occupancy (`npu-smi info`), and ports (`ss -ltnp`). On conflict or unclear ownership wait or do independent CPU work. Never preempt, reset, or silently shrink the topology. Serialize overlapping services and shared AISBench tools. On failure or completion drain and stop only the verified run-owned process group, then confirm cleanup.
-3. **Evidence**: keep raw logs, scripts, counters, hashes and comparisons under `trials/<id>/`. Never lower workload, precision or thresholds to pass. Record authorized changes as a new comparison group.
-4. **Single writer**: PM owns `STATE.md`, `CONTEXT.md`, `ENDSTATE.md`, `BOTTLENECKS.md`, `reports/gates.md`; workers own assigned subdirs and return concise summaries + paths (never dump huge logs/traces into context).
-5. **Check target before acting**: verify hostname/IP/timezone, container, image ID, mounts, repo commit/clean tree, NPU occupancy; do not assume prior session state.
-6. **Tool boundary**: E0 installs and verifies MindIE-Agent on the coordinator. After setup use it **only for knowledge lookup**. Use the approved SSH route and native Docker for all target operations, including retries. Check unfamiliar flags with `--help`.
-7. **Ask the user only for**: missing required inputs, threshold waivers, destructive/out-of-scope permissions, budget stop choices. Otherwise proceed autonomously.
-8. **Knowledge**: in S1, on failures and before S4/S5 changes, query MindIE KB and both coordinator checkouts (`cannbot-knowledge`, `sglang-kb`). Use the absolute CLI path in `E0_RESULT.json` → `evidence.local.cli` for `kb query` and `kb explain` (one pinned ref at a time). Record versions in `CONTEXT.md` and query, conditions, pinned refs, hits, errors and gaps in `KNOWLEDGE_LOG.md`. Continue with local evidence on misses, outages or denied consent.
-
-## Stage state machine
-
-`E0 ENVIRONMENT → S1 CONTRACT → S2 ADAPT → S3 BASELINE → S4 FEATURES → S5 FUSION & PROFILE → S6 DELIVER`
-Routine model/loader/quantization/kernel/startup errors are expected adaptation input: loop on error → diagnose → patch/adapt → retest. Only true external blockers (missing weights/permissions/hardware/driver/network that cannot be repaired in scope, or a required user decision) end `blocked`; record attempts and evidence. Update `STATE.md` on every transition. If the user set `stop_after=<stage>`, stop at the end of that stage, record `status: done`/`next_action: stop (user stop_after=<stage>)` in `STATE.md`, and do not auto-advance.
-
-### E0 ENVIRONMENT BOOTSTRAP (mandatory first step)
-
-1. Set `$SKILL` to this skill directory. Fill a private `e0.json` from `assets/config/e0.example.json` in a fresh coordinator run directory. Use the given SSH alias and set `target.npu_mode` from the authorized scope. Codex is auto-detected; outside Codex set `mindie.client` to the actual integration ID (e.g. `cc`), never the machine name. For **new** containers set `container.image` and the authorized `container.privileged=true`, never invent a name. For an **existing** approved container use `container.name` instead of both fields. Use `target.machine_type=A3` or `A5` and a dedicated container-local work root. Never copy a previous platform’s device count, image or paths. No secrets.
-2. Execute **once**: `python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json`. Environment installation with no NPU work uses `static-only` plus `--apply`; omit `--apply` only for inspection without setup. It verifies the local knowledge client, checks host inventory via SSH and `npu-smi`, provisions with native Docker, and prepares repos, AISBench and KBs. Keep the same config and `E0_CONTAINER.json` binding across retries.
-3. Only `phase=all, status=ok` passes. On `blocked`, look up `blockers[].step` in [E0 recovery](references/e0-recovery.md), correct that item and rerun with the same binding. A plan or partial receipt is not a pass.
-4. Reuse the receipt instead of repeating inventory. For a new run, initialize `$RUN=<work_root>/<run_id>` and the state files above; link `E0_RESULT.json` and its SHA256 in `CONTEXT.md`. Record the resolved SGLang and kernel package paths under the intended service environment and flag any difference from the pinned checkouts. For inspection only, do not write to the target.
-5. For `stop_after=E0` or an environment-only request, report and stop. Otherwise continue directly to S1 within the authorized scope.
+Require exit 0, `phase=all, status=ok`, matching authorized action, target, scope, container/image and weights. Verify the returned run path and `CONTEXT.md` digest when initialized. A plan, partial result or stale receipt cannot pass. On failure send only the failing step back to the owner after reconciliation. Stop for E0-only or inspection-only. Otherwise create [state and workload anchors](references/gates.md#state-file-templates) inside `$RUN` in the verified container.
 
 ### S1 CONTRACT
 
-Initialize the container's [state fields](references/gates.md#state-file-templates) with `stage: S1` and `in_flight: unsubmitted` for a fresh trial. Sync and hash-check `scripts/s1/` under `$RUN/scripts/` outside the weights. In the target container (Python 3.11+, CPU only):
+PM sets `stage: S1`, `in_flight: unsubmitted`. Sync and hash-check `scripts/s1/` outside the weights. Run the CPU collector once on target (Python 3.11+, fresh `$TRIAL`):
 
 ```bash
 python3 -I -B "$RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --run "$RUN" --out "$RUN/trials/$TRIAL/s1"
 ```
 
-The collector records static facts in `MODEL_CONTRACT.md` and a receipt in `STATE.md`. To repair a stale handoff for a verified, unchanged scan, reuse its trial and add `--resume-summary-sha256 "$SAVED_SHA256"`. Never rerun a completed scan to recover notes. Resolve `invalid`; investigate only gaps for `partial`.
+Resolve `invalid`; follow up only on gaps for `partial`. To recover missing notes from a verified unchanged scan use its original trial and `--resume-summary-sha256 "$SAVED_SHA256"`. No rescan for handoff.
 
-Check the pinned source and cookbook; query the KBs by architecture, quantization and platform. [Search related PRs or local commits](references/model-contract.md#related-prs). Log each finding as you go. Start with matching paths or symbols and short excerpts, not full files. Put unresolved loader and operator behavior into the [S2 handoff](references/model-contract.md#hand-off-decisions-not-raw-files) as focused tests instead of extending the survey. Prompt IDs are inputs only. Never execute unapproved checkpoint code.
+Give **three specialist workers** the same summary, static contract and pinned paths. Run concurrently when possible, otherwise in sequence. No device use or model edits. Each writes separate notes:
 
-### S2 ADAPT (model adaptation, CPU-first)
+1. **Architecture** — [model contract](references/model-contract.md#follow-up-only-where-needed): text path, loader, quantization, driver and independent reference feasibility.
+2. **Knowledge** — [KB and history](references/model-contract.md#related-prs): actual KB and PR/commit searches, applicable fixes, gaps and boundary tests.
+3. **Operators** — [operator catalog](references/operator-catalog.md): required text operations vs installed ABI and compatible implementations. Flag assumptions pending architecture evidence.
 
-1. Give the worker the S1 gap list and evidence paths. Start from the model cookbook (`docs/cookbook/`); document deviations. Inspect only the affected code and tensor keys. Follow repo rules and mandatory component skills.
-2. Implement the smallest working text path in `$REPO`. Check per-projection precision, packing, activation math and state layout before reusing a fused path. Preserve required weights and operators. Justify exclusions, defer optional acceleration and run any S1 regression case.
-3. Missing classes, mappings, config fields, quantization handlers or ops are adaptation tasks. Check KB and operator evidence, patch the failing path, run CPU tests, sync and verify the patch hash, then retry G1. Record error → hypothesis → fix → result in the trial and update `reports/gates.md` and `STATE.md`.
+PM reconciles only disagreements and [integrates the handoff](references/model-contract.md#hand-off-decisions-not-raw-files). Assign a separate reference worker only for a substantial open question. Record one concrete S2 test per gap instead of prolonging the survey.
 
-### S3 BASELINE (start service, pass G1–G4)
+### S2 ADAPT
 
-1. **Use the examples for command structure, not defaults.** From the E0 inventory, S1 contract and target cookbook, write fresh trial copies of [serve.sh](assets/serve/serve.sh), [pure P](assets/bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) and [pure D](assets/bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh). Preserve the originals and baseline.
-   - Save `serve/mix/serve.sh` under `scripts/<full-model-name>/`. Choose backend, memory, topology and environment for the actual model, precision, device and installed runtime. Verify partitioning and capacity. Only use `--trust-remote-code` for reviewed, authorized code.
-   - Save the two C32/N64 cases under `bench/`. Set `--npu_num` from the physical card count and D warmup `--dp` from the number of independent prefix caches, not from TP. Keep `--disable-radix-cache` for P and remove it in the D copy. Save other workloads separately. See [examples](assets/README.md#adapt-the-scripts).
+Assign each independent gap to a [CPU adaptation worker](references/adaptation.md#s2-cpu-adaptation). Require reproducer, smallest patch or evidence no change is needed, regression results and rollback. Check the combined patch before device work. A CPU pass does not prove G1. Without device authorization finish authorized static work and report pending gates.
 
-2. Review each command and run `bash -n`. These are real commands: never execute them in static-only mode. For authorized direct runs, sync the trial copies, compare hashes, check model/KV memory fit, device and port availability, then start the foreground service script via SSH and `docker exec` against the verified ID. Save trial ID, PID, process group, port, argv, logs and exit status inside the container. Match `tools/config.py` to the service and verify `/health` and `/server_info` before benchmarking.
-   - **First launch is minimal**: start without optional graph capture, speculation, overlap or fused kernels. Keep any implementation required for correctness. Verify `/health`, `/server_info` and a simple text request before adding features one at a time. Record deferred features in `STATE.md`/`reports/gates.md`.
-3. Execute G1–G4 per `references/gates.md`; create one `trials/<trial-id>/` per attempt with `meta.json` + raw evidence. Update `reports/gates.md` and `STATE.md`.
-4. On failure use the [triage matrix](references/gates.md#failure-triage-matrix), per-rank logs, KBs and source to identify the earliest failing path. Patch and rerun that check or minimal service. Keep all attempts. A disconnected SSH session is an unknown job state: reconcile by container ID, PID and logs before retrying.
-5. Record an unprofiled baseline with the measurement contract below. Proceed to S4 once correctness checks pass or the documented G2 exception applies. A latency miss is an optimization input, not a reason to skip tuning.
+### S3 BASELINE
+
+Assign [minimal launch and evidence](references/adaptation.md#s3-service-and-evidence) to one service owner. Split substantial diagnosis, independent reference checks and results analysis from service control. PM decides [G1–G4](references/gates.md#g1-loader--config) and records an unprofiled baseline. Missing independent evidence means **G2 unverifiable**, not passed. Continue basic adaptation and baseline; require explicit user acceptance before tuning. A latency miss is not a blocker.
 
 ### Measurement contract (S3–S5)
 
-Run the `aisbench_auto_tools_prefix` + AISBench cases directly, never a custom request driver. Read the official results and request details yourself; for D exclude the first (prefix warmup) report. Keep total and native stable summaries separate. Separate warmup/compilation from formal timing and never score a profiled run. Preserve the exact GSM8K JSONL and compare ordered prompt hashes, not just seed and length. Record the baseline JSONL path and SHA256. For subsequent P runs verify its digest and add `--dataset <frozen-jsonl>` to the copied AISBench command.
+Use the [official AISBench cases](assets/README.md#adapt-the-scripts) and [scoring rules](references/gates.md#tuning-checks-s3s5). Default GSM8K, C32/N64, rate 0. Freeze JSONL and ordered prompt hashes. Exclude warmup, compilation and profiling. Only formal total counts.
 
-| Phase | Required per formal request | Strict p95 condition | Maximize (official total) |
+| Phase | Every formal request | Strict p95 | Maximize |
 | --- | --- | --- | --- |
 | P only | 16,384 input, 1 output, radix off, cached=0 | TTFT < 6,000 ms | input tokens/s |
-| D only | 16,384 input, 1,024 output, radix on, native 100% prefix prewarm; cached=input exactly | TPOT < 20 ms | output tokens/s |
+| D only | 16,384 input, 1,024 output, radix on, native single-prefix prewarm, cached=input exactly | TPOT < 20 ms | output tokens/s |
 
-Record baseline P → candidate P and baseline D → candidate D independently. Do the ready pair first. Partial cache hits or missing proof invalidate D, not P. If both arms miss identically, isolate the shared measurement issue. Never alter model semantics or counters to manufacture a pass. Log failures, actual concurrency, p50/p95, throughput, exact cache evidence and rollback. See `references/gates.md` for scoring.
+Run the ready pair first. A partial hit invalidates D, not P. No fabricated counters, combined rates or promotion of incomplete pairs. Joint recommendations require the same deployment and concurrency apart from phase flags.
 
 ### S4 FEATURES (fixed order)
 
-Follow the [tuning guide](references/performance-tuning.md) in order, not as a list of switches to enable. Start with the serving revision's official docs and cross-check both local KBs and MindIE KB. Use S1 evidence and S3 measurements to decide applicability. For each applicable item, verify actual use, **adapt missing code**, rerun affected gates and compare one change against the last working scripts. Roll back regressions. Record evidence for skips and a next test for open gaps; continue independent work.
+Dispatch **one worker per applicable direction**, in order, with the relevant [tuning row](references/performance-tuning.md#s4-choose-the-execution-path) and last verified control. PM checks real use, quality, matched results and rollback before stacking. Adapt missing code. Record reasons for inapplicability or next tests for gaps.
 
-1. **Parallelism**: compare viable TP, replicas, attention DP, EP and context parallelism on the same devices. Establish a control for the chosen topology.
-2. **Attention and KV cache**: verify the backend, paging, layout and prefix reuse against the model contract. Preserve precision and attention semantics.
-3. **Scheduling and batching**: tune chunked prefill and batch limits at fixed load. Check queueing and actual per-rank batches.
-4. **NPU graphs**: verify decode replay against eager, then evaluate prefill capture where applicable. Match buckets to observed shapes.
-5. **Speculative decoding**: choose a compatible method. Verify token parity, acceptance, rollback and D throughput at the target concurrency.
-6. **Multi-stream and overlap**: test scheduling, compute and communication overlap independently of speculation. Verify synchronization and graph compatibility.
-7. **Communication and MoE**: compare collective and dispatch paths. For routed experts only, test EPLB and redundancy when measured skew warrants them. Carry the best verified configuration and pending gaps into S5.
+1. Parallelism and matched control on the chosen topology.
+2. Attention and KV or recurrent state.
+3. Scheduling and chunked prefill at fixed load.
+4. NPU graphs: decode, then prefill where applicable.
+5. Speculation: verification, rollback and actual D results.
+6. Multi-stream and overlap, independent of speculation.
+7. Communication and MoE; EPLB only for measured expert imbalance.
 
 ### S5 FUSION & PROFILE (fixed order)
 
-1. **Reuse fused operators**: update `OPERATOR_CATALOG.md` for the chosen stack. Prefer CANN or model-vendor fusions. Verify installed ABI, precision, layout, dispatch, numerical parity, fallback and service gains.
-2. **Profile**: use the [Ascend guides](references/performance-tuning.md) for separate short P/D traces. In `BOTTLENECKS.md` tie exposed waits and idle gaps to critical ranks, shapes and trace paths.
-3. **Optimize residual hotspots**: first eliminate redundant work and data movement. Only now consider custom kernels or scheduling changes for measured gaps. Check boundaries, parity and unprofiled service gains. S2 correctness fixes are independent.
-4. **Tune host processing** if traces show CPU, input/output or synchronization stalls. Verify an end-to-end improvement without changing the workload.
-5. **Tune memory, batch and concurrency**: account for final graph and workspace costs. Separate server capacity changes from client concurrency sweeps; honor fixed concurrency. Retain C32 results for the default workload.
-6. **Validate and select**: apply the [tuning checks](references/gates.md#tuning-checks-s3s5). Require matched AB/BA, quality and rollback before promotion. Report best eligible P and D throughput separately and any jointly feasible points. If none qualify, report diagnostics and gaps, never a pass. Finish after useful comparisons are exhausted or gains stop reproducing, not at the first SLO pass. No implicit time cap.
+Assign [targeted experiments](references/performance-tuning.md#s5-improve-and-confirm-the-operating-point) to specialist workers. Keep the strategy and selection with PM.
+
+1. Integrate existing CANN or model-vendor fusions first.
+2. A separate profiling worker analyzes short P/D traces and reports exposed costs on the critical path.
+3. One worker per measured residual hotspot. Remove redundant work before new performance kernels. S2 correctness fixes are independent.
+4. Address exposed host stalls where demonstrated.
+5. Tune capacity, then sweep concurrency only if allowed. Preserve C32 and compare at matched loads.
+6. Independent verification worker checks finalists against official results, AB/BA, quality and rollback. PM selects best eligible points or reports misses. Do not stop at the first SLO pass or invent a time budget.
 
 ### S6 DELIVER
 
-Drain and stop this run's service and verify no leftover owned jobs, ports or processes. Deliver `reports/final-report.md`: exact commands, versions, scripts/patches and SHA256, correctness gates, paired phase metrics, latency verdicts, selected configuration(s), rejected changes, outstanding gaps and rollback instructions. Explicitly distinguish incomplete or unmet targets. Sync actual scripts to the approved scripts directory. Record reusable findings, applicability and redacted evidence in the local report. Never commit, push or publish without authorization.
-
-## Worker brief contract
-
-Every delegated worker gets: objective, target alias/container, weights path, repo path+commit, run_id/workspace, exact inputs (paths/KB refs), constraints (own container, respect direct/static-only scope, no threshold edits), repo rule reminders (repo rules, cookbook-first, sgl-eval for accuracy, mandatory skill reads before modifying listed components), acceptance criteria, and required return: `≤200 words summary + artifact paths`. Verify artifacts on disk before accepting.
-
-## Tool quick map
-
-| Need | Use |
-| --- | --- |
-| E0 setup | `scripts/e0/e0_bootstrap.py` on the coordinator |
-| Remote execution and file transfer | Strict SSH, `docker inspect`, `docker exec -i` by ID. Stream scripts over stdin, not nested quoted commands; verify paths and SHA256. |
-| Knowledge | MindIE KB query/explain, local `git grep` in both KBs, [PR and Git history](references/model-contract.md#related-prs) |
-| S1 evidence | Target `scripts/s1/collect.py` → `summary.json`, static contract draft and progress |
-| Devices and service | `npu-smi info`, `docker top`, `ss -ltnp`, SGLang logs and metrics |
-| Operators and profiling | [Operator catalog](references/operator-catalog.md), installed CANN APIs, repository builds/tests, `msprof` or `torch_npu.profiler` |
-| Experiments | Per-trial files, official AISBench results and `reports/gates.md` |
-
-## Optional repo skills (use on demand)
-
-Sibling skills in `<sglang-repo>/.agents/skills/` are optional references when useful; invoke with native `@skill` if available, otherwise read their `SKILL.md`. Do not force invocation or block on their availability. Keep any adopted results in the current trial and note NPU divergence.
-
-Examples by stage: S2 code/kernel/test (`@large-class-style`, `@env-var-conventions`, `@speculative-naming`, `@kernel-organization`, `@write-sglang-test`; CUDA steps in `@add-jit-kernel`/`@add-sgl-kernel` are patterns only); S3 incident/hang (`@sglang-prod-incident-triage`, `@debug-distributed-hang`); S5 profiling (`@generate-profile`, `@llm-torch-profiler-analysis`; separate measurement-only trial, measure perturbation, never use profiled step as baseline); later features (`@sglang-multi-graph-check`, `@kl-consistency-test`, `@processor-model-parity`); S6 docs (`@cookbook-add-model`, `@cookbook-migrate-model`).
+Have the owner drain and stop only this run's service. PM verifies cleanup. A delivery worker drafts the report from the evidence index, including actual scripts, commits and hashes, patches, quality and performance, failures, gaps, rollback and redacted findings. PM audits and issues `reports/final-report.md`, syncs approved scripts and reports unresolved gates. Never commit, push or publish without authorization.
 
 ## Resume & failure rules
 
-- Maintain `STATE.md` in the **target container**, not at the same path on the coordinator. On resume read only that checkpoint and the named evidence first. If stale, reconcile pending jobs and existing trial receipts, repair the checkpoint, then do the next action. Do not restart intake, reread entire guides or repeat completed scans. Wait for live jobs. Recheck E0 without `--apply` only if the environment changed.
-- On every submission or finding save the trial/job ID, evidence path and next test. When reading stops producing evidence, run that test, try a reversible fix or move to independent work. Keep unresolved gates open and preserve raw evidence under the original criteria. See [progress checks](references/gates.md#progress-checks).
+- Resume from the target container's `STATE.md` and named evidence, not coordinator copies. Before E0 handoff use the original coordinator binding. Check worker status, receipts, PID and port before retrying; wait for active work. Recheck E0 without `--apply` only on environment drift.
+- Save progress at submission, handoff and every decision. On failure route the smallest reproducer to its owner; diagnose, fix and retest from the earliest failing gate. Repeated reading without new evidence calls for a [focused test or handoff](references/gates.md#progress-checks), not a full restart. Preserve earlier trials. Continue independent work unless stopped by scope, user decision or a real external blocker.

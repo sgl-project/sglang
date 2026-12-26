@@ -2,9 +2,9 @@
 
 Read this during S1 CONTRACT and before kernel work in S2, S4 or S5. Do not assume an operator exists in the image just because it exists in a source checkout, and do not write a new kernel before searching existing operators/APIs.
 
-## Output: `<work_root>/<run_id>/OPERATOR_CATALOG.md`
+## Operator worker output
 
-Map every operation implied by `MODEL_CONTRACT.md` to available implementations or to a kernel work order.
+Draft your assigned rows under the trial directory for PM to integrate into `OPERATOR_CATALOG.md`. In S1 start from the collector's static facts and the pinned text path, not a presumed final architecture. Mark open assumptions. Reuse the knowledge worker's lookup; focus on the operator-specific sources and installed ABI. Only PM reconciles the three analyses. Do not run device tests in S1.
 
 ### 1. Derive required operations from the contract
 

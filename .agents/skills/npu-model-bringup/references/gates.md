@@ -109,7 +109,7 @@ Always append the triage record (hypothesis → fix → rerun gate) to the trial
 
 ## Progress checks
 
-For a repeated investigation, check live trial, PID, port and job state. If running or uncertain, reconcile it and wait; never duplicate or abandon a submission. Otherwise check for a new patch/test or disconfirming evidence. If none, redirect the worker to the next runnable test instead of another scan. If it recurs, end that idle worker and start a fresh one with just the checkpoint and the failed probe. Keep unresolved work queued with its own next test. Do not promote, relax a gate or declare a global blocker because one investigation stalled.
+For a repeated investigation, check live trial, PID, port and job state. If running or uncertain, reconcile it and wait; never duplicate or abandon a submission. Otherwise check for a new patch/test or disconfirming evidence. If none, redirect the worker to the next runnable test instead of another scan. If it recurs, end that idle worker and assign a replacement using the checkpoint and failed probe; PM chooses the needed history. Keep unresolved work queued with its own next test. Do not promote, relax a gate or declare a global blocker because one investigation stalled.
 
 ## State file templates
 
@@ -127,6 +127,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - stop_after: <stage or ->
 - gates: G1=pending|pass|fail|blocked, G2=..., G3=..., G4=...
 - current_trial: <trial-id or ->
+- workers: <role, worker ID or inline reason, assigned files, evidence path, status>
 - in_flight: <unsubmitted | unknown | job ID/PID + receipt | terminal + cleanup evidence>
 - last_evidence: <confirmed or falsified fact, path:line or hash>
 - phase_pairs: P=<baseline, candidate>; D=<baseline, candidate>; <deferred dependency + next probe>

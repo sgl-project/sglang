@@ -1,6 +1,6 @@
 # S1: interpret checkpoint evidence
 
-Start with the [S1 collector](../SKILL.md#s1-contract) receipt and the static block in `MODEL_CONTRACT.md`. Consult named fields in `summary.json` for gaps. The collector updates only S1 progress, never a gate or waiver. Standalone `--out` without `--run` still collects files only. On resume use the saved summary digest after verifying the original run, checkpoint and script provenance. Reconcile an active job or changed stage before writing.
+The architecture worker drafts the model and reference findings in its assigned trial directory. Start with the existing `summary.json` and static contract, not a new scan. Check only relevant fields and serving code. The PM reconciles the architecture, knowledge and operator notes into the shared files. Standalone collection without `--run` writes evidence only.
 
 ## Follow up only where needed
 
@@ -13,6 +13,8 @@ Start with the [S1 collector](../SKILL.md#s1-contract) receipt and the static bl
 | Missing or conflicting prompt protocol | Compare `prompts.json` with the pinned serving encoder (`srt/entrypoints/openai/chat_encoding.py`), including special tokens, reasoning, tools and stop rules. `tokenizer-compat/` is only a candidate. Never invent a template or execute unapproved checkpoint code. |
 
 ## Related PRs
+
+The knowledge worker owns the shared lookup. Query the installed MindIE KB by architecture, software revision and precision (`evidence.local.cli` from E0; `kb query`, then `kb explain` on one pinned ref). Search both coordinator checkouts with `git grep` and record conditions, applicable hits, failures and `knowledge_gap` entries. Give PM your own trial note to index in `KNOWLEDGE_LOG.md`. No host registration or remote MindIE commands.
 
 Choose a public model family or a generic architecture/feature name on the coordinator. Keep internal names, paths, logs and checkpoint data out of the query. Under local-only restrictions add `--local-only` to skip GitHub entirely.
 

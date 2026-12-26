@@ -1,6 +1,6 @@
 # S4/S5 tuning guide
 
-Use the order in [SKILL.md](../SKILL.md#s4-features-fixed-order). Consult the relevant row for the current decision, not every combination of flags. Keep the S3 reference intact. Separate the best working configuration used for exploration from a candidate qualified for delivery.
+Do only the assigned direction, using the last PM-approved control and your own trial copy. Adapt missing code, verify active dispatch, rerun affected gates and compare one change at a time. Leave the S3 reference intact. Record the rollback and result; PM decides whether to stack the feature. Only the assigned service owner may use devices, following [launch and cleanup rules](adaptation.md#s3-service-and-evidence). A profiling analyst needs trace paths, not device access. `@generate-profile` and `@llm-torch-profiler-analysis` are optional.
 
 ## Official sources
 
