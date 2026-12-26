@@ -96,6 +96,7 @@ is_first_frame = contextvars.ContextVar("is_first_frame", default=False)
 feat_cache = contextvars.ContextVar("feat_cache", default=None)
 feat_idx = contextvars.ContextVar("feat_idx", default=0)
 first_chunk = contextvars.ContextVar("first_chunk", default=None)
+_fast_encode = contextvars.ContextVar("wan_fast_encode", default=None)
 
 
 def _channels_last_3d_supported_by_platform() -> bool:
@@ -555,7 +556,41 @@ def resample_forward(self, x):
                 x = x[:, :, 1:]
     t = x.shape[2]
     x = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
-    x = self.resample(x)
+    if (
+        type(self) is WanResample
+        and getattr(self, "_sgl_gate", None) is not None
+        and self._sgl_gate.high
+        and self.mode in ("upsample2d", "upsample3d")
+        and b == 1
+        and t == 4
+        # Skip the 384-channel upsampler. Its folded 2x2 convolution
+        # takes a slower cuDNN algorithm than the original 3x3.
+        and c in (192, 512, 1024)
+        and h * w >= 14400
+        and _blackwell_volume(x)
+        and isinstance(self.resample, nn.Sequential)
+        and len(self.resample) == 2
+        and type(self.resample[1]) is nn.Conv2d
+        and not self.resample[1]._forward_pre_hooks
+        and not self.resample[1]._forward_hooks
+        and not getattr(self.resample[1].weight, "_sglang_layerwise_offloaded", False)
+        and self.resample[1].bias is not None
+        and self.resample[1].bias.is_contiguous()
+        and not isinstance(self.resample[1].weight, DTensor)
+        and self.resample[1].weight.dtype == x.dtype
+        and self.resample[1].weight.device == x.device
+        and self.resample[1].bias.device == x.device
+        and self.resample[1].padding == (1, 1)
+        and self.resample[1].dilation == (1, 1)
+        and self.resample[1].out_channels <= c
+        and self.resample[1].kernel_size == (3, 3)
+        and self.resample[1].stride == (1, 1)
+        and self.resample[1].groups == 1
+        and t * (h + 1) * (w + 1) * 4 * c < 2**31
+    ):
+        x = _polyphase(x, self.resample[1])
+    else:
+        x = self.resample(x)
     x = x.view(b, t, x.size(1), x.size(2), x.size(3)).permute(0, 2, 1, 3, 4)
 
     _feat_cache = feat_cache.get()
@@ -578,7 +613,68 @@ def resample_forward(self, x):
     return x
 
 
+def _blackwell_volume(x: torch.Tensor) -> bool:
+    if torch.compiler.is_compiling() or torch.is_grad_enabled():
+        return False
+    # Video conditioning can opt in when it only uses the mean. A decode
+    # quality scope must never affect a posterior used for sampling.
+    encode = _fast_encode.get()
+    return (
+        (encode if encode is not None else approximate_decode_enabled())
+        and x.is_cuda
+        and torch.version.cuda is not None
+        and not isinstance(x, DTensor)
+        and torch.cuda.get_device_capability(x.device) in ((10, 0), (10, 3))
+        and x.dtype == torch.bfloat16
+    )
+
+
+def _polyphase(x, conv):
+    from sglang.kernels.ops.diffusion import polyphase_upsample
+
+    return polyphase_upsample(x, conv.weight, conv.bias)
+
+
+def _temporal_residual(block, x):
+    if (
+        type(block) is not WanResidualBlock
+        or x.ndim != 5
+        or x.shape[0] != 1
+        or x.shape[2] != 4
+        # Six spatial convolutions amortize their weight transforms on
+        # the large residual stages of the Wan VAEs.
+        or x.shape[3] * x.shape[4] < 50000
+        or x.shape[1] not in (96, 160, 192, 256, 320, 512, 1024)
+        or not _blackwell_volume(x)
+        or block.training
+        or type(block.nonlinearity) is not nn.Identity
+        or type(block.conv1) is not WanCausalConv3d
+        or type(block.conv2) is not WanCausalConv3d
+        or isinstance(block.conv1.weight, DTensor)
+        or isinstance(block.conv2.weight, DTensor)
+        or not x.is_contiguous(memory_format=torch.channels_last_3d)
+    ):
+        return None
+    caches = feat_cache.get()
+    if caches is None:
+        return None
+    from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
+        try_temporal_residual,
+    )
+
+    idx = feat_idx.get()
+    result = try_temporal_residual(block, x, caches[idx], caches[idx + 1])
+    if result is None:
+        return None
+    out, caches[idx], caches[idx + 1] = result
+    feat_idx.set(idx + 2)
+    return out
+
+
 def residual_block_forward(self, x):
+    y = _temporal_residual(self, x)
+    if y is not None:
+        return y
     # Apply shortcut connection
     h = self.conv_shortcut(x)
 
@@ -782,12 +878,18 @@ def ensure_local_height(x: torch.Tensor, expected_local_height: int | None):
 
 @contextmanager
 def forward_context(
-    first_frame_arg=False, feat_cache_arg=None, feat_idx_arg=None, first_chunk_arg=None
+    first_frame_arg=False,
+    feat_cache_arg=None,
+    feat_idx_arg=None,
+    first_chunk_arg=None,
+    *,
+    fast_encode=None,
 ):
     is_first_frame_token = is_first_frame.set(first_frame_arg)
     feat_cache_token = feat_cache.set(feat_cache_arg)
     feat_idx_token = feat_idx.set(feat_idx_arg)
     first_chunk_token = first_chunk.set(first_chunk_arg)
+    fast_token = _fast_encode.set(fast_encode)
     try:
         yield
     finally:
@@ -795,6 +897,7 @@ def forward_context(
         feat_cache.reset(feat_cache_token)
         feat_idx.reset(feat_idx_token)
         first_chunk.reset(first_chunk_token)
+        _fast_encode.reset(fast_token)
 
 
 class WanResample(nn.Module):
@@ -2007,11 +2110,13 @@ class AutoencoderKLWan(ParallelTiledVAE):
             return self._posterior(out)
 
     def _encode_causal_groups(
-        self, groups: Iterable[torch.Tensor]
+        self, groups: Iterable[torch.Tensor], *, use_fast_path: bool = False
     ) -> torch.Tensor | None:
         out = None
         with forward_context(
-            feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
+            feat_cache_arg=self._enc_feat_map,
+            feat_idx_arg=self._enc_conv_idx,
+            fast_encode=use_fast_path,
         ):
             for group in groups:
                 feat_idx.set(0)
@@ -2024,27 +2129,26 @@ class AutoencoderKLWan(ParallelTiledVAE):
         mu, logvar = enc[:, : self.z_dim, :, :, :], enc[:, self.z_dim :, :, :, :]
         return DiagonalGaussianDistribution(torch.cat([mu, logvar], dim=1))
 
-    def encode_video(self, x: torch.Tensor) -> torch.Tensor:
+    def encode_video(
+        self, x: torch.Tensor, *, use_fast_path: bool = False
+    ) -> torch.Tensor:
+        """Return only the mean. High-quality video conditioning can opt into Winograd."""
         with self._fresh_feature_cache():
             if self.config.patch_size is not None:
                 x = patchify(x, patch_size=self.config.patch_size)
-            with forward_context(
-                feat_cache_arg=self._enc_feat_map, feat_idx_arg=self._enc_conv_idx
-            ):
-                t = x.shape[2]
-                iter_ = 1 + (t - 1) // 4
-                for i in range(iter_):
-                    feat_idx.set(0)
-                    if i == 0:
-                        out = self.encoder(x[:, :, :1, :, :])
-                    else:
-                        out_ = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i, :, :])
-                        out = torch.cat([out, out_], 2)
+            iter_ = 1 + (x.shape[2] - 1) // 4
+            out = self._encode_causal_groups(
+                (
+                    x[:, :, :1] if i == 0 else x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i]
+                    for i in range(iter_)
+                ),
+                use_fast_path=use_fast_path,
+            )
             enc = self.quant_conv(out)
         return enc[:, : self.z_dim]
 
     def _encode(self, x: torch.Tensor, first_frame=False) -> torch.Tensor:
-        with forward_context(first_frame_arg=first_frame):
+        with forward_context(first_frame_arg=first_frame, fast_encode=False):
             out = self.encoder(x)
         enc = self.quant_conv(out)
         mu, logvar = enc[:, : self.z_dim, :, :, :], enc[:, self.z_dim :, :, :, :]
