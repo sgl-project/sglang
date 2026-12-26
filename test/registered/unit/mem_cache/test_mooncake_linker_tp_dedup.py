@@ -1,4 +1,5 @@
 import itertools
+import threading
 import unittest
 from collections import deque
 from queue import Queue
@@ -12,6 +13,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     _build_dsa_device_pool_group,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MAX_RANGES_PER_READ,
     MooncakeDirectLinker,
     _storage_sharing,
 )
@@ -200,11 +202,17 @@ class TestPackedMTPBroadcast(CustomTestCase):
 
 
 class TestOffloadAcks(CustomTestCase):
-    def test_offloads_owning_no_pages_ack_in_queue_order(self):
+    def _make_linker(self, pools=None):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.offload_queue, linker.offload_results = Queue(), Queue()
         linker.stats = {"offload": 0}
         linker.storage = MagicMock()
+        if pools is not None:
+            linker.pools = pools
+        return linker
+
+    def test_offloads_owning_no_pages_ack_in_queue_order(self):
+        linker = self._make_linker()
         linker.storage.batch_set_v2.return_value = {PoolName.KV: [False]}
         ready = SimpleNamespace(synchronize=lambda: None)
         empty = PoolTransfer(PoolName.KV, host_indices=torch.empty(0), keys=[])
@@ -217,6 +225,346 @@ class TestOffloadAcks(CustomTestCase):
             [linker.pop_completed_offload() for _ in range(3)], [True, False, True]
         )
         linker.storage.batch_set_v2.assert_called_once_with([owned], None)
+
+    def test_coalesces_queued_pages_into_one_batch(self):
+        linker = self._make_linker()
+        calls = []
+        sync_order = []
+
+        def fake_set(transfers, extra):
+            calls.append((transfers, extra))
+            return {t.name: [True] * len(t.keys) for t in transfers}
+
+        linker.storage.batch_set_v2.side_effect = fake_set
+        for i in range(4):
+            ready = SimpleNamespace(synchronize=lambda idx=i: sync_order.append(idx))
+            kv = PoolTransfer(
+                PoolName.KV,
+                host_indices=torch.tensor([2 * i, 2 * i + 1]),
+                keys=[f"kv_{i}"],
+            )
+            idx_t = PoolTransfer(
+                PoolName.INDEXER,
+                host_indices=torch.tensor([10 + i]),
+                keys=[f"idx_{i}"],
+            )
+            linker.offload_queue.put(([kv, idx_t], 2, ready, None))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+
+        self.assertEqual(len(calls), 1)
+        transfers, extra = calls[0]
+        self.assertIsNone(extra)
+        self.assertEqual([t.name for t in transfers], [PoolName.KV, PoolName.INDEXER])
+        self.assertEqual(transfers[0].keys, [f"kv_{i}" for i in range(4)])
+        self.assertTrue(torch.equal(transfers[0].host_indices, torch.arange(8)))
+        self.assertEqual(transfers[1].keys, [f"idx_{i}" for i in range(4)])
+        self.assertTrue(torch.equal(transfers[1].host_indices, torch.arange(10, 14)))
+        self.assertEqual(sync_order, [3, 0, 1, 2])
+        self.assertEqual([linker.pop_completed_offload() for _ in range(4)], [True] * 4)
+        self.assertEqual(linker.stats["offload"], 4)
+
+    def test_splits_batches_on_session_boundary_and_drains_join(self):
+        linker = self._make_linker()
+        calls = []
+        ready = SimpleNamespace(synchronize=lambda: None)
+
+        def fake_set(transfers, extra):
+            sid = extra.extra_info["session_id"] if extra else None
+            calls.append((sid, list(transfers[0].keys)))
+            return {t.name: [True] * len(t.keys) for t in transfers}
+
+        linker.storage.batch_set_v2.side_effect = fake_set
+        for i, sid in enumerate(["sess_A", "sess_A", None, "sess_B"]):
+            t = PoolTransfer(
+                PoolName.KV, host_indices=torch.tensor([i]), keys=[f"k_{i}"]
+            )
+            linker.offload_queue.put(([t], 1, ready, sid))
+
+        worker = threading.Thread(target=linker.offload_thread_func, daemon=True)
+        worker.start()
+        # join() must wait until lookahead-stashed tasks also finish and publish ACKs.
+        linker.offload_queue.join()
+        self.assertEqual(linker.num_completed_offloads(), 4)
+        self.assertEqual([linker.pop_completed_offload() for _ in range(4)], [True] * 4)
+        linker.offload_queue.put(None)
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(
+            calls,
+            [
+                ("sess_A", ["k_0", "k_1"]),
+                (None, ["k_2"]),
+                ("sess_B", ["k_3"]),
+            ],
+        )
+
+    def test_caps_multi_task_slices_and_allows_oversized_single_task(self):
+        buffers_per_page = 124
+        linker = self._make_linker(
+            pools={PoolName.KV: SimpleNamespace(kv_buffer=[None] * buffers_per_page)}
+        )
+        batch_sizes = []
+        ready = SimpleNamespace(synchronize=lambda: None)
+
+        def fake_set(transfers, extra):
+            batch_sizes.append(len(transfers[0].keys))
+            return {t.name: [True] * len(t.keys) for t in transfers}
+
+        linker.storage.batch_set_v2.side_effect = fake_set
+        for i in range(40):
+            t = PoolTransfer(
+                PoolName.KV, host_indices=torch.tensor([i]), keys=[f"p_{i}"]
+            )
+            linker.offload_queue.put(([t], 1, ready, None))
+        oversized = PoolTransfer(
+            PoolName.KV,
+            host_indices=torch.arange(40),
+            keys=[f"big_{i}" for i in range(40)],
+        )
+        linker.offload_queue.put(([oversized], 40, ready, None))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+
+        # 33 * 124 = 4092 <= 4096; remaining 7 split before oversized 40-page task.
+        self.assertEqual(batch_sizes, [33, 7, 40])
+        self.assertLessEqual(batch_sizes[0] * buffers_per_page, MAX_RANGES_PER_READ)
+        self.assertEqual(linker.stats["offload"], 41)
+
+    def test_deduplicates_duplicate_keys_within_coalesced_batch(self):
+        linker = self._make_linker()
+        seen = []
+        ready = SimpleNamespace(synchronize=lambda: None)
+
+        def fake_set(transfers, extra):
+            keys = transfers[0].keys
+            self.assertEqual(len(set(keys)), len(keys))
+            seen.append((list(keys), transfers[0].host_indices.clone()))
+            return {PoolName.KV: [True] * len(keys)}
+
+        linker.storage.batch_set_v2.side_effect = fake_set
+        for idx, key in enumerate(["k0", "k1", "k0"]):
+            t = PoolTransfer(
+                PoolName.KV,
+                host_indices=torch.tensor([2 * idx, 2 * idx + 1]),
+                keys=[key],
+            )
+            linker.offload_queue.put(([t], 2, ready, None))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], ["k0", "k1"])
+        self.assertTrue(torch.equal(seen[0][1], torch.tensor([0, 1, 2, 3])))
+        self.assertEqual([linker.pop_completed_offload() for _ in range(3)], [True] * 3)
+        self.assertEqual(linker.stats["offload"], 3)
+
+    def test_isolates_partial_failure_and_preserves_interleaved_empty_order(self):
+        linker = self._make_linker()
+        ready = SimpleNamespace(synchronize=lambda: None)
+        empty = PoolTransfer(PoolName.KV, host_indices=torch.empty(0), keys=[])
+
+        def fake_set(transfers, extra):
+            return {PoolName.KV: [k != "k2" for k in transfers[0].keys]}
+
+        linker.storage.batch_set_v2.side_effect = fake_set
+        for i in range(5):
+            t = PoolTransfer(
+                PoolName.KV, host_indices=torch.tensor([i]), keys=[f"k{i}"]
+            )
+            linker.offload_queue.put(([t], 1, ready, None))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(5)],
+            [True, True, False, True, True],
+        )
+        self.assertEqual(linker.stats["offload"], 4)
+
+        # Interleaved empty shard-rank tasks stay ordered around partial failure.
+        linker.offload_queue.put(([empty], 0, ready, None))
+        linker.offload_queue.put(
+            (
+                [
+                    PoolTransfer(
+                        PoolName.KV, host_indices=torch.tensor([0]), keys=["k2"]
+                    )
+                ],
+                1,
+                ready,
+                None,
+            )
+        )
+        linker.offload_queue.put(([empty], 0, ready, None))
+        linker.offload_queue.put(
+            (
+                [
+                    PoolTransfer(
+                        PoolName.KV, host_indices=torch.tensor([1]), keys=["k3"]
+                    )
+                ],
+                1,
+                ready,
+                None,
+            )
+        )
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(4)],
+            [True, False, True, True],
+        )
+
+    def test_isolates_failed_readiness_event_and_writes_ready_tasks(self):
+        linker = self._make_linker()
+        calls = []
+
+        def fake_set(transfers, extra):
+            calls.append((list(transfers[0].keys), transfers[0].host_indices.clone()))
+            return {t.name: [True] * len(t.keys) for t in transfers}
+
+        linker.storage.batch_set_v2.side_effect = fake_set
+
+        def fail_sync():
+            raise RuntimeError("event sync failed")
+
+        # Middle task readiness failure excludes only that task; others still coalesce.
+        for i in range(3):
+            ready = SimpleNamespace(synchronize=fail_sync if i == 1 else (lambda: None))
+            t = PoolTransfer(
+                PoolName.KV, host_indices=torch.tensor([i]), keys=[f"k{i}"]
+            )
+            linker.offload_queue.put(([t], 1, ready, None))
+        linker.offload_queue.put(None)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            linker.offload_thread_func()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["k0", "k2"])
+        self.assertTrue(torch.equal(calls[0][1], torch.tensor([0, 2])))
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(3)], [True, False, True]
+        )
+        self.assertEqual(linker.stats["offload"], 2)
+
+        # Last task readiness failure still synchronizes and writes earlier ready tasks.
+        calls.clear()
+        synced = []
+        for i in range(3):
+            ready = SimpleNamespace(
+                synchronize=(
+                    fail_sync if i == 2 else (lambda idx=i: synced.append(idx))
+                )
+            )
+            t = PoolTransfer(
+                PoolName.KV, host_indices=torch.tensor([10 + i]), keys=[f"m{i}"]
+            )
+            linker.offload_queue.put(([t], 1, ready, None))
+        linker.offload_queue.put(None)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            linker.offload_thread_func()
+
+        self.assertEqual(synced, [0, 1])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["m0", "m1"])
+        self.assertTrue(torch.equal(calls[0][1], torch.tensor([10, 11])))
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(3)], [True, True, False]
+        )
+        self.assertEqual(linker.stats["offload"], 4)
+
+        # Duplicate key on an unready task must not shadow a ready task's buffer.
+        calls.clear()
+        for idx, sync_fn in enumerate((fail_sync, lambda: None)):
+            t = PoolTransfer(
+                PoolName.KV,
+                host_indices=torch.tensor([100 * (idx + 1)]),
+                keys=["dup"],
+            )
+            linker.offload_queue.put(
+                ([t], 1, SimpleNamespace(synchronize=sync_fn), None)
+            )
+        linker.offload_queue.put(None)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            linker.offload_thread_func()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["dup"])
+        self.assertTrue(torch.equal(calls[0][1], torch.tensor([200])))
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(2)], [False, True]
+        )
+        self.assertEqual(linker.stats["offload"], 5)
+
+    def test_skips_write_when_all_readiness_events_fail(self):
+        linker = self._make_linker()
+
+        def fail_sync():
+            raise RuntimeError("event sync failed")
+
+        bad_ready = SimpleNamespace(synchronize=fail_sync)
+        for i in range(2):
+            t = PoolTransfer(
+                PoolName.KV, host_indices=torch.tensor([i]), keys=[f"k{i}"]
+            )
+            linker.offload_queue.put(([t], 1, bad_ready, None))
+        linker.offload_queue.put(None)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            linker.offload_thread_func()
+
+        linker.storage.batch_set_v2.assert_not_called()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(2)], [False, False]
+        )
+        self.assertEqual(linker.stats["offload"], 0)
+        self.assertEqual(linker.offload_queue.unfinished_tasks, 0)
+
+        # Single-task fast path also fails cleanly without invoking storage.
+        t = PoolTransfer(PoolName.KV, host_indices=torch.tensor([0]), keys=["solo"])
+        linker.offload_queue.put(([t], 1, bad_ready, None))
+        linker.offload_queue.put(None)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            linker.offload_thread_func()
+
+        linker.storage.batch_set_v2.assert_not_called()
+        self.assertFalse(linker.pop_completed_offload())
+        self.assertEqual(linker.stats["offload"], 0)
+        self.assertEqual(linker.offload_queue.unfinished_tasks, 0)
+
+        # Ready empty shard-rank task + failed active task skips empty write and keeps order.
+        empty = PoolTransfer(PoolName.KV, host_indices=torch.empty(0), keys=[])
+        ok_ready = SimpleNamespace(synchronize=lambda: None)
+        linker.offload_queue.put(([empty], 0, ok_ready, None))
+        linker.offload_queue.put(([t], 1, bad_ready, None))
+        linker.offload_queue.put(None)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            linker.offload_thread_func()
+
+        linker.storage.batch_set_v2.assert_not_called()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(2)], [True, False]
+        )
+        self.assertEqual(linker.stats["offload"], 1)
+        self.assertEqual(linker.offload_queue.unfinished_tasks, 0)
 
 
 class TestStorageSharing(CustomTestCase):
