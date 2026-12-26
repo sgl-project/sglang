@@ -1411,9 +1411,10 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             plan=md.kbar_plan,
         )
         img = self._image_allow_prefill(md) if router.image_only else None
-        # The full prefill graph replays kernels that recompute geometry from
+        # The torch score geometry is only consumed by the NPU torch score path;
+        # the full prefill graph replays kernels that recompute geometry from
         # pointers, so it must not read tensors built here.
-        if not md.use_prefill_twin and md.score_geom is None:
+        if is_npu() and not md.use_prefill_twin and md.score_geom is None:
             md.score_geom = prefill_score_geometry(
                 row2req=md.row2req,
                 cu_seqlens_q=md.cu_seqlens_q,

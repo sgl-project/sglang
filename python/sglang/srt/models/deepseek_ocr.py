@@ -591,9 +591,10 @@ class Attention(nn.Module):
         return x
 
     # A batch-8 1024px bias is 3 GiB; past this cap the query axis is chunked.
-    # A3 measurements favor fewer large FIA calls; the 256-row floor still
-    # bounds the batch-8 chunk count and peak allocation.
-    _REL_POS_BIAS_MAX_BYTES = 512 * 1024 * 1024
+    # 64 MiB keeps the peak allocation low on long multi-page batches; A3
+    # measurements favor fewer large FIA calls on NPU.
+    _REL_POS_BIAS_MAX_BYTES = 64 * 1024 * 1024
+    _NPU_REL_POS_BIAS_MAX_BYTES = 512 * 1024 * 1024
     # Do not go below this many query rows per chunk; launch overhead dominates.
     _REL_POS_MIN_Q_CHUNK = 256
 
@@ -620,12 +621,17 @@ class Attention(nn.Module):
                 return sam_rel_pos_bias(rel_h_chunk, rel_w_chunk)
             return (rel_h_chunk + rel_w_chunk).view(B, heads, e - s, k_h * k_w)
 
-        if bias_bytes <= self._REL_POS_BIAS_MAX_BYTES:
+        max_bias_bytes = (
+            self._NPU_REL_POS_BIAS_MAX_BYTES
+            if q.device.type == "npu"
+            else self._REL_POS_BIAS_MAX_BYTES
+        )
+        if bias_bytes <= max_bias_bytes:
             return _attn_with_bias(
                 q, k, v, bias_for(0, q_len), scale=scale, prescaled=prescaled
             )
 
-        n_chunks = cdiv(bias_bytes, self._REL_POS_BIAS_MAX_BYTES)
+        n_chunks = cdiv(bias_bytes, max_bias_bytes)
         q_chunk = max(self._REL_POS_MIN_Q_CHUNK, cdiv(q_len, n_chunks))
         out = torch.empty_like(q)
         for s in range(0, q_len, q_chunk):
