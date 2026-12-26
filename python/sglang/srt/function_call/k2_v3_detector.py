@@ -76,6 +76,12 @@ class K2V3Detector(BaseFormatDetector):
         self._next_tool_index = 0
         self._at_stream_start = True
         self._inside_tool_group = False
+        self._json_scan_pos: Optional[int] = None
+        self._json_scan_in_string = False
+
+    def _reset_stream_block_scan(self) -> None:
+        self._json_scan_pos = None
+        self._json_scan_in_string = False
 
     def has_tool_call(self, text: str) -> bool:
         return self._TOOL_CALL_START in text
@@ -206,16 +212,19 @@ class K2V3Detector(BaseFormatDetector):
                 self._buffer = hold
                 break
 
-            prefix = self._buffer[:start]
-            normal_parts.append(self._strip_group_tokens(prefix))
-            self._buffer = self._buffer[start:]
+            if start > 0:
+                prefix = self._buffer[:start]
+                normal_parts.append(self._strip_group_tokens(prefix))
+                self._buffer = self._buffer[start:]
+                self._reset_stream_block_scan()
 
             body_start = len(self._TOOL_CALL_START)
-            end = self._find_tool_call_end(self._buffer, body_start)
+            end = self._find_stream_tool_call_end(body_start, final=flush)
             if end == -1:
                 if flush:
                     normal_parts.append(self._buffer)
                     self._buffer = ""
+                    self._reset_stream_block_scan()
                 break
 
             raw_block = self._buffer[: end + len(self._TOOL_CALL_END)]
@@ -227,6 +236,7 @@ class K2V3Detector(BaseFormatDetector):
                 calls.extend(new_items)
                 self._next_tool_index += len(new_items)
             self._buffer = self._buffer[end + len(self._TOOL_CALL_END) :]
+            self._reset_stream_block_scan()
 
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
@@ -319,34 +329,101 @@ class K2V3Detector(BaseFormatDetector):
         return 0
 
     @classmethod
-    def _find_json_tool_call_end(cls, text: str, start: int) -> int:
-        """Find ``</ifm|tool_call>`` outside JSON double-quoted string literals."""
+    def _advance_json_tool_call_end(
+        cls,
+        text: str,
+        pos: int,
+        in_string: bool,
+        *,
+        final: bool,
+    ) -> tuple[int, bool, int]:
+        """Advance C-accelerated JSON string scan for ``</ifm|tool_call>``."""
 
-        in_string = False
-        escaped = False
         end_tag = cls._TOOL_CALL_END
-        first_end_char = end_tag[0]
-        idx = start
+        end_len = len(end_tag)
         text_len = len(text)
-        while idx < text_len:
-            ch = text[idx]
+
+        while pos < text_len:
             if in_string:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_string = False
-            else:
-                if ch == '"':
-                    in_string = True
-                elif ch == first_end_char and text.startswith(end_tag, idx):
-                    return idx
-            idx += 1
-        return -1
+                next_quote = text.find('"', pos)
+                next_bs = text.find("\\", pos)
+                if next_bs != -1 and (next_quote == -1 or next_bs < next_quote):
+                    inner_end = text.find(end_tag, pos, next_bs)
+                    if inner_end != -1:
+                        after = text[inner_end + end_len :].lstrip()
+                        if after.startswith(cls._TOOL_CALL_START) or (
+                            after.startswith(cls._TOOL_CALLS_END)
+                            and (final or '"' not in after)
+                        ):
+                            return inner_end, True, inner_end
+                        if not final and (
+                            not after
+                            or cls._TOOL_CALL_START.startswith(after)
+                            or cls._TOOL_CALLS_END.startswith(after)
+                        ):
+                            return inner_end, True, -1
+                    if not final and next_bs + 1 >= text_len:
+                        return next_bs, True, -1
+                    pos = next_bs + 2
+                    continue
+
+                limit = text_len if next_quote == -1 else next_quote
+                inner_end = text.find(end_tag, pos, limit)
+                if inner_end != -1:
+                    after = text[inner_end + end_len :].lstrip()
+                    if (
+                        after.startswith(cls._TOOL_CALL_START)
+                        or (
+                            after.startswith(cls._TOOL_CALLS_END)
+                            and (final or '"' not in after)
+                        )
+                        or (final and next_quote == -1)
+                    ):
+                        return inner_end, True, inner_end
+                    if not final and (
+                        not after
+                        or cls._TOOL_CALL_START.startswith(after)
+                        or cls._TOOL_CALLS_END.startswith(after)
+                    ):
+                        return inner_end, True, -1
+                    pos = inner_end + end_len
+                    continue
+
+                if next_quote == -1:
+                    if final:
+                        return text_len, True, -1
+                    return max(pos, text_len - end_len + 1), True, -1
+
+                in_string = False
+                pos = next_quote + 1
+                continue
+
+            next_quote = text.find('"', pos)
+            next_end = text.find(end_tag, pos)
+            if next_end != -1 and (next_quote == -1 or next_end < next_quote):
+                return next_end, False, next_end
+            if next_quote == -1:
+                if final:
+                    return text_len, False, -1
+                return max(pos, text_len - end_len + 1), False, -1
+            in_string = True
+            pos = next_quote + 1
+
+        return pos, in_string, -1
 
     @classmethod
-    def _find_xml_tool_call_end(cls, text: str, start: int) -> int:
+    def _find_json_tool_call_end(
+        cls, text: str, start: int, *, final: bool = True
+    ) -> int:
+        """Find ``</ifm|tool_call>`` outside JSON double-quoted string literals."""
+
+        _, _, found = cls._advance_json_tool_call_end(text, start, False, final=final)
+        return found
+
+    @classmethod
+    def _find_xml_tool_call_end(
+        cls, text: str, start: int, *, final: bool = True
+    ) -> int:
         """Find ``</ifm|tool_call>`` outside ``<ifm|arg_value>...</ifm|arg_value>``."""
 
         cursor = start
@@ -359,12 +436,34 @@ class K2V3Detector(BaseFormatDetector):
                 return end_pos
             val_body = val_start + len(cls._ARG_VALUE_START)
             val_end = text.find(cls._ARG_VALUE_END, val_body)
+            next_key = text.find(cls._ARG_KEY_START, val_body)
+            next_val = text.find(cls._ARG_VALUE_START, val_body)
+            # If another <ifm|arg_key> or <ifm|arg_value> opens before any
+            # </ifm|arg_value>, the current <ifm|arg_value> was left unclosed.
+            earliest_reopen = -1
+            for cand in (next_key, next_val):
+                if cand != -1 and (earliest_reopen == -1 or cand < earliest_reopen):
+                    earliest_reopen = cand
+            if earliest_reopen != -1 and (val_end == -1 or earliest_reopen < val_end):
+                if end_pos < earliest_reopen:
+                    return end_pos
+                cursor = earliest_reopen
+                continue
             if val_end == -1:
+                if final:
+                    return end_pos
+                after_end = text[end_pos + len(cls._TOOL_CALL_END) :].lstrip()
+                if after_end.startswith(cls._TOOL_CALL_START) and (
+                    cls._TOOL_CALL_END in after_end[len(cls._TOOL_CALL_START) :]
+                ):
+                    return end_pos
                 return -1
             cursor = val_end + len(cls._ARG_VALUE_END)
 
     @classmethod
-    def _find_tool_call_end(cls, text: str, body_start: int) -> int:
+    def _find_tool_call_end(
+        cls, text: str, body_start: int, *, final: bool = True
+    ) -> int:
         """Find the closing ``</ifm|tool_call>`` for a block body at ``body_start``."""
 
         idx = body_start
@@ -374,8 +473,33 @@ class K2V3Detector(BaseFormatDetector):
         if idx >= text_len:
             return -1
         if text[idx] in ("{", "["):
-            return cls._find_json_tool_call_end(text, idx)
-        return cls._find_xml_tool_call_end(text, body_start)
+            return cls._find_json_tool_call_end(text, idx, final=final)
+        return cls._find_xml_tool_call_end(text, body_start, final=final)
+
+    def _find_stream_tool_call_end(self, body_start: int, *, final: bool) -> int:
+        """Incrementally locate ``</ifm|tool_call>`` in ``self._buffer``."""
+
+        text = self._buffer
+        idx = body_start
+        text_len = len(text)
+        while idx < text_len and text[idx].isspace():
+            idx += 1
+        if idx >= text_len:
+            return -1
+        if text[idx] in ("{", "["):
+            if self._json_scan_pos is None or self._json_scan_pos > text_len:
+                self._json_scan_pos = idx
+                self._json_scan_in_string = False
+            pos, in_string, found = self._advance_json_tool_call_end(
+                text,
+                self._json_scan_pos,
+                self._json_scan_in_string,
+                final=final,
+            )
+            self._json_scan_pos = pos
+            self._json_scan_in_string = in_string
+            return found
+        return self._find_xml_tool_call_end(text, body_start, final=final)
 
     @classmethod
     def _find_tool_calls_end(cls, text: str, group_body_start: int) -> int:

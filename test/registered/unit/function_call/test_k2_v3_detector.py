@@ -466,6 +466,92 @@ class TestK2V3Detector(CustomTestCase):
             ],
         )
 
+    def test_broken_first_call_does_not_absorb_following_valid_call(self):
+        # 1. JSON with unclosed string followed by a valid JSON call
+        broken_json = (
+            '<ifm|tool_call>{"name":"write_file","arguments":'
+            '{"path":"a.txt","text":"unclosed}</ifm|tool_call>'
+        )
+        good_json = (
+            '<ifm|tool_call>{"name":"write_file","arguments":'
+            '{"path":"b.txt","text":"bye"}}</ifm|tool_call>'
+        )
+        wire_json = f"<ifm|tool_calls>\n{broken_json}\n{good_json}\n</ifm|tool_calls>"
+        stream_normal, stream_calls = self._collect_stream(wire_json, 4)
+        self.assertIn(broken_json, stream_normal)
+        self.assertEqual(len(stream_calls), 1)
+        self.assertEqual(stream_calls[0].name, "write_file")
+        self.assertEqual(
+            json.loads(stream_calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+        bare_json_res = K2V3Detector().detect_and_parse(
+            f"{broken_json}\n{good_json}", self.tools
+        )
+        self.assertIn(broken_json, bare_json_res.normal_text)
+        self.assertEqual(len(bare_json_res.calls), 1)
+        self.assertEqual(
+            json.loads(bare_json_res.calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+        # 2. XML with missing </ifm|arg_value> followed by a valid XML call
+        broken_xml = (
+            "<ifm|tool_call>write_file\n"
+            "<ifm|arg_key>path</ifm|arg_key>\n"
+            "<ifm|arg_value>a.txt</ifm|arg_value>\n"
+            "<ifm|arg_key>text</ifm|arg_key>\n"
+            "<ifm|arg_value>hello\n"
+            "</ifm|tool_call>"
+        )
+        good_xml = (
+            "<ifm|tool_call>write_file\n"
+            "<ifm|arg_key>path</ifm|arg_key>\n"
+            "<ifm|arg_value>b.txt</ifm|arg_value>\n"
+            "<ifm|arg_key>text</ifm|arg_key>\n"
+            "<ifm|arg_value>bye</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        )
+        wire_xml = f"<ifm|tool_calls>\n{broken_xml}\n{good_xml}\n</ifm|tool_calls>"
+        xml_stream_normal, xml_stream_calls = self._collect_stream(wire_xml, 3)
+        self.assertIn(broken_xml, xml_stream_normal)
+        self.assertEqual(len(xml_stream_calls), 1)
+        self.assertEqual(
+            json.loads(xml_stream_calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+        # Canonical group non-stream fails atomically rather than silently
+        # merging call 1's path with call 2's text; bare non-stream recovers call 2.
+        xml_group_res = K2V3Detector().detect_and_parse(wire_xml, self.tools)
+        self.assertEqual(xml_group_res.calls, [])
+        self.assertEqual(xml_group_res.normal_text, wire_xml)
+
+        xml_bare_res = K2V3Detector().detect_and_parse(
+            f"{broken_xml}\n{good_xml}", self.tools
+        )
+        self.assertIn(broken_xml, xml_bare_res.normal_text)
+        self.assertEqual(len(xml_bare_res.calls), 1)
+        self.assertEqual(
+            json.loads(xml_bare_res.calls[0].parameters),
+            {"path": "b.txt", "text": "bye"},
+        )
+
+    def test_large_json_streaming_is_linear(self):
+        long_val = "x" * 15000 + " </ifm|tool_call> " + "y" * 15000
+        payload = json.dumps(
+            {"name": "write_file", "arguments": {"path": "big.txt", "text": long_val}}
+        )
+        wire = f"<ifm|tool_calls>\n<ifm|tool_call>{payload}</ifm|tool_call>\n</ifm|tool_calls>"
+        normal, calls = self._collect_stream(wire, 4)
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"path": "big.txt", "text": long_val},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
