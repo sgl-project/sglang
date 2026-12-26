@@ -176,6 +176,25 @@ class TestW8A8Int8FusedMoE(CustomTestCase):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA device")
+class TestPerTokenQuantInt8(CustomTestCase):
+    def test_flattened_rows(self):
+        """A singleton dimension with stride 1 must not make token rows overlap."""
+        rows = torch.tensor([[127.0, 2, -3, 0], [4, -254, 6, 8]], device="cuda")
+        x = rows.as_strided((2, 1, 4), (4, 1, 1))
+        self.assertTrue(x.is_contiguous())
+        for tokens in (x, rows[0]):
+            for cal_sum in (False, True):
+                with self.subTest(shape=tokens.shape, cal_sum=cal_sum):
+                    scales = tokens.abs().amax(dim=-1, keepdim=True) / 127
+                    expected = ((tokens / scales).round().to(torch.int8), scales)
+                    if cal_sum:
+                        expected += (tokens.sum(dim=-1),)
+                    torch.testing.assert_close(
+                        per_token_quant_int8(tokens, cal_sum=cal_sum), expected
+                    )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA device")
 class TestInt8QuantLargeInputOffsets(CustomTestCase):
     """Row offsets of the int8 quant kernels must not wrap at 2^31 elements."""
 
