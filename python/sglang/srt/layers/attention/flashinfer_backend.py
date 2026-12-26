@@ -161,6 +161,22 @@ class MultiItemScoringParams:
         return self.prefix_len_ptr is not None
 
 
+def _maybe_contiguous_q(q: torch.Tensor, *wrappers) -> torch.Tensor:
+    if q.is_contiguous():
+        return q
+    if q.stride(-1) != 1 or (q.ndim == 3 and q.stride(1) != q.shape[-1]):
+        return q.contiguous()
+    for wrapper in wrappers:
+        if getattr(wrapper, "_batch_invariant", None) is not None:
+            return q.contiguous()
+        backend = getattr(wrapper, "resolved_backend", None)
+        if backend is None:
+            backend = getattr(wrapper, "_backend", None)
+        if backend not in ("fa2", "fa3"):
+            return q.contiguous()
+    return q
+
+
 @dataclass
 class DecodeMetadata:
     decode_wrappers: List[BatchDecodeWithPagedKVCacheWrapper]
@@ -1628,7 +1644,19 @@ class FlashInferAttnBackend(AttentionBackend):
 
         logits_soft_cap = layer.logit_cap
 
-        q = q.contiguous()
+        if not self.forward_metadata.use_ragged:
+            q = _maybe_contiguous_q(q, prefill_wrapper_paged)
+        else:
+            ragged_wrappers = (
+                self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
+            )
+            prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
+            if self.forward_metadata.extend_no_prefix:
+                q = _maybe_contiguous_q(q, prefill_wrapper_ragged)
+            else:
+                q = _maybe_contiguous_q(
+                    q, prefill_wrapper_ragged, prefill_wrapper_paged
+                )
 
         assert not (self.prefill_uses_dequant_workspace and layer.is_cross_attention), (
             "FP4 dequant KV cache is not supported for cross-attention"
@@ -1705,10 +1733,6 @@ class FlashInferAttnBackend(AttentionBackend):
             if not self.is_dllm_model and layer.attn_type == AttentionType.ENCODER_ONLY:
                 save_kv_cache = False
 
-            ragged_wrappers = (
-                self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
-            )
-            prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
             if self.forward_metadata.extend_no_prefix:
                 # NOTE: FlashInfer currently has limitations with head_dim = 32 or other dimensions
                 # The FlashInfer head_dim limitation itself is tracked here:
@@ -1820,8 +1844,9 @@ class FlashInferAttnBackend(AttentionBackend):
             kv_cache = self.kv_layers.read(layer.layer_id).kv()
 
         # Call the wrapped function
+        q = _maybe_contiguous_q(q, decode_wrapper)
         o = decode_wrapper.forward(
-            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+            q.view(-1, layer.tp_q_head_num, layer.head_dim),
             kv_cache,
             sm_scale=layer.scaling,
             logits_soft_cap=layer.logit_cap,
