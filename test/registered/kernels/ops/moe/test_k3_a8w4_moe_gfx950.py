@@ -170,6 +170,68 @@ class TestK3A8W4MoeGfx950(CustomTestCase):
                     )
                 self.assertTrue(torch.equal(got, ref))
 
+    def test_prefill_blocks_match_aiter_a8w4(self):
+        # 32- and 64-row blocks, where gate/up skips the padding-only 16-row tiles of a block.
+        # Skewed routing plus a padded graph bucket (the rows past `real` repeat one routing
+        # row) gives single-block experts, multi-block experts and experts with several down
+        # work items in one call. The check is per row: one dropped live row moves the
+        # whole-output norm by less than the 2e-2 above.
+        from aiter import ActivationType, QuantType
+        from aiter.fused_moe import fused_moe
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        from sglang.kernels.ops.moe.k3_a8w4_gfx950 import k3_a8w4_moe, pick_block_m
+        from sglang.srt.utils.common import temp_set_env
+
+        g = torch.Generator(device="cuda").manual_seed(3)
+        w13, w13s, w2, w2s = _weights(g)
+        a13, a2 = w13.view(torch.float4_e2m1fn_x2), w2.view(torch.float4_e2m1fn_x2)
+        a13.is_shuffled = True
+        a2.is_shuffled = True
+
+        for T, real, block_m in ((1024, 1024, 32), (3072, 2438, 64)):
+            with self.subTest(num_tokens=T):
+                self.assertEqual(pick_block_m(T, TOPK, E), block_m)
+                x = torch.randn(T, K, device="cuda", generator=g).to(torch.bfloat16)
+                popularity = torch.arange(1, E + 1, device="cuda").double().pow(-0.5)
+                scores = (
+                    popularity.log()
+                    - (
+                        -torch.rand(
+                            T, E, device="cuda", generator=g, dtype=torch.float64
+                        ).log()
+                    ).log()
+                )
+                ids = scores.topk(TOPK, dim=1).indices
+                wt = torch.rand(T, TOPK, device="cuda", generator=g)
+                x[real:] = 0
+                ids[real:] = ids[real - 1]
+                wt[real:] = wt[real - 1]
+                ids = ids.to(torch.int32).contiguous()
+                wt = (wt / wt.sum(1, keepdim=True)).contiguous()
+                with temp_set_env(AITER_SITUV2_A8W4="1", AITER_OPUS_STAGE2_FP8="0"):
+                    ref = fused_moe(
+                        x,
+                        a13,
+                        a2,
+                        wt,
+                        ids,
+                        quant_type=QuantType.per_1x32,
+                        activation=ActivationType.Situv2,
+                        w1_scale=w13s,
+                        w2_scale=w2s,
+                        gate_mode=GateMode.INTERLEAVE.value,
+                        beta=BETA,
+                        linear_beta=LBETA,
+                    )
+                out = k3_a8w4_moe(
+                    x, ids, wt, w13, w13s, w2, w2s, beta=BETA, linear_beta=LBETA
+                )
+                ref, out = ref[:real].float(), out[:real].float()
+                row_rel = (out - ref).norm(dim=1) / ref.norm(dim=1)
+                # measured 2.7e-2 at worst (mean 1.7e-2) on MI355X; a skipped live row is NaN
+                self.assertLess(row_rel.max().item(), 1e-1, "a row is off AITER A8W4")
+
 
 if __name__ == "__main__":
     unittest.main()

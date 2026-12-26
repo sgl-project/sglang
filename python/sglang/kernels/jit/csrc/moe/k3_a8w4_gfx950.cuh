@@ -99,6 +99,25 @@ SGL_DEVICE u32 ld_b32(__amdgpu_buffer_rsrc_t r, u32 voff, u32 soff) {
   return v;
 }
 
+// Two weight granules of one column tile, non-temporal when nt != 0 (wave-uniform, an SGPR). The scalar
+// branch is local to the asm string, so the compiler sees one statement: a C-level if/else in the k-loop
+// duplicates the accumulators. Both arms issue two loads, so the vmcnt rungs do not depend on nt.
+SGL_DEVICE void ld_b128x2_sel(u32x4& v0, u32x4& v1, __amdgpu_buffer_rsrc_t r, u32 voff, u32 soff0, u32 soff1, u32 nt) {
+  asm volatile(
+      "s_cmp_eq_u32 %6, 0\n\t"
+      "s_cbranch_scc1 1f\n\t"
+      "buffer_load_dwordx4 %0, %2, %3, %4 offen nt\n\t"  // codespell:ignore offen
+      "buffer_load_dwordx4 %1, %2, %3, %5 offen nt\n\t"  // codespell:ignore offen
+      "s_branch 2f\n"
+      "1:\n\t"
+      "buffer_load_dwordx4 %0, %2, %3, %4 offen\n\t"  // codespell:ignore offen
+      "buffer_load_dwordx4 %1, %2, %3, %5 offen\n"    // codespell:ignore offen
+      "2:"
+      : "=&v"(v0), "=&v"(v1)
+      : "v"(voff), "s"(r), "s"(soff0), "s"(soff1), "s"(nt)
+      : "memory", "scc");
+}
+
 SGL_DEVICE void st_b32(__amdgpu_buffer_rsrc_t r, u32 v, u32 voff) {
   asm volatile("buffer_store_dword %0, %1, %2, 0 offen"  // codespell:ignore offen
                ::"v"(v),
@@ -143,6 +162,12 @@ SGL_DEVICE u32 to_sgpr(u32 v) {
   return __builtin_amdgcn_readfirstlane(v);
 }
 
+// The value with its provenance hidden, so what is computed from it is not hoisted or CSEd.
+SGL_DEVICE u32 opaque(u32 v) {
+  asm volatile("" : "+v"(v));
+  return v;
+}
+
 // MI300-class parts deal workgroups to their eight XCDs round-robin. Re-linearising gives each
 // die a contiguous run of blocks, so one expert's m-blocks share one L2. A bijection on [0, live).
 SGL_DEVICE int xcd_linear(int live) {
@@ -171,16 +196,38 @@ SGL_DEVICE f32x4 mfma_a8w4(u32x4 w, u32x4 a_lo, u32x4 a_hi, f32x4 c, u32 scale_w
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kFp8Max = 448.0f;
 
-SGL_DEVICE float tanh_aiter(float x) {
-  const float e = __builtin_amdgcn_exp2f(__builtin_fabsf(x) * (float)(-2.0 * 1.4426950408889634));
-  const float t = (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
-  return x > 0.0f ? t : -t;
+// SiTUv2 on pairs of values: the multiplies and adds are two-wide packed ops, exp2 and rcp go one value
+// at a time. Same operations in the same order as the scalar form, so the bits do not depend on the width.
+typedef float f32x2 __attribute__((ext_vector_type(2)));
+
+SGL_DEVICE f32x2 exp2_x2(f32x2 x) {
+  return (f32x2){__builtin_amdgcn_exp2f(x[0]), __builtin_amdgcn_exp2f(x[1])};
 }
 
-SGL_DEVICE float situ_v2(float g, float u, float beta, float inv_beta, float lbeta, float inv_lbeta) {
-  const float sg = __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(g * -kLog2e));
-  const float a = (beta * tanh_aiter(g * inv_beta)) * sg;
+SGL_DEVICE f32x2 rcp_x2(f32x2 x) {
+  return (f32x2){__builtin_amdgcn_rcpf(x[0]), __builtin_amdgcn_rcpf(x[1])};
+}
+
+// mag (>= 0) with the sign of x: one bit op a value, no compare and select.
+SGL_DEVICE f32x2 with_sign_of(f32x2 mag, f32x2 x) {
+  return __builtin_bit_cast(f32x2, __builtin_bit_cast(u32x2, mag) | (__builtin_bit_cast(u32x2, x) & 0x80000000u));
+}
+
+SGL_DEVICE f32x2 tanh_aiter(f32x2 x) {
+  const f32x2 e = exp2_x2(__builtin_elementwise_abs(x) * (float)(-2.0 * 1.4426950408889634));
+  const f32x2 t = (1.0f - e) * rcp_x2(1.0f + e);
+  return with_sign_of(t, x);
+}
+
+SGL_DEVICE f32x2 situ_v2(f32x2 g, f32x2 u, float beta, float inv_beta, float lbeta, float inv_lbeta) {
+  const f32x2 sg = rcp_x2(1.0f + exp2_x2(g * -kLog2e));
+  const f32x2 a = (beta * tanh_aiter(g * inv_beta)) * sg;
   return (a * lbeta) * tanh_aiter(u * inv_lbeta);
+}
+
+// v of lane (lane ^ m) of the wave.
+SGL_DEVICE float lane_xor(float v, int lane, int m) {
+  return __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute((lane ^ m) << 2, __builtin_bit_cast(int, v)));
 }
 
 // Biased exponent of the smallest power of two >= v, clamped to [1, 254].
@@ -206,7 +253,6 @@ SGL_DEVICE u32 fp8x4(float a, float b, float c, float d) {
 }
 
 typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
-typedef float f32x2 __attribute__((ext_vector_type(2)));
 
 // v_cvt_pk_bf16_f32: RNE under the default round mode.
 SGL_DEVICE u32 bf16x2_rne(float lo, float hi) {
@@ -329,13 +375,14 @@ struct GateUpCfg {
   static constexpr int NTHR = NW * 64;
   static constexpr int RT = BM / 16;
   static constexpr int BN = NW * NT * 16;
-  static constexpr int CHUNKS = BM * (kKStep / 16);  // 16-byte A chunks per k-step slab
-  static constexpr int GPT = (CHUNKS + NTHR - 1) / NTHR;
-  static constexpr int A_OPS = GPT;
-  static constexpr int B_OPS = NT * 3;  // gate + up granule and one scale dword per column tile
-  static constexpr int SLAB_OPS = A_OPS + B_OPS;
+  static constexpr int A_WLOADS = BM / 8;                 // 1 KB wave loads (8 rows) per k-step slab
+  static constexpr int A_OPS = (A_WLOADS + NW - 1) / NW;  // of them per wave
+  static constexpr int W_OPS = NT * 2;                    // gate + up granule per column tile
+  static constexpr int B_OPS = NT * 3;                    // with the tile's scale dword, on even k-steps
   static constexpr int SLAB_BYTES = BM * kKStep;
-  static_assert(SLAB_OPS + B_OPS <= 63, "vmcnt rungs");
+  static constexpr int NSLOT = 4;                           // A slabs in LDS: the one being read and three in flight
+  static constexpr int PRIME_RUNG = A_OPS + B_OPS + W_OPS;  // ops issued after A(1) by the prime
+  static_assert(BM % 8 == 0 && PRIME_RUNG <= 63, "vmcnt rungs");
 };
 
 // LDS byte offset of 16-byte chunk c of row r in a 128-byte-per-row slab. XOR on the row's low
@@ -347,7 +394,7 @@ SGL_DEVICE int a_slab_off(int r, int c) {
 template <int BM, int NW, int NT>
 __global__ __launch_bounds__(NW * 64, 1) void gateup_kernel(const GateUpParams p) {
   using C = GateUpCfg<BM, NW, NT>;
-  constexpr int RT = C::RT, GPT = C::GPT;
+  constexpr int RT = C::RT;
 
   const int tid = threadIdx.x, lane = tid & 63, wave = (int)to_sgpr((u32)tid >> 6);
   const int lrow = lane & 15, lgrp = lane >> 4;
@@ -360,43 +407,74 @@ __global__ __launch_bounds__(NW * 64, 1) void gateup_kernel(const GateUpParams p
   const int pid_n = lin - pid_m * nblk_n;
   const int expert = p.expert_ids[pid_m];
   if (expert < 0 || expert >= p.E) return;
+  // The sorted ids of the rows whose A this thread stages: wave load g covers row group a_rg[g], lane l its
+  // row l / 8 and chunk slot l % 8. The scale fill and the A staging share this one round trip.
+  constexpr int A_OPS = C::A_OPS;
+  int a_rg[A_OPS], a_tok[A_OPS];
+#pragma unroll
+  for (int g = 0; g < A_OPS; ++g) {
+    a_rg[g] = (wave + g * NW) % C::A_WLOADS;
+    a_tok[g] = p.sorted_ids[pid_m * BM + a_rg[g] * 8 + (lane >> 3)] & 0xFFFFFF;
+  }
+  // AITER's sort pads an expert's rows at the tail of its last block, so a block's live rows are a prefix.
+  // nlt = 16-row tiles holding a live row. The tiles past it are skipped (no MFMAs, epilogue or stores):
+  // down drops the stores of padded rows, so nothing reads their inter back into a result.
+  int nlt = 1;
+#pragma unroll
+  for (int r = 1; r < RT; ++r)
+    nlt += (p.sorted_ids[pid_m * BM + r * 16] & 0xFFFFFF) < p.T ? 1 : 0;
+  nlt = (int)to_sgpr((u32)nlt);
 
   const int KS = p.K / kKStep;
   extern __shared__ __attribute__((aligned(16))) uint8_t lds[];
-  uint8_t* a_lds = lds;                                           // [2][BM][128]
-  u32* as_lds = reinterpret_cast<u32*>(lds + 2 * C::SLAB_BYTES);  // [KS/4][BM][4]
+  // LDS: A slots 0 and 1, the A scales [KS/4][BM][4], A slots 2 and 3; a slot is [BM][128]
+  u32* as_lds = reinterpret_cast<u32*>(lds + 2 * C::SLAB_BYTES);
 
   // A scales, once: dword (q, row, j) holds K blocks 4*(4q + i) + j for i = 0..3, so a lane
   // reads one dword per four k-steps and the k-step picks the byte through opsel.
+  // The lane that stages chunk slot l % 8 of a row fills the row's scale groups l % 8, l % 8 + 8, ...
+  // A padded row loads 0 through the range check; a group past K / 512 is not written.
   {
     const int ngrp = KS / 4;
-    for (int idx = tid; idx < ngrp * BM; idx += C::NTHR) {
-      const int q = idx / BM, row = idx - q * BM;
-      const int tok = p.sorted_ids[pid_m * BM + row] & 0xFFFFFF;
-      u32x4 d = {0, 0, 0, 0};
-      if (tok < p.T) d = *reinterpret_cast<const u32x4*>(p.a_scale + (size_t)tok * (p.K / 32) + q * 16);
-      u32x4 o;
+    const auto as_rsrc = make_rsrc(p.a_scale, (uint64_t)p.T * (p.K / 32));
+    for (int q0 = 0; q0 < ngrp; q0 += 8) {
+      const int q = q0 + (lane & 7);
+      const bool live = q < ngrp;
+      u32x4 d[A_OPS];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        o[j] = ((d[0] >> (8 * j)) & 0xFF) | (((d[1] >> (8 * j)) & 0xFF) << 8) | (((d[2] >> (8 * j)) & 0xFF) << 16) |
-               (((d[3] >> (8 * j)) & 0xFF) << 24);
-      *reinterpret_cast<u32x4*>(as_lds + (q * BM + row) * 4) = o;
+      for (int g = 0; g < A_OPS; ++g)
+        d[g] = __builtin_amdgcn_raw_buffer_load_b128(
+            as_rsrc, (live && a_tok[g] < p.T) ? (u32)a_tok[g] * (u32)(p.K / 32) + (u32)(q * 16) : kOffDrop, 0, 0);
+#pragma unroll
+      for (int g = 0; g < A_OPS; ++g) {
+        u32x4 o;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          o[j] = ((d[g][0] >> (8 * j)) & 0xFF) | (((d[g][1] >> (8 * j)) & 0xFF) << 8) |
+                 (((d[g][2] >> (8 * j)) & 0xFF) << 16) | (((d[g][3] >> (8 * j)) & 0xFF) << 24);
+        if (live) *reinterpret_cast<u32x4*>(as_lds + (q * BM + a_rg[g] * 8 + (lane >> 3)) * 4) = o;
+      }
     }
   }
 
-  // A staging: thread owns chunk (tid + g * NTHR) of every slab.
-  int st_lds[GPT];
-  u32 st_voff[GPT];
-  bool st_live[GPT];
+  // A staging, global -> LDS by DMA: wave load g of a slab covers row group rg = (wave + g * NW) % (BM / 8),
+  // rows 8 rg .. + 7. Lane l lands at byte 16 l of the group's 1 KB = row 8 rg + l / 8, swizzled chunk l % 8,
+  // so it fetches chunk (l % 8) ^ (row & 7) of its row's token; the k-step rides the soffset. A padded row's
+  // lane fails the range check. With fewer row groups than waves (BM 16) the spare waves repeat a group, so
+  // every wave issues the same number of ops for the rungs. Slab s lives in slot s % 4, which the barrier
+  // that ends step s frees, so a slab is issued three k-steps ahead.
+  const u32 lds_base = (u32)(uintptr_t)(__attribute__((address_space(3))) uint8_t*)lds;
+  const u32 slot_hi = to_sgpr((u32)(2 * C::SLAB_BYTES + (KS / 4) * BM * 16));
+  u32 a_voff[A_OPS];
 #pragma unroll
-  for (int g = 0; g < GPT; ++g) {
-    const int c = tid + g * C::NTHR;
-    st_live[g] = c < C::CHUNKS;
-    const int row = st_live[g] ? c / 8 : 0, ch = c % 8;
-    const int tok = p.sorted_ids[pid_m * BM + row] & 0xFFFFFF;
-    st_voff[g] = (st_live[g] && tok < p.T) ? (u32)tok * (u32)p.K + (u32)(ch * 16) : kOffDrop;
-    st_lds[g] = a_slab_off(row, ch);
+  for (int g = 0; g < A_OPS; ++g) {
+    const int row = a_rg[g] * 8 + (lane >> 3);
+    const int tok = a_tok[g];
+    a_voff[g] = tok < p.T ? (u32)tok * (u32)p.K + (u32)(((lane & 7) ^ (row & 7)) * 16) : kOffDrop;
   }
+  auto slot_off = [&](int slot) -> u32 {
+    return slot < 2 ? (u32)(slot * C::SLAB_BYTES) : slot_hi + (u32)((slot - 2) * C::SLAB_BYTES);
+  };
 
   const auto a_rsrc = make_rsrc(p.a, (uint64_t)p.T * p.K);
   const uint64_t w_bytes = (uint64_t)2 * p.I * (p.K / 2);
@@ -405,16 +483,14 @@ __global__ __launch_bounds__(NW * 64, 1) void gateup_kernel(const GateUpParams p
   const auto ws_rsrc = make_rsrc(p.w_scale + (size_t)expert * ws_bytes, ws_bytes);
 
   // Column tile n of the expert: gate block (n, 0) and up block (n, 1), each KS tiles of 1 KB;
-  // its scale dwords: (n, k-step pair) blocks of 64 lanes.
+  // its scale dwords: (n, k-step pair) blocks of 64 lanes. The tile is wave-uniform, so it rides the
+  // soffset with the k-step (every tile is in range) and the lane's voffset is its 16 B / 4 B alone.
   const int ntile0 = pid_n * (C::BN / 16) + wave * NT;
-  u32 b_voff[NT][2], s_voff[NT];
-#pragma unroll
-  for (int t = 0; t < NT; ++t) {
-#pragma unroll
-    for (int gu = 0; gu < 2; ++gu)
-      b_voff[t][gu] = (u32)(((ntile0 + t) * 2 + gu) * KS) * kTileBytes + lane * 16;
-    s_voff[t] = (u32)((ntile0 + t) * (KS / 2)) * 256 + lane * 4;
-  }
+  // Weight loads go non-temporal when this block is its expert's only block: the column workgroups of a row
+  // block read disjoint weight columns, so every weight byte is then read once in the launch.
+  const int e_prev = p.expert_ids[max(pid_m - 1, 0)], e_next = p.expert_ids[min(pid_m + 1, live_m - 1)];
+  const u32 w_nt = to_sgpr((u32)((pid_m == 0 || e_prev != expert) && (pid_m + 1 >= live_m || e_next != expert)));
+  const u32 b_voff = opaque((u32)lane * 16u), s_voff = opaque((u32)lane * 4u);
 
   f32x4 acc[RT][NT][2];
 #pragma unroll
@@ -423,105 +499,116 @@ __global__ __launch_bounds__(NW * 64, 1) void gateup_kernel(const GateUpParams p
     for (int t = 0; t < NT; ++t)
       acc[r][t][0] = acc[r][t][1] = (f32x4){0.f, 0.f, 0.f, 0.f};
 
-  u32x4 a_ring[2][GPT];
+  // Weights: ring slot s % 2. Their scale dword covers a k-step pair (the opsel picks the step's bytes),
+  // so it is loaded once a pair, with the pair's even step, into ring slot (s / 2) % 2.
   u32x4 b_ring[2][NT][2];
   u32 s_ring[2][NT];
 
+  // The last steps look ahead past slab KS - 1. They issue those loads all the same, so every step issues
+  // the same ops for the rungs, but dead: the voffset is OR-ed to all ones, fails the range check, and the
+  // load fetches nothing (zeros, into a slot / ring register nothing reads again). The soffset, which is
+  // not range-checked, never reaches memory then.
   auto issue_a = [&](int slot, int slab) {
     const u32 cur = to_sgpr((u32)slab * kKStep);
+    const u32 dead = (u32)((KS - 1 - slab) >> 31);  // all ones from slab KS on: scalar, no register round trip
 #pragma unroll
-    for (int g = 0; g < GPT; ++g)
-      a_ring[slot][g] = ld_b128(a_rsrc, st_voff[g], cur);
-  };
-  auto issue_b = [&](int slot, int slab) {
-    const u32 bcur = to_sgpr((u32)slab * kTileBytes);
-    const u32 scur = to_sgpr((u32)(slab >> 1) * 256);
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-      b_ring[slot][t][0] = ld_b128(w_rsrc, b_voff[t][0], bcur);
-      b_ring[slot][t][1] = ld_b128(w_rsrc, b_voff[t][1], bcur);
-      s_ring[slot][t] = ld_b32(ws_rsrc, s_voff[t], scur);
+    for (int g = 0; g < A_OPS; ++g) {
+      const u32 dst = to_sgpr(lds_base + slot_off(slot) + (u32)(a_rg[g] * 1024));
+      asm volatile("s_mov_b32 m0, %1\n\tbuffer_load_dwordx4 %0, %2, %3 offen lds"  // codespell:ignore offen
+                   ::"v"(a_voff[g] | dead),
+                   "s"(dst),
+                   "s"(a_rsrc),
+                   "s"(cur)
+                   : "memory", "m0");
     }
   };
-  auto stage_a = [&](int slot) {
+  // sslot < 0: an odd k-step, no scales
+  auto issue_b = [&](int slot, int sslot, int slab) {
+    const u32 dead = (u32)((KS - 1 - slab) >> 31);  // all ones from slab KS on: scalar, no register round trip
+    const u32 bv = b_voff | dead, sv = s_voff | dead;
 #pragma unroll
-    for (int g = 0; g < GPT; ++g)
-      if (st_live[g]) *reinterpret_cast<u32x4*>(a_lds + slot * C::SLAB_BYTES + st_lds[g]) = a_ring[slot][g];
+    for (int t = 0; t < NT; ++t) {
+      const u32 b0 = to_sgpr((u32)(((ntile0 + t) * 2 + 0) * KS + slab) * kTileBytes);
+      const u32 b1 = to_sgpr((u32)(((ntile0 + t) * 2 + 1) * KS + slab) * kTileBytes);
+      ld_b128x2_sel(b_ring[slot][t][0], b_ring[slot][t][1], w_rsrc, bv, b0, b1, w_nt);
+      if (sslot >= 0) {
+        const u32 sc = to_sgpr((u32)((ntile0 + t) * (KS / 2) + (slab >> 1)) * 256);
+        s_ring[sslot][t] = ld_b32(ws_rsrc, sv, sc);
+      }
+    }
   };
 
-  auto wait_b = [&](auto slot_tag) {
-    constexpr int S = decltype(slot_tag)::value;
+  // Step s = Q mod 4 waits for B(s). Issued after it: A(s + 2), B(s + 1), A(s + 3); B(s + 1) came from
+  // step s - 1 and carries scales when that step is even. The scales of an even s are part of B(s); an
+  // odd step's landed a step ago and its guard is already satisfied.
+  auto wait_b = [&](auto q_tag) {
+    constexpr int Q = decltype(q_tag)::value;
+    constexpr int S = Q & 1, P = Q >> 1;
+    constexpr int RUNG = 2 * C::A_OPS + ((Q & 1) ? C::B_OPS : C::W_OPS);
+    static_assert(RUNG <= 63, "vmcnt rungs");
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-      guard<C::SLAB_OPS>(b_ring[S][t][0]);
-      guard<C::SLAB_OPS>(b_ring[S][t][1]);
-      guard<C::SLAB_OPS>(s_ring[S][t]);
+      guard<RUNG>(b_ring[S][t][0]);
+      guard<RUNG>(b_ring[S][t][1]);
+      guard<RUNG>(s_ring[P][t]);
     }
-  };
-  auto wait_a = [&](auto slot_tag, auto cnt_tag) {
-    constexpr int S = decltype(slot_tag)::value;
-    constexpr int N = decltype(cnt_tag)::value;
-#pragma unroll
-    for (int g = 0; g < GPT; ++g)
-      guard<N>(a_ring[S][g]);
   };
 
   u32 asc[RT];
-  // One k-step: slab s is in LDS slot s % 2 and B ring slot s % 2. Publishes A(s + 1) and
-  // issues A(s + 2) / B(s + 2) into the slots this step frees.
-  auto body = [&](auto slot_tag, auto q_tag, int s) {
-    constexpr int S = decltype(slot_tag)::value;
+  // One k-step: slab s is in LDS slot s % 4 and B ring slot s % 2. Issues A(s + 3) into the slot step
+  // s - 1 read, and B(s + 2) into the ring slot this step frees (an even step also the scales of the
+  // next pair, into the slot the pair before this one used). The ops in flight are, oldest first,
+  // .. A(s + 1) B(s) A(s + 2) B(s + 1) A(s + 3): the wait for B(s) also lands this wave's part of
+  // A(s + 1), and the barrier that ends the step publishes it to the others.
+  auto body = [&](auto q_tag, int s) {
     constexpr int Q = decltype(q_tag)::value;
-    wait_b(slot_tag);
+    constexpr int S = Q & 1, P = Q >> 1;
+    issue_a((Q + 3) & 3, s + 3);
+    wait_b(q_tag);
     if constexpr (Q == 0) {
 #pragma unroll
       for (int r = 0; r < RT; ++r)
         asc[r] = as_lds[((s >> 2) * BM + r * 16 + lrow) * 4 + lgrp];
     }
-    const uint8_t* slab = a_lds + S * C::SLAB_BYTES;
+    const uint8_t* slab = lds + slot_off(Q);
 #pragma unroll
     for (int r = 0; r < RT; ++r) {
+      if (r >= nlt) break;
       const int row = r * 16 + lrow;
       const u32x4 lo = *reinterpret_cast<const u32x4*>(slab + a_slab_off(row, lgrp));
       const u32x4 hi = *reinterpret_cast<const u32x4*>(slab + a_slab_off(row, lgrp + 4));
 #pragma unroll
       for (int t = 0; t < NT; ++t) {
-        acc[r][t][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[S][t][0], lo, hi, acc[r][t][0], s_ring[S][t], asc[r]);
-        acc[r][t][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[S][t][1], lo, hi, acc[r][t][1], s_ring[S][t], asc[r]);
+        acc[r][t][0] = mfma_a8w4<S * 2 + 0, Q>(b_ring[S][t][0], lo, hi, acc[r][t][0], s_ring[P][t], asc[r]);
+        acc[r][t][1] = mfma_a8w4<S * 2 + 1, Q>(b_ring[S][t][1], lo, hi, acc[r][t][1], s_ring[P][t], asc[r]);
       }
     }
-    wait_a(std::integral_constant<int, S ^ 1>{}, std::integral_constant<int, C::B_OPS>{});
-    stage_a(S ^ 1);
-    // The last two steps re-read slab KS - 1, so every step issues the same ops and no cursor
-    // addresses past K: the k-step rides the soffset, which the SRD range check is not relied on for.
-    const int next = s + 2 < KS ? s + 2 : KS - 1;
-    issue_a(S, next);
-    issue_b(S, next);
+    issue_b(S, S == 0 ? (P ^ 1) : -1, s + 2);
     lds_barrier();
   };
 
-  // Prime. Issue order must match the body's (A then B per slab): the rungs are FIFO positions.
+  // Prime. The issue order puts the ops where the body's rungs expect them: A(0) A(1) B(0) A(2) B(1),
+  // the first pair's scales with B(0). Step 0 loads the other scale slot (KS >= 4), two steps before
+  // its first guard.
   issue_a(0, 0);
-  issue_b(0, 0);
   issue_a(1, 1);
-  issue_b(1, 1);
-  wait_a(std::integral_constant<int, 0>{}, std::integral_constant<int, C::B_OPS + C::SLAB_OPS>{});
-  stage_a(0);
+  issue_b(0, 0, 0);
+  issue_a(2, 2);
+  issue_b(1, -1, 1);
+  wait_vmcnt<C::PRIME_RUNG>();
   __syncthreads();
 
   for (int s = 0; s < KS; s += 4) {
-    body(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, s);
-    body(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, s + 1);
-    body(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{}, s + 2);
-    body(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, s + 3);
+    body(std::integral_constant<int, 0>{}, s);
+    body(std::integral_constant<int, 1>{}, s + 1);
+    body(std::integral_constant<int, 2>{}, s + 2);
+    body(std::integral_constant<int, 3>{}, s + 3);
   }
   // Drain naming every ring register: the last re-reads are dead values, and without a use after
   // their landing the allocator hands their registers to the epilogue while the loads are in flight.
+  // It also lands the last A DMAs before the workgroup gives its LDS back.
 #pragma unroll
   for (int sl = 0; sl < 2; ++sl) {
-#pragma unroll
-    for (int g = 0; g < GPT; ++g)
-      guard<0>(a_ring[sl][g]);
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       guard<0>(b_ring[sl][t][0]);
@@ -536,32 +623,30 @@ __global__ __launch_bounds__(NW * 64, 1) void gateup_kernel(const GateUpParams p
   const auto is_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
 #pragma unroll
   for (int r = 0; r < RT; ++r) {
+    if (r >= nlt) break;
     const u32 prow = (u32)(pid_m * BM + r * 16 + lrow);
 #pragma unroll
     for (int g = 0; g < NT / 2; ++g) {
-      float h[8];
+      f32x2 h[4];  // pair j: tile 2 g + j / 2, values 2 (j % 2) and + 1 of the lane's four
 #pragma unroll
-      for (int tt = 0; tt < 2; ++tt)
-#pragma unroll
-        for (int v = 0; v < 4; ++v)
-          h[tt * 4 + v] =
-              situ_v2(acc[r][2 * g + tt][0][v], acc[r][2 * g + tt][1][v], p.beta, p.inv_beta, p.lbeta, p.inv_lbeta);
+      for (int j = 0; j < 4; ++j) {
+        const f32x4 ga = acc[r][2 * g + j / 2][0], up = acc[r][2 * g + j / 2][1];
+        const int v = 2 * (j % 2);
+        h[j] = situ_v2((f32x2){ga[v], ga[v + 1]}, (f32x2){up[v], up[v + 1]}, p.beta, p.inv_beta, p.lbeta, p.inv_lbeta);
+      }
       float amax = 0.f;
 #pragma unroll
-      for (int i = 0; i < 8; ++i)
-        amax = __builtin_fmaxf(amax, __builtin_fabsf(h[i]));
-      amax = __builtin_fmaxf(amax, __shfl_xor(amax, 16));
-      amax = __builtin_fmaxf(amax, __shfl_xor(amax, 32));
+      for (int j = 0; j < 4; ++j)
+        amax = __builtin_fmaxf(amax, __builtin_fmaxf(__builtin_fabsf(h[j][0]), __builtin_fabsf(h[j][1])));
+      amax = __builtin_fmaxf(amax, lane_xor(amax, lane, 16));
+      amax = __builtin_fmaxf(amax, lane_xor(amax, lane, 32));
       const u32 code = e8m0_ceil(__builtin_fmaxf(amax, 1e-10f) * (1.0f / kFp8Max));
       const float inv = rcp_pow2(code);
       const int col = (ntile0 + 2 * g) * 16 + 4 * lgrp;
 #pragma unroll
       for (int tt = 0; tt < 2; ++tt) {
-        const u32 q = fp8x4(
-            clamp_fp8(h[tt * 4 + 0] * inv),
-            clamp_fp8(h[tt * 4 + 1] * inv),
-            clamp_fp8(h[tt * 4 + 2] * inv),
-            clamp_fp8(h[tt * 4 + 3] * inv));
+        const f32x2 lo = h[2 * tt] * inv, hi = h[2 * tt + 1] * inv;
+        const u32 q = fp8x4(clamp_fp8(lo[0]), clamp_fp8(lo[1]), clamp_fp8(hi[0]), clamp_fp8(hi[1]));
         st_b32(i_rsrc, q, prow * (u32)p.I + (u32)(col + tt * 16));
       }
       if (lgrp == 0) st_b8(is_rsrc, code, prow * (u32)(p.I / 32) + (u32)((ntile0 + 2 * g) / 2));
@@ -687,13 +772,28 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
   const u32 k1_stride = (u32)(ks_pad / 8);
   u32x4 b[NTILE][KS];
   u32 sc[NTILE / 2][K1];
+  auto load_w2 = [&](auto aux_tag) {
+    constexpr int AUX = decltype(aux_tag)::value;
 #pragma unroll
-  for (int t = 0; t < NTILE; ++t)
+    for (int t = 0; t < NTILE; ++t)
 #pragma unroll
-    for (int s = 0; s < KS; ++s)
-      b[t][s] = __builtin_bit_cast(
-          u32x4,
-          __builtin_amdgcn_raw_buffer_load_b128(w_rsrc, (u32)(((tile0 + t) * KS + s) * kTileBytes + lane * 16), 0, 0));
+      for (int s = 0; s < KS; ++s)
+        b[t][s] = __builtin_bit_cast(
+            u32x4,
+            __builtin_amdgcn_raw_buffer_load_b128(
+                w_rsrc, (u32)(((tile0 + t) * KS + s) * kTileBytes + lane * 16), 0, AUX));
+  };
+  // Non-temporal (aux 2) when this item is its expert's only one and spans at most two blocks: an item
+  // reads each W2 byte once, so nothing reads this expert's W2 again in the launch. Longer experts keep
+  // the cached loads. An expert's items are consecutive in the work list.
+  const int nitems = min(p.items[0].x, p.max_items);
+  const int prev_expert = (int)to_sgpr((u32)p.items[1 + max(item - 1, 0)].x);
+  const int next_expert = (int)to_sgpr((u32)p.items[1 + min(item + 1, nitems - 1)].x);
+  const bool only_item = (item == 0 || prev_expert != expert) && (item + 1 >= nitems || next_expert != expert);
+  if (only_item && blk_hi - blk_lo <= 2)
+    load_w2(std::integral_constant<int, 2>{});
+  else
+    load_w2(std::integral_constant<int, 0>{});
 #pragma unroll
   for (int q = 0; q < NTILE / 2; ++q)
 #pragma unroll
@@ -899,7 +999,8 @@ template <int BM, int NW, int NT>
 inline void launch_gateup(const GateUpParams& p, hipStream_t stream) {
   using C = GateUpCfg<BM, NW, NT>;
   const int nblk_n = p.I / C::BN;
-  const size_t lds = 2 * C::SLAB_BYTES + (size_t)(p.K / 512) * BM * 16;
+  const size_t lds = C::NSLOT * C::SLAB_BYTES + (size_t)(p.K / 512) * BM * 16;
+  host::RuntimeCheck(lds <= 65536, "gate/up needs ", lds, " B of LDS at hidden ", p.K, ", block_m ", BM);
   hipLaunchKernelGGL((gateup_kernel<BM, NW, NT>), dim3(p.max_blocks * nblk_n), dim3(C::NTHR), lds, stream, p);
 }
 
