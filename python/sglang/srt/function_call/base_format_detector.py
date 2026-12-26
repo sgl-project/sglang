@@ -233,6 +233,17 @@ class BaseFormatDetector(ABC):
 
                 # Validate tool name if present
                 if "name" in obj and obj["name"] not in self._tool_indices:
+                    # A bare JSON object with no bot_token (e.g. Llama32
+                    # without <|python_tag|>) whose "name" is not a tool is
+                    # ordinary answer text, not a tool call: hand the held
+                    # text back instead of dropping it.
+                    if (
+                        start_idx == 0
+                        and self.current_tool_id == -1
+                        and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                    ):
+                        self._buffer = ""
+                        return StreamingParseResult(normal_text=current_text)
                     # Invalid tool name - reset state
                     self._buffer = ""
                     self.current_tool_id = -1
