@@ -1839,6 +1839,9 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         return (
             req is not None
             and isinstance(source, torch.Tensor)
+            # BCG reuses a static source for different prompts. Project K/V
+            # inside the graph so replay never reads the warmup request cache.
+            and not is_in_breakable_cuda_graph()
             and not self.layerwise_offload_managers
             and not torch.compiler.is_compiling()
             and self._plain_blocks()

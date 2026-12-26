@@ -18,6 +18,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     set_forward_context,
 )
 from sglang.multimodal_gen.runtime.models.dits import wanvideo
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    enable_breakable_cuda_graph,
+)
 
 
 def test_zero_scalar_reuses_singleton():
@@ -99,6 +102,17 @@ def test_text_kvs_caches_context_and_supports_graph_capture():
         assert hit is not None
         assert hit[0] is ctx_pos
         assert hit[1] is kvs1
+
+        # A BCG static input keeps its identity across changes in conditioning.
+        # Neither a hit nor a miss may capture request-owned projections.
+        with enable_breakable_cuda_graph():
+            assert (
+                model._lookup_cached_text_state(src_pos, ctx_pos.device, ctx_pos.dtype)
+                is None
+            )
+            assert model._text_kvs(src_pos, ctx_pos) is None
+            assert model._text_kvs(src_neg, ctx_neg) is None
+        assert kv_calls == 1
 
         # Pre-populated hits work during CUDA graph capture; misses bail out.
         with patch.object(wanvideo, "is_device_stream_capturing", return_value=True):
