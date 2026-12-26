@@ -44,7 +44,7 @@ In this trace, the gap between peak and typical concurrency left space for idle-
 
 1. Estimate the peak number of running requests `R`, the per-request slot count `S` from the boot log, and how many sessions you want to retain between turns.
 2. Budget state slots for the peak simultaneous running-state and retained-device-checkpoint demand, plus margin. Count checkpoints already included in the running-request budget only once. `S × R` plus margin is a concurrency starting point, not a guarantee of session residency.
-3. Pin `--max-mamba-cache-size` to that state budget and check that the remaining KV pool's `#tokens` covers the retained sessions' total context. For concurrency-bound traffic, start from the balanced ratio the [`compute-mamba-ratio`](https://github.com/sgl-project/sglang/blob/main/.agents/skills/compute-mamba-ratio/SKILL.md) skill computes from your average request length.
+3. Pin `--max-mamba-cache-size` to that state budget and check that the remaining KV pool's `#tokens` covers the retained sessions' total context. For concurrency-bound traffic, start from the balanced ratio the [`hybrid-cache-tuning`](https://github.com/sgl-project/sglang/blob/main/.agents/skills/hybrid-cache-tuning/SKILL.md) skill computes from your average request length.
 4. If you have safe memory headroom, consider raising `--mem-fraction-static`. Recheck both pool sizes; an explicitly pinned state-slot count stays fixed.
 5. Verify on your traffic, including sessions far above concurrency: prefix reuse (`--enable-cache-report`, or `sglang:cached_tokens_total` with `--enable-metrics`), both pools' occupancy, and whether startup caps `max_running_requests`. Low active-state usage does not mean the state pool has room for more cached sessions.
 
