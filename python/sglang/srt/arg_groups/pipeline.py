@@ -197,6 +197,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_prefill_only_disable_kv_cache,
         handle_unified_memory_pool,
         validate_prefill_only_disable_kv_cache_args,
+        validate_radix_cache_dependents,
     )
     from sglang.srt.arg_groups.parallel_hook import (
         handle_context_parallelism,
@@ -432,6 +433,12 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # Apply model-capability constraints after backend selection.
     run_hook(handle_model_capability_adjustments, server_args)
+
+    # Capability adjustments can late-force disable_radix_cache=True (e.g.
+    # embedding, HRM-Text, and Clef/Kev checkpoints). Re-validate flags that
+    # require a radix cache so startup rejects the combination instead of
+    # building a plain UnifiedRadixCache under enable_lmcache/hicache.
+    validate_radix_cache_dependents(server_args)
 
     # needs the resolved CUDA-graph, attention-backend and speculative settings
     from sglang.srt.kernel_plugins.amd.binding import handle_monokernel

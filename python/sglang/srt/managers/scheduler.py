@@ -7580,7 +7580,9 @@ class Scheduler(
                 if idle:
                     # Waited, not polled, so every rank agrees on idle.
                     tc.wait_fenced_writes()
-            elif self.enable_lmcache:
+            elif self.enable_lmcache and hasattr(
+                self.tree_cache, "has_pending_cache_operations"
+            ):
                 idle &= not self.tree_cache.has_pending_cache_operations()
 
             if (

@@ -6762,5 +6762,130 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestLateDisabledRadixCacheValidation(CustomTestCase):
+    """Late disable_radix_cache overrides must reject flags requiring radix caching."""
+
+    @staticmethod
+    def _capability_model_config(kind: str) -> SimpleNamespace:
+        base = dict(
+            hf_config=SimpleNamespace(
+                model_type="llama", architectures=["LlamaForCausalLM"]
+            ),
+            embedding_model_spec=None,
+            is_embedding_gemma=False,
+            joint_head_config=None,
+            pointer_head=None,
+            is_multimodal=False,
+            is_multimodal_chunked_prefill_supported=True,
+            context_len=8192,
+        )
+        if kind == "embedding_spec":
+            base["embedding_model_spec"] = SimpleNamespace(
+                auto_enable_embedding=True,
+                safe_disable_radix_cache=True,
+                safe_disable_chunked_prefill=False,
+                safe_disable_kv_cache=False,
+                encoder_only_attention=False,
+                bcg_prefill_policy=None,
+            )
+        elif kind == "embedding_gemma":
+            base["is_embedding_gemma"] = True
+        elif kind == "hrm_text":
+            base["hf_config"] = SimpleNamespace(
+                model_type="hrm_text",
+                architectures=["HrmTextForCausalLM"],
+                prefix_lm=True,
+            )
+        elif kind == "clef":
+            base["joint_head_config"] = {"head": "clef"}
+        elif kind == "kev":
+            base["pointer_head"] = {"head": "kev"}
+        return SimpleNamespace(**base)
+
+    def test_late_capability_disable_radix_cache_rejects_lmcache_and_hicache(
+        self,
+    ) -> None:
+        from sglang.srt.arg_groups.kv_cache_hook import (
+            validate_radix_cache_dependents,
+        )
+        from sglang.srt.arg_groups.model_hook import (
+            handle_model_capability_adjustments,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+
+        for kind in ("embedding_spec", "embedding_gemma", "hrm_text", "clef", "kev"):
+            for flag, pattern in (
+                ("enable_lmcache", "enable-lmcache requires radix cache"),
+                ("enable_hierarchical_cache", "enable-hierarchical-cache"),
+            ):
+                with self.subTest(kind=kind, flag=flag):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        cuda_graph_config=CudaGraphConfig(),
+                        **{flag: True},
+                    )
+                    model_cfg = self._capability_model_config(kind)
+                    with patch(
+                        "sglang.srt.arg_groups.model_hook.model_config_of",
+                        return_value=model_cfg,
+                    ):
+                        handle_model_capability_adjustments(args)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        validate_radix_cache_dependents(args)
+
+    def test_validate_radix_cache_dependents_allows_enabled_radix_cache(self) -> None:
+        from sglang.srt.arg_groups.kv_cache_hook import (
+            validate_radix_cache_dependents,
+        )
+
+        validate_radix_cache_dependents(
+            ServerArgs(model_path="dummy", enable_lmcache=True)
+        )
+        validate_radix_cache_dependents(
+            ServerArgs(model_path="dummy", enable_hierarchical_cache=True)
+        )
+
+    def test_scheduler_is_fully_idle_guards_missing_lmcache_method(self) -> None:
+        from sglang.srt.disaggregation.utils import DisaggregationMode
+        from sglang.srt.managers.scheduler import Scheduler
+
+        def _fake_scheduler(tree_cache):
+            return SimpleNamespace(
+                running_batch=SimpleNamespace(is_empty=lambda: True),
+                last_batch=None,
+                _pending_results=lambda _ignore: 0,
+                _pp_microbatches_drained=lambda: True,
+                request_lists=lambda: {},
+                request_receiver=SimpleNamespace(has_pending=lambda: False),
+                uocr_runtime=None,
+                disaggregation_mode=DisaggregationMode.NULL,
+                decode_offload_manager=None,
+                enable_hierarchical_cache=False,
+                enable_lmcache=True,
+                enable_unified_cache_external_linker=False,
+                tree_cache=tree_cache,
+            )
+
+        with patch(
+            "sglang.srt.managers.scheduler.get_schedule",
+            return_value=SimpleNamespace(launches_before_result=False),
+        ):
+            self.assertTrue(Scheduler.is_fully_idle(_fake_scheduler(SimpleNamespace())))
+            self.assertFalse(
+                Scheduler.is_fully_idle(
+                    _fake_scheduler(
+                        SimpleNamespace(has_pending_cache_operations=lambda: True)
+                    )
+                )
+            )
+            self.assertTrue(
+                Scheduler.is_fully_idle(
+                    _fake_scheduler(
+                        SimpleNamespace(has_pending_cache_operations=lambda: False)
+                    )
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

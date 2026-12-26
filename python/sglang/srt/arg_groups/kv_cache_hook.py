@@ -678,6 +678,25 @@ def _local_worker_gpu_sms(cfg: Any) -> list[int]:
     return [get_device_sm(gpu_id) for gpu_id in sorted(gpu_ids)]
 
 
+def validate_radix_cache_dependents(server_args: Any) -> None:
+    """Reject flags that require a radix cache once ``disable_radix_cache`` is final.
+
+    ``handle_model_capability_adjustments`` runs after ``handle_cache_compatibility``
+    and can force ``disable_radix_cache=True`` for embedding, HRM-Text, and
+    Clef/Kev checkpoints; re-checking here prevents startup from building a
+    plain ``UnifiedRadixCache`` while ``enable_lmcache`` or
+    ``enable_hierarchical_cache`` stays enabled.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.enable_hierarchical_cache and cfg.disable_radix_cache:
+        raise ValueError(
+            "The arguments enable-hierarchical-cache and disable-radix-cache are mutually exclusive "
+            "and cannot be used at the same time. Please use only one of them."
+        )
+    if cfg.enable_lmcache and cfg.disable_radix_cache:
+        raise ValueError("--enable-lmcache requires radix cache to be enabled")
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     _validate_kv_cache_dtype_skip_layers(server_args)
