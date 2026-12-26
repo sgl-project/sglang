@@ -150,7 +150,7 @@ def create_mm_data_row(
         print(f"Error applying chat template: {e}, fallback to <image> tag")
         # Some tokenizers do not support list content; fall back to a placeholder in the text
         if type(processor).__name__ == "MiniCPMOProcessor":
-            prompt_str = f"(<image>./</image>){text_prompt}"
+            prompt_str = "(<image>./</image>)" * len(images) + text_prompt
         else:
             prompt_str = f"<image>{text_prompt}"
 
