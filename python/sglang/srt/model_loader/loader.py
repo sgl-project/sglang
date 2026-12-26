@@ -49,6 +49,7 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.model_loader.local_experts import other_rank_experts
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -475,17 +476,21 @@ class BaseModelLoader(ABC):
 _DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS = frozenset(
     {"enable_multithread_load", "num_threads"}
 )
+# Formats that read the checkpoint through the safetensors iterators.
+_SAFETENSORS_ITERATOR_FORMATS = frozenset(
+    {
+        LoadFormat.AUTO,
+        LoadFormat.SAFETENSORS,
+        LoadFormat.MISTRAL,
+        LoadFormat.FLASH_RL,
+        LoadFormat.PRESHARDED,
+        LoadFormat.LAYERED,
+    }
+)
 _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
-    "max_inflight_bytes": frozenset(
-        {
-            LoadFormat.AUTO,
-            LoadFormat.SAFETENSORS,
-            LoadFormat.MISTRAL,
-            LoadFormat.FLASH_RL,
-            LoadFormat.PRESHARDED,
-            LoadFormat.LAYERED,
-        }
-    ),
+    "max_inflight_bytes": _SAFETENSORS_ITERATOR_FORMATS,
+    # Only the safetensors iterators leave other ranks' experts unread.
+    "load_only_local_experts": _SAFETENSORS_ITERATOR_FORMATS,
     "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
 }
 
@@ -545,6 +550,12 @@ def _validate_default_loader_extra_config(
         return
 
     allowed_keys = default_loader_allowed_extra_config_keys(load_format)
+    if "load_only_local_experts" in allowed_keys and not isinstance(
+        extra_config.get("load_only_local_experts", True), bool
+    ):
+        raise ValueError(
+            "load_only_local_experts in --model-loader-extra-config must be a boolean"
+        )
     if load_format == LoadFormat.FASTSAFETENSORS:
         if "enable_gds" in extra_config and not isinstance(
             extra_config["enable_gds"], bool
@@ -843,6 +854,7 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        defer_read: Optional[Callable[[str], bool]] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -1001,6 +1013,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    defer_read=defer_read,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -1014,6 +1027,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    defer_read=defer_read,
                 )
 
         else:
@@ -1039,6 +1053,20 @@ class DefaultModelLoader(BaseModelLoader):
 
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+
+    def _other_rank_experts(
+        self, model: nn.Module, model_config: ModelConfig
+    ) -> Optional[Callable[[str], bool]]:
+        """Selects the tensors of routed experts other ranks store, which the
+        safetensors iterators then hand over unread. Draft models read all."""
+        extra_config = self.load_config.model_loader_extra_config
+        if (
+            model_config.is_draft_model
+            or self.load_config.load_format not in _SAFETENSORS_ITERATOR_FORMATS
+            or not extra_config.get("load_only_local_experts", True)
+        ):
+            return None
+        return other_rank_experts(model)
 
     @classmethod
     def _filter_mtp_weights(
@@ -1066,14 +1094,15 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
+        defer_read = self._other_rank_experts(model, model_config)
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(primary_weights, defer_read=defer_read)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, defer_read=defer_read)
 
     def resolve_model_weights(
         self,
@@ -1197,12 +1226,14 @@ class DefaultModelLoader(BaseModelLoader):
         """Load real checkpoint values into a capture-ready model."""
 
         def weights_iterator():
+            defer_read = self._other_rank_experts(model, model_config)
             for resolved_source in resolved_sources:
                 yield from self._get_weights_iterator(
                     resolved_source.source,
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
+                    defer_read=defer_read,
                 )
 
         with set_default_torch_dtype(model_config.dtype):

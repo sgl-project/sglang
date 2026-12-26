@@ -39,10 +39,14 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             safetensors.torch.save_file({role + ".weight": torch.tensor([value])}, path)
             self.files.append(path)
         self.config = SimpleNamespace(
-            model_path=self.folder, revision=None, hf_config=SimpleNamespace()
+            model_path=self.folder,
+            revision=None,
+            hf_config=SimpleNamespace(),
+            is_draft_model=False,
         )
-        self.model = SimpleNamespace(
-            is_unused_checkpoint_weight=lambda name: not name.startswith("draft.")
+        self.model = torch.nn.Module()
+        self.model.is_unused_checkpoint_weight = lambda name: (
+            not name.startswith("draft.")
         )
         self.loader = DefaultModelLoader(
             LoadConfig(
@@ -269,7 +273,7 @@ class TestDefaultModelLoader(CustomTestCase):
             with self.subTest(loader=loader_class.__name__):
                 events = []
                 loader = object.__new__(loader_class)
-                loader.load_config = object()
+                loader.load_config = LoadConfig()
                 model = Mock(quant_config=None)
                 model.eval.return_value = model
                 model.load_weights.side_effect = lambda weights: events.append(
@@ -280,7 +284,9 @@ class TestDefaultModelLoader(CustomTestCase):
                     lambda _: events.append("postprocess")
                 )
                 model.named_modules.return_value = [("layer", module)]
-                model_config = SimpleNamespace(modelopt_quant=None, dtype=torch.float32)
+                model_config = SimpleNamespace(
+                    modelopt_quant=None, dtype=torch.float32, is_draft_model=False
+                )
                 resolved_source = SimpleNamespace(source=object())
 
                 with (
@@ -329,6 +335,7 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
+                    defer_read=None,
                 )
 
 
