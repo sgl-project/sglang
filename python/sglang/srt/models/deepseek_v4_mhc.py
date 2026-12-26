@@ -62,12 +62,14 @@ from sglang.srt.utils import (
     is_cpu,
     is_gfx95_supported,
     is_hip,
+    is_npu,
     is_xpu,
 )
 
 _is_cpu = is_cpu() and cpu_has_amx_support()
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _model_ops = current_platform.get_dsv4_model_ops()
 _is_xpu = is_xpu()
 
@@ -275,6 +277,7 @@ class HcNextBoundary(NamedTuple):
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    npu_mxfp8: Optional[Callable[[torch.Tensor], Any]] = None
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -306,6 +309,93 @@ def mega_moe_input_of(
     return partial(mega_moe_input_target, mlp, forward_batch=forward_batch)
 
 
+def npu_attention_handoff_ready() -> bool:
+    """Whether this forward's attention can consume a pre-quantized MXFP8 input.
+
+    Only the fused DSv4.1 QKV kernel can, and it is selected for decode and target
+    verify alone -- prefill runs the unfused projections and would read nothing.
+    """
+    fwd = get_forward()
+    batch = fwd.forward_batch
+    if batch is None:
+        return not fwd.is_extend_in_batch
+    return batch.forward_mode.is_decode() or batch.forward_mode.is_target_verify()
+
+
+def npu_mega_moe_handoff_of(
+    mlp,
+) -> Optional[Callable[[torch.Tensor], Any]]:
+    """Hand the next MegaMoE its activation rows already MXFP8 in its own buffer.
+
+    Every phase qualifies: the DeepGEMM provider stages both prefill and decode
+    through ``_stage_tile``, and this flavour allocates nothing -- it fills the
+    rows of the registration MegaMoE already reads.
+    """
+    from sglang.srt.hardware_backend.npu.dsv4 import mxfp8_handoff
+
+    if not mxfp8_handoff.handoff_enabled():
+        return None
+
+    def produce(rows: torch.Tensor):
+        return mxfp8_handoff.mega_moe_destination(mlp, rows.shape[0])
+
+    return produce
+
+
+def npu_attention_handoff_of(
+    self_attn,
+) -> Optional[Callable[[torch.Tensor], Any]]:
+    """Hand the next attention layer its activation rows already MXFP8."""
+    from sglang.srt.hardware_backend.npu.dsv4 import mxfp8_handoff
+    from sglang.srt.layers.cp.utils import is_cp_active
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    if not mxfp8_handoff.handoff_enabled():
+        return None
+    has_qkv_lora = bool(getattr(self_attn, "use_v41f_qkv_lora", False))
+    native_fn = getattr(self_attn, "_npu_wqkv_native_mxfp8_mode", None)
+    has_native_wqkv = callable(native_fn) and native_fn() is not None
+    if not has_qkv_lora and not has_native_wqkv:
+        return None
+    layer_id = self_attn.layer_id
+
+    def produce(rows: torch.Tensor):
+        fwd = get_forward()
+        batch = fwd.forward_batch
+        if batch is not None and is_cp_active(batch):
+            return None
+        backend = get_attn_backend()
+        if (
+            has_qkv_lora
+            and npu_attention_handoff_ready()
+            and getattr(backend, "use_dsv41_flashmla", False)
+        ):
+            return mxfp8_handoff.attention_destination(
+                rows.shape[0], rows.shape[-1], rows.device, enabled_checked=True
+            )
+        if not has_native_wqkv:
+            return None
+        late_start = getattr(backend, "_dsv41_late_layer_start", None)
+        if (
+            late_start is not None
+            and layer_id == late_start
+            and batch is not None
+            and batch.forward_mode.is_extend_without_speculative()
+            and (
+                getattr(backend, "tail_forward_metadata", None) is not None
+                or is_in_prefill_graph_scope()
+            )
+        ):
+            # ``late_layer_start`` slices ``state`` down to tail rows before
+            # running attention, so a full-chunk MXFP8 pair here would go unread.
+            return None
+        return mxfp8_handoff.native_attention_destination(
+            rows.shape[0], rows.shape[-1], rows.device, enabled_checked=True
+        )
+
+    return produce
+
+
 def make_boundary(
     norm: RMSNorm,
     *,
@@ -314,6 +404,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    npu_mxfp8: Optional[Callable[[torch.Tensor], Any]] = None,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -332,6 +423,7 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        npu_mxfp8=npu_mxfp8,
     )
 
 
@@ -749,13 +841,32 @@ def _compute_triplet(
 
 
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
-    """Opt-in single-pass Mega-mHC prefill.
+    """Single-pass Mega-mHC boundary.
 
-    SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
-    aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
-    Context-parallel prefill is unsupported on both.
+    SM100 keeps DeepGEMM behind its opt-in prefill flag. gfx950 DeepSeek-V4.1
+    (hc_mult 4, hidden 5120) uses aiter ``flydsl_mega_mhc``. Ascend runs the
+    DeepGEMM-Ascend kernel for both prefill and decode. Context-parallel
+    prefill is unsupported everywhere.
     """
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
+    if cfg.cp_prefill:
+        return False
+    if _is_npu:
+        if cfg.mult != 4 or cfg.hidden != 5120:
+            return False
+        if is_batch_invariant_mode_enabled():
+            return False
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35():
+            return False
+        try:
+            import deep_gemm
+
+            # DeepGEMM-Ascend requires 32 AI cores for nonempty Mega-mHC calls.
+            return callable(deep_gemm.mega_mhc) and deep_gemm.get_num_sms() == 32
+        except (ImportError, AttributeError, OSError, RuntimeError):
+            return False
+    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
         return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
@@ -875,17 +986,32 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
-        and next.extend
+        and (next.extend or _is_npu)
         and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
         next_hc = next.hc
-        y_fp8 = y_sf = moe_input = None
-        if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
-            y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
-                *y.shape,
+        y_fp8 = gemm_sf = routed_sf = moe_input = None
+        handoff = None
+        # Ascend MegaMoE shares the routed SF with its fused shared expert and
+        # rejects a separate shared SF, so the CUDA MegaMoE producer stays out;
+        # the Ascend producer fills one destination only, chosen by the consumer:
+        # the EP buffer rows (routed) or a scratch pair the fused QKV kernel
+        # reads (column-major).
+        if _is_npu:
+            handoff = None if next.npu_mxfp8 is None else next.npu_mxfp8(y)
+            if handoff is not None:
+                y_fp8 = handoff.x_fp8
+                if handoff.routed:
+                    routed_sf = handoff.sf
+                else:
+                    gemm_sf = handoff.sf
+        elif next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
+            y_fp8, gemm_sf = empty_deepgemm_mxfp8_pair(
+                y.shape[0],
+                y.shape[1],
                 y.device,
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
@@ -906,11 +1032,20 @@ def _post_fusion(
             next_hc.norm.variance_epsilon,
             next_hc.cfg.sinkhorn_iters,
             y_fp8=y_fp8,
-            y_gemm_sf=y_sf,
+            y_gemm_sf=gemm_sf,
+            y_routed_sf=routed_sf,
             moe_input=None if moe_input is None else moe_input.views(),
         )
+        if handoff is not None:
+            # The pair is delivered on the rows tensor, not through HcQuantized:
+            # this is a DeepGEMM layout, and an NPU linear that never asked for
+            # it would try to read the tuple as activations.
+            from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import stage
+
+            stage(normalized, handoff)
+            return HcState(updated, pre, HcNormed(normalized), stats)
         if y_fp8 is not None:
-            pair = deepgemm_mxfp8_linear_input(y_fp8, y_sf)
+            pair = deepgemm_mxfp8_linear_input(y_fp8, gemm_sf)
             return HcState(updated, pre, HcQuantized(normalized, pair), stats)
         if moe_input is not None:
             moe_input.mark(normalized)

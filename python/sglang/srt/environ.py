@@ -1505,6 +1505,10 @@ class Envs:
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    SGLANG_NPU_DSPARK_MEGA_MHC = EnvBool(False)
+    # Let the Ascend Mega-mHC boundary write the next sublayer input as MXFP8
+    # into the consumer's destination instead of a standalone quantize.
+    SGLANG_OPT_NPU_MHC_MXFP8_HANDOFF = EnvBool(True)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
