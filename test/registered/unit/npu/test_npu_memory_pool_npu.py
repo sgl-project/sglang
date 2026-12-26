@@ -141,6 +141,20 @@ def _layer(layer_id: int = 0, scheme: Any = None) -> RadixAttention:
     return layer
 
 
+@unittest.skipUnless(hasattr(torch, "npu") and torch.npu.is_available(), "requires NPU")
+class TestTemporalClear(CustomTestCase):
+    def test_clear_slots(self):
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                expected = torch.randn(3, 7, 2, 65, 67).to(dtype)
+                state = expected.npu()
+                pool_mod.clear_temporal_slots(
+                    state, torch.tensor([6, 2], device="npu", dtype=torch.int32)
+                )
+                expected[:, [6, 2]] = 0
+                torch.testing.assert_close(state.cpu(), expected, rtol=0, atol=0)
+
+
 class TestMhaInitVariants(CustomTestCase):
     def test_use_fia_builds_per_layer_views(self):
         pool = _make_mha(env={"ASCEND_USE_FIA": True}, size=256)

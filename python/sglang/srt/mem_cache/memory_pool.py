@@ -1499,7 +1499,20 @@ class MambaPool:
                 conv.index_fill_(1, idx64, 0)
         temporal = self.mamba_cache.temporal
         if temporal.numel() > 0:
-            temporal.index_fill_(1, idx64, 0)
+            # For small pools, index_fill_ costs less than a Triton launch.
+            if (
+                temporal.device.type == "npu"
+                and idx64.device == temporal.device
+                and temporal.is_contiguous()
+                and temporal.nbytes >= 128 * 1024 * 1024
+            ):
+                from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+                    clear_temporal_slots,
+                )
+
+                clear_temporal_slots(temporal, idx64)
+            else:
+                temporal.index_fill_(1, idx64, 0)
 
     def _copy_temporal_slots(
         self, *, src_indices: torch.Tensor, dst_indices: torch.Tensor

@@ -2,6 +2,8 @@ import logging
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
@@ -47,6 +49,33 @@ if is_npu():
         scatter_pa_kv_cache,
     )
     from sgl_kernel_npu.operators.quant import dynamic_quant
+
+
+@triton.jit
+def _clear_temporal_slots_kernel(
+    state, indices, num_slots, pool_size, width: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0)
+    layer = row // num_slots
+    slot = tl.load(indices + row % num_slots)
+    slot = tl.where(slot < 0, slot + pool_size, slot)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    offset = (layer.to(tl.int64) * pool_size + slot) * width
+    tl.store(
+        state + offset + cols, 0, mask=(slot >= 0) & (slot < pool_size) & (cols < width)
+    )
+
+
+def clear_temporal_slots(state: torch.Tensor, indices: torch.Tensor) -> None:
+    """Zero selected rows without scanning the full temporal pool."""
+    if indices.numel() == 0:
+        return
+    width = state.numel() // (state.shape[0] * state.shape[1])
+    block = 8192
+    grid = (state.shape[0] * indices.numel(), triton.cdiv(width, block))
+    _clear_temporal_slots_kernel[grid](
+        state, indices.contiguous(), indices.numel(), state.shape[1], width, block
+    )
 
 
 def pack_dsa_quant_kv_cache(
