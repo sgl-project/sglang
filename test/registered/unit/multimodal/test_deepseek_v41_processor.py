@@ -14,7 +14,6 @@ from PIL import Image
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
-    image_token_types,
     materialize_image_gpu,
     patchify_image,
     plan_image_grid,
@@ -172,7 +171,9 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         llm_h, llm_w, best_height, best_width = plan_image_grid(
             width, height, self.config
         )
-        return len(image_token_types(llm_h, llm_w)), best_height // 14, best_width // 14
+        p = self.config.vision_patch_size
+        count = llm_h * (llm_w + 1) + 2
+        return count, best_height // p, best_width // p
 
     def test_tokenized_prompt_counts_placeholders_by_id(self):
         """Text that spells the image token is not an image placeholder: the prompt
@@ -200,10 +201,15 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             with self.subTest(names=names, tools=bool(tools)):
                 ids, images = self._prompt(content, tools)
                 self.assertEqual(ids.count(self.image_token_id), len(names))
-                with patch.object(
-                    asyncio, "to_thread", wraps=asyncio.to_thread
-                ) as to_thread:
+                original = ids.copy()
+                with (
+                    patch.object(self.tokenizer, "decode", side_effect=AssertionError),
+                    patch.object(
+                        asyncio, "to_thread", wraps=asyncio.to_thread
+                    ) as to_thread,
+                ):
                     output = self._process(ids, images)
+                self.assertEqual(ids, original)
                 self.assertEqual(to_thread.call_count, 1)
                 expected_ids, expected_offsets, expected_grids = [], [], []
                 expanded = iter(self._expanded(name) for name in names)
@@ -382,7 +388,7 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         def fail_if_called(*args, **kwargs):
             raise AssertionError("cache-off path must not enter artifact caching")
 
-        self.processor._process_cached_images = fail_if_called
+        self.processor._load_cached_images = fail_if_called
         output = self._process(ids, images)
         self.assertEqual(len(output.mm_items), 1)
         self.assertEqual(output.mm_items[0].feature.dtype, torch.bfloat16)
@@ -418,11 +424,14 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         hidden = 8
 
+        start_marker, newline, end_marker = -1, -2, -3
+
         class _StubModel:
             config = SimpleNamespace(vision_downsample_ratio=3, hidden_size=hidden)
-            image_start = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
-            image_newline = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
-            image_end = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
+            image_start, image_newline, image_end = (
+                torch.full((hidden,), value, device=device, dtype=torch.bfloat16)
+                for value in (start_marker, newline, end_marker)
+            )
 
             def vision(self, patches, h, w):
                 seen_patches.append(patches.cpu())
@@ -431,11 +440,26 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             def aligner(self, x, h, w):
                 r = self.config.vision_downsample_ratio
                 n = ((h + r - 1) // r) * ((w + r - 1) // r)
-                return torch.zeros((n, hidden), device=x.device, dtype=x.dtype)
+                return (
+                    torch.arange(n, device=x.device).float()[:, None].expand(-1, hidden)
+                )
 
         stub = _StubModel()
-        DeepseekV4ForCausalLM.get_image_feature(stub, uncached_out.mm_items)
-        DeepseekV4ForCausalLM.get_image_feature(stub, cached_out.mm_items)
+        height, width, _, _ = plan_image_grid(*SIZES["wide"], self.config)
+        # Each row, including the last one, ends with a newline.
+        expected = [start_marker]
+        for row in range(height):
+            expected.extend(range(row * width, (row + 1) * width))
+            expected.append(newline)
+        expected.append(end_marker)
+        expected = torch.tensor(expected, device=device, dtype=torch.bfloat16)
+        for output in (uncached_out, cached_out):
+            (span,) = DeepseekV4ForCausalLM.get_image_feature(stub, output.mm_items)
+            start, end = output.mm_items[0].offsets[0]
+            self.assertEqual(span.shape, (end - start + 1, hidden))
+            torch.testing.assert_close(
+                span, expected[:, None].expand_as(span), rtol=0, atol=0
+            )
         self.assertEqual(len(seen_patches), 2)
         self.assertTrue(torch.equal(seen_patches[0], seen_patches[1]))
 

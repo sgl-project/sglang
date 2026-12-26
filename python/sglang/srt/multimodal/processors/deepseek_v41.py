@@ -15,7 +15,6 @@ from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     num_image_tokens,
     patchify_image,
     patchify_image_rust,
@@ -32,6 +31,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.token_space_mm_process.expansion import find_token_positions
 from sglang.srt.runtime_context import get_mm
 from sglang.srt.rust_extensions import load_rust_extension
 
@@ -168,59 +168,88 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
-        is_tokenized = isinstance(input_text, list)
-        ids = input_text if is_tokenized else self._processor.encode(input_text)
-        # Count request images before the legacy loader can drop unmatched ones.
-        # For tokenized prompts, the IDs distinguish placeholders from literal text.
-        num_placeholders = ids.count(self.image_token_id)
+        ids = (
+            input_text
+            if isinstance(input_text, list)
+            else self._processor.encode(input_text)
+        )
+        # Check the original placeholders before the loader can drop unmatched images.
+        positions = find_token_positions(ids, self.image_token_id)
         num_images = len(image_data or [])
-        if num_placeholders != num_images:
+        if len(positions) != num_images:
             raise ValueError(
-                f"Prompt has {num_placeholders} image placeholders "
+                f"Prompt has {len(positions)} image placeholders "
                 f"but {num_images} image inputs were provided"
             )
+
         if self._uses_artifact_cache(image_data):
-            return await self._process_cached_images(ids, image_data, request_obj)
-        if is_tokenized:
+            images = await self._load_cached_images(image_data, request_obj)
+        else:
+            images = await self._load_and_patchify_images(image_data, input_text)
+        return self._expand_image_tokens(ids, positions, images)
+
+    async def _load_and_patchify_images(self, image_data, input_text):
+        if isinstance(input_text, list):
             self.validate_mm_data(image_data)
-            base = await self.fast_load_mm_data(
-                input_text,
+            # The placeholder IDs are already known. Only the media needs decoding.
+            images, _, _ = await self._load_media_lists(
                 image_data=image_data,
-                multimodal_tokens=self.mm_tokens,
-                input_ids=ids,
+                video_data=None,
+                audio_data=None,
+                audio_sample_rate=None,
+                discard_alpha_channel=True,
+                gpu_image_decode=self._gpu_image_decode_override,
             )
         else:
             base = await self.load_mm_data(
                 input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
             )
-        if num_placeholders != len(base.images):
+            images = base.images
+        if len(images) != len(image_data or []):
             raise ValueError("Image placeholders and images must match")
-        # One worker call per request; each await resumes after every ready request.
-        patchified = iter(
-            await asyncio.to_thread(self._patchify_images, base.images)
-            if base.images
-            else []
+        # Submit the request as one job to avoid rescheduling after every image.
+        return await asyncio.to_thread(self._patchify_images, images) if images else []
+
+    @staticmethod
+    def _build_image_item(image, start: int) -> tuple[MultimodalDataItem, int]:
+        """Give each occurrence its own offsets and metadata, even on a cache hit."""
+        cached = isinstance(image, DeepseekV41ImageArtifact)
+        if cached:
+            patches, plan = image.feature, image.plan
+            h, w = image.n_vit_h, image.n_vit_w
+            lh, lw = image.n_llm_h, image.n_llm_w
+        else:
+            patches, plan, h, w, lh, lw = image
+
+        metadata = {"n_vit_h": h, "n_vit_w": w}
+        if plan is not None:
+            metadata[GPU_PLAN_KEY] = plan.copy()
+        elif cached and image.packed:
+            metadata[PACKED_PATCHES_KEY] = True
+
+        count = num_image_tokens(lh, lw)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=patches,
+            offsets=[(start, start + count - 1)],
+            model_specific_data=metadata,
         )
+        if cached:
+            item.set_identity(image.feature_hash.to_bytes(32, "big"))
+        return item, count
+
+    def _expand_image_tokens(
+        self, ids: list[int], positions: list[int], images
+    ) -> MultimodalProcessorOutput:
         tokens, items = [], []
-        for token in ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            patches, plan, h, w, lh, lw = next(patchified)
-            metadata = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            count = len(image_token_types(lh, lw))
-            start = len(tokens)
+        cursor = 0
+        for pos, image in zip(positions, images, strict=True):
+            tokens.extend(ids[cursor:pos])
+            item, count = self._build_image_item(image, start=len(tokens))
+            items.append(item)
             tokens.extend([self.image_token_id] * count)
-            items.append(
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=patches,
-                    offsets=[(start, start + count - 1)],
-                    model_specific_data=metadata,
-                )
-            )
+            cursor = pos + 1
+        tokens.extend(ids[cursor:])
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
@@ -287,37 +316,10 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             and all(isinstance(item, (str, bytes, ImageData)) for item in image_data)
         )
 
-    async def _process_cached_images(self, ids, image_data, request_obj):
+    async def _load_cached_images(self, image_data, request_obj):
         self.validate_mm_data(image_data)
         artifacts = await self.prepare_media_artifacts(
             image_data,
             content_hashes=getattr(request_obj, "mm_content_hashes", None),
         )
-        artifact_iter = iter(artifacts)
-        tokens, items = [], []
-        for token in ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            artifact = next(artifact_iter)
-            metadata = {"n_vit_h": artifact.n_vit_h, "n_vit_w": artifact.n_vit_w}
-            if artifact.plan is not None:
-                metadata[GPU_PLAN_KEY] = dict(artifact.plan)
-            elif artifact.packed:
-                metadata[PACKED_PATCHES_KEY] = True
-            count = num_image_tokens(artifact.n_llm_h, artifact.n_llm_w)
-            start = len(tokens)
-            tokens.extend([self.image_token_id] * count)
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=artifact.feature,
-                offsets=[(start, start + count - 1)],
-                model_specific_data=metadata,
-            )
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            items.append(item)
-        return MultimodalProcessorOutput(
-            input_ids=tokens,
-            mm_items=self._prepare_mm_items_for_transport(items),
-            im_token_id=self.image_token_id,
-        )
+        return artifacts
