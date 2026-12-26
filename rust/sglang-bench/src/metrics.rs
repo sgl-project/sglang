@@ -400,6 +400,7 @@ pub fn result_json(
         );
         put("request_rate", rate);
         put("max_concurrency", serde_json::json!(args.max_concurrency));
+        put("seed", serde_json::json!(args.seed));
         // Only the active dataset's shaping args, as `DATASET_RESULT_ARG_KEYS`
         // selects them in the Python client: the other datasets' defaults
         // would misdescribe the workload.
@@ -673,6 +674,24 @@ mod tests {
             None
         );
         assert_eq!(accept_length_from_server_info(&serde_json::json!({})), None);
+    }
+
+    /// The workload seed is recorded as a top-level integer for reproducibility.
+    #[test]
+    fn result_json_includes_seed() {
+        let outputs = vec![RequestOutput {
+            success: false,
+            ..Default::default()
+        }];
+        let metrics = calculate(&outputs, &[0], 1.0);
+        let args: Args = serde_json::from_value(serde_json::json!({
+            "dataset_name": "random",
+            "seed": 424_242,
+        }))
+        .unwrap();
+        let result =
+            result_json(&metrics, &args, f64::INFINITY, 1.0, None, None, &outputs);
+        assert_eq!(result["seed"], 424_242);
     }
 
     /// The result names only the shaping args of the dataset that ran, so a
