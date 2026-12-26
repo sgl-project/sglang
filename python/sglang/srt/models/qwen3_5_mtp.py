@@ -268,9 +268,6 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         )
         from sglang.srt.runtime_context import get_forward
 
-        logger.info_once(
-            "NPU MTP prefill uses full-shape KV projections and last-token attention/FFN"
-        )
         layer = self.model.layers[0]
         normalized = layer.input_layernorm(hidden_states)
         qkv = layer._prepare_qkv_gate(positions, normalized, forward_batch)
