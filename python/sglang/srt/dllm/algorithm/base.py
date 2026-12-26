@@ -79,6 +79,8 @@ class DllmAlgorithm:
                 "(frequency_penalty, presence_penalty, repetition_penalty, "
                 "min_new_tokens)."
             )
+        if req.return_sampling_mask:
+            return "Diffusion LLMs do not support return_sampling_mask."
         return None
 
     def prepare_inputs(
