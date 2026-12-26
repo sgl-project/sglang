@@ -4,7 +4,7 @@ pipelined over head groups as with the sequential exchange.
 The pipeline only engages on a same-host Ulysses group with peer-to-peer access,
 so nothing in the single-GPU suite reaches it. Runs on 2 ranks, and on 4 when
 four GPUs are visible; the collective (NCCL/RCCL) head-group pipeline runs on 4
-ranks on any platform:
+ranks on any platform, the SDMA one on 2 on ROCm:
 
     pytest -v python/sglang/multimodal_gen/test/single_test_file/test_usp_pipelined_attention_multi_gpu.py
 """
@@ -14,11 +14,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import unittest
 
+import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.srt.utils import get_hip_version
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -243,10 +244,11 @@ def _worker() -> int:
     return 1 if verdict.item() else 0
 
 
-def _collective_worker() -> int:
-    """The collective head-group pipeline against the sequential packed exchange."""
+def _collective_worker(sdma: bool = False) -> int:
+    """The head-group pipeline against the sequential packed exchange."""
     import torch.distributed as dist
 
+    from sglang.multimodal_gen import envs
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         maybe_init_distributed_environment_and_model_parallel,
     )
@@ -257,7 +259,13 @@ def _collective_worker() -> int:
     maybe_init_distributed_environment_and_model_parallel(
         tp_size=1, sp_size=world, ulysses_degree=world
     )
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.mori_ulysses import (
+        MORI_ULYSSES,
+    )
     from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
+
+    if sdma:
+        envs.SGLANG_DIFFUSION_IPC_A2A_MULTI = True
 
     def attend(q, k, v):
         # head-independent but row-order dependent, like attention
@@ -280,6 +288,8 @@ def _collective_worker() -> int:
                 )
                 if not torch.equal(out, ref):
                     failures.append(f"{heads_per_rank} heads/rank, {groups} groups")
+    if sdma and MORI_ULYSSES.op is None:
+        failures.append("the SDMA pipeline fell back to RCCL")
 
     verdict = torch.tensor([len(failures)], device="cuda")
     dist.all_reduce(verdict)
@@ -331,10 +341,18 @@ class TestUspPipelinedAttentionMultiGpu(CustomTestCase):
     def test_collective_pipeline_matches_sequential_bitwise(self):
         self._run(4, 29567, worker="--collective-worker")
 
+    def test_sdma_pipeline_matches_sequential_bitwise(self):
+        if get_hip_version() < (7, 14):
+            self.skipTest("the SDMA pipeline needs HIP 7.14")
+        pytest.importorskip("mori.ops.ulysses_a2a")
+        self._run(2, 29577, worker="--sdma-worker")
+
 
 if __name__ == "__main__":
     if "--worker" in sys.argv:
         raise SystemExit(_worker())
     if "--collective-worker" in sys.argv:
         raise SystemExit(_collective_worker())
-    unittest.main()
+    if "--sdma-worker" in sys.argv:
+        raise SystemExit(_collective_worker(sdma=True))
+    raise SystemExit(pytest.main([__file__, "-v"]))

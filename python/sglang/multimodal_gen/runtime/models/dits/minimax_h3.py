@@ -80,6 +80,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     tensor_model_parallel_all_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.mori_ulysses import (
+    pipeline_groups,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
     defers_reduce,
     row_parallel_deferred,
@@ -1270,24 +1273,22 @@ def _minimax_h3_collective_pipelined_attention(
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
 ) -> torch.Tensor | None:
-    """Dense attention with the collective Ulysses exchange pipelined over head
-    groups, for backends the copy-engine pipeline does not serve.
+    """Dense attention with the Ulysses exchange pipelined over head groups, for
+    backends the CUDA copy-engine pipeline does not serve.
 
     Returns None (caller keeps the sequential exchange) unless pipelining is
     enabled. Auto picks two groups: every further group adds a partial
     attention wave (MI355X, 14 heads per rank: two groups save 1.5 ms per
-    layer, seven cost 2.8 ms).
+    layer, seven cost 2.8 ms). Over SDMA, auto picks by the size of q.
     """
-    groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-    if groups < 0:
-        groups = 2
+    groups = pipeline_groups(q, default=2)
     world_size, _ = get_ulysses_ctx()
     backend_supported = (
         attention._attention_backend_enum in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
     )
     if (
         envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
-        or groups in (0, 1)
+        or groups == 0
         or not backend_supported
         or q.shape[1] % (world_size * groups)
         or torch.compiler.is_compiling()

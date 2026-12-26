@@ -121,7 +121,7 @@ identical to the NCCL path.
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `SGLANG_DIFFUSION_IPC_A2A` | `1` | set `0` to disable the dedicated two-rank IPC path |
-| `SGLANG_DIFFUSION_IPC_A2A_MULTI` | unset (automatic) | for the plain exchange only: `0` uses the collective; `1` tries the copy engine regardless of payload size, falling back when unavailable |
+| `SGLANG_DIFFUSION_IPC_A2A_MULTI` | unset (automatic) | on CUDA, for the plain exchange only: `0` uses the collective; `1` tries the copy engine regardless of payload size, falling back when unavailable. On ROCm, `1` pipelines attention over the SDMA copy engines (below) |
 | `SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS` | `10000` | deadlock backstop for the peer waits, not a per-step budget. On expiry in the copy-engine all-to-all or the pipelined exchange, the request fails after its denoising stage rather than returning incomplete data, and `/health` reports the server unhealthy until it is restarted; on the two-rank IPC path the transport retires on both ranks and the next request fails |
 | `SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS` | `16` | staging pairs kept alive; raise for many-resolution serving |
 | `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS` | `-1` | head groups for the pipelined exchange below; `0` keeps the sequential exchange, `N >= 2` forces `N` groups |
@@ -149,6 +149,23 @@ bytes on every rank, so results never change; that check runs the sequential
 exchange on per-call buffers, so no staging for it stays allocated. A custom
 attention module reuses it through
 `ulysses_pipelined_attention(q, k, v, attend, groups, replicated=..., sequential=...)`.
+
+On ROCm, `SGLANG_DIFFUSION_IPC_A2A_MULTI=1` pipelines dense attention at batch
+size 1 and MiniMax-H3's attention over the SDMA copy engines, which take no
+compute units from it. This needs HIP 7.14 or newer (the ROCm 10 images), a mori
+with `mori.ops.ulysses_a2a`, and the Ulysses ranks on one node; otherwise every
+rank keeps RCCL. With two sequence ranks, `USPAttention` models also need
+`--ulysses-degree 2`, since their default there is the K/V gather. The SDMA
+pipeline takes GPU memory of six times a rank's Q, four of them outside torch's
+allocator; Ulysses over RCCL takes more. The waits have no time limit
+(`SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS` does not apply): when a rank fails during a
+call, the others hang, as over RCCL.
+
+Over RCCL, the exchange is pipelined when
+`SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS` is at least 2 (MiniMax-H3 defaults
+to 2). Neither ROCm pipeline is checked against the sequential exchange. With
+FP8 attention the output changes, because each head group gets its own scale;
+MiniMax-H3 can differ by rounding.
 
 A quantized attention backend can take the input exchange in its own operand
 format. `fp8_fa_sm120` quantizes Q/K/V per head right after the exchange, with

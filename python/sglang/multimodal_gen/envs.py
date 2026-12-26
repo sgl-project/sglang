@@ -66,7 +66,8 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_IPC_A2A: bool
     # copy-engine transport for the plain Ulysses all-to-all on one host: unset
     # picks it where it measured faster than NCCL (see plain_exchange_ready),
-    # 1 forces it for every exchange, 0 keeps NCCL
+    # 1 forces it for every exchange, 0 keeps NCCL. On ROCm only 1 has an effect:
+    # the head-group pipeline below then runs on the SDMA engines (mori_ulysses)
     SGLANG_DIFFUSION_IPC_A2A_MULTI: bool | None
     # Ulysses Q/K/V exchange in the attention backend's own operand format when
     # the backend offers one (UlyssesQKVFormat): the same output bytes, fewer
@@ -87,7 +88,7 @@ if TYPE_CHECKING:
     # for N groups, reduced to a divisor of the local head count. magi-2-preview
     # instead picks its own fixed preferred count and keeps the exchange
     # sequential when its peers are fully NVLink-connected, where splitting it
-    # costs more than it hides
+    # costs more than it hides. Over SDMA on ROCm, -1 picks by the size of q
     SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS: int
     # serialize attention launches across head-group streams while keeping
     # input/output peer copies overlapped; unset defaults on for SM100 (B200)

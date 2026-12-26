@@ -17,6 +17,10 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.mori_ulysses import (
+    MORI_ULYSSES,
+    sdma_pipeline_enabled,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_sp_group,
@@ -596,15 +600,22 @@ def ulysses_head_group_pipelined_attention(
     attend,
     groups: int,
 ) -> torch.Tensor:
-    """Ulysses attention with the collective exchange pipelined over head groups.
+    """Ulysses attention with the exchange pipelined over head groups.
 
     q/k/v are matching ``[rows, heads, head_size]`` row shards and
     ``attend(q, k, v)`` attends one head group over the gathered rows; it must
     treat heads independently, so the result is the sequential exchange's
-    bytes. Every input exchange is queued up front on the collective stream
-    and group g's output exchange runs while group g + 1 attends.
+    bytes. Every input exchange is queued up front and group g's output exchange
+    runs while group g + 1 attends. Over SDMA two groups attend at once, on two
+    streams, so GPU scratch that ``attend`` keeps must be per stream.
     """
     group = get_sp_group().ulysses_group
+    if sdma_pipeline_enabled():
+        out = MORI_ULYSSES.pipelined_attention(
+            q, k, v, attend, groups=groups, group=group
+        )
+        if out is not None:
+            return out
     world_size = get_ulysses_parallel_world_size()
     rows, heads, head_size = q.shape
     group_heads = heads // (world_size * groups)
