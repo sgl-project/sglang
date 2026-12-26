@@ -4232,6 +4232,29 @@ class Scheduler(
             )
             return
 
+        if req.input_embeds is not None and recv_req.mm_inputs is not None:
+            self._reject_bad_request(
+                req, "input_embeds cannot be combined with multimodal inputs."
+            )
+            return
+
+        if req.positional_embed_overrides is not None and (
+            self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone()
+        ):
+            draft_config = (
+                self.tp_worker.model_runner.spec_aux_config.draft_model_config
+            )
+            if draft_config is not None and any(
+                arch in ("Qwen3_5ForCausalLMMTP", "Qwen4ExpForCausalLMMTP")
+                for arch in draft_config.hf_config.architectures
+            ):
+                self._reject_bad_request(
+                    req,
+                    "Positional embedding overrides are not supported with the "
+                    "Qwen MTP draft. Disable speculative decoding to use them.",
+                )
+                return
+
         if (
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.uses_block_verify()
@@ -5739,7 +5762,7 @@ class Scheduler(
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(self.waiting_queue)
         ) as scan:
-            self._scan_waiting_queue(
+            batch_has_bidir = self._scan_waiting_queue(
                 adder=adder,
                 running_batch=running_batch,
                 scan=scan,
@@ -5751,6 +5774,7 @@ class Scheduler(
             adder=adder,
             running_batch=running_batch,
             resumed_req=resumed_req,
+            batch_has_bidir=batch_has_bidir,
         )
 
     def _prepare_prefill_admission(
@@ -5890,8 +5914,11 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
-    ) -> None:
-        """Admit compatible waiting requests and abort permanently unschedulable ones."""
+    ) -> bool:
+        """Admit waiting requests and report whether the batch contains bidir rows."""
+        batch_has_bidir = (
+            bool(adder.can_run_list) and adder.can_run_list[0].bidir_prefix_len >= 0
+        )
         if (
             adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -5987,8 +6014,10 @@ class Scheduler(
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
-                if outcome.admitted and running_loras is not None:
-                    running_loras.add(req.lora_id)
+                if outcome.admitted:
+                    batch_has_bidir |= req.bidir_prefix_len >= 0
+                    if running_loras is not None:
+                        running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
                     # A cache may free capacity even when this request
@@ -6027,6 +6056,8 @@ class Scheduler(
                     ),
                 )
 
+        return batch_has_bidir
+
     def _compatible_prefill_candidate(
         self,
         *,
@@ -6035,23 +6066,21 @@ class Scheduler(
         running_loras: Optional[set[Optional[str]]],
         enable_mis: bool,
     ) -> bool:
-        if running_loras is not None and not self.can_schedule_lora_req(
-            req, running_loras
-        ):
-            return False
-        if not admitted:
-            return True
         # A resumed chunk or the first admitted row sets the modes for the batch.
-        first = admitted[0]
-        return (
-            (req.token_indices_to_pool is None) == (first.token_indices_to_pool is None)
-            and (req.input_embeds is None) == (first.input_embeds is None)
-            and (
-                not enable_mis
-                or (req.multi_item_delimiter_indices is None)
-                == (first.multi_item_delimiter_indices is None)
-            )
-        )
+        if admitted:
+            first = admitted[0]
+            if (
+                (req.token_indices_to_pool is None)
+                != (first.token_indices_to_pool is None)
+                or (req.input_embeds is None) != (first.input_embeds is None)
+                or (
+                    enable_mis
+                    and (req.multi_item_delimiter_indices is None)
+                    != (first.multi_item_delimiter_indices is None)
+                )
+            ):
+                return False
+        return running_loras is None or self.can_schedule_lora_req(req, running_loras)
 
     def _has_prefill_slot(
         self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
@@ -6097,6 +6126,7 @@ class Scheduler(
         running_batch: ScheduleBatch,
         *,
         resumed_req: Optional[Req],
+        batch_has_bidir: bool,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -6146,6 +6176,7 @@ class Scheduler(
             adder=adder,
             running_batch=running_batch,
             batch_chunked_req=batch_chunked_req,
+            batch_has_bidir=batch_has_bidir,
         )
         running_batch = self._mix_prefill_with_running(
             new_batch=new_batch,
@@ -6159,6 +6190,7 @@ class Scheduler(
         adder: PrefillAdder,
         running_batch: ScheduleBatch,
         batch_chunked_req: Optional[Req],
+        batch_has_bidir: bool,
     ) -> ScheduleBatch:
         can_run_list = adder.can_run_list
         new_batch = ScheduleBatch.init_new(
@@ -6169,6 +6201,7 @@ class Scheduler(
             self.model_config,
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
+            has_bidir_reqs=batch_has_bidir,
             device=self.device,
         )
 

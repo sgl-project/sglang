@@ -1,4 +1,4 @@
-"""Explicit model capabilities used by context-parallel runners."""
+"""Model input preparation and context-parallel capabilities."""
 
 from __future__ import annotations
 
@@ -58,3 +58,25 @@ class CPBoundedTailLogits(ABC):
     ) -> CPLogitsInputs:
         """Return model-owned logits inputs and the optional output row mapping."""
         raise NotImplementedError
+
+
+def prepare_extend_input_embeds(
+    model: torch.nn.Module, forward_batch: ForwardBatch, dtype: torch.dtype
+) -> Optional[torch.Tensor]:
+    input_embeds = forward_batch.input_embeds
+    if input_embeds is not None:
+        input_embeds = input_embeds.to(dtype)
+    if (
+        forward_batch.replace_embeds is not None
+        and forward_batch.replace_positions is not None
+        and not (
+            getattr(model, "applies_embed_overrides_in_mm_embedding", False)
+            and forward_batch.contains_mm_inputs()
+        )
+    ):
+        if input_embeds is None:
+            input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
+        input_embeds[forward_batch.replace_positions] = forward_batch.replace_embeds.to(
+            input_embeds.dtype
+        )
+    return input_embeds

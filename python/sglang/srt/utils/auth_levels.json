@@ -36,6 +36,7 @@
   "/hicache/storage-backend": "admin_force",
   "/hicache/storage-backend/clear": "admin_optional",
   "/init_weights_send_group_for_remote_instance": "admin_force",
+  "/init_weights_send_group_for_remote_instance/preflight": "admin_force",
   "/init_weights_update_group": "admin_force",
   "/internal/peer": "admin_optional",
   "/invocations": "normal",

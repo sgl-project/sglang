@@ -201,6 +201,7 @@ control_messages! {
         world_size: i64,
         group_name: String,
         backend: String,
+        weight_layouts: Option<Vec<String>>,
     }
 
     /// `/send_weights_to_remote_instance`.
@@ -524,6 +525,7 @@ pub struct WeightsSendGroup {
     pub world_size: i64,
     pub group_name: String,
     pub backend: String,
+    pub weight_layouts: Option<Vec<String>>,
 }
 
 impl InitWeightsSendGroupForRemoteInstanceReqInput {
@@ -536,6 +538,7 @@ impl InitWeightsSendGroupForRemoteInstanceReqInput {
             world_size: group.world_size,
             group_name: group.group_name,
             backend: group.backend,
+            weight_layouts: group.weight_layouts,
         }
     }
 }

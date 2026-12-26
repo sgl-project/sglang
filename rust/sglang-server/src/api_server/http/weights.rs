@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{
-        Query, State,
+        OriginalUri, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
     http::StatusCode,
@@ -63,6 +63,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         .declared_route(
             "/init_weights_send_group_for_remote_instance",
+            post(init_weights_send_group_for_remote_instance),
+        )
+        .declared_route(
+            "/init_weights_send_group_for_remote_instance/preflight",
             post(init_weights_send_group_for_remote_instance),
         )
         .declared_route(
@@ -209,14 +213,32 @@ async fn destroy_weights_update_group(
     )
 }
 
+#[derive(serde::Deserialize)]
+struct WeightsSendGroupBody {
+    #[serde(flatten)]
+    request: api::InitWeightsSendGroupForRemoteInstanceRequest,
+    weight_layouts: Option<Vec<String>>,
+}
+
 async fn init_weights_send_group_for_remote_instance(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<api::InitWeightsSendGroupForRemoteInstanceRequest>, JsonRejection>,
+    OriginalUri(uri): OriginalUri,
+    body: Result<Json<WeightsSendGroupBody>, JsonRejection>,
 ) -> Response {
-    let request = match self::body(body) {
-        Ok(request) => request,
+    let WeightsSendGroupBody {
+        request,
+        weight_layouts,
+    } = match self::body(body) {
+        Ok(body) => body,
         Err(message) => return native_error(StatusCode::BAD_REQUEST, &message, false),
     };
+    if uri.path().ends_with("/preflight") != weight_layouts.is_some() {
+        return native_error(
+            StatusCode::BAD_REQUEST,
+            "Weight layouts are required only for preflight.",
+            false,
+        );
+    }
     group_response(
         state
             .core
@@ -229,6 +251,7 @@ async fn init_weights_send_group_for_remote_instance(
                     .group_name
                     .unwrap_or_else(|| "weight_send_group".into()),
                 backend: request.backend.unwrap_or_else(|| "nccl".into()),
+                weight_layouts,
             })
             .await,
     )
@@ -670,6 +693,22 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap(), items)
+    }
+
+    #[tokio::test]
+    async fn nccl_preflight_forwards_layouts_to_the_scheduler() {
+        let (status, _, items) = call(
+            "/init_weights_send_group_for_remote_instance/preflight",
+            r#"{"master_address":"h","ports":"1","group_rank":0,"world_size":2,"weight_layouts":["layout"]}"#,
+            serde_json::json!({"success": true, "message": "ok"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            items[0].as_str(),
+            Some("InitWeightsSendGroupForRemoteInstanceReqInput")
+        );
+        assert_eq!(items[9].as_array().unwrap()[0].as_str(), Some("layout"));
     }
 
     /// A missing, negative, or non-numeric rank is Python's 400 before any

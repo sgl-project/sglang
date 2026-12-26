@@ -45,6 +45,7 @@ class _Req:
         bidir_prefix_len=-1,
     ):
         self.rid = rid
+        self.lora_id = rid
         self.origin_input_ids = [0] * input_len
         self.output_ids = []
         self.full_untruncated_fill_ids = self.origin_input_ids
@@ -162,6 +163,8 @@ class TestHeldRowAdmission(CustomTestCase):
             (False, 2, False),
             (True, -1, False),
             (False, -1, True),
+            (True, -1, True),
+            (False, 2, True),
         ):
             with self.subTest(
                 first_embeds=first_embeds, bidir_len=bidir_len, resumed=resumed
@@ -179,7 +182,9 @@ class TestHeldRowAdmission(CustomTestCase):
                 first = request("first", first_embeds)
                 second = request("second", not first_embeds)
                 third = request("third", first_embeds)
-                self._assert_separate_batches(first, second, third, resumed=resumed)
+                self._assert_separate_batches(
+                    first, second, third, resumed=resumed, enable_lora=True
+                )
 
     def test_mis_delimiters_required_on_all_or_no_prefill_rows(self):
         for first_mis in (True, False):
@@ -193,18 +198,38 @@ class TestHeldRowAdmission(CustomTestCase):
                 self._assert_separate_batches(first, second, third, enable_mis=True)
 
     def _assert_separate_batches(
-        self, first, second, third, *, enable_mis=False, resumed=False
+        self,
+        first,
+        second,
+        third,
+        *,
+        enable_mis=False,
+        resumed=False,
+        enable_lora=False,
     ):
         s = self._scheduler(
             running=[],
             final_chunk=first,
             waiting=[second, third],
         )
+        adapter_loads = set()
+        if enable_lora:
+            s.enable_lora = True
+            s.lora_drainer = None
+            s.enable_lora_overlap_loading = True
+
+            def try_overlap_load_lora(lora_id, running_loras):
+                adapter_loads.add(lora_id)
+                return True
+
+            s.lora_overlap_loader = SimpleNamespace(
+                try_overlap_load_lora=try_overlap_load_lora
+            )
         if not resumed:
             move(items=[first], dst=s.waiting_queue, at=0)
 
-        def capture(can_run_list, *_args, **_kwargs):
-            raise _BatchBuilt([r.rid for r in can_run_list])
+        def capture(can_run_list, *_args, has_bidir_reqs, **_kwargs):
+            raise _BatchBuilt([r.rid for r in can_run_list], has_bidir_reqs)
 
         with (
             get_context().override_server_args(
@@ -218,8 +243,18 @@ class TestHeldRowAdmission(CustomTestCase):
                     prefill_delayer_single_pass=None,
                     running_batch=ScheduleBatch(reqs=[]),
                 )
-        self.assertEqual(built.exception.args[0], ["first", "third"])
+        self.assertEqual(
+            built.exception.args,
+            (
+                ["first", "third"],
+                first.bidir_prefix_len >= 0 or third.bidir_prefix_len >= 0,
+            ),
+        )
         self.assertEqual(list(s.waiting_queue), [second])
+        if enable_lora:
+            self.assertEqual(
+                adapter_loads, {"third"} if resumed else {"first", "third"}
+            )
 
 
 if __name__ == "__main__":
