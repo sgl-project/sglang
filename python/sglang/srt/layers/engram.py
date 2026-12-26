@@ -89,7 +89,12 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import (
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    log_info_on_rank0,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1544,6 +1549,11 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         config = resolve_engram_config(len(column_bounds) - 1)
+        if config.lookup == EngramLookup.ALL_GATHER and mxfp4:
+            # The all-gather payload holds fp8 rows of dim bytes.
+            raise ValueError(
+                "--engram-config: lookup 'all_gather' needs FP8 Engram tables, not MXFP4."
+            )
         model_ops = _get_model_ops()
         if weight_dtype == torch.int8 and config.lookup == EngramLookup.PEER_READ:
             raise ValueError("INT8 Engram requires device-local table shards")
@@ -1641,6 +1651,21 @@ class EngramEmbedding(nn.Module):
             )
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
+        # Needs whole hash columns per rank: the hash puts each column's ids in its
+        # own subtable, so a rank's share of every token's rows is its k columns.
+        self._all_gather_columns = (
+            self.lookup == EngramLookup.ALL_GATHER
+            and self.tp_size > 1
+            and self._cols_per_rank is not None
+            and self.peer is None
+            and self.host_table is None
+        )
+        if self._all_gather_columns:
+            log_info_on_rank0(
+                logger,
+                f"Engram layer {layer_id}: prefill all-gathers the fp8 rows of "
+                f"{self._cols_per_rank} hash columns per rank",
+            )
 
     def _init_host_table(
         self, num_embeddings: int, dim: int, layer_id: int, replication: str
@@ -1818,6 +1843,12 @@ class EngramEmbedding(nn.Module):
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
+        if (
+            self._all_gather_columns
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            return self._all_gather_lookup(indices)
         return self._lookup(indices)
 
     def dequant_staged(
@@ -1868,6 +1899,59 @@ class EngramEmbedding(nn.Module):
             )
             return values
         return tensor_model_parallel_all_reduce(values)
+
+    def _all_gather_lookup(self, indices: torch.Tensor) -> torch.Tensor:
+        # Every rank all-gathers its own columns' stored fp8 rows and scales, then
+        # dequantizes all of them with the all-reduce lookup's kernel: bitwise the same.
+        # Prefill CUDA graphs capture it, so it reads no device value on the host.
+        if indices.shape[0] == 0:
+            return self.new_rows(indices)
+        parallel = get_parallel()
+        k, world, num_tokens = self._cols_per_rank, self.tp_size, indices.shape[0]
+        n, scale_dim = num_tokens * k, self.dim // FP8_BLOCK_SIZE
+        # A rank's payload: its n fp8 rows, then their scales padded to whole rows.
+        span = n + (n * scale_dim + self.dim - 1) // self.dim
+        start = parallel.tp_rank * k
+        # The hash keeps every id in its own column's rows (compute_engram_hash_ids),
+        # so these ids lie in this rank's shard.
+        local = indices.flatten(1)[:, start : start + k].reshape(-1) - self.row_start
+        payload = torch.empty(
+            (span, self.dim), dtype=torch.uint8, device=indices.device
+        )
+        torch.index_select(self.weight.view(torch.uint8), 0, local, out=payload[:n])
+        torch.index_select(
+            self.scale.view(torch.uint8),
+            0,
+            local,
+            out=payload[n:].view(-1)[: n * scale_dim].view(n, scale_dim),
+        )
+        gathered = payload.new_empty((world * span, self.dim))
+        parallel.tp_group.all_gather_into_tensor(gathered, payload)
+        # The kernel reads a row's scales at the row's own index: lay the ranks'
+        # scales out like their rows.
+        scales = payload.new_empty((world, span, scale_dim))
+        scales[:, :n] = gathered.view(world, -1)[
+            :, n * self.dim : n * (self.dim + scale_dim)
+        ].view(world, n, scale_dim)
+        # [source rank, token, its columns] -> [token, columns in rank order]
+        arange = functools.partial(
+            torch.arange, dtype=torch.int32, device=indices.device
+        )
+        ids = (
+            arange(world).view(1, -1, 1) * span
+            + arange(num_tokens).view(-1, 1, 1) * k
+            + arange(k)
+        ).flatten()
+        out = self.new_rows(indices)
+        engram_gather(
+            weight_ptr=gathered.data_ptr(),
+            scale_ptr=scales.data_ptr(),
+            ids=ids,
+            out=out.view(-1, self.dim),
+            dim=self.dim,
+            block_size=FP8_BLOCK_SIZE,
+        )
+        return out
 
     def new_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """An uninitialized output for the rows of ``indices``."""
