@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.models.dits.wan_animate_2_block import (
     _pad_reference_video_kv,
     _quantize_fp8_per_token_head,
     _reference_video_key_mask,
+    _split_attention_is_exact,
 )
 from sglang.multimodal_gen.runtime.models.dits.wan_animate_2_clip_conditioning import (
     WanAnimate2ClipConditioning,
@@ -145,9 +146,27 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         ff, hh, ww = torch.meshgrid(f_idx, h_idx, w_idx, indexing="ij")
         positions = torch.stack([ff.reshape(-1), hh.reshape(-1), ww.reshape(-1)], dim=1)
         cos, sin = self.rotary_emb.forward_uncached(positions.long())
-        tables = (cos.float(), sin.float())
+        cos_f = cos.float().contiguous()
+        sin_f = sin.float().contiguous()
+        tables = (cos_f, sin_f)
         self._rope_cache[key] = tables
         return tables
+
+    def _rope_cos_sin_cache(self, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        if not hasattr(self, "_rope_cos_sin_caches"):
+            self._rope_cos_sin_caches: OrderedDict[tuple[int, int], torch.Tensor] = (
+                OrderedDict()
+            )
+        key = (cos.data_ptr(), sin.data_ptr())
+        cached = self._rope_cos_sin_caches.get(key)
+        if cached is not None:
+            self._rope_cos_sin_caches.move_to_end(key)
+            return cached
+        if len(self._rope_cos_sin_caches) >= 4:
+            self._rope_cos_sin_caches.popitem(last=False)
+        cache = torch.cat([cos, sin], dim=-1).contiguous()
+        self._rope_cos_sin_caches[key] = cache
+        return cache
 
     def _generation_video_rope(
         self, f: int, h: int, w: int
@@ -333,20 +352,36 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         k_scale_by_block: dict[int, torch.Tensor] | None = {} if use_fp8 else None
         v_scale_by_block: dict[int, torch.Tensor] | None = {} if use_fp8 else None
         # Call via __call__ (not forward_ref) so the layerwise-offload hooks fire.
+        reference_video_rope_cos_sin = self._rope_cos_sin_cache(
+            reference_video_rope_cos, reference_video_rope_sin
+        )
+        can_chain = len(self.blocks) > 1 and all(
+            b.chains_ffn_residual for b in self.blocks
+        )
+        ffn_residual = None
+        last_idx = len(self.blocks) - 1
         for idx, block in enumerate(self.blocks):
-            hidden_states = block(
+            defer = can_chain and idx < last_idx
+            res = block(
                 kv_cache_mode="ref",
                 hidden_states=hidden_states,
                 encoder_hidden_states=reference_video_encoder_hidden_states,
                 timestep_modulation=timestep_modulation,
                 reference_video_rope_cos=reference_video_rope_cos,
                 reference_video_rope_sin=reference_video_rope_sin,
+                reference_video_rope_cos_sin=reference_video_rope_cos_sin,
                 reference_video_num_tokens=reference_video_num_tokens,
                 index=idx,
                 k_cache=k_by_block,
                 v_cache=v_by_block,
                 reference_video_key_mask=reference_video_key_mask,
+                ffn_residual=ffn_residual,
+                defer_ffn_residual=defer,
             )
+            if defer:
+                hidden_states, ffn_residual = res
+            else:
+                hidden_states, ffn_residual = res, None
             # Store in the layout forward_gen consumes; one block's extra copy is live at a time.
             for cache, scales in (
                 (k_by_block, k_scale_by_block),
@@ -452,21 +487,37 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
                 layout.generation_video_w,
             )
         )
-        block_mask = self._get_block_mask_from_layout(layout)
+        gen_rope_cos_sin = self._rope_cos_sin_cache(
+            generation_video_rope_cos, generation_video_rope_sin
+        )
+        block_mask = (
+            None
+            if _split_attention_is_exact(hidden_states, layout)
+            else self._get_block_mask_from_layout(layout)
+        )
 
+        active_indices = [
+            idx
+            for idx in range(len(self.blocks))
+            if not (is_unconditional and idx == 9)
+        ]
+        can_chain = len(active_indices) > 1 and all(
+            self.blocks[i].chains_ffn_residual for i in active_indices
+        )
+        ffn_residual = None
+        last_pos = len(active_indices) - 1
         # Call via __call__ (not forward_gen) so the layerwise-offload hooks fire.
-        for idx, block in enumerate(self.blocks):
-            # Block 9 is dropped on the unconditional branch, as in the reference
-            # wan_animate_2_model.forward_gen; the authors give no rationale.
-            if is_unconditional and idx == 9:
-                continue
-            hidden_states = block(
+        for pos, idx in enumerate(active_indices):
+            block = self.blocks[idx]
+            defer = can_chain and pos < last_pos
+            res = block(
                 kv_cache_mode="gen",
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
                 timestep_modulation=timestep_modulation,
                 gen_cos=generation_video_rope_cos,
                 gen_sin=generation_video_rope_sin,
+                gen_rope_cos_sin=gen_rope_cos_sin,
                 block_mask=block_mask,
                 layout=layout,
                 index=idx,
@@ -474,7 +525,13 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
                 v_cache=reference_kv.v,
                 k_scale_cache=reference_kv.k_scale,
                 v_scale_cache=reference_kv.v_scale,
+                ffn_residual=ffn_residual,
+                defer_ffn_residual=defer,
             )
+            if defer:
+                hidden_states, ffn_residual = res
+            else:
+                hidden_states, ffn_residual = res, None
         return hidden_states
 
 
