@@ -681,6 +681,205 @@ class TestSystemOne(unittest.IsolatedAsyncioTestCase):
                 key = "choice" if question_id == "team" else "score"
                 self.assertEqual(answer[key], expected[key])
 
+    async def test_rid_forwarded_across_systemone_and_decisions(self):
+        from sglang.srt.entrypoints.systemone.nemotron_packing import (
+            score_packed_decisions,
+        )
+
+        questions = {
+            "urgent": {"type": "noul", "instructions": "Urgent?"},
+            "team": {
+                "type": "choice",
+                "instructions": "Team?",
+                "criteria": {"billing": "Billing", "sales": "Sales"},
+            },
+        }
+        sys_manager = ScoringManager(self.tokenizer)
+        sys_resp = await self._serving(sys_manager).handle_request(
+            _systemone_request(questions, rid="proxy-sys"), None
+        )
+        self.assertEqual(sys_resp.status_code, 200, sys_resp.body)
+        self.assertEqual(sys_manager.requests[0].rid, ["proxy-sys_0", "proxy-sys_1"])
+
+        dec_manager = ScoringManager(self.tokenizer)
+        dec_resp = await _handler(dec_manager).handle_request(
+            _request(
+                "Order 42",
+                {
+                    "urgent": _question("yes_no", question="Urgent?"),
+                    "team": _question(
+                        "choice", {"billing": "Billing", "sales": "Sales"}
+                    ),
+                },
+                rid="proxy-dec",
+            ),
+            None,
+        )
+        self.assertEqual(dec_resp.status_code, 200, dec_resp.body)
+        self.assertEqual(dec_manager.requests[0].rid, ["proxy-dec_0", "proxy-dec_1"])
+
+        # Clef joint schema: single EmbeddingReqInput carries rid verbatim.
+        clef_manager = ScoringManager(self.tokenizer)
+        clef_manager.model_config.joint_head_config = {"head": "clef"}
+        clef_captured = []
+
+        async def _clef_generate(obj, raw_request):
+            clef_captured.append((obj, raw_request))
+            yield {
+                "embedding": [0.1, 0.2, 0.3, 0.4],
+                "meta_info": {"prompt_tokens": 10},
+            }
+
+        clef_manager.generate_request = _clef_generate
+        clef_resp = await self._serving(clef_manager).handle_request(
+            _systemone_request(questions, rid="proxy-clef"), None
+        )
+        self.assertEqual(clef_resp.status_code, 200, clef_resp.body)
+        self.assertEqual(clef_captured[0][0].rid, "proxy-clef")
+
+        # Kev pointer head: batch EmbeddingReqInput expands base rid per question.
+        kev_manager = ScoringManager(self.tokenizer)
+        kev_manager.model_config.pointer_head = {"head": "kev"}
+        kev_captured = []
+
+        async def _kev_generate(obj, raw_request):
+            kev_captured.append((obj, raw_request))
+            yield [
+                {"embedding": [0.1, 0.9], "meta_info": {"prompt_tokens": 8}},
+                {"embedding": [0.7, 0.3], "meta_info": {"prompt_tokens": 9}},
+            ]
+
+        kev_manager.generate_request = _kev_generate
+        kev_resp = await self._serving(kev_manager).handle_request(
+            _systemone_request(questions, rid="proxy-kev"), None
+        )
+        self.assertEqual(kev_resp.status_code, 200, kev_resp.body)
+        self.assertEqual(kev_captured[0][0].rid, ["proxy-kev_0", "proxy-kev_1"])
+
+        # Packed Nemotron Decision: each packed group gets an expanded sub-rid.
+        packed_captured = []
+
+        async def _packed_generate(obj, raw_request):
+            packed_captured.append(obj)
+            yield {
+                "meta_info": {
+                    "prompt_tokens": len(obj.input_ids),
+                    "input_token_ids_logprobs": [[(-0.1, 10), (-0.9, 11)]],
+                }
+            }
+
+        packed_manager = SimpleNamespace(
+            max_req_input_len=5, generate_request=_packed_generate
+        )
+        packed_encoder = SimpleNamespace(max_prompt_tokens=5)
+        await score_packed_decisions(
+            packed_manager,
+            packed_encoder,
+            [[1, 2, 3, 4], [1, 2, 5, 6]],
+            [[10, 11], [10, 11]],
+            None,
+            [1, 2],
+            rid="proxy-pack",
+        )
+        self.assertEqual(
+            [req.rid for req in packed_captured], ["proxy-pack_0", "proxy-pack_1"]
+        )
+
+    async def test_invalid_rid_rejected_before_dispatch(self):
+        from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+
+        for bad_rid in ("", f"{HEALTH_CHECK_RID_PREFIX}abc"):
+            with self.subTest(rid=bad_rid):
+                sys_manager = ScoringManager(self.tokenizer)
+                sys_resp = await self._serving(sys_manager).handle_request(
+                    _systemone_request(
+                        {"q": {"type": "noul", "instructions": "Ok?"}}, rid=bad_rid
+                    ),
+                    None,
+                )
+                self.assertEqual(sys_resp.status_code, 400)
+                self.assertEqual(sys_manager.requests, [])
+
+                dec_manager = ScoringManager(self.tokenizer)
+                dec_resp = await _handler(dec_manager).handle_request(
+                    _request(
+                        "Order", {"q": _question("yes_no", question="Ok?")}, rid=bad_rid
+                    ),
+                    None,
+                )
+                self.assertEqual(dec_resp.status_code, 400)
+                self.assertEqual(dec_manager.requests, [])
+
+    async def test_disconnected_client_aborts_before_dispatch(self):
+        from sglang.srt.entrypoints.systemone.nemotron_packing import (
+            score_packed_decisions,
+        )
+
+        class _DisconnectedRequest:
+            async def is_disconnected(self):
+                return True
+
+        questions = {"q": {"type": "noul", "instructions": "Urgent?"}}
+
+        sys_manager = ScoringManager(self.tokenizer)
+        sys_resp = await self._serving(sys_manager).handle_request(
+            _systemone_request(questions), _DisconnectedRequest()
+        )
+        self.assertEqual(sys_resp.status_code, 400)
+        self.assertEqual(sys_manager.requests, [])
+
+        for head_attr, head_val in (
+            ("joint_head_config", {"head": "clef"}),
+            ("pointer_head", {"head": "kev"}),
+        ):
+            with self.subTest(head=head_attr):
+                manager = ScoringManager(self.tokenizer)
+                setattr(manager.model_config, head_attr, head_val)
+                dispatched = []
+
+                async def _never_generate(obj, raw_request):
+                    dispatched.append(obj)
+                    yield {}
+
+                manager.generate_request = _never_generate
+                resp = await self._serving(manager).handle_request(
+                    _systemone_request(questions), _DisconnectedRequest()
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(dispatched, [])
+
+        # Packed groups stop dispatching once the client disconnects after group 0.
+        disconnect_after_first = {"flag": False}
+        packed_dispatched = []
+
+        class _DisconnectAfterFirst:
+            async def is_disconnected(self):
+                return disconnect_after_first["flag"]
+
+        async def _packed_gen(obj, raw_request):
+            packed_dispatched.append(obj)
+            disconnect_after_first["flag"] = True
+            yield {
+                "meta_info": {
+                    "prompt_tokens": len(obj.input_ids),
+                    "input_token_ids_logprobs": [[(-0.1, 10), (-0.9, 11)]],
+                }
+            }
+
+        packed_manager = SimpleNamespace(
+            max_req_input_len=5, generate_request=_packed_gen
+        )
+        with self.assertRaisesRegex(ValueError, "disconnected"):
+            await score_packed_decisions(
+                packed_manager,
+                SimpleNamespace(max_prompt_tokens=5),
+                [[1, 2, 3, 4], [1, 2, 5, 6]],
+                [[10, 11], [10, 11]],
+                _DisconnectAfterFirst(),
+                [1, 2],
+            )
+        self.assertEqual(len(packed_dispatched), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
