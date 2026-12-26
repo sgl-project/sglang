@@ -115,9 +115,32 @@ pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
         .collect()
 }
 
+/// Parse a single assistant `function.arguments` JSON string into an object.
+/// Nesting beyond serde_json's recursion limit and integers outside 64-bit
+/// range (which serde_json decodes as f64 or rejects) are left to the engine.
+pub(super) fn parse_tool_argument_str(text: &str) -> Result<Value, RenderError> {
+    let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
+        let message = error.to_string();
+        if message.starts_with("recursion limit exceeded") {
+            RenderError::Declined("deeply nested tool arguments".into())
+        } else if message.starts_with("number out of range") && crate::has_bigint_literal(text) {
+            RenderError::Declined("integer beyond 64 bits".into())
+        } else {
+            "Assistant tool call function.arguments must be valid JSON.".into()
+        }
+    })?;
+    if !parsed.is_object() {
+        return Err("Assistant tool call function.arguments must be a JSON object.".into());
+    }
+    if crate::has_bigint_literal(text) {
+        return Err(RenderError::Declined("integer beyond 64 bits".into()));
+    }
+    Ok(parsed)
+}
+
 /// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
-/// parse to a JSON object. Nesting beyond serde_json's recursion limit, which
-/// orjson parses, is left to the engine.
+/// parse to a JSON object. Nesting beyond serde_json's recursion limit and
+/// integers beyond 64 bits are left to the engine.
 pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
     if message["role"] != "assistant" {
         return Ok(());
@@ -129,17 +152,7 @@ pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderErro
         .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
     {
         if let Some(text) = arguments.as_str() {
-            let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
-                if error.to_string().starts_with("recursion limit exceeded") {
-                    RenderError::Declined("deeply nested tool arguments".into())
-                } else {
-                    "Assistant tool call function.arguments must be valid JSON.".into()
-                }
-            })?;
-            if !parsed.is_object() {
-                return Err("Assistant tool call function.arguments must be a JSON object.".into());
-            }
-            *arguments = parsed;
+            *arguments = parse_tool_argument_str(text)?;
         }
     }
     Ok(())
@@ -206,6 +219,50 @@ pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_tool_argument_str_declines_bigints_but_keeps_floats_and_errors() {
+        let huge = format!(r#"{{"n": {}}}"#, "9".repeat(400));
+        for bigint in [
+            r#"{"n": 18446744073709551616}"#,
+            r#"{"n": -9223372036854775809}"#,
+            r#"{"nested": [100000000000000000000]}"#,
+            huge.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    parse_tool_argument_str(bigint),
+                    Err(RenderError::Declined(_))
+                ),
+                "expected Declined for {bigint}"
+            );
+        }
+
+        // Genuine floats and integers within 64-bit range still parse.
+        for ok in [
+            r#"{"n": 18446744073709551615}"#,
+            r#"{"n": -9223372036854775808}"#,
+            r#"{"f": 1e20}"#,
+            r#"{"s": "18446744073709551616"}"#,
+        ] {
+            assert!(parse_tool_argument_str(ok).is_ok(), "expected Ok for {ok}");
+        }
+
+        // Non-finite floats and non-object JSON remain hard validation failures.
+        for invalid in [
+            r#"{"f": 1e400}"#,
+            r#"[18446744073709551616]"#,
+            r#"{not json"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_tool_argument_str(invalid),
+                    Err(RenderError::Failed(_))
+                ),
+                "expected Failed for {invalid}"
+            );
+        }
+    }
 
     /// `map_deepseek_prefix_completion`: a final assistant message carrying
     /// `prefix: true` continues, whatever the role's casing, and wins over an

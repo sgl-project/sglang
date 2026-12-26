@@ -10,6 +10,7 @@ mod beam_format;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
+mod json;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod kimi_k3_format;
 #[cfg(feature = "mm")]
@@ -37,6 +38,7 @@ pub use deepseek_output::{
     DeepSeekStopMatch, DeepSeekToolCall, DeepSeekToolCallDelta,
 };
 pub use error::ProcessorError;
+pub use json::has_bigint_literal;
 #[cfg(feature = "mm")]
 pub use mm::{
     MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,
@@ -54,7 +56,7 @@ pub use parser::{
 pub use render::{
     ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, MediaKind,
     MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, TemplateArgs, TemplateError,
-    ThinkingTemplates, continues_final_message, extract_images, extract_videos,
+    ThinkingTemplates, continues_final_message, extract_images, extract_videos, jinja_tools,
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
