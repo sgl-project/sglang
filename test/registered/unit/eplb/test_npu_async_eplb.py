@@ -32,26 +32,24 @@ class TestEplbControl(unittest.TestCase):
         control = transport.EplbControl(group, gather_votes=True)
         peer = torch.tensor([3, -3, 2, -2, 7, -7, 1, 1])
 
-        def gather(flags, rows, *, dst, group):
+        def gather(rows, flags, root):
+            self.assertEqual(root, 0)
             for row in rows:
                 row.copy_(flags)
             rows[-1].copy_(peer)
 
-        with (
-            patch.object(transport.dist, "gather", side_effect=gather),
-            patch.object(transport.dist, "broadcast") as broadcast,
-        ):
-            self.assertEqual(control.vote(3, 2, 7, True, False), (False, True))
-            peer[6:] = 0
-            self.assertEqual(control.vote(3, 2, 7, True, False), (True, False))
-            for column in (0, 2, 4):
-                peer[column] += 1
-                peer[column + 1] -= 1
-                with self.assertRaisesRegex(RuntimeError, "protocol boundaries"):
-                    control.vote(3, 2, 7, True, False)
-                peer[column] -= 1
-                peer[column + 1] += 1
-            self.assertEqual(broadcast.call_count, 5)
+        group.gather.side_effect = gather
+        self.assertEqual(control.vote(3, 2, 7, True, False), (False, True))
+        peer[6:] = 0
+        self.assertEqual(control.vote(3, 2, 7, True, False), (True, False))
+        for column in (0, 2, 4):
+            peer[column] += 1
+            peer[column + 1] -= 1
+            with self.assertRaisesRegex(RuntimeError, "protocol boundaries"):
+                control.vote(3, 2, 7, True, False)
+            peer[column] -= 1
+            peer[column + 1] += 1
+        self.assertEqual(group.broadcast.return_value.wait.call_count, 5)
 
 
 class TestExpertFieldPacking(unittest.TestCase):

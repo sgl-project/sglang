@@ -23,8 +23,8 @@ from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
 from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
 from sglang.srt.hardware_backend.npu.eplb.exchange import (
     ExchangePlan,
+    PackedExchange,
     RotationBuffers,
-    RotationPlan,
     SingleRowRotation,
     _plan_exchange,
     plan_rotation,
@@ -167,7 +167,7 @@ class _RoutingPlan:
     host_rows: deque[tuple[int, _RoutingTensors]]
     device_rows: _RoutingTensors
     next_weights: ExchangePlan | _P2PPlan | None = None
-    partner: RotationPlan | None = None
+    partner: PackedExchange | None = None
 
 
 class NpuEplbRuntime:
@@ -220,8 +220,7 @@ class NpuEplbRuntime:
         if limit != 0 and limit < 2:
             raise ValueError("SGLANG_NPU_EPLB_STAGING_ROWS must be 0 or at least 2")
         self.staging_rows = min(limit or spec.local_experts, spec.local_experts)
-        self._weight_staging = adapter.create_temp_buffers(self.staging_rows)
-        self.device = self._weight_staging[0].device
+
         from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION
 
         can_exchange = not self.log_metrics and _use_layer_batches(
@@ -230,8 +229,16 @@ class NpuEplbRuntime:
         soc = torch.npu.get_soc_version() if can_exchange else 0
         # torch_npu assigns the Ascend 910C family SoC versions starting at 250.
         self.use_grouped_p2p = 250 <= soc < ASCEND_950_SOC_VERSION
-        # Grouped P2P packs only the rows in a rotation. Keep the staging
-        # fields contiguous so larger moves can gather directly by peer.
+        if self.use_grouped_p2p:
+            self._weight_staging, self._rotation_buffers = RotationBuffers.allocate_p2p(
+                self.weights[self.layer_ids[0]],
+                self.staging_rows,
+                ordered=order_submissions,
+            )
+        else:
+            self._weight_staging = adapter.create_temp_buffers(self.staging_rows)
+            self._rotation_buffers = None
+        self.device = self._weight_staging[0].device
         self._packed_fields = (
             _PackedExpertFields.create(
                 self._weight_staging,
@@ -244,15 +251,8 @@ class NpuEplbRuntime:
         self.use_all_to_all = (
             soc >= ASCEND_950_SOC_VERSION and self._packed_fields is None
         )
-        # Packing removes per-field P2P submissions even without an enqueue
-        # fence. For AllToAllV it only pays off on the ordered decode path.
-        self._rotation_buffers = (
-            RotationBuffers.create(
-                self._weight_staging, use_all_to_all=self.use_all_to_all
-            )
-            if self.use_grouped_p2p or (self.use_all_to_all and order_submissions)
-            else None
-        )
+        if self.use_all_to_all and order_submissions:
+            self._rotation_buffers = RotationBuffers.create(self._weight_staging)
         self._warm_rotation = self._rotation_buffers is not None
         # Each send or local gather serves a distinct destination slot.
         # Avoid the first device allocation on the migration stream in decode.
@@ -571,8 +571,8 @@ class NpuEplbRuntime:
         self, source: torch.Tensor, target: torch.Tensor, *, lookahead: bool = False
     ) -> ExchangePlan | _P2PPlan:
         local = self.spec.local_experts
+        buffers = self._rotation_buffers
         if self._use_exchange:
-            buffers = self._rotation_buffers
             rotation = plan_rotation(
                 source,
                 target,
@@ -593,7 +593,7 @@ class NpuEplbRuntime:
         if self._use_exchange and _prefer_exchange(comm_ranks, self.world_size):
             first = self.rank * local
             slots = slice(first, first + local)
-            return _plan_exchange(
+            plan = _plan_exchange(
                 old[slots],
                 new[slots],
                 comm_ranks,
@@ -602,6 +602,14 @@ class NpuEplbRuntime:
                 self.staging_rows,
                 lookahead=lookahead,
             )
+            if (
+                self.use_grouped_p2p
+                and buffers is not None
+                and len(plan.rounds) == 1
+                and buffers.fits(source, target, comm_ranks, self.world_size)
+            ):
+                return PackedExchange(*plan)
+            return plan
         return _P2PPlan(old, new, comm_ranks)
 
     def _stage_exchange(
@@ -620,7 +628,7 @@ class NpuEplbRuntime:
             routing.device_rows.copy_from(host_rows)
 
         buffers = self._rotation_buffers
-        if isinstance(plan, RotationPlan) and buffers is not None:
+        if isinstance(plan, PackedExchange) and buffers is not None:
             if routing.partner is None:
                 rows = buffers.stage(weights, plan, self.migration_group, on_submitted)
             else:

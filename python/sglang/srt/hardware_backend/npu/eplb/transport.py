@@ -28,7 +28,7 @@ class EplbControl:
         # For small single-host groups, collecting 64 bytes per rank at the
         # root costs fewer Gloo round trips than an all-reduce.
         self._gather_votes = gather_votes
-        self._vote_rows = None
+        self._vote_rows = []
         if gather_votes and group.rank() == 0:
             self._rank_votes = np.empty(
                 (group.size(), self._vote_values.size), dtype=np.int64
@@ -51,11 +51,11 @@ class EplbControl:
         )
         start = time.perf_counter()
         if self._gather_votes:
-            dist.gather(self._vote_flags, self._vote_rows, dst=0, group=self.group)
-            if self._vote_rows is not None:
+            self.group.gather(self._vote_rows, self._vote_flags, 0).wait()
+            if self._vote_rows:
                 self._rank_votes.max(axis=0, out=self._vote_values)
             # All ranks must observe the same result before checking for drift.
-            dist.broadcast(self._vote_flags, src=0, group=self.group)
+            self.group.broadcast(self._vote_flags, 0).wait()
         else:
             dist.all_reduce(self._vote_flags, op=dist.ReduceOp.MAX, group=self.group)
         self.wait_seconds += time.perf_counter() - start

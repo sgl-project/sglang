@@ -17,8 +17,10 @@ from sglang.srt.hardware_backend.npu.eplb.transport import (
     _SMALL_FIELD_BYTES,
 )
 
-# Bound the local pack before the first P2P submission.
-_MAX_P2P_ROTATION_ROWS = 8
+# Ordered forwards wait for HCCL submission, so packing a few more rows
+# can avoid a stall. Without that fence, limit the cost of strided writeback.
+_MAX_ORDERED_ROWS = 12
+_MAX_UNORDERED_ROWS = 8
 
 
 class _Round(NamedTuple):
@@ -35,17 +37,17 @@ class ExchangePlan(NamedTuple):
     rows: list[tuple[int, int]]
 
 
-class RotationPlan(ExchangePlan):
-    """Participating ranks replace singleton experts in place."""
+class PackedExchange(ExchangePlan):
+    """One round using disjoint packed send and receive buffers."""
 
 
-class SingleRowRotation(RotationPlan):
+class SingleRowRotation(PackedExchange):
     """At most one slot changes on each rank, so two layers can share a transfer."""
 
 
 def plan_rotation(
     source, target, rank, world_size, local, *, packed_rows=1, grouped_p2p=False
-) -> RotationPlan | None:
+) -> PackedExchange | None:
     """Recognize a permutation of singleton experts from the shared CPU layout."""
     old, new = source.numpy(), target.numpy()
     changed = np.flatnonzero(old != new)
@@ -101,12 +103,12 @@ def plan_rotation(
         indices.append(slot)
         rows.append((0, slot))
     span = slice(0, len(rows))
-    kind = SingleRowRotation if single else RotationPlan
+    kind = SingleRowRotation if single else PackedExchange
     return kind([_Round(send, recv, span, span)], indices, len(indices), rows)
 
 
 class RotationBuffers(NamedTuple):
-    """Disjoint send and receive views borrowed from the largest staging field."""
+    """Disjoint send and receive views borrowed from weight staging."""
 
     send: torch.Tensor
     recv: torch.Tensor
@@ -114,33 +116,68 @@ class RotationBuffers(NamedTuple):
     use_all_to_all: bool
 
     @classmethod
-    def create(cls, staging, *, use_all_to_all: bool = True) -> RotationBuffers | None:
+    def allocate_p2p(cls, weights, rows: int, *, ordered: bool):
+        # The two layouts are mutually exclusive. Dense transfers use contiguous
+        # fields, while sparse transfers split the same storage into two halves.
+        widths = [w.size(1) for w in weights]
+        sizes = [rows * width for width in widths]
+        storage = weights[0].new_empty(sum(sizes))
+        staging = [field.view(rows, -1) for field in storage.split(sizes)]
+        limit = _MAX_ORDERED_ROWS if ordered else _MAX_UNORDERED_ROWS
+        packed = cls._from_storage(storage, widths, limit, use_all_to_all=False)
+        return staging, packed
+
+    @classmethod
+    def create(cls, staging) -> RotationBuffers | None:
+        """AllToAllV only borrows the largest field and packs at most two rows."""
+        storage = max(staging, key=torch.Tensor.numel).view(-1)
         widths = [field.size(1) for field in staging]
+        return cls._from_storage(storage, widths, 2, use_all_to_all=True)
+
+    @classmethod
+    def _from_storage(cls, storage, widths, limit, *, use_all_to_all):
         width = sum(widths)
-        scratch = max(staging, key=torch.Tensor.numel).view(-1)
-        if len(widths) < 2 or scratch.numel() < 2 * width:
+        rows = min(limit, storage.numel() // (2 * width))
+        if len(widths) < 2 or not rows:
             return None
-        # Bound the per-layer pack. The two-layer prefetch still uses only
-        # one row per layer, regardless of the staging budget.
-        rows = min(
-            2 if use_all_to_all else _MAX_P2P_ROTATION_ROWS,
-            scratch.numel() // (2 * width),
-        )
-        send, recv = scratch[: 2 * rows * width].view(2 * rows, width).split(rows)
+        send, recv = storage[: 2 * rows * width].view(2 * rows, width).split(rows)
         return cls(send, recv, recv.split(widths, dim=1), use_all_to_all)
 
-    def stage(self, weights, plan: RotationPlan, group, on_submitted):
-        """Pack all outgoing fields in peer order for one submission."""
-        count = len(plan.indices)
-        fields = [w[i : i + 1] for i in plan.indices for w in weights]
+    def fits(self, source, target, comm_ranks, world_size: int) -> bool:
+        # All ranks use the same layout. Count local copies against receive
+        # space, and bound fan-out even when one expert gains several replicas.
+        limit = self.send.size(0)
+        if len(comm_ranks) > world_size * limit:
+            return False
+        changes = (source.numpy() != target.numpy()).reshape(world_size, -1)
+        if np.count_nonzero(changes, axis=1).max() > limit:
+            return False
+        sends = [0] * world_size
+        for owners, peers in comm_ranks.values():
+            per_owner = (len(peers) + len(owners) - 1) // len(owners)
+            for owner in owners:
+                sends[owner] += per_owner
+        return max(sends) <= limit
+
+    def stage(self, weights, plan: PackedExchange, group, on_submitted):
+        """Pack outgoing rows in peer order and append any local copies."""
         (step,) = plan.rounds
+        count = plan.local_start
+        fields = [w[i : i + 1] for i in plan.indices[:count] for w in weights]
         self._exchange(
             fields, count, step.send_splits, step.recv_splits, group, on_submitted
         )
+        if count < len(plan.indices):
+            local = plan.indices[count:]
+            start = step.recv_rows.stop
+            fields = [w[i : i + 1] for i in local for w in weights]
+            torch.cat(
+                fields, dim=1, out=self.recv[start : start + len(local)].view(1, -1)
+            )
         return plan.rows
 
     def stage_pair(
-        self, weights, plans: tuple[RotationPlan, RotationPlan], group, on_submitted
+        self, weights, plans: tuple[PackedExchange, PackedExchange], group, on_submitted
     ):
         """Combine two independent rotations without combining their installs."""
         # Each layer contributes at most one local row. Order by peer,
@@ -173,7 +210,7 @@ class RotationBuffers(NamedTuple):
             torch.cat(fields, dim=1, out=send.view(1, -1))
         works = _exchange_rows(
             send,
-            self.recv[:count],
+            self.recv[: sum(recv_splits)],
             send_splits,
             recv_splits,
             group,
