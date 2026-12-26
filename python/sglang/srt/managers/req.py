@@ -1683,7 +1683,7 @@ class Req(ReqDllmMixin):
         self.finished_reason = reason
 
     def update_finish_state(self, new_accepted_len: int = 1):
-        if self.finished():
+        if self.finished_reason is not None:
             return
 
         if self.to_finish:
@@ -1691,38 +1691,77 @@ class Req(ReqDllmMixin):
             self.to_finish = None
             return
 
-        new_accepted_tokens = self.output_ids[-new_accepted_len:]
+        output_ids = self.output_ids
+        params = self.sampling_params
 
-        # Sanitize out-of-range / NaN token ids before any decode.
-        if self._check_vocab_boundary_finish(new_accepted_tokens):
-            self._cap_finished_len_at_max_new_tokens()
-            return
+        if new_accepted_len == 1 and output_ids:
+            token_id = output_ids[-1]
+            vocab_size = self.vocab_size
+            # Sanitize out-of-range / NaN token ids before any decode.
+            if token_id < 0 or (vocab_size is not None and token_id >= vocab_size):
+                if self._check_vocab_boundary_finish([token_id]):
+                    self._cap_finished_len_at_max_new_tokens()
+                    return
 
-        # Stop string beats EOS/stop-token matched in the same step (speculative
-        # decoding can accept >1 token): token-based would trim only the last
-        # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
-            self._cap_finished_len_at_max_new_tokens()
-            return
+            # Stop string beats EOS/stop-token matched in the same step.
+            if params.stop_strs or params.stop_regex_strs:
+                if self._check_str_based_finish(1):
+                    self._cap_finished_len_at_max_new_tokens()
+                    return
 
-        # Stop token/EOS beats the length cap for the same reason: a spec accept
-        # run can cross max_new_tokens in the very step the EOS lands, and a
-        # length-first finish would keep the over-accepted tokens after the EOS
-        # (up to the cap) in the emitted output.
-        if self._check_token_based_finish(new_accepted_tokens):
-            self._cap_finished_len_at_max_new_tokens()
-            return
+            # Stop token/EOS beats the length cap.
+            if not (params.ignore_eos and self.ignored_stop_token_len is not None):
+                stop_token_ids = self._cached_stop_token_ids
+                if (
+                    stop_token_ids is None
+                    or self._stop_ids_tokenizer is not self.tokenizer
+                    or self._stop_ids_sampling_params is not params
+                ):
+                    stop_token_ids = self.get_stop_token_ids()
+                if token_id in stop_token_ids:
+                    output_len = len(output_ids)
+                    if params.ignore_eos:
+                        if output_len <= params.max_new_tokens:
+                            self.ignored_stop_token_len = output_len
+                    else:
+                        self.finished_reason = FINISH_MATCHED_TOKEN(matched=token_id)
+                        self.finished_len = output_len
+                        if output_len > params.max_new_tokens:
+                            self._cap_finished_len_at_max_new_tokens()
+                        return
+        else:
+            new_accepted_tokens = output_ids[-new_accepted_len:]
 
-        if len(self.output_ids) >= self.sampling_params.max_new_tokens:
+            # Sanitize out-of-range / NaN token ids before any decode.
+            if self._check_vocab_boundary_finish(new_accepted_tokens):
+                self._cap_finished_len_at_max_new_tokens()
+                return
+
+            # Stop string beats EOS/stop-token matched in the same step (speculative
+            # decoding can accept >1 token): token-based would trim only the last
+            # token and leak the stop string.
+            if self._check_str_based_finish(new_accepted_len):
+                self._cap_finished_len_at_max_new_tokens()
+                return
+
+            # Stop token/EOS beats the length cap for the same reason: a spec accept
+            # run can cross max_new_tokens in the very step the EOS lands, and a
+            # length-first finish would keep the over-accepted tokens after the EOS
+            # (up to the cap) in the emitted output.
+            if self._check_token_based_finish(new_accepted_tokens):
+                self._cap_finished_len_at_max_new_tokens()
+                return
+
+        if len(output_ids) >= params.max_new_tokens:
             self.finished_reason = FINISH_LENGTH(
-                length=self.sampling_params.max_new_tokens,
+                length=params.max_new_tokens,
                 ignored_stop_position=self.ignored_stop_token_len,
             )
-            self.finished_len = self.sampling_params.max_new_tokens
+            self.finished_len = params.max_new_tokens
             return
 
         if self.grammar is not None and self.grammar.is_terminated():
-            self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
+            self.finished_reason = FINISH_MATCHED_TOKEN(matched=output_ids[-1])
             return
 
     def _init_generation(self) -> None:
