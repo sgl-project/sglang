@@ -155,7 +155,11 @@ from sglang.srt.hf_transformers import (
 from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel_hooks
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
-from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
+from sglang.srt.layers.dp_attention import (
+    aiter_megamoe_routes_by_dp_rows,
+    get_dp_tp_group,
+    require_mlp_sync,
+)
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
@@ -2127,11 +2131,19 @@ class Scheduler(
             self.schedule_stream = self.forward_stream
 
     def _gpu_work_on_forward_stream(self) -> bool:
-        # Muse Spark's monokernel launches need every one of their workgroups resident
-        # at once (they wait on each other); a kernel on another stream that takes a CU
-        # while one is dispatched can leave it waiting forever. Keep the scheduler's GPU
-        # work and the result readback on the forward stream (the host side still
-        # overlaps; its kernels queue behind the forward's).
+        # Muse Spark's monokernel launches and aiter MegaMoEv2's need every one of their
+        # workgroups resident at once (they wait on each other); a kernel on another
+        # stream that takes a CU while one is dispatched can leave it waiting forever.
+        # Keep the scheduler's GPU work and the result readback on the forward stream
+        # (the host side still overlaps; its kernels queue behind the forward's).
+        for role in ModelRole:
+            entry = model_execution_config(role)
+            if (
+                entry is not None
+                and entry.moe_backends is not None
+                and aiter_megamoe_routes_by_dp_rows(entry.moe_backends.a2a_backend)
+            ):
+                return True
         architectures = self.model_config.hf_config.architectures
         return bool(
             _is_hip
