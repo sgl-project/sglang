@@ -416,9 +416,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
                 layer.input_scale = None
             elif _is_cpu:
-                assert _is_cpu_amx_available, (
-                    "Fp8LinearMethod on CPU requires that CPU has AMX support"
-                )
+                assert (
+                    _is_cpu_amx_available
+                ), "Fp8LinearMethod on CPU requires that CPU has AMX support"
                 _amx_process_weight_after_loading(layer, ["weight"])
                 layer.weight_scale_inv = torch.nn.Parameter(
                     layer.weight_scale_inv.data, requires_grad=False
@@ -537,9 +537,14 @@ class Fp8LinearMethod(LinearMethodBase):
                         logical_widths=layer.logical_widths,
                     )
 
+                # Track whether every output channel shares a single scalar scale.
+                uniform_w_scale = layer.weight_scale.numel() == 1 or not (
+                    self.cutlass_fp8_supported or self.use_marlin
+                )
                 # Update layer with new values.
                 layer.weight = Parameter(weight.t(), requires_grad=False)
                 layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+                layer._sm100_uniform_weight_scale = uniform_w_scale
                 if (
                     hasattr(self.quant_config, "activation_scheme")
                     and self.quant_config.activation_scheme == "static"
@@ -664,6 +669,22 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
             )
 
+        from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+            try_sm100_per_tensor_fp8_linear,
+        )
+
+        sm100_out = try_sm100_per_tensor_fp8_linear(
+            input=x,
+            weight=layer.weight,
+            weight_scale=layer.weight_scale,
+            input_scale=layer.input_scale,
+            bias=bias,
+            uniform_weight_scale=bool(
+                getattr(layer, "_sm100_uniform_weight_scale", False)
+            ),
+        )
+        if sm100_out is not None:
+            return sm100_out
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
