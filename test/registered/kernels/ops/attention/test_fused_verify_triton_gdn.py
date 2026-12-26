@@ -208,13 +208,94 @@ _requires_sm90 = pytest.mark.skipif(
 
 
 @_requires_sm90
-def test_sm90_verify_launch_config_is_narrow():
+def test_sm90_verify_launch_config_is_narrow(monkeypatch):
+    monkeypatch.setattr(recurrent_module, "_is_h20", lambda: False)
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, True) == (4, 1)
-    assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(
+        64, 4, 8, 128, 128, False, True, state_dtype=torch.bfloat16
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        64, 4, 8, 128, 128, False, True, state_dtype=torch.float32
+    ) == (4, 1)
     assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
     assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
+
+
+def test_h20_verify_launch_config(monkeypatch):
+    # SKU boundary: match H20 / H20-3e, never H200 / H100.
+    assert recurrent_module._H20_NAME.search("NVIDIA H20")
+    assert recurrent_module._H20_NAME.search("NVIDIA H20-3e")
+    assert not recurrent_module._H20_NAME.search("NVIDIA H200")
+    assert not recurrent_module._H20_NAME.search("NVIDIA H200 NVL")
+    assert not recurrent_module._H20_NAME.search("NVIDIA H100 80GB HBM3")
+
+    for flag in ("_is_hip", "_is_gfx95", "_is_sm103", "_is_sm107", "_is_sm120"):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm90", True)
+    monkeypatch.setattr(recurrent_module, "_is_h20", lambda: True)
+
+    # BF16 state: BV=4 below N*HV=64, BV=16 from N*HV=64 through N=64.
+    assert _select_recurrent_launch_config(
+        1, 16, 32, 128, 128, False, True, state_dtype=torch.bfloat16
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        2, 16, 32, 128, 128, False, True, state_dtype=torch.bfloat16
+    ) == (16, 1)
+    assert _select_recurrent_launch_config(
+        16, 16, 32, 128, 128, False, True, state_dtype=torch.bfloat16
+    ) == (16, 1)
+    assert _select_recurrent_launch_config(
+        4, 8, 16, 128, 128, False, True, state_dtype=torch.bfloat16
+    ) == (16, 1)
+    assert _select_recurrent_launch_config(
+        65, 16, 32, 128, 128, False, True, state_dtype=torch.bfloat16
+    ) == (32, 1)
+    # FP32 state: BV=4 below N*HV=128, BV=8 from N*HV=128 through N=64.
+    assert _select_recurrent_launch_config(
+        2, 16, 32, 128, 128, False, True, state_dtype=torch.float32
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        4, 16, 32, 128, 128, False, True, state_dtype=torch.float32
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        64, 4, 8, 128, 128, False, True, state_dtype=torch.float32
+    ) == (8, 1)
+    # Untuned / missing state dtypes (e.g. FP16, None) keep the existing BV=4 launch.
+    assert _select_recurrent_launch_config(
+        16, 16, 32, 128, 128, False, True, state_dtype=torch.float16
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        64, 16, 32, 128, 128, False, True, state_dtype=torch.float16
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        16, 16, 32, 128, 128, False, True, state_dtype=None
+    ) == (4, 1)
+    # Non-verify and KDA paths remain unchanged.
+    assert _select_recurrent_launch_config(
+        16, 16, 32, 128, 128, False, False, state_dtype=torch.bfloat16
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        16, 16, 32, 128, 128, True, True, state_dtype=torch.bfloat16
+    ) == (32, 1)
+
+
+class _KernelLaunchSpy:
+    """Wrap the Triton kernel to record the actual (BV, num_warps) launched."""
+
+    def __init__(self, kernel):
+        self._kernel = kernel
+        self.launches: list[tuple[int, int]] = []
+
+    def __getitem__(self, grid):
+        launcher = self._kernel[grid]
+
+        def _wrapped(*args, **kwargs):
+            self.launches.append((kwargs["BV"], kwargs["num_warps"]))
+            return launcher(*args, **kwargs)
+
+        return _wrapped
 
 
 @_requires_sm90
@@ -226,7 +307,7 @@ def test_sm90_verify_launch_config_is_narrow():
 def test_sm90_verify_launch_is_bit_exact(
     N: int, T: int, H: int, HV: int, tree: bool, monkeypatch
 ):
-    """The tuned SM90 verify launch matches the BV=32 launch bit for bit."""
+    """The tuned SM90 verify launch matches BV=4 and BV=32 bit for bit."""
     K = V = 128
     inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     retrieve_parent_token = None
@@ -236,7 +317,13 @@ def test_sm90_verify_launch_is_bit_exact(
         retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
         retrieve_parent_token[:, 0] = -1
 
+    orig_kernel = recurrent_module.fused_sigmoid_gating_delta_rule_update_kernel
+
     def run(launch_config):
+        spy = _KernelLaunchSpy(orig_kernel)
+        monkeypatch.setattr(
+            recurrent_module, "fused_sigmoid_gating_delta_rule_update_kernel", spy
+        )
         monkeypatch.setattr(
             recurrent_module, "_select_recurrent_launch_config", launch_config
         )
@@ -252,14 +339,157 @@ def test_sm90_verify_launch_is_bit_exact(
             cache_steps=T,
             retrieve_parent_token=retrieve_parent_token,
         )
-        return out, buffer
+        return out, buffer, spy.launches
 
-    out_tuned, states_tuned = run(_select_recurrent_launch_config)
-    out_default, states_default = run(lambda *args, **kwargs: (32, 1))
+    out_tuned, states_tuned, tuned_launches = run(_select_recurrent_launch_config)
+    out_bv4, states_bv4, _ = run(lambda *args, **kwargs: (4, 1))
+    out_default, states_default, _ = run(lambda *args, **kwargs: (32, 1))
 
-    assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (4, 1)
+    expected_launch = (
+        (8, 1) if (recurrent_module._is_h20() and N * HV >= 128) else (4, 1)
+    )
+    assert tuned_launches == [expected_launch]
+    assert torch.equal(out_tuned, out_bv4)
+    assert torch.equal(states_tuned, states_bv4)
     assert torch.equal(out_tuned, out_default)
     assert torch.equal(states_tuned, states_default)
+
+
+@_requires_sm90
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 2, 4, 16, 64])
+@pytest.mark.parametrize("H,HV", [(16, 32), (8, 16)])
+@pytest.mark.parametrize("tree", [False, True])
+def test_h20_bf16_verify_launch_is_bit_exact(
+    N: int, H: int, HV: int, tree: bool, monkeypatch
+):
+    """The H20 BF16-state verify tile (BV=16) matches BV=4 and BV=32 bit for bit."""
+    T = 4
+    K = V = 128
+    (A_log, dt_bias, q, k, v, a, b), state_fp32, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    state_bf16 = state_fp32.to(torch.bfloat16)
+    retrieve_parent_token = None
+    if tree:
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    orig_kernel = recurrent_module.fused_sigmoid_gating_delta_rule_update_kernel
+
+    def run(launch_config):
+        spy = _KernelLaunchSpy(orig_kernel)
+        monkeypatch.setattr(
+            recurrent_module, "fused_sigmoid_gating_delta_rule_update_kernel", spy
+        )
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        buffer = torch.zeros(N, T, HV, V, K, dtype=torch.bfloat16, device="cuda")
+        out = fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            initial_state_source=state_bf16.clone(),
+            initial_state_indices=indices,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            is_kda=False,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=indices,
+            cache_steps=T,
+            retrieve_parent_token=retrieve_parent_token,
+            round_beta_to_input_dtype=True,
+        )
+        return out, buffer, spy.launches
+
+    monkeypatch.setattr(recurrent_module, "_is_h20", lambda: True)
+    out_h20, states_h20, h20_launches = run(_select_recurrent_launch_config)
+    out_bv4, states_bv4, _ = run(lambda *args, **kwargs: (4, 1))
+    out_bv32, states_bv32, _ = run(lambda *args, **kwargs: (32, 1))
+
+    expected_launch = (16, 1) if N * HV >= 64 else (4, 1)
+    assert h20_launches == [expected_launch]
+    assert torch.equal(out_h20, out_bv4)
+    assert torch.equal(states_h20, states_bv4)
+    assert torch.equal(out_h20, out_bv32)
+    assert torch.equal(states_h20, states_bv32)
+
+
+@_requires_sm90
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("N,H,HV", [(2, 16, 32), (4, 16, 32), (16, 8, 16)])
+def test_h20_tuple_verify_launch_is_bit_exact(
+    state_dtype: torch.dtype, N: int, H: int, HV: int, monkeypatch
+):
+    """Lossless tuple verify (u/k/g buffers) matches BV=4 and BV=32 bit for bit."""
+    T = 4
+    K = V = 128
+    (A_log, dt_bias, q, k, v, a, b), state_fp32, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    state = state_fp32.to(state_dtype)
+    orig_kernel = recurrent_module.fused_sigmoid_gating_delta_rule_update_kernel
+
+    def run(launch_config):
+        spy = _KernelLaunchSpy(orig_kernel)
+        monkeypatch.setattr(
+            recurrent_module, "fused_sigmoid_gating_delta_rule_update_kernel", spy
+        )
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        u_buf = torch.zeros(N, T, HV, V, dtype=torch.float32, device="cuda")
+        k_buf = torch.zeros(N, T, HV, K, dtype=torch.float32, device="cuda")
+        g_buf = torch.zeros(N, T, HV, dtype=torch.float32, device="cuda")
+        out = fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            initial_state_source=state.clone(),
+            initial_state_indices=indices,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            is_kda=False,
+            disable_state_update=True,
+            intermediate_states_buffer=None,
+            intermediate_state_indices=indices,
+            cache_steps=T,
+            round_beta_to_input_dtype=(state_dtype == torch.bfloat16),
+            u_states_buffer=u_buf,
+            k_states_buffer=k_buf,
+            g_states_buffer=g_buf,
+        )
+        return (out, u_buf, k_buf, g_buf), spy.launches
+
+    monkeypatch.setattr(recurrent_module, "_is_h20", lambda: True)
+    res_h20, h20_launches = run(_select_recurrent_launch_config)
+    res_bv4, _ = run(lambda *args, **kwargs: (4, 1))
+    res_bv32, _ = run(lambda *args, **kwargs: (32, 1))
+
+    if state_dtype == torch.bfloat16:
+        expected_launch = (16, 1) if N * HV >= 64 else (4, 1)
+    else:
+        expected_launch = (8, 1) if N * HV >= 128 else (4, 1)
+    assert h20_launches == [expected_launch]
+    for t_h20, t_bv4, t_bv32 in zip(res_h20, res_bv4, res_bv32):
+        assert torch.equal(t_h20, t_bv4)
+        assert torch.equal(t_h20, t_bv32)
 
 
 _requires_sm120 = pytest.mark.skipif(
