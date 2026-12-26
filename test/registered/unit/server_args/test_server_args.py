@@ -1386,6 +1386,51 @@ class TestPrepareServerArgs(CustomTestCase):
         finally:
             os.unlink(config_file)
 
+    def test_config_json_list_args_are_json(self):
+        cases = (
+            (
+                "forward-hooks:\n"
+                "  - module: m\n"
+                "    hook: h\n"
+                "  - module: n\n"
+                "    hook: k\n",
+                "forward_hooks",
+                [{"module": "m", "hook": "h"}, {"module": "n", "hook": "k"}],
+            ),
+            (
+                "remote-instance-weight-loader-send-weights-group-ports:\n"
+                "  - 1234\n"
+                "  - 5678\n",
+                "remote_instance_weight_loader_send_weights_group_ports",
+                [1234, 5678],
+            ),
+        )
+        for yaml_text, field, expected in cases:
+            with (
+                self.subTest(field=field),
+                tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".yaml", delete=False
+                ) as f,
+            ):
+                f.write(yaml_text)
+                config_file = f.name
+            try:
+                parser = server_args_module.argparse.ArgumentParser()
+                ServerArgs.add_cli_args(parser)
+                merged = ConfigArgumentMerger(parser).merge_config_with_args(
+                    [
+                        "--config",
+                        config_file,
+                        "--model-path",
+                        DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
+                    ]
+                )
+                parsed = parser.parse_args(merged)
+
+                self.assertEqual(getattr(parsed, field), expected)
+            finally:
+                os.unlink(config_file)
+
 
 class TestWatermarkServerArgs(CustomTestCase):
     def test_unknown_algorithm_refused_with_watermarking_off(self):
