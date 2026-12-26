@@ -321,6 +321,7 @@ class Sampler(nn.Module):
                     sampling_info,
                     positions,
                     simple_sampling_case,
+                    return_logprob=return_logprob,
                 )
                 if (
                     return_logprob
@@ -380,6 +381,8 @@ class Sampler(nn.Module):
         sampling_info: SamplingBatchInfo,
         positions: torch.Tensor,
         simple_sampling_case: bool,
+        *,
+        return_logprob: bool = False,
     ) -> Tuple[torch.Tensor, Optional[_SamplingMaskCapture]]:
         """Sample from probability distribution (after softmax).
 
@@ -415,6 +418,65 @@ class Sampler(nn.Module):
                 )
         else:
             backend = get_exec().kernel.sampling_backend
+            can_split_mixed_seeded = (
+                sampling_info.sampling_seeds is not None
+                and not return_sampling_mask
+                and not return_logprob
+                and sampling_info.seeded_row_indices is not None
+                and sampling_info.unseeded_row_indices is not None
+                and sampling_info.unseeded_row_indices_i64 is not None
+                and not self.enable_deterministic
+                and is_cuda()
+                and not _is_hip
+                and backend == "flashinfer"
+                and get_parallel().tp_size == 1
+                and probs.is_cuda
+                and probs.dtype == torch.float32
+                and probs.is_contiguous()
+                and not sampling_info.facts.any_greedy
+                and not sampling_info.facts.need_min_p
+                and not sampling_info.facts.watermark
+                and not sampling_info.facts.grammar
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            if can_split_mixed_seeded:
+                s_idx = sampling_info.seeded_row_indices
+                u_idx = sampling_info.unseeded_row_indices
+                u_idx_i64 = sampling_info.unseeded_row_indices_i64
+                s_tokens = top_k_top_p_min_p_sampling_from_probs_torch(
+                    probs.index_select(0, s_idx),
+                    sampling_info.top_ks.index_select(0, s_idx),
+                    sampling_info.top_ps.index_select(0, s_idx),
+                    None,
+                    False,
+                    sampling_info.sampling_seeds.index_select(0, s_idx),
+                    positions.index_select(0, s_idx),
+                    return_filtered_probs=False,
+                    max_top_k=sampling_info.facts.max_top_k,
+                )
+                u_gen = getattr(self, "_split_unseeded_generators", None)
+                if u_gen is None:
+                    u_gen = {}
+                    self._split_unseeded_generators = u_gen
+                gen = u_gen.get(probs.device)
+                if gen is None:
+                    gen = torch.Generator(device=probs.device)
+                    gen.seed()
+                    u_gen[probs.device] = gen
+                u_tokens = top_k_top_p_sampling_from_probs(
+                    probs,
+                    sampling_info.top_ks,
+                    sampling_info.top_ps,
+                    indices=u_idx,
+                    filter_apply_order="joint",
+                    generator=gen,
+                )
+                batch_next_token_ids = torch.empty(
+                    probs.shape[0], dtype=torch.int32, device=probs.device
+                )
+                batch_next_token_ids.index_copy_(0, s_idx, s_tokens)
+                batch_next_token_ids.index_copy_(0, u_idx_i64, u_tokens)
+                return batch_next_token_ids, None
             if sampling_info.sampling_seeds is not None:
                 # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
                 # the torch sampler's hash of (seed, position) does not.
@@ -929,7 +991,7 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: Optional[torch.Tensor],
-    min_ps: torch.Tensor,
+    min_ps: Optional[torch.Tensor],
     need_min_p_sampling: bool,
 ) -> None:
     """Zero, in place, the entries of descending-sorted ``probs_sort`` that
@@ -956,7 +1018,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
-    min_ps: torch.Tensor,
+    min_ps: Optional[torch.Tensor],
     need_min_p_sampling: bool,
     sampling_seeds: Optional[torch.Tensor],
     positions: torch.Tensor,

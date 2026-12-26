@@ -113,6 +113,10 @@ class SamplingBatchInfo:
     min_ps: Optional[torch.Tensor] = None
     # Per-row seeds, or None to sample unseeded; deterministic mode seeds every row.
     sampling_seeds: Optional[torch.Tensor] = None
+    # Mixed seeded/unseeded row indices for FlashInfer fast-path row splitting.
+    seeded_row_indices: Optional[torch.Tensor] = None
+    unseeded_row_indices: Optional[torch.Tensor] = None
+    unseeded_row_indices_i64: Optional[torch.Tensor] = None
     penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
