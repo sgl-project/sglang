@@ -201,13 +201,6 @@ class PoolsideV1Detector(BaseFormatDetector):
     def _find_arg_value_end(
         self, text: str, start: int, *, allow_end: bool
     ) -> Optional[int]:
-        """Find an ``</arg_value>`` that is structural, not literal content.
-
-        Values are raw text and may legitimately contain ``</arg_value>`` (for
-        example, when writing an HTML or XML file). Only a closing tag
-        followed by the next ``<arg_key>`` or the end of the call closes the
-        value.
-        """
         search = start
         first_pos = None
         while True:
@@ -230,7 +223,6 @@ class PoolsideV1Detector(BaseFormatDetector):
             search = pos + len(self.arg_value_end)
 
     def _iter_arg_pairs(self, body: str) -> Iterator[Tuple[str, str]]:
-        """Yield raw ``(key, value)`` pairs without truncating literal close tags."""
         search = 0
         while True:
             key_start = body.find(self.arg_key_start, search)
@@ -259,7 +251,6 @@ class PoolsideV1Detector(BaseFormatDetector):
             search = value_end + len(self.arg_value_end)
 
     def _find_tool_call_end(self, text: str, body_start: int) -> Optional[int]:
-        """Find the call-closing tag that is outside every raw argument value."""
         pos = body_start
         while True:
             value_open = text.find(self.arg_value_start, pos)
