@@ -159,7 +159,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - runtime: container_python=<ver> host_python=<ver> torch_npu=<ver> CANN=<ver> sglang=<ver>
 - import_paths: sglang=<path> sgl_kernel_npu=<path> checkout_drift=<none or evidence>
 - weights: <path> files=<n> total_bytes=<n> manifest_sha=<...>
-- npu_devices: host=<N> visible=<M> selected_topology=<all authorized logical devices; subset only on explicit request>
+- npu_devices: host=<N> visible=<M> authorized=<logical IDs> probe=<IDs and rank mapping> full_topology=<all authorized IDs unless explicitly limited>
 - host_inventory: <SSH verification, health, busy IDs, evidence>
 - npu_access_mode: <direct | static-only>
 - scripts: <path> sha256=<...>

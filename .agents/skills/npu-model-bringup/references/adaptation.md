@@ -14,9 +14,23 @@ Save the reproducer first. Capture the first failing operation, stderr and produ
 
 ## Device ownership
 
-From S2 onward, workers schedule their own authorized tests. For a shared device set, contenders use `flock -n` on the same `$RUN` directory in the target container, never per-trial paths. Hold it from preflight through the foreground job or service lifetime, not just the SSH submission. If busy, do independent work or retry after release. If blocked, return the owner (if known), evidence and exact pending test to PM. Do not wait indefinitely for another worker's service.
+Under `direct`, choose the smallest authorized set that tests the claim: one logical device for an isolated kernel, a topology-compatible group for a collective. Disjoint probes may run concurrently with separate writable resources and ports. Full-model loads, services and formal measurements default to all authorized devices. Never shrink a required topology because a device is busy or use a subset result as full-model evidence.
 
-Under the lock, check the user scope, container and image IDs, mounts, current code and patches, all authorized logical devices, memory and ports. Use strict SSH, native Docker by ID, `npu-smi info`, `docker top` and `ss -ltnp`. Never preempt, reset or silently shrink the device set. Reconcile uncertain submissions before retrying. Only the owner controls the live service. Transfer it only with explicit acknowledgement of the container, PID, process group, port, logs and trial. Closing a worker does not stop its job.
+In the verified target container, use one shared lock per **original logical device ID**, not a physical package, process-local rank, trial or entire run. Full jobs take the same per-ID locks. Set `ids` to authorized IDs in ascending order and `job` to the command that checks occupancy and runs the foreground test. Use Bash arrays:
+
+```bash
+[[ ${RUN:-} == /* && -d $RUN ]] && ((${#ids[@]} && ${#job[@]})) || exit 2
+locks=()
+for id in "${ids[@]}"; do
+    [[ $id =~ ^(0|[1-9][0-9]*)$ ]] || exit 2
+    locks+=(flock -n -E 75 "$RUN/npu-$id.lock")
+done
+"${locks[@]}" "${job[@]}"
+```
+
+Reserve exit 75 for lock contention; record job start and its real exit separately. If any lock fails the command unwinds without launching the job or holding a partial set. Never unlink lock files. Retry after release or pick an equivalent free set for a flexible probe. Escalate unresolved conflicts to PM with the pending test and evidence.
+
+Locks cover cooperating workers only. Under lock recheck the container, image, mounts, code, selected devices, memory and ports via strict SSH, Docker by ID, `npu-smi info` and `ss -ltnp`. Restrict visibility to the chosen IDs for the job process only, before runtime initialization (e.g. `ASCEND_RT_VISIBLE_DEVICES` where supported). Verify the effective mapping and record IDs, ranks and PID. If isolation is uncertain, do not launch concurrently. Do not preempt or reset. Keep locks through job exit, not just SSH submission. Reconcile live processes before retry or transfer; hand over a service only with explicit acknowledgement of its container, PID, process group, port, logs and trial.
 
 ## Minimal service
 
