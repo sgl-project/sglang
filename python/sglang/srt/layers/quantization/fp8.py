@@ -88,6 +88,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     prepare_xpu_block_scale_for_scaled_mm,
     repack_deepgemm_ue8m0_scale,
     requant_block_scale_ue8m0_for_deepgemm,
+    requant_weight_ue8m0_inplace,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
     stage_deepgemm_ue8m0_scale,
@@ -128,6 +129,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.utils import (
+    ceil_div,
     cpu_has_amx_support,
     get_bool_env_var,
     get_device_capability,
@@ -3416,6 +3418,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             ),
             requires_grad=False,
         )
+        if layer.w2_weight_scale.dtype == torch.int32:
+            # A previous online load packed the down-projection scales for DeepGEMM.
+            layer.w2_weight_scale = Parameter(
+                torch.empty_like(layer.w13_weight_scale), requires_grad=False
+            )
         for expert in range(layer.num_local_experts):
             w13_weight[expert, :, :], layer.w13_weight_scale[expert] = scaled_fp8_quant(
                 layer.w13_weight.data[expert, :, :]
@@ -3428,6 +3435,34 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         if _is_hip:
             self.process_weights_hip_scale_padding(layer)
+
+    def _requant_per_tensor_for_deepgemm(self, layer: Module) -> None:
+        from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
+
+        projections = (
+            (layer.w13_weight, layer.w13_weight_scale),
+            (layer.w2_weight, layer.w2_weight_scale),
+        )
+        block = [128, 128]
+        if not layer.num_local_experts or not all(
+            should_deepgemm_weight_requant_ue8m0(
+                weight_block_size=block,
+                weight_shape=weight.shape[-2:],
+                output_dtype=torch.bfloat16,
+                grouped_moe=True,
+            )
+            for weight, _ in projections
+        ):
+            return
+
+        # DeepGEMM packs only exponents. Repeating arbitrary per-expert scales
+        # would trip its mantissa check, and rounding scales alone changes the weights.
+        for weight, scale in projections:
+            _, n, k = weight.shape
+            scale.data = scale.data[:, None, None].expand(
+                -1, ceil_div(n, block[0]), ceil_div(k, block[1])
+            )
+            requant_weight_ue8m0_inplace(weight, scale, block)
 
     def _process_weights_for_marlin(self, layer: Module) -> None:
         if not self.use_mxfp8:
@@ -3567,6 +3602,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
 
                 align_fp8_moe_weights_for_flashinfer_trtllm(layer)
+
+        if (
+            not self.block_quant
+            and self._owns_moe_runner
+            and self.runner.runner_backend.is_deep_gemm()
+        ):
+            self._requant_per_tensor_for_deepgemm(layer)
 
         # The runner backend is global, so it is also true for a borrowed delegate,
         # which has no moe_runner_config and whose kernel ignores these params.
@@ -4052,6 +4094,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             block_shape = self.quant_config.weight_block_size
             w13_scale = layer.w13_weight_scale_inv
             w2_scale = layer.w2_weight_scale_inv
+        elif layer.w13_weight_scale.dtype == torch.int32:
+            block_shape = [128, 128]
+            w13_scale = layer.w13_weight_scale
+            w2_scale = layer.w2_weight_scale
         else:
             # Convert per-tensor quant to per-block quant by repeating scales for forward_deepgemm
             scale_block_size = 128
