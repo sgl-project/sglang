@@ -24,16 +24,19 @@ maybe_stub_sgl_kernel()
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE, HEALTH_CHECK_RID_PREFIX
 from sglang.srt.managers.io_struct import (
     AbortReq,
+    BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     ContinueGenerationReqInput,
     FlushCacheReqInput,
     PauseGenerationReqInput,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
+    TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
+from sglang.srt.managers.scheduler_components.output_sender import CallbackSender
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -60,7 +63,9 @@ def _scheduler(offload_tags: set) -> Scheduler:
     over a real pause state and a real gate on `offload_tags`."""
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.pause_state = PauseState()
-    scheduler.kv_release_gate = KVReleaseGate(offload_tags=offload_tags)
+    scheduler.weight_updater = MagicMock(offload_tags=offload_tags)
+    scheduler.ipc_channels = MagicMock()
+    scheduler.maybe_init_kv_release_gate()
     scheduler.uocr_runtime = None
     scheduler.request_receiver = MagicMock()
     scheduler.metrics_reporter = MagicMock()
@@ -83,7 +88,7 @@ def _dispatched(scheduler: Scheduler) -> list:
 class TestKVReleaseGate(CustomTestCase):
     def setUp(self):
         super().setUp()
-        enter_scope(self, published_topology())
+        enter_scope(self, published_topology(enable_memory_saver=True))
 
     def test_requests_received_while_the_kv_cache_is_released_wait_for_the_resume(
         self,
@@ -120,9 +125,92 @@ class TestKVReleaseGate(CustomTestCase):
             _dispatched(scheduler), [release, flush, resume, late, batch, after]
         )
 
-    def test_a_held_request_can_still_be_aborted(self):
-        """An abort applies now to the live requests and again behind the held
-        request it names, so a request given up on does not run after the resume."""
+    def test_prefix_abort_prunes_each_rank_and_replies_once_before_resume(self):
+        replies = []
+        first, keep, last = map(_generate, ["p-0", "other", "p-1"])
+        first.http_worker_ipc, last.http_worker_ipc = "worker0", "worker1"
+        batch = BatchTokenizedGenerateReqInput(batch=[first, keep, last])
+        pause = PauseGenerationReqInput(mode="in_place")
+        cont = ContinueGenerationReqInput()
+        reason = {"type": "abort", "message": "cancelled"}
+        abort = AbortReq(rid="p-", finished_reason=reason, http_worker_ipc="caller")
+        later = _generate(first.rid)
+
+        for rank in range(2):
+            with published_topology(
+                tp_size=2, ranks={"world_rank": rank}, enable_memory_saver=True
+            ):
+                tags = {GPU_MEMORY_TYPE_KV_CACHE}
+                scheduler = _scheduler(tags)
+                scheduler.ipc_channels.send_to_tokenizer = CallbackSender(
+                    replies.append
+                )
+                scheduler.process_input_requests(
+                    [pause, batch, cont, abort, abort, later]
+                )
+                self.assertEqual(_dispatched(scheduler), [abort, abort])
+                self.assertEqual(batch.batch, [first, keep, last])
+                self.assertEqual(
+                    replies,
+                    [
+                        AbortReq(
+                            rid=r.rid,
+                            http_worker_ipc=r.http_worker_ipc,
+                            finished_reason=reason,
+                        )
+                        for r in (first, last)
+                    ],
+                )
+                tags.clear()
+                scheduler.process_input_requests([])
+                self.assertEqual(
+                    _dispatched(scheduler)[2:],
+                    [pause, BatchTokenizedGenerateReqInput(batch=[keep]), cont, later],
+                )
+
+    def test_abort_all_replays_only_for_inputs_needing_cleanup(self):
+        tags = {GPU_MEMORY_TYPE_KV_CACHE}
+        scheduler = _scheduler(tags)
+        replies = []
+        scheduler.ipc_channels.send_to_tokenizer = CallbackSender(replies.append)
+        text = TokenizedEmbeddingReqInput(
+            rid="embed",
+            input_ids=array("q", [1]),
+            input_text=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+        )
+        media = _generate("media")
+        media.mm_inputs = object()
+        positional = _generate("positional")
+        positional.positional_embed_overrides = object()
+        batch = BatchTokenizedGenerateReqInput(
+            batch=[media, _generate("text"), positional]
+        )
+        abort = AbortReq(abort_all=True, abort_message="timeout")
+        later = _generate("text")
+        scheduler.process_input_requests(
+            [BatchTokenizedEmbeddingReqInput(batch=[text]), batch, abort, later]
+        )
+        self.assertEqual(
+            replies,
+            [AbortReq(rid=rid, abort_message="timeout") for rid in ("embed", "text")],
+        )
+        tags.clear()
+        scheduler.process_input_requests([])
+        self.assertEqual(
+            _dispatched(scheduler),
+            [
+                abort,
+                BatchTokenizedGenerateReqInput(batch=[media, positional]),
+                abort,
+                later,
+            ],
+        )
+
+    def test_without_an_abort_sender_the_gate_replays_the_abort(self):
+        """Rust and PD still require normal dispatch to handle the abort."""
         offload_tags = {GPU_MEMORY_TYPE_KV_CACHE}
         gate = KVReleaseGate(offload_tags=offload_tags)
         held = _generate("held")
