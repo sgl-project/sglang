@@ -6,6 +6,9 @@ from pathlib import Path
 
 from sglang_simulator.tools.collect_baseline.hooks import (
     COLLECTION_OUTPUT_DIR_ENV,
+    COLLECTION_TIMING_ENV,
+    FAKE_PREFILL_CACHE_ENV,
+    SKIP_TOKEN_IDS_ENV,
     TokenizerManagerCollectionHook,
     install_frontend_collection_hooks,
     run_collection_scheduler_process,
@@ -35,11 +38,23 @@ def main(argv: list[str] | None = None) -> None:
     from sglang.srt.entrypoints.http_server import launch_server
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import kill_process_tree
+    from sglang.srt.utils.device import get_device
 
     validate_collection_hook(TokenizerManagerCollectionHook)
 
     parser = argparse.ArgumentParser()
     collection = parser.add_argument_group("baseline collection")
+    collection.add_argument(
+        "--collection-skip-token-ids",
+        action="store_true",
+        help="Keep request lengths and step metadata without retaining token ID lists.",
+    )
+    collection.add_argument(
+        "--collection-timing",
+        choices=("cuda-event", "synchronized"),
+        default="cuda-event",
+        help="Measure worker forward on its CUDA stream or time synchronized run_batch.",
+    )
     collection.add_argument(
         "--collection-output-dir",
         default=os.getenv(COLLECTION_OUTPUT_DIR_ENV),
@@ -49,15 +64,43 @@ def main(argv: list[str] | None = None) -> None:
             "and schedule_batch.jsonl"
         ),
     )
+    collection.add_argument(
+        "--collection-fake-prefill-cache",
+        action="store_true",
+        help="Allow standalone fake-handoff text Prefill requests to populate the local radix cache.",
+    )
     ServerArgs.add_cli_args(parser.add_argument_group("sglang"))
 
     raw_args = parser.parse_args(argv)
     output_dir = _prepare_output_dir(parser, raw_args.collection_output_dir)
+    timing = raw_args.collection_timing
+    os.environ[COLLECTION_TIMING_ENV] = timing
+    os.environ[SKIP_TOKEN_IDS_ENV] = "1" if raw_args.collection_skip_token_ids else "0"
     server_args = ServerArgs.from_cli_args(raw_args)
-    if not server_args.disable_overlap_schedule:
+    if raw_args.collection_fake_prefill_cache and (
+        server_args.disaggregation_mode != "prefill"
+        or server_args.disable_radix_cache
+        or getattr(server_args, "enable_pd_role_switch", False)
+    ):
         parser.error(
-            "--disable-overlap-schedule is required so synchronized batch "
-            "latencies match ScheduleBatch execution boundaries"
+            "--collection-fake-prefill-cache requires a dedicated Prefill worker with radix cache"
+        )
+    os.environ[FAKE_PREFILL_CACHE_ENV] = (
+        "1" if raw_args.collection_fake_prefill_cache else "0"
+    )
+    if timing == "synchronized" and not server_args.disable_overlap_schedule:
+        parser.error(
+            "--collection-timing synchronized requires --disable-overlap-schedule"
+        )
+    if timing == "cuda-event" and (
+        (server_args.device or get_device()).split(":")[0] != "cuda"
+        or server_args.pp_size > 1
+        or server_args.is_embedding
+    ):
+        parser.error(
+            "CUDA event timing requires CUDA text generation with PP=1. "
+            "For other modes use --collection-timing synchronized "
+            "--disable-overlap-schedule."
         )
 
     print(f"SGLang Simulator baseline collection directory: {output_dir}")

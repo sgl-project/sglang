@@ -31,6 +31,70 @@ or `--forward-modes 1 2 3` to include EXTEND, DECODE, and MIXED batches, and
 `--max-latency` to change the upper bound. Malformed records fail with their
 file and line; skipped row counts are included in the summary.
 
+### Independent Prefill and Decode calibration
+
+Use `sglang-simulator-calibrate` to fit one role per invocation from continuous
+collector data. The equivalent module is
+`python -m sglang_simulator.tools.train_ml_time_predictor.calibrate`.
+Both roles can write to the same directory. Rerunning a role replaces its files.
+
+```bash
+sglang-simulator-calibrate --phase prefill \
+  --data-root data/prefill/fit --test-data-root data/prefill/test \
+  --out-dir calibration
+
+sglang-simulator-calibrate --phase decode \
+  --data-root data/decode/fit --test-data-root data/decode/test \
+  --out-dir calibration
+```
+
+Use separate runs for each role and serving configuration. Repeat `--data-root`
+or `--test-data-root` for multiple collections. A directory is searched recursively
+for TP0 and ADP-tagged schedule files. Each parent directory represents one run.
+To select files explicitly, repeat the option once per representative file.
+Keep all ranks of each run together. Provide only one PP stage at a time.
+
+- **Prefill** accepts EXTEND steps, including one-token chunks. The trainer fits
+  its attention-DP work trend and residual trees using actual new tokens and
+  cached prefix lengths. Include varied chunk sizes and cache hits.
+- **Decode** accepts DECODE, TARGET_VERIFY and DRAFT_EXTEND_V2 steps. A Huber
+  gradient boosting regressor fits synchronized step latency. Cover the
+  deployment's request counts, KV lengths and rank imbalance.
+- Both use the same step features as the simulator, even for a single rank.
+  Multi-rank inputs must have one file per attention rank with matching,
+  increasing step IDs in lockstep. Keep idle ranks. The label is the maximum
+  rank latency. Entirely idle steps are ignored. Use `sglang-simulator-train`
+  for mixed-phase collections.
+- For [CUDA Graph padding](#cuda-graph-buckets), pass the role's actual
+  `--cuda-graph-bs-prefill` (tokens) or `--cuda-graph-bs-decode` (requests).
+  Omit when disabled. Repeat `--window START END` to select open intervals
+  in seconds from each training run's first nonempty synchronized step on
+  rank zero. Independent evaluation uses its entire run.
+
+For speculative Decode, add `--verify-width N` with the actual verification
+width including the bonus token. Widths above one require stable request IDs,
+the one-based scheduler counter `decode_batch_idx` and consecutive prefix
+lengths. Only uninterrupted request prefixes with both observations selected
+contribute. Retractions and gaps invalidate subsequent counts for that request.
+The tool estimates separate initial and steady histograms when the mean changes
+significantly, otherwise one shared histogram. Omit this option for timing only.
+
+| Output | Contents |
+|---|---|
+| `<phase>.pkl` | Final model, step features and graph buckets |
+| `<phase>_summary.json` | Split, sample counts, fit options, Step MAE in ms and MAPE in percent |
+| `<phase>.json` | Simulation configuration fragment with absolute model path |
+
+Merge the two **nested** `predictor` objects. Keep `prefill_database_path` from
+Prefill and `database_path` from Decode. Copy `spec_correct_drafts_histogram`
+from Decode to the top level when present. Update paths if models move.
+
+An independent test collection never contributes to the fit or draft counts.
+Without it, the trainer evaluates a deterministic within-run 50/50 split
+(`--seed`, default 0), then exports a model fitted on all selected rows.
+Adjacent steps may be correlated, so prefer separate runs. When no rows can
+be held out, the summary reports `split: "none"` and `metrics: null`.
+
 ### Rank-local batches
 
 Training shares the simulator's feature extractor. The default fit uses
