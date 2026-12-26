@@ -476,7 +476,16 @@ class TestFastInputLogprobs(CustomTestCase):
         from sglang.srt.layers.logsumexp import row_logsumexp
 
         torch.manual_seed(0)
-        for rows, cols in ((0, 128), (3, 0), (1, 1), (7, 1000), (64, 151936)):
+        for rows, cols in (
+            (0, 128),
+            (3, 0),
+            (1, 1),
+            (7, 1000),
+            (1, 151936),
+            (8, 151936),
+            (32, 262144),
+            (64, 151936),
+        ):
             for dtype in (torch.bfloat16, torch.float32):
                 logits = torch.randn(rows, cols, dtype=dtype, device="cuda") * 8
                 got_max, got_log_sum = row_logsumexp(logits)

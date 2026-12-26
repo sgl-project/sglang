@@ -102,6 +102,76 @@ def _row_logsumexp_kernel(
     tl.store(out_log_sum_ptr + row, tl.log(l_i))
 
 
+_SPLIT_K_MIN_COLS = 32768
+_SPLIT_K_MAX_ROWS = 64
+_SPLIT_K_BLOCK_N = 4096
+_SPLIT_K_TARGET_CTAS = 128
+_SPLIT_K_MAX_SPLITS = 64
+
+
+@triton.jit
+def _row_logsumexp_split_k_kernel(
+    x_ptr,
+    partial_max_ptr,
+    partial_sum_ptr,
+    row_stride,
+    col_stride,
+    num_cols,
+    cols_per_split,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split_id = tl.program_id(1).to(tl.int64)
+    row_ptr = x_ptr + row * row_stride
+
+    split_start = split_id * cols_per_split
+    split_end = tl.minimum(split_start + cols_per_split, num_cols)
+
+    m_i = float("-inf")
+    l_i = 0.0
+    for start in range(split_start, split_end, BLOCK_N):
+        offs = start + tl.arange(0, BLOCK_N)
+        x = tl.load(
+            row_ptr + offs * col_stride, mask=offs < split_end, other=float("-inf")
+        ).to(tl.float32)
+        m_i, l_i, _, _ = _accumulate_block_lse(x, m_i, l_i)
+
+    out_idx = row * NUM_SPLITS + split_id
+    tl.store(partial_max_ptr + out_idx, m_i)
+    tl.store(partial_sum_ptr + out_idx, l_i)
+
+
+@triton.jit
+def _row_logsumexp_merge_kernel(
+    partial_max_ptr,
+    partial_sum_ptr,
+    out_max_ptr,
+    out_log_sum_ptr,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_S)
+    mask = offs < NUM_SPLITS
+    m_vals = tl.load(
+        partial_max_ptr + row * NUM_SPLITS + offs, mask=mask, other=float("-inf")
+    )
+    l_vals = tl.load(partial_sum_ptr + row * NUM_SPLITS + offs, mask=mask, other=0.0)
+
+    has_nan = tl.max(((m_vals != m_vals) | (l_vals != l_vals)).to(tl.int32), axis=0) > 0
+    m_max = tl.where(has_nan, float("nan"), tl.max(m_vals, axis=0))
+    scaled = tl.where(
+        mask,
+        l_vals * tl.exp(tl.where(m_vals == m_max, 0.0, m_vals - m_max)),
+        0.0,
+    )
+    l_sum = tl.where(has_nan, float("nan"), tl.sum(scaled, axis=0))
+
+    tl.store(out_max_ptr + row, m_max)
+    tl.store(out_log_sum_ptr + row, tl.log(l_sum))
+
+
 def row_logsumexp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row ``(max, logsumexp - max)`` of a 2D tensor, as fp32."""
     assert x.ndim == 2
@@ -114,6 +184,44 @@ def row_logsumexp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return out_max, out_log_sum
     if num_cols == 0:
         return out_max.fill_(float("-inf")), out_log_sum.zero_()
+
+    # For small-batch / decode shapes over large vocabularies, 1 CTA per row
+    # underutilizes the GPU; split the column reduction across multiple CTAs.
+    if num_rows < _SPLIT_K_MAX_ROWS and num_cols >= _SPLIT_K_MIN_COLS:
+        num_splits = min(
+            _SPLIT_K_MAX_SPLITS,
+            triton.next_power_of_2(max(2, _SPLIT_K_TARGET_CTAS // num_rows)),
+            max(2, num_cols // _SPLIT_K_BLOCK_N),
+        )
+        partial_max = torch.empty(
+            (num_rows, num_splits), device=x.device, dtype=torch.float32
+        )
+        partial_sum = torch.empty(
+            (num_rows, num_splits), device=x.device, dtype=torch.float32
+        )
+        cols_per_split = triton.cdiv(num_cols, num_splits)
+        _row_logsumexp_split_k_kernel[(num_rows, num_splits)](
+            x,
+            partial_max,
+            partial_sum,
+            x.stride(0),
+            x.stride(1),
+            num_cols,
+            cols_per_split,
+            NUM_SPLITS=num_splits,
+            BLOCK_N=_SPLIT_K_BLOCK_N,
+            num_warps=8,
+        )
+        _row_logsumexp_merge_kernel[(num_rows,)](
+            partial_max,
+            partial_sum,
+            out_max,
+            out_log_sum,
+            NUM_SPLITS=num_splits,
+            BLOCK_S=triton.next_power_of_2(num_splits),
+            num_warps=1,
+        )
+        return out_max, out_log_sum
 
     BLOCK_N = triton.next_power_of_2(min(num_cols, 16384))
     _row_logsumexp_kernel[(num_rows,)](
