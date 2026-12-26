@@ -328,5 +328,95 @@ def test_nvfp4_native_scale_move_preserves_logical_rows():
     torch.testing.assert_close(got_v, expected_v, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("count", [128, 4096])
+def test_native_overlap(count):
+    """A permutation must read every scale byte before any move overwrites it."""
+    from sglang.srt.layers.quantization.nvfp4_kv_cache import move_nvfp4_native_scales
+
+    k = torch.randint(256, (count // 16, 8, 16, 8), dtype=torch.uint8, device="cuda")
+    v = torch.randint_like(k, 256)
+    pages = torch.arange(count, device="cuda").view(-1, 16)
+    expected_k, expected_v = k.flip(0), v.flip(0)
+    move_nvfp4_native_scales(k, v, pages.flatten(), pages.flip(0).flatten())
+    torch.testing.assert_close(k, expected_k)
+    torch.testing.assert_close(v, expected_v)
+
+
+def test_native_move_slot_views():
+    """Ignore negative source and destination slots, including in strided views."""
+    from sglang.srt.layers.quantization.nvfp4_kv_cache import move_nvfp4_native_scales
+
+    # Keep a guard page before the pool for negative offsets.
+    k = torch.arange(128, device="cuda", dtype=torch.uint8).view(2, 1, 16, 4)
+    v = k.clone()
+    src = torch.tensor([0, 2, -1, 6, 7], device="cuda")[::2]
+    dst = torch.tensor([4, 3, 5, 9, -1], device="cuda")[::2]
+    expected_k, expected_v = k.clone(), v.clone()
+    expected_k[1, :, 4] = k[1, :, 0]
+    expected_v[1, :, 4:8, 0] = v[1, :, :4, 0]
+    move_nvfp4_native_scales(k[1:], v[1:], dst, src)
+    torch.testing.assert_close(k, expected_k)
+    torch.testing.assert_close(v, expected_v)
+
+
+def test_nvfp4_store_views_and_padding():
+    """Scatter only valid rows and leave interleaved destination padding alone."""
+    from sglang.srt.layers.quantization.nvfp4_kv_cache import store_nvfp4_kv_cache
+
+    def source(width):
+        return torch.randint(1, 256, (3, 3, width), dtype=torch.uint8, device="cuda")[
+            :, :2
+        ]
+
+    loc = torch.tensor([2, -1, 0], device="cuda")
+    inputs = [source(d) for d in (64, 64, 8, 8)]
+    outputs = [x.new_zeros((5, 2, x.size(-1) * 2)) for x in inputs]
+    native = [inputs[0].new_zeros((2, 2, 4, 8)) for _ in range(2)]
+    store_nvfp4_kv_cache(
+        *inputs, loc, *(x[1:, :, ::2] for x in outputs), *(x[1:] for x in native), 4
+    )
+    for src, result in zip(inputs, outputs):
+        expected = torch.zeros_like(result)
+        expected[1, :, ::2] = src[2]
+        expected[3, :, ::2] = src[0]
+        torch.testing.assert_close(result, expected)
+    for buf in native:
+        assert not buf[0].any()
+
+
+def test_nvfp4_large_source_offset():
+    """Slot index offsets beyond INT32_MAX must not wrap into earlier storage."""
+    from sglang.srt.layers.quantization.nvfp4_kv_cache import store_nvfp4_kv_cache
+
+    # A wrapped third index lands on the leading guard.
+    stride = (1 << 31) - 32
+    storage = torch.empty(1 + (1 << 32), dtype=torch.int32, device="cuda")
+    storage[0] = 3
+    loc = storage.as_strided((3,), (stride,), 64)
+    loc.copy_(torch.arange(3, dtype=torch.int32, device="cuda"))
+    x = torch.ones((3, 1, 64), dtype=torch.uint8, device="cuda")
+    sf = x[..., :8].contiguous()
+    k = x.new_zeros(4, 1, 64)
+    scale = x.new_zeros(4, 1, 8)
+    store_nvfp4_kv_cache(
+        x, x, sf, sf, loc, k, k.clone(), scale, scale.clone(), None, None, 4
+    )
+    torch.testing.assert_close(k[:3], x)
+    assert not k[3].any()
+
+
+def test_native_move_validation():
+    """Reject malformed layouts and mismatched slot counts before launching."""
+    from sglang.srt.layers.quantization.nvfp4_kv_cache import move_nvfp4_native_scales
+
+    slots = torch.zeros(1, dtype=torch.int64, device="cuda")
+    k = torch.zeros(1, 2, 16, 8, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError):
+        move_nvfp4_native_scales(k, k.clone(), slots[:0], slots)
+    for layout in (k[..., :2].contiguous(), k.transpose(1, 2), k[:, :, :0]):
+        with pytest.raises(ValueError):
+            move_nvfp4_native_scales(layout, layout.clone(), slots, slots)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
