@@ -699,6 +699,11 @@ class FutureMap:
             return
         if self.publish_ready is not None and stream_ordered:
             self._publish_fresh = False
+            if not _is_hip:
+                # H79 (SGLANG_OPT_H79_SEQ_ORDERED): the gather runs on the calling (forward)
+                # stream; this wait orders it after a publish made on any other stream too (a
+                # no-op dependency when the publish was on this stream).
+                self.publish_ready.wait()
         elif self.publish_ready is not None:
             if _DEBUG_ASSERT:
                 # Consume-once: every event wait must be re-armed by a fresh
