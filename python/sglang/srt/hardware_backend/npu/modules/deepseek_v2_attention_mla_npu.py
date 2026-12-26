@@ -30,6 +30,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     dcp_extend_gathers_kv,
     dcp_issue_gather_chunks,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_redistribute_heads,
@@ -456,6 +457,9 @@ def forward_dsa_prepare_npu(
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
+    # Set by the alt-stream NoPE overlap branch below; when True the
+    # indexer already ran inside it and must not run again.
+    _alt_overlap_did_indexer = False
     if mla_preprocess_used:
         (
             q_pe,
@@ -470,6 +474,66 @@ def forward_dsa_prepare_npu(
         ) = npu_mla_preprocess(
             m, hidden_states, positions, forward_batch, zero_allocator
         )
+    elif (
+        is_npu_arch35()
+        # SGLANG_NPU_USE_MULTI_STREAM is the single opt-in switch for this
+        # overlap: m.alt_stream alone must not enable it. Stock models may
+        # allocate auxiliary streams unconditionally for their own overlaps
+        # (e.g. KimiK3LinearModel on non-HIP platforms), and those streams
+        # must not silently turn this NPU-specific decode overlap on.
+        and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+        and m.alt_stream is not None
+        and m.rotary_emb is None
+        # The indexer shares m.alt_stream; if it applies RoPE itself
+        # (rope_head_dim > 0) it queues wq_b + q_rope onto that same stream
+        # behind this overlap, stalling the indexer instead. Only overlap
+        # when the indexer is RoPE-free too.
+        and getattr(m.indexer, "rotary_emb", None) is None
+        and forward_batch.forward_mode.is_decode_or_idle()
+        and not (_use_ag_after_qlora and input_on_attn_tp_slices)
+        and not dsa_use_prefill_cp(forward_batch)
+        and (not m.skip_topk or (m.is_nextn and prev_topk_indices is None))
+    ):
+        # Decode-only multi-stream overlap for NoPE DSA layers: run q_b_proj +
+        # batch_matmul_transpose(q_nope, w_kc) + kv_a_layernorm on alt_stream
+        # underneath m.indexer(hidden_states, q_lora, ...) on the main stream.
+        fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
+        q_raw, latent_cache = fused_qkv_a_proj_out.split(
+            [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
+        )
+        q_lora = m.q_a_layernorm(q_raw)
+        _main_stream = torch.npu.current_stream()
+        m.alt_stream.wait_stream(_main_stream)
+        with torch.npu.stream(m.alt_stream):
+            q = _project_q(m, q_lora, replicate)
+            q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
+            w_kc = m.w_kc_qrep if replicate else m.w_kc
+            q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
+            k_nope, k_pe = latent_cache.unsqueeze(1).split(
+                [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
+            )
+            k_nope = m.kv_a_layernorm(k_nope)
+            # fused_qkv_a_proj_out and q_lora were allocated on the main
+            # stream and are read here; the alt-stream outputs below are
+            # consumed on the main stream after wait_event.
+            fused_qkv_a_proj_out.record_stream(m.alt_stream)
+            q_lora.record_stream(m.alt_stream)
+            _alt_event = m.alt_stream.record_event()
+        topk_indices = m.indexer(
+            hidden_states,
+            q_lora,
+            positions,
+            forward_batch,
+            m.layer_id,
+            input_on_attn_tp_slices,
+            dynamic_scale,
+        )
+        _main_stream.wait_event(_alt_event)
+        # Allocated on alt_stream, consumed on the main stream below.
+        q_nope_out.record_stream(_main_stream)
+        q_pe.record_stream(_main_stream)
+        k_nope.record_stream(_main_stream)
+        _alt_overlap_did_indexer = True
     else:
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
         # NoPE layers (skip_rope=True, rotary_emb=None; Kimi K2/K3, GLM-5.3
@@ -565,15 +629,16 @@ def forward_dsa_prepare_npu(
             )
 
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
-        topk_indices = m.indexer(
-            hidden_states,
-            q_lora,
-            positions,
-            forward_batch,
-            m.layer_id,
-            input_on_attn_tp_slices,
-            dynamic_scale,
-        )
+        if not _alt_overlap_did_indexer:
+            topk_indices = m.indexer(
+                hidden_states,
+                q_lora,
+                positions,
+                forward_batch,
+                m.layer_id,
+                input_on_attn_tp_slices,
+                dynamic_scale,
+            )
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
