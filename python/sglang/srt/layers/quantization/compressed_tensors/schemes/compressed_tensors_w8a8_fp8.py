@@ -5,6 +5,7 @@
 from typing import Callable, Optional
 
 import torch
+import torch.nn.functional as F
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 from torch.nn import Parameter
 
@@ -184,7 +185,10 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 weight_scale = layer.weight_scale.data
 
             if _use_aiter:
-                # keep the weight as (N, K)
+                # keep the weight as (N, K); AITER needs K to be a multiple of 128
+                pad_k = -weight.shape[1] % 128
+                if pad_k:
+                    weight = F.pad(weight, (0, pad_k))
                 layer.weight = Parameter(
                     shuffle_weight(weight, (16, 16)), requires_grad=False
                 )
@@ -297,7 +301,10 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 input_scale=x[1],
                 bias=bias,
             )
-        if isinstance(x, tuple):
+        # AITER's per-channel GEMM below takes the tuple itself: its weight is
+        # shuffled and its input scale is per token.
+        aiter_channel = _use_aiter and self.strategy == QuantizationStrategy.CHANNEL
+        if isinstance(x, tuple) and not aiter_channel:
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
             # x = (fp8_input, per_tensor_input_scale[, orig_dtype]).
             # apply_fp8_linear detects the fp8 dtype and skips re-quantizing;
@@ -325,7 +332,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 bias=bias,
             )
 
-        if _use_aiter and self.strategy == QuantizationStrategy.CHANNEL:
+        if aiter_channel:
             return apply_fp8_ptpc_linear(
                 input=x,
                 weight=layer.weight,
