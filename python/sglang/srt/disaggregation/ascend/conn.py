@@ -8,8 +8,7 @@ import numpy.typing as npt
 from sglang.srt.disaggregation.ascend.transfer_engine import AscendTransferEngine
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.negotiation import LEGACY_VERSIONS
-from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
-from sglang.srt.disaggregation.mooncake.buffers import group_units
+from sglang.srt.disaggregation.common.utils import contiguous_units
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVBootstrapServer,
     MooncakeKVManager,
@@ -149,11 +148,6 @@ class AscendKVManager(MooncakeKVManager):
                 dst_keys=peer.keys.kv,
             )
 
-        # Group by indices
-        prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
-            prefill_kv_indices, dst_kv_indices
-        )
-
         src_entries = list(range(len(self.kv_args.kv_data_ptrs)))
         dst_entries = list(range(num_dst_kv_entries))
         # Layer-split prefill reports owned-only entries while
@@ -205,7 +199,7 @@ class AscendKVManager(MooncakeKVManager):
                 for layer_id in src_entries
             ]
 
-        kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
+        kv_units = contiguous_units(prefill_kv_indices, dst_kv_indices)
         local_kv_keys = self._local_keys.kv
         peer_kv_keys = peer.keys.kv
 
@@ -213,7 +207,7 @@ class AscendKVManager(MooncakeKVManager):
             return Copy(
                 src=local_kv_keys[src_entry],
                 dst=peer_kv_keys[dst_entry],
-                ranges=kv_units * item_len,
+                ranges=kv_units * np.uint64(int(item_len)),
             )
 
         # Worker function for processing a single layer
