@@ -42,6 +42,7 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.mem_cache.decode_tracking import (
     resolve_verify_track_indices,
+    verify_can_cross_boundary,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -52,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.speculative.verify_progress import max_decode_span
 from sglang.srt.utils import (
     is_cuda,
     is_npu,
@@ -1110,6 +1112,23 @@ def _verify_commit_step_indices(
     return last_correct_step_indices, mamba_steps_to_track
 
 
+def _mamba_track_commit_required(batch: ScheduleBatch) -> bool:
+    """Whether any request's accepted window can cross a track interval."""
+    if batch.mamba_track_indices is None:
+        return False
+    reqs = getattr(batch, "reqs", None)
+    if reqs is None:
+        # Post-verify graph batch views do not retain host request lengths.
+        return True
+    interval = mamba_track_grid(batch.tree_cache.page_size)
+    # The device picks the crossing step from seq_lens, which lead
+    # kv_committed_len by up to one verify under overlap.
+    return any(
+        verify_can_cross_boundary(req, interval, max_decode_span(batch.spec_algorithm))
+        for req in reqs
+    )
+
+
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
     batch: ScheduleBatch,
@@ -1139,6 +1158,10 @@ def commit_mamba_states_after_verify(
     if batch.forward_mode.is_idle() or accept_index.numel() == 0:
         return
 
+    mamba_track_indices = batch.mamba_track_indices
+    if not _mamba_track_commit_required(batch):
+        mamba_track_indices = None
+
     mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
     bs = accept_lens.shape[0]
     by_request_unit = (
@@ -1146,7 +1169,7 @@ def commit_mamba_states_after_verify(
     )
     if state_slots is None and by_request_unit:
         state_slots = model_runner.attn_backend.forward_state_slots(
-            bs, batch.mamba_track_indices
+            bs, mamba_track_indices
         )
     src_indices_raw = verify_scratch_source_rows(
         by_request_unit=by_request_unit,
@@ -1173,6 +1196,8 @@ def commit_mamba_states_after_verify(
         )
     else:
         last_correct_step_indices, mamba_steps_to_track = prepared_step_indices
+    if mamba_track_indices is None:
+        mamba_steps_to_track = None
 
     built = built_megakernel(model_runner.model)
     if isinstance(built, SupportsRecurrentCommit):
@@ -1182,10 +1207,10 @@ def commit_mamba_states_after_verify(
 
         if state_slots is None:
             state_slots = model_runner.attn_backend.forward_state_slots(
-                bs, batch.mamba_track_indices
+                bs, mamba_track_indices
             )
         working = state_slots.working[:bs]
-        track = None if batch.mamba_track_indices is None else state_slots.track[:bs]
+        track = None if mamba_track_indices is None else state_slots.track[:bs]
         io = RecurrentCommitIO(
             state_slots=working,
             track_slots=track,
@@ -1224,10 +1249,10 @@ def commit_mamba_states_after_verify(
         # indexed by the request units the forward resolved.
         if state_slots is None:
             state_slots = model_runner.attn_backend.forward_state_slots(
-                bs, batch.mamba_track_indices
+                bs, mamba_track_indices
             )
         replay_state_indices = state_slots.working[:bs]
-        if batch.mamba_track_indices is not None:
+        if mamba_track_indices is not None:
             replay_track_indices = state_slots.track[:bs]
 
     if mamba_pool is not None and mamba_pool.replayssm_is_mamba2:
@@ -1368,7 +1393,7 @@ def commit_mamba_states_after_verify(
     if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
         attn_backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct_step_indices,
-            mamba_track_indices=batch.mamba_track_indices,
+            mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             model=model_runner.model,
             req_pool_indices=batch.req_pool_indices[:bs],
