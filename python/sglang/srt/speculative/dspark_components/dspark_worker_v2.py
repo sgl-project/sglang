@@ -100,28 +100,16 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
-from sglang.srt.speculative.online_acceptance_estimator import (
-    OnlineAcceptanceEstimator,
-)
+from sglang.srt.speculative.online_acceptance_estimator import OnlineAcceptanceEstimator
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
-from sglang.srt.speculative.spec_sampling_mask import (
-    SpeculativeSamplingMaskCapture,
-)
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
-from sglang.srt.speculative.spec_utils import (
-    draft_pp_context,
-    draft_tp_context,
-)
-from sglang.srt.utils import (
-    is_cuda,
-    is_cuda_alike,
-    is_hip,
-    is_npu,
-)
+from sglang.srt.speculative.spec_utils import draft_pp_context, draft_tp_context
+from sglang.srt.utils import is_cuda, is_cuda_alike, is_hip, is_npu
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -251,8 +239,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
 
         self._draft_is_moe = draft_uses_compressed_kv_attention()
+        draft_config = target_worker.model_runner.spec_aux_config.draft_model_config
         draft_spec = model_draft_parallel_spec(
-            target_worker.model_runner.spec_aux_config.draft_model_config,
+            draft_config,
             spec_algorithm=target_worker.model_runner.spec_algorithm,
             dspark_is_moe=self._draft_is_moe,
         )
@@ -277,46 +266,45 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
         quarot_scope = nullcontext()
-        quarot_config = None
-        apply_quarot_to_draft = envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.get()
-        if apply_quarot_to_draft and not _is_npu:
+        glm_quarot_enabled = envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.get()
+        if glm_quarot_enabled and not _is_npu:
             logger.warning_once(
                 "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
                 "applied because this is not an NPU runtime."
             )
-        elif apply_quarot_to_draft and self._draft_is_moe:
+        elif glm_quarot_enabled and self._draft_is_moe:
             logger.warning_once(
                 "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
                 "applied because the QuaRot adapter supports dense drafts only."
             )
-        elif apply_quarot_to_draft:
+        elif _is_npu and not self._draft_is_moe:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                build_glm_dspark_quarot_config,
-                glm_dspark_quarot_scope,
-                validate_glm_dspark_quarot_draft_loader,
+                build_dspark_quarot_config,
+                dspark_quarot_scope,
+                validate_dspark_quarot_draft_loader,
             )
 
-            quarot_config = build_glm_dspark_quarot_config(
+            quarot_config = build_dspark_quarot_config(
                 device=self.device,
-                enabled=apply_quarot_to_draft,
                 target_model_config=target_worker.model_runner.model_config,
                 target_model=target_worker.model_runner.model,
+                draft_model_config=draft_config,
             )
-            if quarot_config is None:
+            if glm_quarot_enabled and quarot_config is None:
                 logger.warning_once(
                     "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
                     "applied because the target is not a supported GLM DSA "
                     "ModelSlim model."
                 )
-            else:
-                validate_glm_dspark_quarot_draft_loader(
+            if quarot_config is not None:
+                validate_dspark_quarot_draft_loader(
                     load_format=(
                         server_args.speculative_draft_load_format
                         or server_args.load_format
                     ),
                     weight_cache_mode=server_args.weight_cache_mode,
                 )
-            quarot_scope = glm_dspark_quarot_scope(quarot_config)
+                quarot_scope = dspark_quarot_scope(quarot_config)
 
         # Inside the draft scope the context answers the draft's narrowed rank.
         self._target_tp_rank = get_parallel().tp_rank
@@ -343,13 +331,10 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                log_glm_dspark_quarot_runtime_status,
+                log_dspark_quarot_runtime_status,
             )
 
-            log_glm_dspark_quarot_runtime_status(
-                requested=apply_quarot_to_draft,
-                draft_model=self.draft_model,
-            )
+            log_dspark_quarot_runtime_status(draft_model=self.draft_model)
 
         # The mask token is input-only (it is embedded, never sampled), so its
         # bound is the embedding-table row count: the PADDED vocab when the

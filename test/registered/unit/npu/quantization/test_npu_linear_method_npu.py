@@ -11,7 +11,9 @@ import torch
 # Initialize the quantization package first: linear_method_npu imports
 # base_config -> quantization.__init__ -> modelslim -> linear_method_npu.
 import sglang.srt.layers.quantization  # noqa: F401
-from sglang.srt.layers.linear import RowParallelLinear
+from sglang.srt.layers import linear
+from sglang.srt.layers.linear import ReplicatedLinear, RowParallelLinear
+from sglang.srt.layers.quantization import fp8
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -243,6 +245,67 @@ class TestW8A8Int8Dynamic(CustomTestCase):
         ):
             out = method.apply(layer, x)
         self.assertEqual(out.shape, (2, 3, 8))
+
+
+class TestSerializedMXFP8(CustomTestCase):
+    def _layer(self, config, arch35=True, prefix="proj"):
+        with (
+            patch.object(fp8, "is_npu", return_value=True),
+            patch.object(fp8, "is_npu_arch35", return_value=arch35),
+        ):
+            return ReplicatedLinear(
+                64,
+                2,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                prefix=prefix,
+            )
+
+    def test_tp8_qkv_scale_shards_replicate_kv_heads(self):
+        config = fp8.Fp8Config.from_config(
+            {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
+        )
+        q = torch.arange(120, 136, dtype=torch.uint8).reshape(8, 2)
+        k, v = q[:4] - 8, q[:4] + 16
+        for rank in range(8):
+            group = SimpleNamespace(rank_in_group=rank, world_size=8)
+            with (
+                self.subTest(rank=rank),
+                patch.object(fp8, "is_npu", return_value=True),
+                patch.object(fp8, "is_npu_arch35", return_value=True),
+                patch.object(
+                    linear, "get_parallel", return_value=SimpleNamespace(tp_group=group)
+                ),
+            ):
+                layer = linear.QKVParallelLinear(
+                    64, 1, 8, 4, bias=False, quant_config=config
+                )
+                param = layer.weight_scale_inv
+                expected = torch.stack((q[rank], k[rank // 2], v[rank // 2]))
+                for dtype in (torch.uint8, torch.float8_e8m0fnu):
+                    with self.subTest(dtype=dtype):
+                        param.zero_()
+                        for shard, raw in zip("qkv", (q, k, v)):
+                            param.weight_loader(param, raw.view(dtype), shard)
+                        self.assertTrue(torch.equal(param, expected))
+
+    def test_online_and_other_architectures_keep_existing_dispatch(self):
+        online = fp8.Fp8Config(use_mxfp8=True)
+        serialized = fp8.Fp8Config.from_config(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": ["fc"],
+            }
+        )
+        for layer in (self._layer(online), self._layer(serialized, arch35=False)):
+            self.assertIsInstance(layer.quant_method, lm.NPUMXFP8LinearMethod)
+            self.assertEqual(layer.weight.dtype, torch.bfloat16)
+            self.assertFalse(hasattr(layer, "weight_scale_inv"))
+        ignored = self._layer(serialized, prefix="fc")
+        self.assertEqual(ignored.weight.dtype, torch.bfloat16)
+        self.assertFalse(hasattr(ignored, "weight_scale_inv"))
 
 
 class TestMXFP8(CustomTestCase):

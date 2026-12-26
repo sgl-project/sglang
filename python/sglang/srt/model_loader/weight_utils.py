@@ -295,6 +295,18 @@ def _read_safetensors_header_keys(path: str) -> Set[str]:
     return {k for k in header if k != "__metadata__"}
 
 
+def read_safetensors_weight_map(index_file: str | Path) -> dict[str, str]:
+    """Read the tensor-to-shard mapping without opening any weight files."""
+    with open(index_file, encoding="utf-8") as f:
+        return json.load(f).get("weight_map") or {}
+
+
+def read_safetensors_tensor(path: str | Path, key: str) -> torch.Tensor:
+    """Load one named CPU tensor without materializing the rest of its shard."""
+    with safetensors.safe_open(str(path), framework="pt", device="cpu") as f:
+        return f.get_tensor(key)
+
+
 def inspect_safetensors_tensor_names(
     model_path: str,
     revision: Optional[str] = None,
@@ -325,8 +337,7 @@ def inspect_safetensors_tensor_names(
                 )
                 index_path = index_files[0] if index_files else ""
             if index_path and os.path.isfile(index_path):
-                with open(index_path) as f:
-                    weight_map = json.load(f).get("weight_map") or {}
+                weight_map = read_safetensors_weight_map(index_path)
                 if weight_map:
                     return set(weight_map.keys())
 
@@ -346,8 +357,7 @@ def inspect_safetensors_tensor_names(
             cache_dir=cache_dir,
         )
         if isinstance(cached_index, str) and os.path.isfile(cached_index):
-            with open(cached_index) as f:
-                weight_map = json.load(f).get("weight_map") or {}
+            weight_map = read_safetensors_weight_map(cached_index)
             if weight_map:
                 return set(weight_map.keys())
 
@@ -373,8 +383,7 @@ def inspect_safetensors_tensor_names(
                     revision=revision,
                     cache_dir=cache_dir,
                 )
-            with open(index_file) as f:
-                weight_map = json.load(f).get("weight_map") or {}
+            weight_map = read_safetensors_weight_map(index_file)
             if weight_map:
                 return set(weight_map.keys())
         except Exception:

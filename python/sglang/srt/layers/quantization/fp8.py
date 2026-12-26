@@ -121,12 +121,7 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import (
-    get_exec,
-    get_model,
-    get_parallel,
-    get_platform,
-)
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -480,6 +475,18 @@ class Fp8Config(QuantizationConfig):
                     NPUMXFP8LinearMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized and is_npu_arch35():
+                    from sglang.srt.layers.quantization.modelslim.modelslim import (
+                        ModelSlimLinearMethod,
+                    )
+                    from sglang.srt.layers.quantization.modelslim.schemes import (
+                        ModelSlimMXFP8Scheme,
+                    )
+
+                    layer.scheme = ModelSlimMXFP8Scheme(scale_name="weight_scale_inv")
+                    # Retain native TP loading without changing other ModelSlim layers.
+                    layer.scheme.requires_weight_loader_v2 = True
+                    return ModelSlimLinearMethod(self)
                 return NPUMXFP8LinearMethod(self)
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):

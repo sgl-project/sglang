@@ -65,7 +65,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 model.embed_tokens = nn.Embedding(8, 4)
                 with torch.no_grad():
                     model.embed_tokens.weight.copy_(torch.arange(32).reshape(8, 4))
-                model._glm_dspark_quarot_config = object()
+                model._dspark_quarot_config = object()
                 capture = _CaptureLayer()
                 model.layers = nn.ModuleList([capture])
                 forwarded = []

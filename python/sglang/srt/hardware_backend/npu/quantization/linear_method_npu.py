@@ -210,7 +210,7 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     """NPU MXFP8 linear method for LLM (SRT) models.
 
     Shared kernel for both the online config path (``--quantization mxfp8``) and
-    the offline ModelSlimMXFP8Scheme (which delegates to this as ``self.kernel``).
+    the offline MXFP8 scheme (which delegates to this as ``self.kernel``).
     process_weights_after_loading branches on weight dtype: FP16/BF16 weights are
     quantised to MXFP8 at load time (online); pre-quantised float8_e4m3fn weights
     are only re-laid-out (offline). Inference: dynamic MXFP8 activation quant +
@@ -235,15 +235,16 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             **extra_weight_attrs,
         )
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+    def process_weights_after_loading(
+        self, layer: torch.nn.Module, *, scale_name: str = "weight_scale"
+    ) -> None:
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: weight is already MXFP8-quantised and
-            # layer.weight_scale holds one uint8 scale per 32 input elements.
+            # Both checkpoint formats store one UE8M0 byte per 32 inputs.
             # Pair the scales for the NPU kernel, padding an odd final count
             # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
-            n_dim, k_dim = layer.weight_scale.data.shape
-            scale_data = layer.weight_scale.data
+            scale_data = getattr(layer, scale_name).data
+            n_dim, k_dim = scale_data.shape
             if k_dim % 2 != 0:
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
@@ -252,10 +253,10 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             layer.weight_scale_inv = Parameter(
                 scale.transpose(0, 1), requires_grad=False
             )
-            # weight_scale is now folded into weight_scale_inv (which keeps the
-            # underlying storage alive via its view); drop the stale parameter so
-            # it doesn't linger in named_parameters() / state_dict().
-            del layer.weight_scale
+            if scale_name == "weight_scale_inv":
+                layer.weight_scale_inv.format_ue8m0 = True
+            else:
+                del layer.weight_scale
         else:
             # Online path: quantise FP16/BF16 weights to MXFP8 at load time.
             if weight.dtype not in (torch.float16, torch.bfloat16):

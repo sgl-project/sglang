@@ -10,9 +10,7 @@ import torch
 from sglang.kernels.ops.speculative.dspark.draft_params import (
     resolve_draft_params_by_slot_triton,
 )
-from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
-    MarkovGreedyStep,
-)
+from sglang.kernels.ops.speculative.dspark.dspark_draft_model import MarkovGreedyStep
 from sglang.kernels.ops.speculative.dspark.markov_sample import (
     FOLD_STREAMED_MAX_ROWS,
     MarkovFold,
@@ -34,9 +32,7 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
-from sglang.srt.speculative.online_acceptance_estimator import (
-    OnlineAcceptanceEstimator,
-)
+from sglang.srt.speculative.online_acceptance_estimator import OnlineAcceptanceEstimator
 from sglang.srt.speculative.spec_info import (
     SpeculativeAlgorithm,
     spec_scale_global_num_tokens,
@@ -562,8 +558,7 @@ class DraftBlockProposer:
             self.draft_model.embed_tokens
             if (
                 not self.sample_from_anchor
-                or getattr(self.draft_model, "_glm_dspark_quarot_config", None)
-                is not None
+                or getattr(self.draft_model, "use_draft_embedding_for_anchor", False)
             )
             else target_model.get_input_embeddings()
         )

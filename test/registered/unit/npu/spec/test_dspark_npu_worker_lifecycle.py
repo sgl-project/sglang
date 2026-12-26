@@ -18,7 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     scatter_compact_to_strided,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu import dspark_quarot
+from sglang.srt.hardware_backend.npu import draft_quarot, dspark_quarot
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -27,10 +27,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.models.dspark import DSparkConfidenceHead, VanillaMarkov
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
-from sglang.srt.speculative.dspark_components import (
-    dspark_verify,
-    dspark_worker_v2,
-)
+from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
 from sglang.test.ci.ci_register import register_npu_ci
@@ -137,14 +134,18 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         resolved_attention_backend="ascend",
     )
     plan = (
-        dspark_quarot.GlmDSparkQuaRotConfig("unused", 8, "unused") if quarot else None
+        dspark_quarot.GlmDSparkQuaRotAdapter(
+            draft_quarot.ModelSlimRotation("unused", 8)
+        )
+        if quarot
+        else None
     )
 
     def build(**kwargs):
         # Real eligibility and loading arithmetic have separate loader tests.
         # Check that worker startup keeps the plan scoped to draft building.
-        assert dspark_quarot.get_glm_dspark_quarot_config() is plan
-        draft._glm_dspark_quarot_config = plan
+        assert dspark_quarot.get_dspark_quarot_config() is plan
+        draft._dspark_quarot_config = plan
         return bundle
 
     config = CudaGraphConfig(
@@ -193,13 +194,11 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         ),
         patch.object(dspark_worker_v2, "get_dp_tp_group", return_value=group),
         patch.object(dspark_worker_v2, "build_draft_tp_worker", side_effect=build),
-        patch.object(
-            dspark_quarot, "build_glm_dspark_quarot_config", return_value=plan
-        ),
+        patch.object(dspark_quarot, "build_dspark_quarot_config", return_value=plan),
         patch.object(SpecTpSync, "available_memory_gb", return_value=8.0),
     ):
         worker = dspark_worker_v2.DSparkWorkerV2(args, 0, 0, target)
-        assert dspark_quarot.get_glm_dspark_quarot_config() is None
+        assert dspark_quarot.get_dspark_quarot_config() is None
         assert worker.gamma == 3 and worker.verify_num_draft_tokens == 4
         assert not hasattr(target_runner, "attn_backend")
         assert not worker._compact_attention_dp
