@@ -1304,6 +1304,55 @@ class TestAsyncEplbTransport(unittest.TestCase):
         for weight, buffer in zip(weights, buffers, strict=True):
             self.assertTrue(torch.equal(buffer, weight + 8))
 
+    def test_multi_round_p2p_borrows_large_staging_for_quantization(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+
+        # Two ranks swap six experts and permute two more locally.
+        old = list(range(16))
+        new = old[8:14] + [7, 6] + old[:6] + [15, 14]
+        peers = transport._make_comm_rank_lookup(old, new, 8)
+        plan = exchange._plan_exchange(old[:8], new[:8], peers, 0, 2, 8)
+        self.assertGreater(len(plan.rounds), 1)
+        fields = [
+            (torch.arange(8, dtype=torch.uint8)[:, None] + i * 16).repeat(1, width)
+            for i, width in enumerate([1, 2, 3, 65537, 4, 5, 6])
+        ]
+        buffers = [torch.empty_like(w) for w in fields]
+        batches = []
+
+        def transfer(ops):
+            # HCCL may still read the borrowed storage until the wait.
+            batches.append(len(ops))
+
+            def copy(send, recv):
+                return SimpleNamespace(wait=lambda: recv.copy_(send + 8))
+
+            return [copy(tx, rx) for tx, rx in zip(ops[::2], ops[1::2], strict=True)]
+
+        tensor = torch.tensor
+        with (
+            patch.object(
+                exchange.torch,
+                "tensor",
+                lambda data, *, pin_memory, **kw: tensor(data, **kw),
+            ),
+            patch.object(exchange.dist, "P2POp", lambda op, data, peer, group: data),
+            patch.object(exchange.dist, "batch_isend_irecv", transfer),
+        ):
+            rows = exchange.stage_exchange(
+                fields,
+                buffers,
+                plan,
+                None,
+                gather_indices=torch.empty(16, dtype=torch.int32),
+                use_all_to_all=False,
+                on_submitted=Mock(),
+            )
+        self.assertEqual(batches, [2 * len(plan.rounds)] + [2] * len(plan.rounds))
+        for src, dst in rows:
+            for i, buf in enumerate(buffers):
+                self.assertTrue((buf[src] == new[dst] + i * 16).all())
+
     def test_routing_error_still_waits_for_enqueued_fields(self):
         from sglang.srt.hardware_backend.npu.eplb import exchange
 

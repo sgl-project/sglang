@@ -417,6 +417,51 @@ def warm_up_exchange(send, recv, world_size, group, *, use_all_to_all):
             torch_npu.npu_scatter_nd_update_(source, picks[:, None], target)
 
 
+def _stage_small_fields(fields, plan: ExchangePlan, group, picks):
+    """Pack the narrow fields across rounds before reusing a large field's staging."""
+    rounds = plan.rounds
+    world_size = len(rounds[0].send_splits)
+    # All ranks must choose the same batches, including ranks with no sends.
+    if 2 * world_size * len(rounds) > _HCCL_BATCH_OP_LIMIT:
+        return fields
+    small, large = [], []
+    for weight, buffer in fields:
+        if weight.size(1) <= _SMALL_FIELD_BYTES:
+            small.append((weight, buffer))
+        else:
+            large.append((weight, buffer))
+    # With fewer fields, unpacking can cost more than the saved peer ops.
+    if len(small) < 6 or not large:
+        return fields
+
+    scratch = max((b for _, b in large), key=torch.Tensor.numel)
+    local = small[0][0].size(0)
+    widths = [w.size(1) for w, _ in small]
+    width = sum(widths)
+    # An expert may fan out to multiple peers. Bound sends by the total
+    # number of destination slots, never by this rank's share of the plan.
+    if (local + local * world_size + scratch.size(0)) * width > scratch.numel():
+        return fields
+
+    counts = [local, plan.local_start, rounds[-1].recv_rows.stop]
+    storage = scratch.view(-1)[: sum(counts) * width].view(-1, width)
+    packed, send, recv = storage.split(counts)
+    if len(send):
+        torch.cat([w for w, _ in small], dim=1, out=packed)
+        torch.index_select(packed, 0, picks[: len(send)], out=send)
+
+    ops = []
+    for tx, rx, src, dst in rounds:
+        _append_peer_ops(ops, send[src], recv[dst], tx, rx, group)
+    if ops:
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
+    if len(recv):
+        for (_, buffer), data in zip(small, recv.split(widths, dim=1), strict=True):
+            buffer[: len(recv)].copy_(data)
+    return large
+
+
 def stage_exchange(
     weights,
     buffers,
@@ -429,15 +474,23 @@ def stage_exchange(
 ):
     rounds, indices, local_start, rows = plan
     # A one-row rotation can run entirely on views, including on idle ranks.
-    # Only multi-row sends and resident copies need a device gather index.
+    # A packed batch can gather sends from multiple rounds at once.
     has_local_copies = local_start < len(indices)
-    if has_local_copies or any(sum(step.send_splits) > 1 for step in rounds):
+    multi_round_p2p = not use_all_to_all and len(rounds) > 1
+    if (
+        multi_round_p2p
+        or has_local_copies
+        or any(sum(step.send_splits) > 1 for step in rounds)
+    ):
         host = torch.tensor(indices, dtype=torch.int32, device="cpu", pin_memory=True)
         picks = gather_indices[: len(indices)]
         picks.copy_(host, non_blocking=True)
+    fields = list(zip(weights, buffers, strict=True))
+    if multi_round_p2p:
+        fields = _stage_small_fields(fields, plan, group, picks)
     # Each field has its own staging tail. Overlap the next field's gather
     # with HCCL, waiting only when we reuse the same field in a later round.
-    pending: list[list[dist.Work]] = [[] for _ in weights]
+    pending: list[list[dist.Work]] = [[] for _ in fields]
     for send_splits, recv_splits, send_rows, recv_rows in rounds:
         count = send_rows.stop - send_rows.start
         # Every field shares the same row selection. A single row can be
@@ -452,11 +505,11 @@ def stage_exchange(
         # small scale, offset and bias rows in one batch without packing.
         batch_small = (
             not use_all_to_all
-            and 2 * len(send_splits) * len(weights) <= _HCCL_BATCH_OP_LIMIT
+            and 2 * len(send_splits) * len(fields) <= _HCCL_BATCH_OP_LIMIT
         )
         small_ops = []
         first_small = None
-        for i, (weight, buffer) in enumerate(zip(weights, buffers, strict=True)):
+        for i, (weight, buffer) in enumerate(fields):
             for work in pending[i]:
                 work.wait()
             send = weight[source] if count == 1 else buffer[source]
