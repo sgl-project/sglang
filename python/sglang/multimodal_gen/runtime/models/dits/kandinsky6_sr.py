@@ -11,6 +11,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, residual_gate_fp32
 from sglang.multimodal_gen.configs.models.dits.kandinsky6_sr import (
     WIDE_INPUT_INSTRUCT_TYPES,
     Kandinsky6SRArchConfig,
@@ -50,6 +51,9 @@ logger = init_logger(__name__)
 _ARCH_CONFIG_DEFAULTS = Kandinsky6SRDitConfig().arch_config
 _BLOCK_CONTAINERS = ("visual_transformer_blocks",)
 _TIME_EMBEDDING_NAMES = ("time_embeddings", "motion_embeddings", "lq_noise_embeddings")
+_SR_RESIDUAL_GATE = BitExactFusionGate(
+    "Kandinsky 6 SR residual gate", per_signature=True
+)
 
 
 def _is_sr_transformer_block(name: str, module: object) -> bool:
@@ -61,6 +65,27 @@ def _modulate(
 ) -> torch.Tensor:
     """fp32 ``LN(x) * (scale + 1) + shift`` (no cast back: the caller picks the dtype)."""
     return norm(x.float(), shift=shift, scale=scale)
+
+
+def _residual_gate(
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    """fp32 ``residual + gate.float() * update.float()`` in one verified pass."""
+    return _SR_RESIDUAL_GATE.run(
+        lambda: residual_gate_fp32(residual, update, gate),
+        lambda: residual + gate.float() * update.float(),
+        sig=(
+            residual.device,
+            residual.shape,
+            residual.dtype,
+            update.dtype,
+            gate.dtype,
+        ),
+        equal=lambda fused, eager: torch.equal(
+            fused.view(torch.int32), eager.view(torch.int32)
+        ),
+        logger=logger,
+    )
 
 
 class Kandinsky6SRRoPE3D(Kandinsky6RoPE3D):
@@ -93,12 +118,12 @@ class Kandinsky6SRDecoderBlock(Kandinsky6TransformerBlock):
         out = self.self_attention(
             out.to(compute_dtype), rotary_emb=rope, attn_mask_meta=attn_mask_meta
         )
-        visual_embed = visual_embed.float() + gate.float() * out.float()
+        visual_embed = _residual_gate(visual_embed.float(), out, gate)
 
         shift, scale, gate = torch.chunk(ff_params, 3, dim=-1)
         out = _modulate(self.feed_forward_norm, visual_embed, shift, scale)
         out = self.feed_forward(out.to(compute_dtype))
-        return visual_embed + gate.float() * out.float()
+        return _residual_gate(visual_embed, out, gate)
 
 
 class Kandinsky6SRTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):

@@ -76,7 +76,9 @@ def residual_gate_fp32(
     """Compute ``(x.float() + gate.float() * update.float()).to(x.dtype)``.
 
     Unlike ``residual_gate_add``, the product is not rounded to BF16/FP16.
-    The CUDA path accepts contiguous [B,S,D] and a [B or 1,1,D] gate.
+    The CUDA path accepts contiguous [B,S,D] and a [B or 1,1,D] gate. An FP32
+    residual may also pair with a BF16/FP16 update (and a gate in either
+    dtype) and still returns FP32.
     """
     if (
         x.is_cuda
@@ -87,8 +89,14 @@ def residual_gate_fp32(
         and x.is_contiguous()
         and update.is_contiguous()
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and update.dtype == x.dtype
-        and gate.dtype in (x.dtype, torch.float32)
+        and (
+            update.dtype == x.dtype
+            or (
+                x.dtype == torch.float32
+                and update.dtype in (torch.float16, torch.bfloat16)
+            )
+        )
+        and gate.dtype in (x.dtype, update.dtype, torch.float32)
         and gate.device == update.device == x.device
         and gate.ndim == 3
         and gate.shape[0] in (1, x.shape[0])
