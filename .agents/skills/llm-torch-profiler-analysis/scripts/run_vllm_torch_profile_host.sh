@@ -6,20 +6,20 @@ usage() {
 Usage:
   run_vllm_torch_profile_host.sh \
     --model Qwen/Qwen3-8B \
-    --run-dir /data/bbuf/validate/unified_llm_profiler_skill/runs/example_vllm_formal \
+    --run-dir /path/to/runs/example_vllm_formal \
     --port 31088 \
     --gpus 1
 
   run_vllm_torch_profile_host.sh \
     --model openai/gpt-oss-20b \
-    --run-dir /data/bbuf/validate/unified_llm_profiler_skill/runs/example_vllm_4gpu \
+    --run-dir /path/to/runs/example_vllm_4gpu \
     --port 31088 \
     --gpus 2,3,4,5 \
     --tensor-parallel-size 4
 
 Options:
   --model TEXT                   Hugging Face model id.
-  --run-dir PATH                Shared /data directory for logs and traces.
+  --run-dir PATH                Shared directory for logs and traces.
   --port INT                    Host port for vllm serve.
   --gpus TEXT                   CUDA_VISIBLE_DEVICES value, for example 1 or 2,3,4,5.
   --gpu TEXT                    Alias for --gpus.
@@ -45,9 +45,10 @@ Options:
 
 Environment:
   HF_TOKEN or HUGGINGFACE_HUB_TOKEN must be set.
+  Optional: HF_CACHE (defaults to ~/.cache/huggingface).
 
 Notes:
-  - Run this on the H100 host, not inside `sglang_bbuf`.
+  - Run this on the GPU host, outside any container.
   - This uses the vLLM torch-profiler flow: `--profiler-config`, then POST
     `/start_profile` and `/stop_profile`.
   - Default capture is two labeled profiles: prefill 4090->1 and decode 1->2048.
@@ -57,7 +58,7 @@ EOF
 }
 
 IMAGE="vllm/vllm-openai:latest"
-HF_CACHE="/data/.cache/huggingface"
+HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"
 GPU_MEMORY_UTIL=0.90
 MAX_MODEL_LEN=4096
 TP_SIZE=""
@@ -233,7 +234,7 @@ if [[ -z "$CONTAINER_NAME" ]]; then
   fi
 fi
 
-docker exec sglang_bbuf bash -lc "mkdir -p '$PROFILE_DIR'"
+mkdir -p "$PROFILE_DIR"
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
 profiler_config=$(python3 - <<PY
@@ -333,9 +334,9 @@ python3 "$SCRIPT_DIR/probe_llm_server.py" \
   --framework vllm \
   --url "http://127.0.0.1:${PORT}" \
   --model "$MODEL" \
-  | docker exec -i sglang_bbuf bash -lc "cat > '$BENCHMARK_PATH'" >/dev/null
+  > "$BENCHMARK_PATH"
 
-docker logs "$CONTAINER_NAME" 2>&1 | docker exec -i sglang_bbuf bash -lc "cat > '$LOG_PATH'" || true
+docker logs "$CONTAINER_NAME" > "$LOG_PATH" 2>&1 || true
 sed -n '1,240p' "$ANALYSIS_PATH"
 echo "PROFILE_DIR=$PROFILE_DIR"
 echo "LOG_PATH=$LOG_PATH"

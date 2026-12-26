@@ -13,12 +13,14 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+    DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_utils import draft_top1_proposal
 
 from ..attention_methods.dense_attention import DEFAULT_DEVICE
 from ..attention_methods.dense_attention import DEFAULT_DEVICE as DENSE_DEFAULT_DEVICE
@@ -346,8 +348,12 @@ def run_mla_draft_extend_v2_cuda_graph_case(
 
 def _assert_draft_extend_v2_outputs_close(actual, expected, settings) -> None:
     # DRAFT_EXTEND_V2 graph runner anchors selected-row next_token_logits and
-    # hidden_states. Selected-row topk_p / topk_index remain worker-owned and
-    # are computed after replay, so compare only what the graph anchors.
+    # hidden_states. With topk 1 on CUDA it also returns the top-1 proposal
+    # (captures_top1): the eager path's ops on the same logits.
+    if isinstance(actual, DraftExtendLogitsOutput) and actual.topk_index is not None:
+        topk_p, topk_index = draft_top1_proposal(actual.next_token_logits)
+        torch.testing.assert_close(actual.topk_index, topk_index, rtol=0, atol=0)
+        torch.testing.assert_close(actual.topk_p, topk_p, rtol=0, atol=0)
     torch.testing.assert_close(
         actual.next_token_logits,
         expected.next_token_logits,

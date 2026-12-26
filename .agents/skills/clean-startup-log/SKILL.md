@@ -1,6 +1,6 @@
 ---
 name: clean-startup-log
-description: Audit SGLang startup logs, save evidence, and propose cleanup for user review. With no arguments, run Qwen3-8B at TP1 and TP2 plus gpt-oss-20b at TP1.
+description: "Audit SGLang startup logs and propose cleanup (default: Qwen3-8B TP1/TP2, gpt-oss-20b TP1)."
 disable-model-invocation: true
 ---
 
@@ -12,7 +12,7 @@ launch servers.
 
 ## Default runs
 
-A bare `$clean-startup-log` invocation runs these cases sequentially without
+A bare `clean-startup-log` skill invocation runs these cases sequentially without
 asking for commands. Explicit commands, models, or TP sizes replace this matrix.
 
 | Case / log filename | Command |
