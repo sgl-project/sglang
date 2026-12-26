@@ -241,6 +241,8 @@ _EXPORTS: dict[str, str] = {
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
+    "can_use_dwd_qk_rmsnorm_rotate": "rope.minimax_h3_dwd_qk_norm_rope_triton",
+    "dwd_qk_rmsnorm_rotate_bitexact": "rope.minimax_h3_dwd_qk_norm_rope_triton",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
@@ -661,6 +663,9 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+_register(
+    "dwd_qk_rmsnorm_rotate_bitexact", KernelBackend.TRITON, op="dwd_qk_rmsnorm_rotate"
+)
 
 
 def __getattr__(name: str) -> Any:
