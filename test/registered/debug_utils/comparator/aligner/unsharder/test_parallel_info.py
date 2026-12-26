@@ -94,6 +94,22 @@ class TestNormalizeParallelInfo:
             ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
         }
 
+    def test_sglang_attn_cp_info(self) -> None:
+        """attn_cp_rank/size from sglang_parallel_info is extracted as ATTN_CP."""
+        meta = {
+            "sglang_parallel_info": {
+                "attn_cp_rank": 1,
+                "attn_cp_size": 4,
+                "attn_tp_rank": 0,
+                "attn_tp_size": 2,
+            }
+        }
+        result = normalize_parallel_info(meta)
+        assert result == {
+            ParallelAxis.ATTN_CP: AxisInfo(axis_rank=1, axis_size=4),
+            ParallelAxis.ATTN_TP: AxisInfo(axis_rank=0, axis_size=2),
+        }
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -104,6 +104,60 @@ class TestComputeReordererPlans:
             )
             assert plans == []
 
+    def test_compute_reorderer_plans_interleave_seq(self) -> None:
+        """s[cp:interleave] produces an InterleaveToNaturalParams plan."""
+        dim_specs = parse_dims("b s[cp:interleave] h[tp]").dims
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_rank_zero()
+        plans = compute_reorderer_plans(
+            dim_specs=dim_specs, parallel_infos=parallel_infos
+        )
+
+        assert len(plans) == 1
+        assert plans[0].params.op == "interleave_to_natural"
+        assert plans[0].params.dim_name == "s"
+        assert plans[0].params.cp_size == 2
+
+    def test_compute_reorderer_plans_interleave_thd(self) -> None:
+        """t[cp:interleave] and t[attn_cp:interleave] work with or without seq_lens."""
+        for dims_str, axis, seq_lens in [
+            ("t[cp:interleave] h[tp]", ParallelAxis.CP, None),
+            ("t[cp:interleave] h[tp]", ParallelAxis.CP, [7, 3]),
+            ("t[attn_cp:interleave] h[attn_tp]", ParallelAxis.ATTN_CP, [7, 3]),
+        ]:
+            dim_specs = parse_dims(dims_str).dims
+            parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
+                {axis: AxisInfo(axis_rank=0, axis_size=4)}
+            ]
+            plans = compute_reorderer_plans(
+                dim_specs=dim_specs,
+                parallel_infos=parallel_infos,
+                thd_global_seq_lens=seq_lens,
+            )
+            assert len(plans) == 1
+            assert plans[0].params.op == "interleave_to_natural"
+            assert plans[0].params.dim_name == "t"
+            assert plans[0].params.cp_size == 4
+
+    def test_interleave_non_seq_dim_raises(self) -> None:
+        """Interleave on non-sequence/non-token dim raises ValueError."""
+        dim_specs = parse_dims("h[cp:interleave] d").dims
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
+            {ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2)},
+        ]
+        with pytest.raises(ValueError, match="only supported on sequence dims"):
+            compute_reorderer_plans(dim_specs=dim_specs, parallel_infos=parallel_infos)
+
+    def test_interleave_skips_when_cp_axis_absent(self) -> None:
+        """Annotated CP interleave axis absent from parallel_infos (size=1) is skipped."""
+        dim_specs = parse_dims("b s[cp:interleave] h[tp]").dims
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
+            {ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2)},
+        ]
+        plans = compute_reorderer_plans(
+            dim_specs=dim_specs, parallel_infos=parallel_infos
+        )
+        assert plans == []
+
 
 class TestCpZigzagTpE2E:
     def test_cp_zigzag_tp_e2e(self) -> None:
@@ -229,6 +283,167 @@ class TestCpZigzagSpSameDimE2E:
             apply_dim_names(t, list(dim_names)) for t in tensors
         ]
         for plan in all_plans:
+            if isinstance(plan, ReordererPlan):
+                current = execute_reorderer_plan(plan, current)
+            else:
+                current = execute_unsharder_plan(plan, current).tensors
+
+        assert len(current) == 1
+        assert torch.allclose(without_dim_names(current[0]), full_tensor)
+
+
+class TestCpInterleaveE2E:
+    def test_cp_interleave_tp_e2e(self) -> None:
+        """CP=4 interleave + TP=2 on BSHD with non-divisible seq length."""
+        torch.manual_seed(42)
+        cp_size: int = 4
+        tp_size: int = 2
+        full_tensor = torch.randn(2, 10, 16)
+
+        tensors: list[torch.Tensor] = []
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = []
+        for cp_rank in range(cp_size):
+            indices = torch.arange(cp_rank, full_tensor.shape[1], cp_size)
+            cp_shard = full_tensor.index_select(1, indices)
+            tp_chunks = list(cp_shard.chunk(tp_size, dim=2))
+            for tp_rank in range(tp_size):
+                tensors.append(tp_chunks[tp_rank])
+                parallel_infos.append(
+                    {
+                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=cp_size),
+                        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=tp_size),
+                    }
+                )
+
+        dim_specs: list[DimSpec] = parse_dims("b s[cp:interleave] h[tp]").dims
+        dim_names: list[str] = [s.name for s in dim_specs]
+
+        unsharder_plans = compute_unsharder_plan(
+            dim_specs=dim_specs, parallel_infos=parallel_infos
+        )
+        reorderer_plans = compute_reorderer_plans(
+            dim_specs=dim_specs, parallel_infos=parallel_infos
+        )
+        all_plans = [*unsharder_plans, *reorderer_plans]
+
+        assert len(unsharder_plans) == 2
+        assert len(reorderer_plans) == 1
+
+        current: list[torch.Tensor] = [
+            apply_dim_names(t, list(dim_names)) for t in tensors
+        ]
+        for plan in all_plans:
+            if isinstance(plan, ReordererPlan):
+                current = execute_reorderer_plan(plan, current)
+            else:
+                current = execute_unsharder_plan(plan, current).tensors
+
+        assert len(current) == 1
+        assert torch.allclose(without_dim_names(current[0]), full_tensor)
+
+    def test_attn_cp_interleave_attn_tp_thd_e2e(self) -> None:
+        """SGLang-style t[attn_cp:interleave] h[attn_tp] with physical CP padding."""
+        torch.manual_seed(42)
+        cp_size: int = 4
+        tp_size: int = 2
+        total_tokens: int = 10  # multi-seq e.g. [7, 3]
+        physical_rank_len: int = 4  # ceil(max(l_r=3) / cp_size=4) * 4 = 4
+        hidden: int = 8
+        full_tensor = torch.randn(total_tokens, hidden)
+
+        tensors: list[torch.Tensor] = []
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = []
+        for cp_rank in range(cp_size):
+            indices = torch.arange(cp_rank, total_tokens, cp_size)
+            local = full_tensor.index_select(0, indices)
+            padded = torch.zeros(physical_rank_len, hidden, dtype=full_tensor.dtype)
+            padded[: local.shape[0]] = local
+            tp_chunks = list(padded.chunk(tp_size, dim=1))
+            for tp_rank in range(tp_size):
+                tensors.append(tp_chunks[tp_rank])
+                parallel_infos.append(
+                    {
+                        ParallelAxis.ATTN_CP: AxisInfo(
+                            axis_rank=cp_rank, axis_size=cp_size
+                        ),
+                        ParallelAxis.ATTN_TP: AxisInfo(
+                            axis_rank=tp_rank, axis_size=tp_size
+                        ),
+                    }
+                )
+
+        dim_specs: list[DimSpec] = parse_dims("t[attn_cp:interleave] h[attn_tp]").dims
+        dim_names: list[str] = [s.name for s in dim_specs]
+
+        unsharder_plans = compute_unsharder_plan(
+            dim_specs=dim_specs,
+            parallel_infos=parallel_infos,
+            thd_global_seq_lens=[7, 3],
+        )
+        reorderer_plans = compute_reorderer_plans(
+            dim_specs=dim_specs,
+            parallel_infos=parallel_infos,
+            thd_global_seq_lens=[7, 3],
+        )
+        all_plans = [*unsharder_plans, *reorderer_plans]
+
+        current: list[torch.Tensor] = [
+            apply_dim_names(t, list(dim_names)) for t in tensors
+        ]
+        for plan in all_plans:
+            if isinstance(plan, ReordererPlan):
+                current = execute_reorderer_plan(plan, current)
+            else:
+                current = execute_unsharder_plan(plan, current).tensors
+
+        assert len(current) == 1
+        recovered = without_dim_names(current[0])
+        assert recovered.shape == (cp_size * physical_rank_len, hidden)
+        assert torch.allclose(recovered[:total_tokens], full_tensor)
+        assert torch.equal(
+            recovered[total_tokens:],
+            torch.zeros(cp_size * physical_rank_len - total_tokens, hidden),
+        )
+
+    def test_cp2_sp2_interleave_same_dim_e2e(self) -> None:
+        """t[cp:interleave,sp] h: SP unshards first, then CP concat + interleave reorder."""
+        torch.manual_seed(42)
+        cp_size: int = 2
+        sp_size: int = 2
+        full_tensor = torch.randn(16, 8)
+
+        tensors: list[torch.Tensor] = []
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = []
+        for cp_rank in range(cp_size):
+            indices = torch.arange(cp_rank, full_tensor.shape[0], cp_size)
+            cp_shard = full_tensor.index_select(0, indices)
+            sp_chunks = list(cp_shard.chunk(sp_size, dim=0))
+            for sp_rank in range(sp_size):
+                tensors.append(sp_chunks[sp_rank])
+                parallel_infos.append(
+                    {
+                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=cp_size),
+                        ParallelAxis.SP: AxisInfo(axis_rank=sp_rank, axis_size=sp_size),
+                    }
+                )
+
+        dim_specs: list[DimSpec] = parse_dims("t[cp:interleave,sp] h").dims
+        dim_names: list[str] = [s.name for s in dim_specs]
+
+        unsharder_plans = compute_unsharder_plan(
+            dim_specs=dim_specs, parallel_infos=parallel_infos
+        )
+        reorderer_plans = compute_reorderer_plans(
+            dim_specs=dim_specs, parallel_infos=parallel_infos
+        )
+
+        assert [p.axis for p in unsharder_plans] == [ParallelAxis.SP, ParallelAxis.CP]
+        assert len(reorderer_plans) == 1
+
+        current: list[torch.Tensor] = [
+            apply_dim_names(t, list(dim_names)) for t in tensors
+        ]
+        for plan in [*unsharder_plans, *reorderer_plans]:
             if isinstance(plan, ReordererPlan):
                 current = execute_reorderer_plan(plan, current)
             else:

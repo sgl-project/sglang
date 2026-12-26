@@ -4,11 +4,13 @@ import pytest
 import torch
 
 from sglang.srt.debug_utils.comparator.aligner.reorderer.executor import (
+    _reorder_interleave_to_natural,
     _reorder_zigzag_to_natural,
     _reorder_zigzag_to_natural_thd,
     execute_reorderer_plan,
 )
 from sglang.srt.debug_utils.comparator.aligner.reorderer.types import (
+    InterleaveToNaturalParams,
     ReordererPlan,
     ZigzagToNaturalThdParams,
 )
@@ -16,12 +18,14 @@ from sglang.srt.debug_utils.comparator.aligner.unsharder.executor import (
     execute_unsharder_plan,
 )
 from sglang.srt.debug_utils.comparator.aligner.unsharder.types import (
+    ConcatParams,
     CpThdConcatParams,
     UnsharderPlan,
 )
 from sglang.srt.debug_utils.comparator.dims_spec import (
     ParallelAxis,
     apply_dim_names,
+    get_dim_names,
     without_dim_names,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -285,6 +289,105 @@ class TestThdCpZigzagE2E:
 
         result: torch.Tensor = without_dim_names(reordered[0])
         assert torch.equal(result, seq_natural)
+
+
+def _interleave_split(
+    tensor: torch.Tensor, *, dim: int, cp_size: int
+) -> list[torch.Tensor]:
+    """Split a natural-order tensor into per-rank interleave shards."""
+    total: int = tensor.shape[dim]
+    return [
+        tensor.index_select(
+            dim, torch.arange(r, max(r, total), cp_size, dtype=torch.long)
+        )
+        for r in range(cp_size)
+    ]
+
+
+class TestInterleaveToNatural:
+    def test_divisible_cp2_and_cp4(self) -> None:
+        for cp_size in (2, 4):
+            natural = torch.arange(48).reshape(12, 4)
+            interleaved = torch.cat(
+                _interleave_split(natural, dim=0, cp_size=cp_size), dim=0
+            )
+            result = _reorder_interleave_to_natural(interleaved, dim=0, cp_size=cp_size)
+            assert torch.equal(result, natural)
+
+    def test_non_divisible_tight_shards(self) -> None:
+        """L=10, cp=4 -> rank lens [3, 3, 2, 2], restored without padding."""
+        natural = torch.arange(40).reshape(10, 4)
+        interleaved = torch.cat(_interleave_split(natural, dim=0, cp_size=4), dim=0)
+        result = _reorder_interleave_to_natural(interleaved, dim=0, cp_size=4)
+        assert torch.equal(result, natural)
+
+    def test_fewer_tokens_than_cp_size_and_empty(self) -> None:
+        natural = torch.arange(8).reshape(2, 4)
+        interleaved = torch.cat(_interleave_split(natural, dim=0, cp_size=4), dim=0)
+        assert torch.equal(
+            _reorder_interleave_to_natural(interleaved, dim=0, cp_size=4), natural
+        )
+
+        empty = torch.empty(0, 4)
+        assert torch.equal(
+            _reorder_interleave_to_natural(empty, dim=0, cp_size=4), empty
+        )
+
+    def test_physical_padded_shards_pack_valid_tokens_first(self) -> None:
+        """Evenly-padded physical shards put valid tokens at [:L] and padding at [L:]."""
+        cp_size: int = 4
+        total_tokens: int = 10
+        physical_rank_len: int = 4
+        natural = torch.arange(1, total_tokens * 3 + 1).reshape(total_tokens, 3)
+
+        padded_ranks: list[torch.Tensor] = []
+        for shard in _interleave_split(natural, dim=0, cp_size=cp_size):
+            pad = torch.full((physical_rank_len - shard.shape[0], 3), fill_value=-1)
+            padded_ranks.append(torch.cat([shard, pad], dim=0))
+
+        interleaved = torch.cat(padded_ranks, dim=0)
+        result = _reorder_interleave_to_natural(interleaved, dim=0, cp_size=cp_size)
+
+        assert torch.equal(result[:total_tokens], natural)
+        assert torch.all(result[total_tokens:] == -1)
+
+    def test_arbitrary_dim_and_preserves_dim_names(self) -> None:
+        natural = torch.arange(2 * 10 * 3).reshape(2, 10, 3)
+        interleaved = torch.cat(_interleave_split(natural, dim=1, cp_size=3), dim=1)
+        named = apply_dim_names(interleaved, ["b", "s", "h"])
+
+        plan = ReordererPlan(params=InterleaveToNaturalParams(dim_name="s", cp_size=3))
+        out = execute_reorderer_plan(plan, [named])
+
+        assert len(out) == 1
+        assert get_dim_names(out[0]) == ("b", "s", "h")
+        assert torch.equal(without_dim_names(out[0]), natural)
+
+    def test_unshard_then_reorder_thd_e2e(self) -> None:
+        """Full ConcatParams + InterleaveToNaturalParams round-trip on multi-seq THD."""
+        torch.manual_seed(42)
+        cp_size: int = 4
+        natural = torch.randn(10, 6)
+        rank_tensors = [
+            apply_dim_names(t, ["t", "h"])
+            for t in _interleave_split(natural, dim=0, cp_size=cp_size)
+        ]
+
+        unshard_plan = UnsharderPlan(
+            axis=ParallelAxis.ATTN_CP,
+            params=ConcatParams(dim_name="t"),
+            groups=[list(range(cp_size))],
+        )
+        unsharded = execute_unsharder_plan(unshard_plan, rank_tensors).tensors
+
+        reorder_plan = ReordererPlan(
+            params=InterleaveToNaturalParams(dim_name="t", cp_size=cp_size)
+        )
+        reordered = execute_reorderer_plan(reorder_plan, unsharded)
+
+        assert len(reordered) == 1
+        assert get_dim_names(reordered[0]) == ("t", "h")
+        assert torch.equal(without_dim_names(reordered[0]), natural)
 
 
 if __name__ == "__main__":

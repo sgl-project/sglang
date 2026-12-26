@@ -18,8 +18,18 @@ class ZigzagToNaturalThdParams(_FrozenBase):
     seq_lens: list[int]  # unshard-ed per-seq token counts, e.g. [100, 64, 92]
 
 
+class InterleaveToNaturalParams(_FrozenBase):
+    op: Literal["interleave_to_natural"] = "interleave_to_natural"
+    dim_name: str
+    cp_size: int
+
+
 ReordererParams = Annotated[
-    Union[ZigzagToNaturalParams, ZigzagToNaturalThdParams],
+    Union[
+        ZigzagToNaturalParams,
+        ZigzagToNaturalThdParams,
+        InterleaveToNaturalParams,
+    ],
     Field(discriminator="op"),
 ]
 
