@@ -286,8 +286,10 @@ def parse_arguments(
     # Strategy 3: ast.literal_eval
     try:
         parsed_value = safe_literal_eval(json_value)
+        # Tool arguments are sent as JSON, so Python-only literals fall back to text.
+        json.dumps(parsed_value)
         return parsed_value, True
-    except (ValueError, SyntaxError):
+    except (ValueError, SyntaxError, TypeError):
         pass
 
     # Strategy 4: Treat as string
