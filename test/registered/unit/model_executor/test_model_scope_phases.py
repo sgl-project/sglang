@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.configs.model_execution import ModelExecutionConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.model_executor import model_runner as mr
@@ -26,14 +28,18 @@ class TestModelScopePhases(CustomTestCase):
             fusion_disabled=False, num_fused_shared_experts=1
         )
         self.runner = ModelRunner.__new__(ModelRunner)
-        self.runner.model = SimpleNamespace()
+        self.runner.init_sharded_greedy_configuration()
+        self.runner._sampling_observer = self.runner._forward_observer = None
+        self.runner.model = torch.nn.Module()
         # No table is installed in this process, so the runner's own entry is used.
         self.runner._unresolved_role_config = ModelExecutionConfig(
             shared_experts=self.layout
         )
         self.runner.is_draft_worker = True
         self.runner.spec_aux_config = mock.MagicMock()
-        self.runner.model_config = SimpleNamespace(is_layer_types_hybrid_swa=False)
+        self.runner.model_config = SimpleNamespace(
+            is_layer_types_hybrid_swa=False, hf_config=SimpleNamespace()
+        )
         self.runner.decode_cuda_graph_runner = None
         self.runner.eager_runner = None
         self.seen = []

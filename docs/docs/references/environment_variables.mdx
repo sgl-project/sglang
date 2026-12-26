@@ -469,6 +469,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_ENABLE_SHARDED_GREEDY_DECODE` | HIP-only candidate reduction for eligible greedy decode. Configure models, samplers and observers before startup. No effect while AITER greedy sampling is on. | `false` |
 | `SGLANG_USE_AITER_AG` | Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8. Set to `false` to send all-gathers to RCCL. | `true` |
 | `SGLANG_AITER_CAPTURE_COPY_IN` | Under CUDA-graph capture, stage the AITER custom all-gather and reduce-scatter inputs through the pre-registered IPC buffer instead of registering the graph-pool tensors. The registered path can let peers read stale data on replay (NaN in DeepSeek-V4.1 DP attention + TP MoE decode on MI355X); the DeepSeek-V4.1 MI355X DP-attention recipe sets it to `true`. | `false` |
 | `SGLANG_USE_AITER_UNIFIED_ATTN` | Use the AITER unified attention kernel. | `false` |
@@ -488,6 +489,20 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_HACK_FLASHMLA_BACKEND` | DeepSeek-V4 HIP decode attention kernel: `auto` takes aiter's gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere; `aiter_sparse`, `tilelang`, `triton`, `torch`, `comparison` or `unified_kv_triton` force one. | `auto` |
 | `SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS` | Maximum token count for a single Kimi-K3 KDA input projection GEMM on ROCm. Larger batches and incompatible or quantized weights use the split projection. Set to `0` to keep weights split for every batch size. | `256` |
 | `SGLANG_ROCM_GDN_ONLINE_MXFP4` | On gfx95x with `SGLANG_USE_AITER=1`, quantize the BF16 GDN `in_proj_qkvz` and `out_proj` of a quantized Qwen3.5 / Qwen3.8 checkpoint (for example Quark MXFP4) to MXFP4 after load. A BF16 checkpoint keeps its BF16 projections. Projections with N or K not a multiple of 256 stay BF16. Batches of up to 64 rows run the AITER preshuffled MXFP4 GEMM if AITER has a tuned config for the shape. All other batches run the ASM `gemm_a4w4`. Set to `0` to keep the BF16 projections. | `true` |
+
+### Sharded greedy decode
+
+`SGLANG_ENABLE_SHARDED_GREEDY_DECODE` is a HIP-only opt-in (default `false`) for TP greater than one. Eligible greedy decode exchanges candidate tokens instead of gathering full vocabulary logits. Currently only `GptOssForCausalLM` opts in; other models and ineligible batches retain full logits.
+
+Set the option on every TP rank before starting the server:
+
+```bash
+SGLANG_ENABLE_SHARDED_GREEDY_DECODE=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2
+```
+
+Restart with `SGLANG_ENABLE_SHARDED_GREEDY_DECODE=0` to roll back. Register sampling and forward observers before startup: installed observers select full logits, and later registration is refused only while deferral is active. With the option off, observer registration remains available and no eligibility collective is added.
+
+The option also has no effect, and full logits are kept, while AITER greedy sampling is on (`SGLANG_USE_AITER=1` without `SGLANG_DISABLE_AITER_GREEDY_SAMPLE=1`; gfx1250 already disables it) or when `--forward-hooks` is set.
 
 ### Static FP8 Q for unified prefill
 

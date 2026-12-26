@@ -240,6 +240,9 @@ from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager i
 from sglang.srt.model_executor.model_runner_components.remote_instance_weight_transporter import (
     RemoteInstanceWeightTransporter,
 )
+from sglang.srt.model_executor.model_runner_components.sharded_greedy import (
+    ShardedGreedyConfiguration,
+)
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
     SpecAuxHiddenStateConfig,
     resolve_spec_aux_hidden_state_config,
@@ -273,6 +276,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
@@ -420,6 +424,7 @@ def _in_model_scope(method):
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
+    sampling_pipeline: Optional[SamplingPipeline] = None
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
@@ -436,6 +441,9 @@ class ModelRunner:
 
     @sampling_observer.setter
     def sampling_observer(self, observer: Optional[SamplingObserver]) -> None:
+        self._sharded_greedy_configuration.check_observer_change(
+            observer=observer, previous=self._sampling_observer
+        )
         if observer is not None and not self.supports_sampling_observer():
             raise ValueError(
                 "sampling observers are not supported by the configured sampling path"
@@ -452,6 +460,9 @@ class ModelRunner:
 
     @forward_observer.setter
     def forward_observer(self, observer: Optional[ForwardObserver]) -> None:
+        self._sharded_greedy_configuration.check_observer_change(
+            observer=observer, previous=self._forward_observer
+        )
         if observer is not None and not self.supports_forward_observer():
             raise ValueError(
                 "forward observers are not supported by the configured forward path"
@@ -548,6 +559,7 @@ class ModelRunner:
         # HiSparse owns target KV only. Draft KV keeps its logical GPU page
         # space and must not construct a second sparse coordinator.
         self.enable_hisparse = get_memory().enable_hisparse and not is_draft_worker
+        self.init_sharded_greedy_configuration()
         self._sampling_observer: Optional[SamplingObserver] = None
         self._forward_observer: Optional[ForwardObserver] = None
         self.sampling_prewarm_result = SamplingPrewarmResult()
@@ -842,6 +854,22 @@ class ModelRunner:
     def init_sampling_pipeline(self):
         self.sampling_pipeline = SamplingPipeline(
             sampler=self.sampler, watermark=self.watermark
+        )
+
+    def init_sharded_greedy_configuration(self):
+        """Initialize startup eligibility and observer-registration state."""
+        self._sharded_greedy_configuration = ShardedGreedyConfiguration()
+
+    def freeze_sharded_greedy_configuration(self):
+        """Freeze plugin/observer configuration before deferral and graph capture."""
+        self.sampling_pipeline = self._sharded_greedy_configuration.freeze(
+            model=self.model,
+            sampling_pipeline=self.sampling_pipeline,
+            sampling_observer=self.sampling_observer,
+            forward_observer=self.forward_observer,
+            forward_hooks=get_observability().forward_hooks,
+            uocr_greedy_graph=self.uocr_greedy_graph,
+            hf_config=self.model_config.hf_config,
         )
 
     def init_kv_cache_configurator(
@@ -1622,6 +1650,7 @@ class ModelRunner:
 
     @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
+        self.freeze_sharded_greedy_configuration()
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         # if get_moe_runner_backend().is_flashinfer_megamoe():

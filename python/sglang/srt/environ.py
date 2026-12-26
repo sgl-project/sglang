@@ -1314,6 +1314,9 @@ class Envs:
     # stays accuracy-gated and default OFF.
     SGLANG_ENABLE_DP_GATHER_FP8 = EnvBool(False)
     SGLANG_USE_AITER_UNIFIED_ATTN = EnvBool(False)
+    # Keep decode logits on vocabulary shards until sampling; only unmodified
+    # greedy batches reduce candidates, other consumers gather full logits.
+    SGLANG_ENABLE_SHARDED_GREEDY_DECODE = EnvBool(False)
     # Select the gate/up tile layout for AITER MoE: True -> interleave
     # (matches FlyDSL `gate_mode="interleave"` kernels), False -> separated
     # (matches `gate_mode="separated"`, the layout used by gptoss_fp4 tuned
