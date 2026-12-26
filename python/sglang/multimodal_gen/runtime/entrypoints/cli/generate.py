@@ -84,6 +84,8 @@ def add_multimodal_gen_generate_args(parser: argparse.ArgumentParser):
     )
 
     parser = ServerArgs.add_cli_args(parser)
+    # Let ServerArgs supply its default only if the config has no output path.
+    parser.set_defaults(output_path=None)
     parser = SamplingParams.add_cli_args(parser)
     add_resolved_pipeline_config_cli_args(parser)
 
@@ -97,9 +99,8 @@ def add_multimodal_gen_generate_args(parser: argparse.ArgumentParser):
 
 
 def _apply_output_file_path_override(
-    args: argparse.Namespace, sampling_params_kwargs: dict
+    output_file_path: str | None, sampling_params_kwargs: dict
 ):
-    output_file_path = args.output_file_path
     if not output_file_path:
         return
 
@@ -174,7 +175,6 @@ def generate_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None
     sampling_params_cls = _resolve_cli_sampling_params_cls(server_args)
 
     sampling_params_kwargs = {}
-    # respect config file by overriding args with args parsed from it
     if config_file:
         if hasattr(sampling_params_cls, "supported_override_fields"):
             sampling_param_fields = sampling_params_cls.supported_override_fields()
@@ -189,9 +189,12 @@ def generate_cmd(args: argparse.Namespace, unknown_args: list[str] | None = None
                 if key in sampling_param_fields and value is not None
             }
         )
+        _apply_output_file_path_override(
+            config_args.get("output_file_path"), sampling_params_kwargs
+        )
 
     sampling_params_kwargs.update(sampling_params_cls.get_cli_args(args))
-    _apply_output_file_path_override(args, sampling_params_kwargs)
+    _apply_output_file_path_override(args.output_file_path, sampling_params_kwargs)
     sampling_params_kwargs["request_id"] = generate_request_id()
     if sampling_params_kwargs.get("use_diffusion_decoder", False):
         server_args.load_diffusion_decoder = True
