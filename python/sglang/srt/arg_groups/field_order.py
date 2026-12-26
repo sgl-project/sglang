@@ -633,5 +633,9 @@ POSITIONAL_FIELD_ORDER = (
     "hybrid_cache_checkpoint_policy",
     "max_mm_patch_tokens_per_request",
     "max_prefill_mm_patch_tokens",
+    "prefill_chunk_share_min_tokens",
+    "shortest_prefill_small_bypass_tokens",
+    "shortest_prefill_age_cap_s",
+    "shortest_prefill_hard_age_cap_s",
 )
 # fmt: on

@@ -820,6 +820,9 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # Monotonic seconds, agreed by the attention group, of the first pass that ranked it
+        # under the shortest-prefill-first age caps; None until then.
+        self.prefill_queue_clock: Optional[float] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
@@ -1808,6 +1811,8 @@ class Req(ReqDllmMixin):
         self.extend_end = None
         self.is_retracted = True
         self.retracted_stain = True
+        # A retracted request's age caps count from its return, not its first stay.
+        self.prefill_queue_clock = None
         self.input_token_logprobs = None
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None
