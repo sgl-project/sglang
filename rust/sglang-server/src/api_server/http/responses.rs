@@ -179,7 +179,11 @@ mod tests {
     use axum::http::{Request as HttpRequest, header::CONTENT_TYPE};
 
     use super::*;
-    use crate::api_server::http::openai::test_utils::answering_app_state;
+    use crate::api_server::http::openai::test_utils::{
+        answering_app_state, answering_app_state_with_request, chunk,
+    };
+    use crate::message::config::ServerArgs;
+    use crate::message::request::RequestKind;
 
     /// The Responses routes over the chat route, as the app mounts them.
     fn app(state: Arc<AppState>) -> Router {
@@ -206,6 +210,78 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         (status, bytes.to_vec())
+    }
+
+    /// Responses applies Python's request-template trust gate before the
+    /// planned request reaches chat completions.
+    #[tokio::test]
+    async fn untrusted_request_template_is_rejected() {
+        let app = app(answering_app_state());
+        let body = serde_json::json!({
+            "model": "model",
+            "input": "hi",
+            "chat_template_kwargs": {"chat_template": "custom"},
+        })
+        .to_string();
+        let (status, bytes) = post_json(&app, "/v1/responses", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["error"]["message"],
+            sglang_processor::REQUEST_CHAT_TEMPLATE_ERROR
+        );
+        assert_eq!(error["error"]["param"], "chat_template_kwargs");
+    }
+
+    /// A trusted Responses request template reaches the chat route it
+    /// redispatches through, rather than being served from the checkpoint's.
+    #[tokio::test]
+    async fn trusted_request_template_reaches_chat() {
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = prompts.clone();
+        let formatter = sglang_processor::ChatFormatter::from_tokenizer_config(
+            &serde_json::json!({"chat_template": "served:{{ messages[0].content }}"}),
+        )
+        .unwrap();
+        let state = answering_app_state_with_request(
+            Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                trust_request_chat_template: true,
+                ..Default::default()
+            }),
+            formatter,
+            None,
+            move |request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                seen.lock().unwrap().push(
+                    generate
+                        .chat_prompt
+                        .as_ref()
+                        .expect("rendered chat")
+                        .prompt
+                        .as_str()
+                        .to_owned(),
+                );
+                chunk(request.rid.as_str(), "ok", true)
+            },
+        );
+        let app = app(state);
+        let body = serde_json::json!({
+            "model": "model",
+            "input": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {"chat_template": "custom:{{ messages[0].content }}"}
+        })
+        .to_string();
+        let (status, bytes) = post_json(&app, "/v1/responses", &body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(prompts.lock().unwrap().as_slice(), ["custom:Hi"]);
     }
 
     /// A unary request answers Python's `ResponsesResponse`: one message

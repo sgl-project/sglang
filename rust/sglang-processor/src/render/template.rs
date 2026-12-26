@@ -13,18 +13,63 @@ use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
 };
 
+/// Python's `request_chat_template_error`: a request may replace the served
+/// template only with --trust-request-chat-template, unless it repeats the
+/// value already present in --default-chat-template-kwargs.
+pub const REQUEST_CHAT_TEMPLATE_ERROR: &str = "Request-supplied chat_template is not allowed. \
+     Start the server with --trust-request-chat-template to permit it.";
+
+/// Why `body`'s template kwargs may not be rendered, or `None` when they may.
+pub fn request_chat_template_error(
+    body: &Value,
+    defaults: &HashMap<String, Value>,
+    trusted: bool,
+) -> Option<&'static str> {
+    let own = body["chat_template_kwargs"].as_object()?;
+    let template = own.get("chat_template")?;
+    if defaults.get("chat_template") == Some(template) || trusted {
+        return None;
+    }
+    Some(REQUEST_CHAT_TEMPLATE_ERROR)
+}
+
+/// Resolve a selector against the checkpoint's named templates, as
+/// Transformers' `get_chat_template` does; otherwise it is literal Jinja.
+fn replacement_template_source(config: &Value, selector: &Value) -> Value {
+    let Some(name) = selector.as_str() else {
+        return selector.clone();
+    };
+    for entry in config["chat_template"].as_array().into_iter().flatten() {
+        let len = entry.as_object().map_or(0, serde_json::Map::len);
+        if len == 2 && entry["name"].as_str() == Some(name) {
+            return entry["template"].clone();
+        }
+        if len == 1 && entry.get(name).is_some() {
+            return entry[name].clone();
+        }
+    }
+    selector.clone()
+}
+
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]
 pub struct TemplateArgs {
     kwargs: HashMap<String, Value>,
     continuing: Result<bool, String>,
     tools: Option<Value>,
+    request_template_error: Option<&'static str>,
 }
 
 impl TemplateArgs {
+    /// Construct arguments without trusting a request-supplied template.
+    pub fn new(body: &Value, defaults: &HashMap<String, Value>) -> Self {
+        Self::new_with_trust(body, defaults, false)
+    }
+
     /// The server `defaults`, under the request effort's thinking toggle, under its own
     /// `chat_template_kwargs`; a default effort wins (`_convert_to_internal_request`).
-    pub fn new(body: &Value, defaults: &HashMap<String, Value>) -> Self {
+    pub fn new_with_trust(body: &Value, defaults: &HashMap<String, Value>, trusted: bool) -> Self {
+        let request_template_error = request_chat_template_error(body, defaults, trusted);
         let mut kwargs = defaults.clone();
         if let Some(thinking) = requested_thinking(body) {
             kwargs.insert("thinking".into(), thinking.into());
@@ -47,6 +92,7 @@ impl TemplateArgs {
             kwargs,
             continuing: continues_final_message(body),
             tools: jinja_tools(body),
+            request_template_error,
         }
     }
 }
@@ -59,11 +105,45 @@ impl ChatFormatter {
         request: &CreateChatCompletionRequest,
         args: &TemplateArgs,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if let Some(message) = args.request_template_error {
+            return Err(TemplateError::Renderer {
+                message: message.to_owned(),
+            });
+        }
+        // Hugging Face's `apply_chat_template` takes `chat_template` as an
+        // explicit argument, replacing the checkpoint's Jinja template. The
+        // HTTP layer has already enforced --trust-request-chat-template; a
+        // null value keeps the served template, as it does in Transformers.
+        let request_formatter = match self.tokenizer_config() {
+            Some(config) => args
+                .kwargs
+                .get("chat_template")
+                .filter(|template| !template.is_null())
+                .map(|template| {
+                    let mut config = config.clone();
+                    let source = replacement_template_source(&config, template);
+                    config["chat_template"] = source;
+                    // Transformers renders with
+                    // `{**special_tokens_map, **kwargs}`: request/default
+                    // kwargs override the checkpoint's token values.
+                    for key in ["bos_token", "eos_token", "unk_token"] {
+                        if let Some(value) = args.kwargs.get(key) {
+                            config[key] = value.clone();
+                        }
+                    }
+                    ChatFormatter::from_tokenizer_config(&config)
+                })
+                .transpose()?,
+            // Native encoders without retained Jinja config keep their own
+            // behavior (DeepSeek recipe, legacy conversations, Inkling, ...).
+            None => None,
+        };
+        let formatter = request_formatter.as_ref().unwrap_or(self);
         let continuing = args
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
-        let (messages, continuation) = match self {
+        let (messages, continuation) = match formatter {
             ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
@@ -71,20 +151,24 @@ impl ChatFormatter {
         }
         .unzip();
         let jinja = matches!(
-            self,
+            formatter,
             ChatFormatter::HuggingFace { .. }
                 | ChatFormatter::Glm53 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
         );
+        let mut template_kwargs = args.kwargs.clone();
+        // `chat_template` is apply_chat_template's selector argument, not a
+        // variable in the selected template's own context.
+        template_kwargs.remove("chat_template");
         let request = TemplateArgsRequest {
             request,
-            args: args.kwargs.clone(),
+            args: template_kwargs,
             messages,
             tools: jinja.then(|| args.tools.clone()),
         };
-        let prompt = self.render_prompt(&request)?;
+        let prompt = formatter.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
     }
 }
@@ -164,17 +248,26 @@ mod tests {
         ChatFormatter::from_tokenizer_config(&json!({ "chat_template": template })).unwrap()
     }
 
-    fn render(
+    fn try_render(
         formatter: &ChatFormatter,
         mut body: Value,
         defaults: &HashMap<String, Value>,
-    ) -> (String, String) {
+        trusted: bool,
+    ) -> Result<(String, String), TemplateError> {
         body["model"] = "m".into();
         let request = serde_json::from_value(body.clone()).unwrap();
-        let (prompt, continuation) = formatter
-            .render_template(&request, &TemplateArgs::new(&body, defaults))
-            .unwrap();
-        (prompt.into_text(), continuation)
+        let args = TemplateArgs::new_with_trust(&body, defaults, trusted);
+        formatter
+            .render_template(&request, &args)
+            .map(|(prompt, continuation)| (prompt.into_text(), continuation))
+    }
+
+    fn render(
+        formatter: &ChatFormatter,
+        body: Value,
+        defaults: &HashMap<String, Value>,
+    ) -> (String, String) {
+        try_render(formatter, body, defaults, false).unwrap()
     }
 
     fn trailing(content: Value) -> Value {
@@ -313,6 +406,159 @@ mod tests {
             assert_eq!(flagged.1, "Hel", "{markers}");
             assert_eq!(spelled.1, flagged.1, "{markers}");
             assert_eq!(spelled.0.into_text(), flagged.0.into_text(), "{markers}");
+        }
+    }
+
+    /// A trusted request template replaces the served Jinja template, while
+    /// the remaining request and server kwargs stay available to it.
+    #[test]
+    fn request_template_replaces_the_served_template() {
+        let formatter = jinja("served:{% for m in messages %}{{ m.content }}{% endfor %}");
+        let defaults = HashMap::from([("from_default".to_owned(), json!("D"))]);
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {
+                "chat_template": "custom:{{ messages[0].content }}:{{ from_default }}:{{ from_request }}:{{ chat_template }}",
+                "from_request": "R",
+            }
+        });
+        assert_eq!(
+            try_render(&formatter, body, &defaults, true).unwrap().0,
+            "custom:Hi:D:R:"
+        );
+    }
+
+    /// The replacement inherits the served tokenizer's special-token context,
+    /// while its selector is not exposed as a Jinja variable.
+    #[test]
+    fn request_template_keeps_tokenizer_special_tokens() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "served",
+            "bos_token": "B",
+            "eos_token": "E",
+            "unk_token": "U",
+        }))
+        .unwrap();
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {
+                "chat_template": "{{ bos_token }}|{{ eos_token }}|{{ unk_token }}|{{ messages[0].content }}|{{ chat_template }}"
+            }
+        });
+        assert_eq!(
+            try_render(&formatter, body.clone(), &HashMap::new(), true)
+                .unwrap()
+                .0,
+            "B|E|U|Hi|"
+        );
+        body["chat_template_kwargs"]["bos_token"] = json!("override");
+        assert_eq!(
+            try_render(&formatter, body, &HashMap::new(), true)
+                .unwrap()
+                .0,
+            "override|E|U|Hi|"
+        );
+    }
+
+    /// A selector can name one of the checkpoint's templates; any other
+    /// string is literal Jinja, and null preserves the served selection.
+    #[test]
+    fn request_template_selects_named_template_or_literal_source() {
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": [
+                {"name": "default", "template": "D:{{ bos_token }}"},
+                {"name": "tool_use", "template": "T:{{ bos_token }}"},
+            ],
+            "bos_token": "B",
+        }))
+        .unwrap();
+        let body = |selector| {
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "chat_template_kwargs": {"chat_template": selector}
+            })
+        };
+        for (selector, expected) in [(json!("tool_use"), "T:B"), (json!("literal"), "literal")] {
+            assert_eq!(
+                try_render(&formatter, body(selector), &HashMap::new(), true)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+        assert_eq!(
+            try_render(&formatter, body(Value::Null), &HashMap::new(), true)
+                .unwrap()
+                .0,
+            "D:B"
+        );
+    }
+
+    /// Native formatters without retained Jinja config keep their native
+    /// behavior rather than switching to generic replacement rendering.
+    #[test]
+    fn native_formatter_without_config_does_not_use_replacement() {
+        let mut formatter = jinja("served:{{ messages[0].content }}");
+        let ChatFormatter::HuggingFace {
+            tokenizer_config, ..
+        } = &mut formatter
+        else {
+            unreachable!()
+        };
+        *tokenizer_config = None;
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {"chat_template": "custom"}
+        });
+        assert_eq!(
+            try_render(&formatter, body, &HashMap::new(), true)
+                .unwrap()
+                .0,
+            "served:Hi"
+        );
+    }
+
+    /// A malformed trusted replacement is a render error, not a fallback to
+    /// the checkpoint's template.
+    #[test]
+    fn invalid_request_template_is_an_error() {
+        let formatter = jinja("served");
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {"chat_template": "{%"}
+        });
+        assert!(try_render(&formatter, body, &HashMap::new(), true).is_err());
+    }
+
+    /// An untrusted request template is rejected before rendering, except
+    /// when it exactly repeats the server's default value.
+    #[test]
+    fn request_template_requires_trust_unless_it_repeats_the_default() {
+        let formatter = jinja("served");
+        let template = "custom:{{ messages[0].content }}";
+        let body = |selector| {
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "chat_template_kwargs": {"chat_template": selector}
+            })
+        };
+        for selector in [json!(template), json!(""), json!(Value::Null)] {
+            let error = try_render(&formatter, body(selector), &HashMap::new(), false).unwrap_err();
+            assert!(error.to_string().contains("--trust-request-chat-template"));
+        }
+
+        for (selector, expected) in [
+            (json!(template), "custom:Hi"),
+            (json!(""), ""),
+            (json!(Value::Null), "served"),
+        ] {
+            let defaults = HashMap::from([("chat_template".to_owned(), selector.clone())]);
+            assert_eq!(
+                try_render(&formatter, body(selector), &defaults, false)
+                    .unwrap()
+                    .0,
+                expected
+            );
         }
     }
 

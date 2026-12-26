@@ -152,6 +152,7 @@ impl ChatFormatter {
         let step3p5 = config["chat_template"].as_str().is_some_and(is_step3p5);
         let beam = config["chat_template"].as_str().is_some_and(is_beam);
         let thinking = ThinkingTemplates::from_config(config);
+        let tokenizer_config = Arc::new(config.clone());
         let mut render_config = config.clone();
         let message_context = if glm53 {
             preserve_messages(&mut render_config, "__sglang_glm53_messages")
@@ -182,6 +183,7 @@ impl ChatFormatter {
             Self::Glm53 {
                 formatter,
                 message_context,
+                tokenizer_config: Some(tokenizer_config.clone()),
             }
         } else if minimax_m3 {
             Self::MiniMaxM3 {
@@ -193,12 +195,14 @@ impl ChatFormatter {
                 content_parts: config["chat_template"]
                     .as_str()
                     .and_then(super::content_format::takes_content_parts),
+                tokenizer_config: Some(tokenizer_config.clone()),
             }
         } else if let Some(template) = qwen38 {
             Self::Qwen38 {
                 formatter,
                 thinking,
                 content_parts: takes_content_parts(template),
+                tokenizer_config: Some(tokenizer_config.clone()),
             }
         } else if step3p5 {
             Self::Step3p5 {
@@ -208,11 +212,13 @@ impl ChatFormatter {
                 content_parts: config["chat_template"]
                     .as_str()
                     .and_then(super::content_format::takes_content_parts),
+                tokenizer_config: Some(tokenizer_config.clone()),
             }
         } else if beam {
             Self::Beam {
                 formatter,
                 message_context,
+                tokenizer_config: Some(tokenizer_config.clone()),
             }
         } else {
             let developer_errors = DeveloperErrors::probe(config, &formatter);
@@ -220,6 +226,7 @@ impl ChatFormatter {
                 formatter,
                 thinking,
                 developer_errors,
+                tokenizer_config: Some(tokenizer_config),
             }
         })
     }

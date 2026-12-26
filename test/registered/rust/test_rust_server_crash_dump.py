@@ -59,6 +59,7 @@ def _server_args(ext, port: int):
         log_level_http=None,
         chat_template=None,
         default_chat_template_kwargs="{}",
+        trust_request_chat_template=False,
         tool_call_parser=None,
         reasoning_parser=None,
         stream_response_default_include_usage=False,

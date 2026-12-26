@@ -625,6 +625,7 @@ impl Anthropic<'_> {
             body,
             chat_request,
             &self.server_args.default_chat_template_kwargs,
+            self.server_args.trust_request_chat_template,
         )
         .map_err(AnthropicFailure::invalid)
     }

@@ -41,7 +41,7 @@ pub(crate) use self::models::{
 };
 pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
-pub use self::template::TemplateArgs;
+pub use self::template::{REQUEST_CHAT_TEMPLATE_ERROR, TemplateArgs, request_chat_template_error};
 use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
 
@@ -70,16 +70,19 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
+        tokenizer_config: Option<Arc<Value>>,
     },
     KimiK25 {
         formatter: PromptFormatter,
         thinking: ThinkingTemplates,
+        tokenizer_config: Option<Arc<Value>>,
     },
     /// Beam's Jinja template, which `render_request` renders as SGLang does.
     Beam {
         formatter: PromptFormatter,
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
+        tokenizer_config: Option<Arc<Value>>,
     },
     /// DeepSeek-V4 through deepseek-recipe, with the checkpoint tokenizer when known.
     DeepSeekV4(Option<Arc<DeepSeekTokenizer>>),
@@ -89,9 +92,12 @@ pub enum ChatFormatter {
     Glm53 {
         formatter: PromptFormatter,
         message_context: String,
+        tokenizer_config: Option<Arc<Value>>,
     },
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
-    /// semantics, while [`Self::render_request`] follows SGLang's.
+    /// semantics, while [`Self::render_request`] follows SGLang's. Its segmented
+    /// encoder has no request-supplied-template path, so a trusted
+    /// `chat_template_kwargs.chat_template` is not honored here.
     KimiK3,
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
@@ -102,6 +108,7 @@ pub enum ChatFormatter {
         content_parts: Option<bool>,
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
+        tokenizer_config: Option<Arc<Value>>,
     },
     /// Qwen3.8's Jinja template, which `render_request` renders as SGLang does.
     Qwen38 {
@@ -109,6 +116,7 @@ pub enum ChatFormatter {
         thinking: ThinkingTemplates,
         /// SGLang hands the template content parts lists rather than strings.
         content_parts: bool,
+        tokenizer_config: Option<Arc<Value>>,
     },
     /// StepFun's Jinja template (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview),
     /// which `render_request` renders as SGLang does.
@@ -119,6 +127,7 @@ pub enum ChatFormatter {
         content_parts: Option<bool>,
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
+        tokenizer_config: Option<Arc<Value>>,
     },
     Legacy(Box<LegacyFormatter>),
 }
@@ -156,6 +165,7 @@ impl ChatFormatter {
             ChatFormatter::Glm53 {
                 formatter,
                 message_context,
+                ..
             } => {
                 let mut messages = match request.typed_messages() {
                     Some(messages) => serde_json::to_value(messages),
@@ -242,6 +252,35 @@ impl ChatFormatter {
         }
     }
 
+    /// The parsed tokenizer configuration retained for request-local template
+    /// overrides, when this formatter was built from one.
+    fn tokenizer_config(&self) -> Option<&Value> {
+        match self {
+            ChatFormatter::HuggingFace {
+                tokenizer_config, ..
+            }
+            | ChatFormatter::KimiK25 {
+                tokenizer_config, ..
+            }
+            | ChatFormatter::Beam {
+                tokenizer_config, ..
+            }
+            | ChatFormatter::Glm53 {
+                tokenizer_config, ..
+            }
+            | ChatFormatter::MiniMaxM3 {
+                tokenizer_config, ..
+            }
+            | ChatFormatter::Qwen38 {
+                tokenizer_config, ..
+            }
+            | ChatFormatter::Step3p5 {
+                tokenizer_config, ..
+            } => tokenizer_config.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Render an SGLang chat request body under the server's default
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
@@ -253,11 +292,28 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        // A native model encoder renders the checkpoint's format, not an
+        // arbitrary replacement Jinja template. When this formatter retained
+        // its Jinja config, decline so render_template applies the effective
+        // request/default template instead. A null request value explicitly
+        // overrides a server default and keeps the checkpoint template.
+        let own = request["chat_template_kwargs"].as_object();
+        let template = match own.and_then(|kwargs| kwargs.get("chat_template")) {
+            Some(template) => Some(template),
+            None => default_kwargs.get("chat_template"),
+        };
+        if self.tokenizer_config().is_some() && template.is_some_and(|template| !template.is_null())
+        {
+            return Err(template_error(RenderError::Declined(
+                "chat_template".into(),
+            )));
+        }
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
             ChatFormatter::Beam {
                 formatter,
                 message_context,
+                ..
             } => render_beam(formatter, message_context, request, default_kwargs).map(text),
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
@@ -275,6 +331,7 @@ impl ChatFormatter {
             ChatFormatter::Glm53 {
                 formatter,
                 message_context,
+                ..
             } => render_glm53(formatter, message_context, request, default_kwargs).map(text),
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
@@ -282,6 +339,7 @@ impl ChatFormatter {
                 xml_arguments,
                 content_parts,
                 message_context,
+                ..
             } => render_minimax_m3(
                 formatter,
                 *xml_arguments,
@@ -344,6 +402,7 @@ impl ChatFormatter {
             xml_arguments,
             content_parts,
             message_context,
+            ..
         } = self
         else {
             return Err(template_error(RenderError::Declined(
@@ -410,14 +469,17 @@ impl ChatFormatter {
             }
             _ => return None,
         };
-        Some(
-            self.render_request(request, default_kwargs)
-                .and_then(|(prompt, _)| {
-                    tokenizer
-                        .encode(&prompt)
-                        .map_err(|message| TemplateError::Renderer { message })
-                }),
-        )
+        let rendered = match self.render_request(request, default_kwargs) {
+            // A replacement template needs the generic renderer and tokenizer,
+            // not this native prompt encoder.
+            Err(TemplateError::NeedsRenderFallback { .. }) => return None,
+            rendered => rendered,
+        };
+        Some(rendered.and_then(|(prompt, _)| {
+            tokenizer
+                .encode(&prompt)
+                .map_err(|message| TemplateError::Renderer { message })
+        }))
     }
 
     /// [`Self::encode_request`] on a multimodal server: the prompt, its ids, and

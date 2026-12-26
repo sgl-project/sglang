@@ -403,11 +403,11 @@ mod tests {
             checkpoint.render_request(request(json!({})), &defaults),
             Err(TemplateError::Renderer { .. })
         ));
-        // The request's own template is a 400 (`_validate_request`); a server
-        // default renders another template, on the engine.
+        // The request's own template declines the native renderer so the
+        // shared trust gate can reject it or render it on the generic path.
         assert!(matches!(
             render(&checkpoint, request(json!({"chat_template": "X"}))),
-            Err(TemplateError::Renderer { .. })
+            Err(TemplateError::NeedsRenderFallback { .. })
         ));
         let defaults = HashMap::from([("chat_template".to_owned(), json!("X"))]);
         assert!(matches!(
