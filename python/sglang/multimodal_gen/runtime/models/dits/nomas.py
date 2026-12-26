@@ -14,6 +14,16 @@ from diffusers.models.embeddings import PixArtAlphaTextProjection
 from torch import nn
 from torch.nn import functional as F
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_nomas_img_qk_norm_rope_bitexact,
+    can_use_nomas_qkv_norm_rope_pack_bitexact,
+    can_use_nomas_txt_qk_norm_bitexact,
+    nomas_img_qk_norm_rope_bitexact,
+    nomas_qkv_norm_rope_pack_bitexact,
+    nomas_txt_qk_norm_bitexact,
+    tensors_equal,
+)
 from sglang.multimodal_gen.configs.models.dits.nomas import (
     NomasArchConfig,
     NomasConfig,
@@ -62,6 +72,14 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+_QKV_PACK_FUSION = BitExactFusionGate(
+    "Nomas DiT QKV norm+RoPE+pack", per_signature=True
+)
+_IMG_QK_FUSION = BitExactFusionGate("Nomas DiT img QK norm+RoPE", per_signature=True)
+_TXT_QK_FUSION = BitExactFusionGate("Nomas DiT txt QK norm", per_signature=True)
 
 
 def _camera_rope_tables(device=None):
@@ -149,37 +167,170 @@ class NomasDoubleStreamBlock(nn.Module):
                 MLP(d, 4 * d, act_type="gelu_pytorch_tanh", prefix=f"{stream}_mlp"),
             )
 
+    def _compute_mod(self, mod_proj: ModulateProjection, vec, vec_silu):
+        if vec_silu is not None:
+            return mod_proj.linear(vec_silu)[0].chunk(6, -1)
+        return mod_proj(vec).chunk(6, -1)
+
+    def _prepare_qkv_reference(self, qi, ki, vi, qt, kt, vt, rope):
+        qi = rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype)
+        ki = rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype)
+        qi, ki, vi = ulysses_input_qkv(qi, ki, vi, self.info)
+        qt = self.txt_attn_q_norm(qt).to(vt)
+        kt = self.txt_attn_k_norm(kt).to(vt)
+        lo = self.info.sp_rank * self.attn_heads
+        hi = lo + self.attn_heads
+        if self.info.sp_size > 1:
+            qt, kt, vt = qt[:, :, lo:hi], kt[:, :, lo:hi], vt[:, :, lo:hi]
+        return (
+            torch.cat((qi, qt), 1),
+            torch.cat((ki, kt), 1),
+            torch.cat((vi, vt), 1),
+        )
+
     def forward(
-        self, img, txt, vec, rope, layer_cache, valid_length, attention, collect_cache
+        self,
+        img,
+        txt,
+        vec,
+        rope,
+        layer_cache,
+        valid_length,
+        attention,
+        collect_cache,
+        *,
+        vec_silu=None,
     ):
-        qkv, mods = [], []
-        for stream, x in (("img", img), ("txt", txt)):
-            mod = getattr(self, f"{stream}_mod")(vec).chunk(6, -1)
-            mods.append(mod)
-            x = modulate_for_linear(
-                getattr(self, f"{stream}_norm1")(x), shift=mod[0], scale=mod[1]
+        img_mod = self._compute_mod(self.img_mod, vec, vec_silu)
+        txt_mod = self._compute_mod(self.txt_mod, vec, vec_silu)
+        mods = [img_mod, txt_mod]
+        img_h = modulate_for_linear(
+            self.img_norm1(img), shift=img_mod[0], scale=img_mod[1]
+        )
+        txt_h = modulate_for_linear(
+            self.txt_norm1(txt), shift=txt_mod[0], scale=txt_mod[1]
+        )
+        qi = self.img_attn_q(img_h)[0].unflatten(-1, (self.heads, -1))
+        ki = self.img_attn_k(img_h)[0].unflatten(-1, (self.heads, -1))
+        vi = self.img_attn_v(img_h)[0].unflatten(-1, (self.heads, -1))
+        qt = self.txt_attn_q(txt_h)[0].unflatten(-1, (self.heads, -1))
+        kt = self.txt_attn_k(txt_h)[0].unflatten(-1, (self.heads, -1))
+        vt = self.txt_attn_v(txt_h)[0].unflatten(-1, (self.heads, -1))
+
+        cos, sin = rope
+        if (
+            self.info.sp_size == 1
+            and self.img_attn_q_norm.eps
+            == self.img_attn_k_norm.eps
+            == self.txt_attn_q_norm.eps
+            == self.txt_attn_k_norm.eps
+            and can_use_nomas_qkv_norm_rope_pack_bitexact(
+                qi,
+                ki,
+                vi,
+                qt,
+                kt,
+                vt,
+                self.img_attn_q_norm.weight,
+                self.img_attn_k_norm.weight,
+                self.txt_attn_q_norm.weight,
+                self.txt_attn_k_norm.weight,
+                cos,
+                sin,
             )
-            q, k, v = [
-                getattr(self, f"{stream}_attn_{name}")(x)[0].unflatten(
-                    -1, (self.heads, -1)
+        ):
+            q, k, v = _QKV_PACK_FUSION.run(
+                lambda: nomas_qkv_norm_rope_pack_bitexact(
+                    qi,
+                    ki,
+                    vi,
+                    qt,
+                    kt,
+                    vt,
+                    self.img_attn_q_norm.weight,
+                    self.img_attn_k_norm.weight,
+                    self.txt_attn_q_norm.weight,
+                    self.txt_attn_k_norm.weight,
+                    cos,
+                    sin,
+                    eps=self.img_attn_q_norm.eps,
+                ),
+                lambda: self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope),
+                sig=(qi.shape, qt.shape, qi.device, self.img_attn_q_norm.eps),
+                equal=tensors_equal,
+                logger=logger,
+            )
+        elif self.info.sp_size > 1:
+            if (
+                self.img_attn_q_norm.eps == self.img_attn_k_norm.eps
+                and can_use_nomas_img_qk_norm_rope_bitexact(
+                    qi,
+                    ki,
+                    self.img_attn_q_norm.weight,
+                    self.img_attn_k_norm.weight,
+                    cos,
+                    sin,
                 )
-                for name in ("q", "k", "v")
-            ]
-            q_norm = getattr(self, f"{stream}_attn_q_norm")
-            k_norm = getattr(self, f"{stream}_attn_k_norm")
-            if stream == "img":
-                # QK norm, cast and RoPE fused; values are unchanged.
-                q = rms_norm_rotate(q_norm, q, rope, v.dtype)
-                k = rms_norm_rotate(k_norm, k, rope, v.dtype)
-                # Local tokens, all heads -> all tokens, local heads.
-                q, k, v = ulysses_input_qkv(q, k, v, self.info)
+            ):
+                qi, ki = _IMG_QK_FUSION.run(
+                    lambda: nomas_img_qk_norm_rope_bitexact(
+                        qi,
+                        ki,
+                        self.img_attn_q_norm.weight,
+                        self.img_attn_k_norm.weight,
+                        cos,
+                        sin,
+                        eps=self.img_attn_q_norm.eps,
+                    ),
+                    lambda: (
+                        rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype),
+                        rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype),
+                    ),
+                    sig=(qi.shape, qi.device, self.img_attn_q_norm.eps),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
             else:
-                q, k = q_norm(q).to(v), k_norm(k).to(v)
-                # Text is replicated; keep this rank's head slice.
-                lo = self.info.sp_rank * self.attn_heads
-                q, k, v = (x[:, :, lo : lo + self.attn_heads] for x in (q, k, v))
-            qkv.append((q, k, v))
-        q, k, v = [torch.cat((qkv[0][i], qkv[1][i]), 1) for i in range(3)]
+                qi = rms_norm_rotate(self.img_attn_q_norm, qi, rope, vi.dtype)
+                ki = rms_norm_rotate(self.img_attn_k_norm, ki, rope, vi.dtype)
+            qi, ki, vi = ulysses_input_qkv(qi, ki, vi, self.info)
+
+            lo = self.info.sp_rank * self.attn_heads
+            hi = lo + self.attn_heads
+            qt, kt, vt = qt[:, :, lo:hi], kt[:, :, lo:hi], vt[:, :, lo:hi]
+            if (
+                self.txt_attn_q_norm.eps == self.txt_attn_k_norm.eps
+                and can_use_nomas_txt_qk_norm_bitexact(
+                    qt,
+                    kt,
+                    self.txt_attn_q_norm.weight,
+                    self.txt_attn_k_norm.weight,
+                )
+            ):
+                qt, kt = _TXT_QK_FUSION.run(
+                    lambda: nomas_txt_qk_norm_bitexact(
+                        qt,
+                        kt,
+                        self.txt_attn_q_norm.weight,
+                        self.txt_attn_k_norm.weight,
+                        eps=self.txt_attn_q_norm.eps,
+                    ),
+                    lambda: (
+                        self.txt_attn_q_norm(qt).to(vt),
+                        self.txt_attn_k_norm(kt).to(vt),
+                    ),
+                    sig=(qt.shape, qt.device, self.txt_attn_q_norm.eps),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+            else:
+                qt = self.txt_attn_q_norm(qt).to(vt)
+                kt = self.txt_attn_k_norm(kt).to(vt)
+            q = torch.cat((qi, qt), 1)
+            k = torch.cat((ki, kt), 1)
+            v = torch.cat((vi, vt), 1)
+        else:
+            q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
         entry = {"k": k, "v": v} if collect_cache else None
         video_tokens = q.shape[1] - txt.shape[1]
         img_attn, txt_attn = attention(q, k, v, layer_cache, valid_length).split(
@@ -526,6 +677,7 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         img = self.img_in(hidden_states)[:, lo:hi].contiguous()
         txt = self.txt_in(encoder_hidden_states, timestep, text_mask)
         vec = self.time_in(timestep)
+        vec_silu = F.silu(vec) if not torch.is_grad_enabled() else None
         entries = []
         for index, block in enumerate(self.double_blocks):
             img, txt, entry = block(
@@ -537,6 +689,7 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 cache.valid_length,
                 attention,
                 collect_cache,
+                vec_silu=vec_silu,
             )
             if collect_cache:
                 entries.append(entry)
