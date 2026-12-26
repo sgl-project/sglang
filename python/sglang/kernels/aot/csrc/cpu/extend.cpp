@@ -1,6 +1,9 @@
 #include "common.h"
 #include "flash_attn.h"
 #include "gemm.h"
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace {
 
@@ -82,12 +85,21 @@ void extend_attention_kernel_impl(
   // number of blocks along M
   int MB = div_up(max_len_extend, BLOCK_M);
 
-  // parallel on [batches, num_heads, BM]
-  at::parallel_for(0, batches * num_heads * MB, 0, [&](int begin, int end) {
-    int bs{0}, head_id{0}, mb{0};
-    data_index_init(begin, bs, batches, head_id, num_heads, mb, MB);
-
-    int tid = at::get_thread_num();
+  // parallel on [MB (descending for causal LPT), batches, num_heads]
+  // Dynamic scheduling avoids straggler cliffs when thread count does not divide
+  // batches * num_heads * MB (e.g. 42 vs 43 cores on SNC3) and balances causal M-blocks.
+  const int total_work = batches * num_heads * MB;
+  const int bh_stride = batches * num_heads;
+  const int nthreads = at::get_num_threads();
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(nthreads)
+#endif
+  {
+#if defined(_OPENMP)
+    int tid = omp_get_thread_num();
+#else
+    int tid = 0;
+#endif
     // s_i: [BLOCK_M, BLOCK_N]
     float* __restrict__ s_i = reinterpret_cast<float*>((char*)(buffer) + tid * buffer_size_per_thread);
 
@@ -107,7 +119,15 @@ void extend_attention_kernel_impl(
     alignas(64) float s_prime[BLOCK_M];
     alignas(64) float m_prime[BLOCK_M];
 
-    for (int i = begin; i < end; ++i) {
+#if defined(_OPENMP)
+#pragma omp for schedule(dynamic, 1)
+#endif
+    for (int i = 0; i < total_work; ++i) {
+      int mb_rev = i / bh_stride;
+      int rem = i % bh_stride;
+      int mb = MB - 1 - mb_rev;
+      int bs = rem / num_heads;
+      int head_id = rem % num_heads;
       // seq_len = prefix + extend
       int head_kv_id = head_id / num_groups;
       int seq_len = seq_lens[bs];
@@ -141,7 +161,6 @@ void extend_attention_kernel_impl(
       int m_size = std::min(BLOCK_M, seq_len_extend - m);
 
       if (m_size <= 0) {
-        data_index_step(bs, batches, head_id, num_heads, mb, MB);
         continue;
       }
 
@@ -360,12 +379,9 @@ void extend_attention_kernel_impl(
         float s = 1 / s_prime[row];
         copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
       }
-
-      // move to the next index
-      data_index_step(bs, batches, head_id, num_heads, mb, MB);
     }
     at::native::cpublas::brgemm_release();
-  });
+  }
 }
 
 }  // anonymous namespace
