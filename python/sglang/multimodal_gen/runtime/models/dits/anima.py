@@ -303,7 +303,7 @@ class AnimaAttention(nn.Module):
             or not q.is_cuda
             or q.dtype != torch.bfloat16
             or _ANIMA_NORM_ROPE.disabled
-            or not current_arch().is_sm(10, 3)
+            or not current_arch().is_sm_at_least(10)
             or nn.modules.module._global_forward_hooks
             or nn.modules.module._global_forward_pre_hooks
             or any(
@@ -422,7 +422,7 @@ def _residual_then_norm(norm, residual, update, gate, embedded_timestep, temb, v
         or is_in_breakable_cuda_graph()
         or torch.is_grad_enabled()
         or norm.training
-        or not current_arch().is_sm(10, 3)
+        or not current_arch().is_sm_at_least(10)
         or type(norm) is not AnimaAdaLayerNorm
         or not is_plain_layer_norm(norm.norm, 2048)
         or nn.modules.module._global_forward_pre_hooks
@@ -610,7 +610,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or temb.requires_grad
             or not embedded_timestep.is_contiguous()
             or not temb.is_contiguous()
-            or torch.cuda.get_device_capability(embedded_timestep.device) != (10, 3)
+            or not current_arch().is_sm_at_least(10)
             or get_world_size() != 1
         ):
             return None
