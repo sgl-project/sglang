@@ -358,6 +358,15 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
+def _record_stream(stream: torch.cuda.Stream, *tensors: Optional[torch.Tensor]) -> None:
+    # Pin cross-stream tensors whose Python ref can drop before the consuming
+    # stream finishes, preventing the caching allocator from aliasing them
+    # (including inside CUDA graphs).
+    for tensor in tensors:
+        if tensor is not None and tensor.is_cuda:
+            tensor.record_stream(stream)
+
+
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
@@ -1365,6 +1374,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     dim=-1,
                 )
 
+            _record_stream(current_stream, key, weights_raw)
             current_stream.wait_stream(self.alt_stream)
         else:
             query = self._project_q(q_lora)
@@ -1398,11 +1408,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             with torch.cuda.stream(self.alt_stream):
                 key = self._maybe_rotate(key)
+            _record_stream(current_stream, key)
             current_stream.wait_stream(self.alt_stream)
         elif self.alt_stream is not None and is_cp_active(forward_batch):
             key = self._maybe_rotate(key)
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
+            _record_stream(self.alt_stream, key)
             query = self._maybe_rotate(query)
 
             # Gather the full key on alt_stream so the CP all-gather overlaps
@@ -1411,6 +1423,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 key = get_cp_strategy().materialize_full_indexer_k_cache(
                     key, forward_batch
                 )
+            _record_stream(current_stream, key)
             current_stream.wait_stream(self.alt_stream)
             return query, key, weights_raw
         else:
@@ -1607,31 +1620,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             return self._fused_q_quant(q, weights_raw, positions, forward_batch)
 
-        # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
+        # Two overlap stages: wq_b GEMM (current) || wk_weights_proj GEMM (alt),
         # then fused Q kernel (current) || fused K kernel + cache store (alt).
-        # wait_stream calls are ordered by issue position so each side waits only
-        # on the GEMMs it consumes, not on the other side's fused kernel.
+        # Keeping q on current_stream avoids pinning the large q buffer in CUDA
+        # graph pools via record_stream; only the small merged K/gate storage
+        # crosses to current_stream via weights_raw.
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
 
-        key, weights_raw = self._fused_k_weights(x)
-        if num_tokens is not None:
-            key = key[:num_tokens]
-            weights_raw = weights_raw[:num_tokens]
+        q = self._project_q(q_lora, num_tokens=num_tokens).view(
+            -1, self.n_heads, self.head_dim
+        )
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            q = self._project_q(q_lora, num_tokens=num_tokens).view(
-                -1, self.n_heads, self.head_dim
-            )
+            key, weights_raw = self._fused_k_weights(x)
+            if num_tokens is not None:
+                key = key[:num_tokens]
+                weights_raw = weights_raw[:num_tokens]
+        _record_stream(current_stream, weights_raw)
 
+        current_stream.wait_stream(self.alt_stream)
         if not fuse_ssmax_in_q:
             weights_raw = self._apply_ssmax_to_head_gates(
                 weights_raw, positions, forward_batch, inplace=True
             )
-
-        current_stream.wait_stream(self.alt_stream)
-        self.alt_stream.wait_stream(current_stream)
+            if self.ssmax_scaling_s is not None:
+                self.alt_stream.wait_stream(current_stream)
         q_fp8, weights = self._fused_q_quant(q, weights_raw, positions, forward_batch)
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
