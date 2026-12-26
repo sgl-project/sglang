@@ -248,9 +248,9 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
-    if cfg.enable_prefill_cp:
-        from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa
 
+    if cfg.enable_prefill_cp:
         if is_deepseek_dsa(model_config_of(server_args).hf_text_config):
             raise NotImplementedError(
                 "MLU DSA does not support prefill context parallelism yet "
@@ -269,11 +269,13 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "MLU prefill and decode share a KV cache memory pool. "
             "Use the same attention backend to ensure compatible layouts."
         )
-    from sglang.srt.configs.model_config import is_deepseek_dsa
-
-    if is_deepseek_dsa(model_config_of(server_args).hf_config):
-        if prefill_backend != "mlu":
-            raise NotImplementedError("MLU DSA requires the mlu attention backend.")
+    if cfg.kv_cache_dtype == "int8" and prefill_backend != "mlu":
+        raise ValueError(
+            "--kv-cache-dtype int8 requires the mlu attention backend on MLUs."
+        )
+    model = model_config_of(server_args)
+    if is_deepseek_dsa(model.hf_config) and prefill_backend != "mlu":
+        raise NotImplementedError("MLU DSA requires the mlu attention backend.")
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
@@ -285,6 +287,14 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
                 f"MLU MHA attention backend {prefill_backend!r} "
                 f"requires SGLANG_USE_HND_KVCACHE={int(use_hnd)}."
             )
+    if prefill_backend == "mlu":
+        import torch
+
+        from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+        dtype = _get_and_verify_dtype(model.hf_text_config, cfg.dtype)
+        if dtype == torch.float32:
+            raise ValueError("MLU attention does not support float32.")
 
 
 def handle_mps_backends(server_args: Any):
@@ -380,18 +390,8 @@ def handle_xpu_backends(server_args: Any):
                 "_handle_xpu_backends",
                 enable_fused_qk_norm_rope=True,
             )
-        # Decode graph is opt-in on XPU: unless the user explicitly set
-        # --cuda-graph-backend-decode (or --cuda-graph-config), keep it
-        # disabled so the default startup doesn't require graph capture.
-        if (Phase.DECODE, "backend") not in server_args._cuda_graph_config_locked:
-            declare_resolution(
-                server_args,
-                "_handle_xpu_backends",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-                ),
-            )
-        elif cfg.cuda_graph_config.decode.backend not in (
+        # Decode uses the global default ('full') on XPU; reject unsupported backends.
+        if cfg.cuda_graph_config.decode.backend not in (
             Backend.DISABLED,
             Backend.FULL,
         ):
@@ -426,6 +426,45 @@ def handle_xpu_backends(server_args: Any):
                     cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
                 ),
             )
+
+
+def handle_xpu_attention_backend_compatibility(server_args: Any):
+    cfg = resolved_view(server_args)
+    if cfg.device != "xpu":
+        return
+
+    graph_config = cfg.cuda_graph_config
+    if not (
+        graph_config is not None
+        and graph_config.decode.backend != Backend.DISABLED
+        and (Phase.DECODE, "backend")
+        not in getattr(server_args, "_cuda_graph_config_locked", ())
+        and "intel_xpu" in attention_backends_of(cfg)
+    ):
+        return
+
+    model_config = model_config_of(server_args)
+    disable_reason = None
+    if cfg.dcp_size > 1:
+        disable_reason = "DCP"
+    elif getattr(model_config, "is_encoder_decoder", False):
+        disable_reason = "encoder-decoder attention"
+    elif not use_mla_backend(server_args) and cfg.page_size == 1:
+        disable_reason = "MHA page_size=1"
+
+    if disable_reason:
+        logger.info(
+            "Disabling XPU decode graph for %s because this configuration "
+            "requires the Eager attention path.",
+            disable_reason,
+        )
+        declare_resolution(
+            server_args,
+            "handle_xpu_attention_backend_compatibility",
+            cuda_graph_config=with_phase(
+                graph_config, Phase.DECODE, backend=Backend.DISABLED
+            ),
+        )
 
 
 def _disable_sail_unsupported_mhc_paths() -> None:
