@@ -354,6 +354,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._defer_backups = False
         self._deferred_publish_end: Optional[int] = None
         self._checkpoint_keeps_window = False
+        self._keep_window_end: Optional[int] = None
         # Inside `_l1_only_insert`: the radix-key length the insert ends at; the
         # BackupKV node ending there is recorded in `_l1_only_nodes`, whose
         # backups write no SWA window (SGLANG_SWA_INTERIOR_POINTS_L1_ONLY).
@@ -1956,46 +1957,6 @@ class UnifiedRadixCache(BasePrefixCache):
             if l1_only
             else 0
         )
-        if deferred_end is not None:
-            end = deferred_end
-        elif self._checkpoint_keeps_window:
-            end = up_to
-        else:
-            end = max(
-                up_to, len(req.origin_input_ids) // self.page_size * self.page_size
-            )
-        with self._branch_frontier(min(above_branch) if above_branch else None):
-            for position in positions:
-                # Release retained rows below this point's window before
-                # `_checkpoint_into_tree` runs: duplicate-prefix inserts free
-                # owner Full KV rows (requiring window rows already released)
-                # and rebind `req_to_token` to canonical tree rows.
-                for slot in self.window_slots():
-                    comp = self.components[slot]
-                    ws = max(
-                        self._window_start(position, comp.sliding_window_size),
-                        req.kv.cache_protected_len,
-                    )
-                    self._free_retained_windows(
-                        req.kv, below=ws, sub_pool=comp.window_sub_pool
-                    )
-                covers = self._retained_covers(req, position)
-                prev_protected = req.kv.cache_protected_len
-                self._checkpoint_into_tree(
-                    req,
-                    up_to=position,
-                    interior=True,
-                    window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
-                    l1_only=l1_only and end - position >= window,
-                )
-                if req.kv.cache_protected_len > prev_protected:
-                    self._consume_retained_covers(
-                        req, covers, req.kv.cache_protected_len
-                    )
-        if positions and self.metrics_collector is not None:
-            self.metrics_collector.increment_swa_interior_resume_points(len(positions))
-        if l1_only and end - up_to >= window:
-            kwargs["l1_only"] = True
         effective_up_to = (
             min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
         )
@@ -2004,8 +1965,54 @@ class UnifiedRadixCache(BasePrefixCache):
             // self.page_size
             * self.page_size
         )
-        self._free_retained_windows(req.kv, below=aligned_end)
-        self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        if deferred_end is not None:
+            end = deferred_end
+        elif self._checkpoint_keeps_window:
+            end = aligned_end
+        else:
+            end = max(
+                aligned_end,
+                len(req.origin_input_ids) // self.page_size * self.page_size,
+            )
+        with self._keeping_window_end(
+            aligned_end if self._checkpoint_keeps_window else None
+        ):
+            with self._branch_frontier(min(above_branch) if above_branch else None):
+                for position in positions:
+                    # Release retained rows below this point's window before
+                    # `_checkpoint_into_tree` runs: duplicate-prefix inserts free
+                    # owner Full KV rows (requiring window rows already released)
+                    # and rebind `req_to_token` to canonical tree rows.
+                    for slot in self.window_slots():
+                        comp = self.components[slot]
+                        ws = max(
+                            self._window_start(position, comp.sliding_window_size),
+                            req.kv.cache_protected_len,
+                        )
+                        self._free_retained_windows(
+                            req.kv, below=ws, sub_pool=comp.window_sub_pool
+                        )
+                    covers = self._retained_covers(req, position)
+                    prev_protected = req.kv.cache_protected_len
+                    self._checkpoint_into_tree(
+                        req,
+                        up_to=position,
+                        interior=True,
+                        window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
+                        l1_only=l1_only and end - position >= window,
+                    )
+                    if req.kv.cache_protected_len > prev_protected:
+                        self._consume_retained_covers(
+                            req, covers, req.kv.cache_protected_len
+                        )
+            if positions and self.metrics_collector is not None:
+                self.metrics_collector.increment_swa_interior_resume_points(
+                    len(positions)
+                )
+            if l1_only and end - up_to >= window:
+                kwargs["l1_only"] = True
+            self._free_retained_windows(req.kv, below=aligned_end)
+            self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
         self._free_retained_windows(req.kv, below=req.kv.cache_protected_len)
 
     @contextmanager
@@ -2036,6 +2043,47 @@ class UnifiedRadixCache(BasePrefixCache):
         """The node ends at a device-only interior resume point: its L3 backup
         writes Full KV only."""
         return node_id in self._l1_only_nodes
+
+    @contextmanager
+    def _keeping_window_end(self, end: Optional[int]):
+        saved = self._keep_window_end
+        self._keep_window_end = end
+        try:
+            yield
+        finally:
+            self._keep_window_end = saved
+
+    def _unmark_l1_only_window(self, action: BackupKV) -> BackupKV:
+        """Under ``keeping_checkpoint_window()``, clear the L1-only mark on any
+        node along the checkpoint path whose pages overlap the sliding window
+        behind the checkpoint end. Any unmarked ancestor already absent from
+        ``action.node_ids`` (e.g. previously backed up Full-only) is prepended
+        so its SWA pages reach L3 alongside the new suffix."""
+        if (
+            not self._l1_only_nodes
+            or not self.window_slots()
+            or self._keep_window_end is None
+        ):
+            return action
+        window = max(
+            self.components[slot].sliding_window_size for slot in self.window_slots()
+        )
+        (path,) = self.tree_core.collect_path_info([action.node_ids[-1]])
+        if not path:
+            return action
+        window_floor = self._window_start(self._keep_window_end, window)
+        existing = set(action.node_ids)
+        extra: list[NodeId] = []
+        for info in path:
+            if info.path_end <= window_floor:
+                continue
+            if info.node_id in self._l1_only_nodes:
+                self._l1_only_nodes.pop(info.node_id)
+                if info.node_id not in existing:
+                    extra.append(info.node_id)
+        if not extra:
+            return action
+        return BackupKV(node_ids=extra + list(action.node_ids))
 
     @contextmanager
     def keeping_checkpoint_window(self):
@@ -2766,6 +2814,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 # Unpublished insert: the publishing insert's backup chain runs
                 # to the root over these never-backed-up nodes.
                 return
+            if (
+                self._keep_window_end is not None
+                and self._l1_only_end is None
+                and action.node_ids
+            ):
+                action = self._unmark_l1_only_window(action)
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)
             elif self.buffer_pipeline is None and not self.is_write_back:
