@@ -1400,7 +1400,11 @@ def filter_kv_indices_for_cp_rank(
 def is_mla_backend(target_kv_pool) -> bool:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.kv.memory.views import MLAKVView
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
+    if isinstance(target_kv_pool, SWAKVPool):
+        # Each latent layer has one entry, even when a window pool wraps it.
+        return target_kv_pool.is_mla()
     return isinstance(target_kv_pool, (MLAKVView, DeepSeekV4TokenToKVPool))
 
 

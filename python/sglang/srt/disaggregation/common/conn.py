@@ -2889,9 +2889,16 @@ class CommonKVManager(BaseKVManager):
         num_draft = (
             getattr(self.kv_args, "num_draft_entries", 0) if state_type is None else 0
         )
-        start_layer, end_layer = self._mla_kv_entry_span_with_pp(
-            len(src_kv_ptrs) - num_draft
-        )
+        if (
+            state_type == StateType.SWA
+            and getattr(self.kv_args, "hidden_swa_kv_layers", None) is not None
+        ):
+            start_layer = self.kv_args.prefill_swa_start_layer
+            end_layer = start_layer + len(src_kv_ptrs)
+        else:
+            start_layer, end_layer = self._mla_kv_entry_span_with_pp(
+                len(src_kv_ptrs) - num_draft
+            )
         sliced_dst_kv_ptrs = dst_kv_ptrs[start_layer:end_layer]
         if num_draft:
             # Draft entries follow the target's global layer range on both peers.
