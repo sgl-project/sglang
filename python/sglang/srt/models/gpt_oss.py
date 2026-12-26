@@ -1410,10 +1410,14 @@ def _canonicalize_weights(config, weights_in: Iterable[Tuple[str, torch.Tensor]]
     weights_out_dict = dict(weights_in)
 
     for layer_id in range(config.num_hidden_layers):
-        for name_chunk in ["mlp1_weight", "mlp2_weight"]:
-            name_prefix = f"block.{layer_id}.mlp.{name_chunk}"
-            w_blocks = weights_out_dict.pop(f"{name_prefix}.blocks", None)
-            w_scales = weights_out_dict.pop(f"{name_prefix}.scales", None)
+        for name_prefix, sep in (
+            (f"block.{layer_id}.mlp.mlp1_weight", "."),
+            (f"block.{layer_id}.mlp.mlp2_weight", "."),
+            (f"model.layers.{layer_id}.mlp.experts.gate_up_proj", "_"),
+            (f"model.layers.{layer_id}.mlp.experts.down_proj", "_"),
+        ):
+            w_blocks = weights_out_dict.pop(f"{name_prefix}{sep}blocks", None)
+            w_scales = weights_out_dict.pop(f"{name_prefix}{sep}scales", None)
             if w_blocks is not None:
                 weights_out_dict[name_prefix] = _WeightCreator(
                     partial(

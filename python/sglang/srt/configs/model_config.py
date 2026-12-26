@@ -60,7 +60,13 @@ from sglang.srt.hf_transformers import (
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx942_supported,
+    is_hip,
+    is_npu,
+    retry,
+)
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -2758,6 +2764,20 @@ class ModelConfig:
                 "Config list contains configs from 2 methods, must be only 1"
             )
         quant_cfg = cfg_list[0] if cfg_list else None
+
+        if (
+            self.quantization is None
+            and quant_cfg is not None
+            and quant_cfg.get("quant_method") == "mxfp4"
+            and self.hf_config.architectures == ["GptOssForCausalLM"]
+            and is_gfx942_supported()
+        ):
+            # gfx942 has no MXFP4 kernels; the model loader expands the experts.
+            logger.warning(
+                "MXFP4 is not supported on this GPU: the GPT-OSS experts are loaded "
+                "as bfloat16 and take about 4x the checkpoint size in memory."
+            )
+            return
 
         # Auto-detect checkpoints carrying per-row FP8 weights (ora_precision)
         # without a standard HF quantization_config block, and prevent a draft
