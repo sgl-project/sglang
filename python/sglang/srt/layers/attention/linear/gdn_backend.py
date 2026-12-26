@@ -369,10 +369,21 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
 
 
 def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
-    """Take prefix-cache checkpoints from the kernel's fp32 snapshot. It costs an fp32
-    buffer per tracked request in every GDN layer, so only batch-invariant mode uses it:
-    checkpoints rounded to bf16 change the results after a prefix-cache hit."""
-    return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
+    """Take prefix-cache checkpoints from the kernel's fp32 snapshot when direct
+    in-kernel pool tracking cannot run (for example staged strided-pool copies,
+    or batch-invariant mode on snapshot-only kernels)."""
+    return kernel.supports_track_state_snapshot and (
+        is_batch_invariant_mode_enabled() or use_direct_pool_track_state(kernel)
+    )
+
+
+def use_direct_pool_track_state(kernel: LinearAttnKernelBase) -> bool:
+    """Write prefix-cache checkpoints directly into the state pool from the
+    kernel's fp32 accumulator without allocating an intermediate snapshot buffer."""
+    return bool(
+        getattr(kernel, "supports_direct_pool_track_state", False)
+        and not getattr(kernel, "uses_state_checkpoints", False)
+    )
 
 
 class GDNKernelDispatcher:
@@ -1613,12 +1624,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
-        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
-        # row's FP32 chunk-boundary state, not the per-chunk states h.
+        # As in eager forward_extend: write each tracked row's FP32 checkpoint
+        # directly into the state pool when the kernel supports it (no snapshot
+        # buffer or extra copy kernel); otherwise fall back to h_track or h.
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        direct_track = meta.track and use_direct_pool_track_state(extend_kernel)
         h_track = None
-        if meta.track and use_track_state_snapshot(
-            self.kernel_dispatcher.extend_kernel
-        ):
+        if meta.track and not direct_track and use_track_state_snapshot(extend_kernel):
             h_track = torch.empty(
                 (meta.max_seqs, *ssm_states.shape[1:]),
                 dtype=torch.float32,
@@ -1635,11 +1647,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
-            track_state=h_track,
-            needs_track_state=meta.track and h_track is None,
-            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+            track_state=ssm_states if direct_track else h_track,
+            needs_track_state=meta.track and not direct_track and h_track is None,
+            track_chunk_idx=(
+                meta.track_chunk_idx if (direct_track or h_track is not None) else None
+            ),
+            track_state_indices=meta.track_dst if direct_track else None,
         )
-        if h_track is not None:
+        if direct_track:
+            pass
+        elif h_track is not None:
             kda_track_ssm_state(
                 ssm_pool=ssm_states,
                 h_track=h_track,
@@ -1690,10 +1707,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and forward_metadata.track_ssm_h_src is not None
             and forward_metadata.track_ssm_h_src.numel() > 0
         )
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        direct_track = (
+            needs_track_state
+            and use_direct_pool_track_state(extend_kernel)
+            and forward_metadata.track_chunk_idx is not None
+            and forward_metadata.mamba_track_indices is not None
+            and not kwargs.get("state_is_staged", False)
+        )
         h_track_buf = None
-        if needs_track_state and use_track_state_snapshot(
-            self.kernel_dispatcher.extend_kernel
-        ):
+        if direct_track:
+            h_track_buf = ssm_states
+        elif needs_track_state and use_track_state_snapshot(extend_kernel):
             assert forward_metadata.track_chunk_idx is not None
             h_track_buf = torch.empty(
                 (len(cache_indices), *ssm_states.shape[1:]),
@@ -1721,9 +1746,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             track_state=h_track_buf,
-            needs_track_state=bool(needs_track_state),
+            needs_track_state=bool(needs_track_state) and not direct_track,
             track_chunk_idx=forward_metadata.track_chunk_idx
             if h_track_buf is not None
+            else None,
+            track_state_indices=forward_metadata.mamba_track_indices
+            if direct_track
             else None,
         )
         return (*result, h_track_buf)
@@ -1958,6 +1986,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ssm_states_contig,
                 state_cache_indices,
                 query_start_loc,
+                state_is_staged=needs_state_gather,
                 **kwargs,
             )
 

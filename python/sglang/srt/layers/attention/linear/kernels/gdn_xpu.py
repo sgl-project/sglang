@@ -58,6 +58,7 @@ class XpuGDNKernel(TritonGDNKernel):
 
     supports_packed_decode = False
     supports_strided_target_verify_qkv = False
+    supports_direct_pool_track_state = False
     defers_prefill_gates = True
 
     @staticmethod

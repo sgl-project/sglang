@@ -74,6 +74,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     chunk_offsets,
     track_state,
     track_chunk_idx,
+    track_state_indices,
     stride_track_state,
     T,
     H: tl.constexpr,
@@ -91,6 +92,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     NT_BUCKET: tl.constexpr,
     USE_EXP2: tl.constexpr,
     TRACK_STATE: tl.constexpr,
+    HAS_TRACK_STATE_INDICES: tl.constexpr,
 ):
     # Sequence-heads on grid axis 0: axis 1 stops at 65535.
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
@@ -148,9 +150,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     if TRACK_STATE:
         i_track = tl.load(track_chunk_idx + i_n).to(tl.int32)
-        p_track_base = track_state + i_n.to(tl.int64) * stride_track_state + i_h * V * K
+        if HAS_TRACK_STATE_INDICES:
+            track_slot = tl.load(track_state_indices + i_n).to(tl.int64)
+            valid_track = (i_track >= 0) & (track_slot >= 0)
+            p_track_base = track_state + track_slot * stride_track_state + i_h * V * K
+        else:
+            valid_track = i_track >= 0
+            p_track_base = (
+                track_state + i_n.to(tl.int64) * stride_track_state + i_h * V * K
+            )
     else:
         i_track = -1
+        valid_track = False
         p_track_base = track_state
 
     o_v = i_v * BV + tl.arange(0, BV)
@@ -205,18 +216,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         # the two guards back into `if TRACK_STATE and i_t == i_track:` once the
         # MUSA pin moves to >= 3.4.
         if TRACK_STATE:
-            if i_t == i_track:
+            if valid_track & (i_t == i_track):
                 p_t1 = p_track_base + o_v[:, None] * K + o_k1[None, :]
-                tl.store(p_t1, b_h1, mask=m_h1)
+                tl.store(p_t1, b_h1.to(p_t1.dtype.element_ty), mask=m_h1)
                 if K > 64:
                     p_t2 = p_track_base + o_v[:, None] * K + o_k2[None, :]
-                    tl.store(p_t2, b_h2, mask=m_h2)
+                    tl.store(p_t2, b_h2.to(p_t2.dtype.element_ty), mask=m_h2)
                 if K > 128:
                     p_t3 = p_track_base + o_v[:, None] * K + o_k3[None, :]
-                    tl.store(p_t3, b_h3, mask=m_h3)
+                    tl.store(p_t3, b_h3.to(p_t3.dtype.element_ty), mask=m_h3)
                 if K > 192:
                     p_t4 = p_track_base + o_v[:, None] * K + o_k4[None, :]
-                    tl.store(p_t4, b_h4, mask=m_h4)
+                    tl.store(p_t4, b_h4.to(p_t4.dtype.element_ty), mask=m_h4)
 
         p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
         b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -332,6 +343,20 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_ht = ht + o_v[:, None] * K + o_k4[None, :]
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_h4)
 
+    if TRACK_STATE:
+        if valid_track & (i_track == NT):
+            p_t1 = p_track_base + o_v[:, None] * K + o_k1[None, :]
+            tl.store(p_t1, b_h1.to(p_t1.dtype.element_ty), mask=m_h1)
+            if K > 64:
+                p_t2 = p_track_base + o_v[:, None] * K + o_k2[None, :]
+                tl.store(p_t2, b_h2.to(p_t2.dtype.element_ty), mask=m_h2)
+            if K > 128:
+                p_t3 = p_track_base + o_v[:, None] * K + o_k3[None, :]
+                tl.store(p_t3, b_h3.to(p_t3.dtype.element_ty), mask=m_h3)
+            if K > 192:
+                p_t4 = p_track_base + o_v[:, None] * K + o_k4[None, :]
+                tl.store(p_t4, b_h4.to(p_t4.dtype.element_ty), mask=m_h4)
+
 
 def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
@@ -348,6 +373,7 @@ def chunk_gated_delta_rule_fwd_h(
     inplace_update: bool = True,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    track_state_indices: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
     inplace_v_new: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -357,7 +383,11 @@ def chunk_gated_delta_rule_fwd_h(
     assert (track_state is None) == (track_chunk_idx is None), (
         "track_state and track_chunk_idx must be passed together"
     )
-    if track_state is not None:
+    if track_state_indices is not None:
+        assert track_state is not None, (
+            "track_state_indices requires track_state and track_chunk_idx"
+        )
+    if track_state is not None and track_state_indices is None:
         # The caller rounds once to the pool dtype; a narrower buffer would
         # silently double-round the snapshot.
         assert track_state.dtype == torch.float32, (
@@ -411,6 +441,7 @@ def chunk_gated_delta_rule_fwd_h(
         chunk_offsets=chunk_offsets,
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
+        track_state_indices=track_state_indices,
         stride_track_state=(track_state.stride(0) if track_state is not None else 0),
         T=T,
         H=H,
@@ -427,5 +458,6 @@ def chunk_gated_delta_rule_fwd_h(
         NT_BUCKET=_chunk_count_bucket(NT),
         USE_EXP2=use_exp2,
         TRACK_STATE=track_state is not None,
+        HAS_TRACK_STATE_INDICES=track_state_indices is not None,
     )
     return h, v_new

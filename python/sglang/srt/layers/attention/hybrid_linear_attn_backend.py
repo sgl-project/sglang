@@ -1415,7 +1415,10 @@ class MambaAttnBackendBase(AttentionBackend):
                 forward_metadata.track_ssm_h_src is not None
                 and forward_metadata.track_ssm_h_src.numel() > 0
             ):
-                if h_track_buf is not None:
+                if h_track_buf is ssm_states:
+                    # Unaligned checkpoints were written directly into ssm_states in-kernel.
+                    pass
+                elif h_track_buf is not None:
                     ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
                         forward_metadata.track_ssm_h_batch_src
                     ].to(ssm_states.dtype, copy=False)
