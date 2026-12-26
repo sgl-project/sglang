@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu import utils as npu_utils
+from sglang.srt.hardware_backend.npu.quantization import linear_method_npu as lm
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -132,9 +134,8 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
 
         with (
             envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(KDA_FP8_ALL_MODULES),
-            patch.object(glm5_next, "is_npu", return_value=True),
-            patch.object(glm5_next, "is_npu_arch22", return_value=True),
-            patch.object(glm5_next, "is_npu_arch35", return_value=False),
+            patch.object(npu_utils, "is_npu_arch22", return_value=True),
+            patch.object(npu_utils, "is_npu_arch35", return_value=False),
             patch.object(glm5_next, "cutlass_fp8_supported", return_value=False),
             patch.object(glm5_next, "get_device_capability", return_value=(0, 0)),
         ):
@@ -158,11 +159,11 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                 self.assertFalse(attention.fuse_bfg)
                 self.assertIs(
                     type(attention.fused_qkvbfg_a_proj.quant_method),
-                    glm5_next._KdaNpuW8A8Int8LinearMethod,
+                    lm.NPUW8A8Int8OnlineDynamicLinearMethod,
                 )
                 self.assertIs(
                     type(attention.o_proj.quant_method),
-                    glm5_next._KdaNpuW8A8Int8LinearMethod,
+                    lm.NPUW8A8Int8OnlineDynamicLinearMethod,
                 )
                 # fused_bfg_a_proj stays closed for ModelSlim; quantized Q/K/V rejects fusion.
                 self.assertFalse(
@@ -229,9 +230,8 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                             rank=rank,
                         ),
                         envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(switch_val),
-                        patch.object(glm5_next, "is_npu", return_value=True),
-                        patch.object(glm5_next, "is_npu_arch22", return_value=True),
-                        patch.object(glm5_next, "is_npu_arch35", return_value=False),
+                        patch.object(npu_utils, "is_npu_arch22", return_value=True),
+                        patch.object(npu_utils, "is_npu_arch35", return_value=False),
                         get_parallel().override(
                             tp_size=attn_tp,
                             tp_rank=rank,
@@ -339,7 +339,7 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                                 linear(linear(cur_x, "g_a_proj"), "g_b_proj"),
                             )
                             with patch.object(
-                                glm5_next._KdaNpuW8A8Int8LinearMethod,
+                                lm.NPUW8A8Int8OnlineDynamicLinearMethod,
                                 "apply",
                                 _mock_linear_apply,
                             ):
@@ -367,26 +367,22 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
         override_npu.install()
         self.addCleanup(override_npu.restore)
         for name, is_arch35, error_pattern in (
-            ("arch35_a5", True, r"FP8.*arch35"),
+            ("arch35_a5", True, "arch22"),
             ("other_npu", False, "arch22"),
         ):
             with (
                 self.subTest(arch=name),
-                patch.object(glm5_next, "is_npu", return_value=True),
-                patch.object(glm5_next, "is_npu_arch22", return_value=False),
-                patch.object(glm5_next, "is_npu_arch35", return_value=is_arch35),
+                patch.object(npu_utils, "is_npu_arch22", return_value=False),
+                patch.object(npu_utils, "is_npu_arch35", return_value=is_arch35),
             ):
                 with envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override("o_proj"):
                     with self.assertRaisesRegex(ValueError, error_pattern):
                         glm5_next._kda_fp8_modules()
-                    with self.assertRaisesRegex(ValueError, error_pattern):
-                        glm5_next._resolve_kda_online_quant_config()
                 with envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(""):
                     self.assertEqual(glm5_next._kda_fp8_modules(), frozenset())
 
     @torch.no_grad()
     def test_npu_w8a8_int8_quantization_padding_and_scale_dtype(self):
-        from sglang.srt.hardware_backend.npu.quantization import linear_method_npu as lm
         from sglang.srt.hardware_backend.npu.quantization import linear_utils as lu
         from sglang.srt.hardware_backend.npu.utils import _is_nz_aligned
 
@@ -397,7 +393,7 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
             return q, scale.squeeze(-1)
 
         torch.manual_seed(0)
-        cfg = glm5_next._KdaNpuW8A8Int8Config()
+        cfg = lm.NPUW8A8Int8OnlineDynamicConfig()
 
         # Unsupported activation dtype (float32) must be rejected before weight allocation.
         bad_method = cfg.get_quant_method(torch.nn.Linear(256, 128), "")
@@ -421,17 +417,13 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                 layer.weight.data.copy_(w)
 
                 with (
-                    patch.object(glm5_next, "is_npu", return_value=True),
                     patch.object(
-                        glm5_next.torch,
-                        "npu",
-                        SimpleNamespace(empty_cache=unittest.mock.Mock()),
-                        create=True,
-                    ) as mock_npu,
+                        lm.current_platform, "empty_cache"
+                    ) as mock_empty_cache,
                     patch.object(lu, "npu_format_cast", side_effect=lambda t: t),
                 ):
                     method.process_weights_after_loading(layer)
-                    mock_npu.empty_cache.assert_called_once()
+                    mock_empty_cache.assert_called_once()
                     # Idempotent on repeated post-load calls
                     method.process_weights_after_loading(layer)
 
@@ -443,12 +435,10 @@ class TestGlm5NextKdaNpuW8A8Int8(CustomTestCase):
                 if expected_pad_dim > out_dim:
                     self.assertTrue(torch.all(layer.weight[:, out_dim:] == 0))
                 self.assertIn(
-                    "SGLANG_OPT_GLM53_KDA_PTPC_MODULES",
+                    "quantized at load",
                     layer._derived_weight_cache_error,
                 )
-                self.assertIn(
-                    "SGLANG_OPT_GLM53_KDA_PTPC_MODULES", layer._weight_export_error
-                )
+                self.assertIn("quantized at load", layer._weight_export_error)
 
                 recorded = {}
 
