@@ -369,6 +369,8 @@ class _RecorderState:
         self.kernels = set()
         self.entries = {}
         self.codes = {}
+        self.graph_start = self.graph_return = None
+        self.graph_calls = {}
 
     def record_sources(self, paths):
         # Use the cache's own fingerprint inputs even on disk hits, where no
@@ -438,6 +440,9 @@ class _RecorderState:
         )
 
     def submitted(self, code, offset, result):
+        if (returned := self.graph_return) is not None and returned(code, result):
+            return
+        # A graph return can arrive after its observer detached. Only submission APIs return work.
         if not any(code is submit for submit in _SUBMIT):
             return
         with self.lock:
@@ -465,6 +470,12 @@ class _RecorderState:
                 scope.pending.append(result)
 
     def on_call(self, code, offset, target, arg):
+        if (
+            self.graph_calls
+            and (hit := self.graph_calls.get((id(code), offset)))
+            and threading.get_ident() == hit[0]
+        ):
+            hit[1](target, arg)
         # The low-level API returns only an id, so there is no join proof.
         # Thread.start itself is accounted for by submitted().
         raw = (
@@ -553,6 +564,8 @@ class _RecorderState:
                     ).add(ref)
         if not code.co_filename.startswith(self.root):
             return
+        if (start := self.graph_start) is not None:
+            start(code)
         stack = _SCOPES.get()
         seen = self.active.get(stack[-1]) if stack else None
         if seen is not None and seen.get(id(code)) is code:
@@ -779,6 +792,99 @@ def capture_scope(stage: Stage = Stage.GRAPHS) -> Iterator[None]:
                     state.monitor(False)
                     if state.sealed:
                         state.flush()
+
+
+def _filter_events(stack, tid, state, probe, seen):
+    """Route potential hits through the unchanged Python callbacks."""
+    mon = sys.monitoring
+    dispatch = probe.make_recorder(
+        state.on_start,
+        state.on_call,
+        state.graph_calls,
+        vars(_thread),
+        "start_new_thread",
+        state.uvloop,
+        state.root,
+        state.root + "srt/live_update/",
+        frozenset((_JIT_RUN, *_REFLECTION)),
+        _SCOPES,
+        state.active,
+        seen,
+    )
+    for event in (mon.events.PY_START, mon.events.PY_RESUME, mon.events.CALL):
+        old = mon.register_callback(tid, event, dispatch)
+        stack.callback(mon.register_callback, tid, event, old)
+
+
+@contextlib.contextmanager
+def observe_returns(select, callback, *, producers=None, calls=None, probe=None):
+    """Share the recorder's start events for one CUDA graph capture.
+
+    A selector examines immutable bytecode. Remember misses as well as hits,
+    but never cache return values or suppress other monitoring tools.
+    """
+    state = _current()
+    mon = sys.monitoring
+    tid = state.tool_id
+    if (
+        tid is None
+        or not (mon.get_events(tid) & mon.events.PY_START)
+        or state.graph_start is not None
+    ):
+        yield False
+        return
+    owner = threading.get_ident()
+    seen, selected = {}, {}
+
+    def start(code):
+        ident = id(code)
+        if ident in seen or threading.get_ident() != owner:
+            return
+        seen[ident] = code  # keep id() unique until capture ends
+        key = state.key(code)
+        if key is None:
+            return
+        producer = producers.get(key) if producers else None
+        if producer is None and not select(key, code):
+            return
+        previous = mon.get_local_events(tid, code)
+        selected[ident] = key, producer, previous
+        events = previous | mon.events.PY_RETURN
+        if calls and producer is None:
+            for pos, handler in calls(key, code).items():
+                state.graph_calls[ident, pos] = (owner, handler)
+                events |= mon.events.CALL
+        mon.set_local_events(tid, code, events)
+
+    def returned(code, value):
+        hit = selected.get(id(code))
+        if hit is None:
+            return False
+        if threading.get_ident() == owner:
+            key, producer, _ = hit
+            if producer is None:
+                callback(key, value)
+            else:
+                # submitted -> returning producer -> its direct caller
+                caller = sys._getframe(2).f_back
+                parent = caller and selected.get(id(caller.f_code))
+                if parent and parent[1] is None:
+                    producer(parent[0], caller.f_code, caller.f_lasti, value)
+        return True
+
+    state.graph_start, state.graph_return = start, returned
+    try:
+        with contextlib.ExitStack() as stack:
+            if probe is not None and state.active:
+                _filter_events(stack, tid, state, probe, seen)
+            yield True
+    finally:
+        state.graph_start = state.graph_return = None
+        state.graph_calls.clear()
+        for ident, (_, _, previous) in selected.items():
+            mon.set_local_events(tid, seen[ident], previous)
+        seen.clear()
+        selected.clear()
 
 
 def record_weight_peer(pid):

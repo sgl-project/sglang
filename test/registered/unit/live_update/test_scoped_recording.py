@@ -11,7 +11,7 @@ from functools import lru_cache
 from multiprocessing import Process
 from pathlib import Path
 from types import MethodType
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -507,3 +507,213 @@ def test_isolated_loader_rejects_missing_entry():
 
     with pytest.raises(ImportError):
         bind(ast.parse("class Sampler: pass"), "srt/layers/sampler.py")
+
+
+@pytest.fixture(params=[False, True], ids=["python", "native"])
+def capture_probe(request):
+    if not request.param:
+        return None
+    from sglang.srt.live_update.cuda_graph.native import load_boundary
+
+    probe = load_boundary()
+    if probe is None:
+        pytest.skip("CUDA host extension unavailable")
+    return probe
+
+
+def test_filtered_capture_keeps_non_package_observations(armed, capture_probe):
+    class JITFunction:
+        fn = staticmethod(armed["ignored"])
+
+        def run(self):
+            pass
+
+    # A nested class normally has a qualified name specific to this test.
+    JITFunction.run.__code__ = JITFunction.run.__code__.replace(
+        co_qualname="JITFunction.run"
+    )
+    with (
+        capture_scope(),
+        recorder.observe_returns(lambda *_: False, None, probe=capture_probe) as active,
+    ):
+        assert active
+        inspect.signature(armed["step"])
+        JITFunction().run()
+        assert not recorder._STATE.gap
+        done = threading.Event()
+        _thread.start_new_thread(done.set, ())
+        assert done.wait(timeout=5)
+    assert KEY in recorder._STATE.code_as_data
+    assert PATH + "::ignored" in recorder._STATE.kernels
+    assert recorder.snapshot().coverage_gap
+
+
+def test_capture_keeps_native_loop_checks(armed, capture_probe):
+    uvloop = pytest.importorskip("uvloop")
+
+    async def capture():
+        with (
+            capture_scope(),
+            recorder.observe_returns(lambda *_: False, None, probe=capture_probe),
+        ):
+            asyncio.get_running_loop().call_soon(armed["step"], 1)
+
+    asyncio.run(capture(), loop_factory=uvloop.new_event_loop)
+    assert recorder.snapshot().coverage_gap
+
+
+@pytest.mark.parametrize(
+    "field, event, extra",
+    [("graph_start", "on_start", ()), ("graph_return", "submitted", (42,))],
+)
+def test_observer_detaches_after_first_lookup(tmp_path, field, event, extra):
+    state = recorder._RecorderState(None, tmp_path)
+    code = (lambda: None).__code__.replace(co_filename=str(tmp_path / PATH))
+    callback = MagicMock(return_value=True)
+    # Model a concurrent scope exit between the presence check and invocation.
+    lookup = PropertyMock(side_effect=(callback, None))
+    with patch.object(type(state), field, lookup, create=True):
+        getattr(state, event)(code, 0, *extra)
+    lookup.assert_called_once()
+    callback.assert_called_once_with(code, *extra)
+
+
+def test_late_graph_return_is_not_pending_work(armed):
+    step = armed["step"]
+    values = []
+    with capture_scope():
+        with recorder.observe_returns(
+            lambda key, code: code is step.__code__,
+            lambda key, value: values.append(value),
+        ) as active:
+            assert active and step(2) == 3
+        # Another thread was already returning from this code during teardown.
+        recorder._STATE.submitted(step.__code__, 0, -99)
+    assert values == [3]
+    assert not recorder._STATE.gap
+
+
+def test_capture_service_only_caches_selection(armed, tmp_path, capture_probe):
+    source = """def make(x):
+    return x + 1
+def forward(x):
+    return make(x)
+def ignored(x):
+    return x
+"""
+    env = {}
+    filename = str(tmp_path / PATH)
+    exec(compile(source, filename, "exec"), env)  # noqa: S102 - fixed fixture
+    first = env["forward"]
+    counts, outputs, args, produced = [], [], [], []
+
+    def select(key, code):
+        if code.co_name != "<module>":
+            counts.append(code)
+        return key.endswith("::forward")
+
+    def calls(key, code):
+        import dis
+
+        return {
+            ins.offset: lambda fn, arg: args.append(arg)
+            for ins in dis.get_instructions(code)
+            if ins.opname == "CALL"
+        }
+
+    def prepared(key, code, offset, value):
+        produced.append((code, value))
+
+    with (
+        capture_scope(),
+        recorder.observe_returns(
+            select,
+            lambda key, value: outputs.append(value),
+            producers={PATH + "::make": prepared},
+            calls=calls,
+            probe=capture_probe,
+        ) as active,
+    ):
+        assert active
+        for i in range(3):
+            env["ignored"](i)
+            first(i)
+        # Equal bytecode, distinct code identity. A hot swap must select it again.
+        exec(compile(source, filename, "exec"), env)  # noqa: S102 - fixed fixture
+        env["forward"](8)
+        assert len(counts) == 3
+        assert counts[1] is first.__code__ and counts[2] is env["forward"].__code__
+        with recorder.observe_returns(select, None) as nested:
+            assert not nested
+    assert sys.monitoring.get_local_events(recorder._STATE.tool_id, first.__code__) == 0
+    first(9)
+    assert outputs == [1, 2, 3, 9] and args == [0, 1, 2, 8]
+    assert [v for _, v in produced] == outputs
+    assert (
+        produced[0][0] is first.__code__ and produced[3][0] is env["forward"].__code__
+    )
+    assert Stage.GRAPHS in recorder._STATE.functions[PATH + "::ignored"]
+
+
+def test_capture_service_filters_threads_and_cleans_up_on_error(
+    armed, tmp_path, capture_probe
+):
+    events = []
+    step = armed["step"]
+    with (
+        pytest.raises(ValueError, match="capture failed"),
+        capture_scope(),
+        recorder.observe_returns(
+            lambda key, code: key == KEY,
+            lambda key, value: events.append(value),
+            probe=capture_probe,
+        ) as active,
+    ):
+        assert active and step(1) == 2
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(step, 2).result() == 3
+        raise ValueError("capture failed")
+    assert not recorder._STATE.graph_calls
+    assert recorder._STATE.graph_start is recorder._STATE.graph_return is None
+    with (
+        capture_scope(),
+        recorder.observe_returns(
+            lambda key, code: key == KEY, lambda key, value: events.append(value)
+        ),
+    ):
+        step(3)
+    assert events == [2, 4]
+
+
+def test_capture_keeps_stages_and_callbacks_after_cache_hits(armed, capture_probe):
+    step = armed["step"]
+    hits = []
+    with (
+        capture_scope(),
+        recorder.observe_returns(
+            lambda key, code: key == KEY,
+            lambda key, value: hits.append(value),
+            probe=capture_probe,
+        ),
+    ):
+        assert step(1) == 2 and step(2) == 3
+        with capture_scope(Stage.WEIGHTS):
+            assert step(3) == 4
+        assert step(4) == 5
+    assert hits == [2, 3, 4, 5]
+    assert set(recorder._STATE.functions[KEY]) == {Stage.GRAPHS, Stage.WEIGHTS}
+
+
+def test_new_observer_reselects_seen_stage_code(armed, capture_probe):
+    hits = []
+    step = armed["step"]
+    with capture_scope():
+        step(0)
+        for i in range(2):
+            with recorder.observe_returns(
+                lambda key, code: key == KEY,
+                lambda key, value: hits.append(value),
+                probe=capture_probe,
+            ):
+                step(i)
+    assert hits == [1, 2]

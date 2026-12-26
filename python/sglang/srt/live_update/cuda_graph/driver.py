@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import struct
 from dataclasses import dataclass
 
 from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused, Launch
@@ -76,6 +77,46 @@ def node_count(graph) -> int:
 def nodes(graph) -> list:
     n = node_count(graph)
     return list(ok(cu.cuGraphGetNodes(graph, n), "cuGraphGetNodes")[0]) if n else []
+
+
+def node_snapshot(graph) -> bytes:
+    """Copy opaque handles in bulk, without a Python wrapper per node."""
+    try:
+        get_nodes = _libcuda().cuGraphGetNodes
+    except (OSError, AttributeError):
+        # Keep CUDA Python as the fallback when the direct binding is absent.
+        handles = nodes(graph)
+        return struct.pack(f"{len(handles)}P", *map(int, handles))
+
+    n = node_count(graph)
+    # One spare slot detects growth between the size and data queries.
+    capacity = ctypes.c_size_t(n + 1)
+    width = ctypes.sizeof(ctypes.c_void_p)
+    buf = bytearray(capacity.value * width)
+    err = get_nodes(
+        int(graph),
+        ctypes.byref(ctypes.c_void_p.from_buffer(buf)),
+        ctypes.byref(capacity),
+    )
+    if err != _SUCCESS:
+        raise RuntimeError(f"cuGraphGetNodes: CUDA error {err}")
+    if capacity.value != n:
+        raise RuntimeError("graph changed while reading its nodes")
+    return bytes(memoryview(buf)[: n * width])
+
+
+def added_nodes(graph, before: bytes) -> list:
+    """Preserve the driver's order and wrap only nodes absent from before."""
+    after = node_snapshot(graph)
+    # CUDA does not promise append order. Only skip a verified identical span.
+    if after.startswith(before):
+        delta = memoryview(after)[len(before) :].cast("P")
+    elif after.endswith(before):
+        delta = memoryview(after)[: -len(before)].cast("P")
+    else:
+        seen = set(memoryview(before).cast("P"))
+        delta = (n for n in memoryview(after).cast("P") if n not in seen)
+    return [cu.CUgraphNode(n) for n in delta]
 
 
 @dataclass
@@ -187,6 +228,12 @@ def _libcuda():
     lib.cuGraphExecUpdate_v2.restype = ctypes.c_int
     lib.cuGraphLaunch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.cuGraphLaunch.restype = ctypes.c_int
+    lib.cuGraphGetNodes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.cuGraphGetNodes.restype = ctypes.c_int
     return lib
 
 

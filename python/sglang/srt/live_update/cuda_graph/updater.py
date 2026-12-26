@@ -72,6 +72,47 @@ _CHILD_LEAVES = frozenset(("memset", "memcpy", "empty"))
 _NON_KERNEL_LEAVES = topology.BOUNDARY_KINDS | _CHILD_LEAVES
 
 
+@dataclass(frozen=True, slots=True)
+class _LaunchPin:
+    node: object
+    func: int
+    args: object
+    owners: list
+
+
+class _LaunchPins:
+    """One template under construction. Key by node, not by update number."""
+
+    def __init__(self, previous, owners):
+        self.nodes = previous.copy()
+        self._owners = owners
+        # Rebinding parameters alone can keep the same private CUfunction alive.
+        self._existing = {p.func: p.owners for p in previous.values() if p.owners}
+
+    def bind(self, node, func, args):
+        self.nodes[int(node)] = _LaunchPin(
+            node, func, args, self._existing.get(func, self._owners)
+        )
+
+    def clone(self, work, edits=()):
+        # Resolve surviving nodes before splicing: CUDA can recycle a removed
+        # node's handle immediately. Replacement chains get their own pins.
+        replaced = {
+            int(n) for site, _, _ in edits if not site.schedule_only for n in site.nodes
+        }
+        remapped = {}
+        for key, pin in self.nodes.items():
+            if key not in replaced:
+                node = driver.find_in_clone(pin.node, work)
+                remapped[int(node)] = replace(pin, node=node)
+        self.nodes = remapped
+
+    def chain(self, nodes, chain):
+        for node, spec in zip(nodes, chain, strict=True):
+            if spec.kind == "kernel":
+                self.bind(node, spec.func, spec.args_buf)
+
+
 @dataclass
 class _Patched:
     entry: GraphEntry
@@ -80,6 +121,14 @@ class _Patched:
     attr_undo: list = field(default_factory=list)
     memset_undo: list = field(default_factory=list)
     published: bool = False
+    old_pins: dict = field(default_factory=dict, repr=False)
+
+    def save(self, node, old, args):
+        self.undo.append((node, arguments.node_params(old, args)))
+        previous = self.old_pins.get(int(node))
+        self.old_pins[int(node)] = _LaunchPin(
+            node, old.func, args, previous.owners if previous else []
+        )
 
     def release_backup(self):
         if self.attr_backup is not None:
@@ -99,7 +148,10 @@ class _Patched:
                 ok, why = driver.exec_update(self.entry.exec(), self.entry.template)
                 if not ok:
                     raise RuntimeError(f"cuGraphExecUpdate {why}")
+            self.entry._pins = self.old_pins
         except Exception as exc:
+            # A partial restore can reference either set until the stale graph dies.
+            self.entry._failed_pins = self.old_pins
             self.entry.stale = f"undo failed ({exc}); recapture it"
             raise GraphRollbackError(self.entry.stale) from exc
         finally:
@@ -114,6 +166,7 @@ class _Installed:
     new_exec: int
     old_sites: list[OpSite]
     old_scratch: dict[str, torch.Tensor] = field(repr=False)
+    old_pins: dict = field(repr=False)
     _released: bool = False
 
     def release_previous(self):
@@ -125,6 +178,7 @@ class _Installed:
             driver.destroy_exec(self.old_exec)
         elif self.entry.graph() is not None and self.entry.dormant is None:
             self.entry.dormant = self.old_template
+            self.entry._dormant_pins = self.old_pins
             return
         driver.destroy_graph(self.old_template)
 
@@ -145,9 +199,9 @@ class GraphReceipt:
     previous_builds: tuple[KernelBuild, ...] = ()
     _patched: list = field(default_factory=list, repr=False)
     _installs: list = field(default_factory=list, repr=False)
-    _keep: list = field(
-        default_factory=list, repr=False
-    )  # argument buffers the edited nodes were set from
+    # GraphStep adds compiled owners after publication. Updated nodes share
+    # this list, so retirement must detach the receipt without clearing it.
+    _keep: list = field(default_factory=list, repr=False)
 
     def summary(self) -> dict:
         return dict(
@@ -192,6 +246,50 @@ def _check_op_communication(entries: Sequence[GraphEntry], swaps) -> None:
                     )
 
 
+def _claimed_nodes(entry, site_modules):
+    # An op name alone cannot claim every launch of a CUfunction. Bind only
+    # the nodes of this recorded call, and only to its own adapter's builds.
+    claimed = {}
+    for site in entry.sites if site_modules else ():
+        sources = site_modules.get((bool(site.region_signature), site.op))
+        if sources is None:
+            continue
+        for node in site.nodes:
+            if int(node) in claimed:
+                raise GraphUpdateRefused("overlapping recorded swaps")
+            claimed[int(node)] = sources
+    return claimed
+
+
+def _check_owner(k, func, owner, sources, by_func, modules):
+    if sources is not None:
+        if func in by_func:
+            raise GraphUpdateRefused(f"overlapping source coverage: {k.name}")
+        if owner not in sources and (sources or owner in modules):
+            raise GraphUpdateRefused(f"foreign source coverage: {k.name}")
+    elif owner in modules:
+        direct = by_func.get(func)
+        if (
+            not direct
+            or direct.old.name != k.name
+            or owner not in direct.source_modules
+        ):
+            raise GraphUpdateRefused(f"incomplete source coverage: {k.name}")
+
+
+def _check_pdl(entry, pdl_targets):
+    if pdl_targets:
+        for _, dst, data in driver.edges(entry.template):
+            if int(dst) not in pdl_targets or not driver.is_programmatic(data):
+                continue
+            try:
+                signature = driver.pdl_signature(data)
+            except ValueError as exc:
+                raise GraphUpdateRefused(str(exc)) from exc
+            if signature != pdl_targets[int(dst)]:
+                raise GraphUpdateRefused("unverified activation PDL dependency")
+
+
 def _check_source_coverage(
     entries: Sequence[GraphEntry], gp: GraphPlan, *, hits: Optional[list] = None
 ) -> None:
@@ -215,17 +313,7 @@ def _check_source_coverage(
     for entry in entries:
         pdl_targets = {}
         matched = []
-        # An op name alone cannot claim every launch of a CUfunction. Bind only
-        # the nodes of this recorded call, and only to its own adapter's builds.
-        claimed = {}
-        for site in entry.sites if site_modules else ():
-            sources = site_modules.get((bool(site.region_signature), site.op))
-            if sources is None:
-                continue
-            for node in site.nodes:
-                if int(node) in claimed:
-                    raise GraphUpdateRefused("overlapping recorded swaps")
-                claimed[int(node)] = sources
+        claimed = _claimed_nodes(entry, site_modules)
         for node in driver.nodes(entry.template):
             sources = claimed.pop(int(node), None)
             kind = driver.node_kind(node)
@@ -242,19 +330,7 @@ def _check_source_coverage(
             if func not in owners:
                 owners[func] = driver.func_module(func)
             owner = owners[func]
-            if sources is not None:
-                if func in by_func:
-                    raise GraphUpdateRefused(f"overlapping source coverage: {k.name}")
-                if owner not in sources and (sources or owner in modules):
-                    raise GraphUpdateRefused(f"foreign source coverage: {k.name}")
-            elif owner in modules:
-                direct = by_func.get(func)
-                if (
-                    not direct
-                    or direct.old.name != k.name
-                    or owner not in direct.source_modules
-                ):
-                    raise GraphUpdateRefused(f"incomplete source coverage: {k.name}")
+            _check_owner(k, func, owner, sources, by_func, modules)
             if func in shapes:
                 if activation_site(k) not in shapes[func]:
                     raise GraphUpdateRefused(
@@ -264,16 +340,7 @@ def _check_source_coverage(
                     pdl_targets[int(node)] = by_func[func].verified_pdl
         if claimed:
             raise GraphUpdateRefused("stale recorded source nodes")
-        if pdl_targets:
-            for _, dst, data in driver.edges(entry.template):
-                if int(dst) not in pdl_targets or not driver.is_programmatic(data):
-                    continue
-                try:
-                    signature = driver.pdl_signature(data)
-                except ValueError as exc:
-                    raise GraphUpdateRefused(str(exc)) from exc
-                if signature != pdl_targets[int(dst)]:
-                    raise GraphUpdateRefused("unverified activation PDL dependency")
+        _check_pdl(entry, pdl_targets)
         if hits is not None and matched:
             hits.append((entry, matched))
 
@@ -310,14 +377,16 @@ def _check_private_coverage(
                 raise GraphUpdateRefused("incomplete private operator coverage")
 
 
+def _clone_nodes(nodes, work):
+    return [driver.find_in_clone(n, work) for n in nodes]
+
+
 class CudaGraphUpdater:
     def __init__(
         self, registry: Optional[GraphRegistry] = None, *, native_splice: bool = False
     ):
         self.registry = registry or get_registry()
         self._splicer = native.load_splicer() if native_splice else None
-        # Argument buffers of retired receipts: nodes were set from them, so they outlive the receipt.
-        self._retired_args: list = []
 
     def inventory(
         self,
@@ -411,19 +480,8 @@ class CudaGraphUpdater:
             )
         return bound
 
-    def _relaunch_ops(
-        self,
-        gp: GraphPlan,
-        entries: Sequence[GraphEntry],
-        op_impls: Optional[Mapping[str, Callable]],
-    ) -> tuple[
-        list,
-        dict[int, list[tuple[OpSite, list[CapturedNode], bool]]],
-        dict[GraphEntry, dict[str, torch.Tensor]],
-    ]:
-        """Re-run the op or region launchers across recorded sites in throwaway captures."""
-        if not gp.op_swaps and not gp.region_swaps:
-            return [], {}, {}
+    @staticmethod
+    def _check_relaunch(gp, entries):
         # A new capture may have failed since planning. Check every op before
         # running any replacement launcher, even if some sites are still valid.
         unsafe = {s.op for s in gp.op_swaps if not s.pdl_safe}
@@ -459,6 +517,108 @@ class CudaGraphUpdater:
                 raise GraphUpdateRefused(reason)
         if any(s.private_modules is not None for s in gp.region_swaps):
             _check_private_coverage(entries, gp.region_swaps)
+
+    @staticmethod
+    def _check_schedule(swap, pairs, entries, impls, per_entry):
+        name = swap.region
+        if name in impls or any(name in e.record_errors for e in entries):
+            raise GraphUpdateRefused(
+                f"schedule {name}: unexpected launcher or invalid site"
+            )
+        try:
+            sources = []
+            for entry, site in pairs:
+                if not site.schedule_only:
+                    raise ValueError("expected a recorded schedule")
+                source, target, extra = schedule_trace(entry.template, site)
+                if not extra or swap.verified.get(source) != target:
+                    raise ValueError("stale schedule or changed launch")
+                sources.append(source)
+                per_entry.setdefault(id(entry), []).append((site, [], False))
+            reason = swap.refusal(sources)
+            if reason:
+                raise ValueError(reason)
+        except (ValueError, RuntimeError) as exc:
+            raise GraphUpdateRefused(f"schedule {name}: {exc}") from exc
+
+    @staticmethod
+    def _check_region(swap, pairs, entries):
+        name = swap.region
+        # Recheck the live templates before any host relaunch: the plan may be stale.
+        reason = swap.refusal(
+            [s.verification_signature(templated=swap.templated) for _, s in pairs]
+        )
+        if (
+            reason
+            or any(s.schedule_only for _, s in pairs)
+            or any(name in e.record_errors for e in entries)
+        ):
+            refusal = GraphDispatchRefused if swap.templated else GraphUpdateRefused
+            raise refusal(f"region {name}: {reason or 'invalid site'}")
+        for entry, group in itertools.groupby(pairs, key=lambda pair: pair[0]):
+            recorded = [site for _, site in group]
+            old_scratch = entry.scratch.get(name)
+            try:
+                incident = topology.chain_edges(
+                    entry.template, [s.nodes for s in recorded]
+                )
+                for i, (site, links) in enumerate(zip(recorded, incident, strict=True)):
+                    if old_scratch is not None and site.upload is None:
+                        site = site.with_scratch(old_scratch[i])
+                    region_nodes(
+                        entry.template,
+                        site.nodes,
+                        incident=links,
+                        site=site,
+                    )
+            except ValueError as exc:
+                raise GraphUpdateRefused(f"region {name}: {exc}") from exc
+
+    @staticmethod
+    def _stage_launches(gp, entries, swap):
+        name = swap.op
+        if gp.swaps or gp.edits or gp.region_swaps or len(gp.op_swaps) != 1:
+            raise GraphUpdateRefused("stage relaunch requires an isolated edit")
+        try:
+            before = stage_inventory(entries, name)
+        except (ValueError, RuntimeError) as exc:
+            raise GraphUpdateRefused(f"stage {name}: {exc}") from exc
+        reason = swap.stage_refusal(tuple(before.values()))
+        if reason:
+            raise GraphUpdateRefused(f"stage {name}: {reason}")
+        return before
+
+    @staticmethod
+    def _capture_chains(swap, launcher, sites, region, stage):
+        if region and swap.templated:
+            try:
+                return capture_region_templates(swap, launcher, sites)
+            except GraphUpdateRefused as exc:
+                raise GraphDispatchRefused(str(exc)) from exc
+        return capture_op_params(
+            launcher,
+            sites,
+            warmup=not region and not stage and not swap.collective_verified,
+            communication=swap.communication,
+            strict_stage=stage,
+            preserve_internal_pdl=region and swap.preserve_internal_pdl,
+            canonicalize_aten=region and swap.canonicalize_aten,
+        )
+
+    def _relaunch_ops(
+        self,
+        gp: GraphPlan,
+        entries: Sequence[GraphEntry],
+        op_impls: Optional[Mapping[str, Callable]],
+    ) -> tuple[
+        list,
+        dict[int, list[tuple[OpSite, list[CapturedNode], bool]]],
+        dict[GraphEntry, dict[str, torch.Tensor]],
+    ]:
+        """Re-run the op or region launchers across recorded sites in throwaway captures."""
+        if not gp.op_swaps and not gp.region_swaps:
+            return [], {}, {}
+        self._check_relaunch(gp, entries)
         impls = op_impls or {}
         keep_graphs: list = []
         per_entry: dict[int, list[tuple[OpSite, list[CapturedNode], bool]]] = {}
@@ -480,75 +640,14 @@ class CudaGraphUpdater:
             ):
                 raise GraphUpdateRefused(f"op {name}: stale forward site count")
             if region and swap.schedule_only:
-                if name in impls or any(name in e.record_errors for e in entries):
-                    raise GraphUpdateRefused(
-                        f"schedule {name}: unexpected launcher or invalid site"
-                    )
-                try:
-                    sources = []
-                    for entry, site in pairs:
-                        if not site.schedule_only:
-                            raise ValueError("expected a recorded schedule")
-                        source, target, extra = schedule_trace(entry.template, site)
-                        if not extra or swap.verified.get(source) != target:
-                            raise ValueError("stale schedule or changed launch")
-                        sources.append(source)
-                        per_entry.setdefault(id(entry), []).append((site, [], False))
-                    reason = swap.refusal(sources)
-                    if reason:
-                        raise ValueError(reason)
-                except (ValueError, RuntimeError) as exc:
-                    raise GraphUpdateRefused(f"schedule {name}: {exc}") from exc
+                self._check_schedule(swap, pairs, entries, impls, per_entry)
                 continue
             if name not in impls:
                 raise GraphUpdateRefused(f"op {name}: missing callable in op_impls")
             if region:
-                # Recheck the live templates before any host relaunch: the plan may be stale.
-                reason = swap.refusal(
-                    [
-                        s.verification_signature(templated=swap.templated)
-                        for _, s in pairs
-                    ]
-                )
-                if (
-                    reason
-                    or any(s.schedule_only for _, s in pairs)
-                    or any(name in e.record_errors for e in entries)
-                ):
-                    refusal = (
-                        GraphDispatchRefused if swap.templated else GraphUpdateRefused
-                    )
-                    raise refusal(f"region {name}: {reason or 'invalid site'}")
-                for entry, group in itertools.groupby(pairs, key=lambda pair: pair[0]):
-                    recorded = [site for _, site in group]
-                    old_scratch = entry.scratch.get(name)
-                    try:
-                        incident = topology.chain_edges(
-                            entry.template, [s.nodes for s in recorded]
-                        )
-                        for i, (site, links) in enumerate(
-                            zip(recorded, incident, strict=True)
-                        ):
-                            if old_scratch is not None and site.upload is None:
-                                site = site.with_scratch(old_scratch[i])
-                            region_nodes(
-                                entry.template,
-                                site.nodes,
-                                incident=links,
-                                site=site,
-                            )
-                    except ValueError as exc:
-                        raise GraphUpdateRefused(f"region {name}: {exc}") from exc
+                self._check_region(swap, pairs, entries)
             if stage:
-                if gp.swaps or gp.edits or gp.region_swaps or len(gp.op_swaps) != 1:
-                    raise GraphUpdateRefused("stage relaunch requires an isolated edit")
-                try:
-                    before = stage_inventory(entries, name)
-                except (ValueError, RuntimeError) as exc:
-                    raise GraphUpdateRefused(f"stage {name}: {exc}") from exc
-                reason = swap.stage_refusal(tuple(before.values()))
-                if reason:
-                    raise GraphUpdateRefused(f"stage {name}: {reason}")
+                before = self._stage_launches(gp, entries, swap)
             if not pairs:
                 continue
             sites = (
@@ -557,21 +656,9 @@ class CudaGraphUpdater:
                 else [s for _, s in pairs]
             )
             templated = region and swap.templated
-            if templated:
-                try:
-                    tmp_gs, chains = capture_region_templates(swap, impls[name], sites)
-                except GraphUpdateRefused as exc:
-                    raise GraphDispatchRefused(str(exc)) from exc
-            else:
-                tmp_gs, chains = capture_op_params(
-                    impls[name],
-                    sites,
-                    warmup=not region and not stage and not swap.collective_verified,
-                    communication=swap.communication,
-                    strict_stage=stage,
-                    preserve_internal_pdl=region and swap.preserve_internal_pdl,
-                    canonicalize_aten=region and swap.canonicalize_aten,
-                )
+            tmp_gs, chains = self._capture_chains(
+                swap, impls[name], sites, region, stage
+            )
             keep_graphs.extend(tmp_gs)
             for index, ((e, site), bound, chain) in enumerate(
                 zip(pairs, sites, chains, strict=True)
@@ -606,19 +693,130 @@ class CudaGraphUpdater:
         return keep_graphs, per_entry, workspaces
 
     @staticmethod
-    def _op_edits_match_topology(
-        op_edits: Sequence[tuple[OpSite, list[CapturedNode], bool]],
-    ) -> bool:
-        for site, chain, _ in op_edits:
-            if len(site.nodes) != len(chain):
-                return False
-            if any(
-                spec.kind not in ("kernel", "memset")
-                or driver.node_kind(old_n) != spec.kind
-                for old_n, spec in zip(site.nodes, chain)
-            ):
-                return False
-        return True
+    def _fits(nodes, chain):
+        return len(nodes) == len(chain) and all(
+            spec.kind in ("kernel", "memset") and driver.node_kind(node) == spec.kind
+            for node, spec in zip(nodes, chain)
+        )
+
+    @staticmethod
+    def _write_chain(nodes, chain, pins, undo=None):
+        """Journal before mutation only when changing a live template."""
+        for node, spec in zip(nodes, chain, strict=True):
+            if spec.kind == "memset":
+                if undo is not None:
+                    undo.memset_undo.append((node, driver.memset_params(node)))
+                driver.set_memset_params(node, spec.params)
+                continue
+            if undo is not None:
+                old = driver.kernel_node_at(node)
+                args = arguments.OwnedArgs(old)
+                undo.save(node, old, args)
+                del old
+                undo.attr_undo.append(
+                    (node, driver.find_in_clone(node, undo.attr_backup))
+                )
+            pins.bind(node, spec.func, spec.args_buf)
+            driver.set_params(node, spec.params)
+            if spec.src_node is not None:
+                driver.copy_node_attributes(node, spec.src_node)
+
+    def _patch(self, entry, targets, gp, edits, receipt, pins):
+        # Register before the first mutation, including partial failures.
+        rec = _Patched(
+            entry, driver.clone(entry.template) if edits else None, old_pins=entry._pins
+        )
+        receipt._patched.append(rec)
+        entry._pins = pins.nodes
+        receipt.nodes += self._edit(entry.template, gp, rec, pins, targets=targets)
+        for site, chain, _ in edits:
+            self._write_chain(site.nodes, chain, pins, rec)
+            receipt.nodes += len(chain)
+        rec.published, why = driver.exec_update(entry.exec(), entry.template)
+        if not rec.published and not edits:
+            raise GraphUpdateRefused(f"{entry.tag}: cuGraphExecUpdate {why}")
+        return rec.published
+
+    def _splice_regions(self, work, regions, receipt):
+        if self._splicer is not None:
+            created = native.splice(self._splicer, work, regions)
+            if created is not None:
+                receipt.native_batches += 1
+                return created
+        mapped = [(_clone_nodes(nodes, work), chain) for nodes, chain in regions]
+        return topology.splice_chains(
+            work, mapped, pdl_safe=False, serialize_outputs=True
+        )
+
+    def _edit_clone(self, entry, work, gp, edits, receipt, pins):
+        pins.clone(work, edits)
+        receipt.nodes += self._edit(work, gp, None, pins)
+        overrides, regions, serialize = {}, [], set()
+        for site, chain, pdl_safe in edits:
+            if site.schedule_only:
+                # Never relaunch a schedule. Remove verified waits only on the private clone.
+                mapped = replace(site, nodes=tuple(_clone_nodes(site.nodes, work)))
+                source, target, waits = schedule_trace(work, mapped)
+                swap = next(s for s in gp.region_swaps if s.region == site.op)
+                if not waits or swap.verified.get(source) != target:
+                    raise GraphUpdateRefused("schedule changed before install")
+                for edge in waits:
+                    driver.remove_edge(work, *edge)
+                receipt.removed_waits += len(waits)
+                continue
+            receipt.nodes += len(chain)
+            if site.region_signature:
+                # Adjacent regions must be spliced together, after all schedule edits.
+                regions.append((id(site), (site.nodes, chain)))
+                continue
+            nodes = _clone_nodes(site.nodes, work)
+            if self._fits(nodes, chain):
+                self._write_chain(nodes, chain, pins)
+                if not pdl_safe:
+                    serialize.update(map(int, nodes))
+            else:
+                try:
+                    nodes = topology.splice_chain(work, nodes, chain, pdl_safe=pdl_safe)
+                    pins.chain(nodes, chain)
+                except ValueError as exc:
+                    raise GraphUpdateRefused(
+                        f"{entry.tag}: op {site.op}: {exc}"
+                    ) from exc
+            overrides[id(site)] = tuple(nodes)
+        receipt.nodes += topology.serialize_inputs(work, serialize)
+        if regions:
+            try:
+                keys, batch = zip(*regions)
+                created = self._splice_regions(work, list(batch), receipt)
+            except ValueError as exc:
+                raise GraphUpdateRefused(f"{entry.tag}: region: {exc}") from exc
+            for key, nodes, (_, chain) in zip(keys, created, batch, strict=True):
+                pins.chain(nodes, chain)
+                overrides[key] = tuple(nodes)
+        return overrides
+
+    def _apply_entry(self, entry, targets, gp, edits, receipt, workspaces):
+        fits = all(self._fits(site.nodes, chain) for site, chain, _ in edits)
+        patch = gp.action is GraphAction.PATCH and fits
+        pins = _LaunchPins(entry._pins, receipt._keep)
+        if patch and self._patch(entry, targets, gp, edits, receipt, pins):
+            return
+        work = driver.clone(entry.template)
+        try:
+            if patch:
+                # ExecUpdate refused. Install the edited clone and restore the original.
+                pins.clone(work)
+                receipt._patched.pop().restore()
+                overrides = None
+            else:
+                overrides = self._edit_clone(entry, work, gp, edits, receipt, pins)
+            self._install(entry, work, receipt, site_overrides=overrides)
+            entry._pins = pins.nodes
+            if not patch and entry in workspaces:
+                entry.scratch = workspaces[entry]
+        except Exception:
+            driver.destroy_graph(work)
+            raise
 
     def apply(
         self,
@@ -675,172 +873,9 @@ class CudaGraphUpdater:
         t1 = time.perf_counter()
         try:
             for e, targets in hits:
-                op_edits = relaunch.get(id(e), ())
-                needs_splice = bool(op_edits) and not self._op_edits_match_topology(
-                    op_edits
+                self._apply_entry(
+                    e, targets, gp, relaunch.get(id(e), ()), receipt, workspaces
                 )
-                if gp.action is GraphAction.PATCH and not needs_splice:
-                    # Register before the first mutation, including partial failures.
-                    rec = _Patched(e, driver.clone(e.template) if op_edits else None)
-                    receipt._patched.append(rec)
-                    receipt.nodes += self._edit(
-                        e.template, gp, rec.undo, receipt._keep, targets=targets
-                    )
-                    for site, chain, _ in op_edits:
-                        for old_n, spec in zip(site.nodes, chain):
-                            if spec.kind == "kernel":
-                                old_k = driver.kernel_node_at(old_n)
-                                old_args = arguments.OwnedArgs(old_k)
-                                receipt._keep.append(old_args)
-                                rec.undo.append(
-                                    (old_n, arguments.node_params(old_k, old_args))
-                                )
-                                del old_k
-                                rec.attr_undo.append(
-                                    (
-                                        old_n,
-                                        driver.find_in_clone(old_n, rec.attr_backup),
-                                    )
-                                )
-                                if spec.args_buf is not None:
-                                    receipt._keep.append(spec.args_buf)
-                                driver.set_params(old_n, spec.params)
-                                if spec.src_node is not None:
-                                    driver.copy_node_attributes(old_n, spec.src_node)
-                            else:
-                                rec.memset_undo.append(
-                                    (old_n, driver.memset_params(old_n))
-                                )
-                                driver.set_memset_params(old_n, spec.params)
-                            receipt.nodes += 1
-                    rec.published, why = driver.exec_update(e.exec(), e.template)
-                    if not rec.published:
-                        if not op_edits:
-                            raise GraphUpdateRefused(
-                                f"{e.tag}: cuGraphExecUpdate {why}"
-                            )
-                        # Install the edited clone, retaining the original for undo.
-                        work = driver.clone(e.template)
-                        try:
-                            receipt._patched.pop().restore()
-                            self._install(e, work, receipt)
-                        except Exception:
-                            driver.destroy_graph(work)
-                            raise
-                else:
-                    work = driver.clone(e.template)
-                    site_overrides: dict[int, tuple] = {}
-                    try:
-                        receipt.nodes += self._edit(work, gp, None, receipt._keep)
-                        regions = []
-                        region_ids = []
-                        serialize = set()
-                        for site, chain, pdl_safe in op_edits:
-                            if site.schedule_only:
-                                # Remove edges only on the private clone. Never relaunch or
-                                # replace a kernel in this region, even on a failed install.
-                                mapped = replace(
-                                    site,
-                                    nodes=tuple(
-                                        driver.find_in_clone(n, work)
-                                        for n in site.nodes
-                                    ),
-                                )
-                                source, target, waits = schedule_trace(work, mapped)
-                                swap = next(
-                                    s for s in gp.region_swaps if s.region == site.op
-                                )
-                                if not waits or swap.verified.get(source) != target:
-                                    raise GraphUpdateRefused(
-                                        "schedule changed before install"
-                                    )
-                                for edge in waits:
-                                    driver.remove_edge(work, *edge)
-                                receipt.removed_waits += len(waits)
-                                continue
-                            for spec in chain:
-                                if spec.args_buf is not None:
-                                    receipt._keep.append(spec.args_buf)
-                            if site.region_signature:
-                                # Regions are disjoint from op/kernel edits. Resolve
-                                # adjacent sites together after any schedule edits.
-                                regions.append((site.nodes, chain))
-                                region_ids.append(id(site))
-                                receipt.nodes += len(chain)
-                                continue
-                            work_old = [
-                                driver.find_in_clone(n, work) for n in site.nodes
-                            ]
-                            if len(work_old) == len(chain) and all(
-                                s.kind in ("kernel", "memset")
-                                and driver.node_kind(o) == s.kind
-                                for o, s in zip(work_old, chain)
-                            ):
-                                for old_n, spec in zip(work_old, chain):
-                                    if spec.kind == "kernel":
-                                        driver.set_params(old_n, spec.params)
-                                        if spec.src_node is not None:
-                                            driver.copy_node_attributes(
-                                                old_n, spec.src_node
-                                            )
-                                    else:
-                                        driver.set_memset_params(old_n, spec.params)
-                                if not pdl_safe:
-                                    serialize.update(map(int, work_old))
-                                site_overrides[id(site)] = tuple(work_old)
-                            else:
-                                try:
-                                    new_work_nodes = topology.splice_chain(
-                                        work,
-                                        work_old,
-                                        chain,
-                                        pdl_safe=pdl_safe,
-                                    )
-                                except ValueError as exc:
-                                    raise GraphUpdateRefused(
-                                        f"{e.tag}: op {site.op}: {exc}"
-                                    ) from exc
-                                site_overrides[id(site)] = tuple(new_work_nodes)
-                            receipt.nodes += len(chain)
-                        receipt.nodes += topology.serialize_inputs(work, serialize)
-                        if regions:
-                            try:
-                                created = None
-                                if self._splicer is not None:
-                                    created = native.splice(
-                                        self._splicer, work, regions
-                                    )
-                                if created is None:
-                                    mapped = [
-                                        (
-                                            [
-                                                driver.find_in_clone(n, work)
-                                                for n in nodes
-                                            ],
-                                            chain,
-                                        )
-                                        for nodes, chain in regions
-                                    ]
-                                    created = topology.splice_chains(
-                                        work,
-                                        mapped,
-                                        pdl_safe=False,
-                                        serialize_outputs=True,
-                                    )
-                                else:
-                                    receipt.native_batches += 1
-                            except ValueError as exc:
-                                raise GraphUpdateRefused(
-                                    f"{e.tag}: region: {exc}"
-                                ) from exc
-                            for key, nodes in zip(region_ids, created, strict=True):
-                                site_overrides[key] = tuple(nodes)
-                        self._install(e, work, receipt, site_overrides=site_overrides)
-                        if e in workspaces:
-                            e.scratch = workspaces[e]
-                    except Exception:
-                        driver.destroy_graph(work)
-                        raise
                 receipt.graphs += 1
             tmp_graphs.clear()
             receipt.apply_ms = (time.perf_counter() - t1) * 1e3
@@ -883,6 +918,7 @@ class CudaGraphUpdater:
             e.template = rec.old_template
             e.sites = rec.old_sites
             e.scratch = rec.old_scratch
+            e._pins = rec.old_pins
         failed = []
         for rec in reversed(receipt._patched):
             e = rec.entry
@@ -914,10 +950,9 @@ class CudaGraphUpdater:
             rec.release_previous()
         for rec in receipt._patched:
             rec.release_backup()
-        self._retired_args += receipt._keep
         receipt._installs.clear()
         receipt._patched.clear()
-        receipt._keep.clear()
+        receipt._keep = []
         receipt.retired = True
 
     def references(self, receipts: Sequence[GraphReceipt] = ()) -> collections.Counter:
@@ -1045,7 +1080,13 @@ class CudaGraphUpdater:
             raise GraphUpdateRefused("; ".join(reasons))
 
     def _edit(
-        self, template, gp: GraphPlan, undo: Optional[list], keep: list, *, targets=None
+        self,
+        template,
+        gp: GraphPlan,
+        undo: Optional[_Patched],
+        pins: _LaunchPins,
+        *,
+        targets=None,
     ) -> int:
         """Apply the swaps, then the topology edits, to ``template``; returns the nodes changed."""
         n = 0
@@ -1059,9 +1100,9 @@ class CudaGraphUpdater:
             if swap is None:
                 continue
             args = arguments.OwnedArgs(k)
-            keep.append(args)
             if undo is not None:
-                undo.append((node, arguments.node_params(k, args)))
+                undo.save(node, k, args)
+            pins.bind(node, swap.new.func, args)
             params = arguments.node_params(
                 k, args, func=swap.new.func, launch=swap.launch
             )
@@ -1085,10 +1126,10 @@ class CudaGraphUpdater:
                     continue
                 for k in matches:
                     args = arguments.OwnedArgs(k)
-                    keep.append(args)
-                    topology.add_copy_after(
+                    copy = topology.add_copy_after(
                         template, k.node, arguments.node_params(k, args)
                     )
+                    pins.bind(copy, k.func, args)
                     n += 1
         return n
 
@@ -1118,7 +1159,7 @@ class CudaGraphUpdater:
                     nodes=(
                         overrides[id(s)]
                         if id(s) in overrides
-                        else tuple(driver.find_in_clone(n, template) for n in s.nodes)
+                        else tuple(_clone_nodes(s.nodes, template))
                     ),
                 )
                 for s in old_sites
@@ -1137,6 +1178,7 @@ class CudaGraphUpdater:
                 new_exec,
                 old_sites=old_sites,
                 old_scratch=e.scratch,
+                old_pins=e._pins,
             )
         )
         e.template, e.sites = template, sites

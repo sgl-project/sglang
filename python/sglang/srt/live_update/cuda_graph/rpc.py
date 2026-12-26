@@ -36,10 +36,10 @@ import torch
 from sglang.srt.live_update.cuda_graph import driver, rank, registry
 from sglang.srt.live_update.cuda_graph.capture import probe
 from sglang.srt.live_update.cuda_graph.kernel_swap import (
-    activation_pdl_canary,
+    activation_calls,
     activation_site,
-    canary,
     swap_from_probes,
+    verify_activation_shapes,
 )
 from sglang.srt.live_update.cuda_graph.rank import control_gather as _gather
 from sglang.srt.live_update.cuda_graph.rank import rank_id as _rank
@@ -97,18 +97,7 @@ def _activation_calls(p: dict, rows: int, cols: int):
     """Use the same scratch input for the old, new and dependent launches."""
     old_fn, new_fn = (getattr(*_resolve(p[k])) for k in ("old", "new"))
     dtype = getattr(torch, p.get("dtype", "bfloat16"))
-    x = torch.randn(rows, cols, device="cuda", dtype=dtype)
-    a, b = (x.new_empty((rows, cols // 2)) for _ in range(2))
-
-    def old():
-        old_fn(x, a)
-        return a
-
-    def new():
-        new_fn(x, b)
-        return b
-
-    return x, old, new
+    return activation_calls(old_fn, new_fn, dtype, rows, cols)
 
 
 def _decide(step: GraphStep, p: dict, inputs: Callable[[], dict]) -> GraphPlan:
@@ -199,58 +188,11 @@ def _verify_activations(
     shapes = captured.union(tuple(shape) for shape in p.get("shapes", [[8, 6144]]))
     widths = {c for _, c in shapes}
     shapes.update((r, c) for r in p.get("canary_rows", ()) for c in widths)
-    checked, bad = set(), []
-    keep_pdl = bool(captured) and swap.pdl_safe
-    signature = None
-    for r, c in sorted(shapes):
-        x, old_call, new_call = _activation_calls(p, r, c)
-        old = probe(old_call, communication=swap.communication)
-        new = probe(new_call, communication=swap.communication)
-        if (
-            len(old) != 1
-            or len(new) != 1
-            or old[0][0] != swap.old
-            or new[0][0] != swap.new
-        ):
-            raise GraphUpdateRefused(f"activation specialization changed at {r}x{c}")
-        src, dst = old[0][1], new[0][1]
-        resolved = swap.launch.resolve(src) if swap.launch else src
-        # A rounded grid can fit the initial probes yet overlaunch elsewhere.
-        # Only an explicit override may intentionally differ from the launcher.
-        if (swap.launch is None or inferred) and resolved != dst:
-            raise GraphUpdateRefused(f"activation launch changed at {r}x{c}")
-        bad.extend(
-            canary(
-                [old_call],
-                [new_call],
-                communication=swap.communication,
-                launch=swap.launch,
-                labels=[f"{r}x{c}"],
-            )
-        )
-        if keep_pdl and (r, c) in captured:
-            observed = (
-                activation_pdl_canary(
-                    x, new_call, swap.new, dst, communication=swap.communication
-                )
-                if resolved == dst and not bad
-                else None
-            )
-            keep_pdl = observed is not None and (
-                signature is None or signature == observed
-            )
-            signature = observed if keep_pdl else None
-        checked.add((r, c, src))
-    if not sites <= checked:
-        raise GraphUpdateRefused("captured activation launch differs from probe")
+    checked = verify_activation_shapes(
+        swap, sites, shapes, functools.partial(_activation_calls, p), inferred=inferred
+    )
     return msgspec.structs.replace(
-        swap,
-        mismatches=tuple(bad),
-        canary_verified=True,
-        pdl_safe=keep_pdl,
-        verified_pdl=signature,
-        source_modules=(driver.func_module(swap.old.func),),
-        verified_activations=tuple(sorted(sites, key=lambda site: site[:2])),
+        checked, source_modules=(driver.func_module(swap.old.func),)
     )
 
 

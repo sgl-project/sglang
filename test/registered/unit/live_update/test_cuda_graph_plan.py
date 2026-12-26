@@ -1142,7 +1142,11 @@ class TestCudaGraphPlan(CustomTestCase):
             patch.object(driver, "set_params") as repoint,
             patch.object(topology, "serialize_inputs", return_value=1) as serialize,
         ):
-            self.assertEqual(CudaGraphUpdater()._edit(7, gp, None, []), 2)
+            from sglang.srt.live_update.cuda_graph.updater import _LaunchPins
+
+            pins = _LaunchPins({}, [])
+            self.assertEqual(CudaGraphUpdater()._edit(7, gp, None, pins), 2)
+            self.assertEqual(set(pins.nodes), {11})
             self.assertEqual(repoint.call_count, 1)
             self.assertEqual(repoint.call_args.args[0], 11)
             serialize.assert_called_once_with(7, {11})

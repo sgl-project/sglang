@@ -119,11 +119,109 @@ PyObject *make_start(PyObject *, PyObject *args) {
   return PyCFunction_New(&start_method, args);
 }
 
-PyMethodDef methods[] = {{"boundary", boundary, METH_O, nullptr},
-                         {"make_start", make_start, METH_VARARGS, nullptr},
-                         {"clone_graph", clone_graph, METH_VARARGS, nullptr},
-                         {"clone_node", clone_node, METH_VARARGS, nullptr},
-                         {nullptr, nullptr, 0, nullptr}};
+// Optional fast rejection for the service's existing monitoring callbacks.
+// Do not return DISABLE: the next call at the same offset can be different.
+PyObject *recorder_event(PyObject *cfg, PyObject *const *args, Py_ssize_t n) {
+  enum Slot {
+    Start,
+    Call,
+    Sites,
+    Threads,
+    ThreadKey,
+    Loop,
+    Root,
+    Internal,
+    Names,
+    Scopes,
+    Active,
+    Selected
+  };
+  auto item = [cfg](int i) { return PyTuple_GET_ITEM(cfg, i); };
+  if (n == 4) {
+    // Thread entry can be rebound. Read the live module dictionary.
+    auto *raw = PyDict_GetItemWithError(item(Threads), item(ThreadKey));
+    if (!raw && PyErr_Occurred())
+      return nullptr;
+    if (raw && args[2] != raw && !PyDict_GET_SIZE(item(Sites)) &&
+        reinterpret_cast<PyObject *>(Py_TYPE(args[3])) != item(Loop))
+      Py_RETURN_NONE;
+    return PyObject_Vectorcall(item(Call), args, n, nullptr);
+  }
+  if (n != 2 || !PyCode_Check(args[0]))
+    return PyErr_Format(PyExc_TypeError, "unexpected monitoring event");
+  auto *code = reinterpret_cast<PyCodeObject *>(args[0]);
+#if PY_VERSION_HEX >= 0x030C0000
+  auto *path = code->co_filename;
+  if (PyUnicode_CheckExact(path) && PyUnicode_CheckExact(code->co_qualname)) {
+    int special = PySet_Contains(item(Names), code->co_qualname);
+    if (special < 0)
+      return nullptr;
+    if (!special) {
+      auto inside =
+          PyUnicode_Tailmatch(path, item(Root), 0, PY_SSIZE_T_MAX, -1);
+      if (inside < 0)
+        return nullptr;
+      if (!inside)
+        Py_RETURN_NONE;
+      auto internal =
+          PyUnicode_Tailmatch(path, item(Internal), 0, PY_SSIZE_T_MAX, -1);
+      if (internal < 0)
+        return nullptr;
+      if (internal)
+        Py_RETURN_NONE;
+      // Mirror both identity checks in on_start, for this context only.
+      // CALL and PY_RETURN stay armed, even for previously selected code.
+      PyObject *stack = nullptr;
+      if (PyContextVar_Get(item(Scopes), nullptr, &stack) < 0)
+        return nullptr;
+      PyObject *seen = nullptr;
+      if (stack && PyTuple_CheckExact(stack) && PyTuple_GET_SIZE(stack))
+        seen = PyDict_GetItemWithError(
+            item(Active), PyTuple_GET_ITEM(stack, PyTuple_GET_SIZE(stack) - 1));
+      Py_XDECREF(stack);
+      if (PyErr_Occurred())
+        return nullptr;
+      if (seen && PyDict_CheckExact(seen)) {
+        PyObject *key = PyLong_FromVoidPtr(code);
+        if (!key)
+          return nullptr;
+        bool hit = PyDict_GetItemWithError(seen, key) == args[0] &&
+                   PyDict_GetItemWithError(item(Selected), key) == args[0];
+        Py_DECREF(key);
+        if (PyErr_Occurred())
+          return nullptr;
+        if (hit)
+          Py_RETURN_NONE;
+      }
+    }
+  }
+#endif
+  return PyObject_Vectorcall(item(Start), args, n, nullptr);
+}
+
+PyMethodDef recorder_method = {"recorder_event",
+                               reinterpret_cast<PyCFunction>(recorder_event),
+                               METH_FASTCALL, nullptr};
+PyObject *make_recorder(PyObject *, PyObject *args) {
+  PyObject *start, *call, *handlers, *threads, *name, *loop, *root, *skip,
+      *special;
+  PyObject *scopes, *active, *selected;
+  if (!PyArg_ParseTuple(args, "OOO!O!UOUUO!O!O!O!", &start, &call, &PyDict_Type,
+                        &handlers, &PyDict_Type, &threads, &name, &loop, &root,
+                        &skip, &PyFrozenSet_Type, &special, &PyContextVar_Type,
+                        &scopes, &PyDict_Type, &active, &PyDict_Type,
+                        &selected))
+    return nullptr;
+  return PyCFunction_New(&recorder_method, args);
+}
+
+PyMethodDef methods[] = {
+    {"boundary", boundary, METH_O, nullptr},
+    {"make_recorder", make_recorder, METH_VARARGS, nullptr},
+    {"make_start", make_start, METH_VARARGS, nullptr},
+    {"clone_graph", clone_graph, METH_VARARGS, nullptr},
+    {"clone_node", clone_node, METH_VARARGS, nullptr},
+    {nullptr, nullptr, 0, nullptr}};
 PyModuleDef module = {PyModuleDef_HEAD_INIT, "_sgl_boundary", nullptr, -1,
                       methods};
 } // namespace

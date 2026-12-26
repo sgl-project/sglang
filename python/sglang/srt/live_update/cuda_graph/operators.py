@@ -252,7 +252,7 @@ def operator_hooks(registry, operators):
             return
         raw, count, frontier = info
         op, names = single or selected[id(code)]
-        calls = recording(raw).calls
+        capture = recording(raw)
         try:
             if (
                 code is not op.fn.__code__
@@ -270,8 +270,8 @@ def operator_hooks(registry, operators):
                 frozen = tuple(map(_snapshot, args))
             call = OperatorCall(op, frontier, frozen)
             call.probe = probe
-            calls.append(call)
-            pending[id(frame)] = raw, stream, count, args, call
+            capture.calls.append(call)
+            pending[id(frame)] = raw, stream, count, args, call, capture
         except (GraphUpdateRefused, ValueError, KeyError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported operator")
 
@@ -279,7 +279,7 @@ def operator_hooks(registry, operators):
         record = pending.pop(id(frame), None)
         if record is None:
             return
-        raw, stream, before, args, call = record
+        raw, stream, before, args, call, capture = record
         op = call.op
         try:
             info = boundary(stream)
@@ -311,6 +311,8 @@ def operator_hooks(registry, operators):
                 raise ValueError("expected a single output-buffer launch")
             call.count = count
             call.last = frontier[0]
+            if call.last is not None:
+                capture.completed_calls += 1
         except (GraphUpdateRefused, ValueError) as exc:
             registry.reject_operator(raw, op.key, str(exc) or "unsupported result")
 

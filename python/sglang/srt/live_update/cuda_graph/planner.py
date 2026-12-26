@@ -25,7 +25,6 @@ from sglang.srt.live_update.cuda_graph.spec import (
     KernelCommunication,
     KernelSwap,
     Launch,
-    OpSwap,
     RegionSwap,
     TopologyEdit,
     communication_error,
@@ -100,6 +99,166 @@ def mixed_region_error(
     return None
 
 
+class _Decision:
+    """Accumulate the strongest action, its reasons and exactly the validated edits."""
+
+    def __init__(self, inventory):
+        self.inventory = inventory
+        self.action = GraphAction.KEEP
+        self.reasons = []
+        self.kernels, self.ops, self.edits = [], [], []
+        self.covered = set()
+
+    def vote(self, action, reason):
+        if ORDER.index(action) > ORDER.index(self.action):
+            self.action = action
+            self.reasons.clear()
+        if self.action is action:
+            self.reasons.append(reason)
+
+    def refuse(self, reason):
+        self.vote(GraphAction.RECAPTURE, reason)
+
+    def verify_launches(self, kernels):
+        for name in {s.old.name for s in kernels if s.verified_launches is not None}:
+            n = self.inventory.kernel_nodes.get(name, 0)
+            if n:
+                launches = self.inventory.kernel_launches.get(name, ())
+                reason = launch_coverage_error(kernels, name, launches)
+                if reason or len(launches) != n:
+                    self.refuse(reason or f"{name}: incomplete inventory")
+
+    def kernel(self, swap):
+        inv, name, new = self.inventory, swap.old.name, swap.new.name
+        n = inv.kernel_nodes.get(name, 0)
+        if swap.verified_launches is not None:
+            n = sum(
+                func == swap.old.func for func, _ in inv.kernel_launches.get(name, ())
+            )
+        if not n:
+            return self.vote(GraphAction.KEEP, f"no graph launches {name}")
+        if swap.mismatches:
+            return self.refuse(
+                f"{new}: repointed nodes compute differently from its own launch at "
+                + ", ".join(swap.mismatches)
+            )
+        if swap.launch is None and not swap.launcher_unchanged:
+            return self.refuse(
+                f"{new}: its host launcher may pick another launch configuration"
+            )
+        self.kernels.append(swap)
+        if swap.canary_verified:
+            self.covered.update(swap.covered_functions)
+        edges = inv.pdl_in_edges.get(name, 0)
+        if swap.pdl_safe or not edges:
+            return self.vote(GraphAction.PATCH, f"{n} nodes of {name} -> {new}")
+        if swap.communication is KernelCommunication.COLLECTIVE:
+            return self.refuse("cannot edit collective PDL edges")
+        self.edits.append(
+            TopologyEdit(
+                kind=EditKind.SERIALIZE_INPUTS,
+                kernel=swap.new,
+                communication=swap.communication,
+            )
+        )
+        self.serialize(new, edges)
+
+    def serialize(self, name, edges):
+        self.vote(
+            GraphAction.REINSTANTIATE,
+            f"{name} is not PDL-safe; {edges} programmatic in-edges become full dependencies",
+        )
+
+    def stage_error(self, swap, n, isolated, paths):
+        inv, name = self.inventory, swap.op
+        signatures = inv.stage_signatures.get(name, ())
+        reason = inv.stage_errors.get(name) or swap.stage_refusal(signatures)
+        if not isolated:
+            return "stage relaunch requires an isolated edit"
+        if set(paths) - set(swap.covered_kernel_paths):
+            return "kernel edit outside verified stage"
+        if n != len(signatures):
+            return "incomplete stage inventory"
+        return reason
+
+    def operator(self, swap, isolated, paths):
+        inv, name = self.inventory, swap.op
+        if name in inv.op_errors:
+            return self.refuse(f"op {name}: {inv.op_errors[name]}")
+        n = inv.op_sites.get(name, 0)
+        if swap.expected_sites is not None and (
+            not swap.canary_verified or not n or n != swap.expected_sites
+        ):
+            return self.refuse(f"op {name}: incomplete verified sites")
+        if swap.stage_launches is not None:
+            if reason := self.stage_error(swap, n, isolated, paths):
+                return self.refuse(f"stage {name}: {reason}")
+        if not n:
+            return self.vote(GraphAction.KEEP, f"no graph recorded op {name}")
+        if swap.mismatches:
+            return self.refuse(
+                f"op {name}: relaunched nodes compute differently at "
+                + ", ".join(swap.mismatches)
+            )
+        self.ops.append(swap)
+        if swap.canary_verified:
+            self.covered.update(swap.covered_functions)
+        edges = inv.op_pdl_in_edges.get(name, 0)
+        if edges and not swap.pdl_safe:
+            self.serialize(f"op {name}", edges)
+        else:
+            self.vote(GraphAction.PATCH, f"{n} recorded sites of op {name}")
+
+    def regions(self, regions, kernels, paths):
+        if kernels:
+            reason = mixed_region_error(kernels, regions, self.edits)
+            if reason or len(self.kernels) != len(kernels):
+                self.refuse(reason or "missing mixed kernel launch")
+            targets = {s.old.func for s in kernels}
+            for region in regions:
+                funcs = self.inventory.region_kernel_funcs.get(region.region)
+                if funcs is None or targets.intersection(funcs):
+                    self.refuse(
+                        f"region {region.region}: cannot rule out kernel overlap"
+                    )
+        covered = {p for s in (*regions, *self.kernels) for p in s.covered_kernel_paths}
+        if set(paths) - covered:
+            self.refuse("kernel edit outside verified swaps")
+        for swap in regions:
+            name = swap.region
+            signatures = self.inventory.region_signatures.get(name, ())
+            reason = self.inventory.region_errors.get(name) or swap.refusal(signatures)
+            if reason:
+                self.refuse(f"region {name}: {reason}")
+            else:
+                self.covered.update(swap.covered_functions)
+                self.vote(
+                    GraphAction.REINSTANTIATE,
+                    f"{len(signatures)} sites of region {name}",
+                )
+
+    def finish(self, plan, swaps, regions):
+        for fn in plan.functions:
+            if Stage.GRAPHS in fn.stages and fn.function not in self.covered:
+                self.refuse(f"{fn.function} ran while graphs were captured")
+        modules = tuple(sorted({m for s in swaps for m in s.source_modules}))
+        if modules or self.kernels or self.ops or regions or self.edits:
+            for reason in self.inventory.unpatchable:
+                self.refuse(reason)
+        reasons = tuple(self.reasons) or ("no changed code ran in a captured graph",)
+        if self.action is GraphAction.RECAPTURE:
+            return GraphPlan(action=self.action, reasons=reasons)
+        return GraphPlan(
+            action=self.action,
+            reasons=reasons,
+            swaps=tuple(self.kernels),
+            op_swaps=tuple(self.ops),
+            region_swaps=tuple(regions),
+            edits=tuple(self.edits),
+            source_modules=modules,
+        )
+
+
 def plan_graph_update(
     *,
     plan: Plan,
@@ -117,224 +276,34 @@ def plan_graph_update(
     for change in (*(swaps or ()), *edits):
         if reason := communication_error(change):
             return GraphPlan(action=GraphAction.RECAPTURE, reasons=(reason,))
-    votes: list[tuple[GraphAction, str]] = []
+    decision = _Decision(inventory)
     if Stage.BACKENDS in plan.rerun:
-        votes.append(
-            (
-                GraphAction.RECAPTURE,
-                "attention backends are rebuilt; graphs read the old backends' buffers",
-            )
+        decision.refuse(
+            "attention backends are rebuilt; graphs read the old backends' buffers"
         )
-
-    kept_swaps: list[KernelSwap] = []
-    kept_op_swaps: list[OpSwap] = []
-    kept_edits: list[TopologyEdit] = []
-    verified_covered: set[str] = set()
     for edit in edits:
         name = edit.kernel.name
         n = inventory.kernel_nodes.get(name, 0)
-        if n == 0:
-            votes.append((GraphAction.KEEP, f"no graph launches {name}"))
+        if not n:
+            decision.vote(GraphAction.KEEP, f"no graph launches {name}")
         else:
-            kept_edits.append(edit)
-            votes.append(
-                (GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}")
+            decision.edits.append(edit)
+            decision.vote(
+                GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}"
             )
     if plan.kernel_paths and swaps is None:
-        votes.append(
-            (
-                GraphAction.RECAPTURE,
-                "the kernel adapter cannot map its builds to graph swaps",
-            )
-        )
-    kernels, op_swaps, region_swaps = split_swaps(swaps or ())
-    if kernels:
-        for name in {s.old.name for s in kernels if s.verified_launches is not None}:
-            n = inventory.kernel_nodes.get(name, 0)
-            if n:
-                launches = inventory.kernel_launches.get(name, ())
-                reason = launch_coverage_error(kernels, name, launches)
-                if reason or len(launches) != n:
-                    votes.append(
-                        (
-                            GraphAction.RECAPTURE,
-                            reason or f"{name}: incomplete inventory",
-                        )
-                    )
-        for swap in kernels:
-            n = inventory.kernel_nodes.get(swap.old.name, 0)
-            if swap.verified_launches is not None:
-                n = sum(
-                    func == swap.old.func
-                    for func, _ in inventory.kernel_launches.get(swap.old.name, ())
-                )
-            if n == 0:
-                votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
-                continue
-            if swap.mismatches:
-                votes.append(
-                    (
-                        GraphAction.RECAPTURE,
-                        f"{swap.new.name}: repointed nodes compute differently from its own launch at "
-                        + ", ".join(swap.mismatches),
-                    )
-                )
-                continue
-            if swap.launch is None and not swap.launcher_unchanged:
-                votes.append(
-                    (
-                        GraphAction.RECAPTURE,
-                        f"{swap.new.name}: its host launcher may pick another launch configuration",
-                    )
-                )
-                continue
-            kept_swaps.append(swap)
-            if swap.canary_verified:
-                verified_covered.update(swap.covered_functions)
-            if not swap.pdl_safe and inventory.pdl_in_edges.get(swap.old.name, 0):
-                if swap.communication is KernelCommunication.COLLECTIVE:
-                    votes.append(
-                        (GraphAction.RECAPTURE, "cannot edit collective PDL edges")
-                    )
-                    continue
-                # The new kernel may read its input before the producer finishes: make the edges full ones.
-                kept_edits.append(
-                    TopologyEdit(
-                        kind=EditKind.SERIALIZE_INPUTS,
-                        kernel=swap.new,
-                        communication=swap.communication,
-                    )
-                )
-                votes.append(
-                    (
-                        GraphAction.REINSTANTIATE,
-                        f"{swap.new.name} is not PDL-safe; {inventory.pdl_in_edges[swap.old.name]} "
-                        "programmatic in-edges become full dependencies",
-                    )
-                )
-            else:
-                votes.append(
-                    (
-                        GraphAction.PATCH,
-                        f"{n} nodes of {swap.old.name} -> {swap.new.name}",
-                    )
-                )
-    if len({s.op for s in op_swaps}) != len(op_swaps):
-        votes.append((GraphAction.RECAPTURE, "duplicate op edits"))
-    for op_swap in op_swaps:
-        # Neither zero nor a nonzero site count proves coverage after a recording failure.
-        if op_swap.op in inventory.op_errors:
-            reason = inventory.op_errors[op_swap.op]
-            votes.append((GraphAction.RECAPTURE, f"op {op_swap.op}: {reason}"))
-            continue
-        n = inventory.op_sites.get(op_swap.op, 0)
-        if op_swap.expected_sites is not None and (
-            not op_swap.canary_verified or not n or n != op_swap.expected_sites
-        ):
-            votes.append(
-                (GraphAction.RECAPTURE, f"op {op_swap.op}: incomplete verified sites")
-            )
-            continue
-        if op_swap.stage_launches is not None:
-            signatures = inventory.stage_signatures.get(op_swap.op, ())
-            reason = inventory.stage_errors.get(op_swap.op) or op_swap.stage_refusal(
-                signatures
-            )
-            if kernels or edits or region_swaps or len(op_swaps) != 1:
-                reason = "stage relaunch requires an isolated edit"
-            elif set(plan.kernel_paths) - set(op_swap.covered_kernel_paths):
-                reason = "kernel edit outside verified stage"
-            elif n != len(signatures):
-                reason = "incomplete stage inventory"
-            if reason:
-                votes.append((GraphAction.RECAPTURE, f"stage {op_swap.op}: {reason}"))
-                continue
-        if n == 0:
-            votes.append((GraphAction.KEEP, f"no graph recorded op {op_swap.op}"))
-            continue
-        if op_swap.mismatches:
-            votes.append(
-                (
-                    GraphAction.RECAPTURE,
-                    f"op {op_swap.op}: relaunched nodes compute differently at "
-                    + ", ".join(op_swap.mismatches),
-                )
-            )
-            continue
-        kept_op_swaps.append(op_swap)
-        if op_swap.canary_verified:
-            verified_covered.update(op_swap.covered_functions)
-        if not op_swap.pdl_safe and inventory.op_pdl_in_edges.get(op_swap.op, 0):
-            votes.append(
-                (
-                    GraphAction.REINSTANTIATE,
-                    f"op {op_swap.op} is not PDL-safe; {inventory.op_pdl_in_edges[op_swap.op]} "
-                    "programmatic in-edges become full dependencies",
-                )
-            )
-        else:
-            votes.append((GraphAction.PATCH, f"{n} recorded sites of op {op_swap.op}"))
-    if region_swaps:
-        if (
-            edits
-            or op_swaps
-            or len({s.region for s in region_swaps}) != len(region_swaps)
-        ):
-            votes.append((GraphAction.RECAPTURE, "mixed or duplicate region edits"))
-        if kernels:
-            reason = mixed_region_error(kernels, region_swaps, kept_edits)
-            if reason or len(kept_swaps) != len(kernels):
-                votes.append(
-                    (GraphAction.RECAPTURE, reason or "missing mixed kernel launch")
-                )
-            targets = {s.old.func for s in kernels}
-            for region in region_swaps:
-                funcs = inventory.region_kernel_funcs.get(region.region)
-                if funcs is None or targets.intersection(funcs):
-                    votes.append(
-                        (
-                            GraphAction.RECAPTURE,
-                            f"region {region.region}: cannot rule out kernel overlap",
-                        )
-                    )
-        covered_paths = {p for s in region_swaps for p in s.covered_kernel_paths}
-        covered_paths.update(p for s in kept_swaps for p in s.covered_kernel_paths)
-        if set(plan.kernel_paths) - covered_paths:
-            votes.append((GraphAction.RECAPTURE, "kernel edit outside verified swaps"))
-        for swap in region_swaps:
-            name = swap.region
-            signatures = inventory.region_signatures.get(name, ())
-            reason = inventory.region_errors.get(name) or swap.refusal(signatures)
-            if reason:
-                votes.append((GraphAction.RECAPTURE, f"region {name}: {reason}"))
-                continue
-            verified_covered.update(swap.covered_functions)
-            votes.append(
-                (GraphAction.REINSTANTIATE, f"{len(signatures)} sites of region {name}")
-            )
-    for fn in plan.functions:
-        if Stage.GRAPHS in fn.stages and fn.function not in verified_covered:
-            votes.append(
-                (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
-            )
-    modules = tuple(sorted({m for s in swaps or () for m in s.source_modules}))
-    if (
-        modules or kept_swaps or kept_op_swaps or region_swaps or kept_edits
-    ) and inventory.unpatchable:
-        votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
-    if not votes:
-        votes.append((GraphAction.KEEP, "no changed code ran in a captured graph"))
-
-    action = max((a for a, _ in votes), key=ORDER.index)
-    reasons = tuple(r for a, r in votes if a is action)
-    if action is GraphAction.RECAPTURE:
-        return GraphPlan(action=action, reasons=reasons)
-    return GraphPlan(
-        action=action,
-        reasons=reasons,
-        swaps=tuple(kept_swaps),
-        op_swaps=tuple(kept_op_swaps),
-        region_swaps=tuple(region_swaps),
-        edits=tuple(kept_edits),
-        source_modules=modules,
-    )
+        decision.refuse("the kernel adapter cannot map its builds to graph swaps")
+    kernels, ops, regions = split_swaps(swaps or ())
+    decision.verify_launches(kernels)
+    for swap in kernels:
+        decision.kernel(swap)
+    if len({s.op for s in ops}) != len(ops):
+        decision.refuse("duplicate op edits")
+    isolated = not (kernels or edits or regions) and len(ops) == 1
+    for swap in ops:
+        decision.operator(swap, isolated, plan.kernel_paths)
+    if regions:
+        if edits or ops or len({s.region for s in regions}) != len(regions):
+            decision.refuse("mixed or duplicate region edits")
+        decision.regions(regions, kernels, plan.kernel_paths)
+    return decision.finish(plan, swaps or (), regions)

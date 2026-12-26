@@ -479,3 +479,91 @@ def activation_pdl_canary(
             f"dependent activation replay mismatch at {rows}x{cols}"
         )
     return signature
+
+
+def activation_calls(old_fn, new_fn, dtype, rows, cols, *args):
+    """Pair the same input with separate output buffers for a dense activation."""
+    x = torch.randn(rows, cols, device="cuda", dtype=dtype)
+
+    def call(fn):
+        out = x.new_empty((rows, cols // 2))
+
+        def launch():
+            fn(x, out, *args)
+            return out
+
+        return launch
+
+    return x, call(old_fn), call(new_fn)
+
+
+def _activation_launch(swap, old_call, new_call, label, inferred):
+    old = probe(old_call, communication=swap.communication)
+    new = probe(new_call, communication=swap.communication)
+    if len(old) != 1 or len(new) != 1 or old[0][0] != swap.old or new[0][0] != swap.new:
+        raise GraphUpdateRefused(f"activation specialization changed at {label}")
+    src, dst = old[0][1], new[0][1]
+    resolved = swap.launch.resolve(src) if swap.launch else src
+    # Only an explicit override can intentionally differ from the launcher.
+    if (swap.launch is None or inferred) and resolved != dst:
+        raise GraphUpdateRefused(f"activation launch changed at {label}")
+    return src, dst, resolved
+
+
+def verify_activation_shapes(
+    swap: KernelSwap,
+    sites,
+    shapes,
+    calls,
+    *,
+    inferred=False,
+    check_layout=None,
+    serialize_on_refusal=False,
+) -> KernelSwap:
+    """Check every captured launch plus explicit samples before allowing a repoint."""
+    captured = {(r, c) for r, c, _ in sites}
+    checked, bad = set(), []
+    keep_pdl = bool(captured) and swap.pdl_safe
+    signature = None
+    for r, c in sorted(captured.union(shapes)):
+        label = f"{r}x{c}"
+        x, old_call, new_call = calls(r, c)
+        src, dst, resolved = _activation_launch(
+            swap, old_call, new_call, label, inferred
+        )
+        if check_layout is not None and not check_layout(x):
+            raise GraphUpdateRefused(f"activation argument layout changed at {label}")
+        bad.extend(
+            canary(
+                [old_call],
+                [new_call],
+                communication=swap.communication,
+                launch=swap.launch,
+                labels=[label],
+            )
+        )
+        if keep_pdl and (r, c) in captured:
+            observed = None
+            if resolved == dst and not bad:
+                try:
+                    observed = activation_pdl_canary(
+                        x, new_call, swap.new, dst, communication=swap.communication
+                    )
+                except GraphUpdateRefused:
+                    if not serialize_on_refusal:
+                        raise
+            keep_pdl = observed is not None and (
+                signature is None or signature == observed
+            )
+            signature = observed if keep_pdl else None
+        checked.add((r, c, src))
+    if not sites <= checked:
+        raise GraphUpdateRefused("captured activation launch differs from probe")
+    return msgspec.structs.replace(
+        swap,
+        mismatches=tuple(bad),
+        canary_verified=True,
+        pdl_safe=keep_pdl,
+        verified_pdl=signature,
+        verified_activations=tuple(sorted(sites, key=lambda site: site[:2])),
+    )

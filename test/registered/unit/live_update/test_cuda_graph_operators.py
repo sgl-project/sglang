@@ -1,7 +1,10 @@
 """Fail closed on missing observation, unsafe layouts or unrelated edits."""
 
+import gc
+import struct
 import sys
 import unittest
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -42,6 +45,115 @@ def stage(x, out):
     out.copy_(x)
 
 
+class TestGraphPinLifetime(CustomTestCase):
+    def test_runner_retirement_releases_templates_without_planning(self):
+        from sglang.srt.live_update import worker
+        from sglang.srt.live_update.cuda_graph import registry
+
+        class Graph:
+            def raw_cuda_graph_exec(self):
+                return self.handle
+
+        reg = GraphRegistry()
+        graphs = [Graph() for _ in range(4)]
+        for i, graph in enumerate(graphs):
+            graph.handle = i
+            reg._entries.append(
+                registry.GraphEntry(weakref.ref(graph), 10 + i, "decode")
+            )
+        # The first graph was reset, the second was collected. Keep the live
+        # and stashed pair and defer their operator-site resolution.
+        del graphs[1]
+        reg._entries[-1]._operator_calls = (object(),)
+        with (
+            patch.object(registry, "_REGISTRY", reg),
+            patch.object(reg, "_resolve_sites") as resolve,
+            patch.object(driver, "destroy_graph") as destroy,
+            patch.object(torch.cuda, "empty_cache"),
+        ):
+            worker._collect_retired_graphs()
+            worker._collect_retired_graphs()
+            self.assertEqual([e.template for e in reg._entries], [12, 13])
+            self.assertEqual([c.args[0] for c in destroy.call_args_list], [10, 11])
+            resolve.assert_not_called()
+
+    def test_repeated_patch_keeps_only_live_and_inverse(self):
+        from sglang.srt.live_update.cuda_graph import updater as up
+        from sglang.srt.live_update.cuda_graph.registry import GraphEntry
+
+        class Owner:
+            pass
+
+        entry = GraphEntry(lambda: object(), 1, "decode", installed=7)
+        step = GraphStep(up.CudaGraphUpdater())
+        owners, buffers = weakref.WeakSet(), weakref.WeakSet()
+        swap = SimpleNamespace(old=SimpleNamespace(func=0), new=None, launch=None)
+        gp = SimpleNamespace(
+            action=GraphAction.PATCH, swaps=[swap], edits=(), region_swaps=()
+        )
+
+        def args(k):
+            value = Owner()
+            buffers.add(value)
+            return value
+
+        def commit(i):
+            owner = Owner()
+            owners.add(owner)
+            swap.old.func = i
+            swap.new = SimpleNamespace(func=i + 1)
+            receipt = up.GraphReceipt(gp.action)
+            step.updater._apply_entry(entry, [9], gp, [], receipt, {})
+            receipt._keep.append(owner)
+            step._receipts.append(receipt)
+            step.retire(keep=1)
+
+        def kernel(node):
+            return SimpleNamespace(func=swap.old.func)
+
+        with (
+            patch.object(up.torch.cuda, "synchronize", lambda: None),
+            patch.object(driver, "kernel_node_at", kernel),
+            patch.object(up.arguments, "OwnedArgs", args),
+            patch.object(up.arguments, "node_params", lambda *a, **k: object()),
+            patch.object(driver, "set_params", lambda *a: None),
+            patch.object(driver, "exec_update", lambda *a: (True, "")),
+        ):
+            for i in range(1, 129):
+                commit(i)
+            gc.collect()
+            self.assertEqual((len(owners), step.pending), (2, 1))
+            self.assertLessEqual(len(buffers), 2)
+            self.assertEqual(entry._pins[9].func, 129)
+            step.undo()
+            self.assertEqual(entry._pins[9].func, 128)
+            self.assertEqual(len(owners), 1)
+
+    def test_clone_splice_and_dormant_have_distinct_owners(self):
+        from sglang.srt.live_update.cuda_graph import updater as up
+        from sglang.srt.live_update.cuda_graph.registry import GraphEntry
+
+        pins = up._LaunchPins({}, [object()])
+        pins.bind(7, 11, object())
+        pins.bind(8, 12, object())
+        e = GraphEntry(lambda: object(), 1, "decode", _pins=pins.nodes)
+        edited = up._LaunchPins(e._pins, [object()])
+        site = SimpleNamespace(nodes=(7,), schedule_only=False)
+        with patch.object(driver, "find_in_clone", lambda n, graph: n + 10):
+            edited.clone(2, [(site, (), False)])
+        self.assertEqual(set(edited.nodes), {18})
+        self.assertIs(edited.nodes[18].args, e._pins[8].args)
+        edited.bind(17, 13, object())
+        old = up._Installed(e, 1, 0, 3, [], {}, e._pins)
+        e._pins = edited.nodes
+        old.release_previous()
+        self.assertIs(e._dormant_pins[7].owners, pins.nodes[7].owners)
+        self.assertIsNot(e._pins[17].owners, e._dormant_pins[7].owners)
+        again = up._LaunchPins(e._pins, [])
+        again.bind(17, 13, object())
+        self.assertIs(again.nodes[17].owners, e._pins[17].owners)
+
+
 class TestCaptureBoundaries(CustomTestCase):
     def call(self, prior, last, count=2):
         def meta(ptr):
@@ -69,6 +181,53 @@ class TestCaptureBoundaries(CustomTestCase):
             patch.object(driver, "find_in_clone", side_effect=lambda n, g: n + 10)
         )
         self.edges = self.enterContext(patch.object(driver, "edges"))
+
+    def test_added_nodes_match_identity_difference_in_driver_order(self):
+        def packed(nodes):
+            return struct.pack(f"{len(nodes)}P", *nodes)
+
+        for before, after in (
+            ([], []),
+            ([], [4, 2]),
+            ([3, 7], [3, 7]),
+            ([3, 7], [3, 7, 4, 2]),
+            ([3, 7], [4, 2, 3, 7]),
+            ([3, 7], [7, 4, 3, 2]),
+            ([3, 7], [7, 3]),
+            ([3, 7], [7, 4]),
+        ):
+            with (
+                self.subTest(before=before, after=after),
+                patch.object(driver, "cu", SimpleNamespace(CUgraphNode=int)),
+                patch.object(driver, "node_snapshot", return_value=packed(after)),
+            ):
+                self.assertEqual(
+                    driver.added_nodes(7, packed(before)),
+                    [n for n in after if n not in before],
+                )
+
+    def test_snapshot_without_direct_binding(self):
+        with (
+            patch.object(driver, "_libcuda", side_effect=OSError),
+            patch.object(driver, "nodes", side_effect=[[7, 3], [4, 7, 3, 2]]),
+            patch.object(driver, "cu", SimpleNamespace(CUgraphNode=int)),
+        ):
+            before = driver.node_snapshot(7)
+            self.assertEqual(driver.added_nodes(7, before), [4, 2])
+
+    def test_snapshot_rejects_cuda_error_or_changing_count(self):
+        lib = Mock()
+        with (
+            patch.object(driver, "_libcuda", return_value=lib),
+            patch.object(driver, "node_count", return_value=3),
+        ):
+            lib.cuGraphGetNodes.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "cuGraphGetNodes"):
+                driver.node_snapshot(7)
+            # Leaving capacity at four simulates a node added between queries.
+            lib.cuGraphGetNodes.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "graph changed"):
+                driver.node_snapshot(7)
 
     def test_resolve_once_on_clone(self):
         class Graph:
@@ -147,6 +306,7 @@ class TestCaptureBoundaries(CustomTestCase):
         self.assertIs(returns[0], result)
         (call,) = registry.recording(7).calls
         self.assertEqual((call.last, call.count), (2, 2))
+        self.assertTrue(registry._standalone(7))
 
     @unittest.skipUnless(hasattr(sys, "monitoring"), "requires Python 3.12")
     def test_service_preserves_stage_recorder_and_sees_repeated_calls(self):
@@ -212,6 +372,49 @@ class TestCaptureBoundaries(CustomTestCase):
                     self.assertEqual(driver.func_name(7), "new")
                     self.assertEqual(driver.param_layout(7), ((0, 4), (4, 4)))
 
+    def test_completed_calls_do_not_hide_new_or_nested_operators(self):
+        reg = GraphRegistry()
+        op = Operator("pair", stage, 1)
+        code = stage.__code__
+
+        def begin():
+            frame = SimpleNamespace(f_globals=globals(), f_locals={"x": 1, "out": 2})
+            hooks.begin(code, frame)
+            return frame
+
+        def inside_use():
+            hooks.finish(begin(), None)
+
+        with (
+            patch.object(operators.native, "load_boundary", return_value=None),
+            patch.object(operators, "_stream", return_value=123),
+            patch.object(
+                operators,
+                "_boundary",
+                side_effect=[
+                    (7, 0, ()),
+                    (7, 0, ()),
+                    (7, 1, (1,)),
+                    (7, 1, (1,)),
+                    (7, 1, (1,)),
+                    (7, 2, (2,)),
+                ],
+            ),
+        ):
+            hooks = operators.operator_hooks(reg, (op,))
+            outer = begin()
+            inner = begin()
+            hooks.finish(inner, None)
+            self.assertFalse(reg._standalone(7))  # The outer call is still open.
+            self.assertTrue(reg._standalone(8))
+            hooks.finish(outer, None)
+            self.assertTrue(reg._standalone(7))
+            reg._record_use(7, "unmapped", lambda: None, (), {})
+            self.assertFalse(reg.recording(7).stale)
+            self.assertIn("unmapped", reg._pending_errors[7])
+            reg._record_use(7, "unmapped", inside_use, (), {})
+            self.assertIn("nested", reg.recording(7).stale)
+
     def test_reject_metadata_changes_on_return(self):
         for op in (Operator("single", torch_region), Operator("pair", stage, 1)):
             reg = GraphRegistry()
@@ -234,6 +437,7 @@ class TestCaptureBoundaries(CustomTestCase):
                 hooks.finish(frame, None)
                 self.assertIn("layout changed", reg._pending_errors[7][op.key])
                 self.assertIsNone(reg.recording(7).calls[0].last)
+                self.assertFalse(reg._standalone(7))
 
 
 def torch_region(x):
