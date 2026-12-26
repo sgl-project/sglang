@@ -12,6 +12,7 @@ __all__ = [
     "CIRegistry",
     "registered_test_files",
     "collect_tests",
+    "missing_main_entry",
     "filter_tests",
     "auto_partition",
     "load_live_est",
@@ -397,6 +398,15 @@ def ut_parse_one_file(filename: str) -> Tuple[List[CIRegistry], bool]:
     return visitor.registries, visitor.has_main_entry
 
 
+def missing_main_entry(registries: List[CIRegistry], has_main_entry: bool) -> bool:
+    """True if a file has an enabled registry but no executable
+    `if __name__ == "__main__":` block. `python3 file.py -f` (how
+    run_unittest_files invokes tests) would then exit without running
+    anything and show green. Disabled-only files never run, so they need none.
+    """
+    return not has_main_entry and any(r.disabled is None for r in registries)
+
+
 def auto_partition(
     files: List[CIRegistry],
     rank: int,
@@ -485,12 +495,7 @@ def collect_tests(files: list[str], sanity_check: bool = True) -> List[CIRegistr
                 warnings.warn(msg)
                 continue
 
-        # Every file with at least one enabled registry must have an
-        # executable `if __name__ == "__main__":` block; otherwise
-        # `python3 file.py -f` (how run_unittest_files invokes tests)
-        # silently exits and the file shows green without running.
-        has_enabled = any(r.disabled is None for r in registries)
-        if sanity_check and has_enabled and not has_main_entry:
+        if sanity_check and missing_main_entry(registries, has_main_entry):
             raise ValueError(
                 f'{file}: missing `if __name__ == "__main__":` entry. '
                 f"Pytest-style tests in this file will silently skip under "

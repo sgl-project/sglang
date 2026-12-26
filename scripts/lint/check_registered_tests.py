@@ -142,6 +142,7 @@ def main() -> int:
         return 0
 
     missing = []
+    no_main_entry = []  # (file) -- enabled registry, but no __main__ that runs
     legacy_shape = []  # (file, suite, stage, runner_config) -- has a -test- split
     non_dispatchable = []  # (file, suite) -- legacy CUDA suite no workflow invokes
     nightly_flagged = []  # (file, backend, suite) -- nightly=True on CUDA/CPU
@@ -154,18 +155,22 @@ def main() -> int:
     taxonomy_violations = []
     for f in files:
         try:
-            registries, _has_main_entry = ci_register.ut_parse_one_file(f)
+            registries, has_main_entry = ci_register.ut_parse_one_file(f)
         except Exception:
             continue
         if len(registries) == 0:
             missing.append(f)
             continue
-        # TestCase classes are dead unless __main__ runs them; CI runs the
-        # registered file as `python3 file.py`.
         with open(f, "r", encoding="utf-8") as fh:
             tree = ast.parse(fh.read(), filename=f)
         taxonomy_violations.extend(taxonomy_errors(f, tree))
-        if _defines_testcase(tree) and not _main_runs_tests(tree):
+        # Same rule as collect_tests(), which run_suite.py applies to every
+        # registered file before filtering by --hw/--suite.
+        if ci_register.missing_main_entry(registries, has_main_entry):
+            no_main_entry.append(f)
+        # TestCase classes are dead unless __main__ runs them; CI runs the
+        # registered file as `python3 file.py`.
+        elif _defines_testcase(tree) and not _main_runs_tests(tree):
             dead_tests.append(f)
         for r in registries:
             if r.backend != cuda and r.disabled is None:
@@ -223,6 +228,19 @@ def main() -> int:
         print("ERROR: Files in test/registered/ missing CI registry call:")
         print("  Move manual-only tests to test/manual/.\n")
         for f in missing:
+            print(f"  {f}")
+        print()
+        exit_code = 1
+    if no_main_entry:
+        print(
+            "ERROR: Test file(s) with an enabled CI registry have no "
+            '`if __name__ == "__main__":` block that runs anything. '
+            "run_suite.py rejects every such file before it filters by "
+            "--hw/--suite, so one of them fails all run_suite.py jobs on every "
+            'backend. End the file with `sys.exit(pytest.main([__file__, "-v"]))` '
+            "(pytest-style) or `unittest.main()` (unittest.TestCase):\n"
+        )
+        for f in no_main_entry:
             print(f"  {f}")
         print()
         exit_code = 1
