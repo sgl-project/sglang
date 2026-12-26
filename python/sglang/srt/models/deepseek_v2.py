@@ -2790,6 +2790,25 @@ class DeepseekV2AttentionMLA(
             return quant_config
 
 
+def _use_h86_draft_ar_fusion() -> bool:
+    """SGLANG_OPT_H86_DRAFT_AR_FUSION=1: the NextN draft layer's TP boundaries on the push-plane fusion
+    (plain TP, no attention DP/CP, no A2A MoE, no FlashInfer fusion backend selected)."""
+    import os
+
+    if os.environ.get("SGLANG_OPT_H86_DRAFT_AR_FUSION", "0") != "1" or not _is_cuda:
+        return False
+    parallel = get_parallel()
+    return bool(
+        parallel.tp_size > 1
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and not is_dp_attention_enabled()
+        and get_moe_a2a_backend().is_none()
+        and get_exec().comm.flashinfer_allreduce_fusion_backend is None
+    )
+
+
 def _use_mnnvl_cutedsl_fusion() -> bool:
     return _is_cuda and uses_cutedsl_ar_fusion()
 
@@ -2985,6 +3004,13 @@ class DeepseekV2DecoderLayer(nn.Module):
             from sglang.srt.layers.layer_boundary.fusions.cutedsl import CuteDSLFusion
 
             fusions = CuteDSLFusion()
+        elif self.is_nextn and _use_h86_draft_ar_fusion():
+            # H86: push-plane AR + residual + RMSNorm (and MoE finalize at the final norm) on the draft layer.
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                DraftAllReduceFusion,
+            )
+
+            fusions = DraftAllReduceFusion(hidden_size=self.config.hidden_size)
         attn, ffn = self.stage_facts(
             self.config, self.layer_id, is_nextn=self.is_nextn, **modules
         )

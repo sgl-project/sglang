@@ -186,6 +186,7 @@ class DeepseekModelNextN(nn.Module):
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.h86_finalize_norm = self._h86_install_draft_ar_fusion()
         if _is_cuda:
             from sglang.kernels.ops.layernorm.eh_norm_sm103 import (
                 is_eh_norm_sm103_enabled,
@@ -194,6 +195,31 @@ class DeepseekModelNextN(nn.Module):
 
             if is_eh_norm_sm103_enabled() and torch.cuda.is_available():
                 prepare_eh_norm_sm103()
+
+    def _h86_install_draft_ar_fusion(self):
+        """SGLANG_OPT_H86_DRAFT_AR_FUSION: register the push plane and let the draft layer's deferred MoE finalize
+        fold into the final norm's fused all-reduce; returns the final-norm adapter or None."""
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            DraftAllReduceFusion,
+        )
+
+        fusion = getattr(self.decoder.__dict__.get("ffn_boundary"), "fusions", None)
+        if not isinstance(fusion, DraftAllReduceFusion):
+            return None
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            register_fused_all_reduce_comm,
+        )
+
+        register_fused_all_reduce_comm()
+        experts = getattr(getattr(self.decoder, "mlp", None), "experts", None)
+        defers = bool(getattr(experts, "supports_deferred_finalize", False))
+        if not fusion.install_terminal(self.shared_head.norm, defers_finalize=defers):
+            return None
+        logger.info(
+            "H86 draft push-plane AR fusion: post-attn AR+add+norm%s",
+            " + finalize/AR/add/final norm" if defers else "",
+        )
+        return fusion
 
     def embed_input_ids(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
@@ -272,11 +298,23 @@ class DeepseekModelNextN(nn.Module):
                     zero_allocator,
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
+            if self.h86_finalize_norm is not None and not forward_batch.forward_mode.is_idle():
+                # H86: a deferred MoE finalize reaches the final norm's fused kernel; anything else is completed
+                # by final_norm's export as before.
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    finalize_norm=self.h86_finalize_norm,
                 )
+            else:
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
+                )
+                if not forward_batch.forward_mode.is_idle():
+                    hidden_states = residual_batch.final_norm(
+                        hidden_states, forward_batch, self.shared_head.norm
+                    )
 
             index_topk_share.update(topk_indices)
             index_topk_share.publish()
