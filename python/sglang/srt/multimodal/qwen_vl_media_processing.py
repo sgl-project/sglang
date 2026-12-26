@@ -79,6 +79,40 @@ def normalize_qwen_chat_messages(processor, messages, template_kwargs):
     )
 
 
+def _positive_int(value) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def resolve_video_image_factor(processor, hf_config=None) -> int:
+    """Resolve the spatial resize factor (``patch_size * merge_size``) for Qwen videos."""
+    for source in (
+        getattr(processor, "video_processor", None),
+        getattr(processor, "image_processor", None),
+    ):
+        if source is None:
+            continue
+        patch_size = _positive_int(getattr(source, "patch_size", None))
+        merge_size = _positive_int(
+            getattr(source, "merge_size", None)
+        ) or _positive_int(getattr(source, "spatial_merge_size", None))
+        if patch_size is not None and merge_size is not None:
+            return patch_size * merge_size
+
+    config = getattr(hf_config, "thinker_config", None) or hf_config
+    vision_config = getattr(config, "vision_config", None)
+    if vision_config is not None:
+        patch_size = _positive_int(getattr(vision_config, "patch_size", None))
+        merge_size = _positive_int(
+            getattr(vision_config, "spatial_merge_size", None)
+        ) or _positive_int(getattr(vision_config, "merge_size", None))
+        if patch_size is not None and merge_size is not None:
+            return patch_size * merge_size
+
+    return IMAGE_FACTOR
+
+
 def _get_processor_video_config(video_config, video_metadata):
     if video_metadata and all(metadata is not None for metadata in video_metadata):
         return {

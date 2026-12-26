@@ -653,7 +653,9 @@ class TestQwenTokenizedMedia(CustomTestCase):
         processor.retry_on_cpu_after_gpu_oom = True
         lock, running, peak, threads, order = threading.Lock(), [0], [0], [], []
 
-        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+        def preprocess_video_sync(
+            video, video_config, retry_on_cpu_after_gpu_oom, image_factor=None
+        ):
             self.assertTrue(retry_on_cpu_after_gpu_oom)
             with lock:
                 running[0] += 1
@@ -712,7 +714,9 @@ class TestQwenTokenizedMedia(CustomTestCase):
         class Released(Exception):
             pass
 
-        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+        def preprocess_video_sync(
+            video, video_config, retry_on_cpu_after_gpu_oom, image_factor=None
+        ):
             with lock:
                 events.append(("decode", video))
                 held[0] += 1
@@ -806,7 +810,9 @@ class TestQwenTokenizedMedia(CustomTestCase):
         class Released(Exception):
             pass
 
-        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+        def preprocess_video_sync(
+            video, video_config, retry_on_cpu_after_gpu_oom, image_factor=None
+        ):
             events.append(("decode", video))
             return video, {"source": video}
 
