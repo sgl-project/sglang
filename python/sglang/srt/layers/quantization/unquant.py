@@ -59,6 +59,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -87,6 +88,7 @@ _is_cpu = is_cpu()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
+_is_gfx942 = _is_hip and is_gfx942_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
 _is_gfx1250 = is_gfx1250_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
@@ -1225,6 +1227,12 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
                 and tuple(layer.weight.shape) in _GFX1250_HIPBLASLT_WEIGHTS
             ):
                 return F.linear(x, layer.weight, bias)
+            if _is_gfx942 and bias is None:
+                from sglang.kernels.ops.gemm import bf16_smallm_gfx942
+
+                out = bf16_smallm_gfx942.try_bf16_smallm_linear(x, layer.weight)
+                if out is not None:
+                    return out
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
