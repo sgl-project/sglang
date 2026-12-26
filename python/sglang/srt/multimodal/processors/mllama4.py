@@ -9,6 +9,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 
 class Mllama4ImageProcessor(BaseMultimodalProcessor):
+    generic_image_preprocess_cache = True
     models = [Llama4ForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

@@ -19,7 +19,7 @@ import blake3
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache.digest import dataclass_items
@@ -162,12 +162,35 @@ class MediaSnapshot:
     source: str
 
 
+def _pil_exif_orientation(image: Image.Image) -> int:
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except Exception:
+        return 1
+    return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
+
+
+def _sync_pil_exif_orientation(snapshot: Image.Image, orientation: int) -> None:
+    """Keep both live getexif() and raw info['exif'] aligned with orientation."""
+    if _pil_exif_orientation(snapshot) == orientation:
+        return
+    try:
+        snapshot_exif = snapshot.getexif()
+    except Exception:
+        snapshot.info.pop("exif", None)
+        snapshot_exif = snapshot.getexif()
+    snapshot_exif[ExifTags.Base.Orientation] = orientation
+    snapshot.info["exif"] = snapshot_exif.tobytes()
+
+
 def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
     try:
         snapshot = image.copy()
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    orientation = _pil_exif_orientation(image)
+    _sync_pil_exif_orientation(snapshot, orientation)
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -186,6 +209,7 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         b"pil",
         snapshot.mode.encode(),
         json.dumps(snapshot.size).encode(),
+        str(orientation).encode(),
         palette_mode,
         palette,
         transparency_payload,
@@ -276,7 +300,10 @@ def fast_uncached_media_identity(
     if isinstance(data, Image.Image):
         hasher.update(b"P")
         mode_bytes = data.mode.encode()
-        hasher.update(struct.pack(">III", len(mode_bytes), data.width, data.height))
+        orientation = _pil_exif_orientation(data)
+        hasher.update(
+            struct.pack(">IIII", len(mode_bytes), data.width, data.height, orientation)
+        )
         hasher.update(mode_bytes)
         if data.palette is not None:
             pal_mode = data.palette.mode.encode()

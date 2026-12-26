@@ -10,13 +10,19 @@ import torch
 from transformers import ProcessorMixin
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
-from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
+from sglang.srt.multimodal.media_artifacts.base import (
+    ImagePreprocessArtifact,
+    MediaArtifactInput,
+    build_image_artifact,
+)
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import _glm4v_uses_mrope
@@ -516,6 +522,7 @@ def _passthrough_video_metadata(video, video_config):
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):
+    uses_preprocess_cache = True
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
     generates_input_ids_from_raw_prompt = True
@@ -539,6 +546,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             and isinstance(_processor, ProcessorMixin)
         ):
             self._processor = with_exact_gpu_image_preprocess(_processor)
+            self._refresh_processor_fingerprint()
         # Image prompts are encoded in io threads, on a copy:
         # other threads change `_tokenizer`'s padding between their own calls.
         self._image_prompt_tokenizer = deepcopy(self._tokenizer)
@@ -662,6 +670,172 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
+    def prepare_artifact_batch(
+        self,
+        entries: List[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> List[ImagePreprocessArtifact]:
+        """Preprocess GLM-4V/4.6V/5.3-Flash/OCR image misses into cacheable artifacts."""
+        if not entries:
+            return []
+        processor, _ = self._resolve_processor(processor)
+        images = [entry.media for entry in entries]
+        image_kwargs = dict(self.image_config or {})
+        processor_device = self._processor_call_device(processor, has_videos=False)
+
+        def run_images(device: Optional[str]):
+            run_kwargs = (
+                {**image_kwargs, "device": device}
+                if device is not None
+                else image_kwargs
+            )
+            result = processor.image_processor(
+                images=images, return_tensors="pt", **run_kwargs
+            )
+            self._move_processor_output_to_cpu(result)
+            return result
+
+        result, retried_on_cpu = self._run_with_gpu_oom_cpu_fallback(
+            run_images,
+            processor_device=processor_device,
+            num_images=len(images),
+        )
+        pixel_values = self._cast_pixel_values(result["pixel_values"])
+        image_grid_thw = torch.as_tensor(result["image_grid_thw"], dtype=torch.long)
+        if image_grid_thw.ndim != 2 or image_grid_thw.shape != (len(entries), 3):
+            raise ValueError(
+                "GLM-4V image processor returned an invalid image_grid_thw shape: "
+                f"{tuple(image_grid_thw.shape)}"
+            )
+        feature_lengths = image_grid_thw.prod(dim=1).tolist()
+        if sum(feature_lengths) != pixel_values.shape[0]:
+            raise ValueError(
+                "GLM-4V image processor feature count does not match image grids: "
+                f"{pixel_values.shape[0]} != {sum(feature_lengths)}"
+            )
+        merge_length = processor.image_processor.merge_size**2
+        max_cache_bytes = self.mm_preprocess_cache.max_size_bytes
+        return [
+            build_image_artifact(
+                entry,
+                [(part, {"image_grid_thw": grid.unsqueeze(0)}, 1)],
+                max_cache_size_bytes=max_cache_bytes,
+                num_image_tokens=int(grid.prod().item()) // merge_length,
+                cacheable=not retried_on_cpu,
+            )
+            for entry, part, grid in zip(
+                entries, pixel_values.split(feature_lengths), image_grid_thw
+            )
+        ]
+
+    def _prompt_matches_cached_image_request(
+        self, input_text: Union[str, list], num_images: int
+    ) -> bool:
+        if isinstance(input_text, str):
+            return (
+                self.VIDEO_TOKEN not in input_text
+                and input_text.count(self.IMAGE_TOKEN) == num_images
+            )
+        return (
+            self.VIDEO_TOKEN_ID not in input_text
+            and self.VIDEO_START_TOKEN_ID not in input_text
+            and input_text.count(self.IM_TOKEN_ID) == num_images
+        )
+
+    async def _process_cached_images(
+        self,
+        image_data: List[Union[str, bytes]],
+        input_text,
+        request_obj,
+    ) -> Optional[MultimodalProcessorOutput]:
+        """Serve image-only GLM requests from the preprocess cache with parallel prompt tokenization."""
+        self.validate_mm_data(image_data=image_data)
+        prompt_ids_future: Optional[Future] = None
+        if isinstance(input_text, str):
+            with cpu_only_media_tasks():
+                prompt_ids_future = self.io_executor.submit(
+                    self._encode_image_prompt, input_text
+                )
+        try:
+            content_hashes = self._resolve_request_content_hashes(
+                image_data,
+                request_obj.mm_content_hashes
+                if isinstance(request_obj, GenerateReqInput)
+                else None,
+            )
+            artifacts = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=content_hashes,
+                modality=Modality.IMAGE,
+            )
+        except BaseException:
+            if prompt_ids_future is not None:
+                prompt_ids_future.cancel()
+            raise
+
+        prompt_ids = (
+            await worker_result(prompt_ids_future)
+            if prompt_ids_future is not None
+            else list(input_text)
+        )
+        placeholder_id = self.mm_tokens.image_token_id
+        counts = [artifact.num_image_tokens for artifact in artifacts]
+        if (
+            placeholder_id is None
+            or any(count is None for count in counts)
+            or self.VIDEO_TOKEN_ID in prompt_ids
+            or self.VIDEO_START_TOKEN_ID in prompt_ids
+            or prompt_ids.count(placeholder_id) != len(counts)
+        ):
+            return None
+
+        expanded_ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        count_iter = iter(counts)
+        for token_id in prompt_ids:
+            if token_id != placeholder_id:
+                expanded_ids.append(token_id)
+                continue
+            num_tokens = next(count_iter)
+            start = len(expanded_ids)
+            expanded_ids.extend([placeholder_id] * num_tokens)
+            offsets.append((start, len(expanded_ids) - 1))
+
+        mm_items = self._finalize_cached_image_items(artifacts, offsets)
+
+        if _glm4v_uses_mrope(self.hf_config):
+            input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long)
+            image_grid_thw = torch.cat(
+                [
+                    artifact.items[0].model_specific_data["image_grid_thw"]
+                    for artifact in artifacts
+                ],
+                dim=0,
+            )
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids_tensor.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=None,
+                    attention_mask=torch.ones((1, len(expanded_ids)), dtype=torch.long),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions = None
+            mrope_position_delta = None
+
+        return MultimodalProcessorOutput(
+            input_ids=expanded_ids,
+            mm_items=mm_items,
+            im_token_id=self.mm_tokens.image_token_id,
+            video_token_id=self.mm_tokens.video_token_id,
+            mrope_positions=mrope_positions,
+            mrope_position_delta=mrope_position_delta,
+        )
+
     async def process_mm_data_async(
         self,
         image_data: List[Union[str, bytes]],
@@ -672,6 +846,22 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
     ):
         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.
         video_urls, video_configs = split_glm_video_items(request_obj.video_data)
+        if (
+            image_data
+            and not video_urls
+            and self.mm_preprocess_cache is not None
+            and self.mm_preprocess_cache.enabled
+            and isinstance(input_text, (str, list))
+            and self._prompt_matches_cached_image_request(input_text, len(image_data))
+            and not any(
+                item is None or self._is_preprocessed_input(item) for item in image_data
+            )
+        ):
+            cached_output = await self._process_cached_images(
+                image_data, input_text, request_obj
+            )
+            if cached_output is not None:
+                return cached_output
         video_processor = getattr(self._processor, "video_processor", None)
         default_video_config = glm_processor_video_config(video_processor)
         default_video_config.update(self.video_config)

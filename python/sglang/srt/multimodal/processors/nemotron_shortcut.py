@@ -27,6 +27,7 @@ from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 class NemotronShortcutMMProcessor(PixtralProcessor):
     models = [Nemotron4ForConditionalGeneration]
     gpu_image_decode = False
+    artifact_discard_alpha_channel = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # Pixtral's __init__ registers a <pad> special token; this tokenizer

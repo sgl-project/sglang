@@ -35,6 +35,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 class Gemma4SGLangProcessor(SGLangBaseProcessor):
     """Multimodal processor for Gemma4 supporting image, video, and audio inputs."""
 
+    generic_image_preprocess_cache = True
     models = [Gemma4ForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

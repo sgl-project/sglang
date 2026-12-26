@@ -115,21 +115,38 @@ class CacheSizeProvider(Protocol):
 
 
 @runtime_checkable
+class FeatureTensorRebindable(Protocol):
+    """Artifacts holding one or more feature tensors that can rebind to SHM."""
+
+    def feature_tensors(self) -> Sequence[torch.Tensor]: ...
+
+    def replace_feature_tensor(
+        self, old_tensor: torch.Tensor, new_tensor: torch.Tensor
+    ) -> Any: ...
+
+
+@runtime_checkable
 class _FeatureArtifact(Protocol):
     feature: Any
 
 
-def _extract_feature_tensor(value: Any) -> Optional[torch.Tensor]:
+def _extract_feature_tensors(value: Any) -> tuple[torch.Tensor, ...]:
+    if isinstance(value, FeatureTensorRebindable):
+        return tuple(t for t in value.feature_tensors() if isinstance(t, torch.Tensor))
     if isinstance(value, torch.Tensor):
-        return value
+        return (value,)
     if isinstance(value, _FeatureArtifact) and isinstance(value.feature, torch.Tensor):
-        return value.feature
-    return None
+        return (value.feature,)
+    return ()
 
 
-def _replace_feature_tensor_value(value: Any, new_tensor: torch.Tensor) -> Any:
+def _replace_feature_tensor_value(
+    value: Any, old_tensor: torch.Tensor, new_tensor: torch.Tensor
+) -> Any:
+    if isinstance(value, FeatureTensorRebindable):
+        return value.replace_feature_tensor(old_tensor, new_tensor)
     if isinstance(value, torch.Tensor):
-        return new_tensor
+        return new_tensor if value is old_tensor else value
     if isinstance(value, msgspec.Struct):
         return msgspec.structs.replace(value, feature=new_tensor)
     if dataclasses.is_dataclass(value):
@@ -256,17 +273,16 @@ class MultimodalPreprocessCache(Generic[K, V]):
             return entry.value
 
     def _index_feature_tensor_locked(self, key: K, value: V) -> None:
-        if (tensor := _extract_feature_tensor(value)) is not None:
+        for tensor in _extract_feature_tensors(value):
             self._tensor_keys.setdefault(id(tensor), set()).add(key)
 
     def _unindex_feature_tensor_locked(self, key: K, value: V) -> None:
-        if (tensor := _extract_feature_tensor(value)) is None:
-            return
-        tid = id(tensor)
-        if (keys := self._tensor_keys.get(tid)) is not None:
-            keys.discard(key)
-            if not keys:
-                del self._tensor_keys[tid]
+        for tensor in _extract_feature_tensors(value):
+            tid = id(tensor)
+            if (keys := self._tensor_keys.get(tid)) is not None:
+                keys.discard(key)
+                if not keys:
+                    del self._tensor_keys[tid]
 
     def register_clear_hook(self, hook: Callable[[], None]) -> None:
         """run hook outside the cache lock whenever clear() resets the cache"""
@@ -288,12 +304,13 @@ class MultimodalPreprocessCache(Generic[K, V]):
             old_bytes = old_tensor.untyped_storage().nbytes()
             for key in keys:
                 entry = self._entries.get(key)
-                if (
-                    entry is None
-                    or _extract_feature_tensor(entry.value) is not old_tensor
+                if entry is None or not any(
+                    t is old_tensor for t in _extract_feature_tensors(entry.value)
                 ):
                     continue
-                updated = _replace_feature_tensor_value(entry.value, new_tensor)
+                updated = _replace_feature_tensor_value(
+                    entry.value, old_tensor, new_tensor
+                )
                 if updated is entry.value:
                     continue
                 entry.value = updated

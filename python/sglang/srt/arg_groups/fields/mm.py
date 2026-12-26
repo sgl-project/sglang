@@ -190,9 +190,11 @@ class Mm(msgspec.Struct):
                 "promoted once into read-only /dev/shm segments (capped at 25 percent of "
                 "/dev/shm and shared 1x across all TP scheduler ranks) so subsequent "
                 "hits transfer only a tiny key reference with zero per-request copy. "
-                "Only processors that support "
-                "the cache use it (Qwen-VL family, Kimi-K3, Muse Spark, "
-                "DeepSeek-V4.1)."
+                "Only processors that support the cache use it (Qwen-VL family, "
+                "Kimi-K3, Muse Spark, DeepSeek-V4.1, GLM-4V/4.6V/5.3/OCR, "
+                "MiniMax-M3/M3.1, and standard HF BaseMultimodalProcessor VLM "
+                "subclasses such as Gemma3/4, Llama4, Pixtral, Cohere2Vision, "
+                "and LFM2/3-VL)."
             ),
             resolvable=True,
         ),

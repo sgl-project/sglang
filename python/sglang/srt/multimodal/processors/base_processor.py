@@ -7,6 +7,7 @@ import os
 import re
 import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import (
     Any,
@@ -21,7 +22,7 @@ from typing import (
 import numpy as np
 import torch
 from PIL import Image
-from transformers import BaseImageProcessor
+from transformers import BaseImageProcessor, PreTrainedTokenizerBase, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import (
@@ -36,6 +37,15 @@ from sglang.srt.multimodal.cache.identity import (
 from sglang.srt.multimodal.cache.prefix_identity import (
     supports_causal_media_architectures,
 )
+from sglang.srt.multimodal.media_artifacts.base import (
+    ImagePreprocessArtifact,
+    MediaArtifactInput,
+    _MediaArtifactCacheCore,
+    active_mm_content_hashes,
+    build_image_artifact,
+    build_image_mm_items,
+    using_mm_content_hashes,
+)
 from sglang.srt.multimodal.media_budget import (
     clear_inherited_media_budget,
     cpu_only_media_tasks,
@@ -44,6 +54,7 @@ from sglang.srt.multimodal.media_budget import (
 )
 from sglang.srt.multimodal.media_io import (
     GPUImageDecodeMode,
+    ImageData,
     configure_media_url_security,
     media_url_security_config,
 )
@@ -266,7 +277,56 @@ class _PoolThreadState(threading.local):
     gpu_selected = False
 
 
-class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+# scalar HF ProcessorMixin attributes that affect image tokenization or patch geometry
+_PROCESSOR_FINGERPRINT_ATTRS = (
+    "patch_size",
+    "spatial_merge_size",
+    "image_seq_length",
+    "downsample_ratio",
+    "pixel_shuffle_ratio",
+    "use_image_special_tokens",
+    "vision_feature_select_strategy",
+    "num_additional_image_tokens",
+)
+
+
+def _hf_processor_image_token(processor: ProcessorMixin) -> Optional[str]:
+    if "image_token" in processor.__dict__:
+        token = processor.__dict__["image_token"]
+        return token if isinstance(token, str) else None
+    for cls in type(processor).__mro__:
+        if "image_token" in cls.__dict__:
+            descriptor = cls.__dict__["image_token"]
+            token = (
+                descriptor.__get__(processor, type(processor))
+                if isinstance(descriptor, property)
+                else descriptor
+            )
+            return token if isinstance(token, str) else None
+    return None
+
+
+def _image_processor_fingerprint(processor: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(processor, ProcessorMixin):
+        return None
+    image_processor = processor.__dict__.get("image_processor")
+    if not isinstance(image_processor, BaseImageProcessor):
+        return None
+    processor_attrs = {
+        key: processor.__dict__[key]
+        for key in _PROCESSOR_FINGERPRINT_ATTRS
+        if key in processor.__dict__
+    }
+    return {
+        "class": (
+            f"{type(image_processor).__module__}.{type(image_processor).__qualname__}"
+        ),
+        "config": image_processor.to_dict(),
+        "processor_attrs": processor_attrs,
+    }
+
+
+class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin, ABC):
     causal_media_prefix_models = ()
     causal_media_prefix_modalities = (Modality.IMAGE,)
     models = []
@@ -288,6 +348,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Set by processors whose requests go through the preprocess cache; others
     # get no cache, whatever its size argument says.
     uses_preprocess_cache = False
+    # opt-in flag for standard HF ProcessorMixin subclasses whose image-only
+    # requests go through load_mm_data + process_and_combine_mm_data_async
+    generic_image_preprocess_cache = False
+    artifact_modality = Modality.IMAGE
+    support_dynamic_frame_expansion = False
     mm_preprocess_cache: Optional[MultimodalPreprocessCache] = None
     processor_fingerprint: Optional[str] = None
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
@@ -306,6 +371,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Set only where the vision tower casts pixel values to the model dtype
     # before any arithmetic; the processor then sends them in that dtype.
     pixel_values_in_model_dtype = False
+    tokenizer_padding = True
+    disable_fast_image_processor = False
+    _pixel_values_dtype: Optional[torch.dtype] = None
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
@@ -359,7 +427,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if requested_cache_mb is None
             else requested_cache_mb
         )
-        if not self.uses_preprocess_cache:
+        if not (self.uses_preprocess_cache or self.generic_image_preprocess_cache):
             if requested_cache_mb:
                 logger.warning(
                     "%s does not use the multimodal preprocess cache; "
@@ -443,7 +511,39 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
         """Send pixel values in the model dtype where this processor opts in."""
         if self.pixel_values_in_model_dtype:
-            self._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+            new_dtype = _pixel_values_transport_dtype(model_dtype)
+            if new_dtype != self._pixel_values_dtype:
+                self._pixel_values_dtype = new_dtype
+                self._refresh_processor_fingerprint()
+
+    def _refresh_processor_fingerprint(self) -> None:
+        """Recompute the processor fingerprint after post-init config or dtype changes."""
+        if self.mm_preprocess_cache is not None and self.mm_preprocess_cache.enabled:
+            self.mm_preprocess_cache.clear()
+        if self.processor_fingerprint is not None:
+            self.processor_fingerprint = build_processor_fingerprint(
+                self, self.hf_config
+            )
+
+    using_mm_content_hashes = staticmethod(using_mm_content_hashes)
+
+    @staticmethod
+    def _resolve_request_content_hashes(
+        image_data: Sequence[Any],
+        content_hashes: Optional[Sequence[Optional[str]]] = None,
+    ) -> Optional[list[Optional[str]]]:
+        if content_hashes is not None:
+            return list(content_hashes)
+        active = active_mm_content_hashes()
+        if active is not None:
+            return list(active)
+        inline = [
+            item.content_hash
+            if isinstance(item, ImageData)
+            else (item.get("content_hash") if isinstance(item, Mapping) else None)
+            for item in image_data
+        ]
+        return inline if any(h is not None for h in inline) else None
 
     @property
     def keep_mm_features_on_device(self) -> bool:
@@ -477,9 +577,14 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 f"{type(self._processor).__module__}."
                 f"{type(self._processor).__qualname__}"
             ),
+            "image_processor": _image_processor_fingerprint(self._processor),
             "gpu_image_decode": self.gpu_image_decode,
             "apply_exif_orientation": self.apply_exif_orientation,
+            "smart_rgb_conversion": self.smart_rgb_conversion,
+            "artifact_discard_alpha_channel": self.artifact_discard_alpha_channel,
             "image_processor_backend": self.image_processor_backend,
+            "disable_fast_image_processor": self.disable_fast_image_processor,
+            "pixel_values_dtype": self._pixel_values_dtype,
             "mm_preprocessing_device": get_mm().mm_preprocessing_device,
             "feature_transport": self._feature_transport.mm_feature_transport,
             "image_config": self.image_config,
@@ -895,7 +1000,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         with self._temporary_fast_processor_cuda_pool(processor_device):
             result = processor.__call__(
                 text=[input_text],
-                padding=True,
+                padding=self.tokenizer_padding,
                 return_tensors="pt",
                 **kwargs,
             )
@@ -1037,6 +1142,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         return_text: Optional[bool] = True,
         discard_alpha_channel: bool = True,
         audio_sample_rate: Optional[int] = None,
+        *,
+        use_preprocess_cache: bool = True,
+        content_hashes: Optional[Sequence[Optional[str]]] = None,
     ) -> BaseMultiModalProcessorOutput:
         BaseMultimodalProcessor.validate_mm_data(image_data, video_data, audio_data)
 
@@ -1074,13 +1182,42 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         n_video = len(video_data) if video_data else 0
         n_audio = len(audio_data) if audio_data else 0
 
+        if (
+            use_preprocess_cache
+            and cnt[Modality.IMAGE] == n_image
+            and cnt[Modality.VIDEO] == 0
+            and cnt[Modality.AUDIO] == 0
+            and self._can_use_generic_image_cache(
+                prompt=prompt,
+                multimodal_tokens=multimodal_tokens,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                discard_alpha_channel=discard_alpha_channel,
+            )
+        ):
+            artifacts = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=self._resolve_request_content_hashes(
+                    image_data, content_hashes
+                ),
+                modality=Modality.IMAGE,
+            )
+            return BaseMultiModalProcessorOutput(
+                images=artifacts,
+                audios=[],
+                videos=[],
+                input_text=prompt,
+                input_ids=input_ids,
+            )
+
         # For MiniCPMO and MiniCPMV or multimodal_tokens not totally align, legacy show path
         if (
             self.skip_tokenizer_init
             or cnt[Modality.IMAGE] != n_image
             or cnt[Modality.VIDEO] != n_video
             or cnt[Modality.AUDIO] != n_audio
-            or getattr(self, "support_dynamic_frame_expansion", False)
+            or self.support_dynamic_frame_expansion
         ):
             return await self.legacy_load_mm_data(
                 prompt=prompt,
@@ -1519,6 +1656,350 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 rebuilt.append(token_id)
         return rebuilt
 
+    def _can_use_generic_image_cache(
+        self,
+        *,
+        prompt: str,
+        multimodal_tokens: MultimodalSpecialTokens,
+        image_data: Optional[list],
+        video_data: Optional[list],
+        audio_data: Optional[list],
+        discard_alpha_channel: bool,
+    ) -> bool:
+        if (
+            not self.generic_image_preprocess_cache
+            or self.mm_preprocess_cache is None
+            or not self.mm_preprocess_cache.enabled
+            or not image_data
+            or video_data
+            or audio_data
+            or self.skip_tokenizer_init
+            or self.support_dynamic_frame_expansion
+            or discard_alpha_channel != self.artifact_discard_alpha_channel
+            or multimodal_tokens.image_token_id is None
+            or any(
+                item is None or self._is_preprocessed_input(item) for item in image_data
+            )
+        ):
+            return False
+        processor = self._processor
+        if not isinstance(processor, ProcessorMixin):
+            return False
+        if "image_processor" not in processor.__dict__:
+            return False
+        if type(processor).replace_image_token is ProcessorMixin.replace_image_token:
+            return False
+        hf_image_token = _hf_processor_image_token(processor)
+        if hf_image_token is None:
+            return False
+        # require an exact 1:1 placeholder match so already-expanded or
+        # mismatched prompts stay on the legacy loader path
+        return prompt.count(hf_image_token) == len(image_data)
+
+    @staticmethod
+    def _has_image_artifacts(base_output: BaseMultiModalProcessorOutput) -> bool:
+        return (
+            bool(base_output.images)
+            and not base_output.videos
+            and not base_output.audios
+            and all(
+                isinstance(item, ImagePreprocessArtifact) for item in base_output.images
+            )
+        )
+
+    def _merge_hf_processor_kwargs(
+        self,
+        processor: ProcessorMixin,
+        tokenizer: Any,
+        *,
+        call_kwargs: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        tokenizer_init_kwargs = (
+            tokenizer.init_kwargs
+            if isinstance(tokenizer, PreTrainedTokenizerBase)
+            else {}
+        )
+        merged = processor._merge_kwargs(
+            processor.valid_processor_kwargs,
+            tokenizer_init_kwargs=tokenizer_init_kwargs,
+            **call_kwargs,
+        )
+        images_kwargs = dict(merged["images_kwargs"])
+        text_kwargs = dict(merged["text_kwargs"])
+        # Lfm2VlProcessor.__call__ moves use_image_special_tokens to images_kwargs
+        if "use_image_special_tokens" in text_kwargs:
+            images_kwargs["use_image_special_tokens"] = text_kwargs.pop(
+                "use_image_special_tokens"
+            )
+        elif "use_image_special_tokens" in merged:
+            images_kwargs["use_image_special_tokens"] = merged[
+                "use_image_special_tokens"
+            ]
+        text_kwargs.pop("return_mm_token_type_ids", None)
+        text_kwargs.pop("return_text_replacement_offsets", None)
+        return images_kwargs, text_kwargs
+
+    def _run_with_gpu_oom_cpu_fallback(
+        self,
+        run_on_device: Callable[[Optional[str]], Any],
+        *,
+        processor_device: Optional[str],
+        num_images: int,
+    ) -> tuple[Any, bool]:
+        """Run image preprocessing inside the CUDA pool with CPU fallback on OOM."""
+        retried_on_cpu = False
+
+        def run_once(device: Optional[str]):
+            with self._temporary_fast_processor_cuda_pool(device):
+                return run_on_device(device)
+
+        def run_cpu_fallback():
+            nonlocal retried_on_cpu
+            retried_on_cpu = True
+            return run_once("cpu")
+
+        result = retry_on_cpu_after_gpu_oom(
+            lambda: run_once(processor_device),
+            run_cpu_fallback,
+            device=processor_device if self.retry_on_cpu_after_gpu_oom else None,
+            what=f"Multimodal preprocessing of {num_images} image(s)",
+        )
+        return result, retried_on_cpu
+
+    def _finalize_cached_image_items(
+        self,
+        artifacts: Sequence[ImagePreprocessArtifact],
+        offsets: Sequence[tuple[int, int]],
+    ) -> list[MultimodalDataItem]:
+        """Build request-owned items from artifacts and prepare them for transport."""
+        mm_items = build_image_mm_items(artifacts, offsets)
+        self._bind_cache_namespaces(mm_items)
+        if self._feature_transport.use_cuda_ipc:
+            with self._inline_base_gpu_context():
+                return self._prepare_mm_items_for_transport(mm_items)
+        return self._prepare_mm_items_for_transport(mm_items)
+
+    def prepare_artifact_batch(
+        self,
+        entries: Sequence[MediaArtifactInput],
+        *,
+        processor: Any = None,
+    ) -> list[ImagePreprocessArtifact]:
+        """Preprocess image cache misses for standard HF ``ProcessorMixin`` VLMs.
+
+        1. Run ``processor._process_images`` once across all misses using the
+           same device selection, CUDA pool, and OOM CPU retry as uncached calls.
+        2. Split and postprocess per-image items through the processor's own
+           ``collect_mm_items_from_processor_output``, ``get_new_expanded_mm_items``,
+           and ``_postprocess_mm_items_before_transport`` hooks.
+        3. Package each image into a cache-safe ``ImagePreprocessArtifact`` with
+           detached CPU storage and deterministic ``feature_hash``.
+        """
+        if not entries:
+            return []
+        processor, tokenizer = self._resolve_processor(processor)
+        if not isinstance(processor, ProcessorMixin):
+            raise NotImplementedError(
+                f"{type(self).__name__} requires a transformers ProcessorMixin "
+                "or a model-specific prepare_artifact_batch override"
+            )
+        images = [entry.media for entry in entries]
+        call_kwargs: dict[str, Any] = {"padding": True, "return_tensors": "pt"}
+        if self.image_config:
+            call_kwargs["images_kwargs"] = dict(self.image_config)
+        processor_device = self._processor_call_device(processor, has_videos=False)
+        if processor_device is not None:
+            call_kwargs["device"] = processor_device
+        images_kwargs, _ = self._merge_hf_processor_kwargs(
+            processor, tokenizer, call_kwargs=call_kwargs
+        )
+        images_kwargs["return_tensors"] = "pt"
+
+        def run_images(device: Optional[str]):
+            run_kwargs = (
+                {**images_kwargs, "device": device}
+                if device is not None
+                else images_kwargs
+            )
+            processed, replacements = processor._process_images(images, **run_kwargs)
+            self._move_processor_output_to_cpu(processed)
+            return processed, replacements
+
+        (processed_images, replacements), retried_on_cpu = (
+            self._run_with_gpu_oom_cpu_fallback(
+                run_images,
+                processor_device=images_kwargs.get("device"),
+                num_images=len(images),
+            )
+        )
+        if len(replacements) != len(entries):
+            raise RuntimeError(
+                f"HF _process_images returned {len(replacements)} replacements "
+                f"for {len(entries)} images"
+            )
+        unused = processor.unused_input_names
+        if unused:
+            processed_images = {
+                k: v for k, v in processed_images.items() if k not in unused
+            }
+        return self._build_generic_image_artifacts(
+            entries=entries,
+            images=images,
+            processed_images=processed_images,
+            replacements=replacements,
+            tokenizer=tokenizer,
+            cacheable=not retried_on_cpu,
+        )
+
+    def _build_generic_image_artifacts(
+        self,
+        *,
+        entries: Sequence[MediaArtifactInput],
+        images: list[Any],
+        processed_images: Mapping[str, Any],
+        replacements: Sequence[str],
+        tokenizer: Any,
+        cacheable: bool,
+    ) -> list[ImagePreprocessArtifact]:
+        runs_per_image: list[int] = []
+        token_counts: list[Optional[int]] = []
+        for replacement in replacements:
+            rep_ids = tokenizer.encode(replacement, add_special_tokens=False)
+            # pad with non-token sentinels so get_mm_items_offset's torch.roll
+            # detects a span even when every token in replacement is the image token
+            padded_ids = torch.tensor([-1, *rep_ids, -1], dtype=torch.long)
+            local_offsets = self.get_mm_item_offsets(
+                padded_ids,
+                self.mm_tokens,
+                Modality.IMAGE,
+            )
+            runs_per_image.append(len(local_offsets))
+            # only record num_image_tokens when the placeholder run spans the
+            # entire replacement; framed replacements carry mandatory delimiter
+            # tokens that _expand_input_ids would strip on pre-tokenized prompts
+            if len(local_offsets) == 1 and (
+                local_offsets[0][1] - local_offsets[0][0] + 1
+            ) == len(rep_ids):
+                token_counts.append(len(rep_ids))
+            else:
+                token_counts.append(None)
+
+        synthetic_offsets = [(idx, idx) for idx in range(sum(runs_per_image))]
+        collected = self.collect_mm_items_from_processor_output(dict(processed_images))
+        for item in collected:
+            if item.offsets is None and item.modality == Modality.IMAGE:
+                item.offsets = list(synthetic_offsets)
+        expanded = self._expand_mm_items(collected)
+        finalized = [
+            item
+            for item in self._postprocess_mm_items_before_transport(
+                expanded, images=images
+            )
+            if item.modality == Modality.IMAGE
+        ]
+
+        if len(finalized) == len(entries):
+            grouped = [[item] for item in finalized]
+        elif len(finalized) == sum(runs_per_image):
+            grouped = []
+            cursor = 0
+            for count in runs_per_image:
+                grouped.append(finalized[cursor : cursor + count])
+                cursor += count
+        else:
+            raise RuntimeError(
+                f"Cannot map {len(finalized)} processed image items back to "
+                f"{len(entries)} images (runs_per_image={runs_per_image})"
+            )
+
+        max_cache_bytes = self.mm_preprocess_cache.max_size_bytes
+        return [
+            build_image_artifact(
+                entry,
+                [
+                    (
+                        item.feature,
+                        item.model_specific_data,
+                        len(item.offsets) if item.offsets else 1,
+                    )
+                    for item in entry_items
+                ],
+                max_cache_size_bytes=max_cache_bytes,
+                replacement_text=replacement,
+                num_image_tokens=token_count,
+                cacheable=cacheable,
+            )
+            for entry, entry_items, replacement, token_count in zip(
+                entries, grouped, replacements, token_counts
+            )
+        ]
+
+    def _compose_generic_image_artifacts(
+        self,
+        base_output: BaseMultiModalProcessorOutput,
+        mm_tokens: MultimodalSpecialTokens,
+        *,
+        processor: Any = None,
+        **kwargs,
+    ) -> Tuple[List[MultimodalDataItem], torch.Tensor, dict]:
+        processor, tokenizer = self._resolve_processor(processor)
+        artifacts: list[ImagePreprocessArtifact] = list(base_output.images)
+        replacements = [artifact.replacement_text for artifact in artifacts]
+        if any(r is None for r in replacements):
+            raise RuntimeError(
+                "Generic image artifact composition requires replacement_text"
+            )
+
+        call_kwargs: dict[str, Any] = {"padding": False, "return_tensors": "pt"}
+        if "add_special_tokens" in kwargs:
+            call_kwargs["add_special_tokens"] = kwargs["add_special_tokens"]
+        elif self._prompt_starts_with_added_bos(
+            tokenizer=tokenizer, input_text=base_output.input_text
+        ):
+            call_kwargs["add_special_tokens"] = False
+        _, text_kwargs = self._merge_hf_processor_kwargs(
+            processor, tokenizer, call_kwargs=call_kwargs
+        )
+        expanded_texts, _ = processor.get_text_with_replacements(
+            [base_output.input_text], replacements
+        )
+        input_ids = tokenizer(expanded_texts, **text_kwargs)["input_ids"].flatten()
+
+        if (
+            envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            and not self.preserve_processor_input_ids
+            and isinstance(base_output.input_ids, list)
+            and mm_tokens.image_token_id is not None
+            and all(artifact.num_image_tokens is not None for artifact in artifacts)
+        ):
+            counts = [artifact.num_image_tokens for artifact in artifacts]
+            placeholder_count = int(
+                (input_ids == mm_tokens.image_token_id).sum().item()
+            )
+            if placeholder_count == sum(counts):
+                try:
+                    input_ids = torch.tensor(
+                        self._expand_input_ids(
+                            base_output.input_ids, counts, mm_tokens.image_token_id
+                        ),
+                        dtype=input_ids.dtype,
+                    )
+                except ValueError as e:
+                    logger.warning(
+                        f"Due to {e}, falling back to decode+retokenize, which may change prompt length (token drift)."
+                    )
+
+        all_offsets = self.get_mm_item_offsets(
+            input_ids=input_ids,
+            mm_tokens=mm_tokens,
+            modality=Modality.IMAGE,
+        )
+        mm_items = self._finalize_cached_image_items(artifacts, all_offsets)
+        # generic opted-in callers consume mm_items and input_ids directly;
+        # skipping aggregate BatchFeature concatenation avoids mixed-device cat
+        # across warm CPU hits and fresh CUDA misses under cuda_ipc
+        return mm_items, input_ids, {}
+
     def process_and_combine_mm_data(
         self,
         base_output: BaseMultiModalProcessorOutput,
@@ -1533,6 +2014,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         Returns:
             Tuple of (list of mm_items, input_ids)
         """
+        if self._has_image_artifacts(base_output):
+            return self._compose_generic_image_artifacts(
+                base_output, mm_tokens, processor=processor, **kwargs
+            )
+
         processor_override = processor
         processor, tokenizer = self._resolve_processor(processor)
 
@@ -1676,15 +2162,22 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             )
 
         # Split bundled items into per-image/video items for better cache granularity
-        from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
-
-        all_collected_items = get_new_expanded_mm_items(all_collected_items)
+        all_collected_items = self._expand_mm_items(all_collected_items)
         all_collected_items = self._finalize_mm_items(
             all_collected_items,
             images=base_output.images,
         )
 
         return all_collected_items, input_ids, ret
+
+    @staticmethod
+    def _expand_mm_items(
+        mm_items: List[MultimodalDataItem],
+    ) -> List[MultimodalDataItem]:
+        # break import cycle: mm_utils -> mm_schedule -> evs_module -> base_processor
+        from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
+
+        return get_new_expanded_mm_items(mm_items)
 
     def _finalize_mm_items(
         self,
@@ -1783,8 +2276,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         **kwargs,
     ) -> Tuple[List[MultimodalDataItem], torch.Tensor, dict]:
         """Run multimodal preprocessing without blocking the event loop."""
-        # Precomputed inputs skip the processor; selecting a GPU would open a context.
-        on_cpu = self._inputs_are_preprocessed(base_output)
+        # Precomputed inputs and cached image artifacts skip the GPU processor;
+        # selecting a GPU would open a context unnecessarily.
+        on_cpu = self._inputs_are_preprocessed(base_output) or (
+            self._has_image_artifacts(base_output)
+            and not self._feature_transport.use_cuda_ipc
+        )
         if self.mm_processor_executor is None:
             # Inline, this runs on the event-loop thread, which stays on cuda:0.
             with nullcontext() if on_cpu else self._on_base_gpu():
