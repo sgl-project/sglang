@@ -640,8 +640,6 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
-        # Tokens a prefetch failed to fit in HBM; the scheduler re-arms the
-        # request's prefetch once the room exists instead of evicting residents.
         self.prefetch_rejected_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         # Where storage's Full KV ends for the request, when that is past the
         # last restorable SWA window (see _record_storage_swa_gap).
@@ -4265,7 +4263,6 @@ class UnifiedRadixCache(BasePrefixCache):
             self.linker.release_request(request)
         self.prefetch_loaded_tokens_by_reqid.pop(request, None)
         self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
-        self.prefetch_rejected_tokens_by_reqid.pop(request, None)
         if self._heals_storage_swa_gap:
             self._storage_swa_gap_end_by_reqid.pop(request, None)
         self.storage_prefetch_retries.cancel(rid)
