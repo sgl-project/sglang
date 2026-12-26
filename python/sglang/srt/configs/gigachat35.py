@@ -221,9 +221,10 @@ class GigaChat35Config(PretrainedConfig):
                 "fields: " + ", ".join(missing)
             )
 
+        value_dim = self.linear_value_head_dim * self.linear_num_value_heads
         shape = Mamba2StateShape.create(
             tp_world_size=get_parallel().attn_tp_size,
-            intermediate_size=self.linear_value_head_dim * self.linear_num_value_heads,
+            intermediate_size=value_dim,
             n_groups=self.linear_num_key_heads,
             num_heads=self.linear_num_value_heads,
             head_dim=self.linear_value_head_dim,
