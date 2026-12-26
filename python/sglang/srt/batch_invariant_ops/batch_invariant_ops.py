@@ -762,15 +762,19 @@ def mean_kernel(
     # Each program computes output elements pid, pid + num_programs, ...; the grid is
     # capped (see mean_dim), and every element is reduced the same way whichever
     # program computes it.
-    for pid in range(tl.program_id(0), M * K, tl.num_programs(0)):
+    # Widen before multiplying dimensions or strides, including on strided views.
+    count = tl.cast(M, tl.int64) * K
+    for pid in range(
+        tl.program_id(0).to(tl.int64), count, tl.num_programs(0).to(tl.int64)
+    ):
         # Compute output indices
         m_idx = pid // K
         k_idx = pid % K
 
         # Accumulate sum across reduction dimension
         acc = 0.0
-        for n_start in range(0, N, BLOCK_SIZE):
-            n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+        for n_start in range(0, tl.cast(N, tl.int64), BLOCK_SIZE):
+            n_offsets = n_start + tl.arange(0, BLOCK_SIZE).to(tl.int64)
             mask = n_offsets < N
 
             # Calculate input indices
@@ -904,20 +908,103 @@ def _log_softmax_batch_invariant(input, dim, _half_to_float):
     return log_softmax(input, dim=dim)
 
 
+def _normalize_mean_dims(ndim: int, dim) -> list[int]:
+    """Validate and normalize reduction dims matching native PyTorch torch.mean."""
+    if dim is None:
+        return list(range(ndim - 1, -1, -1))
+    dims = (dim,) if isinstance(dim, int) else tuple(dim)
+    if len(dims) == 0:
+        return list(range(ndim - 1, -1, -1))
+    if ndim == 0:
+        seen_scalar = False
+        for d in dims:
+            if d not in (0, -1):
+                raise IndexError(
+                    f"Dimension out of range (expected to be in range of [-1, 0], but got {d})"
+                )
+            if seen_scalar:
+                raise RuntimeError("dim 0 appears multiple times in the list of dims")
+            seen_scalar = True
+        return []
+    seen: set[int] = set()
+    for d in dims:
+        if d < -ndim or d >= ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {d})"
+            )
+        norm_d = d + ndim if d < 0 else d
+        if norm_d in seen:
+            raise RuntimeError(
+                f"dim {norm_d} appears multiple times in the list of dims"
+            )
+        seen.add(norm_d)
+    return sorted(seen, reverse=True)
+
+
 def mean_batch_invariant(input, dim, keepdim=False, dtype: torch.dtype | None = None):
-    assert dtype is None or dtype == torch.float32, f"unsupported dtype: {dtype}"
-    if len(dim) == 1:
-        return mean_dim(input, dim[0], keepdim=keepdim)
-    else:
-        assert input.dtype in {
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-        }, "only float types supported for now"
-        n_elems = 1
-        for d in dim:
-            n_elems *= input.shape[d]
-        return torch.sum(input, dim=dim, keepdim=keepdim, dtype=torch.float32) / n_elems
+    if not (input.is_cuda or input.is_xpu):
+        return torch.ops.aten.mean.dim(input, dim, keepdim, dtype=dtype)
+    if dtype is None and not (input.is_floating_point() or input.is_complex()):
+        raise RuntimeError(
+            f"mean(): could not infer output dtype. Input dtype must be either a floating point or complex dtype. Got: {input.dtype}"
+        )
+    if input.is_complex() or (dtype is not None and dtype.is_complex):
+        raise RuntimeError(
+            f"mean_batch_invariant: complex dtypes are not supported (got input={input.dtype}, dtype={dtype})"
+        )
+    if input.dtype == torch.float64 or dtype == torch.float64:
+        raise RuntimeError(
+            f"mean_batch_invariant: float64 is not supported without precision loss (got input={input.dtype}, dtype={dtype})"
+        )
+    supported_float_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    if dtype is not None and dtype not in supported_float_dtypes:
+        raise RuntimeError(f"mean_batch_invariant: unsupported dtype {dtype}")
+    if dtype is None and input.dtype not in supported_float_dtypes:
+        raise RuntimeError(
+            f"mean_batch_invariant: unsupported input dtype {input.dtype}"
+        )
+
+    sorted_dims = _normalize_mean_dims(input.ndim, dim)
+    out_dtype = input.dtype if dtype is None else dtype
+
+    if input.ndim == 0:
+        return input.to(dtype=out_dtype, copy=True)
+
+    if input.numel() == 0:
+        reduced_dims = set(sorted_dims)
+        if keepdim:
+            out_shape = tuple(
+                1 if i in reduced_dims else s for i, s in enumerate(input.shape)
+            )
+        else:
+            out_shape = tuple(
+                s for i, s in enumerate(input.shape) if i not in reduced_dims
+            )
+        if any(input.shape[d] == 0 for d in sorted_dims):
+            return torch.full(
+                out_shape, float("nan"), dtype=out_dtype, device=input.device
+            )
+        return torch.empty(out_shape, dtype=out_dtype, device=input.device)
+
+    # Single-dim fast path avoids an unnecessary 2x FP32 full-tensor copy on BF16/FP16.
+    if (
+        len(sorted_dims) == 1
+        and dtype is None
+        and input.dtype in supported_float_dtypes
+    ):
+        return mean_dim(input, dim=sorted_dims[0], keepdim=keepdim)
+
+    # Reduce one dim at a time with the batch-invariant Triton mean_dim in fp32,
+    # then cast back to preserve explicit dtype or default input.dtype (avoiding
+    # non-batch-invariant ATen torch.sum reductions).
+    # CUDA casts inputs to the requested low-precision dtype before accumulation.
+    result = input.to(out_dtype).float()
+    for d in sorted_dims:
+        result = mean_dim(result, dim=d, keepdim=True)
+    if not keepdim:
+        for d in sorted_dims:
+            result = result.squeeze(d)
+    return result if out_dtype == torch.float32 else result.to(out_dtype)
 
 
 @triton.jit
@@ -1453,7 +1540,11 @@ def enable_batch_invariant_mode(enable_bmm: bool = True):
         _batch_invariant_LIB.impl(
             "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
         )
-        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
+        # The fallback calls aten::mean.dim and must retain its native kernel.
+        if dispatch_key in ("CUDA", "XPU"):
+            _batch_invariant_LIB.impl(
+                "aten::mean.dim", mean_batch_invariant, dispatch_key
+            )
         _batch_invariant_LIB.impl("aten::rms_norm", _rms_norm_aten_compat, dispatch_key)
         _batch_invariant_LIB.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
 
