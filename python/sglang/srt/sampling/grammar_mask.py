@@ -27,6 +27,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarObject,
     GrammarMask,
     GrammarRow,
+    sync_matcher_failures,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +44,7 @@ def build_grammar_mask(
     *,
     vocab_size: int,
     device: str,
+    provisional: bool = False,
 ) -> Optional[GrammarMask]:
     """The vocab mask for the grammars' current state, one row per request."""
     if not grammars:
@@ -77,6 +79,8 @@ def build_grammar_mask(
         first_grammar,
     )
     dispatcher.fill_vocab_mask_batched(entries, vocab_mask)
+    if not provisional:
+        sync_matcher_failures(grammars, vocab_mask)
 
     vocab_mask = first_grammar.move_vocab_mask(vocab_mask, device)
     return GrammarMask(first_grammar, vocab_mask)
@@ -88,6 +92,13 @@ def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -
         sampling_info.grammars,
         vocab_size=sampling_info.vocab_size,
         device=sampling_info.device,
+        # A greedy result is provisional until resolve_output_ids votes on
+        # both operations. Other consumers need consistent masks earlier.
+        provisional=(
+            sampling_info.facts.all_greedy
+            and not sampling_info.facts.custom_logit_processor
+            and sampling_info.sampling_mask_batch_indices is None
+        ),
     )
     if grammar_mask is not None:
         grammar_mask.apply(logits)
