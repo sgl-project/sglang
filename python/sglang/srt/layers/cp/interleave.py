@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_pin_memory_available
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -173,11 +174,13 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+            device = forward_batch.input_ids.device
+            # A pageable copy would block the host until the forward in flight drains,
+            # at the first MoE layer of every CP extend.
+            pin = is_pin_memory_available(device)
             metadata.moe_local_token_count = torch.tensor(
-                lengths[self.cp_rank],
-                dtype=torch.int32,
-                device=forward_batch.input_ids.device,
-            )
+                lengths[self.cp_rank], dtype=torch.int32, pin_memory=pin
+            ).to(device, non_blocking=pin)
         return metadata.moe_local_token_count
 
     def can_apply(self, num_tokens: int, forward_batch) -> bool:
