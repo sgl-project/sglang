@@ -46,6 +46,10 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
 # isort: on
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+    ensure_cutedsl_wrapper,
+    refresh_cutedsl_standard_scales_for_weight_update,
+)
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.runtime_context import get_flags
 from sglang.test.test_utils import CustomTestCase
@@ -626,6 +630,67 @@ class TestAlignFp4MoeWeights(CustomTestCase):
         self.assertEqual((out_inter, out_hidden), (1008, hidden))
         self.assertEqual(p_w13.shape, (num_experts, 2 * 1008, hidden // 2))
         self.assertEqual(p_w2.shape, (num_experts, hidden, 1008 // 2))
+
+
+class TestCuteDslPerTokenFc2Scale(CustomTestCase):
+    """Per-token CuTe-DSL W4A4 must convert fc2_input_scale alongside a1 scale."""
+
+    def test_per_token_w4a4_converts_fc2_input_scale_on_init_and_reload(self):
+        import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl as fic
+
+        expected = torch.tensor([1.0 / (448.0 * 6.0)], dtype=torch.float32)
+        w1_ws2 = torch.tensor([0.05], dtype=torch.float32)
+        w2_ws2 = torch.tensor([0.04], dtype=torch.float32)
+        layer = SimpleNamespace(
+            _cutedsl_wrapper=None,
+            quant_config=SimpleNamespace(use_per_token_activation=True),
+            moe_runner_config=MoeRunnerConfig(
+                is_gated=True, activation="silu", top_k=1, params_dtype=torch.bfloat16
+            ),
+            intermediate_size_per_partition=64,
+            hidden_size=128,
+            num_experts=1,
+            num_local_experts=1,
+            moe_ep_rank=0,
+            top_k=1,
+            dispatcher=SimpleNamespace(max_num_tokens=16, ep_size=1),
+            w13_weight=torch.zeros((1, 128, 64), dtype=torch.uint8),
+            w13_weight_scale_2=w1_ws2,
+            w2_weight_scale_2=w2_ws2,
+            w13_input_scale_quant=torch.ones(1),
+            w2_input_scale_quant=torch.ones(1),
+            g1_alphas=w1_ws2.clone(),
+            g2_alphas=w2_ws2.clone(),
+        )
+        fake_fi = SimpleNamespace(
+            ActivationType=SimpleNamespace(Swiglu="Swiglu"),
+            CuteDslMoEWrapper=lambda **kw: SimpleNamespace(quant_mode=kw["quant_mode"]),
+        )
+        with (
+            mock.patch.dict("sys.modules", {"flashinfer": fake_fi}),
+            mock.patch.object(
+                fic, "_make_per_token_global_scale", return_value=expected
+            ),
+            mock.patch.object(fic, "cuda_graph_fully_disabled", return_value=True),
+            mock.patch.object(
+                fic,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    deterministic=SimpleNamespace(
+                        enable_deterministic_inference=False
+                    )
+                ),
+            ),
+        ):
+            ensure_cutedsl_wrapper(layer)
+            torch.testing.assert_close(layer._cutedsl_input_scale, expected)
+            torch.testing.assert_close(layer._cutedsl_scales[1], expected)
+            torch.testing.assert_close(layer._cutedsl_scales[2], w2_ws2)
+
+            fc2_ptr = layer._cutedsl_scales[1].data_ptr()
+            refresh_cutedsl_standard_scales_for_weight_update(layer)
+            self.assertEqual(layer._cutedsl_scales[1].data_ptr(), fc2_ptr)
+            torch.testing.assert_close(layer._cutedsl_scales[1], expected)
 
 
 if __name__ == "__main__":
