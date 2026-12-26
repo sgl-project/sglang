@@ -560,16 +560,35 @@ def is_pure_pd_decode() -> bool:
     return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
 
 
+def is_multimodal_disabled() -> bool:
+    """Whether multimodal was explicitly disabled via ``--disable-multimodal``
+    (or ``ServerArgs(enable_multimodal=False)``).
+
+    Returns False when runtime context has not been published or when
+    ``enable_multimodal`` was left unset (``None``).
+    """
+    try:
+        mm = get_mm()
+    except ValueError:
+        return False
+    return bool(
+        getattr(mm, "disable_multimodal", False)
+        or getattr(mm, "enable_multimodal", None) is False
+    )
+
+
 def should_skip_vision_tower(config: Any = None) -> bool:
     """Whether a VLM should skip constructing and loading its vision tower.
 
-    True for ``--language-model-only`` checkpoints and pure PD decode workers
-    (which receive prefilled KV cache and never run vision encoding), while
-    keeping ``--encoder-only`` servers intact.
+    True for ``--language-model-only`` checkpoints, ``--disable-multimodal``
+    servers, and pure PD decode workers (which receive prefilled KV cache and
+    never run vision encoding), while keeping ``--encoder-only`` servers intact.
     """
     if config is not None and getattr(config, "encoder_only", False):
         return False
     if config is not None and getattr(config, "language_model_only", False):
+        return True
+    if is_multimodal_disabled():
         return True
     # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
     return is_pure_pd_decode()
