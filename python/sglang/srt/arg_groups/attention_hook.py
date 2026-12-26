@@ -464,6 +464,31 @@ def handle_linear_attn_backend(server_args: Any):
     if verify is None and decode == "flashinfer":
         verify = "flashinfer"
     if (
+        cfg.enable_linear_replayssm_spec
+        and verify == "flashinfer"
+        and _uses_kda_backend(server_args)
+    ):
+        if cfg.linear_attn_verify_backend == "flashinfer":
+            raise ValueError(
+                "--enable-linear-replayssm-spec with KDA cannot use "
+                "--linear-attn-verify-backend flashinfer: FlashInfer KDA "
+                "verify does not write ReplaySSM rings and requires "
+                "intermediate_ssm. Use --linear-attn-verify-backend triton "
+                "or nv_cutedsl (FlashInfer decode is still supported)."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            linear_attn_verify_backend="triton",
+        )
+        verify = "triton"
+        logger.info(
+            "--enable-linear-replayssm-spec with KDA does not support the "
+            "FlashInfer verify kernel; falling back "
+            "--linear-attn-verify-backend to triton. FlashInfer decode is "
+            "unchanged."
+        )
+    if (
         pp_spec_stable_rows_enabled()
         and verify == "flashinfer"
         and uses_kda_attention(model_config_of(server_args).hf_config)
