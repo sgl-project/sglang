@@ -20,8 +20,11 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b
 
 
 def _skip_unless_sm100():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("block-scaled tcgen05 MMA needs SM100")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (
+        10,
+        12,
+    ):
+        pytest.skip("block-scaled MMA needs SM100 or SM120")
 
 
 FORMATS = {
@@ -567,16 +570,22 @@ def test_blockscaled_can_implement_rejects_partial_atoms_and_wide_separate_lora(
     _skip_unless_sm100()
     import cutlass
 
-    from sglang.kernels.ops.lora.moe.cutedsl.kernel_sm100_blockscaled import (
-        GroupedGemmKernelSm100BlockScaled,
-    )
+    major = torch.cuda.get_device_capability()[0]
+    if major == 12:
+        from sglang.kernels.ops.lora.moe.cutedsl.kernel_sm120_blockscaled import (
+            GroupedGemmKernelSm120BlockScaled as KernelCls,
+        )
+    else:
+        from sglang.kernels.ops.lora.moe.cutedsl.kernel_sm100_blockscaled import (
+            GroupedGemmKernelSm100BlockScaled as KernelCls,
+        )
 
     vec = FORMATS[fmt]["vec"]
     dtype = cutlass.Float8E4M3FN if fmt == "mxfp8" else cutlass.Float4E2M1FN
     sf_dtype = cutlass.Float8E4M3FN if fmt == "nvfp4" else cutlass.Float8E8M0FNU
 
     def can_implement(k, n_tile=128, lora_acc="shared"):
-        gemm = GroupedGemmKernelSm100BlockScaled(
+        gemm = KernelCls(
             cutlass.Float32,
             False,
             (128, n_tile),
@@ -594,9 +603,15 @@ def test_blockscaled_can_implement_rejects_partial_atoms_and_wide_separate_lora(
     assert can_implement(8 * vec)
     # Six groups pass the 16-byte alignment but leave the second atom half full.
     assert not can_implement(6 * vec)
-    assert can_implement(8 * vec, n_tile=256)
-    assert not can_implement(8 * vec, n_tile=256, lora_acc="separate")
-    assert can_implement(8 * vec, n_tile=128, lora_acc="separate")
+    if major == 12:
+        assert can_implement(8 * vec, n_tile=8)
+        assert can_implement(8 * vec, n_tile=64)
+        assert not can_implement(8 * vec, n_tile=256)
+        assert can_implement(8 * vec, n_tile=128, lora_acc="separate")
+    else:
+        assert can_implement(8 * vec, n_tile=256)
+        assert not can_implement(8 * vec, n_tile=256, lora_acc="separate")
+        assert can_implement(8 * vec, n_tile=128, lora_acc="separate")
 
 
 if __name__ == "__main__":

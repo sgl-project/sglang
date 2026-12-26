@@ -1,8 +1,9 @@
 # Dense LoRA execution plans
 
 `<arch>.plans.json` selects kernels, routing tiles and overlap for
-`--lora-backend triton_v2`. Capability major 9 selects `sm90`, major 10 or
-above selects `sm100`, and other devices select `default`.
+`--lora-backend triton_v2`. Capability major 9 selects `sm90`, major 12 selects
+`sm120` (falling back to `sm100.plans.json` unless overridden), other majors 10
+or above select `sm100`, and older devices select `default`.
 
 ## Selection and overrides
 

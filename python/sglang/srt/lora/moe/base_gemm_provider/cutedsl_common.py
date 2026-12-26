@@ -115,21 +115,27 @@ class CuteDslTileMixin:
         self._bind_weights(quant_info)
 
         device = quant_info.w13_weight.device
+        capability = torch.cuda.get_device_capability(device)
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
         # Keep the SM90 FP8 heuristic at 64-wide tiles; tables may override it.
         self._xwide_by_heuristic = not (
-            self._DTYPE_TAG == "fp8"
-            and torch.cuda.get_device_capability(device) < (10, 0)
+            self._DTYPE_TAG == "fp8" and capability < (10, 0)
         )
-        # Use one persistent cluster per SM on 152-SM Blackwell devices.
+        # Use one persistent CTA per SM on 152-SM SM100 devices and all SM120
+        # devices (e.g., 188 SMs on RTX PRO 6000, 170 SMs on RTX 5090), and
+        # 2 CTAs/SM for SM120 narrow N=8 tiles (<= 48 KB SMEM).
+        narrow_clusters = self.PERSISTENT_CLUSTERS
+        wide_clusters = self.PERSISTENT_CLUSTERS
         xwide_clusters = self.PERSISTENT_CLUSTERS
-        if (
-            torch.cuda.get_device_capability(device) >= (10, 0)
-            and torch.cuda.get_device_properties(device).multi_processor_count == 152
-        ):
+        if capability[0] == 12:
+            narrow_clusters = sm_count * 2
+            wide_clusters = sm_count
+            xwide_clusters = sm_count
+        elif capability >= (10, 0) and sm_count == 152:
             xwide_clusters = 152
         tile_set = (
-            (self.NARROW_TOKEN_WIDTH, self.PERSISTENT_CLUSTERS),
-            (self.WIDE_TOKEN_WIDTH, self.PERSISTENT_CLUSTERS),
+            (self.NARROW_TOKEN_WIDTH, narrow_clusters),
+            (self.WIDE_TOKEN_WIDTH, wide_clusters),
             (self.XWIDE_TOKEN_WIDTH, xwide_clusters),
         )
         if drop_narrow_tile:
@@ -152,9 +158,15 @@ class CuteDslTileMixin:
             if self._ROW_MODE == "contiguous":
                 validate_tile_geometry_contiguous(token_width, self.M_ALIGNMENT)
             # The packed schedule takes the default 1x1 clusters and 1-CTA MMA.
+            occupancy = (
+                2
+                if (capability[0] == 12 and token_width == self.NARROW_TOKEN_WIDTH)
+                else 1
+            )
             config = GroupedGemmConfig(
                 mma_tiler_mn=(self.OUTPUT_WIDTH, token_width),
                 persistent_clusters=persistent_clusters,
+                occupancy=occupancy,
             )
             self._tile_configs[token_width] = config
             self._compiled[token_width] = {}
