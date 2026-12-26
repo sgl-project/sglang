@@ -163,7 +163,7 @@ Before using the 235B selector command, confirm the active environment:
 python -c "from importlib.metadata import version; v = version('sglang'); assert v == '0.5.18', f'Expected SGLang 0.5.18, got {v}'; print(v)"
 ```
 
-The launch flags, `sglang serve`, `sglang.benchmark.server_traffic`, and
+The launch flags, `sglang serve`, `sglang.benchmark.serving`, and
 `sglang.test.run_eval` were checked against this tag's source. The 235B recipe's
 verification rests on the `b44e248` run; the historical results below were measured
 at `b44e248` and are not v0.5.18 numbers.
@@ -471,11 +471,11 @@ hardware, checkpoint pair, runtime, and workload match.
 For example, run the 8B low-latency workload in the validated Ascend image as follows. Set
 `MODEL_PATH` to the checkpoint used by the running service. For another row,
 replace the four workload arguments with that row's values. For 235B, use the
-pinned v0.5.18 environment; that release also provides `sglang.benchmark.server_traffic`.
+pinned v0.5.18 environment; that release also provides `sglang.benchmark.serving`.
 
 ```bash
 MODEL_PATH=/models/ascend-checkpoint
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 --port 6688 \
   --model "$MODEL_PATH" \
@@ -494,8 +494,8 @@ python -m sglang.benchmark.server_traffic \
 The `random` dataset uses ShareGPT prompts that are repeated or truncated to the
 requested length. It can download the corpus on the first run; pass
 `--dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json` to use a local
-copy. A different corpus can change EAGLE3 acceptance and latency. Current main
-uses `sglang.benchmark.server_traffic` and does not accept the older reference's
+copy. A different corpus can change EAGLE3 acceptance and latency. The validated
+Ascend images use `sglang.benchmark.serving` and do not accept the older reference's
 `--max-attempts` option. Keep every run's output when repeating a measurement.
 
 ## 4. Model Invocation
