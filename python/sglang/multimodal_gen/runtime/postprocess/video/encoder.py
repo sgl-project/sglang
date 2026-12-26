@@ -12,10 +12,11 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 import mmap
 import os
 import queue
+import shutil
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Callable, Optional, Sequence
 
@@ -30,6 +31,9 @@ except ImportError:  # pragma: no cover
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
+from sglang.multimodal_gen.runtime.postprocess.video.yuv_triton import (
+    rgb_to_yuv420p_uint8,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
 )
@@ -43,6 +47,9 @@ _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
 # 1 MiB (Linux unprivileged fs.pipe-max-size default) avoids 64 KiB pipe wakeups
 # between the writer thread and ffmpeg's rawvideo demuxer.
 _FFMPEG_STDIN_PIPE_BYTES = 1024 * 1024
+# Skip GPU YUV conversion for tiny frames (< 48 KiB/frame RGB24) where CPU
+# swscale is already negligible and bit-exact with save_video_ffmpeg.
+_MIN_GPU_YUV_FRAME_PIXELS = 128 * 128
 _cuda_video_buffer_cache_lock = threading.Lock()
 _cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
 
@@ -258,6 +265,216 @@ def _remove_quietly(path: Optional[str]) -> None:
             pass
 
 
+def _plan_parallel_gop(
+    num_frames: int, height: int, width: int
+) -> tuple[list[int], int] | None:
+    """Return ``(segment_frame_counts, threads_per_worker)`` or None for single-worker."""
+    if num_frames < 32 or height % 16 != 0 or width % 16 != 0:
+        return None
+    cpus = x264.available_cpu_count()
+    if cpus < 16:
+        return None
+    num_segments = min(6, max(2, num_frames // 14), max(1, cpus // 6))
+    if num_segments < 2:
+        return None
+    threads_per_worker = max(2, min(8, cpus // num_segments))
+    # Mildly front-loaded GOP schedule: early segments finish encoding while
+    # the VAE is still decoding, leaving a shorter tail on the final segment.
+    weights = [1.2 - 0.4 * i / (num_segments - 1) for i in range(num_segments)]
+    w_sum = sum(weights)
+    counts = [max(8, int(round(num_frames * w / w_sum))) for w in weights]
+    diff = num_frames - sum(counts)
+    idx = 0
+    while diff != 0:
+        step = 1 if diff > 0 else -1
+        if counts[idx] + step >= 8:
+            counts[idx] += step
+            diff -= step
+        idx = (idx + 1) % num_segments
+    return counts, threads_per_worker
+
+
+class _ParallelGopSink:
+    """Encode contiguous closed-GOP MP4 segments concurrently and concat copy."""
+
+    def __init__(
+        self,
+        save_file_path: str,
+        *,
+        width: int,
+        height: int,
+        fps: int,
+        crf: int,
+        x264_preset: Optional[str],
+        input_pix_fmt: str,
+        frame_bytes: int,
+        segment_counts: list[int],
+        threads_per_worker: int,
+    ) -> None:
+        self._save_file_path = save_file_path
+        self._width = width
+        self._height = height
+        self._fps = fps
+        self._crf = crf
+        self._x264_preset = x264_preset
+        self._input_pix_fmt = input_pix_fmt
+        self._frame_bytes = frame_bytes
+        self._segment_counts = segment_counts
+        self._threads = threads_per_worker
+        self._tmpdir = tempfile.mkdtemp(prefix="sglang-video-gop-")
+        self._pool = ThreadPoolExecutor(
+            max_workers=len(segment_counts), thread_name_prefix="sglang-gop"
+        )
+        self._video_track_timescale = max(1, int(fps)) * 512
+        self._futures: list[tuple[int, int, Future[str]]] = []
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen] = set()
+        self._aborted = threading.Event()
+        self._cur_seg = 0
+        self._cur_frames = 0
+        self._cur_buf = bytearray()
+
+    def feed(self, raw_bytes: memoryview, num_frames: int) -> None:
+        offset = 0
+        remaining = num_frames
+        last_idx = len(self._segment_counts) - 1
+        while remaining > 0:
+            if self._aborted.is_set():
+                return
+            if self._cur_seg < last_idx:
+                need = self._segment_counts[self._cur_seg] - self._cur_frames
+                take = min(remaining, need)
+            else:
+                take = remaining
+            nbytes = take * self._frame_bytes
+            self._cur_buf.extend(raw_bytes[offset : offset + nbytes])
+            offset += nbytes
+            self._cur_frames += take
+            remaining -= take
+            if (
+                self._cur_seg < last_idx
+                and self._cur_frames >= self._segment_counts[self._cur_seg]
+            ):
+                self._submit_current()
+
+    def _submit_current(self) -> None:
+        if self._cur_frames <= 0:
+            return
+        seg_idx = self._cur_seg
+        seg_frames = self._cur_frames
+        payload = bytes(self._cur_buf)
+        self._cur_buf = bytearray()
+        self._cur_frames = 0
+        self._cur_seg += 1
+        fut = self._pool.submit(self._encode_segment, seg_idx, payload)
+        self._futures.append((seg_idx, seg_frames, fut))
+
+    def _encode_segment(self, seg_idx: int, payload: bytes) -> str:
+        seg_path = os.path.join(self._tmpdir, f"seg_{seg_idx:03d}.mp4")
+        cmd = x264.cuda_video_ffmpeg_command(
+            seg_path,
+            width=self._width,
+            height=self._height,
+            fps=self._fps,
+            crf=self._crf,
+            x264_preset=self._x264_preset,
+            wav_path=None,
+            input_pix_fmt=self._input_pix_fmt,
+            threads=self._threads,
+            video_track_timescale=self._video_track_timescale,
+        )
+        stderr = tempfile.TemporaryFile()
+        proc = None
+        try:
+            if self._aborted.is_set():
+                raise RuntimeError("video encoder aborted")
+            proc = subprocess.Popen(
+                cmd,
+                env=local_media_subprocess_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+            )
+            with self._lock:
+                if self._aborted.is_set():
+                    proc.kill()
+                    proc.wait()
+                    raise RuntimeError("video encoder aborted")
+                self._procs.add(proc)
+            assert proc.stdin is not None
+            _enlarge_ffmpeg_stdin_pipe(proc.stdin)
+            _write_all(proc.stdin.fileno(), memoryview(payload))
+            proc.stdin.close()
+            rc = proc.wait()
+            if rc != 0:
+                stderr.seek(0)
+                raise subprocess.CalledProcessError(rc, cmd, stderr=stderr.read())
+            return seg_path
+        finally:
+            if proc is not None:
+                with self._lock:
+                    self._procs.discard(proc)
+            stderr.close()
+
+    def finish(
+        self,
+        *,
+        wav_path: Optional[str],
+        write_audio: Optional[Callable[[], None]],
+    ) -> None:
+        try:
+            self._submit_current()
+            if write_audio is not None:
+                write_audio()
+                if self._aborted.is_set():
+                    raise RuntimeError("video encoder aborted before muxing")
+            segments = [
+                (seg_frames, fut.result())
+                for _, seg_frames, fut in sorted(self._futures)
+            ]
+            if not segments:
+                raise RuntimeError("video encoder received no frames")
+            if len(segments) == 1 and wav_path is None:
+                shutil.move(segments[0][1], self._save_file_path)
+                return
+            list_path = os.path.join(self._tmpdir, "segments.txt")
+            with open(list_path, "w", encoding="utf-8") as lf:
+                for seg_frames, sp in segments:
+                    escaped = sp.replace("'", "'\\''")
+                    duration = seg_frames / float(self._fps)
+                    lf.write(f"file '{escaped}'\nduration {duration:.12f}\n")
+            cmd = x264.concat_mp4_segments_command(
+                list_path,
+                self._save_file_path,
+                wav_path=wav_path,
+                video_track_timescale=self._video_track_timescale,
+            )
+            res = subprocess.run(
+                cmd,
+                env=local_media_subprocess_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if res.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    res.returncode, cmd, stderr=res.stderr
+                )
+        finally:
+            self._cleanup()
+
+    def abort(self) -> None:
+        self._aborted.set()
+        with self._lock:
+            for proc in list(self._procs):
+                if proc.poll() is None:
+                    proc.kill()
+        self._cleanup()
+
+    def _cleanup(self) -> None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+
 class CudaVideoEncoder:
     """Encode [3, T, H, W] CUDA frames in [0, 1] to an MP4 as they arrive.
 
@@ -334,15 +551,43 @@ class CudaVideoEncoder:
                     wav_path = f.name
             if audio_np is not None:
                 write_wav(audio_np)
-            command = x264.cuda_video_ffmpeg_command(
-                save_file_path,
-                width=width,
-                height=height,
-                fps=fps,
-                crf=crf,
-                x264_preset=x264_preset,
-                wav_path=wav_path,
+            use_yuv420p = (
+                height % 2 == 0
+                and width % 2 == 0
+                and height * width >= _MIN_GPU_YUV_FRAME_PIXELS
             )
+            input_pix_fmt = "yuv420p" if use_yuv420p else "rgb24"
+            frame_bytes = (
+                (height * width * 3) // 2 if use_yuv420p else height * width * 3
+            )
+            gop_plan = _plan_parallel_gop(num_frames, height, width)
+            parallel_sink = None
+            command: list[str] = []
+            if gop_plan is not None:
+                seg_counts, per_worker_threads = gop_plan
+                parallel_sink = _ParallelGopSink(
+                    save_file_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    crf=crf,
+                    x264_preset=x264_preset,
+                    input_pix_fmt=input_pix_fmt,
+                    frame_bytes=frame_bytes,
+                    segment_counts=seg_counts,
+                    threads_per_worker=per_worker_threads,
+                )
+            else:
+                command = x264.cuda_video_ffmpeg_command(
+                    save_file_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    crf=crf,
+                    x264_preset=x264_preset,
+                    wav_path=wav_path,
+                    input_pix_fmt=input_pix_fmt,
+                )
             chunk_frames = _conversion_chunk_frames(
                 max(1, num_frames), height, width, element_size
             )
@@ -360,6 +605,8 @@ class CudaVideoEncoder:
                     if deferred_audio
                     else None
                 ),
+                use_yuv420p=use_yuv420p,
+                parallel_sink=parallel_sink,
             )
         except BaseException:
             _remove_quietly(wav_path)
@@ -377,12 +624,16 @@ class CudaVideoEncoder:
         queued_chunks: int,
         wav_path: Optional[str],
         write_audio: Optional[Callable[[], None]] = None,
+        use_yuv420p: bool = False,
+        parallel_sink: Optional[_ParallelGopSink] = None,
     ):
         self.save_file_path = save_file_path
         self._command = command
         self._device = device
         self._height = height
         self._width = width
+        self._use_yuv420p = use_yuv420p
+        self._parallel_sink = parallel_sink
         self._chunk_frames = chunk_frames
         self._wav_path = wav_path
         self._frames_queued = 0
@@ -393,7 +644,7 @@ class CudaVideoEncoder:
         self._process: Optional[subprocess.Popen] = None
         # writes the WAV of deferred audio; the writer thread then starts ffmpeg
         self._write_audio = write_audio
-        if write_audio is None:
+        if self._parallel_sink is None and write_audio is None:
             try:
                 self._start_ffmpeg()
             except BaseException:
@@ -435,8 +686,11 @@ class CudaVideoEncoder:
             with maybe_record_function(
                 f"VIDEO_CHUNK frames {first}-{first + end - start} convert"
             ):
-                chunk = (frames[:, start:end] * 255).clamp_(0, 255).to(torch.uint8)
-                chunk = chunk.permute(1, 2, 3, 0).contiguous()
+                if self._use_yuv420p:
+                    chunk = rgb_to_yuv420p_uint8(frames[:, start:end])
+                else:
+                    chunk = (frames[:, start:end] * 255).clamp_(0, 255).to(torch.uint8)
+                    chunk = chunk.permute(1, 2, 3, 0).contiguous()
                 ready = torch.cuda.Event()
                 ready.record(stream)
             self._put((chunk, ready))
@@ -453,9 +707,15 @@ class CudaVideoEncoder:
                     if self._process is not None and self._process.poll():
                         raise self._ffmpeg_error() from self._error
                     raise RuntimeError("video encoder failed") from self._error
-                self._process.stdin.close()
-                if self._process.wait():
-                    raise self._ffmpeg_error()
+                if self._parallel_sink is not None:
+                    self._parallel_sink.finish(
+                        wav_path=self._wav_path,
+                        write_audio=self._write_audio,
+                    )
+                else:
+                    self._process.stdin.close()
+                    if self._process.wait():
+                        raise self._ffmpeg_error()
         except BaseException:
             self.abort()
             raise
@@ -467,6 +727,8 @@ class CudaVideoEncoder:
         if self._finished:
             return
         self._finished = True
+        if self._parallel_sink is not None:
+            self._parallel_sink.abort()
         if self._process is not None and self._process.poll() is None:
             self._process.kill()
         self._stop_thread()
@@ -499,21 +761,28 @@ class CudaVideoEncoder:
         self._thread.join()
 
     def _pipe_frames(self) -> None:
-        frame_bytes = self._height * self._width * 3
+        if self._use_yuv420p:
+            frame_bytes = (self._height * self._width * 3) // 2
+            staging_shape: tuple[int, ...] = (self._chunk_frames, frame_bytes)
+        else:
+            frame_bytes = self._height * self._width * 3
+            staging_shape = (self._chunk_frames, self._height, self._width, 3)
         try:
-            if self._write_audio is not None:
-                self._write_audio()
-                if self._finished:
-                    raise RuntimeError("video encoder aborted before ffmpeg started")
-                self._start_ffmpeg()
-            stdin = self._process.stdin
-            if stdin is None:
-                raise RuntimeError("ffmpeg stdin pipe was not created")
+            stdin = None
+            if self._parallel_sink is None:
+                if self._write_audio is not None:
+                    self._write_audio()
+                    if self._finished:
+                        raise RuntimeError(
+                            "video encoder aborted before ffmpeg started"
+                        )
+                    self._start_ffmpeg()
+                stdin = self._process.stdin
+                if stdin is None:
+                    raise RuntimeError("ffmpeg stdin pipe was not created")
             with (
                 torch.cuda.device(self._device),
-                _acquire_cuda_video_buffer(
-                    (self._chunk_frames, self._height, self._width, 3)
-                ) as (array, frames),
+                _acquire_cuda_video_buffer(staging_shape) as (array, frames),
                 memoryview(array).cast("B") as staged,
             ):
                 copy_stream = torch.cuda.Stream()
@@ -531,9 +800,12 @@ class CudaVideoEncoder:
                     copied.synchronize()
                     # the copy is done, so the allocator may hand this block out again
                     del chunk, ready
-                    # write() copies into the pipe; sendfile would only lend it these
-                    # pages, and the next chunk overwrites them before ffmpeg reads
-                    _write_all(stdin.fileno(), staged[: count * frame_bytes])
+                    if self._parallel_sink is not None:
+                        self._parallel_sink.feed(staged[: count * frame_bytes], count)
+                    else:
+                        # write() copies into the pipe; sendfile would only lend it these
+                        # pages, and the next chunk overwrites them before ffmpeg reads
+                        _write_all(stdin.fileno(), staged[: count * frame_bytes])
         except BaseException as exc:
             self._error = exc
             while self._queue.get() is not None:

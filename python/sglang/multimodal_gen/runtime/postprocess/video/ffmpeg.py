@@ -34,6 +34,13 @@ def x264_auto_thread_count(height: int) -> int:
     return min(cpu_limit, row_limit, 128)
 
 
+def available_cpu_count() -> int:
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def cuda_video_ffmpeg_command(
     save_file_path: str,
     *,
@@ -43,6 +50,9 @@ def cuda_video_ffmpeg_command(
     crf: int,
     x264_preset: Optional[str],
     wav_path: Optional[str],
+    input_pix_fmt: str = "rgb24",
+    threads: Optional[int] = None,
+    video_track_timescale: Optional[int] = None,
 ) -> list[str]:
     command = [
         resolve_ffmpeg_exe(),
@@ -54,7 +64,7 @@ def cuda_video_ffmpeg_command(
         "-s",
         f"{width}x{height}",
         "-pix_fmt",
-        "rgb24",
+        input_pix_fmt,
         "-r",
         f"{fps:.02f}",
         "-i",
@@ -89,7 +99,10 @@ def cuda_video_ffmpeg_command(
         )
         command += ["-vf", f"scale={output_width}:{output_height}"]
 
-    command += ["-threads", str(x264_auto_thread_count(height))]
+    thread_count = (
+        x264_auto_thread_count(height) if threads is None else max(1, threads)
+    )
+    command += ["-threads", str(thread_count)]
     if wav_path is not None:
         command += [
             "-acodec",
@@ -99,6 +112,8 @@ def cuda_video_ffmpeg_command(
             "-map",
             "1:a:0",
         ]
+    if video_track_timescale is not None:
+        command += ["-video_track_timescale", str(video_track_timescale)]
     command += ["-v", "warning", save_file_path]
     return command
 
@@ -179,3 +194,42 @@ def save_video_ffmpeg(
                 raise RuntimeError(
                     f"ffmpeg video encoding failed: {stderr.read().decode(errors='replace')}"
                 )
+
+
+def concat_mp4_segments_command(
+    list_file_path: str,
+    save_file_path: str,
+    *,
+    wav_path: Optional[str] = None,
+    video_track_timescale: Optional[int] = None,
+) -> list[str]:
+    """Losslessly concatenate encoded MP4 GOP segments (and optionally mux audio)."""
+    command = [
+        resolve_ffmpeg_exe(),
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        list_file_path,
+    ]
+    if wav_path is None:
+        command += ["-an", "-c:v", "copy"]
+    else:
+        command += [
+            "-i",
+            wav_path,
+            "-c:v",
+            "copy",
+            "-acodec",
+            "aac",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+        ]
+    if video_track_timescale is not None:
+        command += ["-video_track_timescale", str(video_track_timescale)]
+    command += ["-v", "warning", save_file_path]
+    return command
