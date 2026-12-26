@@ -61,6 +61,7 @@ from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -280,6 +281,8 @@ def cast_e2m1fn_to_e4m3fn(
 class Fp8Config(QuantizationConfig):
     """Config class for FP8."""
 
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
+
     def __init__(
         self,
         is_checkpoint_fp8_serialized: bool = False,
@@ -415,6 +418,12 @@ class Fp8Config(QuantizationConfig):
             kv_cache_quant_algo=kv_cache_quant_algo,
             scale_fmt=scale_fmt,
         )
+
+    @classmethod
+    def _new_online_config(cls, method: str) -> Fp8Config:
+        if method not in ("fp8", "mxfp8"):
+            raise ValueError(f"Unsupported online FP8 method {method!r}.")
+        return cls(use_mxfp8=method == "mxfp8")
 
     def _online_fp8_shape_supported(self, layer: torch.nn.Module, prefix: str) -> bool:
         from sglang.srt.distributed.utils import get_group_rank_size

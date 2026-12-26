@@ -13,6 +13,7 @@ from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -46,6 +47,8 @@ class BitsAndBytesConfig(QuantizationConfig):
 
     Reference: https://arxiv.org/abs/2305.14314
     """
+
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
 
     def __init__(
         self,

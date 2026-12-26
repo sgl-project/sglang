@@ -32,6 +32,7 @@ import torch
 
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
 
@@ -44,12 +45,21 @@ class MlxQuantizationConfig(QuantizationConfig):
     a helpful error pointing the user at ``SGLANG_USE_MLX=1``.
     """
 
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
+
     _ERR = (
         "MLX on-the-fly quantization (--quantization mlx_q4 / mlx_q8) is "
         "handled by the MLX backend at model-load time via mlx_lm.utils."
         "quantize_model, not by this QuantizationConfig class. If you "
         "reached this error, SGLANG_USE_MLX=1 is likely not set."
     )
+
+    def __init__(self, preset: Optional[str] = None) -> None:
+        super().__init__()
+        self.preset = preset
+
+    def get_scaled_act_names(self) -> List[str]:
+        return []
 
     @classmethod
     def get_name(cls) -> str:
@@ -71,6 +81,12 @@ class MlxQuantizationConfig(QuantizationConfig):
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> MlxQuantizationConfig:
         raise NotImplementedError(cls._ERR)
+
+    @classmethod
+    def _new_online_config(cls, method: str) -> MlxQuantizationConfig:
+        if method not in ("mlx_q4", "mlx_q8"):
+            raise ValueError(f"Unsupported MLX preset {method!r}.")
+        return cls(preset=method)
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:

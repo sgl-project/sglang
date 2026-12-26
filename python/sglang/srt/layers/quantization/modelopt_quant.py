@@ -40,6 +40,7 @@ from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.fp4_utils import (
@@ -82,6 +83,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
@@ -1681,6 +1683,10 @@ class ModelOptFp4Config(ModelOptQuantConfig):
     - BF16/FP16/FP8 MoE + per-token FP32 activation scales: use `nvfp4_online`.
     """
 
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_online=True, requantization_sources=frozenset({"fp8"})
+    )
+
     needs_hf_config_for_sidecar = True
 
     def __init__(
@@ -1736,6 +1742,26 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         )
 
         return make_modelopt_fp4_online_config(packed_modules_mapping)
+
+    @classmethod
+    def from_online_config(
+        cls,
+        method: str,
+        *,
+        model_config: Optional[ModelConfig] = None,
+        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
+        source_quant_config: Optional[Dict[str, Any]] = None,
+    ) -> QuantizationConfig:
+        from sglang.srt.layers.quantization.nvfp4_online import (
+            _ModelOptFp4OnlineConfig,
+        )
+
+        return _ModelOptFp4OnlineConfig.from_online_config(
+            method,
+            model_config=model_config,
+            packed_modules_mapping=packed_modules_mapping,
+            source_quant_config=source_quant_config,
+        )
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:

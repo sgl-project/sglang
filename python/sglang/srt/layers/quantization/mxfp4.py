@@ -45,6 +45,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     QuantizationConfig,
+    QuantizationModeCapabilities,
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.batch_invariant_quant import (
@@ -325,6 +326,8 @@ def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> in
 
 
 class Mxfp4Config(QuantizationConfig):
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
+
     def __init__(
         self,
         ignored_layers: Optional[list[str]] = None,
