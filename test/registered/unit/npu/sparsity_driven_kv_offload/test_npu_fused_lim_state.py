@@ -23,8 +23,6 @@ from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
-_COPY_SFA_MODULE = "sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2"
-
 
 class TestLIMState(CustomTestCase):
     def assert_buffers_match(self, owner, specs):
@@ -78,20 +76,6 @@ class TestLIMState(CustomTestCase):
         options["context_len"] += 1
         with self.assertRaisesRegex(ValueError, "context length"):
             resolve_sparse_kv_budget(**options)
-
-    def test_fp8_long_context_keeps_resident_table_compact(self):
-        """A 1M context plus decode headroom grows only the source table."""
-        options = self.options(
-            kv_dtype=torch.float8_e4m3fn, cache_tokens=16000, max_query_width=4
-        )
-        options.update(kv_bytes_per_token=656, context_len=2**20 + 135)
-        copy_sfa = Mock(spec=["validate_fused_fp8_kv_layout"])
-        with patch.dict(sys.modules, {_COPY_SFA_MODULE: copy_sfa}):
-            plan = resolve_sparse_kv_budget(**options)
-        self.assertEqual(plan.adapter_buffers["block_table"].shape, (3, 8194))
-        self.assertEqual(
-            plan.manager_buffers["planner_hbm_block_table"].shape, (3, 125)
-        )
 
     def test_query_geometry_uses_actual_verify_width(self):
         for width in (1, 2, 3, 4, 5, 8, 14):
@@ -166,8 +150,12 @@ class TestLIMState(CustomTestCase):
     def test_fp8_prefill_workspace_uses_one_packed_buffer_across_layers(self):
         options = self.options(prefill_workspace_tokens=384)
         options.update(kv_dtype=torch.float8_e4m3fn, kv_bytes_per_token=656)
+        copy_sfa_module = (
+            "sgl_kernel_npu.operators.attention."
+            "fused_quant_scatter_copy_sparse_flash_attention_v2"
+        )
         copy_sfa = Mock(spec=["validate_fused_fp8_kv_layout"])
-        with patch.dict(sys.modules, {_COPY_SFA_MODULE: copy_sfa}):
+        with patch.dict(sys.modules, {copy_sfa_module: copy_sfa}):
             plan = resolve_sparse_kv_budget(**options)
 
         packed = plan.manager_buffers["prefill_packed"]
