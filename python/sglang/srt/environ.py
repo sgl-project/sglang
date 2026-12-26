@@ -2548,6 +2548,10 @@ class Envs:
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+    # With --moe-a2a-backend megamoe, Inkling2 decode and MTP verify forwards
+    # with fewer sequences keep the routed expert kernels instead of DeepGEMM
+    # MegaMoE (prefill/extend is unaffected).
+    SGLANG_OPT_INKLING2_MEGA_MOE_MIN_BATCH_SIZE = EnvInt(2)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
