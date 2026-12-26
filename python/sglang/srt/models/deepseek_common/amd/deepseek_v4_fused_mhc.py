@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 _is_cpu = is_cpu() and cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
-_is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 if _is_hip:
@@ -83,9 +82,14 @@ def _is_fused_mhc_post_pre_enabled() -> bool:
     # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
     if _is_gfx1250_supported:
         return True
-    # gfx942: the TileLang fused kernel (tl.get_lane_idx) does not build;
-    # cross-layer fusion routes through the aiter HIP mhc_fused_post_pre.
-    if _is_gfx942_supported:
+    # Other HIP archs: TileLang's HIP codegen cannot lower the tl.get_lane_idx
+    # used by mhc_fused_post_pre_fma_tilelang, so the TileLang fused boundary is
+    # unavailable here the same way the standalone TileLang mHC pre/post paths
+    # are (_use_tilelang_mhc_pre / _use_tilelang_mhc_post). gfx95 and gfx942 keep
+    # cross-layer fusion through the aiter HIP mhc_fused_post_pre
+    # (_is_aiter_gfx95_mhc_available); the rest fall back to the unfused
+    # hc_post + hc_pre sequence.
+    if _is_hip:
         return False
     # SM120 supports fused post+pre even with standalone TileLang pre disabled.
     return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and (
