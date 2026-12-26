@@ -3,6 +3,7 @@ import logging
 from typing import Any, Literal
 
 import torch
+from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -76,9 +77,15 @@ def _is_byte_level_tokenizer(tokenizer) -> bool:
         return is_bl
 
     if isinstance(tokenizer, PreTrainedTokenizerFast):
-        # fastokens backs the tokenizer with a shim whose decoder carries no type
         try:
-            decoder = json.loads(tokenizer.backend_tokenizer.to_str()).get("decoder")
+            backend = tokenizer.backend_tokenizer
+            if isinstance(backend, Tokenizer):
+                # Avoid serializing the vocabulary and merges on the first logprob.
+                component = backend.decoder
+                decoder = json.loads(component.__getstate__()) if component else None
+            else:
+                # The fastokens shim's decoder carries no type.
+                decoder = json.loads(backend.to_str()).get("decoder")
         except Exception:
             # Custom decoders may not support serialization; display fallback is safe.
             decoder = None

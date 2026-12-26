@@ -126,6 +126,26 @@ def _post_processor_safe(cfg):
     return processor_type in _ID_PRESERVING_POST_PROCESSORS
 
 
+def _plan_config(backend):
+    from tokenizers import Tokenizer, models
+
+    if not isinstance(backend, Tokenizer):
+        return json.loads(backend.to_str())
+
+    # The first long prompt only needs these settings, not the vocab and merges.
+    pre, post, model = backend.pre_tokenizer, backend.post_processor, backend.model
+    return {
+        "pre_tokenizer": json.loads(pre.__getstate__()) if pre is not None else None,
+        "post_processor": json.loads(post.__getstate__()) if post is not None else None,
+        "normalizer": backend.normalizer,
+        "model": (
+            {"type": "BPE", "dropout": model.dropout}
+            if isinstance(model, models.BPE)
+            else None
+        ),
+    }
+
+
 def _intra_cut_safe(cfg):
     pre = cfg.get("pre_tokenizer") or {}
     subs = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
@@ -180,7 +200,7 @@ def _build_plan(tokenizer):
     if getattr(tokenizer, "split_special_tokens", False):
         return None
     try:
-        cfg = json.loads(backend.to_str())
+        cfg = _plan_config(backend)
     except Exception:
         return None
     if not _pre_tokenizer_safe(cfg.get("pre_tokenizer")):
