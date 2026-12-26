@@ -1649,6 +1649,14 @@ class EngramEmbedding(nn.Module):
         n = num_embeddings if per_node else self.rows
         w_bytes = n * self.row_bytes
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
+        if torch.get_default_device().type == "meta":
+            # A presharded checkpoint's structural-signature pass needs only meta
+            # tensors; a _HostTable stays mapped and registered for the process.
+            raw = torch.empty(max(1, w_bytes + s_bytes), dtype=torch.uint8)
+            weight, scale = _table_views(raw, n, dim, self.mxfp4)
+            self.weight = nn.Parameter(weight, requires_grad=False)
+            self.scale = nn.Parameter(scale, requires_grad=False)
+            return
         self.host_table = _HostTable(
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.

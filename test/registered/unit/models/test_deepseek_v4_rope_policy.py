@@ -8,7 +8,10 @@ import torch
 from torch import nn
 
 import sglang.srt.models.deepseek_v4 as deepseek_v4
-from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
+from sglang.kernels.ops.attention.dsv4.rope import (
+    precompute_cos_sin_table,
+    precompute_freqs_cis,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
 from sglang.srt.runtime_context import reset_context
@@ -144,6 +147,29 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
                 if compress_ratio == 4:
                     self.assertIs(layer.indexer.freqs_cis, layer.compressor.freqs_cis)
                     self.assertIs(layer.indexer.rotary_emb, layer.compressor.rotary_emb)
+
+    def test_meta_construction_does_not_cache_meta_rope_tables(self):
+        # The presharded loader builds the model under torch.device("meta") for
+        # its structural signature, before building the real one.
+        precompute_freqs_cis.cache_clear()
+        precompute_cos_sin_table.cache_clear()
+        kwargs = dict(
+            dim=64,
+            seqlen=128,
+            original_seq_len=0,
+            base=10_000,
+            factor=1.0,
+            beta_fast=32,
+            beta_slow=1,
+        )
+        with torch.device("meta"):
+            self.assertTrue(self._make_layer(0).freqs_cis.is_meta)
+            self.assertTrue(precompute_cos_sin_table(**kwargs).is_meta)
+
+        self.assertFalse(self._make_layer(0).freqs_cis.is_meta)
+        cos_sin = precompute_cos_sin_table(**kwargs)
+        self.assertFalse(cos_sin.is_meta)
+        self.assertIs(precompute_cos_sin_table(**kwargs), cos_sin)
 
 
 class TestDeepseekV41IndexSourceLayerMove(CustomTestCase):

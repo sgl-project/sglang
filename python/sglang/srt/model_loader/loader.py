@@ -2996,6 +2996,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
 
+            # The checkpoint holds post-processed parameters, so post_load_weights
+            # must not run again; the model rebuilds what it keeps outside them.
+            post_load = getattr(model, "post_load_presharded_weights", None)
+            if post_load is not None:
+                post_load()
+
         return model.eval()
 
 

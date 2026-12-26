@@ -5659,8 +5659,7 @@ class DeepseekV4ForCausalLM(
         if load_gate_basis is not None:
             load_gate_basis(self.config, self.model)
         for layer_id in range(self.model.start_layer, self.model.end_layer):
-            layer = self.model.layers[layer_id]
-            self_attn = layer.self_attn
+            self_attn = self.model.layers[layer_id].self_attn
             if (
                 self_attn.compress_ratio in (4, 128)
                 and not self_attn.compressor.ape_converted
@@ -5671,9 +5670,18 @@ class DeepseekV4ForCausalLM(
                 and not self_attn.indexer.compressor.ape_converted
             ):
                 self_attn.indexer.compressor.apply_ape_hotfix()
-            self_attn.refresh_attn_sink_cache()
-            layer.refresh_mhc_norm_weight_cache()
-        layers = self.model.layers
+        self.post_load_presharded_weights()
+
+    def post_load_presharded_weights(self) -> None:
+        """The part of post_load_weights a presharded load still runs: its
+        checkpoint holds the parameters post_load_weights rewrote, but not the
+        caches derived from them or the links between layers."""
+        layers = getattr(self.model, "layers", None)
+        if layers is None:  # NextN: post_load_weights derives none of these.
+            return
+        for layer_id in range(self.model.start_layer, self.model.end_layer):
+            layers[layer_id].self_attn.refresh_attn_sink_cache()
+            layers[layer_id].refresh_mhc_norm_weight_cache()
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
