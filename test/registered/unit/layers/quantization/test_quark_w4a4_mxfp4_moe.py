@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.moe import MoeRunnerConfig
+from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
@@ -74,6 +75,26 @@ def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
 
     assert result == "ran"
     assert store["quant_info"].swiglu_limit == 7.0
+
+
+@pytest.mark.parametrize("a8w4", [None, "1"])
+def test_situ_is_refused_at_load_on_gfx942(monkeypatch, a8w4):
+    # gfx942 runs Quark MXFP4 MoE as W4A16, whose activation is plain SwiGLU.
+    monkeypatch.setattr(quark_w4a4_mxfp4_moe, "_use_triton_w4a16", True)
+    if a8w4 is None:
+        monkeypatch.delenv("AITER_SITUV2_A8W4", raising=False)
+    else:
+        monkeypatch.setenv("AITER_SITUV2_A8W4", a8w4)
+    monkeypatch.setitem(
+        sys.modules,
+        "triton_kernels.matmul",
+        SimpleNamespace(FlexCtx=None, PrecisionConfig=None),
+    )
+    scheme = _make_scheme()
+    scheme.moe_runner_config = MoeRunnerConfig(activation="situ")
+
+    with pytest.raises(AssertionError, match="only supports silu, got situ"):
+        scheme.process_weights_after_loading(_fake_layer())
 
 
 def _deterministic_mode(monkeypatch, enabled):
@@ -148,9 +169,18 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     scheme = _make_scheme()
     scheme._owns_moe_runner = case["owns_runner"]
     scheme._owns_moe_weight_layout = True
-    calls = []
+    w13_gate_up = []
+
+    def _shuffle_weight_a16w4(weight, _, gate_up):
+        if weight is layer.w13_weight:
+            w13_gate_up.append(gate_up)
+        return weight
+
     monkeypatch.setattr(
-        scheme, "_shuffle_gu_interleaved", lambda layer: calls.append(layer)
+        mod, "shuffle_weight_a16w4", _shuffle_weight_a16w4, raising=False
+    )
+    monkeypatch.setattr(
+        mod, "shuffle_scale_a16w4", lambda scale, *_: scale, raising=False
     )
     monkeypatch.setattr(mod, "e8m0_shuffle", lambda t: t, raising=False)
     monkeypatch.setattr(mod, "shuffle_weight", lambda t, _: t, raising=False)
@@ -195,7 +225,7 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
 
     scheme.process_weights_after_loading(layer)
 
-    assert (calls == [layer]) is expected
+    assert w13_gate_up == ([True] if expected else [])
     assert layer.w13_gu_interleaved is expected
 
 

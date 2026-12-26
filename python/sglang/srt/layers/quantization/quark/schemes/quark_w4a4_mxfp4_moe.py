@@ -18,6 +18,7 @@ from sglang.srt.layers.quantization.dequantization import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import (
+    _aiter_situ_uses_a4w4,
     _aiter_situ_uses_gu_interleaved_weights,
 )
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
@@ -1150,18 +1151,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             return 0
         return getattr(layer, "intermediate_pad", 0)
 
-    def _shuffle_gu_interleaved(self, layer: torch.nn.Module) -> None:
-        """Preshuffle into the GU-interleaved layout the a16w4/a8w4 kernels read.
+    def _shuffle_a16w4(self, layer: torch.nn.Module, gate_up: bool) -> None:
+        """Preshuffle for the A16W4 / A8W4 kernels: w13 gate/up-interleaved
+        when ``gate_up`` (A8W4, deterministic mode), separated otherwise (A16W4).
 
         Scales stay 2-D; opus_moe rejects the 3-D form the a4w4 path keeps.
         """
         num_experts = layer.w13_weight_scale.shape[0]
 
-        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
+        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, gate_up)
         w13_weight_scale = shuffle_scale_a16w4(
             layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
             num_experts,
-            True,
+            gate_up,
         )
         layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
         w2_weight_scale = shuffle_scale_a16w4(
@@ -1174,6 +1176,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # and aiter's fused_moe selects the preshuffle_on kernel family.
         layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
+        # apply_weights passes the matching gate_mode.
+        layer.w13_gu_interleaved = gate_up
 
         layer.w13_weight_scale = torch.nn.Parameter(
             w13_weight_scale, requires_grad=False
@@ -1217,16 +1221,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             assert layer.w13_weight_scale.dtype == torch.uint8
             assert layer.w2_weight_scale.dtype == torch.uint8
 
-        # AITER picks the SiTUv2 activation dtype at runtime: A8W4 and the
-        # A16W4 default read the preshuffled GU-interleaved layout, only A4W4
-        # reads the separated layout below. The mxfp4 MoE method agrees.
+        # AITER picks the SiTUv2 activation dtype at runtime. A8W4 reads the
+        # GU-interleaved layout and the A16W4 default the separated one, both
+        # with 2-D scales from _shuffle_a16w4. A4W4 takes the generic path
+        # below. The mxfp4 MoE method agrees.
         if (
             _is_shuffle_moe_mxfp4
             and not _is_gfx1250
             and layer.moe_runner_config.activation == "situ"
-            and _aiter_situ_uses_gu_interleaved_weights()
+            and not _aiter_situ_uses_a4w4()
         ):
-            self._shuffle_gu_interleaved(layer)
+            self._shuffle_a16w4(
+                layer, gate_up=_aiter_situ_uses_gu_interleaved_weights()
+            )
             if hasattr(layer, "dispatcher"):
                 layer.dispatcher.set_quant_config(
                     build_dispatcher_quant_config(
@@ -1243,8 +1250,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             and not _is_gfx1250
             and self._runs_aiter_deterministic_moe(layer)
         ):
-            self._shuffle_gu_interleaved(layer)
-            layer.w13_gu_interleaved = True
+            self._shuffle_a16w4(layer, gate_up=True)
             if hasattr(layer, "dispatcher"):
                 layer.dispatcher.set_quant_config(
                     {"weight_dtype": torch.float4_e2m1fn_x2}
@@ -1382,7 +1388,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
             # Quark checkpoints store gate and up projections as separate
             # contiguous row ranges. Keep that ordering for correctness, unless the
-            # weights were preshuffled GU-interleaved (deterministic mode).
+            # weights were preshuffled GU-interleaved (A8W4 SiTU, deterministic mode).
             _fused_moe_kwargs = {
                 "gate_mode": (
                     GateMode.INTERLEAVE.value
