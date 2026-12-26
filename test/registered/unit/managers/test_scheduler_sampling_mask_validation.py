@@ -123,7 +123,9 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             with self.subTest(mode=mode, host=host, spec=spec, params=params):
                 message = validate_sampling_mask_request(
                     SimpleNamespace(
-                        bootstrap_host=host, sampling_params=SamplingParams(**params)
+                        bootstrap_host=host,
+                        bootstrap_room=None,
+                        sampling_params=SamplingParams(**params),
                     ),
                     max_tokens=64,
                     spec_algorithm=spec,
