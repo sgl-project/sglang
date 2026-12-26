@@ -6,14 +6,19 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.sampler import (
+    Sampler,
     top_k_top_p_min_p_filter_sorted_probs_torch,
     top_k_top_p_min_p_sampling_from_probs_torch,
 )
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.test.test_utils import CustomTestCase
 
@@ -107,6 +112,79 @@ class TestTorchSamplingTopKBound(CustomTestCase):
         )
         self.assertEqual(filtered_probs.shape[-1], VOCAB_SIZE)
         self.assertEqual(token_ids.shape[-1], VOCAB_SIZE)
+
+
+def _min_p_info(*, need_top_p: bool = False) -> SamplingBatchInfo:
+    return SamplingBatchInfo(
+        vocab_size=VOCAB_SIZE,
+        device="cpu",
+        top_ps=torch.ones(BATCH_SIZE),
+        top_ks=torch.full((BATCH_SIZE,), TOP_K_ALL, dtype=torch.int32),
+        min_ps=torch.full((BATCH_SIZE,), 0.05),
+        facts=SamplingFacts(need_top_p=need_top_p, need_min_p=True),
+    )
+
+
+class TestTorchMinP(CustomTestCase):
+    def _sample(self, probs, info):
+        with (
+            get_context().override_server_args(sampling_backend="pytorch"),
+            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
+            torch.random.fork_rng(devices=[]),
+        ):
+            return Sampler()._sample_from_probs(
+                probs, info, torch.arange(len(probs)), simple_sampling_case=False
+            )
+
+    def test_min_p_draws_in_token_order(self):
+        probs = torch.zeros(BATCH_SIZE, VOCAB_SIZE)
+        probs[:, :4] = torch.tensor([0.125, 0.375, 0.125, 0.375])
+        probs[-1, :4] = 0.25
+        original = probs.clone()
+        info = _min_p_info()
+        info.min_ps.fill_(1.0)
+        info.min_ps[:2] = torch.tensor([0.0, 1 / 3])
+        # Keep ties at the cutoff, including all maxima when min_p is one.
+        expected = probs.clone()
+        expected[2:-1, [0, 2]] = 0
+        with mock.patch("torch.multinomial", wraps=torch.multinomial) as draw:
+            ids, capture = self._sample(probs, info)
+        draw.assert_called_once()
+        self.assertTrue(torch.equal(draw.call_args.args[0], expected))
+        self.assertTrue(torch.equal(probs, original))
+        self.assertEqual(ids.dtype, torch.int32)
+        self.assertEqual(ids.shape, (BATCH_SIZE,))
+        self.assertTrue((expected[torch.arange(BATCH_SIZE), ids] > 0).all())
+        self.assertIsNone(capture)
+
+    def test_seed_and_mask_keep_sorted_ranks(self):
+        probs = _probs(seed=1)
+        info = _min_p_info()
+        info.sampling_seeds = torch.arange(BATCH_SIZE)
+        with mock.patch.object(
+            sampler_module,
+            "multinomial_with_seed",
+            return_value=torch.zeros(BATCH_SIZE, 1, dtype=torch.long),
+        ) as seeded:
+            ids, _ = self._sample(probs, info)
+        seeded.assert_called_once()
+        self.assertTrue(torch.equal(ids, probs.argmax(dim=1)))
+
+        info.sampling_seeds = None
+        info.sampling_mask_batch_indices = torch.tensor([0])
+        _, capture = self._sample(probs, info)
+        expected = probs[0].argsort(descending=True)
+        self.assertTrue(torch.equal(capture.token_ids[0], expected))
+
+    def test_one_top_p_row_still_truncates(self):
+        info = _min_p_info(need_top_p=True)
+        info.top_ps[-1] = 0.25
+        probs = torch.zeros(BATCH_SIZE, VOCAB_SIZE)
+        probs[:, :3] = torch.tensor([0.25, 0.5, 0.25])
+        with mock.patch("torch.multinomial", wraps=torch.multinomial) as draw:
+            self._sample(probs, info)
+        counts = draw.call_args.args[0].count_nonzero(dim=1)
+        self.assertEqual(counts.tolist(), [3] * (BATCH_SIZE - 1) + [1])
 
 
 def _reference_filter(probs_sort, top_ks, top_ps, min_ps, need_min_p):
