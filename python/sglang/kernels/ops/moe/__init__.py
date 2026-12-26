@@ -218,6 +218,15 @@ register_op(
     spec.CUDA_OR_HIP,
     module="dsv4",
 )
+# DeepSeek-V4 aiter MegaMoE router front on gfx950 (AMDGPU inline asm).
+for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        spec.HIP_ONLY,
+        module="rocm_dsv4_mega_route",
+    )
+del _fn
 
 # Muse Spark routing, built per layer: inventoried through its class methods.
 register_cuda_fused_op(
