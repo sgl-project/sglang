@@ -267,6 +267,9 @@ class AttentionBackend(ABC):
     # Most requests one replay of that captured metadata can carry (None: no
     # bound). Fixed at init: the dp-attention replay vote checks it too.
     prefill_cuda_graph_max_batch_size: Optional[int] = None
+    # Maximum aggregate query tokens per prefill capture, including padding
+    # (None: no backend-specific limit).
+    prefill_cuda_graph_max_tokens: Optional[int] = None
 
     # Backends may keep MIXED prefill eager under DP attention when replaying
     # the EXTEND graph is a known serving-performance regression.
