@@ -121,6 +121,9 @@ class Inkling2DecoderLayer(nn.Module):
             tp_rank=0,
             tp_size=1,
         )
+        # ROCm extend: the MLP convolution also applies the layer's residual update
+        # (bitwise as residual_add), saving that kernel.
+        self.sconv_residual = self.mlp_sconv.extend_residual
         self.controllers = (
             nn.ModuleDict(
                 {
@@ -354,6 +357,21 @@ class Inkling2DecoderLayer(nn.Module):
                 self.layer_id,
                 lambda partial: self.mlp_sconv.routed_decode_epilogue(
                     mlp, attention, partial, forward_batch
+                ),
+            )
+            return
+        mode = forward_batch.forward_mode
+        if self.sconv_residual and not mode.is_decode() and not mode.is_target_verify():
+            state.finalize_layer_with(
+                self.layer_id,
+                lambda partial: self.mlp_sconv(
+                    mlp,
+                    positions,
+                    forward_batch,
+                    residual=(
+                        attention.contiguous(),
+                        None if partial is None else partial.contiguous(),
+                    ),
                 ),
             )
             return
