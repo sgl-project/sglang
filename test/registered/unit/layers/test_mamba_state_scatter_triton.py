@@ -16,7 +16,9 @@ import torch
 
 try:
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+        _conv_multi_can_pack,
         _conv_multi_eligible,
+        _conv_multi_is_contiguous,
         _require_entry_contiguous,
         fused_conv_window_scatter_multi,
         fused_conv_window_scatter_with_mask,
@@ -26,6 +28,8 @@ try:
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
+    _conv_multi_can_pack = None
+    _conv_multi_is_contiguous = None
     _require_entry_contiguous = None
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
@@ -632,6 +636,136 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
 
     def test_multi_type_with_track_set(self):
         self._run(num_types=2, n2=4)
+
+    def test_multi_block_windows(self):
+        """Multi-block dense (packed and unpacked) and overlapping windows across 3 conv types."""
+        dev = DEVICE
+        layers, slots, batch, n2, steps, km1 = 2, 16, 5, 3, 4, 3
+        g = torch.Generator(device=dev).manual_seed(17)
+        perm = torch.randperm(slots, device=dev, generator=g).to(torch.int64)
+        dst1, dst2 = perm[:batch], perm[batch : batch + n2]
+        step1 = torch.tensor([0, -1, 2, 3, 1], device=dev, dtype=torch.int64)
+        step2 = torch.tensor([3, 1, -1], device=dev, dtype=torch.int64)
+
+        cases = (
+            ("dense_packed", (256, 1024, 2048), False, True),
+            ("dense_unpacked", (256, 513, 1024), False, False),
+            ("overlap", (256, 512, 1024), True, False),
+        )
+        for name, dims, overlap, expect_pack in cases:
+            with self.subTest(case=name):
+                pairs = []
+                for dim in dims:
+                    dst = torch.randn(
+                        (layers, slots, dim, km1), dtype=torch.bfloat16, device=dev
+                    )
+                    if overlap:
+                        shared = torch.randn(
+                            (layers, batch, dim, steps + km1 - 1),
+                            dtype=torch.bfloat16,
+                            device=dev,
+                        )
+                        src = shared.as_strided(
+                            (layers, batch, steps, dim, km1),
+                            (
+                                shared.stride(0),
+                                shared.stride(1),
+                                1,
+                                shared.stride(2),
+                                1,
+                            ),
+                        )
+                    else:
+                        src = torch.randn(
+                            (layers, batch, steps, dim, km1),
+                            dtype=torch.bfloat16,
+                            device=dev,
+                        )
+                    pairs.append((dst, src))
+
+                self.assertEqual(
+                    _conv_multi_can_pack(pairs, _conv_multi_is_contiguous(pairs)),
+                    expect_pack,
+                )
+                expect = [dst.clone() for dst, _ in pairs]
+                for exp, (_, src) in zip(expect, pairs):
+                    for dsts, stps in ((dst1, step1), (dst2, step2)):
+                        valid = stps >= 0
+                        rows = torch.arange(stps.numel(), device=dev)[valid]
+                        exp[:, dsts[valid]] = src[:, rows, stps[valid]]
+
+                fused_conv_window_scatter_multi(pairs, dst1, step1, dst2, step2)
+                get_device_module().synchronize()
+                for i, (exp, (got, _)) in enumerate(zip(expect, pairs)):
+                    torch.testing.assert_close(
+                        got, exp, rtol=0, atol=0, msg=f"{name} conv type {i} mismatch"
+                    )
+
+    def test_unaligned_window_views(self):
+        """Non-8-byte-aligned base pointers and padded row strides fall back cleanly."""
+        dev = DEVICE
+        layers, slots, batch, steps, dim, km1 = 2, 12, 4, 3, 512, 3
+        elem = dim * km1  # 1536, divisible by 4
+        dst_idx = torch.tensor([1, 4, 7, 10], device=dev, dtype=torch.int32)
+        step_idx = torch.tensor([2, -1, 0, 1], device=dev, dtype=torch.int32)
+
+        # Case 1: non-8-byte-aligned base pointers (+2 bytes offset in BF16 storage).
+        raw_dst = torch.full(
+            (layers * slots * elem + 2,), -3.0, dtype=torch.bfloat16, device=dev
+        )
+        raw_src = torch.randn(
+            (layers * batch * steps * elem + 2,), dtype=torch.bfloat16, device=dev
+        )
+        dst = raw_dst[1 : 1 + layers * slots * elem].view(layers, slots, dim, km1)
+        src = raw_src[1 : 1 + layers * batch * steps * elem].view(
+            layers, batch, steps, dim, km1
+        )
+        self.assertNotEqual(dst.data_ptr() % 8, 0)
+        self.assertNotEqual(src.data_ptr() % 8, 0)
+        self.assertFalse(
+            _conv_multi_can_pack([(dst, src)], _conv_multi_is_contiguous([(dst, src)]))
+        )
+        ref_raw_dst = raw_dst.clone()
+        ref_dst = ref_raw_dst[1 : 1 + layers * slots * elem].view(
+            layers, slots, dim, km1
+        )
+        valid = step_idx >= 0
+        rows = torch.arange(batch, device=dev)[valid]
+        ref_dst[:, dst_idx[valid].long()] = src[:, rows, step_idx[valid].long()]
+        fused_conv_window_scatter_multi([(dst, src)], dst_idx, step_idx)
+        get_device_module().synchronize()
+        torch.testing.assert_close(raw_dst, ref_raw_dst, rtol=0, atol=0)
+
+        # Case 2: 8-byte-aligned base pointers with odd (non-multiple-of-4) row/step strides.
+        pad_elem = elem + 1
+        raw_dst2 = torch.full(
+            (layers, slots, pad_elem), -5.0, dtype=torch.bfloat16, device=dev
+        )
+        raw_src2 = torch.randn(
+            (layers, batch, steps, pad_elem), dtype=torch.bfloat16, device=dev
+        )
+        dst2 = raw_dst2.as_strided(
+            (layers, slots, dim, km1),
+            (raw_dst2.stride(0), raw_dst2.stride(1), km1, 1),
+        )
+        src2 = raw_src2.as_strided(
+            (layers, batch, steps, dim, km1),
+            (raw_src2.stride(0), raw_src2.stride(1), raw_src2.stride(2), km1, 1),
+        )
+        self.assertEqual(dst2.data_ptr() % 8, 0)
+        self.assertNotEqual(dst2.stride(1) % 4, 0)
+        self.assertNotEqual(src2.stride(2) % 4, 0)
+        self.assertFalse(
+            _conv_multi_can_pack(
+                [(dst2, src2)], _conv_multi_is_contiguous([(dst2, src2)])
+            )
+        )
+        ref_raw_dst2 = raw_dst2.clone()
+        ref_dst2 = ref_raw_dst2.as_strided(dst2.shape, dst2.stride())
+        ref_dst2[:, dst_idx[valid].long()] = src2[:, rows, step_idx[valid].long()]
+        fused_conv_window_scatter_multi([(dst2, src2)], dst_idx, step_idx)
+        get_device_module().synchronize()
+        torch.testing.assert_close(raw_dst2, ref_raw_dst2, rtol=0, atol=0)
 
 
 @unittest.skipUnless(
