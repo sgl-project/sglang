@@ -1300,6 +1300,58 @@ class TestBaseFormatDetector(unittest.TestCase):
             results += self.detector.parse_streaming_segments("", self.tools)
         self.assertEqual([r.normal_text for r in results], ["<tool_call>{", ""])
 
+    def test_streaming_preserves_text_before_partial_and_complete_bot_token(self):
+        """Pre-bot_token text must not be dropped across partial or fused chunks."""
+        # Partial bot_token suffix holds back only the suffix, emitting safe prefix.
+        partial = self.detector.parse_streaming_increment(
+            "Checking step. <tool_", self.tools
+        )
+        self.assertEqual(partial.normal_text, "Checking step. ")
+        self.assertEqual(self.detector._buffer, "<tool_")
+        # Completing the call must not lose the already-emitted text or post-tool text.
+        rest = (
+            'call>{"name": "get_weather", "arguments": {"city": "Paris"}}'
+            "</tool_call> Done."
+        )
+        segs = self.detector.parse_streaming_segments(rest, self.tools)
+        fin = self.detector.finish(self.tools)
+        self.assertEqual(
+            partial.normal_text
+            + "".join(s.normal_text for s in segs)
+            + fin.normal_text,
+            "Checking step.  Done.",
+        )
+        calls = [c for s in segs for c in s.calls]
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(
+            json.loads("".join(c.parameters for c in calls)),
+            {"city": "Paris"},
+        )
+        self.assertEqual(self.detector._buffer, "")
+
+        # Single fused chunk containing pre-text, complete bot_token, call, and post-text.
+        self.setUp()
+        fused = (
+            'Checking step. <tool_call>{"name": "get_weather", '
+            '"arguments": {"city": "Paris"}}</tool_call> Done.'
+        )
+        segs = self.detector.parse_streaming_segments(fused, self.tools)
+        fin = self.detector.finish(self.tools)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0].normal_text, "Checking step. ")
+        self.assertEqual(segs[1].normal_text + fin.normal_text, " Done.")
+        self.assertEqual(
+            json.loads("".join(c.parameters for c in segs[0].calls)),
+            {"city": "Paris"},
+        )
+
+    def test_finish_releases_held_back_bot_token_prefix(self):
+        """A trailing partial bot_token held back at stream end is flushed by finish()."""
+        first = self.detector.parse_streaming_increment("Check x <tool", self.tools)
+        end = self.detector.finish(self.tools)
+        self.assertEqual(first.normal_text + end.normal_text, "Check x <tool")
+        self.assertEqual(self.detector._buffer, "")
+
 
 class TestLlama32Detector(unittest.TestCase):
     def setUp(self):
@@ -5101,6 +5153,163 @@ class TestQwen25Detector(unittest.TestCase):
         streamed = self.detector.parse_streaming_increment(text, self.tools).normal_text
         streamed += self.detector.finish(self.tools).normal_text
         self.assertEqual(streamed, text)
+
+    def test_finish_releases_held_back_bot_token_prefix(self):
+        """Held-back partial bot_token prefixes flush in order at stream end."""
+        for text in ("Use <tool", "Compare </<tool"):
+            with self.subTest(text=text):
+                self.setUp()
+                streamed = self.detector.parse_streaming_increment(
+                    text, self.tools
+                ).normal_text
+                streamed += self.detector.finish(self.tools).normal_text
+                self.assertEqual(streamed, text)
+                self.assertEqual(self.detector._buffer, "")
+
+    def test_streaming_preserves_pre_and_post_tool_text_across_chunk_sizes(self):
+        """Pre-bot_token text and post-eot_token text survive streaming for Qwen25 and Trinity."""
+        from sglang.srt.function_call.qwen25_detector import Qwen25Detector
+        from sglang.srt.function_call.trinity_detector import TrinityDetector
+
+        cases = [
+            (
+                "space_after_eot",
+                (
+                    "Checking step. <tool_call>\n"
+                    '{"name": "get_current_weather", "arguments": '
+                    '{"city": "NYC", "state": "NY", "unit": "celsius"}}\n'
+                    "</tool_call> Done."
+                ),
+                "Checking step.  Done.",
+            ),
+            (
+                "newline_after_eot",
+                (
+                    "Checking step. <tool_call>\n"
+                    '{"name": "get_current_weather", "arguments": '
+                    '{"city": "NYC", "state": "NY", "unit": "celsius"}}\n'
+                    "</tool_call>\nDone."
+                ),
+                "Checking step. \nDone.",
+            ),
+        ]
+
+        for label, text, expected_text in cases:
+            for cls in (Qwen25Detector, TrinityDetector):
+                for chunk_size in (1, 4, 7, 13, len(text)):
+                    with self.subTest(
+                        case=label, detector=cls.__name__, chunk_size=chunk_size
+                    ):
+                        det = cls()
+                        emitted = []
+                        calls = {}
+                        for i in range(0, len(text), chunk_size):
+                            segs = det.parse_streaming_segments(
+                                text[i : i + chunk_size], self.tools
+                            )
+                            for seg in segs:
+                                if seg.normal_text:
+                                    emitted.append(seg.normal_text)
+                                for delta in seg.calls:
+                                    tool = calls.setdefault(
+                                        delta.tool_index,
+                                        {"name": "", "parameters": ""},
+                                    )
+                                    _append_tool_delta(tool, delta)
+                        fin = det.finish(self.tools)
+                        if fin.normal_text:
+                            emitted.append(fin.normal_text)
+
+                        self.assertEqual("".join(emitted), expected_text)
+                        self.assertEqual(det._buffer, "")
+                        self.assertEqual(sorted(calls), [0])
+                        self.assertEqual(calls[0]["name"], "get_current_weather")
+                        self.assertEqual(
+                            json.loads(calls[0]["parameters"]),
+                            {"city": "NYC", "state": "NY", "unit": "celsius"},
+                        )
+
+    def test_streaming_preserves_text_between_and_after_multiple_tool_calls(self):
+        """Normal text before, between, and after multiple tool calls is preserved."""
+        from sglang.srt.function_call.qwen25_detector import Qwen25Detector
+        from sglang.srt.function_call.trinity_detector import TrinityDetector
+
+        text = (
+            "First: <tool_call>\n"
+            '{"name": "get_current_weather", "arguments": '
+            '{"city": "NYC", "state": "NY", "unit": "celsius"}}\n'
+            "</tool_call> Second: <tool_call>\n"
+            '{"name": "get_current_weather", "arguments": '
+            '{"city": "LA", "state": "CA", "unit": "fahrenheit"}}\n'
+            "</tool_call> Done."
+        )
+
+        for cls in (Qwen25Detector, TrinityDetector):
+            for chunk_size in (4, len(text)):
+                with self.subTest(detector=cls.__name__, chunk_size=chunk_size):
+                    det = cls()
+                    emitted = []
+                    calls = {}
+                    for i in range(0, len(text), chunk_size):
+                        for seg in det.parse_streaming_segments(
+                            text[i : i + chunk_size], self.tools
+                        ):
+                            if seg.normal_text:
+                                emitted.append(seg.normal_text)
+                            for delta in seg.calls:
+                                tool = calls.setdefault(
+                                    delta.tool_index,
+                                    {"name": "", "parameters": ""},
+                                )
+                                _append_tool_delta(tool, delta)
+                    fin = det.finish(self.tools)
+                    if fin.normal_text:
+                        emitted.append(fin.normal_text)
+
+                    self.assertEqual("".join(emitted), "First:  Second:  Done.")
+                    self.assertEqual(det._buffer, "")
+                    self.assertEqual(sorted(calls), [0, 1])
+                    cities = [
+                        json.loads(calls[i]["parameters"])["city"] for i in (0, 1)
+                    ]
+                    self.assertEqual(cities, ["NYC", "LA"])
+
+    def test_streaming_increment_direct_preserves_pre_and_post_tool_text(self):
+        """Direct parse_streaming_increment() calls match the streaming segments path."""
+        from sglang.srt.function_call.qwen25_detector import Qwen25Detector
+        from sglang.srt.function_call.trinity_detector import TrinityDetector
+
+        text = (
+            "Checking step. <tool_call>\n"
+            '{"name": "get_current_weather", "arguments": '
+            '{"city": "NYC", "state": "NY", "unit": "celsius"}}\n'
+            "</tool_call> Done."
+        )
+        for cls in (Qwen25Detector, TrinityDetector):
+            with self.subTest(detector=cls.__name__):
+                det = cls()
+                emitted = []
+                calls = {}
+                for i in range(0, len(text), 4):
+                    res = det.parse_streaming_increment(text[i : i + 4], self.tools)
+                    if res.normal_text:
+                        emitted.append(res.normal_text)
+                    for delta in res.calls:
+                        tool = calls.setdefault(
+                            delta.tool_index, {"name": "", "parameters": ""}
+                        )
+                        _append_tool_delta(tool, delta)
+                fin = det.finish(self.tools)
+                if fin.normal_text:
+                    emitted.append(fin.normal_text)
+
+                self.assertEqual("".join(emitted), "Checking step.  Done.")
+                self.assertEqual(det._buffer, "")
+                self.assertEqual(sorted(calls), [0])
+                self.assertEqual(
+                    json.loads(calls[0]["parameters"]),
+                    {"city": "NYC", "state": "NY", "unit": "celsius"},
+                )
 
 
 class TestGemma4Detector(CustomTestCase):
