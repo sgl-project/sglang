@@ -48,7 +48,7 @@ def _peer_config(directory, urls):
     }
 
 
-class TestSupernodeLinkerParity(CustomTestCase):
+class TestSupernodeLinkerE2E(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory()
