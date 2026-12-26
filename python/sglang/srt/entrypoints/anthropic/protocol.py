@@ -166,6 +166,15 @@ class WebFetchToolResultBlock(BaseModel):
     content: dict[str, Any]
 
 
+class DocumentBlock(BaseModel):
+    type: Literal["document"] = "document"
+    source: dict[str, Any]
+    title: Optional[str] = None
+    context: Optional[str] = None
+    citations: Optional[dict[str, Any]] = None
+    cache_control: Optional[dict[str, Any]] = None
+
+
 class ThinkingBlock(BaseModel):
     type: Literal["thinking"] = "thinking"
     thinking: str
@@ -190,6 +199,7 @@ AnthropicContentBlock = Annotated[
         ToolAdditionBlock,
         ToolRemovalBlock,
         SearchResultBlock,
+        DocumentBlock,
         ThinkingBlock,
         RedactedThinkingBlock,
     ],
