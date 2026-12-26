@@ -82,11 +82,11 @@ def _register_gguf_fake_ops() -> None:
     if sgl_ns is None:
         return
 
-    def _missing_meta(op_name: str) -> bool:
+    def _missing_meta(op_name: str, overload: str = "default") -> bool:
         op = getattr(sgl_ns, op_name, None)
-        if op is None:
+        if op is None or overload not in op.overloads():
             return False
-        pkt = getattr(op, "default", op)
+        pkt = getattr(op, overload)
         return not torch._C._dispatch_has_kernel_for_dispatch_key(pkt.name(), "Meta")
 
     def _fake_ggml_dequantize(W, type, m, n, dtype=None):
@@ -111,15 +111,21 @@ def _register_gguf_fake_ops() -> None:
     def _fake_ggml_moe_a8_vec(X, W, topk_ids, top_k, type, row, tokens):
         return X.new_empty((tokens * top_k, row))
 
-    for op_name, fake_fn in (
-        ("ggml_dequantize", _fake_ggml_dequantize),
-        ("ggml_mul_mat_a8", _fake_ggml_mul_mat),
-        ("ggml_mul_mat_vec_a8", _fake_ggml_mul_mat),
-        ("ggml_moe_a8", _fake_ggml_moe_a8),
-        ("ggml_moe_a8_vec", _fake_ggml_moe_a8_vec),
+    for op_name, overload, fake_fn in (
+        ("ggml_dequantize", "default", _fake_ggml_dequantize),
+        ("ggml_mul_mat_a8", "default", _fake_ggml_mul_mat),
+        ("ggml_mul_mat_vec_a8", "default", _fake_ggml_mul_mat),
+        ("ggml_moe_a8", "default", _fake_ggml_moe_a8),
+        ("ggml_moe_a8", "wide_expert_offsets", _fake_ggml_moe_a8),
+        ("ggml_moe_a8_vec", "default", _fake_ggml_moe_a8_vec),
     ):
-        if _missing_meta(op_name):
-            torch.library.register_fake(f"sgl_kernel::{op_name}")(fake_fn)
+        if _missing_meta(op_name, overload):
+            qualname = (
+                f"sgl_kernel::{op_name}"
+                if overload == "default"
+                else f"sgl_kernel::{op_name}.{overload}"
+            )
+            torch.library.register_fake(qualname)(fake_fn)
 
 
 _register_gguf_fake_ops()
@@ -453,6 +459,10 @@ def _fused_moe_gguf(
     mmq_up=None,
     mmq_down=None,
 ) -> torch.Tensor:
+    native_musa = _is_musa and _musa_apply_gguf_moe_weights is not None
+    inactive = topk_ids < 0 if (_is_musa and not native_musa) else None
+    out_hidden_states = torch.empty_like(x)
+
     def relu2(x: torch.Tensor) -> torch.Tensor:
         return torch.relu(x).square()
 
@@ -467,7 +477,7 @@ def _fused_moe_gguf(
             activation_fn = gelu_and_mul
         else:
             raise ValueError(f"Unsupported activation: {activation}")
-        if routed and _is_musa and not native_musa:
+        if routed and inactive is not None:
             x.masked_fill_(inactive.reshape(-1, 1), 0.0)
         return activation_fn(x)
 
@@ -482,10 +492,6 @@ def _fused_moe_gguf(
             out.view(*topk_ids.shape, -1).mul_(valid_weights.unsqueeze(-1))
         moe_sum(out.view(*topk_ids.shape, -1), out_hidden_states)
 
-    native_musa = _is_musa and _musa_apply_gguf_moe_weights is not None
-    if _is_musa and not native_musa:
-        inactive = topk_ids < 0
-    out_hidden_states = torch.empty_like(x)
     # unless we decent expert reuse we are better off running moe_vec kernel
     if (
         qweight_type2 in MMQ_QUANT_TYPES
