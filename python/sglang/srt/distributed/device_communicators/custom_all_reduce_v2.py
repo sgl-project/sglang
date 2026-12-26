@@ -473,16 +473,6 @@ class CustomAllReduceV2:
             num_pull_blocks = max(min(num_pull_blocks, max_pull_blocks), 1)
         if max_push_blocks is not None:
             num_push_blocks = max(max_push_blocks, 1)
-        self._eager_plan_cache: Dict[Tuple[int, torch.dtype], Optional[_EagerPlan]] = {}
-        self.config = base_config.clip(
-            max_push_bytes=self._max_push_size,
-            max_pull_bytes=self._max_pull_size,
-            world_size=self.world_size,
-        )._replace(num_pull_blocks=num_pull_blocks, num_push_blocks=num_push_blocks)
-        self.config, self._ring_slot_bytes = RingSimpleAllReduce.plan(
-            self.config, ring_simple_buffer_size
-        )
-        self.forced_algo: Optional[AllReduceAlgo] = None
         # On a multi-node (MNNVL) group the symm-mem workspace plane works
         # across nodes, but graph zero-copy input registration (cudaIpc /
         # node-local VMM remap) does not — force eager pull inside graphs.
@@ -492,6 +482,23 @@ class CustomAllReduceV2:
         is_multinode = not all(in_the_same_node_as(group, source_rank=0))
         tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         self._supports_graph_inputs = not (tms_cudagraph or is_multinode or _is_hip)
+        self._eager_plan_cache: Dict[Tuple[int, torch.dtype], Optional[_EagerPlan]] = {}
+        # Zero-copy CUDA-graph pull kernels (1shot_pull / 2shot_pull) reduce
+        # directly over registered graph input pointers and pass 0 bytes to the
+        # pull workspace (only borrowing its semaphores), so their tuned graph
+        # thresholds are not bounded by the eager staging buffer capacity.
+        # Multicast (mc) and eager paths still stage through the pull workspace
+        # and stay clipped to _max_pull_size.
+        self.config = base_config.clip(
+            max_push_bytes=self._max_push_size,
+            max_pull_bytes=self._max_pull_size,
+            world_size=self.world_size,
+            clip_graph_pull=not (self._has_pull and self._supports_graph_inputs),
+        )._replace(num_pull_blocks=num_pull_blocks, num_push_blocks=num_push_blocks)
+        self.config, self._ring_slot_bytes = RingSimpleAllReduce.plan(
+            self.config, ring_simple_buffer_size
+        )
+        self.forced_algo: Optional[AllReduceAlgo] = None
         # device-side pointer table: one row of world_size pointers per
         # graph-captured all-reduce input
         self._peer_ptr_table: torch.Tensor = torch.zeros(
