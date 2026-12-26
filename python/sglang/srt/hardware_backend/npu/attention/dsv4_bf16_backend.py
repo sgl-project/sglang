@@ -6,7 +6,10 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
 )
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import bf16_sparse_attention
-from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_indexer import bf16_c4_topk
+from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_indexer import (
+    bf16_c4_topk,
+    lightning_metadata,
+)
 from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -14,8 +17,9 @@ from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
     """Reuse NPU RoPE, compression, capture of logical Top-K and page tables.
 
-    Only this subclass replaces the quantizing epilogue, QLI and mixed MLA.
-    The normal backend does not branch on a BF16 flag per layer or token.
+    This subclass replaces the quantizing epilogue, LightningIndexer and
+    mixed-quant attention with the BF16 public NPU operators. The normal
+    backend does not branch on a BF16 flag per layer or token.
     """
 
     _uses_v4_kernel_metadata = False
@@ -24,10 +28,32 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
         if not isinstance(self.token_to_kv_pool, BF16TokenToKVPool):
             raise TypeError("DeepSeek-V4 BF16 requires unquantized KV pools")
+        self._bf16_zero_rope_cache = {}
+
+    def _zero_rope_for_cache(self, cache):
+        expected = (*cache.shape[:-1], 64)
+        key = (tuple(expected), cache.device, cache.dtype)
+        rope = self._bf16_zero_rope_cache.get(key)
+        if rope is None:
+            rope = cache.new_zeros(expected)
+            self._bf16_zero_rope_cache[key] = rope
+        return rope
 
     def _kernel_metadata_from_parts(self, **kwargs):
-        # The paged PyTorch operations read live sequence metadata directly.
-        return {}
+        # The BF16 C4 indexer is the only A5 operator in this backend that
+        # consumes a dispatch schedule. Keep it in the same graph metadata
+        # lifecycle as the packed backend, while attention reads live tensors.
+        if not self._dsv4_has_c4:
+            return {}
+        return {
+            "bf16_li_metadata": lightning_metadata(
+                self._dsv4_index_n_heads,
+                self._dsv4_index_head_dim,
+                kwargs["actual_seq_lengths_q_pa"],
+                kwargs["actual_seq_lengths_kv"],
+                self._dsv4_index_topk,
+            )
+        }
 
     def _refresh_graph_seq_metadata(self, ctx):
         # No speculation in this backend. Unlike the packed kernel, BF16
@@ -43,6 +69,13 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
         # Last decode refresh, after the shared SWA slot translation. Slot
         # zero is live on A5. The BF16 writer uses -1 for skipped writes.
         ctx.fm.swa_loc.masked_fill_(ctx.fm.seqused == 0, -1)
+        if self._dsv4_has_c4 and "bf16_li_metadata" in ctx.fm.kernel_metadata:
+            fresh = self._kernel_metadata_from_parts(
+                bs=ctx.bs,
+                actual_seq_lengths_q_pa=ctx.fm.actual_seq_lengths_q_pa,
+                actual_seq_lengths_kv=ctx.fm.actual_seq_lengths_kv,
+            )["bf16_li_metadata"]
+            ctx.fm.kernel_metadata["bf16_li_metadata"].copy_(fresh)
 
     def init_forward_metadata_for_breakable_cuda_graph_capture(self, forward_batch):
         fm = super().init_forward_metadata_for_breakable_cuda_graph_capture(
@@ -114,6 +147,11 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
             fm.actual_seq_lengths_kv,
             fm.c4_page_table,
             self._dsv4_index_topk,
+            metadata=(
+                fm.kernel_metadata.get("bf16_li_metadata")
+                if getattr(fm, "kernel_metadata", None) is not None
+                else None
+            ),
         )
         if getattr(fm, "dsv4_prefill_graph_state", None) is not None:
             # The parent stages the per-layer tensor instead of publishing it
@@ -164,6 +202,12 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
             compressed=compressed,
             compressed_table=table,
             topk=topk,
+            swa_key_rope=self._zero_rope_for_cache(swa),
+            compressed_key_rope=(
+                self._zero_rope_for_cache(compressed)
+                if compressed is not None
+                else None
+            ),
         )
         # The breakable prefill op copies into a buffer shaped like its
         # padded query. Restore that width only after evaluating local heads.
