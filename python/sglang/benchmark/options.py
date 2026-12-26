@@ -85,6 +85,7 @@ class ServerProfileArgs(OptionGroup):
     profile_by_stage: bool = False
     profile_output_dir: Optional[str] = None
     profile_prefix: Optional[str] = None
+    profile_format: Optional[str] = None
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
@@ -130,6 +131,13 @@ class ServerProfileArgs(OptionGroup):
             type=str,
             default=cls.profile_prefix,
             help="Prefix for profile trace filenames.",
+        )
+        parser.add_argument(
+            "--profile-format",
+            type=str,
+            choices=["chrome", "perfetto"],
+            default=cls.profile_format,
+            help="Trace output format: 'chrome' (.trace.json.gz) or 'perfetto' (.pftrace).",
         )
         super().add_cli_args(parser)
 

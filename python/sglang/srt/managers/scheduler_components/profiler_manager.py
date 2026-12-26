@@ -25,7 +25,14 @@ from sglang.srt.model_executor.step_span_utils import (
     set_detailed_annotations_enabled,
 )
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
-from sglang.srt.observability.profile_utils import ProfileManager
+from sglang.srt.observability.profile_utils import (
+    TRACE_FORMAT_CHROME,
+    TRACE_FORMAT_PERFETTO,
+    ProfileManager,
+    ensure_trace_format_supported,
+    export_torch_profiler_trace,
+    resolve_trace_format,
+)
 from sglang.srt.observability.roctx_profiler import (
     gather_group_error,
     roctx_profiler_pause,
@@ -95,6 +102,7 @@ class SchedulerProfilerManager:
         self.profile_in_progress: bool = False
         self.merge_profiles = False
         self.detailed_annotations: bool = False
+        self.trace_format: str = TRACE_FORMAT_CHROME
 
         # For ROCM
         self.rpd_profiler = None
@@ -114,6 +122,7 @@ class SchedulerProfilerManager:
         profile_prefix: str = "",
         detailed_annotations: bool = False,
         profile_stages: Optional[List[str]] = None,
+        trace_format: Optional[str] = None,
     ) -> ProfileReqOutput:
         if uses_roctx_profiler(activities) and get_parallel().pp_size > 1:
             return ProfileReqOutput(
@@ -135,6 +144,7 @@ class SchedulerProfilerManager:
                 profile_prefix=profile_prefix,
                 profile_stages=profile_stages,
                 detailed_annotations=detailed_annotations,
+                trace_format=trace_format,
             )
             if res.success:
                 self.detailed_annotations = detailed_annotations
@@ -154,11 +164,20 @@ class SchedulerProfilerManager:
         if err := validate_native_profiler_activities(activities, self.dp_tp_cpu_group):
             return ProfileReqOutput(success=False, message=err)
 
+        try:
+            resolved_format = resolve_trace_format(trace_format)
+            ensure_trace_format_supported(
+                resolved_format,
+                activities=activities,
+                is_npu_backend=_is_npu,
+            )
+        except (ValueError, RuntimeError) as e:
+            return ProfileReqOutput(success=False, message=str(e))
+
         self.profile_by_stage = profile_by_stage
         # A window stopped early must not hold this rank out of the next start.
         self._dp_decode_end_step_id = None
         self.merge_profiles = merge_profiles
-
         self.torch_profiler_output_dir = Path(output_dir).expanduser()
         self.torch_profiler_with_stack = with_stack
         self.torch_profiler_record_shapes = record_shapes
@@ -166,6 +185,7 @@ class SchedulerProfilerManager:
         self.profile_id = profile_id
         self.profile_prefix = profile_prefix
         self.detailed_annotations = detailed_annotations
+        self.trace_format = resolved_format
 
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.get_forward_ct() + 1)
@@ -417,15 +437,26 @@ class SchedulerProfilerManager:
 
         try:
             logger.info("Starting profile merge...")
-            merger = ProfileMerger(self.torch_profiler_output_dir, self.profile_id)
-            merged_path = merger.merge_chrome_traces()
-
-            summary = merger.get_merge_summary()
-            merge_message = (
-                f" Merged trace: {merged_path} "
-                f"(Events: {summary.get('total_events', '?')}, "
-                f"Files: {summary.get('total_files', '?')})"
+            merger = ProfileMerger(
+                self.torch_profiler_output_dir,
+                self.profile_id,
+                profile_prefix=self.profile_prefix,
             )
+            if self.trace_format == TRACE_FORMAT_PERFETTO:
+                merged_path = merger.merge_perfetto_traces()
+                summary = merger.get_merge_summary()
+                merge_message = (
+                    f" Merged trace: {merged_path} "
+                    f"(Files: {summary.get('total_files', '?')})"
+                )
+            else:
+                merged_path = merger.merge_chrome_traces()
+                summary = merger.get_merge_summary()
+                merge_message = (
+                    f" Merged trace: {merged_path} "
+                    f"(Events: {summary.get('total_events', '?')}, "
+                    f"Files: {summary.get('total_files', '?')})"
+                )
 
             logger.info(f"Profile merge completed: {merged_path}")
         except Exception as e:
@@ -473,15 +504,12 @@ class SchedulerProfilerManager:
                 if get_parallel().moe_ep_size > 1:
                     filename_parts.append(f"EP-{get_parallel().moe_ep_rank}")
 
-                filename = (
-                    stage_prefix
-                    + "-".join(filename_parts)
-                    + stage_suffix
-                    + ".trace.json.gz"
-                )
-
-                self.torch_profiler.export_chrome_trace(
-                    os.path.join(self.torch_profiler_output_dir, filename)
+                stem = stage_prefix + "-".join(filename_parts) + stage_suffix
+                export_torch_profiler_trace(
+                    self.torch_profiler,
+                    self.torch_profiler_output_dir,
+                    stem,
+                    self.trace_format,
                 )
             torch.distributed.barrier(self.dp_tp_cpu_group)
 
@@ -640,38 +668,27 @@ class SchedulerProfilerManager:
 
     def _profile(self, recv_req: ProfileReq):
         if recv_req.req_type == ProfileReqType.START_PROFILE:
-            if recv_req.profile_by_stage or recv_req.start_step:
-                return self._init_profile(
-                    recv_req.output_dir,
-                    recv_req.start_step,
-                    recv_req.num_steps,
-                    recv_req.activities,
-                    recv_req.with_stack,
-                    recv_req.record_shapes,
-                    recv_req.profile_by_stage,
-                    recv_req.profile_id,
-                    recv_req.merge_profiles,
-                    recv_req.profile_prefix,
-                    recv_req.detailed_annotations,
-                    recv_req.profile_stages,
-                )
-            else:
-                init_output = self._init_profile(
-                    recv_req.output_dir,
-                    recv_req.start_step,
-                    recv_req.num_steps,
-                    recv_req.activities,
-                    recv_req.with_stack,
-                    recv_req.record_shapes,
-                    recv_req.profile_by_stage,
-                    recv_req.profile_id,
-                    recv_req.merge_profiles,
-                    recv_req.profile_prefix,
-                    recv_req.detailed_annotations,
-                    recv_req.profile_stages,
-                )
-                if not init_output.success:
-                    return init_output
-                return self._start_profile()
+            init_output = self._init_profile(
+                recv_req.output_dir,
+                recv_req.start_step,
+                recv_req.num_steps,
+                recv_req.activities,
+                recv_req.with_stack,
+                recv_req.record_shapes,
+                recv_req.profile_by_stage,
+                recv_req.profile_id,
+                recv_req.merge_profiles,
+                recv_req.profile_prefix,
+                recv_req.detailed_annotations,
+                recv_req.profile_stages,
+                recv_req.trace_format,
+            )
+            if (
+                not init_output.success
+                or recv_req.profile_by_stage
+                or recv_req.start_step
+            ):
+                return init_output
+            return self._start_profile()
         else:
             return self._stop_profile()
