@@ -118,7 +118,6 @@ def _situ_reference(hidden, gate):
     )
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("shape", [(1, 13, 128), (2, 65, 8192), (1, 2524, 8192)])
 @pytest.mark.parametrize("packed", [False, True])
 def test_situ_preserves_bf16_rounding_and_projection_strides(shape, packed):
@@ -140,7 +139,6 @@ def test_situ_preserves_bf16_rounding_and_projection_strides(shape, packed):
     assert torch.equal(actual, _situ_reference(hidden, gate))
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 @pytest.mark.parametrize("operand", ["hidden", "gate"])
 @pytest.mark.parametrize(
     "other", [-25.0, -4.0, -1.0, 0.0, 1.0, 4.0, 25.0, float("inf"), -float("inf")]
@@ -165,7 +163,6 @@ def test_situ_all_bf16_encodings(operand, other):
     assert torch.equal(actual[~nan].view(torch.int16), expected[~nan].view(torch.int16))
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 def test_situ_cold_and_warm_tables_preserve_cuda_graph_replay(monkeypatch):
     from sglang.kernels.ops.diffusion.activation import (
         situ_softcap_mul_bitexact as impl,
@@ -198,7 +195,6 @@ def test_situ_cold_and_warm_tables_preserve_cuda_graph_replay(monkeypatch):
         assert tuple(t.data_ptr() for t in tables[hidden.device]) == pointers
 
 
-@pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
 def test_situ_tables_are_ready_for_other_streams(monkeypatch):
     from sglang.kernels.ops.diffusion.activation import (
         situ_softcap_mul_bitexact as impl,
