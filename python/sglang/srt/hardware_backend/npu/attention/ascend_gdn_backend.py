@@ -1,7 +1,6 @@
 from typing import Optional, Tuple, Union
 
 import torch
-import torch_npu
 from sgl_kernel_npu.operators.attention.gdn import (
     chunk_gated_delta_rule,
     fused_gdn_gating,
@@ -340,19 +339,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
-                if (
-                    forward_batch.forward_mode == ForwardMode.EXTEND
-                    and not self.graph_mode
-                    and cache_indices.numel() > 0
-                    and ssm_states.is_contiguous()
-                    and last_recurrent_state.shape
-                    == (cache_indices.numel(), *ssm_states.shape[1:])
-                ):
-                    torch_npu.npu_scatter_nd_update_(
-                        ssm_states, cache_indices.unsqueeze(1), last_recurrent_state
-                    )
-                else:
-                    ssm_states[cache_indices] = last_recurrent_state
+                ssm_states[cache_indices] = last_recurrent_state
             if h is not None:
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata
