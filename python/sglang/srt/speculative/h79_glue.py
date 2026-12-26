@@ -45,6 +45,7 @@ AB_ENVS = (
     SEQ_ORDERED_ENV,
     PRELUDE_ENV,
     "SGLANG_OPT_H79_DRAFT_COPY",
+    "SGLANG_OPT_H79_RING",
 )
 
 
@@ -374,3 +375,50 @@ def record_check(ok: bool) -> None:
         logger.warning("H79 CHECK prelude gather: MISMATCH (%d of %d)", check_stats["mismatch"], check_stats["checked"])
     if check_stats["checked"] in (1, 10, 100, 1000, 10000):
         logger.info("H79 CHECK prelude gather: %d checked, %d mismatched", check_stats["checked"], check_stats["mismatch"])
+
+
+# --------------------------------------------------------------------------------------------
+# Step-graph output ring commit in one launch (SGLANG_OPT_H79_RING)
+# --------------------------------------------------------------------------------------------
+
+RING_ENV = "SGLANG_OPT_H79_RING"
+
+
+def ring_on() -> bool:
+    return _on(RING_ENV)
+
+
+@triton.jit
+def _ring_commit_kernel(ring_a, ring_b, slot_ptr, a, b, NA: tl.constexpr, NB: tl.constexpr, SIZE: tl.constexpr,
+                        BLOCK: tl.constexpr):
+    """ring_a[slot] = a; ring_b[slot] = b; slot = (slot + 1) % SIZE (index_copy_ x2 + add_ + remainder_)."""
+    slot = tl.load(slot_ptr)
+    offs = tl.arange(0, BLOCK)
+    va = tl.load(a + offs, mask=offs < NA)
+    tl.store(ring_a + slot * NA + offs, va, mask=offs < NA)
+    vb = tl.load(b + offs, mask=offs < NB)
+    tl.store(ring_b + slot * NB + offs, vb, mask=offs < NB)
+    tl.debug_barrier()
+    tl.store(slot_ptr, (slot + 1) % SIZE)
+
+
+def ring_commit(ring_a, ring_b, slot, a, b, size) -> bool:
+    """False = not applicable (the caller runs the stock ops)."""
+    if (
+        not (ring_a.is_contiguous() and ring_b.is_contiguous() and a.is_contiguous() and b.is_contiguous())
+        or ring_a.dtype != a.dtype
+        or ring_b.dtype != b.dtype
+        or ring_a.shape[1:] != a.shape
+        or ring_b.shape[1:] != b.shape
+        or ring_a.shape[0] != size
+        or ring_b.shape[0] != size
+        or slot.dtype != torch.int64
+        or slot.numel() != 1
+        or max(a.numel(), b.numel()) > 4096
+    ):
+        return False
+    block = max(16, triton.next_power_of_2(max(a.numel(), b.numel(), 1)))
+    _ring_commit_kernel[(1,)](ring_a, ring_b, slot, a, b, NA=a.numel(), NB=b.numel(), SIZE=size, BLOCK=block,
+                              num_warps=1)
+    _log_once("ring", "ring commit: one launch (%d + %d elements)", a.numel(), b.numel())
+    return True
