@@ -50,6 +50,8 @@ from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
+_is_npu = is_npu()
+
 
 def _mtp_quant_config(quant_config):
     """The quantization the MTP module itself is built with.
@@ -242,7 +244,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         from sglang.srt.runtime_context import get_memory
 
         return (
-            is_npu()
+            _is_npu
             and self.quant_config is None
             and self.config.model_type == "qwen3_5_text"
             and len(self.model.layers) == 1
