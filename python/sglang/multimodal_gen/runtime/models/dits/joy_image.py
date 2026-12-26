@@ -61,7 +61,20 @@ _JOY_QKV_CAT = BitExactFusionGate(
     "Joy image/text QKV concatenation", per_signature=True
 )
 _JOY_IMAGE_QK_ROPE = BitExactFusionGate("Joy strided image QK RoPE", per_signature=True)
+_JOY_JOINT_QKV_QKNORM_ROPE = BitExactFusionGate(
+    "Joy joint QKV QK-norm RoPE", per_signature=True
+)
 _JOY_RESIDUAL_GATE = BitExactFusionGate("Joy image residual gate", per_signature=True)
+_JOY_RESIDUAL_NORM = BitExactFusionGate(
+    "Joy gated residual LayerNormScaleShift", per_signature=True
+)
+
+
+def _module_has_hooks(module: nn.Module) -> bool:
+    return bool(
+        getattr(module, "_forward_hooks", None)
+        or getattr(module, "_forward_pre_hooks", None)
+    )
 
 
 def _joy_image_qk_rope(
@@ -226,6 +239,242 @@ def fused_add_gate(
         lambda: diffusion_kernels.residual_gate_fp32(residual, x, gate),
         reference,
         sig=(residual.device, residual.shape, gate.stride()),
+        logger=logger,
+    )
+
+
+def _joy_joint_qkv_qknorm_rope(
+    img_q: torch.Tensor,
+    img_k: torch.Tensor,
+    img_v: torch.Tensor,
+    txt_q: torch.Tensor,
+    txt_k: torch.Tensor,
+    txt_v: torch.Tensor,
+    img_q_norm: RMSNorm,
+    img_k_norm: RMSNorm,
+    txt_q_norm: RMSNorm,
+    txt_k_norm: RMSNorm,
+    vis_freqs_cis: torch.Tensor,
+    txt_freqs_cis: Optional[torch.Tensor],
+    vis_complex_freqs: Optional[torch.Tensor],
+    txt_complex_freqs: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def reference():
+        vis_cf = (
+            vis_complex_freqs
+            if vis_complex_freqs is not None
+            else _joy_complex_freqs(vis_freqs_cis)
+        )
+        txt_cf = (
+            txt_complex_freqs
+            if txt_complex_freqs is not None
+            else _joy_complex_freqs(txt_freqs_cis)
+        )
+        iq, ik = _joy_image_qk_rope(
+            img_q, img_k, img_q_norm, img_k_norm, vis_freqs_cis, vis_cf
+        )
+        iq, ik = iq.to(img_v), ik.to(img_v)
+        tq, tk = apply_qk_norm_with_optional_rope(
+            q=txt_q.contiguous(),
+            k=txt_k.contiguous(),
+            q_norm=txt_q_norm,
+            k_norm=txt_k_norm,
+            head_dim=txt_q.shape[-1],
+            cos_sin_cache=txt_freqs_cis,
+            freqs_complex=txt_cf,
+            is_neox=False,
+            allow_inplace=True,
+        )
+        tq, tk = tq.to(txt_v), tk.to(txt_v)
+        return _joy_joint_qkv(iq, ik, img_v, tq, tk, txt_v)
+
+    if (
+        not img_q.is_cuda
+        or torch.version.hip
+        or torch.compiler.is_compiling()
+        or not envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+        or img_q.ndim != 4
+        or txt_q.ndim != 4
+        or img_q.shape != img_k.shape
+        or img_q.shape != img_v.shape
+        or txt_q.shape != txt_k.shape
+        or txt_q.shape != txt_v.shape
+        or img_q.shape[0] != txt_q.shape[0]
+        or img_q.shape[2:] != txt_q.shape[2:]
+        or img_q.shape[-1] != 128
+        or min(img_q.shape) == 0
+        or txt_q.shape[1] == 0
+        or any(
+            x.dtype != img_q.dtype
+            or x.device != img_q.device
+            or x.stride(-1) != 1
+            or x.stride(-2) != 128
+            for x in (img_q, img_k, img_v, txt_q, txt_k, txt_v)
+        )
+        or vis_freqs_cis.ndim != 2
+        or vis_freqs_cis.shape[1] != 128
+        or vis_freqs_cis.shape[0] < img_q.shape[1]
+        or vis_freqs_cis.device != img_q.device
+        or not vis_freqs_cis.is_contiguous()
+        or (
+            txt_freqs_cis is not None
+            and (
+                txt_freqs_cis.ndim != 2
+                or txt_freqs_cis.shape[1] != 128
+                or txt_freqs_cis.shape[0] < txt_q.shape[1]
+                or txt_freqs_cis.dtype != vis_freqs_cis.dtype
+                or txt_freqs_cis.device != img_q.device
+                or not txt_freqs_cis.is_contiguous()
+            )
+        )
+        or img_q_norm.variance_epsilon != img_k_norm.variance_epsilon
+        or txt_q_norm.variance_epsilon != txt_k_norm.variance_epsilon
+        or any(
+            _module_has_hooks(norm)
+            or norm.weight.shape != (128,)
+            or norm.weight.dtype != img_q.dtype
+            or norm.weight.device != img_q.device
+            or not norm.weight.is_contiguous()
+            for norm in (img_q_norm, img_k_norm, txt_q_norm, txt_k_norm)
+        )
+        or (
+            torch.is_grad_enabled()
+            and any(
+                x is not None and x.requires_grad
+                for x in (
+                    img_q,
+                    img_k,
+                    img_v,
+                    txt_q,
+                    txt_k,
+                    txt_v,
+                    img_q_norm.weight,
+                    img_k_norm.weight,
+                    txt_q_norm.weight,
+                    txt_k_norm.weight,
+                    vis_freqs_cis,
+                    txt_freqs_cis,
+                )
+            )
+        )
+        or not diffusion_kernels.can_use_fused_joint_qkv_qknorm_rope(
+            128, img_q.dtype, vis_freqs_cis.dtype
+        )
+    ):
+        return reference()
+
+    def fused():
+        return diffusion_kernels.fused_joint_qkv_qknorm_rope(
+            img_q,
+            img_k,
+            img_v,
+            txt_q,
+            txt_k,
+            txt_v,
+            img_q_norm.weight,
+            img_k_norm.weight,
+            txt_q_norm.weight,
+            txt_k_norm.weight,
+            vis_freqs_cis,
+            txt_freqs_cis,
+            img_eps=img_q_norm.variance_epsilon,
+            txt_eps=txt_q_norm.variance_epsilon,
+        )
+
+    return _JOY_JOINT_QKV_QKNORM_ROPE.run(
+        fused,
+        reference,
+        sig=(
+            img_q.device,
+            img_q.dtype,
+            vis_freqs_cis.dtype,
+            tuple(img_q.shape),
+            tuple(img_q.stride()),
+            tuple(txt_q.shape),
+            tuple(txt_q.stride()),
+            txt_freqs_cis is not None,
+            img_q_norm.variance_epsilon,
+            txt_q_norm.variance_epsilon,
+        ),
+        equal=lambda actual, expected: all(
+            torch.equal(a.view(torch.int16), b.view(torch.int16))
+            for a, b in zip(actual, expected, strict=True)
+        ),
+        logger=logger,
+    )
+
+
+def _joy_gated_residual_norm(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    norm: LayerNormScaleShift,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``residual + gate * update`` followed by ``LayerNormScaleShift``."""
+
+    def reference():
+        new_residual = fused_add_gate(residual, update, gate)
+        return new_residual, norm(new_residual, shift=shift, scale=scale)
+
+    if (
+        not residual.is_cuda
+        or torch.version.hip
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or residual.ndim != 3
+        or residual.shape != update.shape
+        or residual.numel() == 0
+        or residual.dtype != torch.bfloat16
+        or residual.shape[-1] % 256 != 0
+        or residual.shape[-1] > 8192
+        or not residual.is_contiguous()
+        or not update.is_contiguous()
+        or not isinstance(norm, LayerNormScaleShift)
+        or norm.norm_type != "layer"
+        or getattr(norm.norm, "weight", None) is not None
+        or getattr(norm.norm, "bias", None) is not None
+        or _module_has_hooks(norm)
+        or any(
+            t.device != residual.device or t.dtype != residual.dtype
+            for t in (update, gate, shift, scale)
+        )
+        or gate.shape != (residual.shape[0], residual.shape[2])
+        or shift.shape != (residual.shape[0], residual.shape[2])
+        or scale.shape != (residual.shape[0], residual.shape[2])
+    ):
+        return reference()
+
+    def fused():
+        norm_out, new_residual = (
+            diffusion_kernels.fused_scale_residual_norm_scale_shift(
+                residual,
+                update,
+                gate.contiguous(),
+                None,
+                None,
+                scale.contiguous(),
+                shift.contiguous(),
+                "layer",
+                norm.eps,
+            )
+        )
+        return new_residual, norm_out
+
+    return _JOY_RESIDUAL_NORM.run(
+        fused,
+        reference,
+        sig=(
+            residual.device,
+            residual.dtype,
+            tuple(residual.shape),
+            norm.eps,
+        ),
+        equal=lambda actual, expected: all(
+            torch.equal(a.view(torch.int16), b.view(torch.int16))
+            for a, b in zip(actual, expected, strict=True)
+        ),
         logger=logger,
     )
 
@@ -415,6 +664,7 @@ class MMDoubleStreamBlock(nn.Module):
             causal=False,
             supported_attention_backends=supported_attention_backends,
             softmax_scale=None,
+            capture_dense_attention=True,
         )
 
     def forward(
@@ -428,7 +678,11 @@ class MMDoubleStreamBlock(nn.Module):
         txt_complex_freqs: Optional[torch.Tensor] = None,
         num_replicated_suffix: int = 0,
         fuse_image_gelu: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        pending_img_residual: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pending_txt_residual: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        defer_mlp_residual: bool = False,
+        skip_txt_post_attn: bool = False,
+    ) -> Tuple[Any, ...]:
         """Forward pass through multimodal double stream block."""
         (
             img_mod1_shift,
@@ -447,10 +701,20 @@ class MMDoubleStreamBlock(nn.Module):
             txt_mod2_gate,
         ) = self.txt_mod(vec)
 
-        # Image attention
-        img_modulated = self.fused_modulate_img_norm1(
-            img, shift=img_mod1_shift, scale=img_mod1_scale
-        )
+        # Image attention norm1 (fused with previous block MLP residual when deferred)
+        if pending_img_residual is not None:
+            img, img_modulated = _joy_gated_residual_norm(
+                img,
+                pending_img_residual[0],
+                pending_img_residual[1],
+                self.fused_modulate_img_norm1,
+                img_mod1_shift,
+                img_mod1_scale,
+            )
+        else:
+            img_modulated = self.fused_modulate_img_norm1(
+                img, shift=img_mod1_shift, scale=img_mod1_scale
+            )
         img_qkv, _ = self.img_attn_qkv(img_modulated)
         img_q, img_k, img_v = rearrange(
             img_qkv, "B L (K H D) -> K B L H D", K=3, H=self.local_heads_num
@@ -466,20 +730,21 @@ class MMDoubleStreamBlock(nn.Module):
             raise ValueError(
                 f"Fused QK-Norm + RoPE kernel only supports float16/bfloat16, but got {img_q.dtype}"
             )
-        img_q, img_k = _joy_image_qk_rope(
-            img_q,
-            img_k,
-            self.img_attn_q_norm,
-            self.img_attn_k_norm,
-            vis_freqs_cis,
-            vis_complex_freqs,
-        )
-        img_q, img_k = img_q.to(img_v), img_k.to(img_v)
 
-        # Text attention
-        txt_modulated = self.fused_modulate_txt_norm1(
-            txt, shift=txt_mod1_shift, scale=txt_mod1_scale
-        )
+        # Text attention norm1 (fused with previous block MLP residual when deferred)
+        if pending_txt_residual is not None:
+            txt, txt_modulated = _joy_gated_residual_norm(
+                txt,
+                pending_txt_residual[0],
+                pending_txt_residual[1],
+                self.fused_modulate_txt_norm1,
+                txt_mod1_shift,
+                txt_mod1_scale,
+            )
+        else:
+            txt_modulated = self.fused_modulate_txt_norm1(
+                txt, shift=txt_mod1_shift, scale=txt_mod1_scale
+            )
         txt_qkv, _ = self.txt_attn_qkv(txt_modulated)
         txt_q, txt_k, txt_v = rearrange(
             txt_qkv, "B L (K H D) -> K B L H D", K=3, H=self.local_heads_num
@@ -489,24 +754,23 @@ class MMDoubleStreamBlock(nn.Module):
             isinstance(txt_freqs_cis, torch.Tensor) and txt_freqs_cis.dim() == 2
         ):
             raise ValueError("txt_freqs_cis must be a 2D cos_sin_cache tensor")
-        txt_q = txt_q.contiguous()
-        txt_k = txt_k.contiguous()
-        txt_q, txt_k = apply_qk_norm_with_optional_rope(
-            q=txt_q,
-            k=txt_k,
-            q_norm=self.txt_attn_q_norm,
-            k_norm=self.txt_attn_k_norm,
-            head_dim=txt_q.shape[-1],
-            cos_sin_cache=txt_freqs_cis,
-            freqs_complex=txt_complex_freqs,
-            is_neox=False,
-            allow_inplace=True,
-        )
-        txt_q, txt_k = txt_q.to(txt_v), txt_k.to(txt_v)
 
-        # Attention
-        joint_query, joint_key, joint_value = _joy_joint_qkv(
-            img_q, img_k, img_v, txt_q, txt_k, txt_v
+        # Single-pass bit-exact joint QK-Norm + RoPE + QKV concat
+        joint_query, joint_key, joint_value = _joy_joint_qkv_qknorm_rope(
+            img_q,
+            img_k,
+            img_v,
+            txt_q,
+            txt_k,
+            txt_v,
+            self.img_attn_q_norm,
+            self.img_attn_k_norm,
+            self.txt_attn_q_norm,
+            self.txt_attn_k_norm,
+            vis_freqs_cis,
+            txt_freqs_cis,
+            vis_complex_freqs,
+            txt_complex_freqs,
         )
         attn = self.attn(
             joint_query,
@@ -520,31 +784,37 @@ class MMDoubleStreamBlock(nn.Module):
             attn[:, img.shape[1] :],
         )
 
-        img = fused_add_gate(img, self.img_attn_proj(img_attn)[0], img_mod1_gate)
-        img = fused_add_gate(
+        # Image post-attention residual + norm2 fused, then MLP
+        img, img_norm2 = _joy_gated_residual_norm(
             img,
-            _joy_image_mlp(
-                self.img_mlp,
-                self.fused_modulate_img_norm2(
-                    img, shift=img_mod2_shift, scale=img_mod2_scale
-                ),
-                fuse_image_gelu,
-            ),
-            img_mod2_gate,
+            self.img_attn_proj(img_attn)[0],
+            img_mod1_gate,
+            self.fused_modulate_img_norm2,
+            img_mod2_shift,
+            img_mod2_scale,
         )
+        img_mlp_out = _joy_image_mlp(self.img_mlp, img_norm2, fuse_image_gelu)
 
-        # Text blocks
-        txt = fused_add_gate(txt, self.txt_attn_proj(txt_attn)[0], txt_mod1_gate)
-        txt = fused_add_gate(
+        # Text post-attention (skipped on final block when txt output is unused)
+        if skip_txt_post_attn:
+            img = fused_add_gate(img, img_mlp_out, img_mod2_gate)
+            return img, txt
+
+        txt, txt_norm2 = _joy_gated_residual_norm(
             txt,
-            self.txt_mlp(
-                self.fused_modulate_txt_norm2(
-                    txt, shift=txt_mod2_shift, scale=txt_mod2_scale
-                )
-            ),
-            txt_mod2_gate,
+            self.txt_attn_proj(txt_attn)[0],
+            txt_mod1_gate,
+            self.fused_modulate_txt_norm2,
+            txt_mod2_shift,
+            txt_mod2_scale,
         )
+        txt_mlp_out = self.txt_mlp(txt_norm2)
 
+        if defer_mlp_residual:
+            return img, txt, (img_mlp_out, img_mod2_gate), (txt_mlp_out, txt_mod2_gate)
+
+        img = fused_add_gate(img, img_mlp_out, img_mod2_gate)
+        txt = fused_add_gate(txt, txt_mlp_out, txt_mod2_gate)
         return img, txt
 
 
@@ -670,6 +940,28 @@ class JoyTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         return self.rotary_emb.forward_uncached(positions)
 
+    @lru_cache(maxsize=1)
+    def _compute_vis_freqs_cis(
+        self,
+        local_len: int,
+        rank: int,
+        vae_image_sizes: tuple[tuple[int, int, int], ...],
+        device: torch.device,
+    ) -> torch.Tensor:
+        freqs_cos, freqs_sin = self._compute_rope_for_local_shard(
+            local_len,
+            rank,
+            vae_image_sizes,
+            device,
+        )
+        return torch.cat(
+            [
+                freqs_cos.to(dtype=torch.float32).contiguous(),
+                freqs_sin.to(dtype=torch.float32).contiguous(),
+            ],
+            dim=-1,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -743,18 +1035,11 @@ class JoyTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             vae_image_sizes = tuple(tuple(s) for s in forward_batch.vae_image_sizes)
             local_len = img.shape[1]
             rank = get_sp_group().rank_in_group if self.sp_size > 1 else 0
-            freqs_cos, freqs_sin = self._compute_rope_for_local_shard(
+            vis_freqs_cis = self._compute_vis_freqs_cis(
                 local_len,
                 rank,
                 vae_image_sizes,
                 img.device,
-            )
-            vis_freqs_cis = torch.cat(
-                [
-                    freqs_cos.to(dtype=torch.float32).contiguous(),
-                    freqs_sin.to(dtype=torch.float32).contiguous(),
-                ],
-                dim=-1,
             )
 
         _, vec, txt, _ = self.condition_embedder(timestep, encoder_hidden_states)
@@ -763,22 +1048,65 @@ class JoyTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         txt_suffix_len = txt.shape[1] if sequence_shard_enabled else 0
 
-        vis_complex_freqs = _joy_complex_freqs(vis_freqs_cis)
-        txt_complex_freqs = _joy_complex_freqs(txt_freqs_cis)
+        # Defer complex RoPE table creation unless the fallback path runs.
+        vis_complex_freqs = None
+        txt_complex_freqs = None
+
+        num_blocks = len(self.double_blocks)
+        can_defer_cross_block = (
+            num_blocks > 1
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not any(_module_has_hooks(b) for b in self.double_blocks)
+        )
+        pending_img_res = None
+        pending_txt_res = None
 
         # Pass through DiT blocks
-        for block in self.double_blocks:
-            img, txt = block(
-                img,
-                txt,
-                vec,
-                vis_freqs_cis,
-                txt_freqs_cis,
-                vis_complex_freqs=vis_complex_freqs,
-                txt_complex_freqs=txt_complex_freqs,
-                num_replicated_suffix=txt_suffix_len,
-                fuse_image_gelu=fuse_image_gelu,
+        for block_idx, block in enumerate(self.double_blocks):
+            is_last = block_idx == num_blocks - 1
+            skip_txt_post_attn = (
+                is_last
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not _module_has_hooks(block)
+                and not _module_has_hooks(block.txt_attn_proj)
+                and not _module_has_hooks(block.txt_mlp)
+                and not _module_has_hooks(block.fused_modulate_txt_norm2)
             )
+            defer_this = can_defer_cross_block and not is_last
+            if defer_this:
+                img, txt, pending_img_res, pending_txt_res = block(
+                    img,
+                    txt,
+                    vec,
+                    vis_freqs_cis,
+                    txt_freqs_cis,
+                    vis_complex_freqs=vis_complex_freqs,
+                    txt_complex_freqs=txt_complex_freqs,
+                    num_replicated_suffix=txt_suffix_len,
+                    fuse_image_gelu=fuse_image_gelu,
+                    pending_img_residual=pending_img_res,
+                    pending_txt_residual=pending_txt_res,
+                    defer_mlp_residual=True,
+                )
+            else:
+                img, txt = block(
+                    img,
+                    txt,
+                    vec,
+                    vis_freqs_cis,
+                    txt_freqs_cis,
+                    vis_complex_freqs=vis_complex_freqs,
+                    txt_complex_freqs=txt_complex_freqs,
+                    num_replicated_suffix=txt_suffix_len,
+                    fuse_image_gelu=fuse_image_gelu,
+                    pending_img_residual=pending_img_res,
+                    pending_txt_residual=pending_txt_res,
+                    skip_txt_post_attn=skip_txt_post_attn,
+                )
+                pending_img_res = None
+                pending_txt_res = None
 
         if sequence_shard_enabled:
             img = img.contiguous()
