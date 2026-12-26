@@ -56,11 +56,20 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     select_output_variant,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.video_cancel import (
+    cancel_on_disconnect,
+)
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+    RequestCancelledError,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+    OutputBatch,
+    Req,
+)
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.observability.trace import extract_trace_headers
 from sglang.srt.utils.json_response import orjson_response
@@ -246,6 +255,16 @@ def _build_request_sampling_params(request_id: str, **kwargs):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+async def _generate_images(
+    raw_request: Request, batch: Req
+) -> tuple[list[str], OutputBatch]:
+    try:
+        async with cancel_on_disconnect(raw_request, batch):
+            return await process_generation_batch(async_scheduler_client, batch)
+    except RequestCancelledError as e:
+        raise HTTPException(status_code=499, detail="Client disconnected") from e
+
+
 @router.post("/generations", response_model=ImageResponse)
 async def generations(
     request: ImageGenerationsRequest,
@@ -352,9 +371,7 @@ async def generations(
         if request.diffusers_kwargs:
             batch.extra["diffusers_kwargs"] = request.diffusers_kwargs
 
-        save_file_path_list, result = await process_generation_batch(
-            async_scheduler_client, batch
-        )
+        save_file_path_list, result = await _generate_images(raw_request, batch)
         save_file_path = save_file_path_list[0]
         response_resize = _get_response_resize(
             sampling,
@@ -557,9 +574,7 @@ async def edits(
             sampling_params=sampling,
             external_trace_header=trace_headers,
         )
-        save_file_path_list, result = await process_generation_batch(
-            async_scheduler_client, batch
-        )
+        save_file_path_list, result = await _generate_images(raw_request, batch)
         save_file_path = save_file_path_list[0]
         response_resize = _get_response_resize(
             sampling,
