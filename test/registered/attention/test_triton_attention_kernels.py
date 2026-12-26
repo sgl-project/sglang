@@ -1610,6 +1610,44 @@ class TestTritonAttention(CustomTestCase):
             unified_seq = unified_kv_indices[start_idx:end_idx]
             self.assertEqual(len(unified_seq), prefix_len + extend_len)
 
+    def test_unified_causal_kv_bound(self):
+        """Compare the bounded loop with an explicit mask over the full KV range."""
+        torch.manual_seed(0)
+        device = get_device()
+        # Cross multiple query tiles, with a partial last tile and an unaligned prefix.
+        prefix, extend = 67, 513
+        total = prefix + extend
+        q = torch.randn(extend, 8, 128, dtype=torch.bfloat16, device=device)
+        k = torch.randn(total, 2, 128, dtype=q.dtype, device=device)
+        v = torch.randn_like(k)
+        i32 = lambda *x: torch.tensor(x, dtype=torch.int32, device=device)
+        indices = torch.arange(total, device=device)
+
+        def run(causal=True, mask=None):
+            out = torch.empty_like(q)
+            extend_attention_fwd_unified(
+                q,
+                out,
+                k,
+                v,
+                1.0,
+                1.0,
+                i32(0, extend),
+                i32(0, total),
+                indices,
+                i32(prefix),
+                extend,
+                is_causal=causal,
+                custom_mask=mask.flatten() if mask is not None else None,
+                mask_indptr=i32(0, extend * total) if mask is not None else None,
+            )
+            return out
+
+        full = torch.ones((extend, total), dtype=torch.bool, device=device)
+        self.assertTrue(torch.equal(run(), run(mask=full.tril(diagonal=prefix))))
+        # A custom mask may allow keys beyond the causal bound.
+        self.assertTrue(torch.equal(run(causal=False), run(mask=full)))
+
     def test_unified_sliding_window_chunked_matches_unchunked(self):
         """Deterministic inference: a chunk whose window starts off a tile boundary
         must match the unchunked prefill bit for bit."""
