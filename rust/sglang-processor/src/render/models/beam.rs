@@ -1,21 +1,17 @@
 use std::collections::HashMap;
 
-use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
+use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
-use super::glm53::has_negative_zero;
-use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
-use super::qwen38::{template_args, template_tools};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
+use super::template_context::{
+    CONTEXT_TOKENS, decline_reserved_kwargs, has_negative_zero, prepare_model_jinja_args,
+    render_model_jinja, request_chat_template_error, template_tools,
+};
+use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
-
-const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
-const MEDIA_PARTS: &[&str] = &[
-    "image_url",
-    "input_image",
-    "video_url",
-    "audio_url",
-    "input_audio",
-];
 
 pub(crate) fn is_beam(template: &str) -> bool {
     template.contains("<|channel|>") && template.contains("<rfl:parameter")
@@ -35,16 +31,18 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    if request["chat_template_kwargs"]
-        .as_object()
-        .is_some_and(|kwargs| kwargs.contains_key("chat_template"))
-    {
-        return Err("Request-supplied chat_template is not allowed.".into());
+    let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
+        if let Some(message) = request_chat_template_error(&request, Some(defaults)) {
+            return Err(message.into());
+        }
+        decline_reserved_kwargs(kwargs)
+    })?;
+    if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
+        return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    let mut args = build_template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_beam_continuation(&mut messages, continuing);
+    let prefix = split_continuation(&mut messages, continuing);
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -55,53 +53,19 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined("-0".into()));
     }
-    let PromptFormatter::OAI(formatter) = formatter;
-    args.insert(message_context.into(), Value::Array(messages));
-    let prompt = formatter
-        .render(&BeamTemplateRequest { tools, args })
-        .map_err(|error| format!("{error:#}"))?;
+    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
     Ok((prompt, prefix))
 }
 
-fn build_template_args(
-    request: &Value,
-    defaults: &HashMap<String, Value>,
-) -> Result<HashMap<String, Value>, RenderError> {
-    let mut args = template_args(request, defaults)?;
-    if !args.contains_key("reasoning_effort")
-        && let Some(effort) = request["thinking"].get("effort").filter(|v| !v.is_null())
-    {
-        args.insert("reasoning_effort".into(), effort.clone());
-    }
-    if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
-        return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
-    }
-    Ok(args)
-}
-
 fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages
+        .iter()
+        .map(engine_message)
+        .collect::<Result<_, _>>()?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
     messages.into_iter().map(template_message).collect()
-}
-
-fn split_beam_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
-    let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") else {
-        return String::new();
-    };
-    let Some(content) = last["content"].as_str().map(str::to_owned) else {
-        return String::new();
-    };
-    if continuing {
-        messages.pop();
-        return content;
-    }
-    if last["reasoning_content"].is_null() {
-        *last = serde_json::json!({"role": "user", "content": content});
-    }
-    String::new()
 }
 
 fn template_message(mut message: Value) -> Result<Value, RenderError> {
@@ -126,8 +90,11 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
                     texts.push(text);
                 }
             }
-            Some(kind) if MEDIA_PARTS.contains(&kind) => {
+            Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("Beam media".into()));
+            }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
             }
             _ => {}
         }
@@ -136,29 +103,177 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
     Ok(message)
 }
 
-struct BeamTemplateRequest {
-    tools: Option<Vec<Value>>,
-    args: HashMap<String, Value>,
-}
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
 
-impl OAIChatLikeRequest for BeamTemplateRequest {
-    fn model(&self) -> String {
-        String::new()
+    use serde_json::json;
+
+    use crate::render::{ChatFormatter, TemplateError};
+
+    fn beam_formatter(body: &str) -> ChatFormatter {
+        let template = format!("{{#- <|channel|> <rfl:parameter -#}}{body}");
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        assert!(matches!(formatter, ChatFormatter::Beam { .. }));
+        formatter
     }
 
-    fn messages(&self) -> minijinja::Value {
-        minijinja::Value::from(Vec::<minijinja::Value>::new())
+    #[test]
+    fn render_handles_effort_kwargs_media_and_negative_zero() {
+        let formatter = beam_formatter(
+            "{{ reasoning_effort | default('unset') }}:{% for m in messages %}{{ m.role }}={{ m.content }}|{% endfor %}",
+        );
+        let none = HashMap::new();
+
+        // `thinking.effort` populates `reasoning_effort`, overridden by `chat_template_kwargs.reasoning_effort`.
+        let (prompt, cont) = formatter
+            .render_request(
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "thinking": {"effort": "low"},
+                }),
+                &none,
+            )
+            .unwrap();
+        assert_eq!(prompt.into_text(), "low:user=Hi|");
+        assert!(cont.is_empty());
+
+        let (prompt, _) = formatter
+            .render_request(
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "thinking": {"effort": "low"},
+                    "chat_template_kwargs": {"reasoning_effort": "high"},
+                }),
+                &none,
+            )
+            .unwrap();
+        assert_eq!(prompt.into_text(), "high:user=Hi|");
+
+        // Request-supplied `chat_template` fails with 400; server default `chat_template`
+        // and context tokens (`bos_token`) decline to fallback.
+        assert!(matches!(
+            formatter.render_request(
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": {"chat_template": "X"},
+                }),
+                &none,
+            ),
+            Err(TemplateError::Renderer { ref message })
+                if message == "Request-supplied chat_template is not allowed."
+        ));
+        let default_tpl = HashMap::from([("chat_template".to_owned(), json!("X"))]);
+        assert!(matches!(
+            formatter.render_request(
+                json!({"messages": [{"role": "user", "content": "Hi"}]}),
+                &default_tpl,
+            ),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "chat_template_kwargs.chat_template"
+        ));
+        assert!(matches!(
+            formatter.render_request(
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": {"bos_token": "<s>"},
+                }),
+                &none,
+            ),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "chat_template_kwargs.bos_token"
+        ));
+
+        // Media parts and `-0.0` in tool arguments decline cleanly.
+        assert!(matches!(
+            formatter.render_request(
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]}]}),
+                &none,
+            ),
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "Beam media"
+        ));
+        assert!(matches!(
+            formatter.render_request(
+                json!({"messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": -0.0}"}}
+                    ]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                ]}),
+                &none,
+            ),
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "-0"
+        ));
     }
 
-    fn tools(&self) -> Option<minijinja::Value> {
-        self.tools.as_ref().map(minijinja::Value::from_serialize)
-    }
+    #[test]
+    fn trailing_assistant_reasoning_and_alias_match_python() {
+        let template = concat!(
+            "{#- <|channel|> <rfl:parameter -#}",
+            "{% for m in messages %}<{{ m.role }}>",
+            "{% if m.reasoning_content is defined %}[think]{{ m.reasoning_content }}[/think]{% endif %}",
+            "{{ m.content }}{% endfor %}",
+            "{% if add_generation_prompt %}<assistant>{% endif %}"
+        );
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
 
-    fn should_add_generation_prompt(&self) -> bool {
-        true
-    }
+        let no_reasoning = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Partial"},
+        ]});
+        assert_eq!(
+            formatter
+                .render_request(no_reasoning, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<user>Partial<assistant>"
+        );
 
-    fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
-        Some(&self.args)
+        let with_reasoning_explicit_false = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Partial", "reasoning_content": "Thought"},
+            ],
+            "continue_final_message": false,
+        });
+        assert_eq!(
+            formatter
+                .render_request(with_reasoning_explicit_false, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<assistant>[think]Thought[/think]Partial<assistant>"
+        );
+
+        let with_alias = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Partial", "reasoning": "R"},
+        ]});
+        assert_eq!(
+            formatter
+                .render_request(with_alias, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<assistant>[think]R[/think]Partial<assistant>"
+        );
+
+        let missing_fn_name = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "", "arguments": "{}"}},
+            ]},
+        ]});
+        assert!(matches!(
+            formatter.render_request(missing_fn_name, &HashMap::new()),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("'function.name' is required")
+        ));
     }
 }

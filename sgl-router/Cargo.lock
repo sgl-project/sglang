@@ -3906,6 +3906,7 @@ dependencies = [
  "dynamo-renderer",
  "futures",
  "hf-hub",
+ "jsonschema",
  "minijinja",
  "regex",
  "serde",
@@ -3917,6 +3918,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokenizers",
  "tracing",
+ "unicode-general-category",
  "uuid",
 ]
 
