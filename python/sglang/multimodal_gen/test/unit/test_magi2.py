@@ -30,6 +30,9 @@ from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpSha
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+    FlashAttentionBackend,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPABackend
 from sglang.multimodal_gen.runtime.loader.component_loaders import magi2_loader
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
@@ -59,6 +62,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     pad_local_rows,
     pad_rows_to_multiple,
     sharded_cu_seqlens,
+    sharded_cu_seqlens_host,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     MAX_KERNEL_EXPERTS,
@@ -499,12 +503,18 @@ class TestShardedCuSeqlens(unittest.TestCase):
     def test_padding_becomes_its_own_segment(self):
         # 62 real rows over 4 ranks pads to 64, and the 2 pad rows must not share
         # a segment with real tokens or they would attract attention mass.
-        cu, max_seqlen = sharded_cu_seqlens(
-            plan=_Plan(orig_len=62, local_len=16, num_pad=2, sp_size=4),
-            device=torch.device("cpu"),
-        )
+        plan = _Plan(orig_len=62, local_len=16, num_pad=2, sp_size=4)
+        cu, max_seqlen = sharded_cu_seqlens(plan=plan, device=torch.device("cpu"))
         self.assertEqual(cu.tolist(), [0, 62, 64])
         self.assertEqual(max_seqlen, 62)
+        self.assertEqual(sharded_cu_seqlens_host(plan=plan), (0, 62, 64))
+
+    def test_unpadded_has_one_segment(self):
+        plan = _Plan(orig_len=64, local_len=16, num_pad=0, sp_size=4)
+        cu, max_seqlen = sharded_cu_seqlens(plan=plan, device=torch.device("cpu"))
+        self.assertEqual(cu.tolist(), [0, 64])
+        self.assertEqual(max_seqlen, 64)
+        self.assertEqual(sharded_cu_seqlens_host(plan=plan), (0, 64))
 
 
 class TestAdaptersOnLocalRows(unittest.TestCase):
@@ -847,6 +857,11 @@ class TestCompileRegions(unittest.TestCase):
         # Autotuning these GEMMs asks more shared memory than sm90 has, so a
         # compiled region containing them fails to build.
         self.assertTrue(Magi2MultiHeadExperts.forward._torchdynamo_disable)
+
+    def test_sink_attention_is_opaque_to_dynamo(self):
+        # Lazy FA backend resolution is untraceable and compiling forces
+        # resolve_pipeline_groups to 1.
+        self.assertTrue(Magi2SinkAttention.forward._torchdynamo_disable)
 
     def test_refiner_compiles_whole_blocks_only(self):
         # Both DiTs are compiled, so an empty condition list would make the
@@ -1449,6 +1464,32 @@ class TestSinkAttentionBackend(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "FlashAttention"):
                 attention._ensure_impl(torch.bfloat16)
+
+    def test_odd_head_bf16_group_sinks_are_four_byte_aligned(self):
+        """Odd-head bf16 slices start at a 2B offset unless copied; FA4 requires 4B alignment."""
+        attention = Magi2SinkAttention(num_heads=6, head_dim=128, sink_token_num=1).to(
+            torch.bfloat16
+        )
+        with torch.no_grad():
+            attention.sinks.copy_(torch.arange(6, dtype=torch.bfloat16).view(1, 6))
+        with (
+            mock.patch.object(
+                magi2_preview, "get_attn_backend", return_value=FlashAttentionBackend
+            ),
+            mock.patch.object(
+                magi2_preview,
+                "get_ulysses_parallel_world_size",
+                return_value=1,
+            ),
+        ):
+            impls = attention._ensure_group_impls(torch.bfloat16, groups=2)
+        for g, impl in enumerate(impls):
+            self.assertEqual(impl.sinks.data_ptr() % 4, 0)
+            self.assertTrue(impl.sinks.is_contiguous())
+            self.assertTrue(
+                torch.equal(impl.sinks, attention.sinks[0, g * 3 : (g + 1) * 3])
+            )
+            self.assertTrue(impl.packed_trailing_padding)
 
 
 class TestTextEncoderSourceRank(unittest.TestCase):
