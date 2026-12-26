@@ -1872,7 +1872,6 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
         )
         for field in (
             "graph_write_locs",
-            "graph_compressed_page_table",
             "graph_compressed_lengths",
             "decode_logical_positions",
             "pending_ring_slots",
@@ -1881,6 +1880,13 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
             kernel_buf = getattr(kernel_metadata.indexer_metadata, field)
             host_buf = getattr(host_metadata.indexer_metadata, field)
             assert torch.equal(kernel_buf, host_buf), (mode, field)
+        kernel_table = kernel_metadata.indexer_metadata.graph_compressed_page_table
+        host_table = host_metadata.indexer_metadata.graph_compressed_page_table
+        for row_idx, length in enumerate(kernel_metadata.sequence_lengths.tolist()):
+            active_pages = min(max_pages, (max(length, 0) + full_page - 1) // full_page)
+            assert torch.equal(
+                kernel_table[row_idx, :active_pages], host_table[row_idx, :active_pages]
+            ), (mode, row_idx, active_pages)
 
     # Decode: lengths straddling boundaries (256 is a boundary, others not).
     run_case(mode=0, bs=4, num_rows=4, seq_lens_list=[255, 256, 257, 512], extend_len=0)
@@ -2165,10 +2171,112 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
                 out.row_req_pool_indices, ref.row_req_pool_indices, rtol=0, atol=0
             )
             for key, value in vars(out.indexer_metadata).items():
-                if isinstance(value, torch.Tensor):
-                    torch.testing.assert_close(
-                        value, getattr(ref.indexer_metadata, key), rtol=0, atol=0
-                    )
+                if not isinstance(value, torch.Tensor):
+                    continue
+                ref_value = getattr(ref.indexer_metadata, key)
+                if key == "graph_compressed_page_table":
+                    for row_idx, length in enumerate(out.sequence_lengths.tolist()):
+                        active = min(
+                            pages, (max(length, 0) + full_page - 1) // full_page
+                        )
+                        torch.testing.assert_close(
+                            value[row_idx, :active],
+                            ref_value[row_idx, :active],
+                            rtol=0,
+                            atol=0,
+                        )
+                else:
+                    torch.testing.assert_close(value, ref_value, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_rows", [2, 512])
+@pytest.mark.parametrize("max_pages", [256, 1024])
+def test_qsa_graph_metadata_bounds_active_pages(num_rows, max_pages):
+    """Verify active pages match req_to_token and inactive tail slots stay untouched
+    across both multi-CTA (low-row) and single-CTA (high-row) grids."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention.qsa.graph_metadata import (
+        _num_sms,
+        _page_grid,
+        launch_graph_metadata,
+    )
+
+    device = "cuda"
+    ratio, full_page = 4, 64
+    pool = SimpleNamespace(
+        qsa_compress_ratio=ratio,
+        qsa_ring_size=2 * ratio,
+        qsa_compressed_page_size=full_page // ratio,
+    )
+    req_to_token = torch.arange(
+        (num_rows + 1) * max_pages * full_page, dtype=torch.int32, device=device
+    ).reshape(num_rows + 1, -1)
+    # For low-row multi-CTA grids, ensure both rows span >1 page block (128 pages)
+    # so secondary Y-CTAs perform real copies; for high-row single-CTA grids, mix
+    # short (<1 block), exact-block, multi-block, and saturated rows.
+    if num_rows == 2:
+        seq_list = [8193, max_pages * full_page - 128]
+    else:
+        pattern = [1, 64, 512, 8192, 12288, min(max_pages * full_page, 20000)]
+        seq_list = [pattern[i % len(pattern)] for i in range(num_rows)]
+    seq_lens = torch.tensor(seq_list, dtype=torch.int32, device=device)
+    req_pool_indices = torch.arange(1, num_rows + 1, dtype=torch.int32, device=device)
+    sentinel = -7
+    page_table = torch.full(
+        (num_rows, max_pages), sentinel, dtype=torch.int32, device=device
+    )
+    indexer = SimpleNamespace(
+        graph_compressed_lengths=torch.empty(
+            num_rows, dtype=torch.int32, device=device
+        ),
+        graph_write_locs=torch.empty(num_rows, dtype=torch.int32, device=device),
+        graph_compressed_page_table=page_table,
+        decode_logical_positions=torch.empty(
+            num_rows, dtype=torch.int32, device=device
+        ),
+        pending_ring_slots=torch.empty(num_rows, dtype=torch.int64, device=device),
+        graph_ring_group_locs=torch.empty(
+            (num_rows, ratio), dtype=torch.int32, device=device
+        ),
+        graph_prefix_lengths=torch.empty(num_rows, dtype=torch.int32, device=device),
+        compress_ratio=ratio,
+    )
+    metadata = SimpleNamespace(
+        sequence_lengths=torch.empty(num_rows, dtype=torch.int32, device=device),
+        row_req_pool_indices=torch.empty(num_rows, dtype=torch.int32, device=device),
+        indexer_metadata=indexer,
+    )
+    launch_graph_metadata(
+        mode=0,
+        bs=num_rows,
+        num_rows=num_rows,
+        seq_lens=seq_lens,
+        req_pool_indices=req_pool_indices,
+        extend_lens=None,
+        extend_len=0,
+        num_padding=0,
+        metadata=metadata,
+        req_to_token=req_to_token,
+        pool=pool,
+    )
+    dev_idx = req_to_token.device.index or 0
+    grid_y = _page_grid(num_rows, max_pages, req_to_token.device)
+    if num_rows == 2 and _num_sms(dev_idx) >= 4:
+        assert grid_y > 1
+    elif num_rows >= _num_sms(dev_idx):
+        assert grid_y == 1
+    expected_full = (
+        req_to_token[req_pool_indices.long(), ::full_page] // full_page
+    ).clamp_min(0)
+    active_pages = ((seq_lens.clamp_min(0) + full_page - 1) // full_page).clamp_max(
+        max_pages
+    )
+    cols = torch.arange(max_pages, device=device)[None, :]
+    active_mask = cols < active_pages[:, None]
+    assert torch.equal(page_table[active_mask], expected_full[active_mask])
+    if (~active_mask).any():
+        assert (page_table[~active_mask] == sentinel).all()
 
 
 @pytest.mark.parametrize("strided", [False, True])
