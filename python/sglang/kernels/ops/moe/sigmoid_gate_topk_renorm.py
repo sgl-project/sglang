@@ -128,7 +128,7 @@ def _sigmoid_gate_topk_renorm_kernel(
     # routed-weight / index stores are dead -- emit just the packed (id<<16 | bf16 w).
     if RETURN_PACKED_TOPK:
         weights_bits = weights.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32)
-        packed = (y_indices.to(tl.int32) << 16) | weights_bits
+        packed = (y_indices.to(tl.int32) << 16) | (weights_bits & 0xFFFF)
         tl.store(
             packed_indices_ptr + offs_m[:, None] * K + offs_a[None, :],
             packed,
