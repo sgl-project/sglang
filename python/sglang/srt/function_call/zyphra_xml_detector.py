@@ -473,6 +473,37 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
                 logger.warning("Dropping undeclared or invalid tool call: %s", name)
         return calls if pos else None
 
+    def _find_fallback_end(self, text: str, content: int, limit: int) -> int:
+        """Return the earliest ``</zyphra_tool_call>`` not inside a valid closed ``<parameter=...>``."""
+        end_tag = self.tool_call_end_token
+        param_prefix = self.parameter_prefix
+        param_end = self.parameter_end_token
+        cursor = content
+        while cursor < limit:
+            end_idx = text.find(end_tag, cursor, limit)
+            param_idx = text.find(param_prefix, cursor, limit)
+            if end_idx < 0:
+                return -1
+            if param_idx < 0 or end_idx < param_idx:
+                return end_idx
+            key_start = param_idx + len(param_prefix)
+            gt_idx = text.find(">", key_start, limit)
+            if gt_idx < 0:
+                return end_idx
+            key = text[key_start:gt_idx]
+            if not key.strip() or "<" in key:
+                cursor = key_start
+                continue
+            val_start = gt_idx + 1
+            close_param = text.find(param_end, val_start, limit)
+            if close_param < 0:
+                return text.find(end_tag, val_start, limit)
+            value = text[val_start:close_param]
+            if param_prefix in value or self.tool_call_prefix in value:
+                return text.find(end_tag, val_start, limit)
+            cursor = close_param + len(param_end)
+        return -1
+
     def _parse(
         self, text: str, tools: List[Tool], *, streaming: bool, next_index: int
     ) -> StreamingParseResult:
@@ -518,6 +549,9 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
                 text[content:end], tools, next_index + len(calls)
             )
             if parsed is None:
+                fallback_end = self._find_fallback_end(text, content, end)
+                if 0 <= fallback_end < end:
+                    pos = fallback_end + len(end_tag)
                 normal.append(text[start:pos])
             else:
                 calls.extend(parsed)

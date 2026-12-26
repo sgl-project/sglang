@@ -251,6 +251,62 @@ class TestZyphraXmlDetector(CustomTestCase):
             json.loads(s_calls[0].parameters), {"path": "ok.txt", "text": "</function>"}
         )
 
+        # Missing </parameter> in an earlier call must not swallow a following valid call.
+        for first_path in ("a.txt", "a</zyphra_tool_call>.txt"):
+            broken_first = (
+                "<zyphra_tool_call>\n"
+                "<function=write_file>\n"
+                f"<parameter=path>\n{first_path}\n</parameter>\n"
+                "<parameter=text>\nhello\n"
+                "</function>\n"
+                "</zyphra_tool_call>"
+            )
+            good_second = (
+                "<zyphra_tool_call>\n"
+                "<function=write_file>\n"
+                "<parameter=path>\nb.txt\n</parameter>\n"
+                "<parameter=text>\nsecond ok\n</parameter>\n"
+                "</function>\n"
+                "</zyphra_tool_call>"
+            )
+            combined = broken_first + "\n" + good_second
+
+            with self.subTest(first_path=first_path, mode="non_stream"):
+                parser = FunctionCallParser(tools=tools, tool_call_parser="zyphra_xml")
+                normal, calls = parser.parse_non_stream(combined)
+                self.assertEqual(normal, broken_first + "\n")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].name, "write_file")
+                self.assertEqual(
+                    json.loads(calls[0].parameters),
+                    {"path": "b.txt", "text": "second ok"},
+                )
+
+            for chunk_size in (1, 4, 13):
+                with self.subTest(first_path=first_path, chunk_size=chunk_size):
+                    parser = FunctionCallParser(
+                        tools=tools, tool_call_parser="zyphra_xml"
+                    )
+                    s_norm, s_calls = [], []
+                    for idx in range(0, len(combined), chunk_size):
+                        nt, items = parser.parse_stream_chunk(
+                            combined[idx : idx + chunk_size]
+                        )
+                        if nt:
+                            s_norm.append(nt)
+                        s_calls.extend(items)
+                    nt_end, items_end = parser.parse_stream_end()
+                    if nt_end:
+                        s_norm.append(nt_end)
+                    s_calls.extend(items_end)
+                    self.assertEqual("".join(s_norm), broken_first + "\n")
+                    self.assertEqual(len(s_calls), 1)
+                    self.assertEqual(s_calls[0].name, "write_file")
+                    self.assertEqual(
+                        json.loads(s_calls[0].parameters),
+                        {"path": "b.txt", "text": "second ok"},
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
