@@ -156,6 +156,11 @@ class TestGfx1250DefaultLayouts(CustomTestCase):
 class TestGfx1250InboxRanges(CustomTestCase):
     """Size-only decisions of the gfx1250 inbox and all-gather (no GPU)."""
 
+    def setUp(self):
+        super().setUp()
+        # Earlier tests in the same process may leave CUDA as the default device.
+        self.enterContext(torch.device("cpu"))
+
     @staticmethod
     def comm(world_size, gather_max=car_v2._GATHER_MAX):
         comm = object.__new__(car_v2.CustomAllReduceV2)
