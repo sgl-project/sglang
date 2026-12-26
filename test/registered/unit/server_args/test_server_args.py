@@ -1080,6 +1080,23 @@ class TestPrepareServerArgs(CustomTestCase):
                 ["--model-path", "dummy", "--sampling-mask-max-tokens", "0"]
             ).resolve_once()
 
+    def test_context_length_rejects_values_that_leave_no_request_room(self):
+        """An explicit --context-length below 2 must be rejected during
+        argument resolution, before model loading: the KV cache pool is sized
+        with context_length - 1, so 0 divides by zero in resolve_max_num_reqs
+        and 1 trips a bare 'Memory pool size is too small' assertion after
+        weights are already on the GPU."""
+        for value in (0, 1, -5):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    ValueError, "--context-length must be at least 2"
+                ),
+            ):
+                ServerArgs(model_path="dummy", context_length=value).resolve_once()
+        ServerArgs(model_path="dummy", context_length=2).resolve_once()
+        ServerArgs(model_path="dummy", context_length=1024).resolve_once()
+
     def test_removed_options_name_their_replacement(self):
         """An environment variable that no longer works stops startup with a
         message naming what to use instead; so does a legacy `SGL_` prefix of a
