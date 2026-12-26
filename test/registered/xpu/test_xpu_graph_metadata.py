@@ -121,11 +121,12 @@ def _make_xpu_attention_backend(**backend_kwargs):
 
 
 class TestXPUGraphMetadata(CustomTestCase):
-    @unittest.skipUnless(torch.xpu.is_available(), "requires an XPU")
     def test_full_prefill_swa_page_table_with_multi_token_page_size_and_boundary_masking(
         self,
     ):
         """Map live token slots before division and clear padding on every replay."""
+        if not torch.xpu.is_available():
+            self.skipTest("requires an XPU")
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.attention_chunk_size = None
         backend.use_sliding_window_kv_pool = True
