@@ -80,7 +80,11 @@ def calc_metrics(requests: list[RequestStats]) -> dict:
     queue_durs = []
     dispatch_wait_durs = []
     arrival_to_prefill_durs = []
-    output_token_timestamps = []
+    # Only store seconds with output, even when requests are hours apart.
+    first_created_time = min(
+        (req.created_time for req in requests if req.is_complete()), default=0.0
+    )
+    output_tokens_per_s: dict[int, int] = {}
     concurrency_events = []
     for req in requests:
         if not req.is_complete():
@@ -100,7 +104,8 @@ def calc_metrics(requests: list[RequestStats]) -> dict:
         token_timestamp = req.created_time
         for token_latency in req.gen_token_latencies:
             token_timestamp += token_latency
-            output_token_timestamps.append(token_timestamp)
+            bucket = int(token_timestamp - first_created_time)
+            output_tokens_per_s[bucket] = output_tokens_per_s.get(bucket, 0) + 1
         concurrency_events.append((req.created_time, 1))
         concurrency_events.append((req.last_event_time, -1))
         total_dur_s = max(total_dur_s, req.last_event_time)
@@ -117,17 +122,7 @@ def calc_metrics(requests: list[RequestStats]) -> dict:
         total_dur_s=total_dur_s,
     )
 
-    max_output_tokens_per_s = 0.0
-    if output_token_timestamps:
-        first_created_time = min(
-            req.created_time for req in requests if req.is_complete()
-        )
-        num_buckets = int(max(output_token_timestamps) - first_created_time) + 1
-        output_tokens_per_s = np.zeros(max(num_buckets, 1))
-        for timestamp in output_token_timestamps:
-            bucket = int(timestamp - first_created_time)
-            output_tokens_per_s[bucket] += 1
-        max_output_tokens_per_s = float(np.max(output_tokens_per_s))
+    max_output_tokens_per_s = float(max(output_tokens_per_s.values(), default=0))
 
     max_concurrent_requests = 0
     current_concurrent_requests = 0
