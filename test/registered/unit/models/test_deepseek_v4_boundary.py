@@ -15,6 +15,26 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
+class TestLaggedResidual(unittest.TestCase):
+    def test_rewrite_after_consumption_preserves_only_the_mix(self):
+        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+
+        rows = torch.randn(3, 4, 8)
+        pre = torch.randn(3, 4)
+        state = boundary.mhc.HcState(rows, pre, input=object(), stats=object())
+        batch = SimpleNamespace()
+        residual_batch.set_written(state, batch)
+        value, restore = boundary.read_residual(state, batch)
+        self.assertIs(value, rows)
+        state.release()
+        replacement = rows + 1
+        restored = restore(replacement)
+        self.assertIs(restored.residual, replacement)
+        self.assertIs(restored.pre, pre)
+        self.assertIsNone(restored.input)
+        self.assertIsNone(restored.stats)
+
+
 class TestMoeFinalizeSharedAdd(unittest.TestCase):
     def test_replicated_shared_is_added_after_the_sum(self):
         routed = torch.tensor([[1.0, 1.0]], dtype=torch.bfloat16)

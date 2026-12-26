@@ -390,6 +390,17 @@ def materialize(hidden_states, batch, *, consume=True, next=None):
     return result
 
 
+def read_residual(hidden_states, batch):
+    """Expose the V4.1 residual and a constructor for replacement rows.
+
+    The next combine releases the original HcState. Keep its lagged mixing
+    coefficients independently, without retaining the old rows or reusing
+    the normalized input and statistics derived from them.
+    """
+    state = materialize(hidden_states, batch)
+    return state.residual, partial(mhc.HcState, pre=state.pre)
+
+
 def stages(config, layer_id, *, layer=None):
     from sglang.srt.layers.layer_boundary.layout import token_axis_sizes
 
