@@ -11,7 +11,9 @@ import torch
 from torch import nn
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.quantization.unquant import Bf16GemmBackend
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _model_load_weights_direct,
 )
@@ -78,13 +80,18 @@ class TestQuantizeNvfp4(CustomTestCase):
 
 class TestNvfp4DraftLmHead(CustomTestCase):
     def test_marlin_matches_dequantized_reference(self):
-        source = _head()
+        for cols in (2048, 3072):
+            with self.subTest(cols=cols):
+                self._check_marlin(cols)
+
+    def _check_marlin(self, cols):
+        source = _head(cols=cols)
         head = make_nvfp4_draft_lm_head(source)
         packed, block_scales, global_scale = quantize_nvfp4(source.weight.data)
         deq = _dequantize(packed, block_scales, global_scale)
         self.assertTrue(should_apply_lm_head_quant_method(head, head.quant_method))
         for rows in (1, 4, 8):
-            x = torch.randn(rows, 2048, device="cuda").to(torch.bfloat16)
+            x = torch.randn(rows, cols, device="cuda").to(torch.bfloat16)
             out = head.quant_method.apply(head, x).float()
             ref = x.float() @ deq.T
             self.assertEqual(out.shape, (rows, 4096))
@@ -227,7 +234,67 @@ class TestDraftHeadPlacement(CustomTestCase):
                 with mock.patch(
                     "torch.cuda.get_device_capability", return_value=capability
                 ):
-                    self.assertIs(nvfp4_draft_lm_head_applies(head), expected)
+                    self.assertIs(
+                        nvfp4_draft_lm_head_applies(
+                            head, draft_arch="Qwen4ExpForCausalLMMTP"
+                        ),
+                        expected,
+                    )
+
+    def test_mistral_nano_full_vocab(self):
+        def applies(arch="Mistral5ForCausalLMMTP"):
+            return nvfp4_draft_lm_head_applies(head, draft_arch=arch)
+
+        head = _head(rows=8, cols=3072)
+        weight = head.weight[:1].expand(262144, -1)
+        head.weight = nn.Parameter(weight, requires_grad=False)
+        with (
+            mock.patch(
+                "sglang.srt.layers.vocab_parallel_embedding.ParallelLMHead", nn.Module
+            ),
+            mock.patch(
+                "sglang.srt.layers.quantization.unquant.sm120_qwen_request_rows",
+                return_value=0,
+            ),
+            mock.patch(
+                "sglang.srt.layers.quantization.unquant.get_bf16_gemm_backend",
+                return_value=Bf16GemmBackend.AUTO,
+            ) as backend,
+            mock.patch("sglang.srt.runtime_context.get_exec") as execution,
+            mock.patch("sglang.srt.runtime_context.get_parallel") as parallel,
+            mock.patch("sglang.srt.runtime_context.get_schedule") as schedule,
+            mock.patch("torch.cuda.get_device_capability", return_value=(12, 0)) as sm,
+            envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.override(False),
+        ):
+            deterministic = execution.return_value.deterministic
+            deterministic.enable_deterministic_inference = False
+            parallel.return_value.tp_size = 1
+            schedule.return_value.max_running_requests = 129
+            self.assertFalse(applies("MistralLarge5MTP"))
+            schedule.return_value.max_running_requests = 128
+            self.assertTrue(applies())
+            self.assertTrue(applies("MistralLarge5MTP"))
+            sm.reset_mock()
+            self.assertFalse(applies("OtherMTP"))
+            sm.assert_not_called()
+            with envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.override(True):
+                self.assertFalse(applies())
+            sm.return_value = (12, 1)
+            self.assertFalse(applies())
+            sm.return_value = (12, 0)
+            parallel.return_value.tp_size = 2
+            self.assertFalse(applies())
+            parallel.return_value.tp_size = 1
+            deterministic.enable_deterministic_inference = True
+            self.assertFalse(applies())
+            deterministic.enable_deterministic_inference = False
+            backend.return_value = Bf16GemmBackend.TORCH
+            self.assertFalse(applies())
+            backend.return_value = Bf16GemmBackend.AUTO
+            head.weight = nn.Parameter(weight[:32768], requires_grad=False)
+            self.assertFalse(applies())
+            del head.weight
+            self.assertFalse(applies())
 
 
 if __name__ == "__main__":

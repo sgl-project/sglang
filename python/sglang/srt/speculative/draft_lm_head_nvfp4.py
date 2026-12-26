@@ -54,18 +54,36 @@ def derived_weights_region(
     )
 
 
-def nvfp4_draft_lm_head_applies(head: nn.Module) -> bool:
-    """A BF16 ParallelLMHead of a Qwen draft on SM 12.0 (not 12.1), unless disabled."""
-    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
+    from sglang.srt.layers.quantization.unquant import (
+        get_bf16_gemm_backend,
+        sm120_qwen_request_rows,
+    )
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 
-    return (
-        not envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
-        and sm120_qwen_request_rows() > 0
-        and isinstance(head, ParallelLMHead)
-        and head.weight.dtype == torch.bfloat16
-        and head.weight.is_cuda
-        and torch.cuda.get_device_capability(head.weight.device) == (12, 0)
+    is_qwen = sm120_qwen_request_rows() > 0
+    if not is_qwen and draft_arch not in ("Mistral5ForCausalLMMTP", "MistralLarge5MTP"):
+        return False
+    if envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get() or not isinstance(
+        head, ParallelLMHead
+    ):
+        return False
+    weight = getattr(head, "weight", None)
+    if (
+        weight is None
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or torch.cuda.get_device_capability(weight.device) != (12, 0)
+    ):
+        return False
+
+    return is_qwen or (
+        weight.shape == (262144, 3072)
+        and get_parallel().tp_size == 1
+        and 0 < (get_schedule().max_running_requests or 0) <= 128
+        and get_bf16_gemm_backend().is_auto()
+        and not get_exec().deterministic.enable_deterministic_inference
     )
 
 

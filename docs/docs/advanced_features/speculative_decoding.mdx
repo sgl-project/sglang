@@ -487,6 +487,8 @@ sglang serve \
     --log-level warning
 ```
 
+On SM120, Mistral 5 Nano can use a private NVFP4 copy of the full BF16 `lm_head` for MTP at TP=1 with `--max-running-requests` up to 128. The target keeps its BF16 head. Set `SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4=1` to disable the copy.
+
 For DSA-based MTP, draft workers default to the `sgl-kernel` top-k backend. Use `--speculative-dsa-topk-backend` to override the draft independently of `--dsa-topk-backend` for the target model.
 
 **Send a request:**
