@@ -162,6 +162,7 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                 loaded.append((loaded_weight, candidate, shard_id, expert_id))
 
         class DraftModel:
+            prefill_kv_only = False
             num_fused_shared_experts = 1
             confidence_head = None
 
