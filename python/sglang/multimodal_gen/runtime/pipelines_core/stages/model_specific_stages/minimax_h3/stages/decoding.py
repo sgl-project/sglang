@@ -813,9 +813,14 @@ class MiniMaxH3DecodingStage(DecodingStage):
                             if stream is not None:
                                 stream(decoded)
                         else:
-                            decoded = video_decode(
-                                visual_decode_latent, **decode_kwargs
-                            )
+                            with selected_video_vae.use_decoder_fp8(
+                                batch.sampling_params.quality == "high"
+                                and server_args.component_quantizations.get("video_vae")
+                                == "fp8"
+                            ):
+                                decoded = video_decode(
+                                    visual_decode_latent, **decode_kwargs
+                                )
                     # before closing the encoder, whose x264 and mux tail it overlaps
                     if overlap_audio:
                         owner_audio, output_audio_waveform, owner_exception = (

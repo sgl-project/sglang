@@ -182,8 +182,8 @@ pipeline's registered module name:
 | Replace only its weights | `--component-weights-paths.<component> {WEIGHTS}` | `--<component>-weights-path {WEIGHTS}` | Retain the base component configuration and replace its weights |
 | Select component precision | `--component-precisions.<component> {DTYPE}` | — | Use a loader-supported exact parameter and execution dtype |
 | Direct-load an eligible component | `--component-direct-gpu-weight-loading.<component>` | None | Set `false` to force normal loading or `true` to request direct GPU loading for a resident component. |
-| Quantize an unquantized component online | `--component-quantizations.<component> {METHOD}` | `--<component>-quantization {METHOD}` | Apply a method supported by that component's native loader |
-| Keep selected component layers unquantized | `--component-quantization-ignored-layers.<component> {PATTERN...}` | None | Pass component-local ignored-layer patterns to its online quantizer |
+| Quantize an unquantized component online | `--component-quantizations.<component> {METHOD}` | `--<component>-quantization {METHOD}` | Apply a method supported by that component's native loader. For [MiniMax-H3's video decoder](/cookbook/diffusion/MiniMax/MiniMax-H3#advanced-fp8-video-vae-decoder-for-high-quality), `fp8` applies only to `quality="high"`; `exact` and `lossless` keep the original weights. |
+| Keep selected component layers unquantized | `--component-quantization-ignored-layers.<component> {PATTERN...}` | None | Pass component-local ignored-layer patterns to its online quantizer; unsupported for MiniMax-H3's video VAE |
 
 On a single NVIDIA B200, the native MiniMax-H3 video VAE and Wan2.1 480p
 T2V/I2V VAEs automatically load local FP32 weights through a CPU file mapping,

@@ -78,6 +78,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
+from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
 from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import DiffusersPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
@@ -190,7 +191,7 @@ def _validate_weight_files(
 def _validate_weight_update_source(
     module: torch.nn.Module, *, weights_path: str | None
 ) -> None:
-    if isinstance(module, (BaseDiT, TextEncoder)):
+    if isinstance(module, (BaseDiT, TextEncoder, MiniMaxH3VideoVAE)):
         module.validate_weight_update_source(weights_path=weights_path)
 
 

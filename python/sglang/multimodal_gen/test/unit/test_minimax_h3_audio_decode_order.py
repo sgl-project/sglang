@@ -25,7 +25,13 @@ def decoder_setup(monkeypatch):
             kwargs["on_frames"](frames)
         return frames.clone()
 
+    def use_decoder_fp8(enabled):
+        if enabled:
+            events.append("fp8")
+        return nullcontext()
+
     video_vae = SimpleNamespace(
+        use_decoder_fp8=use_decoder_fp8,
         training=False,
         decode_base=decode_video,
         processor=SimpleNamespace(revert_tensor=lambda x, **kwargs: x),
@@ -78,8 +84,22 @@ def decoder_setup(monkeypatch):
     return stage, batch, args, frames, events
 
 
-def test_audio_decoded_first_is_shared_after_the_video(monkeypatch, decoder_setup):
+@pytest.mark.parametrize(
+    "quality,dwd,expected",
+    [
+        ("lossless", False, ["audio", "video", "share"]),
+        ("high", False, ["audio", "fp8", "video", "share"]),
+        ("high", True, ["audio", "share"]),
+    ],
+)
+def test_audio_decoded_first_is_shared_after_the_video(
+    monkeypatch, decoder_setup, quality, dwd, expected
+):
     stage, batch, args, frames, events = decoder_setup
+    args.component_quantizations = {"video_vae": "fp8"}
+    batch.sampling_params.quality = quality
+    if dwd:
+        batch.extra[decoding.MINIMAX_H3_DWD_PIXELS_EXTRA_KEY] = frames
     waveform = torch.randn(2, 1, 16)
     payload = {"waveform": waveform, "sample_rate": 32000}
     monkeypatch.setattr(stage, "_overlaps_audio_decode", lambda _args: False)
@@ -97,7 +117,7 @@ def test_audio_decoded_first_is_shared_after_the_video(monkeypatch, decoder_setu
         decoding, "streamed_video_output_path", lambda *args, **kwargs: None
     )
     output = stage.forward(batch, args)
-    assert events == ["audio", "video", "share"]
+    assert events == expected
     stage._audio_tile_plan.assert_called_once_with(False)
     assert torch.equal(output.output, frames)
     assert torch.equal(output.audio, waveform.permute(1, 0, 2))

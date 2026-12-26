@@ -91,6 +91,12 @@ _EXPORTS: dict[str, str] = {
     "fused_layernorm_modulate_raw": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
     "fused_qk_head_layernorm": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
     "is_plain_layer_norm": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
+    "can_use_minimax_h3_vae_residual_layernorm": "norm.minimax_h3_vae_residual_norm_jit",
+    "can_use_minimax_h3_vae_residual_rmsnorm_fp8": "norm.minimax_h3_vae_residual_norm_jit",
+    "can_use_minimax_h3_vae_rmsnorm_fp8": "norm.minimax_h3_vae_residual_norm_jit",
+    "minimax_h3_vae_residual_layernorm": "norm.minimax_h3_vae_residual_norm_jit",
+    "minimax_h3_vae_residual_rmsnorm_fp8": "norm.minimax_h3_vae_residual_norm_jit",
+    "minimax_h3_vae_rmsnorm_fp8": "norm.minimax_h3_vae_residual_norm_jit",
     "can_defer_xpu_gated_residual": "norm.layernorm_modulate_xpu_triton",
     "can_use_xpu_layernorm_modulate": "norm.layernorm_modulate_xpu_triton",
     "xpu_gated_resnorm": "norm.layernorm_modulate_xpu_triton",
@@ -241,6 +247,8 @@ _EXPORTS: dict[str, str] = {
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
+    "can_use_silu_mul_quant_fp8": "quantization.silu_mul_quant_fp8_jit",
+    "silu_mul_quant_fp8": "quantization.silu_mul_quant_fp8_jit",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
@@ -630,6 +638,13 @@ _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
 )
 _register("minimax_h3_vae_denorm_clamp", KernelBackend.JIT, spec.CUDA_SM100_PLUS)
+for _symbol in (
+    "minimax_h3_vae_rmsnorm_fp8",
+    "minimax_h3_vae_residual_rmsnorm_fp8",
+    "minimax_h3_vae_residual_layernorm",
+    "silu_mul_quant_fp8",
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_SM100_PLUS)
 _register("h3_vae_assemble_tiles", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("pack_qkv_destination_major", KernelBackend.TRITON)
 _register(
