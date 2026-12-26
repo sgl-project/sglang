@@ -321,6 +321,19 @@ def _incomplete_tool_call_indices(parser) -> set[int]:
     return getattr(detector, "incomplete_tool_call_indices", set())
 
 
+def _incomplete_streamed_call_indices(parser) -> set[int]:
+    """The incomplete calls among those the client got, by their sent index."""
+    incomplete = _incomplete_tool_call_indices(parser)
+    if (
+        not incomplete
+        or not isinstance(parser, FunctionCallParser)
+        or parser.parallel_tool_calls
+    ):
+        return incomplete
+    sent = {parser.sent_tool_index(index) for index in incomplete}
+    return {index for index in sent if index is not None}
+
+
 def normalize_tool_content(role: str, content):
     """Normalize tool message content from OpenAI array format to plain string.
 
@@ -4174,7 +4187,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if (
                     has_tool_calls.get(idx, False)
                     and finish_reason_type == "stop"
-                    and not _incomplete_tool_call_indices(parser_dict.get(idx))
+                    and not _incomplete_streamed_call_indices(parser_dict.get(idx))
                 ):
                     final_finish_reason = "tool_calls"
 
@@ -4796,6 +4809,7 @@ class OpenAIServingChat(OpenAIServingBase):
                             self.reasoning_parser == "kimi_k3"
                             and request.separate_reasoning
                         ),
+                        parallel_tool_calls=request.parallel_tool_calls,
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -5021,6 +5035,7 @@ class OpenAIServingChat(OpenAIServingBase):
         stop_token_ids: Sequence[int] | None = None,
         answer_or_tools: bool = False,
         strip_answer_framing: bool = True,
+        parallel_tool_calls: bool = True,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -5039,6 +5054,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 constrained=constrained,
                 answer_or_tools=answer_or_tools,
                 strip_answer_framing=strip_answer_framing,
+                parallel_tool_calls=parallel_tool_calls,
             )
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
@@ -5582,6 +5598,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tool_choice=request.tool_choice,
                         prefix=request._response_parser_prefix,
                         constrained=constrained,
+                        parallel_tool_calls=request.parallel_tool_calls,
                     )
                     use_native_parser = probe.owns_tool_format()
                 if use_native_parser:
@@ -5600,6 +5617,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         self.reasoning_parser == "kimi_k3"
                         and request.separate_reasoning
                     ),
+                    parallel_tool_calls=request.parallel_tool_calls,
                 )
 
         parser = parser_dict[index]
@@ -5775,6 +5793,13 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
             return None
+        sent_index = tool_index
+        if isinstance(parser, FunctionCallParser):
+            if parser.last_streamed_call_dropped():
+                return None
+            sent_index = parser.sent_tool_index(tool_index)
+            if sent_index is None:
+                return None
 
         # Get expected vs actual arguments
         expected_args = detector.prev_tool_call_arr[tool_index].get("arguments", {})
@@ -5795,7 +5820,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # Create tool call chunk with remaining arguments
             tool_call = ToolCall(
                 id=None,  # No ID for argument deltas
-                index=tool_index,
+                index=sent_index,
                 function=FunctionResponse(
                     name=None,  # No name for argument deltas
                     arguments=remaining_call,

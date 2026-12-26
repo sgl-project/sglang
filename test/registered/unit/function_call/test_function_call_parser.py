@@ -1,5 +1,6 @@
 import functools
 import json
+import re
 import unittest
 import warnings
 from unittest.mock import patch
@@ -8,10 +9,12 @@ import xgrammar as xgr
 
 from sglang.srt.entrypoints.openai.protocol import (
     Function,
+    LegacyStructuralTagResponseFormat,
     Tool,
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.cohere_command4_detector import CohereCommand4Detector
 from sglang.srt.function_call.core_types import StreamingParseResult
@@ -6043,6 +6046,184 @@ class TestRemovedToolCallParser(unittest.TestCase):
             ValueError, "qwen25 was removed in SGLang 1.0; use qwen"
         ):
             FunctionCallParser([], "qwen25")
+
+
+class TestParallelToolCallsFalse(unittest.TestCase):
+    """parallel_tool_calls=False must cap an unconstrained (tool_choice=auto)
+    turn at one tool call, in both the non-streaming and streaming paths."""
+
+    TEXT = (
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Hanoi"}}\n'
+        "</tool_call>\n"
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Tokyo"}}\n'
+        "</tool_call>"
+    )
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                ),
+            )
+        ]
+
+    def _stream(self, parallel_tool_calls):
+        parser = FunctionCallParser(
+            self.tools, "qwen", parallel_tool_calls=parallel_tool_calls
+        )
+        calls = []
+        for i in range(0, len(self.TEXT), 7):
+            calls += parser.parse_stream_chunk(self.TEXT[i : i + 7])[1]
+        calls += parser.parse_stream_end()[1]
+        args = {}
+        for c in calls:
+            args[c.tool_index] = args.get(c.tool_index, "") + (c.parameters or "")
+        return args
+
+    def test_non_stream_keeps_only_first_call(self):
+        parser = FunctionCallParser(self.tools, "qwen", parallel_tool_calls=False)
+        _, calls = parser.parse_non_stream(self.TEXT)
+        self.assertEqual([json.loads(c.parameters) for c in calls], [{"city": "Hanoi"}])
+
+    def test_required_without_native_tag_keeps_only_first_call(self):
+        """tool_choice=required on a parser with no native structural tag is
+        constrained by the legacy tag, which has no call count limit; so the
+        parsed result is the only place parallel_tool_calls=False holds."""
+        parser = FunctionCallParser(
+            self.tools, "qwen", tool_choice="required", parallel_tool_calls=False
+        )
+        constraint = parser.get_structure_constraint(
+            "required", parallel_tool_calls=False
+        )
+        self.assertIsInstance(constraint[1], LegacyStructuralTagResponseFormat)
+        # Serving parses required output with this parser only if it owns the format.
+        self.assertTrue(parser.owns_tool_format())
+        _, calls = parser.parse_non_stream(self.TEXT)
+        self.assertEqual([json.loads(c.parameters) for c in calls], [{"city": "Hanoi"}])
+
+    def test_non_stream_default_keeps_all_calls(self):
+        parser = FunctionCallParser(self.tools, "qwen")
+        _, calls = parser.parse_non_stream(self.TEXT)
+        self.assertEqual(len(calls), 2)
+
+    def test_stream_keeps_only_first_call(self):
+        args = self._stream(parallel_tool_calls=False)
+        self.assertEqual(
+            {k: json.loads(v) for k, v in args.items()}, {0: {"city": "Hanoi"}}
+        )
+
+    def test_stream_default_keeps_all_calls(self):
+        self.assertEqual(sorted(self._stream(parallel_tool_calls=True)), [0, 1])
+
+    def _streamed_calls(self, parser_name, text):
+        """(index, name, arguments) per opened call, as a client collects them.
+        Special tokens arrive whole, as the detokenizer emits them."""
+        parser = FunctionCallParser(self.tools, parser_name, parallel_tool_calls=False)
+        items = []
+        for chunk in re.findall(r"</?[|｜][^>]*>|[^<]{1,4}|<", text):
+            items += parser.parse_stream_chunk(chunk)[1]
+        items += parser.parse_stream_end()[1]
+        calls = []
+        for item in items:
+            if item.name is not None:
+                calls.append([item.tool_index, item.name, ""])
+            self.assertEqual(item.tool_index, calls[-1][0])
+            calls[-1][2] += item.parameters
+        return [(index, name, json.loads(args)) for index, name, args in calls]
+
+    def test_stream_drops_a_second_call_that_reuses_the_index(self):
+        """pythonic numbers the calls of every bracketed list from 0, so a second
+        list opens another call at the kept call's index."""
+        text = '[get_weather(city="Hanoi")]\n[get_weather(city="Tokyo")]'
+        self.assertEqual(
+            self._streamed_calls("pythonic", text),
+            [(0, "get_weather", {"city": "Hanoi"})],
+        )
+
+    @staticmethod
+    def _deepseekv3_call(name, city):
+        return (
+            f"<｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n```json\n"
+            f'{{"city": "{city}"}}\n```<｜tool▁call▁end｜>'
+        )
+
+    @staticmethod
+    def _deepseekv32_call(name, city):
+        return (
+            f'<｜DSML｜invoke name="{name}">\n'
+            f'<｜DSML｜parameter name="city" string="true">{city}</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>\n"
+        )
+
+    def test_stream_skips_an_undeclared_call_like_non_stream(self):
+        """These detectors stream a call to an undeclared tool that their
+        non-streaming parse drops; it must not take the single call's place."""
+        v3 = self._deepseekv3_call
+        v32 = self._deepseekv32_call
+        cases = {
+            "deepseekv3": "<｜tool▁calls▁begin｜>"
+            + v3("nope", "Hue")
+            + "\n"
+            + v3("get_weather", "Hanoi")
+            + "<｜tool▁calls▁end｜>",
+            "deepseekv32": "<｜DSML｜function_calls>\n"
+            + v32("nope", "Hue")
+            + v32("get_weather", "Hanoi")
+            + "</｜DSML｜function_calls>",
+        }
+        for name, text in cases.items():
+            with self.subTest(parser=name):
+                parser = FunctionCallParser(self.tools, name, parallel_tool_calls=False)
+                _, calls = parser.parse_non_stream(text)
+                self.assertEqual(
+                    [(c.name, json.loads(c.parameters)) for c in calls],
+                    [("get_weather", {"city": "Hanoi"})],
+                )
+                self.assertEqual(
+                    self._streamed_calls(name, text),
+                    [(0, "get_weather", {"city": "Hanoi"})],
+                )
+
+    def test_stream_keeps_an_undeclared_call_that_non_stream_returns(self):
+        """kimi_k2 returns undeclared calls in both modes, so the first one is
+        the call to keep."""
+
+        def call(name, city, index):
+            return (
+                f"<|tool_call_begin|>functions.{name}:{index}"
+                f'<|tool_call_argument_begin|>{{"city": "{city}"}}<|tool_call_end|>'
+            )
+
+        text = (
+            "<|tool_calls_section_begin|>"
+            + call("nope", "Hue", 0)
+            + call("get_weather", "Hanoi", 1)
+            + "<|tool_calls_section_end|>"
+        )
+        parser = FunctionCallParser(self.tools, "kimi_k2", parallel_tool_calls=False)
+        _, calls = parser.parse_non_stream(text)
+        self.assertEqual([c.name for c in calls], ["nope"])
+        self.assertEqual(
+            self._streamed_calls("kimi_k2", text), [(0, "nope", {"city": "Hue"})]
+        )
+
+    def test_stream_drops_arguments_of_a_nameless_second_call(self):
+        """With unknown tools forwarded, cohere_command4 emits an action that has
+        no name; its arguments must not be appended to the kept call's."""
+        text = (
+            '<|START_ACTION|>[{"tool_name": "get_weather", "parameters": '
+            '{"city": "Hanoi"}}, {"parameters": {"city": "Tokyo"}}]<|END_ACTION|>'
+        )
+        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(True):
+            calls = self._streamed_calls("cohere_command4", text)
+        self.assertEqual(calls, [(0, "get_weather", {"city": "Hanoi"})])
 
 
 if __name__ == "__main__":

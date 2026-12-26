@@ -2118,6 +2118,39 @@ def test_serial_web_search_retry_completes(response_serving, stream):
     assert response.output[-1].content[0].text == "done"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "parallel, cities", [(False, ["Hanoi"]), (None, ["Hanoi", "Tokyo"])]
+)
+def test_web_tool_turn_caps_client_calls(response_serving, stream, parallel, cities):
+    """parallel_tool_calls=False returns one client call from a web tool turn,
+    whose parser keeps every call for WebToolBudget."""
+    serving = response_serving()
+    serving.tool_call_parser = "qwen"
+    serving.web_search_backend = Mock()
+    call = '<tool_call>\n{"name":"get_weather","arguments":{"city":"%s"}}\n</tool_call>'
+    turn = "\n".join(call % city for city in ("Hanoi", "Tokyo"))
+
+    async def generate(*args, **kwargs):
+        yield engine_chunk(turn, finish=True)
+
+    serving.tokenizer_manager.generate_request = generate
+    weather = {
+        "type": "function",
+        "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    }
+    request = _browse_request(
+        stream=stream,
+        parallel_tool_calls=parallel,
+        tools=[{"type": "web_search"}, weather],
+    )
+    response = asyncio.run(create_response_result(serving, request))
+
+    assert {item.type for item in response.output} == {"function_call"}
+    assert [meteorjson.loads(c.arguments)["city"] for c in response.output] == cities
+
+
 def test_unservable_web_tool_requests_fail_before_any_turn():
     """A request the web loop cannot serve, from the server it runs on to the
     options it declares, is a 400 before the provider or the engine is asked."""
