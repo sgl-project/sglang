@@ -12,7 +12,8 @@ gfx950 head-dim-256 fresh prefill runs through ``forward_extend``'s own cache wr
 NHD and SHUFFLE 5D, so it reads what that writer stored. The fp8 prefills that
 gather a cached prefix, SHUFFLE 5D and the gfx950 head-dim-256 context chunk, read
 what the pool's own write stored. The unified-attention decode is covered by
-``test_aiter_fp8_q_unified_attention.py``.
+``test_aiter_fp8_q_unified_attention.py``; target verify and draft extend through
+``unified_attention`` also check q's dtype, with an fp8 and a bf16 cache.
 """
 
 import itertools
@@ -36,6 +37,7 @@ register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _RUNNABLE = is_hip()
 if _RUNNABLE:
+    import sglang.srt.layers.attention.aiter_backend as aiter_backend
     from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
     from sglang.kernels.ops.kvcache.shuffle_5d_cache import (
         launch_reshape_and_cache_shuffle_5d,
@@ -621,6 +623,105 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                     _HEAD_DIM**-0.5,
                 )
                 for b, (s, e) in enumerate(zip(offsets, offsets[1:]))
+            ]
+        )
+        self._assert_close(out, expected)
+
+    @unittest.skipUnless(
+        _RUNNABLE and is_gfx95_supported(),
+        "the unified_attention kernel that needs q in the KV dtype is gfx950's",
+    )
+    def test_unified_verify_and_draft_extend_give_q_the_kv_dtype(self):
+        # An fp8 cache takes an fp8 q with its descale (aiter runs a bf16 q on the
+        # Triton kernel instead of the gfx950 one); a bf16 cache keeps a bf16 q.
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DRAFT_EXTEND_V2):
+            for kv_dtype in (fp8_dtype, torch.bfloat16):
+                with self.subTest(forward_mode=mode.name, kv_dtype=kv_dtype):
+                    self._check_unified_spec_attention(mode, kv_dtype)
+
+    def _check_unified_spec_attention(self, forward_mode, kv_dtype):
+        seq_lens = [304, 81, 515]  # KV lengths, this step's tokens included
+        verify = forward_mode == ForwardMode.TARGET_VERIFY
+        new_lens = [4, 4, 4] if verify else [4, 1, 3]  # draft / accepted tokens
+        batch = len(seq_lens)
+        qo_offsets, kv_offsets = _offsets(new_lens), _offsets(seq_lens)
+        q, ((k_fp8, k_deq, k_scale), (v_fp8, v_deq, v_scale)) = self._make_inputs(
+            qo_offsets[-1], kv_offsets[-1]
+        )
+        if kv_dtype == fp8_dtype:
+            k_cache, v_cache = k_fp8, v_fp8
+        else:
+            k_cache, v_cache = k_deq.bfloat16(), v_deq.bfloat16()
+            k_scale = v_scale = None
+
+        backend = self._make_backend(k_cache, v_cache)
+        backend.kv_cache_dtype = kv_dtype
+        # Far from 1, so a q_descale lost on the way shows up in the output.
+        backend.q_scale = torch.full((1,), 4.0, device=_DEVICE)
+        backend._use_unified_verify = backend._use_unified_draft_extend = True
+        backend.use_sliding_window_kv_pool = False
+        backend.max_num_pages = max(seq_lens)
+        backend.device = _DEVICE
+        qo_indptr = torch.tensor(qo_offsets, dtype=torch.int32, device=_DEVICE)
+        metadata = {
+            "qo_indptr": qo_indptr,
+            "max_q_len": max(new_lens),
+            "swa_page_table": None,
+        }
+        if verify:
+            # [requests, pages] table of the KV slots, one token per page.
+            page_table = torch.zeros(
+                batch, max(seq_lens), dtype=torch.int32, device=_DEVICE
+            )
+            for i, (s, e) in enumerate(zip(kv_offsets, kv_offsets[1:])):
+                page_table[i, : e - s] = torch.arange(s, e, device=_DEVICE)
+            metadata.update(
+                kv_indices=page_table, verify_seqused_k=None, verify_seqlen_k=None
+            )
+        else:
+            metadata.update(
+                kv_indices=torch.arange(
+                    kv_offsets[-1], dtype=torch.int32, device=_DEVICE
+                ),
+                kv_indptr=torch.tensor(kv_offsets, dtype=torch.int32, device=_DEVICE),
+            )
+        backend.forward_metadata = SimpleNamespace(**metadata)
+        forward_batch = SimpleNamespace(
+            batch_size=batch,
+            forward_mode=forward_mode,
+            attn_attend_prefix_cache=False,
+            out_cache_loc=None,
+            seq_lens=torch.tensor(
+                [n - d for n, d in zip(seq_lens, new_lens)], device=_DEVICE
+            ),
+        )
+
+        unified_attention = aiter_backend.unified_attention
+        q_args = []
+
+        def record_q(**kwargs):
+            q_args.append((kwargs["q"].dtype, kwargs["q_descale"] is not None))
+            return unified_attention(**kwargs)
+
+        with patch.object(aiter_backend, "unified_attention", record_q):
+            out = backend.forward_extend(
+                q.view(qo_offsets[-1], -1),
+                None,
+                None,
+                self._make_layer(k_scale, v_scale),
+                forward_batch,
+                save_kv_cache=False,
+            )
+
+        self.assertEqual(q_args, [(kv_dtype, kv_dtype == fp8_dtype)])
+        expected = torch.cat(
+            [
+                _reference_attention(
+                    q[qs:qe], k_deq[ks:ke], v_deq[ks:ke], True, _HEAD_DIM**-0.5
+                )
+                for qs, qe, ks, ke in zip(
+                    qo_offsets, qo_offsets[1:], kv_offsets, kv_offsets[1:]
+                )
             ]
         )
         self._assert_close(out, expected)
