@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.mla_host_dedup import (
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -236,9 +237,13 @@ def _layer_hook_restore_worker(rank, world_size, rendezvous):
         context.start_load(index=2, device_indices=indices, finish_event=finish_event)
         # The forward waits per KV/indexer access: repeats, and layers 1, 4 and 5
         # are never waited for, so later waits must catch them up in order.
-        for threshold in (0, 0, 2, 2, 3, 6):
-            assert finish_event.record.call_count == 0
-            context.broadcast_ready_layers(2, threshold)
+        # A forked rank cannot open a CUDA stream on a GPU host.
+        with mock.patch(
+            f"{_MODULE}.device_module.current_stream", return_value=_FakeStream()
+        ):
+            for threshold in (0, 0, 2, 2, 3, 6):
+                assert finish_event.record.call_count == 0
+                context.broadcast_ready_layers(2, threshold)
         assert finish_event.record.call_count == 1 and not context.pending_loads
         for layer in range(pool.layer_num):
             torch.testing.assert_close(
@@ -289,11 +294,10 @@ class TestMLAHostDedupRotatingOwners(unittest.TestCase):
 
     def test_layer_hook_restores_pages_on_every_rank(self):
         with tempfile.TemporaryDirectory(prefix="mla-dedup-rotate-") as directory:
-            torch.multiprocessing.spawn(
+            fork_ranks(
                 _layer_hook_restore_worker,
                 args=(3, f"{directory}/store"),
                 nprocs=3,
-                join=True,
             )
 
     def test_dp_attention_rotates_over_the_attention_tp_group(self):
