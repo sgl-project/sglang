@@ -10,6 +10,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 )
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import IrisLayerCache
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
     ImageVAEEncodingStage,
 )
@@ -80,6 +83,8 @@ class IrisDenoisingStage(PipelineStage):
             ) as model,
             set_forward_context(0, None, batch, quality=batch.quality),
         ):
+            if isinstance(model, torch.nn.Module):
+                toggle_quality_fusions([model], batch.quality)
             batch.latents = self._generate(batch, model)
         return batch
 
