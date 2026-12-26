@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm-ascend: https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/platform.py
 
-from functools import lru_cache
 from typing import Any
 
 import torch
@@ -24,7 +23,7 @@ class NPUPlatformBase(Platform):
     dispatch_key: str = "NPU"
 
     @classmethod
-    @lru_cache(maxsize=1)
+    @torch.compiler.assume_constant_result
     def is_float64_supported(cls) -> bool:
         return False
 
