@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
 
+from sglang.srt.constrained.utils import check_grammar_input_size
 from sglang.srt.environ import envs
 from sglang.srt.sampling.stop_regex import validate_stop_regex
 from sglang.srt.sampling.watermarking.config import (
@@ -445,16 +446,39 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             strict=True,
         )
 
-        grammars = [
-            self.json_schema,
-            self.regex,
-            self.ebnf,
-            self.structural_tag,
-        ]  # since mutually exclusive, only one can be set
-        if sum(x is not None for x in grammars) > 1:
+        grammars = (
+            ("json_schema", self.json_schema),
+            ("regex", self.regex),
+            ("ebnf", self.ebnf),
+            ("structural_tag", self.structural_tag),
+        )  # since mutually exclusive, only one can be set
+        set_grammars = [(name, val) for name, val in grammars if val is not None]
+        if len(set_grammars) > 1:
             raise ValueError(
                 "Only one of json_schema, regex, ebnf, or structural_tag can be set."
             )
+        if set_grammars:
+            name, grammar_str = set_grammars[0]
+            if not isinstance(grammar_str, str):
+                raise ValueError(
+                    f"{name} must be a string, got {type(grammar_str).__name__}."
+                )
+            max_input_bytes = envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.get()
+            size_bytes = check_grammar_input_size(grammar_str, max_input_bytes)
+            if size_bytes is not None:
+                logger.warning(
+                    "Rejecting oversized %s grammar input (%d bytes > %d byte limit). "
+                    "Set SGLANG_GRAMMAR_MAX_INPUT_BYTES to raise or <=0 to disable.",
+                    name,
+                    size_bytes,
+                    max_input_bytes,
+                )
+                raise ValueError(
+                    f"Grammar input ({name}) size ({size_bytes} bytes) exceeds "
+                    f"maximum allowed size ({max_input_bytes} bytes). Reduce "
+                    "the grammar/schema size or contact the server "
+                    "administrator to raise the limit."
+                )
 
     def normalize(self, tokenizer):
         # Process stop strings

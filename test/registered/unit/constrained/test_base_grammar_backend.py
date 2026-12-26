@@ -124,13 +124,9 @@ class TestBaseGrammarBackend(unittest.TestCase):
         result = self.backend._init_value_dispatch(("json", "schema"), False)
         self.assertIsNone(result)
 
-    def test_cache_miss_duplicate_key_submits_separate_futures(self):
-        """Two cache misses for the same key each get their own Future.
-
-        The backend does not deduplicate in-flight compilations — that is
-        handled at the GrammarManager level via grammar_queue. Each call
-        to get_cached_or_future_value with an uncached key submits a new
-        task to the executor."""
+    def test_cache_miss_duplicate_key_returns_independent_futures(self):
+        """Concurrent cache misses for the same key get independent waiter
+        Futures backed by deduplicated compilation."""
         key = ("json", "schema")
         result1, hit1 = self.backend.get_cached_or_future_value(key, False)
         result2, hit2 = self.backend.get_cached_or_future_value(key, False)
@@ -139,7 +135,7 @@ class TestBaseGrammarBackend(unittest.TestCase):
         self.assertFalse(hit2)
         self.assertIsInstance(result1, Future)
         self.assertIsInstance(result2, Future)
-        # They are independent futures, not shared
+        # Each caller receives its own waiter Future so cancelling one cannot break another.
         self.assertIsNot(result1, result2)
 
         # Both should complete successfully
@@ -266,17 +262,18 @@ class TestCreateGrammarBackend(unittest.TestCase):
             ReasonerGrammarBackend,
         )
 
-        mock_backend = MagicMock(spec=BaseGrammarBackend)
-        mock_backend.is_support_token_filter = False
-        mock_outlines_cls.return_value = mock_backend
+        backend = BaseGrammarBackend()
+        self.addCleanup(backend.executor.shutdown, wait=True)
+        mock_outlines_cls.return_value = backend
         args = self._make_server_args("outlines", reasoning_parser="deepseek-r1")
         tokenizer = MagicMock()
         # encode must return a single-token list for think_start/end tokens
         tokenizer.encode.return_value = [42]
 
         result = create_grammar_backend(args, tokenizer, 32000, think_end_ids=[42])
+        self.addCleanup(result.executor.shutdown, wait=True)
         self.assertIsInstance(result, ReasonerGrammarBackend)
-        self.assertIs(result.grammar_backend, mock_backend)
+        self.assertIs(result.grammar_backend, backend)
         self.assertEqual(result.think_end_ids, [42])
 
     @patch("sglang.srt.constrained.outlines_backend.OutlinesGrammarBackend")

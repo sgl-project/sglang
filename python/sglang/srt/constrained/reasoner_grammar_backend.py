@@ -629,10 +629,20 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         cache_limit_bytes: Optional[int] = None,
     ):
         # This wrapper owns the cache the scheduler fills, so it takes the
-        # wrapped backend's budget unless given one explicitly.
-        if cache_limit_bytes is None:
-            cache_limit_bytes = getattr(grammar_backend, "cache_limit_bytes", None)
-        super().__init__(cache_limit_bytes=cache_limit_bytes)
+        # wrapped backend's bounds unless given one explicitly.
+        if isinstance(grammar_backend, BaseGrammarBackend):
+            if cache_limit_bytes is None:
+                cache_limit_bytes = grammar_backend.cache_limit_bytes
+            super().__init__(
+                cache_limit_bytes=cache_limit_bytes,
+                cache_max_size=grammar_backend.cache_max_size,
+                max_cache_entry_bytes=grammar_backend.max_cache_entry_bytes,
+                max_workers=grammar_backend.max_workers,
+                max_pending_compilations=grammar_backend.max_pending_compilations,
+                max_input_bytes=grammar_backend.max_input_bytes,
+            )
+        else:
+            super().__init__(cache_limit_bytes=cache_limit_bytes)
         self.grammar_backend = grammar_backend
         self._budget_variant_keys: OrderedDict[Tuple[str, str], None] = OrderedDict()
         think_end_ids = reasoning_parser.detector.get_think_end_token_ids(tokenizer)
@@ -799,23 +809,35 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
     def get_cached_or_future_value(
         self, key: Tuple[str, str], require_reasoning: bool
     ) -> Tuple[BaseGrammarObject | Future[BaseGrammarObject], bool]:
-        if key in self._budget_variant_keys:
-            self._budget_variant_keys.move_to_end(key)
+        with self._lock:
+            if key in self._budget_variant_keys:
+                self._budget_variant_keys.move_to_end(key)
         return super().get_cached_or_future_value(key, require_reasoning)
 
-    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
-        super().set_cache(key, value)
-        if _THINK_BUDGET_VARIANT not in key[0]:
-            return
-        self._budget_variant_keys[key] = None
-        self._budget_variant_keys.move_to_end(key)
-        while len(self._budget_variant_keys) > _BUDGET_VARIANT_CACHE_SIZE:
-            evicted, _ = self._budget_variant_keys.popitem(last=False)
-            self.discard_cache(evicted)
+    def set_cache(
+        self,
+        key: Tuple[str, str],
+        value: BaseGrammarObject,
+        *,
+        enforce_entry_cap: bool = True,
+    ) -> bool:
+        with self._lock:
+            admitted = super().set_cache(
+                key, value, enforce_entry_cap=enforce_entry_cap
+            )
+            if not admitted or _THINK_BUDGET_VARIANT not in key[0]:
+                return admitted
+            self._budget_variant_keys[key] = None
+            self._budget_variant_keys.move_to_end(key)
+            while len(self._budget_variant_keys) > _BUDGET_VARIANT_CACHE_SIZE:
+                evicted, _ = self._budget_variant_keys.popitem(last=False)
+                self.discard_cache(evicted)
+            return True
 
     def reset(self):
-        super().reset()
-        self._budget_variant_keys.clear()
+        with self._lock:
+            super().reset()
+            self._budget_variant_keys.clear()
         # /flush_cache must reach the wrapped backend too: with a reasoning
         # parser configured, the xgrammar compiler cache lives there.
         self.grammar_backend.reset()

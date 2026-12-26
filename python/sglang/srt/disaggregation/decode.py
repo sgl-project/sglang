@@ -3627,7 +3627,10 @@ class SchedulerDisaggregationDecodeMixin:
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
-                self._add_request_to_queue(req)
+                if self.grammar_manager.should_retire_rejected(req):
+                    self._retire_rejected_grammar_request(req)
+                else:
+                    self._add_request_to_queue(req)
 
         if len(self.waiting_queue) == 0:
             return None

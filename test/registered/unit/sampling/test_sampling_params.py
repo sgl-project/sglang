@@ -492,6 +492,47 @@ class TestSamplingParamsVerify(CustomTestCase):
             with self.subTest(grammar=grammar):
                 self._make(**{grammar: value}).verify(self.VOCAB_SIZE)
 
+    def test_oversized_grammar_raises(self):
+        """Default grammar input cap (1 MiB) rejects oversized inputs without
+        leaking internal env var names; setting <=0 disables the cap while
+        non-string inputs are always rejected."""
+        limit = envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.default
+        self.assertEqual(limit, 1 << 20)
+        at_limit = "a" * limit
+        over_limit = "a" * (limit + 1)
+        utf8_over_limit = "é" * (limit // 2 + 1)
+
+        # Default (1 MiB): enforce exact UTF-8 byte cap across all grammar types.
+        with envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.override(limit):
+            for grammar in self.GRAMMAR_VALUES:
+                with self.subTest(grammar=grammar):
+                    self._make(**{grammar: at_limit}).verify(self.VOCAB_SIZE)
+                    with self.assertRaisesRegex(
+                        ValueError, "exceeds maximum allowed size"
+                    ) as ctx:
+                        self._make(**{grammar: over_limit}).verify(self.VOCAB_SIZE)
+                    self.assertNotIn(
+                        "SGLANG_GRAMMAR_MAX_INPUT_BYTES", str(ctx.exception)
+                    )
+            with self.assertRaisesRegex(
+                ValueError, "exceeds maximum allowed size"
+            ) as ctx:
+                self._make(json_schema=utf8_over_limit).verify(self.VOCAB_SIZE)
+            self.assertNotIn("SGLANG_GRAMMAR_MAX_INPUT_BYTES", str(ctx.exception))
+
+        # Disabled (0): large strings are allowed, non-strings are still rejected.
+        with envs.SGLANG_GRAMMAR_MAX_INPUT_BYTES.override(0):
+            self._make(json_schema=over_limit).verify(self.VOCAB_SIZE)
+            for grammar, bad in (
+                ("json_schema", True),
+                ("regex", 123),
+                ("ebnf", ["a"]),
+                ("structural_tag", {"a": 1}),
+            ):
+                with self.subTest(grammar=grammar, bad=bad):
+                    with self.assertRaisesRegex(ValueError, "must be a string"):
+                        self._make(**{grammar: bad}).verify(self.VOCAB_SIZE)
+
 
 class TestSamplingParamsNormalize(CustomTestCase):
     def _mock_tokenizer(self, encode_map=None):

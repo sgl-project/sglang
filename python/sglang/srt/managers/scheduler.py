@@ -4575,7 +4575,10 @@ class Scheduler(
         self.invariant_checker.expect_output(req)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
-            self._add_request_to_queue(req)
+            if GrammarManager.should_retire_rejected(req):
+                self._retire_rejected_grammar_request(req)
+            else:
+                self._add_request_to_queue(req)
 
     def _uses_pp_linker_boundary(self) -> bool:
         return (
@@ -4958,6 +4961,25 @@ class Scheduler(
             },
         )
         req.time_stats.trace_ctx.abort(abort_info={"reason": message})
+
+    def _retire_rejected_grammar_request(self, req: Req) -> None:
+        """Retire a grammar request rejected in lockstep across all ranks
+        before it can occupy or evict from waiting_queue."""
+        self._flush_linker_ingress_batch()
+        abort_reason = (
+            req.finished_reason
+            if isinstance(req.finished_reason, FINISH_ABORT)
+            else req.to_finish
+        )
+        if not isinstance(abort_reason, FINISH_ABORT):
+            abort_reason = FINISH_ABORT()
+        finished_reason = abort_reason.to_json()
+        req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+        self.request_retirer.abort(
+            req,
+            reason=abort_reason,
+            finished_reason=finished_reason,
+        )
 
     def _abort_uocr_doc_windows(
         self,
@@ -5664,7 +5686,10 @@ class Scheduler(
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
-                self._add_request_to_queue(req)
+                if GrammarManager.should_retire_rejected(req):
+                    self._retire_rejected_grammar_request(req)
+                else:
+                    self._add_request_to_queue(req)
 
         waiting_held_rows = self._count_waiting_held_rows()
         if not self._prepare_prefill_admission(
