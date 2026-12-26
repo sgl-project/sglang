@@ -299,17 +299,16 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         fb.spec_info = None
         fb.input_ids = input_ids[last]
         fb.positions = positions[last]
-        if forward_batch.mrope_positions is not None:
-            fb.mrope_positions = forward_batch.mrope_positions[:, last]
         fb.out_cache_loc = forward_batch.out_cache_loc[last]
+        # RoPE is already applied. Decode uses the original KV lengths and
+        # only needs the CPU query lengths for Ascend's FIA metadata.
+        fb.mrope_positions = None
         fb.extend_num_tokens = bs
-        fb.extend_seq_lens = torch.ones(bs, dtype=torch.int32, device=input_ids.device)
-        fb.extend_prefix_lens = forward_batch.seq_lens - 1
+        fb.extend_seq_lens = None
         fb.extend_seq_lens_cpu = [1] * bs
-        fb.extend_prefix_lens_cpu = (forward_batch.seq_lens_cpu - 1).tolist()
-        fb.extend_start_loc = torch.arange(
-            bs, dtype=torch.int32, device=input_ids.device
-        )
+        fb.extend_prefix_lens = None
+        fb.extend_prefix_lens_cpu = None
+        fb.extend_start_loc = None
         fb.global_num_token_non_padded_cpu = bs
         if fb.global_num_token_non_padded is not None:
             fb.global_num_token_non_padded = torch.full_like(
