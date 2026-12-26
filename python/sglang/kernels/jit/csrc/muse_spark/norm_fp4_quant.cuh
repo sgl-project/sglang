@@ -30,7 +30,9 @@
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
+#include "norm_fp4_quant_device.cuh"
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 
@@ -47,79 +49,63 @@ struct NormFp4QuantParams {
   int num_rows;
 };
 
+/// Early-trigger launch: the base parameters plus an optional gate CTA (row num_rows).
+struct NormFp4QuantEarlyParams : NormFp4QuantParams {
+  // Mode 1: u64 tags [num_rows * 8], ready when (tag >> 32) == gate_epoch[0] + 1 (0 wraps to 1).
+  const unsigned long long* gate_tags;
+  const unsigned int* gate_epoch;
+  // Mode 2: int32 ready words, ready when words [4, 4 + ceil(num_rows / 8) * 4) equal word 0.
+  const unsigned int* gate_ready;
+  // Optional; gate_err[2] counts gate threads that gave up after kGateTimeoutNs.
+  unsigned int* gate_err;
+};
+
 namespace device::norm_fp4_quant {
 
-inline constexpr int kBlock = 16;  // elements per e4m3 scale factor
-inline constexpr float kFloat32Max = 3.4028234663852886e38f;
+inline constexpr unsigned long long kGateTimeoutNs = 2000000ull;
 
-SGL_DEVICE float rcp_approx_ftz(float a) {
-  float r;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
-  return r;
+SGL_DEVICE unsigned long long global_timer_ns() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
 }
 
-SGL_DEVICE uint32_t cvt_f32_to_e4m3(float a) {
-  uint32_t r;
-  asm("{\n"
-      "  .reg .b16 pair;\n"
-      "  cvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n"
-      "  cvt.u32.u16 %0, pair;\n"
-      "}"
-      : "=r"(r)
-      : "f"(a));
-  return r;
+SGL_DEVICE bool gate_timed_out(const NormFp4QuantEarlyParams& params, unsigned long long t0) {
+  if (global_timer_ns() - t0 <= kGateTimeoutNs) return false;
+  if (params.gate_err != nullptr) atomicAdd(params.gate_err + 2, 1u);
+  return true;
 }
 
-// FlashInfer's nvfp4_compute_output_scale, kept instruction for instruction.
-SGL_DEVICE float output_scale(uint32_t fp8, float encode_scale) {
-  float r;
-  asm("{\n"
-      "  .reg .pred p_zero;\n"
-      "  .reg .b16 fp8_pair;\n"
-      "  .reg .b32 h2_32;\n"
-      "  .reg .b16 h_lo, h_hi;\n"
-      "  .reg .f32 scale_f32, rcp_gs, product, result;\n"
-      "  cvt.u16.u32 fp8_pair, %1;\n"
-      "  cvt.rn.f16x2.e4m3x2 h2_32, fp8_pair;\n"
-      "  mov.b32 {h_lo, h_hi}, h2_32;\n"
-      "  cvt.f32.f16 scale_f32, h_lo;\n"
-      "  rcp.approx.ftz.f32 rcp_gs, %2;\n"
-      "  mul.f32 product, scale_f32, rcp_gs;\n"
-      "  rcp.approx.ftz.f32 result, product;\n"
-      "  setp.eq.f32 p_zero, scale_f32, 0f00000000;\n"
-      "  selp.f32 %0, 0f00000000, result, p_zero;\n"
-      "}"
-      : "=f"(r)
-      : "r"(fp8), "f"(encode_scale));
-  return r;
-}
-
-SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
-  uint32_t r;
-  asm("{\n"
-      "  .reg .b8 b0, b1, b2, b3;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
-      "  mov.b32 %0, {b0, b1, b2, b3};\n"
-      "}"
-      : "=r"(r)
-      : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-  return r;
-}
-
-SGL_DEVICE float mul_f32(float a, float b) {
-  float r;
-  asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-  return r;
-}
-
-SGL_DEVICE float output_scale_static(uint32_t fp8, float block_max, float global_scale) {
-  if (block_max == 0.0f) return 0.0f;
-  fp8_e4m3_t sf;
-  sf.__x = static_cast<uint8_t>(fp8);
-  return rcp_approx_ftz(mul_f32(static_cast<float>(sf), rcp_approx_ftz(global_scale)));
+/// The gate CTA: wait (bounded) until the producer chain of the PDL dependent is far enough.
+SGL_DEVICE void wait_gate(const NormFp4QuantEarlyParams& params) {
+  const int num_rows = params.num_rows;
+  const unsigned long long t0 = global_timer_ns();
+  if (params.gate_ready != nullptr) {
+    const int num_words = ((num_rows + 7) / 8) * 4;
+    unsigned int expected;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(expected) : "l"(params.gate_ready));
+    for (int i = threadIdx.x; i < num_words; i += blockDim.x) {
+      unsigned int value;
+      const unsigned int* word = params.gate_ready + 4 + i;
+      while (true) {
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(value) : "l"(word));
+        if (value == expected || gate_timed_out(params, t0)) break;
+      }
+    }
+  } else {
+    unsigned int expected;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(expected) : "l"(params.gate_epoch));
+    expected += 1u;
+    if (expected == 0u) expected = 1u;
+    for (int i = threadIdx.x; i < num_rows * 8; i += blockDim.x) {
+      unsigned long long value;
+      const unsigned long long* word = params.gate_tags + i;
+      while (true) {
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(value) : "l"(word));
+        if (static_cast<unsigned int>(value >> 32) == expected || gate_timed_out(params, t0)) break;
+      }
+    }
+  }
 }
 
 }  // namespace device::norm_fp4_quant
@@ -131,9 +117,10 @@ template <
     bool kQuant,
     bool kNormedOut,
     bool kHasWeight,
-    bool kStaticScale>
-__global__ void __launch_bounds__(kNumThreads)
-    muse_spark_norm_fp4_quant_kernel(const __grid_constant__ NormFp4QuantParams params) {
+    bool kStaticScale,
+    bool kTriggerAfterWait = false>
+__global__ void __launch_bounds__(kNumThreads) muse_spark_norm_fp4_quant_kernel(
+    const __grid_constant__ std::conditional_t<kTriggerAfterWait, NormFp4QuantEarlyParams, NormFp4QuantParams> params) {
   using namespace device;
   using namespace device::norm_fp4_quant;
 
@@ -154,6 +141,17 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t vals[kPacks][kBlock / 2];
 
   PDLWaitPrimary<kUsePDL>();
+  if constexpr (kTriggerAfterWait) {
+    // The gate CTA holds the trigger; the row CTAs never wait for it.
+    if ((params.gate_tags != nullptr || params.gate_ready != nullptr) && row == params.num_rows) {
+      wait_gate(params);
+      __syncthreads();
+      PDLTriggerSecondary<kUsePDL>();
+      return;
+    }
+    // The dependent may start its prologue during the quantization; it still waits for this grid.
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   float sum_sq = 0.0f;
 #pragma unroll
@@ -269,10 +267,19 @@ __global__ void __launch_bounds__(kNumThreads)
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
+  if constexpr (!kTriggerAfterWait) PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kQuant, bool kNormedOut, bool kStaticScale>
+/// \tparam kTriggerAfterWait Trigger the PDL dependent right after this grid's own wait
+///         instead of after the stores; enables ``run_early`` and its gate CTA.
+template <
+    int64_t kHidden,
+    int kNumThreads,
+    bool kUsePDL,
+    bool kQuant,
+    bool kNormedOut,
+    bool kStaticScale,
+    bool kTriggerAfterWait = false>
 struct MuseSparkNormFp4Quant {
   static void
   run(const tvm::ffi::TensorView x,
@@ -284,13 +291,76 @@ struct MuseSparkNormFp4Quant {
       const tvm::ffi::Optional<tvm::ffi::TensorView> global_scale,
       double eps,
       double global_scale_inv) {
+    static_assert(!kTriggerAfterWait, "the early-trigger instantiation launches through run_early");
+    host::SymbolicDevice device_;
+    const auto params = make_params(
+        x, weight, normed_out, fp4_out, sf_out, per_token_scale, global_scale, eps, global_scale_inv, device_);
+    if (params.num_rows == 0) return;
+    launch(params, static_cast<unsigned>(params.num_rows), weight.has_value(), device_.unwrap());
+  }
+
+  /// \brief ``run`` with the early trigger and an optional gate CTA.
+  /// \param gate_mode 0: no gate; 1: ``gate`` is u64 tags [M * 8] and ``gate_epoch`` the
+  ///        epoch word; 2: ``gate`` is the int32 ready-word row. ``gate_err`` int32
+  ///        [>= 3] is optional; element 2 counts gate timeouts.
+  static void run_early(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> normed_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fp4_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> sf_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> per_token_scale,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> global_scale,
+      double eps,
+      double global_scale_inv,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> gate,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> gate_epoch,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> gate_err,
+      int64_t gate_mode) {
+    static_assert(kTriggerAfterWait, "run_early needs the early-trigger instantiation");
+    using namespace host;
+    SymbolicDevice device_;
+    NormFp4QuantEarlyParams params{make_params(
+        x, weight, normed_out, fp4_out, sf_out, per_token_scale, global_scale, eps, global_scale_inv, device_)};
+    params.gate_tags = nullptr;
+    params.gate_epoch = nullptr;
+    params.gate_ready = nullptr;
+    params.gate_err = gate_err.has_value() ? static_cast<unsigned int*>(gate_err.value().data_ptr()) : nullptr;
+    RuntimeCheck(0 <= gate_mode && gate_mode <= 2, "gate_mode must be 0, 1, or 2");
+    if (gate_mode != 0) {
+      RuntimeCheck(gate.has_value(), "a gated launch needs gate");
+      device_.verify(gate.value().device());
+    }
+    if (gate_mode == 1) {
+      RuntimeCheck(gate_epoch.has_value(), "gate_mode 1 needs gate_epoch");
+      params.gate_tags = static_cast<const unsigned long long*>(gate.value().data_ptr());
+      params.gate_epoch = static_cast<const unsigned int*>(gate_epoch.value().data_ptr());
+    } else if (gate_mode == 2) {
+      params.gate_ready = static_cast<const unsigned int*>(gate.value().data_ptr());
+    }
+    if (params.num_rows == 0) return;
+    const auto grid = static_cast<unsigned>(params.num_rows + (gate_mode != 0 ? 1 : 0));
+    launch(params, grid, weight.has_value(), device_.unwrap());
+  }
+
+ private:
+  static NormFp4QuantParams make_params(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> weight,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> normed_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fp4_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> sf_out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> per_token_scale,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> global_scale,
+      double eps,
+      double global_scale_inv,
+      host::SymbolicDevice& device_) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
     auto K = SymbolicSize{"hidden_size"};
     auto K2 = SymbolicSize{"hidden_size_div_2"};
     auto K16 = SymbolicSize{"hidden_size_div_16"};
-    auto device_ = SymbolicDevice{};
     K.set_value(kHidden);
     K2.set_value(kHidden / 2);
     K16.set_value(kHidden / 16);
@@ -318,10 +388,7 @@ struct MuseSparkNormFp4Quant {
       TensorMatcher({1}).with_dtype<fp32_t>().with_device(device_).verify(global_scale.value());
     }
 
-    const auto num_rows = static_cast<int>(M.unwrap());
-    if (num_rows == 0) return;
-
-    const auto params = NormFp4QuantParams{
+    return NormFp4QuantParams{
         .x = x.data_ptr(),
         .weight = weight.has_value() ? weight.value().data_ptr() : nullptr,
         .normed_out = kNormedOut ? normed_out.value().data_ptr() : nullptr,
@@ -331,20 +398,37 @@ struct MuseSparkNormFp4Quant {
         .global_scale = kStaticScale ? static_cast<const float*>(global_scale.value().data_ptr()) : nullptr,
         .eps = static_cast<float>(eps),
         .global_scale_inv = static_cast<float>(global_scale_inv),
-        .num_rows = num_rows,
+        .num_rows = static_cast<int>(M.unwrap()),
     };
+  }
 
-    const auto grid = static_cast<unsigned>(num_rows);
-    const auto device = device_.unwrap();
-    if (weight.has_value()) {
-      LaunchKernel(grid, kNumThreads, device)
+  template <typename Params>
+  static void launch(const Params& params, unsigned grid, bool has_weight, DLDevice device) {
+    if (has_weight) {
+      host::LaunchKernel(grid, kNumThreads, device)
           .enable_pdl(kUsePDL)(
-              muse_spark_norm_fp4_quant_kernel<kHidden, kNumThreads, kUsePDL, kQuant, kNormedOut, true, kStaticScale>,
+              muse_spark_norm_fp4_quant_kernel<
+                  kHidden,
+                  kNumThreads,
+                  kUsePDL,
+                  kQuant,
+                  kNormedOut,
+                  true,
+                  kStaticScale,
+                  kTriggerAfterWait>,
               params);
     } else {
-      LaunchKernel(grid, kNumThreads, device)
+      host::LaunchKernel(grid, kNumThreads, device)
           .enable_pdl(kUsePDL)(
-              muse_spark_norm_fp4_quant_kernel<kHidden, kNumThreads, kUsePDL, kQuant, kNormedOut, false, kStaticScale>,
+              muse_spark_norm_fp4_quant_kernel<
+                  kHidden,
+                  kNumThreads,
+                  kUsePDL,
+                  kQuant,
+                  kNormedOut,
+                  false,
+                  kStaticScale,
+                  kTriggerAfterWait>,
               params);
     }
   }

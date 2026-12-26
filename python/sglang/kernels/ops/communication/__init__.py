@@ -95,6 +95,12 @@ register_op(
     spec.CUDA_SM100_PLUS,
     target="sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual:all_gather_norm_residual",
 )
+register_op(
+    "communication.muse_spark_all_gather_norm_residual_published",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_PLUS,
+    target="sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual:all_gather_norm_residual_published",
+)
 register_cuda_fused_op(
     "communication.muse_spark_moe_finalize_all_reduce",
     "sglang.kernels.ops.communication.muse_spark_moe_finalize_all_reduce:FusedPostExpertNormWeightedSumTRTLLM",

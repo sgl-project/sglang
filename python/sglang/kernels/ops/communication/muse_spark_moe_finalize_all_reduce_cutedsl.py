@@ -51,6 +51,59 @@ except ImportError:
     HAS_CUTEDSL = False
 
 
+# Fused all-reduce builds up to this M take M at run time (one compile per launch
+# structure); the kernel never reads a layout extent, so this only sizes the layouts.
+RUNTIME_NUM_TOKENS_MAX = 4096
+
+
+def _finalize_block_structure(
+    num_tokens: int,
+    num_threads: int,
+    cluster_size: int,
+    ar_world_size: int,
+    ar_controller_count: int,
+    ar_multicast: bool,
+    ar_two_shot: bool,
+) -> tuple[int, int, int, bool]:
+    # Two tokens per block (one row of threads each) where the grid would otherwise be
+    # capped at the controller count; not for the multicast one-shot push, which
+    # measured slower.
+    rows = (
+        2
+        if ar_world_size > 0
+        and cluster_size == 1
+        and num_tokens > ar_controller_count
+        and (ar_two_shot or not ar_multicast)
+        and 2 * num_threads <= 1024
+        else 1
+    )
+    # Four experts per group keep their loads in flight together under one barrier pair;
+    # eight measured slower. Two-row blocks (1024 threads cap registers) and the standalone
+    # finalize measured best with one.
+    group_width = 4 if cluster_size > 1 or (ar_world_size > 0 and rows == 1) else 1
+    # One block (a cluster of C CTAs) finalizes `rows` tokens and owns one epoch controller.
+    num_workers = math.ceil(num_tokens / rows)
+    is_persistent = (
+        ar_world_size > 0 and num_workers * cluster_size > ar_controller_count
+    )
+    return rows, group_width, num_workers, is_persistent
+
+
+def _finalize_num_blocks(
+    num_tokens,
+    rows: int,
+    cluster_size: int,
+    is_persistent: bool,
+    ar_controller_count: int,
+):
+    # num_tokens may be a run-time Int32 traced by cute.jit; keep to integer ops.
+    if is_persistent:
+        # A persistent build has more workers than controllers at every M it
+        # serves, so the grid is the controller count.
+        return ar_controller_count
+    return (num_tokens + (rows - 1)) // rows * cluster_size
+
+
 # =====================================================================
 # CuTeDSL kernel
 # =====================================================================
@@ -366,7 +419,7 @@ if HAS_CUTEDSL:
         epoch,
         multicast: cutlass.Constexpr = False,
         token_rows: cutlass.Constexpr = 1,
-        num_tokens: cutlass.Constexpr = 1 << 30,
+        num_tokens=1 << 30,
     ):
         """Owner: every source's partial of this rank's slice -> fp32 sum in
         source order -> one bf16 rounding -> output and every peer's phase-2 half."""
@@ -460,7 +513,7 @@ if HAS_CUTEDSL:
         epoch,
         multicast: cutlass.Constexpr = False,
         token_rows: cutlass.Constexpr = 1,
-        num_tokens: cutlass.Constexpr = 1 << 30,
+        num_tokens=1 << 30,
     ):
         """Every other owner's reduced slice of this token -> output; re-armed."""
         peers, _, rank, slot_words, poll_workspace, _ = ar
@@ -754,6 +807,7 @@ if HAS_CUTEDSL:
             ar_controller_count: int = 0,
             ar_multicast: bool = False,
             ar_two_shot: bool = False,
+            runtime_num_tokens: bool = False,
         ):
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
@@ -762,23 +816,19 @@ if HAS_CUTEDSL:
             self.cluster_size = cluster_size
             self.topk = topk
             self.hidden_dim_padded = hidden_dim_padded
-            # Two tokens per block (one row of threads each) where the grid would otherwise be
-            # capped at the controller count; not for the multicast one-shot push, which
-            # measured slower.
-            self.rows = (
-                2
-                if ar_world_size > 0
-                and cluster_size == 1
-                and num_tokens > ar_controller_count
-                and (ar_two_shot or not ar_multicast)
-                and 2 * self.cfg.num_threads <= 1024
-                else 1
-            )
-            # Four experts per group keep their loads in flight together under one barrier pair;
-            # eight measured slower. Two-row blocks (1024 threads cap registers) and the standalone
-            # finalize measured best with one.
-            self.group_width = (
-                4 if cluster_size > 1 or (ar_world_size > 0 and self.rows == 1) else 1
+            (
+                self.rows,
+                self.group_width,
+                self.num_workers,
+                self.is_persistent,
+            ) = _finalize_block_structure(
+                num_tokens,
+                self.cfg.num_threads,
+                cluster_size,
+                ar_world_size,
+                ar_controller_count,
+                ar_multicast,
+                ar_two_shot,
             )
             self.topk_groups = (topk + self.group_width - 1) // self.group_width
             self.use_pdl = use_pdl
@@ -789,17 +839,19 @@ if HAS_CUTEDSL:
             self.ar_multicast = ar_multicast
             self.ar_two_shot = ar_two_shot
             self.num_tokens = num_tokens
-            # One block (a cluster of C CTAs) finalizes `rows` tokens and owns one epoch controller.
-            self.num_workers = math.ceil(num_tokens / self.rows)
-            self.is_persistent = (
-                ar_world_size > 0
-                and self.num_workers * cluster_size > ar_controller_count
+            # A run-time-M build serves every M with this (rows, group_width, is_persistent).
+            self.runtime_num_tokens = runtime_num_tokens
+            self.layout_num_tokens = (
+                RUNTIME_NUM_TOKENS_MAX if runtime_num_tokens else num_tokens
             )
             if ar_world_size > 0 and self.cfg.vec_size != AR_VEC_SIZE:
                 raise ValueError("Finalize push requires eight BF16 values per lane")
             # Named per-row barriers count whole warps.
             if ar_world_size > 0 and self.cfg.num_threads % 32:
                 raise ValueError("Finalize push requires whole warps per row")
+
+        def _token_count(self, num_tokens):
+            return num_tokens if self.runtime_num_tokens else self.num_tokens
 
         @cute.jit
         def __call__(
@@ -823,20 +875,21 @@ if HAS_CUTEDSL:
             hidden_dim = cfg.N
             topk = self.topk
             hidden_dim_padded = self.hidden_dim_padded
-            # Both paths specialize M; the runtime argument is retained for the ABI.
-            num_tokens = self.num_tokens
+            # An exact build ignores the argument, kept for the ABI.
+            total_tokens = self._token_count(num_tokens)
+            layout_tokens = self.layout_num_tokens
 
             mGemm2 = cute.make_tensor(
                 gemm2_ptr,
                 cute.make_layout(
-                    (num_tokens * topk, hidden_dim),
+                    (layout_tokens * topk, hidden_dim),
                     stride=(hidden_dim_padded, 1),
                 ),
             )
 
             mOut = cute.make_tensor(
                 out_ptr,
-                cute.make_layout((num_tokens, hidden_dim), stride=(hidden_dim, 1)),
+                cute.make_layout((layout_tokens, hidden_dim), stride=(hidden_dim, 1)),
             )
 
             mW = cute.make_tensor(
@@ -846,18 +899,22 @@ if HAS_CUTEDSL:
 
             mExpW = cute.make_tensor(
                 expert_weights_ptr,
-                cute.make_layout((num_tokens * topk,), stride=(1,)),
+                cute.make_layout((layout_tokens * topk,), stride=(1,)),
             )
 
             mIdx = cute.make_tensor(
                 idx_map_ptr,
-                cute.make_layout((num_tokens * topk,), stride=(1,)),
+                cute.make_layout((layout_tokens * topk,), stride=(1,)),
             )
 
-            num_blocks = self.num_workers * self.cluster_size
-            if cutlass.const_expr(self.is_persistent):
-                num_blocks = min(self.ar_controller_count, num_blocks)
-            self.kernel(mGemm2, mOut, mW, mExpW, mIdx, ar).launch(
+            num_blocks = _finalize_num_blocks(
+                total_tokens,
+                self.rows,
+                self.cluster_size,
+                self.is_persistent,
+                self.ar_controller_count,
+            )
+            self.kernel(mGemm2, mOut, mW, mExpW, mIdx, num_tokens, ar).launch(
                 grid=[num_blocks, 1, 1],
                 block=[cfg.num_threads * self.rows, 1, 1],
                 cluster=[self.cluster_size, 1, 1],
@@ -876,9 +933,11 @@ if HAS_CUTEDSL:
             mW: cute.Tensor,
             mExpW: cute.Tensor,
             mIdx: cute.Tensor,
+            num_tokens: Int32,
             ar=None,
         ):
             """Device kernel using tiled copies vectorized up to 128 bits."""
+            total_tokens = self._token_count(num_tokens)
             cfg = self.cfg
             topk = self.topk
             hidden_dim = cfg.N
@@ -933,7 +992,7 @@ if HAS_CUTEDSL:
             token_stride = 1
             token_iterations = 1
             if cutlass.const_expr(self.is_persistent):
-                token_end = self.num_tokens
+                token_end = total_tokens
                 token_stride = self.ar_controller_count * self.rows
                 token_iterations = (
                     token_end - token_start + token_stride - 1
@@ -941,7 +1000,7 @@ if HAS_CUTEDSL:
             elif cutlass.const_expr(self.rows > 1):
                 # The last block's second row is empty when M is odd.
                 token_iterations = Int32(1)
-                if token_start >= self.num_tokens:
+                if token_start >= total_tokens:
                     token_iterations = Int32(0)
             # Preserve the host-validated alignment for vectorized copies.
             offset = cute.assume(
@@ -1190,7 +1249,7 @@ if HAS_CUTEDSL:
                     worker_iterations = 1
                     if cutlass.const_expr(self.is_persistent):
                         worker_iterations = (
-                            self.num_tokens - worker_first + token_stride - 1
+                            total_tokens - worker_first + token_stride - 1
                         ) // token_stride
                     block_thread = cta_rank * threads_per_row * self.rows + tidx
                     block_threads = threads_per_row * self.rows * self.cluster_size
@@ -1206,7 +1265,7 @@ if HAS_CUTEDSL:
                         epoch,
                         self.ar_multicast,
                         self.rows,
-                        self.num_tokens,
+                        total_tokens,
                     )
                     gather_slices_two_shot(
                         mOut,
@@ -1220,7 +1279,7 @@ if HAS_CUTEDSL:
                         epoch,
                         self.ar_multicast,
                         self.rows,
-                        self.num_tokens,
+                        total_tokens,
                     )
                 else:
                     for token_iteration in cutlass.range(token_iterations):
@@ -1284,7 +1343,7 @@ if HAS_CUTEDSL:
         if ar_world_size:
             if cluster_size > 1 and num_tokens * cluster_size > ar_controller_count:
                 raise ValueError("Persistent finalize AR requires cluster_size=1")
-        key = (
+        shape_key = (
             dtype,
             hidden_dim,
             topk,
@@ -1297,31 +1356,45 @@ if HAS_CUTEDSL:
             cluster_size,
             ar_world_size,
             ar_controller_count,
-            num_tokens,
             ar_multicast,
             ar_two_shot,
         )
-        if key not in _compile_cache:
-            if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
-                raise ValueError(
-                    "Controller count requires an AR workspace and must be nonnegative"
-                )
-            kernel_obj = MOEFinalizeRMSNormKernel(
-                dtype,
-                num_tokens,
-                hidden_dim,
-                topk,
-                hidden_dim_padded,
-                threads_per_row,
-                use_pdl=use_pdl,
-                eps=eps,
-                weight_first=weight_first,
-                cluster_size=cluster_size,
-                ar_world_size=ar_world_size,
-                ar_controller_count=ar_controller_count,
-                ar_multicast=ar_multicast,
-                ar_two_shot=ar_two_shot,
+        key = (*shape_key, num_tokens)
+        compiled = _compile_cache.get(key)
+        if compiled is not None:
+            return compiled
+        if ar_controller_count < 0 or (ar_controller_count and not ar_world_size):
+            raise ValueError(
+                "Controller count requires an AR workspace and must be nonnegative"
             )
+        runtime_num_tokens = bool(ar_world_size) and (
+            num_tokens <= RUNTIME_NUM_TOKENS_MAX
+        )
+        kernel_obj = MOEFinalizeRMSNormKernel(
+            dtype,
+            num_tokens,
+            hidden_dim,
+            topk,
+            hidden_dim_padded,
+            threads_per_row,
+            use_pdl=use_pdl,
+            eps=eps,
+            weight_first=weight_first,
+            cluster_size=cluster_size,
+            ar_world_size=ar_world_size,
+            ar_controller_count=ar_controller_count,
+            ar_multicast=ar_multicast,
+            ar_two_shot=ar_two_shot,
+            runtime_num_tokens=runtime_num_tokens,
+        )
+        build_key = key
+        if runtime_num_tokens:
+            build_key = (
+                *shape_key,
+                (kernel_obj.rows, kernel_obj.group_width, kernel_obj.is_persistent),
+            )
+        compiled = _compile_cache.get(build_key)
+        if compiled is None:
             compiled = cute.compile(
                 kernel_obj,
                 make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1344,5 +1417,6 @@ if HAS_CUTEDSL:
                 make_ar_compile_args(ar_world_size),
                 options="--enable-tvm-ffi",
             )
-            _compile_cache[key] = compiled
-        return _compile_cache[key]
+            _compile_cache[build_key] = compiled
+        _compile_cache[key] = compiled
+        return compiled
