@@ -985,6 +985,7 @@ class Envs:
     # ===================================================================
     # Tool calling and native web search
     # ===================================================================
+    SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS = EnvBool(False)
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
     # Native web search, off until an operator selects a provider ("epochal" or
     # "exa") or sets a vendor key. Vendor credentials keep their upstream name
