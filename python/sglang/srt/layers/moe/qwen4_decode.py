@@ -50,6 +50,7 @@ def prepare_qwen4_decode_comm(
         or mlp.enable_shared_expert_fusion
         or not torch.cuda.is_available()
         or torch.cuda.get_device_capability()[0] != 10
+        or not ar_fusion.fused_push_plane_allowed()
     ):
         return None
     return _get_decode_lease()
