@@ -86,6 +86,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
+    clone_if_runai_streamed_tensor,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, MoEGate
 from sglang.srt.models.hunyuan_v4 import (
@@ -2093,7 +2094,10 @@ class HYV4FlashForConditionalGeneration(
                 if name.startswith("model.dfly_layers."):
                     if self.dfly is not None:
                         dfly_weights.append(
-                            (name.removeprefix("model.dfly_layers."), loaded_weight)
+                            (
+                                name.removeprefix("model.dfly_layers."),
+                                clone_if_runai_streamed_tensor(loaded_weight),
+                            )
                         )
                     continue
                 if name.startswith("model.mtp_layers."):

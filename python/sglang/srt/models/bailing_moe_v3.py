@@ -100,6 +100,9 @@ from sglang.srt.models.bailing_moe_common import (
     init_bailing_attention,
     init_bailing_gate,
 )
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    clone_if_runai_streamed_tensor,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.runtime_context import (
@@ -2834,7 +2837,9 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     if fuse_qkv_a_proj and (
                         "q_a_proj" in name or "kv_a_proj_with_mqa" in name
                     ):
-                        cached_a_proj[name] = loaded_weight
+                        cached_a_proj[name] = clone_if_runai_streamed_tensor(
+                            loaded_weight
+                        )
                         q_a_proj_name = (
                             name
                             if "q_a_proj" in name
