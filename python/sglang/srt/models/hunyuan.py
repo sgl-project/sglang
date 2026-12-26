@@ -87,6 +87,7 @@ class HunYuanMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         bias: bool = False,
         prefix: str = "",
+        reduce_results: bool = True,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -102,7 +103,7 @@ class HunYuanMLP(nn.Module):
             bias=bias,
             quant_config=quant_config,
             prefix=f"{prefix}.down_proj",
-            reduce_results=False,
+            reduce_results=reduce_results,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -180,6 +181,7 @@ class HunYuanSparseMoeBlock(nn.Module):
                 num_shared_expert = config.num_shared_expert
 
             self.shared_mlp = HunYuanMLP(
+                reduce_results=False,
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size * num_shared_expert,
                 hidden_act=config.hidden_act,
@@ -431,6 +433,7 @@ class HunYuanDecoderLayer(nn.Module):
             )
         else:
             self.mlp = HunYuanMLP(
+                reduce_results=False,
                 hidden_size=self.hidden_size,
                 intermediate_size=self.intermediate_size,
                 hidden_act=config.hidden_act,
