@@ -19,14 +19,15 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
-    def check_metadata(self, mode, host_mirror):
+    def check_metadata(self, mode, seq_lens_cpu):
+        host_mirror = seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
         table = torch.arange(2 * 32, dtype=torch.int32).reshape(2, 32)
         seq_lens = torch.tensor([5, 7])
         prefix = torch.tensor([2, 4])
         batch = SimpleNamespace(
             batch_size=2,
             seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens.clone() if host_mirror else None,
+            seq_lens_cpu=seq_lens_cpu,
             req_pool_indices=torch.tensor([0, 1]),
             forward_mode=mode,
             extend_seq_lens_cpu=[3, 3],
@@ -101,27 +102,33 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
         ):
             module.DeepseekSparseAttnBackend.init_forward_metadata(backend, batch)
         width = 7 if host_mirror else 32
-        repeats = 3 if mode.is_draft_extend_v2() else 1
+        repeats = 3 if mode.is_draft_extend_v2() or mode.is_target_verify() else 1
         self.assertEqual(backend.forward_metadata.max_seq_len_k, width)
         torch.testing.assert_close(
             backend.forward_metadata.page_table_1,
             table[:, :width].repeat_interleave(repeats, dim=0),
         )
         if not host_mirror:
-            self.assertIsNone(batch.seq_lens_cpu)
+            self.assertIs(batch.seq_lens_cpu, seq_lens_cpu)
             self.assertIsNone(batch.extend_prefix_lens_cpu)
             self.assertEqual(batch.seq_lens_sum, 0)
 
     def test_decode_without_host_mirror(self):
-        self.check_metadata(ForwardMode.DECODE, False)
+        self.check_metadata(ForwardMode.DECODE, None)
+
+    def test_target_verify_with_empty_host_mirror(self):
+        # DP padding can populate device lengths on an otherwise idle rank.
+        self.check_metadata(
+            ForwardMode.TARGET_VERIFY, torch.empty(0, dtype=torch.int64)
+        )
 
     def test_draft_extend_without_host_mirror(self):
-        self.check_metadata(ForwardMode.DRAFT_EXTEND_V2, False)
+        self.check_metadata(ForwardMode.DRAFT_EXTEND_V2, None)
 
     def test_existing_host_mirror_keeps_narrow_table(self):
         for mode in (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2):
             with self.subTest(mode=mode):
-                self.check_metadata(mode, True)
+                self.check_metadata(mode, torch.tensor([5, 7]))
 
     def test_fp4_prefill_logits_split_requests_from_host_ks(self):
         # Three requests at k_start 0, 100 and 300: rows [0, 4), [4, 7), [7, 10)
