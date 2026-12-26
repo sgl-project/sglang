@@ -1,6 +1,6 @@
 ---
 name: kernel-organization
-description: Apply the SGLang kernels RFC when adding, moving, splitting, deduplicating, or reviewing kernel APIs, registry metadata, kernel tests, benchmarks, and model-specific implementations, and before optimizing an existing kernel (find the other implementations of its contract first). Use with add-jit-kernel, add-sgl-kernel, and write-sglang-test for placement and migration checks.
+description: Apply SGLang kernels RFC for kernel APIs, KernelSpec metadata, placement, dedup, optimization.
 ---
 
 # Kernel organization
