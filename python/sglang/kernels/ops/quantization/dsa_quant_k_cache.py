@@ -19,6 +19,8 @@ def quantize_k_cache_separate(
     k_rope: torch.Tensor,
     tile_size: int = 128,
     scale_ue8m0: bool = False,
+    *,
+    mxfp8: bool = False,
 ):
     """
     Quantize k_nope and k_rope separately without concat, returns two tensors.
@@ -36,15 +38,20 @@ def quantize_k_cache_separate(
         tile_size: quantization tile size (default 128)
         scale_ue8m0: round each tile scale up to a power of two (1e-4 floor), as
             the reference fp8_ds_mla cache writer does
+        mxfp8: use a UE8M0 byte per 32 values instead of an FP32 per 128.
+            Both layouts have the same row width. The reader must match.
 
     Returns:
         Tuple of (nope_part, rope_part) where:
-        - nope_part: uint8 view containing [nope_fp8 | one FP32 scale per tile]
+        - nope_part: uint8 view containing [nope_fp8 | packed scales]
         - rope_part: uint8 view containing the raw BF16 RoPE bytes
                      (empty, (num_tokens, 1, 0), when dim_rope=0)
 
         These two tensors can be directly passed to set_mla_kv_buffer_triton(kv_buffer, loc, nope_part, rope_part)
     """
+    if mxfp8:
+        if tile_size != 128 or scale_ue8m0:
+            raise ValueError("MXFP8 defines its own scale format and block size.")
     # Squeeze middle dimension if present
     k_nope_2d = k_nope.squeeze(1) if k_nope.ndim == 3 else k_nope
     if k_rope is None or k_rope.numel() == 0:
@@ -73,8 +80,9 @@ def quantize_k_cache_separate(
     return _quantize_k_cache_fast_separate(
         k_nope=k_nope_2d,
         k_rope=k_rope_2d,
-        group_size=tile_size,
+        group_size=32 if mxfp8 else tile_size,
         scale_ue8m0=scale_ue8m0,
+        mxfp8=mxfp8,
     )
 
 
@@ -172,20 +180,9 @@ def _quantize_k_cache_fast(
 
 
 def _quantize_k_cache_fast_separate(
-    k_nope, k_rope, group_size: int = 128, scale_ue8m0: bool = False
+    k_nope, k_rope, group_size: int, scale_ue8m0: bool, mxfp8: bool
 ):
-    """
-    Quantize k_nope and k_rope in a single Triton kernel, directly outputting two separate tensors.
-
-    This avoids packing/unpacking and enables direct use with set_mla_kv_buffer_triton.
-
-    :param k_nope: (num_tokens, dim_nope) bfloat16; width divisible by 128
-    :param k_rope: (num_tokens, dim_rope) bfloat16; width 0 or 64
-    :param group_size: quantization tile size (default 128, kernel is tuned for this value)
-    :return: Tuple of (nope_part_u8, rope_part_u8)
-        - nope_part_u8: (num_tokens, 1, nope_part_bytes) uint8, layout [nope_fp8(dim_nope) | scales(num_tiles*4)]
-        - rope_part_u8: (num_tokens, 1, rope_part_bytes) uint8, layout [rope_bf16_bytes(dim_rope*2)]
-    """
+    """Pack NoPE and scales together so a HiCache eviction moves one complete row."""
     num_tokens, dim_nope = k_nope.shape
     num_tokens_, dim_rope = k_rope.shape
 
@@ -200,15 +197,9 @@ def _quantize_k_cache_fast_separate(
 
     num_tiles = dim_nope // group_size
 
-    # Calculate byte sizes based on validated dimensions
-    # nope_part: [FP8 quantized data (dim_nope bytes)] + [FP32 scales (num_tiles * 4 bytes)]
-    # rope_part: [BF16 raw data (dim_rope * 2 bytes)]
-    nope_part_bytes = (
-        dim_nope + num_tiles * 4
-    )  # e.g., 512 + 4*4 = 528 for dim_nope=512, group_size=128
-    rope_part_bytes = (
-        dim_rope * k_rope.element_size()
-    )  # e.g., 64 * 2 = 128 for dim_rope=64, BF16
+    scale_dtype = torch.uint8 if mxfp8 else torch.float32
+    nope_part_bytes = dim_nope + num_tiles * scale_dtype.itemsize
+    rope_part_bytes = dim_rope * k_rope.element_size()
 
     # Allocate two separate output buffers (as uint8 for direct byte-level access)
     nope_part_u8 = torch.empty(
@@ -219,10 +210,9 @@ def _quantize_k_cache_fast_separate(
     )
 
     # Create typed views for the kernel to write into
-    # Fixed byte layout for nope_part: [nope_fp8 (dim_nope bytes) | scales_fp32 (num_tiles*4 bytes)]
     # Fixed byte layout for rope_part: [rope_bf16 (dim_rope*2 bytes)]
     nope_q_view = nope_part_u8[:, :dim_nope].view(torch.float8_e4m3fn)
-    nope_s_view = nope_part_u8[:, dim_nope:].view(torch.float32)
+    nope_s_view = nope_part_u8[:, dim_nope:].view(scale_dtype)
     if dim_rope > 0:
         rope_view = rope_part_u8.view(torch.bfloat16)
     else:
@@ -294,7 +284,11 @@ def _quantize_k_cache_fast_kernel(
 
         # the ref impl do not have a `tl.maximum(... eps)`, so we remove it here
         y_s = tl.max(tl.abs(y)) / FP8_MAX
-        if SCALE_UE8M0:
+        if output_nope_s_ptr.dtype.element_ty == tl.uint8:
+            exponent = tl.ceil(tl.log2(tl.maximum(tl.max(tl.abs(y)), 1e-30) / FP8_MAX))
+            scale_byte = tl.clamp(exponent + 127.0, 0.0, 254.0)
+            y_s = tl.exp2(scale_byte - 127.0)
+        elif SCALE_UE8M0:
             # exp2(ceil(log2(max(s, 1e-4)))) on the exponent bits, so exact
             # powers of two stay put
             y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
@@ -311,7 +305,10 @@ def _quantize_k_cache_fast_kernel(
         )
 
         tl.store(dst_q_ptr, y_q, mask=mask)
-        tl.store(dst_s_ptr, y_s)
+        if output_nope_s_ptr.dtype.element_ty == tl.uint8:
+            tl.store(dst_s_ptr, scale_byte)
+        else:
+            tl.store(dst_s_ptr, y_s)
     else:
         # b. copy rope
         effective_block_id = raw_block_id - NUM_NOPE_BLOCKS
