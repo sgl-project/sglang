@@ -109,6 +109,9 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         update_key_state_and_compress=lambda *args, **kwargs: None,
     )
     indexer._forward_impl = partial(QSAIndexer._forward_impl, indexer)
+    indexer._project_and_store_keys = partial(
+        QSAIndexer._project_and_store_keys, indexer
+    )
     indexer.select_prefill_tokens = partial(QSAIndexer.select_prefill_tokens, indexer)
     indexer._exchange_prefill_blocks = partial(
         QSAIndexer._exchange_prefill_blocks, indexer

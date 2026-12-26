@@ -1,7 +1,7 @@
 """SAIL QSA query alignment and idle-rank graph replay."""
 
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -117,6 +117,9 @@ class TestSailQSA(CustomTestCase):
             update_key_state_and_compress=lambda *args, **kwargs: None,
             select_decode_tokens=lambda q, *args, **kwargs: q,
             select_prefill_tokens=lambda q, *args, **kwargs: q,
+        )
+        indexer._project_and_store_keys = MethodType(
+            QSAIndexer._project_and_store_keys, indexer
         )
         batch = _batch()
         metadata = SimpleNamespace(

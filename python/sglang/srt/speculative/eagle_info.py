@@ -375,6 +375,8 @@ class EagleDraftExtendInput(SpecInput):
 
     # Only write the draft KV cache; the forward returns no logits or hidden states.
     kv_only: bool = False
+    # Number of rows whose KV and index keys were pre-written for selected-layer draft extend.
+    kv_cached_rows: int = 0
 
     # Flat per-req index of each request's last accepted window row
     # (i * window + front + num_correct_drafts[i]). When set, the logits
