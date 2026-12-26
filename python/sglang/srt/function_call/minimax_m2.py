@@ -168,7 +168,9 @@ class MinimaxM2Detector(InvokeFormatDetector):
             if not self._function_name_sent:
                 # Look for function name pattern: <invoke name=name>, only before
                 # the section end; the text after it is content.
-                section_end = self._buf.find(self.tool_call_end_token)
+                section_end = self._find_outside_parameter(
+                    self._buf, self.tool_call_end_token
+                )
                 section = self._buf if section_end == -1 else self._buf[:section_end]
                 function_match = re.search(r"<invoke name=\"([^>]+)\">", section)
                 if function_match:
@@ -209,8 +211,10 @@ class MinimaxM2Detector(InvokeFormatDetector):
                         continue
                     else:
                         # Drop the whole invoke, as detect_and_parse does.
-                        invoke_end = section.find(
-                            self.tool_call_function_end_token, function_match.end()
+                        invoke_end = self._find_outside_parameter(
+                            section,
+                            self.tool_call_function_end_token,
+                            function_match.end(),
                         )
                         if invoke_end != -1:
                             logger.warning(f"Invalid function name: {function_name}")
@@ -234,7 +238,9 @@ class MinimaxM2Detector(InvokeFormatDetector):
             # Parse parameters incrementally
             if self._function_name_sent:
                 # Parse only this invoke; the next one may already be buffered.
-                end_pos = self._buf.find(self.tool_call_function_end_token)
+                end_pos = self._find_outside_parameter(
+                    self._buf, self.tool_call_function_end_token
+                )
                 invoke_text = self._buf if end_pos == -1 else self._buf[:end_pos]
                 parameter_calls = self._parse_and_stream_parameters(invoke_text, tools)
                 calls.extend(parameter_calls)
@@ -379,7 +385,9 @@ class MinimaxM2Detector(InvokeFormatDetector):
                 normal_parts.append(text[cursor:])
                 break
             normal_parts.append(text[cursor:s])
-            e = text.find(self.tool_call_end_token, s)
+            e = self._find_outside_parameter(
+                text, self.tool_call_end_token, s + len(self.tool_call_start_token)
+            )
             if e == -1:
                 normal_parts.append(text[s:])
                 break
