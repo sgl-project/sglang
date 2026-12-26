@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
+from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
@@ -29,6 +30,10 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.fp8_sm90_dispatch import (
+    is_hopper_sm90,
+    maybe_apply_sm90_fp8_linear,
 )
 from sglang.multimodal_gen.runtime.models.parameter import (
     ModelWeightParameter,
@@ -197,6 +202,41 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            bias is None
+            and self.cutlass_fp8_supported
+            and x.is_cuda
+            and is_hopper_sm90(x.device.index)
+            and layer.input_scale is not None
+            and layer.input_scale.numel() == 1
+            and layer.weight_scale.numel() == layer.weight.shape[1]
+            and x.numel() // x.shape[-1] >= 2048
+        ):
+            input_2d = x.reshape(-1, x.shape[-1])
+            if not input_2d.is_contiguous():
+                input_2d = input_2d.contiguous()
+            output_shape = [*x.shape[:-1], layer.weight.shape[1]]
+            if input_2d.dtype is torch.float8_e4m3fn:
+                qinput = input_2d
+                x_scale = layer.input_scale
+                out_dtype = torch.bfloat16
+            else:
+                qinput, x_scale = static_quant_fp8(
+                    input_2d, layer.input_scale, repeat_scale=False
+                )
+                out_dtype = x.dtype
+            sm90_out = maybe_apply_sm90_fp8_linear(
+                qinput=qinput,
+                weight=layer.weight,
+                x_scale=x_scale,
+                weight_scale=layer.weight_scale,
+                output_dtype=out_dtype,
+                bias=None,
+                output_shape=output_shape,
+            )
+            if sm90_out is not None:
+                return sm90_out
+
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
