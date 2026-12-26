@@ -68,8 +68,9 @@ void flash_attn_kernel_impl(
   // we use same buffer for packed key and value
   const int ldb_tmp = std::max(head_size, head_size_v);
 
+  TORCH_CHECK(num_heads_kv > 0, "flash_attn_varlen_func: num_heads_kv must be positive.");
+  TORCH_CHECK(num_heads % num_heads_kv == 0, "flash_attn_varlen_func: num_heads must be divisible by num_heads_kv.");
   const int num_groups = num_heads / num_heads_kv;
-  TORCH_CHECK(num_groups * num_heads_kv == num_heads);
 
   // number of super locks along M
   int MB = div_up(seqlen_q, BLOCK_M);
@@ -252,8 +253,9 @@ void flash_attn_varlen_kernel_impl(
   // we use same buffer for packed key and value
   const int ldb_tmp = std::max(head_size, head_size_v);
 
+  TORCH_CHECK(num_heads_kv > 0, "flash_attn_varlen_func: num_heads_kv must be positive.");
+  TORCH_CHECK(num_heads % num_heads_kv == 0, "flash_attn_varlen_func: num_heads must be divisible by num_heads_kv.");
   const int num_groups = num_heads / num_heads_kv;
-  TORCH_CHECK(num_groups * num_heads_kv == num_heads);
 
   // parallel on [MB, num_heads]
   parallel_for(num_heads * MB, [&](int begin, int end) {

@@ -360,6 +360,41 @@ class TestDecodeAttention(CustomTestCase):
     def test_grouped_decode_attention(self):
         self._test_grouped_decode_attention("cpu")
 
+    def test_zero_kv_heads_raises(self):
+        dtype = torch.bfloat16
+        B, H_Q, H_KV, D, D_V, seq_len = 1, 2, 0, 8, 8, 4
+        query = torch.randn(B, H_Q, D, dtype=dtype)
+        k_cache = torch.randn(B * seq_len, H_KV, D, dtype=dtype)
+        v_cache = torch.randn(B * seq_len, H_KV, D_V, dtype=dtype)
+        output = torch.zeros(B, H_Q, D_V, dtype=dtype)
+        attn_logits = torch.empty(B, H_Q, 1, D_V + 1, dtype=torch.float32)
+        req_to_token = torch.arange(B * seq_len, dtype=torch.int32).reshape(B, seq_len)
+        req_pool_indices = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([seq_len], dtype=torch.int64)
+        loc = torch.tensor([0], dtype=torch.int64)
+        with self.assertRaisesRegex(RuntimeError, "num_heads_kv must be positive"):
+            torch.ops.sgl_kernel.decode_attention_cpu(
+                query,
+                k_cache,
+                v_cache,
+                1.0,
+                1.0,
+                output,
+                None,
+                None,
+                loc,
+                attn_logits,
+                req_to_token,
+                req_pool_indices,
+                seq_lens,
+                1.0,
+                0.0,
+                False,
+                0,
+                None,
+                None,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
