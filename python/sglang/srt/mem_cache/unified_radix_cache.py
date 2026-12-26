@@ -1410,7 +1410,7 @@ class UnifiedRadixCache(BasePrefixCache):
         return result.node_id, result.made_progress
 
     def _linker_eviction_scope(self, node_id: NodeId):
-        # Capture hashes while the node exists. Enter only after the tree step succeeds.
+        # Capture the original device rows before the tree removes the node.
         return (
             self.linker.eviction_scope(node_id)
             if self.linker is not None
@@ -1424,7 +1424,8 @@ class UnifiedRadixCache(BasePrefixCache):
         deferred write-back BackupKV when one must run before the demote."""
         scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
-        with scope:
+        # A write-back request keeps the node resident until demotion.
+        with scope if result.backup_kv is None else nullcontext():
             self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(

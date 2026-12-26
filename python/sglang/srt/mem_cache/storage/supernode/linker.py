@@ -339,10 +339,10 @@ class SupernodeLinker(UnifiedCacheLinker):
             fallback_future = None
         return _join_transfers(peer_future, fallback_future)
 
-    def eviction_scope(self, keys: list[str]):
+    def eviction_scope(self, transfers: list[PoolTransfer]):
         if self.peer_tier is None:
-            return super().eviction_scope(keys)
-        return self.peer_tier.guard.eviction_scope(keys)
+            return super().eviction_scope(transfers)
+        return self.peer_tier.guard.eviction_scope(transfers)
 
     def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
         if self.peer_tier is None:

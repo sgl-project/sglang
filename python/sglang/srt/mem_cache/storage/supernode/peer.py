@@ -17,10 +17,10 @@ import os
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 from heapq import heappop, heappush
 from typing import Any
 from uuid import uuid4
@@ -82,30 +82,9 @@ class SlotGuard:
         self.deadlines: list[tuple[float, str]] = []
         # Store the original allocator arguments until the last reader unpins.
         self.deferred_releases: dict[tuple, tuple[torch.Tensor, dict]] = {}
-        self.releasers: dict[PoolName, object] = {}
-        # Pins and surviving aliases need a physical release check, which
-        # can arrive several evictions after the key was unpublished.
-        self._release_candidates_by_pool: dict[PoolName, set[int]] = defaultdict(set)
-        self._in_eviction = False
-
-    def _remove_slot_owner(self, key: str, logical_pool: PoolName, slot: tuple) -> None:
-        allocator_pool, slot_id = slot
-        remaining_owners = self.by_slot[slot]
-        remaining_owners.remove((key, logical_pool))
-        is_pinned = self.refs[slot] > 0
-
-        if not remaining_owners:
-            del self.by_slot[slot]
-            self.tracked_by_pool[allocator_pool] -= 1
-            if is_pinned:
-                self.resident_pinned_slots_by_pool[allocator_pool] -= 1
-
-        # A physical free must invalidate surviving aliases and protect readers.
-        release_candidates = self._release_candidates_by_pool[allocator_pool]
-        if remaining_owners or is_pinned:
-            release_candidates.add(slot_id)
-        else:
-            release_candidates.discard(slot_id)
+        self.releasers: dict[PoolName, Callable] = {}
+        self._evicting: dict[PoolName, tuple[torch.Tensor, list[tuple]]] = {}
+        self._kv_allocator: PagedTokenToKVPoolAllocator | None = None
 
     def publish(self, entries) -> None:
         with self.lock:
@@ -204,35 +183,50 @@ class SlotGuard:
                     self.pinned_slots_by_pool[slot[0]] -= 1
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] -= 1
-                    else:
-                        self._release_candidates_by_pool[slot[0]].discard(slot[1])
 
     @contextmanager
-    def eviction_scope(self, keys: list[str]):
-        """Unpublish known victims before freeing their device slots."""
+    def eviction_scope(self, transfers: list[PoolTransfer]):
         with self.lock:
+            # Publication and eviction use the same page order. Keep the IDs
+            # only for complete mappings, and only for the original tensor.
+            evicting = {}
+            keys = set()
+            for transfer in transfers:
+                pool = transfer.name
+                keys.update(transfer.keys)
+                slots = []
+                for key in transfer.keys:
+                    record = self.catalog.get(key, {}).get(pool)
+                    if record is None:
+                        break
+                    _, slot = record
+                    slots.append(slot)
+                else:
+                    evicting[pool] = (transfer.device_indices, slots)
+
             changes = set()
             for key in keys:
                 records = self.catalog.pop(key, None)
                 if not records:
                     continue
                 for logical_pool, (_, slot) in records.items():
-                    self._remove_slot_owner(key, logical_pool, slot)
+                    self.by_slot[slot].remove((key, logical_pool))
+                    if not self.by_slot[slot]:
+                        self._unpublish_slot(slot, changes)
                 changes.add(key)
             if changes:
                 self.on_change(changes)
-        was_in_eviction = self._in_eviction
-        self._in_eviction = True
+
+        previous, self._evicting = self._evicting, evicting
         try:
             yield
         finally:
-            self._in_eviction = was_in_eviction
+            self._evicting = previous
 
     def _unpublish_slot(self, slot: tuple, changes: set[str]) -> None:
-        allocator_pool, slot_id = slot
-        self._release_candidates_by_pool[allocator_pool].discard(slot_id)
+        allocator_pool, _ = slot
         owners = self.by_slot.pop(slot, None)
-        if not owners:
+        if owners is None:
             return
         self.tracked_by_pool[allocator_pool] -= 1
         if self.refs[slot]:
@@ -243,84 +237,64 @@ class SlotGuard:
                 del self.catalog[key]
             changes.add(key)
 
-    def _slots_to_check(
-        self, pool: PoolName, batches
-    ) -> Iterable[tuple[int, torch.Tensor, int]]:
-        """Pair each slot ID with its source tensor and position for deferral."""
-        # Outside radix eviction any released slot can still be published.
-        if not self._in_eviction:
-            with self.lock:
-                if (
-                    not self.tracked_by_pool[pool]
-                    and not self.pinned_slots_by_pool[pool]
-                    and not any(
-                        allocator_pool == pool
-                        for allocator_pool, _ in self.deferred_releases
-                    )
-                ):
-                    return ()
-            slot_ids_by_batch = [batch.detach().cpu().tolist() for batch in batches]
-            return (
-                (slot_id, batch, position)
-                for batch, slot_ids in zip(batches, slot_ids_by_batch, strict=True)
-                for position, slot_id in enumerate(slot_ids)
-            )
+    def _release_slots(self, pool, batch, segment):
+        if pool in self._evicting:
+            indices, slots = self._evicting[pool]
+            source = batch if segment is None else segment
+            # Rust can return a shallow clone. Check storage, offset and
+            # layout so another segment of the same length cannot match.
+            if source.is_set_to(indices) and len(slots) == batch.numel():
+                return slots
+        # Partial and unrelated frees must use the actual allocator IDs.
+        return [(pool, slot_id) for slot_id in batch.tolist()]
 
-        # Radix eviction already unpublished the victims. Only check candidates
-        # that actually appear in this free, which may cover just part of a node.
-        with self.lock:
-            candidate_ids = list(self._release_candidates_by_pool[pool])
-        if not candidate_ids:
-            return ()
-        candidate_tensor = batches[0].new_tensor(candidate_ids)
-        matched = torch.zeros_like(candidate_tensor, dtype=torch.bool)
-        for batch in batches:
-            matched |= torch.isin(candidate_tensor, batch)
-        return [
-            (candidate_ids[position], candidate_tensor, position)
-            for position, hit in enumerate(matched.tolist())
-            if hit
-        ]
-
-    def release(self, pool: PoolName, batches, kwargs) -> None:
-        """Unpublish freed slots and return only those safe to reuse."""
-        batches = [batch for batch in batches if batch.numel()]
-        if not batches:
+    def release(
+        self, pool: PoolName, free_index: torch.Tensor, *, segment=None, **kwargs
+    ) -> None:
+        if not free_index.numel():
             return
-        checks = self._slots_to_check(pool, batches)
+        release = self.releasers[pool]
+        with self.lock:
+            tracked = (
+                self.tracked_by_pool[pool]
+                or self.pinned_slots_by_pool[pool]
+                or any(p == pool for p, _ in self.deferred_releases)
+            )
+        if not tracked:
+            return release(free_index, **kwargs)
 
-        # An alias can gain a reader during the device check. Invalidate all
-        # aliases and check the latest pins under the same lock as pin().
+        slots = self._release_slots(pool, free_index, segment)
+        blocked = []
         with self.lock:
             changes = set()
-            blocked_ids = set()
-            for slot_id, slot_ids, position in checks:
-                slot = (pool, slot_id)
+            for i, slot in enumerate(slots):
                 self._unpublish_slot(slot, changes)
                 if self.refs[slot] and slot not in self.deferred_releases:
-                    # Retain only this slot, even when the original batch is large.
-                    deferred_id = slot_ids[position : position + 1].clone()
-                    self.deferred_releases[slot] = (deferred_id, kwargs)
+                    self.deferred_releases[slot] = (
+                        free_index[i : i + 1].clone(),
+                        kwargs,
+                    )
+                # Only drain returns a deferred slot, even after its last unpin.
                 if slot in self.deferred_releases:
-                    blocked_ids.add(slot_id)
+                    blocked.append(i)
             if changes:
                 self.on_change(changes)
-            if self._in_eviction:
-                # A repeated free can include slots from an earlier eviction
-                # that are no longer in the candidate set.
-                blocked_ids.update(
-                    slot_id
-                    for allocator_pool, slot_id in self.deferred_releases
-                    if allocator_pool == pool
-                )
 
-        # Only drain() returns a deferred slot, even after the last unpin.
-        if blocked_ids:
-            blocked = batches[0].new_tensor(list(blocked_ids))
-            batches = [batch[~torch.isin(batch, blocked)] for batch in batches]
-            batches = [batch for batch in batches if batch.numel()]
-        if batches:
-            self.releasers[pool](*batches, **kwargs)
+        if not blocked:
+            return release(free_index, **kwargs)
+
+        # Slicing stays on device. Indexing with a Python list synchronizes
+        # the stream while copying the indices to the device.
+        ready = []
+        start = 0
+        for i in blocked:
+            if start < i:
+                ready.append(free_index[start:i])
+            start = i + 1
+        if start < len(slots):
+            ready.append(free_index[start:])
+        if ready:
+            release(torch.cat(ready), **kwargs)
 
     def drain(self) -> None:
         # Allocator tensors belong to the scheduler's device stream.
@@ -328,6 +302,14 @@ class SlotGuard:
             return
         with self.lock:
             for slot in list(self.deferred_releases):
+                # Raw token frees are deduplicated at group end. Keep a
+                # deferred page blocked until those frees have been checked.
+                if (
+                    slot[0] == PoolName.KV
+                    and self._kv_allocator is not None
+                    and self._kv_allocator.free_group is not None
+                ):
+                    continue
                 if not self.refs[slot]:
                     slot_ids, kwargs = self.deferred_releases.pop(slot)
                     self.releasers[slot[0]](slot_ids, **kwargs)
@@ -342,14 +324,12 @@ class SlotGuard:
                 self.by_slot.clear()
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
-                self._release_candidates_by_pool.clear()
                 self.on_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:
                 raise RuntimeError(
                     f"Cannot clear {pool} slots with active remote readers"
                 )
-            self._release_candidates_by_pool.pop(pool, None)
             changed = set()
             for slot in [s for s in self.by_slot if s[0] == pool]:
                 self._unpublish_slot(slot, changed)
@@ -361,17 +341,15 @@ class SlotGuard:
             }
             self.on_change(changed)
 
-    def attach(self, allocator, pool: PoolName, release_name, drain_methods) -> None:
-        release = getattr(allocator, release_name)
-        self.releasers[pool] = release
+    def attach(self, allocator, pool: PoolName, drain_methods) -> None:
+        if pool == PoolName.KV:
+            self._kv_allocator = allocator
+            self.releasers[pool] = allocator._free_page_ids
+            allocator._free_page_ids = partial(self.release, pool)
+        else:
+            self.releasers[pool] = allocator.free
+            allocator.free = partial(self.release, pool)
 
-        @wraps(release)
-        def guarded_release(*batches, **kwargs):
-            if not batches and "free_index" in kwargs:
-                batches = (kwargs.pop("free_index"),)
-            self.release(pool, batches, kwargs)
-
-        setattr(allocator, release_name, guarded_release)
         for name in drain_methods:
             method = getattr(allocator, name)
 
@@ -471,7 +449,6 @@ class PeerTier:
         self.guard.attach(
             allocator,
             PoolName.KV,
-            release_name="_release_page_ids",
             drain_methods=("available_size", "alloc", "alloc_extend", "alloc_decode"),
         )
         if self.terminal_pools:
@@ -479,7 +456,6 @@ class PeerTier:
             self.guard.attach(
                 allocator.state_slots,
                 checkpoint_pool,
-                release_name="free",
                 drain_methods=("available_size", "_do_alloc"),
             )
         self.metadata = None

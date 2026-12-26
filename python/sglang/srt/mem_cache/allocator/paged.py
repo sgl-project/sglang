@@ -367,9 +367,9 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         if self.free_group is None:
-            self._release_page_ids(torch.unique(free_index // self.page_size))
-        else:
-            self.free_group.append(self._copy_for_free_group(free_index))
+            return self.free_page_ids(torch.unique(free_index // self.page_size))
+
+        self.free_group.append(self._copy_for_free_group(free_index))
 
         if self.debug_mode:
             self._debug_check_no_duplicate_pages()
@@ -391,10 +391,16 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 torch.unique(free_index.cpu() // ps),
             )
 
-        self.free_page_ids(reps // ps)
+        self._free_page_ids(reps // ps, segment=free_index)
 
     def free_page_ids(self, page_ids: torch.Tensor):
         """Free exactly these pages; no page twice, no dedup."""
+        self._free_page_ids(page_ids)
+
+    # Keep the source segment available to release guards before grouping.
+    def _free_page_ids(
+        self, page_ids: torch.Tensor, *, segment: torch.Tensor | None = None
+    ):
         if page_ids.numel() == 0:
             return
 
