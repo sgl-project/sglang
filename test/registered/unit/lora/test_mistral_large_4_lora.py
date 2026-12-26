@@ -6,14 +6,20 @@ from unittest.mock import patch
 import torch
 import torch.nn as nn
 
-from sglang.srt.arg_groups.lora_hook import _targets_routed_experts
+from sglang.srt.arg_groups.lora_hook import (
+    _targets_routed_experts,
+    check_lora_moe_runner_args,
+    resolve_lora_moe_runner_backend,
+)
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
+from sglang.srt.lora.moe.families import family_of_config, resolve_vendor
 from sglang.srt.lora.torch_ops.lora_ops import sgemm_lora_a_fwd, sgemm_lora_b_fwd
 from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
@@ -627,6 +633,142 @@ class TestMistralLarge4LoRA(CustomTestCase):
         ):
             model_config = SimpleNamespace(hf_text_config=text, hf_config=hf_config)
             self._assert_routed_target(model_config, target, want)
+
+
+class TestMistralLarge4LoraCuteDsl(CustomTestCase):
+    def _ml4_model_config(self, quantization, hf_quant_config=None):
+        text = SimpleNamespace(num_hidden_layers=4, n_routed_experts=128)
+        return SimpleNamespace(
+            quantization=quantization,
+            hf_quant_config=hf_quant_config,
+            is_fp4_experts=False,
+            hf_text_config=text,
+            hf_config=text,
+        )
+
+    def test_family_of_config_recognizes_ml4_modelopt_mixed_nvfp4(self):
+        flat_nvfp4 = {
+            "quant_method": "modelopt_mixed",
+            "quantized_layers": {
+                "layers.1.experts": {"quant_algo": "NVFP4"},
+                "layers.1.attention.wq": {"quant_algo": "FP8_PB_WO"},
+            },
+        }
+        nested_nvfp4 = {
+            "quant_method": "modelopt_mixed",
+            "quantization": {
+                "quantized_layers": {
+                    "layers.1.experts": {"quant_algo": "NVFP4"},
+                }
+            },
+        }
+        mixed_w4a16 = {
+            "quant_method": "modelopt_mixed",
+            "quantized_layers": {
+                "layers.1.experts": {"quant_algo": "W4A16_NVFP4"},
+            },
+        }
+        mixed_fp8 = {
+            "quant_method": "modelopt_mixed",
+            "quantized_layers": {
+                "layers.1.experts": {"quant_algo": "FP8_PB_WO"},
+            },
+        }
+        cases = (
+            ("fp8", None, "fp8"),
+            ("modelopt_mixed", flat_nvfp4, "nvfp4"),
+            ("modelopt_mixed", nested_nvfp4, "nvfp4"),
+            ("modelopt_mixed", mixed_w4a16, None),
+            ("modelopt_mixed", mixed_fp8, None),
+            ("modelopt_mixed", {}, None),
+        )
+        for quantization, hf_quant_config, expected in cases:
+            with self.subTest(quantization=quantization, expected=expected):
+                cfg = self._ml4_model_config(quantization, hf_quant_config)
+                self.assertEqual(family_of_config(cfg), expected)
+
+    def test_resolve_vendor_cutedsl_for_ml4_nvfp4_and_fp8(self):
+        w4a4_layer = SimpleNamespace(
+            quant_method=SimpleNamespace(quant_config=SimpleNamespace(is_w4a16=False))
+        )
+        w4a16_layer = SimpleNamespace(
+            quant_method=SimpleNamespace(quant_config=SimpleNamespace(is_w4a16=True))
+        )
+        with envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.override(False):
+            self.assertEqual(resolve_vendor("nvfp4", "cutedsl", w4a4_layer), "cutedsl")
+            self.assertEqual(
+                resolve_vendor("nvfp4", "cutedsl", w4a16_layer), "cutedsl_w4a16"
+            )
+            self.assertEqual(resolve_vendor("fp8", "cutedsl", w4a4_layer), "cutedsl")
+        with envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.override(True):
+            self.assertEqual(
+                resolve_vendor("nvfp4", "cutedsl", w4a4_layer), "cutedsl_w4a16"
+            )
+
+    def test_check_and_resolve_lora_cutedsl_for_ml4(self):
+        nvfp4_quant = {
+            "quant_method": "modelopt_mixed",
+            "quantized_layers": {"layers.1.experts": {"quant_algo": "NVFP4"}},
+        }
+        for quantization, hf_quant_config in (
+            ("fp8", None),
+            ("modelopt_mixed", nvfp4_quant),
+        ):
+            model_config = self._ml4_model_config(quantization, hf_quant_config)
+            view = SimpleNamespace(
+                moe_runner_backend="lora_cutedsl",
+                speculative_algorithm=None,
+                speculative_moe_runner_backend=None,
+                enable_lora=True,
+                lora_backend="triton_v2",
+                attn_dp_size=1,
+                enable_two_batch_overlap=False,
+                moe_a2a_backend="none",
+                ep_join_mode=None,
+                enable_eplb=False,
+                init_expert_location="trivial",
+                ep_num_redundant_experts=0,
+            )
+            with patch(
+                "sglang.srt.arg_groups.lora_hook.model_config_of",
+                return_value=model_config,
+            ):
+                check_lora_moe_runner_args(view)
+
+        nvfp4_model_config = self._ml4_model_config("modelopt_mixed", nvfp4_quant)
+        routed_view = SimpleNamespace(
+            moe_runner_backend="auto",
+            lora_backend="triton_v2",
+            enable_lora=True,
+            lora_paths=[],
+            lora_target_modules=["gate_up_proj", "down_proj"],
+        )
+        with patch(
+            "sglang.srt.arg_groups.lora_hook.model_config_of",
+            return_value=nvfp4_model_config,
+        ):
+            self.assertEqual(
+                resolve_lora_moe_runner_backend(routed_view),
+                {"moe_runner_backend": "lora_marlin"},
+            )
+        trl_view = SimpleNamespace(
+            moe_runner_backend="auto",
+            lora_backend="triton_v2",
+            enable_lora=True,
+            lora_paths=[],
+            lora_target_modules=None,
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.lora_hook.model_config_of",
+                return_value=nvfp4_model_config,
+            ),
+            patch(
+                "sglang.srt.arg_groups.lora_hook._targets_routed_experts",
+                return_value=False,
+            ),
+        ):
+            self.assertEqual(resolve_lora_moe_runner_backend(trl_view), {})
 
 
 if __name__ == "__main__":

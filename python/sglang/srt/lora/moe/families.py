@@ -113,6 +113,15 @@ def family_of_config(model_config: ModelConfig) -> str | None:
             # minimax_m3's markers: its override picks the runner for these
             # packed NVFP4 experts, which no MoE LoRA provider serves.
             return None
+    if model_config.quantization == "modelopt_mixed":
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        if ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+            model_config.hf_quant_config or {}, model_config.quantization
+        ):
+            return "nvfp4"
     if model_config.is_fp4_experts:
         return "mxfp4"
     if model_config.quantization == _COMPRESSED_TENSORS:
