@@ -162,6 +162,39 @@ def _eagle_prefill_tail_tokens(
     return tail_tokens
 
 
+def chunked_prefill_tail_tokens(
+    batch: ScheduleBatch, tokens: torch.Tensor, *, ahead: int
+) -> torch.Tensor:
+    """Per-request tail tokens for a draft-extend rotation that reaches ``ahead``
+    tokens past each request's extend: ``tokens`` (the target's samples, or the
+    draft's guesses), but for a non-final chunk the prompt token there when it is
+    a vocabulary token. Multi-layer EAGLE rotates once more per draft step, so
+    step k's last rows reach ``k`` tokens further than EAGLE's (chunked-prefill
+    chain consistency, as `_eagle_prefill_tail_tokens` since PR #26329)."""
+    if ahead == 0:
+        return _eagle_prefill_tail_tokens(batch, tokens)
+    chunked_req = batch.chunked_req
+    if chunked_req is None:
+        return tokens
+    for i, req in enumerate(batch.reqs):
+        if req is not chunked_req:
+            continue
+        # The batch's own lengths: a scheduler preparing the next chunk may
+        # already have moved the request's.
+        position = int(batch.prefix_lens[i]) + int(batch.extend_lens[i]) + ahead
+        prompt = chunked_req.origin_input_ids
+        if (
+            position >= len(prompt)
+            or prompt[position] >= batch.model_config.token_id_vocab_size
+        ):
+            return tokens
+        tokens = tokens.clone()
+        # A kernel argument, not a pageable copy (see _eagle_prefill_tail_tokens).
+        tokens[i : i + 1].fill_(int(prompt[position]))
+        return tokens
+    return tokens
+
+
 # Measured on H200 with GLM-5.3-Flash: the KV-only pass is one more eager draft forward,
 # a fixed CPU cost that batches of at most this many KV-only tokens did not win back.
 _MAX_UNSPLIT_PREFILL_DRAFT_EXTEND_TOKENS = 4096

@@ -57,6 +57,7 @@ from sglang.srt.speculative.eagle_info import (
     EagleVerifyInput,
 )
 from sglang.srt.speculative.eagle_utils import (
+    chunked_prefill_tail_tokens,
     default_tree_mask_mode,
     get_draft_recurrent_hidden_state_spec,
     organize_draft_results,
@@ -716,14 +717,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
 
         self._apply_deferred_mamba_init_to_draft_pools(forward_batch)
 
-        # Construct input_ids
-        # TODO: same chunked-prefill chain divergence as PR #26329.
+        # Construct input_ids. A non-final chunk's rows read the prompt tokens
+        # past its end, not the target's sample nor the draft's guesses, as
+        # EAGLE's since PR #26329: no later chunk writes those rows again.
         if not batch.forward_mode.is_idle():
             rotate_input_ids(
                 forward_batch.input_ids,
                 forward_batch.extend_start_loc,
                 forward_batch.extend_seq_lens,
-                next_token_ids,
+                chunked_prefill_tail_tokens(batch, next_token_ids, ahead=0),
             )
             if self.draft_consumes_mm_input_embeds and mm_input_embeds is not None:
                 forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
@@ -800,7 +802,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.input_ids,
                     forward_batch.extend_start_loc,
                     forward_batch.extend_seq_lens,
-                    topk_index,
+                    chunked_prefill_tail_tokens(batch, topk_index, ahead=step + 1),
                 )
                 if (
                     forward_batch.mm_input_embeds is not None
