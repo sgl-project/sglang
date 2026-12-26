@@ -33,6 +33,24 @@ def _skip_delimited_string(text: str, pos: int) -> int:
     return len(text) if end == -1 else end + len(STRING_DELIM)
 
 
+def _find_tool_call_end(text: str, start: int = 0) -> int:
+    """Find TOOL_CALL_END outside a delimited string, or -1 if there is none.
+
+    A string argument may itself contain the end marker (for example when
+    the model writes documentation about the marker); that occurrence is
+    argument text, not the end of the call.
+    """
+    pos = start
+    while True:
+        end = text.find(TOOL_CALL_END, pos)
+        if end == -1:
+            return -1
+        delim = text.find(STRING_DELIM, pos)
+        if delim == -1 or end < delim:
+            return end
+        pos = _skip_delimited_string(text, delim)
+
+
 def _parse_gemma4_value(value_str: str) -> object:
     """Parse a single Gemma4 value (after key:) into a Python object."""
     value_str = value_str.strip()
@@ -285,7 +303,12 @@ class Gemma4Detector(BaseFormatDetector):
                 normal_text.append(text[search_from:])
                 break
             normal_text.append(text[search_from:start])
-            end = text.find(TOOL_CALL_END, start)
+            end = _find_tool_call_end(text, start + len(TOOL_CALL_START))
+            if end == -1:
+                # No end marker outside a string: keep the previous
+                # behaviour for a call with an unbalanced quote, whose
+                # end marker sits inside the unterminated string.
+                end = text.find(TOOL_CALL_END, start)
             inner = text[
                 start + len(TOOL_CALL_START) : end if end != -1 else None
             ].lstrip(" \n\t")
@@ -474,7 +497,7 @@ class Gemma4Detector(BaseFormatDetector):
                             self.parsed_pos += 1
                             continue
                     else:
-                        end = current_slice.find(self.tool_call_end_token)
+                        end = _find_tool_call_end(current_slice)
                         block_closed = end != -1
                         args_content = (
                             current_slice[:end] if block_closed else current_slice

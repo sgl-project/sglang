@@ -5198,6 +5198,31 @@ class TestGemma4Detector(CustomTestCase):
                 parsed = Gemma4Detector().detect_and_parse(text, self.tools)
                 self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
 
+    def test_end_marker_inside_string_argument_does_not_end_call(self):
+        """A quoted end marker is argument text, not the end of the call."""
+        text = (
+            '<|tool_call>call:get_weather{location:<|"|>'
+            "the tool call ends with <tool_call|>, so stop there"
+            '<|"|>}<tool_call|> after'
+        )
+        expected = {
+            "location": "the tool call ends with <tool_call|>, so stop there"
+        }
+        parsed = Gemma4Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+        self.assertEqual(parsed.normal_text, " after")
+        for chunk_size in (1, 7, len(text)):
+            with self.subTest(chunk_size=chunk_size):
+                chunks = [
+                    text[start : start + chunk_size]
+                    for start in range(0, len(text), chunk_size)
+                ]
+                normal_text, calls, _ = _collect_indexed_stream(
+                    Gemma4Detector(), self.tools, chunks
+                )
+                self.assertEqual(normal_text, " after")
+                self.assertEqual(json.loads(calls[0]["parameters"]), expected)
+
     def test_streaming_recovers_unbalanced_call_before_adjacent_call(self):
         first = '<|tool_call>call:get_weather{location:Enter name:<|"|>}<tool_call|>'
         second = (
