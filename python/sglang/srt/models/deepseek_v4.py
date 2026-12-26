@@ -2175,6 +2175,7 @@ class MQALayer(MqaAttentionBase):
         attn_backend,
         q_out: Optional[torch.Tensor] = None,
         x_quant=None,
+        skip_q_rope: bool = False,
     ) -> torch.Tensor:
         # V4.1 source layers fork from x before the Q projection. They keep
         # Q on current and use the auxiliary stream for compression and indexing.
@@ -2242,7 +2243,7 @@ class MQALayer(MqaAttentionBase):
                 stream_aux.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            if not getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False):
+            if not skip_q_rope:
                 if self.q_head_norm:
                     q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
                 cos4_q, sin4_q = self._get_npu_rope_position_cache(
@@ -2411,6 +2412,7 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        skip_npu_q_rope: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
@@ -2605,15 +2607,12 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
-            fused_flashmla = getattr(
-                self.attn_mqa, "_v41f_fused_flashmla_call", False
-            )
             q_lora = self.q_norm(q_lora)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm and not fused_flashmla:
+            if self.q_head_norm and not skip_npu_q_rope:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
@@ -2625,7 +2624,7 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
-            if fused_flashmla:
+            if skip_npu_q_rope:
                 # Fused FlashMLA prefill applies Q-RoPE internally; only RoPE kv here.
                 Dsv4NpuRoPE.apply_rotary_mul_inplace(
                     kv.unsqueeze(1),
@@ -3019,30 +3018,27 @@ class MQALayer(MqaAttentionBase):
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
-        if _is_npu:
-            fused_flashmla_prefill = (
-                self.use_npu_arch35_mxfp8_wo_a
-                and envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_PREFILL.get()
-                and getattr(attn_backend, "use_dsv41_flashmla_prefill", False)
-                and q_padded is None
-                and not getattr(self.wo_a, "lora_active", False)
-                and not is_in_breakable_cuda_graph()
-                and not is_cp_active(forward_batch)
-                and not enable_decode_dp_for_prefill_cp
-                and self.n_local_heads in (64, 128)
-                and self.head_dim == 512
-                and x.shape[0] > 0
-                and attn_backend._dsv41_use_flashmla_prefill_for_batch(forward_batch)
+        fused_flashmla_cfg = (
+            attn_backend.dsv41_fused_flashmla_prefill_config(
+                forward_batch=forward_batch,
+                positions=positions,
+                freqs_cis=self.freqs_cis,
+                rotary_emb=getattr(self, "rotary_emb", None),
+                n_local_heads=self.n_local_heads,
+                n_local_groups=self.n_local_groups,
+                head_dim=self.head_dim,
+                q_head_norm=self.q_head_norm,
+                rms_norm_eps=self.eps,
+                num_tokens=x.shape[0],
+                q_padded=q_padded is not None,
+                lora_active=bool(getattr(self.wo_a, "lora_active", False)),
+                in_bcg=is_in_breakable_cuda_graph(),
+                cp_active=is_cp_active(forward_batch)
+                or enable_decode_dp_for_prefill_cp,
             )
-            self.attn_mqa._v41f_fused_flashmla_call = fused_flashmla_prefill
-            if fused_flashmla_prefill:
-                self.attn_mqa._v41f_positions = positions
-                self.attn_mqa._v41f_cos_sin = Dsv4NpuRoPE.for_freqs(
-                    self.freqs_cis, getattr(self, "rotary_emb", None)
-                ).ensure_cos_sin_cache()
-                self.attn_mqa._v41f_n_wv_group = self.n_local_groups
-                self.attn_mqa._v41f_enable_q_norm = bool(self.q_head_norm)
-                self.attn_mqa._v41f_rms_norm_eps = float(self.eps)
+            if self.use_npu_arch35_mxfp8_wo_a
+            else None
+        )
 
         q_rope_freqs = None
         if enable_decode_dp_for_prefill_cp:
@@ -3070,6 +3066,7 @@ class MQALayer(MqaAttentionBase):
                     attn_backend,
                     q_out,
                     x_quant=x_quant,
+                    skip_q_rope=fused_flashmla_cfg is not None,
                 )
             else:
                 q = self._forward_prepare_multi_stream(
@@ -3103,6 +3100,7 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                skip_npu_q_rope=fused_flashmla_cfg is not None,
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
@@ -3202,6 +3200,8 @@ class MQALayer(MqaAttentionBase):
                     attn_kwargs["q_rope_freqs"] = q_rope_freqs
                 if enable_decode_dp_for_prefill_cp:
                     attn_kwargs["query_layout"] = query_layout
+                if fused_flashmla_cfg is not None:
+                    attn_kwargs["fused_flashmla_cfg"] = fused_flashmla_cfg
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -3230,7 +3230,7 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
-        if _is_npu and self.use_npu_arch35_mxfp8_wo_a and isinstance(o, tuple):
+        if self.use_npu_arch35_mxfp8_wo_a and isinstance(o, tuple):
             # Fused FlashMLA prefill already applied inverse RoPE and emitted
             # (out_fp8, out_sf) with two UE8M0 bytes packed per int16.
             out_fp8, out_sf = o
