@@ -910,6 +910,7 @@ html.dark .sgc-dir-options,
 
 .sgc-dir-count {
   color: #737373;
+  font-family: var(--font-family-headings-custom, inherit);
   font-size: 0.78rem;
   font-weight: 600;
   line-height: 1.2;
@@ -1408,12 +1409,9 @@ html.dark .sgc-dir-options,
   margin: 0 0 2rem;
 }
 
-.sgc-provider-shelf > .sgc-dir-head {
-  align-items: center;
-}
-
 .sgc-provider-order {
   margin-left: auto;
+  font-family: var(--font-family-headings-custom, inherit);
   font-size: 0.78rem;
   line-height: 1.2;
 }

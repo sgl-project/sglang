@@ -1347,7 +1347,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sgd-builder-copy::after\s*\{[^}]*inset:\s*-9px/);
   assert.match(cssSource, /\.sgd-builder-topology-toggle::after\s*\{\s*inset:\s*-4px -6px -20px/);
   assert.doesNotMatch(cssSource, /#navigation-items a\.text-primary\s*\{\s*box-shadow:\s*inset 3px 0/);
-  assert.match(cssSource, /\.sgc-provider-shelf > \.sgc-dir-head\s*\{\s*align-items:\s*center/);
+  assert.match(cssSource, /\.sgc-provider-order\s*\{[^}]*font-family:\s*var\(--font-family-headings-custom, inherit\)/);
   assert.match(cssSource, /\.sg-pop-slot\[data-variant="hero"\]/);
   assert.match(cssSource, /\.sgd-builder-copy\s*\{\s*position:\s*relative[^}]*width:\s*28px[^}]*height:\s*28px/);
   assert.match(cssSource, /\.sgc-provider-name\s*\{\s*display:\s*flex[^}]*flex:\s*1 1 auto/);
