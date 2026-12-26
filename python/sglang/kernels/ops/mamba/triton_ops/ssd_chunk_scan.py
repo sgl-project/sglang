@@ -153,7 +153,8 @@ TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
                 "BLOCK_SIZE_M": ("chunk_size",),
                 "BLOCK_SIZE_N": ("hdim",),
                 "BLOCK_SIZE_K": ("chunk_size",),
-            }
+            },
+            max_num_stages_on_rdna4=2,
         )
     },
     **autotune_cache_kwargs,
