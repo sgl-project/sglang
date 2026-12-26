@@ -390,6 +390,7 @@ class Mxfp4Config(QuantizationConfig):
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
         if _is_sail:
             from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
@@ -397,6 +398,18 @@ class Mxfp4Config(QuantizationConfig):
             )
 
             return resolve_mixed_mxfp4_method(self, layer, prefix)
+
+        if (
+            isinstance(layer, VocabParallelEmbedding)
+            and self.ignored_layers
+            and is_layer_skipped(
+                prefix=prefix,
+                ignored_layers=self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            )
+        ):
+            # Embeddings and LM heads select their unquantized method when None.
+            return None
 
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
