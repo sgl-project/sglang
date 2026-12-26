@@ -12,6 +12,8 @@ gather, the step graph's input copy and the simulated-length write. Each is a 1-
   deferred and done by the step graph's prelude launch, straight into the graph's static input
   (same formula as ``h27_glue._mamba_track_kernel``). If the step does not replay, the deferred
   gather runs as the stock kernel into the live tensor before anything reads it.
+* ``SGLANG_OPT_H79_DRAFT_COPY``: the draft-decode replay prep copies the hidden state and the DSA
+  seed rows in its grouped small-copy launch at small batch (two fewer copy nodes per step).
 * ``SGLANG_OPT_H79_AB_FILE``: a runtime A/B switch for same-server pairs (measurement only). The
   step-graph runner polls the file once per decode step; "1" turns the H44 prelude, the H44 graph
   publish and the two H79 items on, "0" off, and drops the captured step graphs so they are
@@ -42,6 +44,7 @@ AB_ENVS = (
     "SGLANG_OPT_H44_GRAPH_PUBLISH",
     SEQ_ORDERED_ENV,
     PRELUDE_ENV,
+    "SGLANG_OPT_H79_DRAFT_COPY",
 )
 
 

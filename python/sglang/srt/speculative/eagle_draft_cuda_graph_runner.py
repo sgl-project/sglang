@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional
 
+import os
+
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
@@ -794,6 +796,36 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+        # H79 (SGLANG_OPT_H79_DRAFT_COPY): at small batch the hidden-state and DSA-seed copies
+        # join the grouped copy (one small-copy launch instead of two more copy nodes); same
+        # bytes into disjoint buffers.
+        h79_hidden = h79_seed = False
+        if os.environ.get("SGLANG_OPT_H79_DRAFT_COPY", "") == "1":
+            hs = forward_batch.spec_info.hidden_states
+            if (
+                buffers.hidden_states is not None
+                and hs is not None
+                and not _same_storage(hs, buffers.hidden_states)
+                and hs.numel() <= 8192
+                and hs.dtype == buffers.hidden_states.dtype
+                and hs.dim() == 2
+                and hs.shape == buffers.hidden_states[:raw_bs].shape
+            ):
+                copy_dsts.append(buffers.hidden_states[:raw_bs])
+                copy_srcs.append(hs)
+                h79_hidden = True
+            seed = forward_batch.spec_info.dsa_topk_indices
+            if (
+                buffers.dsa_seed_topk is not None
+                and seed is not None
+                and seed.numel() <= 8192
+                and seed.dtype == buffers.dsa_seed_topk.dtype
+                and seed.dim() == 2
+                and seed.shape == buffers.dsa_seed_topk[:raw_bs].shape
+            ):
+                copy_dsts.append(buffers.dsa_seed_topk[:raw_bs])
+                copy_srcs.append(seed)
+                h79_seed = True
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -804,14 +836,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             buffers.draft_probs[:raw_bs].copy_(forward_batch.spec_info.draft_probs)
         if (
-            buffers.hidden_states is not None
+            not h79_hidden
+            and buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
             and not _same_storage(
                 forward_batch.spec_info.hidden_states, buffers.hidden_states
             )
         ):
             buffers.hidden_states[:raw_bs].copy_(forward_batch.spec_info.hidden_states)
-        if buffers.dsa_seed_topk is not None:
+        if buffers.dsa_seed_topk is not None and not h79_seed:
             seed = forward_batch.spec_info.dsa_topk_indices
             if seed is not None:
                 buffers.dsa_seed_topk[:raw_bs].copy_(seed)
