@@ -2,6 +2,7 @@ import concurrent
 import concurrent.futures
 import concurrent.futures.process
 import dataclasses
+import functools
 import multiprocessing as mp
 import os
 import re
@@ -282,6 +283,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # model that measured its own optimum assigns a number instead. See
     # `_resolve_auto_mm_processor_worker_num`.
     auto_mm_processor_worker_num = None
+    _serial_processor_pool = None
     # Models opt in by assigning a non-zero default. A user-provided server
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
@@ -341,6 +343,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         MultimodalProcessorMixin._initialize_processor(
             self, hf_config, _processor, processor_config=processor_config
         )
+        # A single worker serializes image preprocessing with video preprocessing
+        # without cloning the processor or running a batch on the tokenizer loop.
+        if self.mm_processor_worker_num == 1 and not kwargs.get("skip_mm_pool", False):
+            self._serial_processor_pool = self.video_preprocess_executor
         # nvJPEG and GPU video decode would allocate on the GPU that CPU
         # preprocessing keeps free.
         if get_mm().mm_preprocessing_device == "cpu":
@@ -1785,6 +1791,16 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         """Run multimodal preprocessing without blocking the event loop."""
         # Precomputed inputs skip the processor; selecting a GPU would open a context.
         on_cpu = self._inputs_are_preprocessed(base_output)
+        if self._serial_processor_pool is not None:
+            with cpu_only_media_tasks(on_cpu):
+                return await self._serial_processor_pool.run_to_completion(
+                    functools.partial(
+                        self.process_and_combine_mm_data,
+                        base_output,
+                        mm_tokens,
+                        **kwargs,
+                    )
+                )
         if self.mm_processor_executor is None:
             # Inline, this runs on the event-loop thread, which stays on cuda:0.
             with nullcontext() if on_cpu else self._on_base_gpu():
