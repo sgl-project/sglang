@@ -1190,20 +1190,26 @@ class AiterAttnBackend(AttentionBackend):
                 fast_mode = True
                 intra_batch_mode = False
 
-            # current persist a16w16 mla_decode kernel does not support head_num = 128
-            # need to fall back to non-persist
             # only use mla_ps_kernel when fp8 kv_cache
             # for non-fp8 kv_cache on tp8, use non-persist kernel to avoid performance degradation
-            # head_num=16 (tp8 perf issue), head_num=128 (unsupported, like tp1 or tp8 with --attn-dp-size 8)
+            # head_num=16 (tp8 perf issue), head_num=128 (like tp1 or tp8 with --attn-dp-size 8)
             # Native 16-head persist is slow on TP8; keep disabled unless zero-pad
             # (e.g. Kimi K3 h12 -> qh16) where persist ASM is the fast path.
             if (
                 (self.mla_kernel_num_head_padded == 16 and self.head_pad_mode != "zero")
                 or self.mla_kernel_num_head_padded == 128
             ) and self.kv_cache_dtype is not fp8_dtype:
-                _use_mla_ps_kernel = False
-                fast_mode = False
+                # On MI300, the non-persist 128-head kernel has no causal mask, which
+                # verifying several tokens needs. Persist runs 8 x 16 heads, masked.
+                _use_mla_ps_kernel = (
+                    self.mla_kernel_num_head_padded == 128
+                    and (self.num_draft_tokens or 1) > 1
+                    and not (is_gfx95_supported() or is_gfx1250_supported())
+                )
+                fast_mode = _use_mla_ps_kernel
                 intra_batch_mode = False
+                if _use_mla_ps_kernel:
+                    self._check_masked_128_head_verify(model_runner)
             # The persistent kernel's work split follows the batch (and aiter swaps it
             # for the split-KV kernel above a batch size), so deterministic mode runs
             # the split-KV kernel with a fixed split count.
@@ -2366,6 +2372,22 @@ class AiterAttnBackend(AttentionBackend):
             _MLA_ASM_PS_MAX_QLEN - 1,
         )
         return False
+
+    def _check_masked_128_head_verify(self, model_runner) -> None:
+        verify_backend = (
+            model_runner.decode_attention_backend_str
+            if get_spec().speculative_attention_mode == "decode"
+            else model_runner.prefill_attention_backend_str
+        )
+        if verify_backend == "aiter" and not self._asm_ps_supports_qlen(
+            self.num_draft_tokens
+        ):
+            raise ValueError(
+                "With 128 attention heads per GPU and a bf16 KV cache, AITER verifies "
+                f"at most {_MLA_ASM_PS_MAX_QLEN} draft tokens per step, but "
+                f"--speculative-num-draft-tokens is {self.num_draft_tokens}. Lower it "
+                "or use --attention-backend triton."
+            )
 
     def _asm_ps_supports_qlen(self, q_len: int) -> bool:
         """Whether the asm PS dispatch has a kernel for this query length."""
