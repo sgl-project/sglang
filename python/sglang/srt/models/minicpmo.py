@@ -1544,114 +1544,79 @@ class MiniCPMO(MiniCPMBaseModel):
         Returns:
             List[List[torch.Tensor]]: audio embeddings
         """
-        # (bs, 80, frames) or [], multi audios need filled in advance
+        # One (num_clips, 80, frames) tensor per request; its clips are padded together.
         wavforms = flatten_nested_list([item.feature for item in items if item.feature])
-        # list, [[x1, x2], [y1], [z1]]
-        audio_feature_lens_raw = flatten_nested_list(
-            [item.audio_feature_lens for item in items if item.audio_feature_lens]
+        # One length per clip, in the same order as the rows of ``wavforms``.
+        audio_feature_lens = torch.hstack(
+            flatten_nested_list(
+                [item.audio_feature_lens for item in items if item.audio_feature_lens]
+            )
         )
 
-        # Ensure audio_feature_lens_raw is properly formatted as [[tensor], [tensor], ...]
-        if audio_feature_lens_raw:
-            if isinstance(audio_feature_lens_raw[0], torch.Tensor):
-                # Flat list of tensors, wrap each in a list
-                audio_feature_lens_raw = [[lens] for lens in audio_feature_lens_raw]
-            elif isinstance(audio_feature_lens_raw[0], list):
-                # Already nested, ensure all elements are properly formatted
-                # Flatten if needed
-                flattened = []
-                for item in audio_feature_lens_raw:
-                    if isinstance(item, list):
-                        flattened.extend(item)
-                    else:
-                        flattened.append(item)
-                audio_feature_lens_raw = [
-                    [item] if not isinstance(item, list) else item for item in flattened
-                ]
-
         final_audio_embeds = []
+        for wavform, feature_lens in zip(
+            wavforms,
+            audio_feature_lens.split([len(wavform) for wavform in wavforms]),
+            strict=True,
+        ):
+            batch_size, _, max_mel_seq_len = wavform.shape
+            max_seq_len = (max_mel_seq_len - 1) // 2 + 1
 
-        assert isinstance(wavforms, list)
-        assert isinstance(wavforms[0], torch.Tensor)
-        # exist audio
-        for wavform in wavforms:
-            if len(wavform) > 0:
-                # Flatten audio_feature_lens_raw to get a list of tensors
-                flattened_lens = []
-                for item in audio_feature_lens_raw:
-                    if isinstance(item, list):
-                        flattened_lens.extend(item)
-                    else:
-                        flattened_lens.append(item)
-                audio_feature_lens = torch.hstack(flattened_lens)
-                batch_size, _, max_mel_seq_len = wavform.shape
-                max_seq_len = (max_mel_seq_len - 1) // 2 + 1
-
-                # Create a sequence tensor of shape (batch_size, max_seq_len)
-                seq_range = (
-                    torch.arange(
-                        0,
-                        max_seq_len,
-                        dtype=audio_feature_lens.dtype,
-                        device=audio_feature_lens.device,
-                    )
-                    .unsqueeze(0)
-                    .expand(batch_size, max_seq_len)
+            # Create a sequence tensor of shape (batch_size, max_seq_len)
+            seq_range = (
+                torch.arange(
+                    0,
+                    max_seq_len,
+                    dtype=feature_lens.dtype,
+                    device=feature_lens.device,
                 )
-                lengths_expand = audio_feature_lens.unsqueeze(1).expand(
-                    batch_size, max_seq_len
+                .unsqueeze(0)
+                .expand(batch_size, max_seq_len)
+            )
+            lengths_expand = feature_lens.unsqueeze(1).expand(batch_size, max_seq_len)
+            # Create mask
+            padding_mask = seq_range >= lengths_expand  # 1 for padded values
+
+            audio_attention_mask_ = padding_mask.view(
+                batch_size, 1, 1, max_seq_len
+            ).expand(batch_size, 1, max_seq_len, max_seq_len)
+            audio_attention_mask = audio_attention_mask_.to(
+                dtype=self.apm.conv1.weight.dtype,
+                device=self.apm.conv1.weight.device,
+            )
+
+            if chunk_length > 0:
+                chunk_num_frame = int(chunk_length * 50)
+                chunk_mask = self.subsequent_chunk_mask(
+                    size=max_seq_len,
+                    chunk_size=chunk_num_frame,
+                    num_left_chunks=-1,
+                    device=audio_attention_mask_.device,
                 )
-                # Create mask
-                padding_mask = seq_range >= lengths_expand  # 1 for padded values
-
-                audio_attention_mask_ = padding_mask.view(
-                    batch_size, 1, 1, max_seq_len
-                ).expand(batch_size, 1, max_seq_len, max_seq_len)
-                audio_attention_mask = audio_attention_mask_.to(
-                    dtype=self.apm.conv1.weight.dtype,
-                    device=self.apm.conv1.weight.device,
-                )
-
-                if chunk_length > 0:
-                    chunk_num_frame = int(chunk_length * 50)
-                    chunk_mask = self.subsequent_chunk_mask(
-                        size=max_seq_len,
-                        chunk_size=chunk_num_frame,
-                        num_left_chunks=-1,
-                        device=audio_attention_mask_.device,
-                    )
-                    audio_attention_mask_ = torch.logical_or(
-                        audio_attention_mask_, torch.logical_not(chunk_mask)
-                    )
-
-                audio_attention_mask[audio_attention_mask_] = float("-inf")
-                audio_states = self.apm(
-                    wavform,
-                    output_hidden_states=True,
-                    attention_mask=audio_attention_mask,
-                ).hidden_states[self.audio_encoder_layer]
-                audio_embeds = self.audio_projection_layer(audio_states)
-
-                audio_embeds = audio_embeds.transpose(1, 2)
-                audio_embeds = self.audio_avg_pooler(audio_embeds)
-                audio_embeds = audio_embeds.transpose(1, 2)
-
-                _, feature_lens_after_pooling = self._get_feat_extract_output_lengths(
-                    audio_feature_lens
+                audio_attention_mask_ = torch.logical_or(
+                    audio_attention_mask_, torch.logical_not(chunk_mask)
                 )
 
-                num_audio_tokens = feature_lens_after_pooling
+            audio_attention_mask[audio_attention_mask_] = float("-inf")
+            audio_states = self.apm(
+                wavform,
+                output_hidden_states=True,
+                attention_mask=audio_attention_mask,
+            ).hidden_states[self.audio_encoder_layer]
+            audio_embeds = self.audio_projection_layer(audio_states)
 
-                idx = 0
-                for i in range(len(audio_feature_lens_raw)):
-                    target_audio_embeds = []
-                    for _ in range(len(audio_feature_lens_raw[i])):
-                        target_audio_embeds.append(
-                            audio_embeds[idx, : num_audio_tokens[idx], :]
-                        )
-                        idx += 1
-                    final_audio_embeds.append(target_audio_embeds)
-            return final_audio_embeds
+            audio_embeds = audio_embeds.transpose(1, 2)
+            audio_embeds = self.audio_avg_pooler(audio_embeds)
+            audio_embeds = audio_embeds.transpose(1, 2)
+
+            _, num_audio_tokens = self._get_feat_extract_output_lengths(feature_lens)
+            final_audio_embeds.append(
+                [
+                    clip[:count]
+                    for clip, count in zip(audio_embeds, num_audio_tokens.tolist())
+                ]
+            )
+        return final_audio_embeds
 
     def get_audio_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         embedding = self.get_omni_embedding(
