@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -19,11 +20,15 @@ from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
-from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_override_base import (
+    ResolvedView,
+    register_model_override,
+)
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
+    _moe_runner_backend_quant_constraints,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -3169,6 +3174,323 @@ class TestErgoServingBundle(CustomTestCase):
             resolution_result(sa, "moe_runner_backend"), "flashinfer_trtllm"
         )
         self.assertEqual(resolution_result(sa, "moe_a2a_backend"), "none")
+
+
+# Re-homed from test_mxfp8_moe_runner_backend.py, a ROCm-side file that
+# #53964 removed from the tree as a 90-line deletion. The gate under test lives in arg_groups/overrides.py
+# alongside the passes this file already covers.
+
+
+@contextlib.contextmanager
+def _platform(*, is_hip: bool, is_gfx95: bool = False, arch: str = "none"):
+    """gfx95 is read straight from utils.device, not through the platform
+    probes, so it is patched where overrides.py imported it.
+
+    Every case pins the Blackwell probes rather than letting them answer from
+    the runner's machine: `override_platform` only replaces the facts it is
+    given, so an unpinned case would resolve flashinfer_trtllm on a CPU runner
+    and be refused on a consumer-Blackwell host.
+    """
+    facts = {"is_hip": is_hip, "is_npu": False, "is_cuda": not is_hip}
+    facts.update(_ARCHES[arch])
+    with override_platform(**facts):
+        with patch(
+            "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+            return_value=is_gfx95,
+        ):
+            yield
+
+
+# The platform answers this pass reads. device_sm is major*10+minor, the same
+# number nvidia-smi prints as a compute capability (12.0 -> 120). "none" is any
+# device outside the Blackwell families, which is what ROCm answers too.
+_ARCHES = {
+    "none": dict(is_sm100=False, is_sm110=False, is_sm120=False, device_sm=0),
+    "sm90": dict(is_sm100=False, is_sm110=False, is_sm120=False, device_sm=90),
+    "sm100": dict(is_sm100=True, is_sm110=False, is_sm120=False, device_sm=100),
+    "sm103": dict(is_sm100=True, is_sm110=False, is_sm120=False, device_sm=103),
+    "sm107": dict(is_sm100=True, is_sm110=False, is_sm120=False, device_sm=107),
+    "sm110": dict(is_sm100=False, is_sm110=True, is_sm120=False, device_sm=110),
+    "sm120": dict(is_sm100=False, is_sm110=False, is_sm120=True, device_sm=120),
+    "sm121": dict(is_sm100=False, is_sm110=False, is_sm120=True, device_sm=121),
+}
+
+
+def _resolve(
+    backend: str,
+    quantization: str = "mxfp8",
+    *,
+    experts: int = 256,
+    text_config: Optional[dict] = None,
+) -> str:
+    """Run the pass and return the backend it resolves to. The pass declares
+    only what it changes, so an empty declaration means the request survived.
+
+    moe_a2a_backend is "none" throughout: the pass reads it to pick the default
+    (flashinfer_megamoe a2a forces a matching runner), and that interaction is
+    out of scope here.
+
+    The device gate asks `has_routed_experts` about the checkpoint, so the fixture
+    supplies the configuration a resolved record carries. `experts=0` is a dense
+    checkpoint; `text_config` replaces the text config outright for the families
+    that declare experts another way.
+    """
+    if text_config is None:
+        text_config = {} if experts == 0 else {"num_experts": experts}
+    if isinstance(text_config, dict):
+        text_config = SimpleNamespace(**text_config)
+    hf_text_config = text_config
+    view = ResolvedView(
+        SimpleNamespace(
+            moe_runner_backend=backend,
+            quantization=quantization,
+            moe_a2a_backend="none",
+            _model_config=SimpleNamespace(
+                hf_text_config=hf_text_config, hf_config=hf_text_config
+            ),
+        )
+    )
+    declared = _moe_runner_backend_quant_constraints(view)
+    return declared.get("moe_runner_backend", backend)
+
+
+class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
+    """flashinfer's trtllm-gen MoE dispatches no cubin on consumer Blackwell, so on
+    SM110/SM120/SM121 the mxfp8 default must be refused at startup rather than
+    resolving to a backend that fails mid-forward."""
+
+    _REFUSAL = "for lack of a runnable cubin"
+
+    def test_refused_on_devices_without_trtllm_moe_cubins(self):
+        for arch in ("sm110", "sm120", "sm121"):
+            for backend in ("auto", "flashinfer_trtllm", "flashinfer_trtllm_routed"):
+                with self.subTest(arch=arch, backend=backend):
+                    with _platform(is_hip=False, arch=arch):
+                        with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                            _resolve(backend)
+
+    def test_a_dense_checkpoint_is_not_refused_for_a_runner_it_never_builds(self):
+        # The pass resolves the MoE runner for every mxfp8 launch, so a dense
+        # checkpoint reaches the same `auto` -> flashinfer_trtllm answer on
+        # consumer Blackwell. Nothing instantiates a FusedMoE layer there, so the
+        # missing cubin cannot be hit and the launch must keep its current
+        # answer. `num_experts` is the spelling Qwen3 and the other
+        # `getattr(config, "num_experts")` families leave absent on a dense config.
+        for arch in ("sm110", "sm120", "sm121"):
+            with self.subTest(arch=arch):
+                with _platform(is_hip=False, arch=arch):
+                    self.assertEqual(_resolve("auto", experts=0), "flashinfer_trtllm")
+                    self.assertEqual(
+                        _resolve("flashinfer_trtllm", experts=0), "flashinfer_trtllm"
+                    )
+
+    def test_the_shared_predicate_decides_the_families_that_spell_it_differently(self):
+        # The gate delegates to `has_routed_experts`, the check LoRA MoE routing
+        # already needed. Some dense checkpoints still declare an expert count, and
+        # some routed ones spell the field a name a three-field probe never sees.
+        cases = (
+            ("num_experts only", {"num_experts": 8}, True),
+            ("deepseek spelling", {"n_routed_experts": 256}, True),
+            ("mixtral spelling", {"num_local_experts": 8}, True),
+            ("step3.5 spelling", {"moe_num_experts": 48}, True),
+            # ERNIE 4.5 VL spells the same field as a per-tower list, so a probe
+            # that only accepts an int reads it as a dense config.
+            ("ernie45 vl list spelling", {"moe_num_experts": [64, 8]}, True),
+            # Round five: one expert is not automatically dense. Only HunYuan's own
+            # model code calls a count of one dense, so the bar moves by family --
+            # every other family still builds `FusedMoE` and must stay refused.
+            ("single expert still builds (qwen3 shape)", {"num_experts": 1}, True),
+            ("ernie45 vl [1, 1] still builds", {"moe_num_experts": [1, 1]}, True),
+            (
+                "dense hunyuan [1, 1]",
+                {
+                    "architectures": ["HunYuanDenseV1ForCausalLM"],
+                    "num_experts": [1, 1],
+                },
+                False,
+            ),
+            (
+                "moe hunyuan [4, 4]",
+                {"architectures": ["HunYuanMoEV1ForCausalLM"], "num_experts": [4, 4]},
+                True,
+            ),
+            # Round six: Bailing does the same thing HunYuan does -- both
+            # bailing_moe_linear.py and bailing_moe_v3.py take
+            # `if self.expert_num == 1` to a dense BailingMLP.
+            (
+                "bailing v2.5 single expert is dense",
+                {"architectures": ["BailingMoeV2_5ForCausalLM"], "num_experts": 1},
+                False,
+            ),
+            (
+                "bailing v3 single expert is dense",
+                {"architectures": ["BailingMoeV3ForCausalLM"], "num_experts": 1},
+                False,
+            ),
+            (
+                "bailing v3 real expert count still refused",
+                {"architectures": ["BailingMoeV3ForCausalLM"], "num_experts": 128},
+                True,
+            ),
+            # Round seven: bailing_moe.py has no `expert_num == 1` branch, so these
+            # two build FusedMoE at one expert and must NOT share the exemption.
+            (
+                "bailing v1 single expert still builds",
+                {"architectures": ["BailingMoeForCausalLM"], "num_experts": 1},
+                True,
+            ),
+            (
+                "bailing v2 single expert still builds",
+                {"architectures": ["BailingMoeV2ForCausalLM"], "num_experts": 1},
+                True,
+            ),
+            # The arches that only *import* the v3 layer inherit the dense branch:
+            # bailing_mm_v3.py takes BailingMoeV3ForCausalLM and
+            # bailing_moe_nextn.py takes BailingMoELinearDecoderLayer itself.
+            (
+                "bailing v3 vl inherits dense branch",
+                {
+                    "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+                    "num_experts": 1,
+                },
+                False,
+            ),
+            (
+                "bailing nextn inherits dense branch",
+                {
+                    "architectures": ["BailingMoeForCausalLMNextN"],
+                    "num_experts": 1,
+                },
+                False,
+            ),
+            ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
+            (
+                "ernie45 vl with use_moe false",
+                {"moe_num_experts": [8, 2], "use_moe": False},
+                False,
+            ),
+            ("gemma4 without the moe block", {"model_type": "gemma4"}, False),
+            (
+                "gemma4 with the moe block",
+                {"model_type": "gemma4", "enable_moe_block": True},
+                True,
+            ),
+        )
+        for label, cfg, refused in cases:
+            with self.subTest(case=label):
+                with _platform(is_hip=False, arch="sm120"):
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                            _resolve("auto", text_config=cfg)
+                    else:
+                        self.assertEqual(
+                            _resolve("auto", text_config=cfg), "flashinfer_trtllm"
+                        )
+
+    def test_dense_nemotron_h_is_not_refused_although_its_config_carries_a_count(self):
+        # The real config defaults `n_routed_experts` to 8 even when no layer block
+        # is `moe`, which is exactly the shape a field probe gets wrong.
+        from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+        dense = NemotronHConfig(layers_block_type=["mamba", "mlp", "attention"] * 2)
+        routed = NemotronHConfig(
+            layers_block_type=["mamba", "mlp", "attention", "moe"] * 2
+        )
+        self.assertEqual(dense.n_routed_experts, 8)
+        self.assertNotIn("moe", dense.layers_block_type)
+        self.assertIn("moe", routed.layers_block_type)
+        for name, cfg, refused in (
+            ("dense", dense, False),
+            ("routed", routed, True),
+        ):
+            with self.subTest(nemotron=name):
+                with _platform(is_hip=False, arch="sm120"):
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                            _resolve("auto", text_config=cfg)
+                    else:
+                        self.assertEqual(
+                            _resolve("auto", text_config=cfg), "flashinfer_trtllm"
+                        )
+
+    def test_accepted_on_the_sm100_family(self):
+        for arch in ("sm100", "sm103", "sm107"):
+            with self.subTest(arch=arch):
+                with _platform(is_hip=False, arch=arch):
+                    self.assertEqual(_resolve("auto"), "flashinfer_trtllm")
+                    self.assertEqual(
+                        _resolve("flashinfer_trtllm_routed"),
+                        "flashinfer_trtllm_routed",
+                    )
+
+    def test_names_outside_the_choices_are_refused_after_the_override(self):
+        # The device check reads the backend this pass resolved to, not the name the
+        # request carried, so an off-list name takes the existing device-free warning
+        # first and lands in the same refusal rather than being warned into a runner
+        # that has no cubins on the device. flashinfer_cutlass is the name worth
+        # pinning: it is what this pass resolves modelopt_fp4 to on SM120, but it is
+        # not in MXFP8_MOE_RUNNER_BACKEND_CHOICES, so for mxfp8 it is off-list too.
+        for arch in ("sm110", "sm120", "sm121"):
+            for backend in ("triton", "marlin", "flashinfer_cutlass"):
+                with self.subTest(arch=arch, backend=backend):
+                    with _platform(is_hip=False, arch=arch):
+                        with self.assertRaisesRegex(ValueError, self._REFUSAL):
+                            _resolve(backend)
+
+        # Off consumer Blackwell the override keeps answering as it did.
+        for backend in ("triton", "marlin", "flashinfer_cutlass"):
+            with self.subTest(arch="sm90", backend=backend):
+                with _platform(is_hip=False, arch="sm90"):
+                    self.assertEqual(_resolve(backend), "flashinfer_trtllm")
+
+    def test_accepted_where_the_default_is_not_trtllm(self):
+        # Hopper answers the same question the way it did before: this arm has no
+        # trtllm-device check, so only a request naming a trtllm backend is in
+        # range, and neither is refused on a device this pass never defaults to
+        # trtllm for.
+        for backend in ("auto", "flashinfer_trtllm", "cutlass", "deep_gemm"):
+            with self.subTest(arch="sm90", backend=backend):
+                with _platform(is_hip=False, arch="sm90"):
+                    _resolve(backend)
+
+    def test_non_trtllm_backends_keep_working_on_consumer_blackwell(self):
+        # The gate fires on the resolved backend, not on the device: asking for a
+        # runner that is not trtllm-gen must stay untouched on SM120.
+        for backend in ("cutlass", "deep_gemm"):
+            with self.subTest(backend=backend):
+                with _platform(is_hip=False, arch="sm120"):
+                    self.assertEqual(_resolve(backend), backend)
+
+    def test_megamoe_default_is_untouched_on_consumer_blackwell(self):
+        # moe_a2a_backend == flashinfer_megamoe selects a different default
+        # entirely, and that path stays accepted on SM120.
+        view = ResolvedView(
+            SimpleNamespace(
+                moe_runner_backend="auto",
+                quantization="mxfp8",
+                moe_a2a_backend="flashinfer_megamoe",
+            )
+        )
+        with _platform(is_hip=False, arch="sm120"):
+            self.assertEqual(
+                _moe_runner_backend_quant_constraints(view),
+                {"moe_runner_backend": "flashinfer_megamoe"},
+            )
+
+    def test_rocm_is_untouched(self):
+        # gfx95 resolves to triton and non-gfx95 ROCm still lands on
+        # flashinfer_trtllm, which this gate must not touch: it keys on the CUDA
+        # Blackwell probes, and ROCm answers neither.
+        with _platform(is_hip=True, is_gfx95=True):
+            self.assertEqual(_resolve("auto"), "triton")
+        with _platform(is_hip=True, is_gfx95=False):
+            self.assertEqual(_resolve("auto"), "flashinfer_trtllm")
+
+    def test_other_quantizations_are_untouched(self):
+        with _platform(is_hip=False, arch="sm120"):
+            self.assertEqual(
+                _resolve("flashinfer_trtllm", quantization="fp8"), "flashinfer_trtllm"
+            )
 
 
 class TestJinaOCRDtypeGuard(CustomTestCase):

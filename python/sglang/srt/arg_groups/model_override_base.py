@@ -206,6 +206,90 @@ def use_mla_backend(server_args: Any):
     return model_config.attention_arch == AttentionArch.MLA
 
 
+# Text model types treated as dense regardless of expert-count fields.
+_DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+# Families where a single expert is built as a dense MLP rather than an FusedMoE.
+# HunYuan qualifies for both of its arches (models/hunyuan.py, _is_moe). For Bailing
+# the behaviour is file-local, not family-wide: only models/bailing_moe_linear.py and
+# models/bailing_moe_v3.py branch on `expert_num == 1`, inside their decoder layers;
+# models/bailing_moe.py does not -- its _is_layer_sparse only compares layer_id to
+# first_k_dense_replace -- so BailingMoeForCausalLM and BailingMoeV2ForCausalLM build
+# FusedMoE at one expert and must stay refused: that is why these are exact names and
+# not a BailingMoe prefix. The list also has to name the wrappers that *import* the
+# layer rather than the model file itself -- models/bailing_mm_v3.py takes
+# BailingMoeV3ForCausalLM and models/bailing_moe_nextn.py takes
+# BailingMoELinearDecoderLayer directly, and neither is_nextn nor a vision tower
+# changes that branch -- which is also why an exact set here is a maintenance trap:
+# every future arch that reuses one of those layer classes silently needs a new entry.
+_SINGLE_EXPERT_DENSE_ARCH_PREFIXES = ("HunYuan",)
+_SINGLE_EXPERT_DENSE_ARCHS = frozenset(
+    {
+        "BailingMoeV2_5ForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3VLForConditionalGeneration",
+        "BailingMoeForCausalLMNextN",
+    }
+)
+
+
+def has_routed_experts(model_config: Any) -> bool:
+    text_config = model_config.hf_text_config
+    text_model_type = getattr(text_config, "model_type", None)
+    if text_model_type in _DENSE_TEXT_MODEL_TYPES:
+        return False
+    # Dense configs of these models still carry an expert count.
+    if text_model_type in ("nemotron_h", "nemotron_h_puzzle"):
+        return "moe" in text_config.layers_block_type
+    if text_model_type in ("gemma4", "gemma4_text"):
+        return bool(getattr(text_config, "enable_moe_block", False))
+    # A checkpoint that says `use_moe: false` is saying it builds no MoE layer,
+    # whatever counts it carries: ERNIE 4.5 VL reads this field ahead of its
+    # per-tower counts (models/ernie45_moe_vl.py, in `is_moe_layer`) and returns not-an-MoE for
+    # every layer id. Only that family defines it on a config today.
+    for config in (text_config, model_config.hf_config):
+        if getattr(config, "use_moe", None) is False:
+            return False
+    # Whether a count of one still builds an FusedMoE is family-specific, so the bar
+    # moves rather than the rule. HunYuan sends a single expert to a dense MLP: its
+    # `_is_moe` asks for more than one, for both the int and the per-tower list
+    # spelling, and the dense arch ships `num_experts: [1, 1]`. So do two of the three
+    # Bailing model files -- `models/bailing_moe_linear.py` and
+    # `models/bailing_moe_v3.py` each branch on `expert_num == 1` into `BailingMLP` --
+    # while `models/bailing_moe.py` has no such branch: its `_is_layer_sparse` only
+    # compares layer_id to first_k_dense_replace, so at zero every layer builds
+    # FusedMoE even with one expert. Bailing is therefore listed by exact
+    # architecture rather than by a `BailingMoe` prefix. Everything else builds the
+    # layer at one: `models/qwen3_moe.py` refuses only when tp exceeds the count and
+    # passes `config.num_experts` straight to FusedMoE, and `models/ernie45_vl.py`
+    # feeds `max(config.moe_num_experts)` in -- so there a positive count is routed.
+    # This is a whitelist keyed on architecture names; a property on the model class
+    # would be the sturdier form, see the PR discussion.
+    arch = (getattr(model_config.hf_config, "architectures", None) or [""])[0]
+    threshold = (
+        1
+        if arch.startswith(_SINGLE_EXPERT_DENSE_ARCH_PREFIXES)
+        or arch in _SINGLE_EXPERT_DENSE_ARCHS
+        else 0
+    )
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > threshold:
+                return True
+            # ERNIE 4.5 VL carries a per-tower count, not one number, and builds
+            # both halves from it (models/ernie45_vl.py and models/ernie45_moe_vl.py both read the field as a pair).
+            if isinstance(value, (list, tuple)):
+                if any(isinstance(v, int) and v > threshold for v in value):
+                    return True
+    return False
+
+
 def model_config_of(server_args: Any):
     """Build and memoize ModelConfig on the underlying record, accepting records or views."""
     if isinstance(server_args, (ResolvedView, ResolvingConfig)):
