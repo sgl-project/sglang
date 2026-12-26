@@ -299,7 +299,6 @@ class Qwen2MoeMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
-        # SM100 / SM90: QuACK gate_up GEMM with SwiGLU in its epilogue, prefill batches only.
         self.dual_gemm = DualGemm(
             self.gate_up_proj, self.down_proj, hidden_size, prefill_only=True
         )

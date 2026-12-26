@@ -90,8 +90,8 @@ def quack_swiglu_gemm_prefill(
 ) -> torch.Tensor:
     """SM100 / SM90 prefill path: quack's default config (no runtime autotuning, so it is
     safe under CUDA-graph capture). It only wins at prefill sizes; DualGemm gates
-    it by ``QUACK_PREFILL_MIN_TOKENS`` and to EXTEND / MIXED batches. ``activation``
-    is "swiglu" (silu(gate) * up) or "geglu" (gelu_tanh(gate) * up)."""
+    it by ``QUACK_PREFILL_MIN_TOKENS`` and to the modes ``ForwardMode.is_prefill_cuda_graph()``
+    covers. ``activation`` is "swiglu" (silu(gate) * up) or "geglu" (gelu_tanh(gate) * up)."""
     from quack.gemm_interface import gemm_act
 
     assert activation in QUACK_GATED_ACTIVATIONS, activation
