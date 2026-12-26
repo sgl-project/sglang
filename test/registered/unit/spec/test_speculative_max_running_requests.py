@@ -30,6 +30,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     PhaseConfig,
 )
+from sglang.srt.platforms.cpu import CpuSRTPlatform
+from sglang.srt.platforms.cuda import CudaSRTPlatform
+from sglang.srt.platforms.mlu import MluSRTPlatform
+from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -59,6 +64,15 @@ def _eagle_args(model_arch="Qwen3_5MoeForConditionalGeneration", **overrides):
 
 
 class TestSpeculativeMaxRunningRequests(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.current_platform",
+                CudaSRTPlatform(),
+            )
+        )
+
     def _resolve_eagle(self, gpu_mem_mb, **overrides):
         args = _eagle_args(**overrides)
         with patch(
@@ -82,9 +96,18 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 self.assertEqual(self._resolve_eagle(gpu_mem_mb), expected)
 
         # non-CUDA devices must return 48 without probing device memory capacity
-        for device in ("cpu", "mlu", "npu", "xpu"):
+        for device, platform in (
+            ("cpu", CpuSRTPlatform()),
+            ("mlu", MluSRTPlatform()),
+            ("npu", NPUSRTPlatform()),
+            ("xpu", XpuSRTPlatform()),
+        ):
             with (
                 self.subTest(device=device),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.current_platform",
+                    platform,
+                ),
                 patch(
                     "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
                     side_effect=RuntimeError(f"{device} device is not available"),
