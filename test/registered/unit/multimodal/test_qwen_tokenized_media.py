@@ -562,9 +562,52 @@ class TestQwenTokenizedMedia(CustomTestCase):
             model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
         )
         publish(server_args, role="test")
+        hf.tokenizer.add_tokens(["<image>"])
         processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
         self.addCleanup(processor.shutdown)
         return hf, processor
+
+    def test_image_marker_follows_supplied_image_count(self):
+        """The same <image> is literal with one image but binds a second image."""
+        hf, processor = self._make_image_processor()
+        images = [
+            Image.new("RGB", (64, 64), "red"),
+            Image.new("RGB", (64, 128), "blue"),
+        ]
+        native = "<|vision_start|><|image_pad|><|vision_end|>"
+        mixed = f"{native} Describe <image>"
+        literal_id = hf.tokenizer.convert_tokens_to_ids("<image>")
+
+        def run(process, prompt, media):
+            request = (
+                {"text": prompt} if isinstance(prompt, str) else {"input_ids": prompt}
+            )
+            return asyncio.run(
+                process(
+                    image_data=media,
+                    input_text=prompt,
+                    request_obj=GenerateReqInput(image_data=media, **request),
+                )
+            )
+
+        for process in (
+            processor.process_mm_data_async,
+            processor._process_mm_data_uncached,
+        ):
+            expected = run(process, f"{native} Describe {native}", images)
+            self.assertEqual(len(expected.mm_items), 2)
+            for prompt in (mixed, hf.tokenizer.encode(mixed, add_special_tokens=False)):
+                with self.subTest(path=process.__name__, prompt=prompt):
+                    one = run(process, prompt, images[:1])
+                    self.assertEqual(len(one.mm_items), 1)
+                    self.assertEqual(len(one.mm_items[0].offsets), 1)
+                    self.assertIn(literal_id, one.input_ids)
+                    # Both images, offsets and expanded IDs must match native input.
+                    self.assert_same_output(run(process, prompt, images), expected)
+
+            legacy = run(process, "Describe <image>", images[:1])
+            self.assertEqual(len(legacy.mm_items), 1)
+            self.assertNotIn(literal_id, legacy.input_ids)
 
     def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
         """An image prompt is encoded in an io thread, so it must not reconfigure
