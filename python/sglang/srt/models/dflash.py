@@ -1346,6 +1346,14 @@ class DFlashDraftModel(nn.Module):
         if self.use_hc:
             config = _hc_draft_config(config)
         self.config = config
+        self._dflash_quarot_config = None
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                get_dflash_quarot_config,
+            )
+
+            self._dflash_quarot_config = get_dflash_quarot_config()
+        self.register_buffer("_quarot_q", None, persistent=False)
 
         hidden_size = int(config.hidden_size)
         num_layers = int(config.num_hidden_layers)
@@ -1517,6 +1525,20 @@ class DFlashDraftModel(nn.Module):
         self._fc_is_quantized = self.quantizable and _is_linear_quantized(
             quant_config, fc_prefix
         )
+        if self._dflash_quarot_config is not None and self._fc_is_quantized:
+            if getattr(self._dflash_quarot_config, "mode", "auto") == "on":
+                raise ValueError(
+                    "DFlash QuaRot correction does not support quantized draft "
+                    "`fc` weights (floating-point fc.weight is required for "
+                    "load-time Q folding). Set SGLANG_NPU_DFLASH_QUAROT=off to "
+                    "disable."
+                )
+            logger.warning(
+                "Disabling automatic DFlash QuaRot adaptation because the "
+                "draft `fc` layer is quantized (load-time Q folding requires "
+                "a floating-point fc.weight)."
+            )
+            self._dflash_quarot_config = None
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
@@ -1732,6 +1754,24 @@ class DFlashDraftModel(nn.Module):
             y = F.linear(target_hidden, shard)
         return parallel.tp_group.all_gather(y, dim=-1)
 
+    def unrotate_target_embeds(self, embeds: torch.Tensor) -> torch.Tensor:
+        """Map borrowed target QuaRot embeddings (e @ Q) back into draft space (e)."""
+        q = getattr(self, "_quarot_q", None)
+        if q is None:
+            return embeds
+        if q.dtype != embeds.dtype:
+            q = q.to(embeds.dtype)
+        return F.linear(embeds, q)
+
+    def rotate_hidden_for_target_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Map unrotated draft hidden states into the rotated target lm_head space (h @ Q)."""
+        q = getattr(self, "_quarot_q", None)
+        if q is None:
+            return hidden
+        if q.dtype != hidden.dtype:
+            q = q.to(hidden.dtype)
+        return torch.matmul(hidden, q)
+
     @torch.no_grad()
     def forward(
         self,
@@ -1742,9 +1782,11 @@ class DFlashDraftModel(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
+        used_own_embed = False
         if input_embeds is None:
             if self.embed_tokens is not None:
                 input_embeds = self.embed_tokens(input_ids)
+                used_own_embed = True
             elif hasattr(self, "forward_embed"):
                 input_embeds = self.forward_embed(input_ids)
             else:
@@ -1752,6 +1794,12 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
+        if (
+            not used_own_embed
+            and getattr(self, "_quarot_q", None) is not None
+            and self.embed_tokens is None
+        ):
+            input_embeds = self.unrotate_target_embeds(input_embeds)
         dt = self._embed_cast_dtype
         # Cast first: the adapter's weight has the draft's dtype.
         hidden_states = self.input_adapter(
@@ -1922,6 +1970,32 @@ class DFlashDraftModel(nn.Module):
                             f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
+                    quarot_config = getattr(self, "_dflash_quarot_config", None)
+                    if quarot_config is not None:
+                        if (
+                            getattr(self, "_fc_is_quantized", False)
+                            or not loaded_weight.is_floating_point()
+                        ):
+                            if getattr(quarot_config, "mode", "auto") == "on":
+                                raise ValueError(
+                                    "DFlash QuaRot correction does not support "
+                                    "quantized or non-floating draft fc.weight."
+                                )
+                            logger.warning(
+                                "Disabling automatic DFlash QuaRot adaptation "
+                                "because draft fc.weight is quantized/non-floating "
+                                "(dtype=%s).",
+                                loaded_weight.dtype,
+                            )
+                            self._dflash_quarot_config = None
+                        else:
+                            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                                fold_dflash_quarot_fc,
+                            )
+
+                            loaded_weight = fold_dflash_quarot_fc(
+                                loaded_weight, quarot_config
+                            )
                 if resolved_name.startswith(domino_weights) and tuple(
                     loaded_weight.shape
                 ) != tuple(param.shape):
@@ -2039,6 +2113,35 @@ class DFlashDraftModel(nn.Module):
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
+        quarot_config = getattr(self, "_dflash_quarot_config", None)
+        if quarot_config is not None:
+            fc_weight = self.fc.weight
+            if (
+                getattr(self, "_fc_is_quantized", False)
+                or not fc_weight.is_floating_point()
+            ):
+                if getattr(quarot_config, "mode", "auto") == "on":
+                    raise ValueError(
+                        "DFlash QuaRot correction does not support quantized "
+                        "or non-floating draft fc.weight."
+                    )
+                logger.warning(
+                    "Disabling automatic DFlash QuaRot adaptation because "
+                    "draft fc.weight is quantized/non-floating (dtype=%s).",
+                    fc_weight.dtype,
+                )
+                self._dflash_quarot_config = None
+                self._quarot_q = None
+            else:
+                from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                    load_dflash_quarot_matrix,
+                )
+
+                self._quarot_q = load_dflash_quarot_matrix(
+                    quarot_config,
+                    device=fc_weight.device,
+                    dtype=fc_weight.dtype,
+                )
         self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
@@ -2528,9 +2631,11 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        rotate_fn = getattr(self, "rotate_hidden_for_target_lm_head", None)
+        lm_hidden = rotate_fn(hidden) if rotate_fn is not None else hidden
         if self.hot_head_weight is not None:
             w = self.hot_head_weight
-            h = hidden.to(w.dtype)
+            h = lm_hidden.to(w.dtype)
             backend = get_bf16_gemm_backend()
             if (
                 (backend.is_cutedsl() or backend.is_gemv())
@@ -2547,7 +2652,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
         if fused:
             ids, vals, _ = candidate_topk(
-                hidden,
+                lm_hidden,
                 self.lm_head,
                 self.candidate_selector.top_k,
                 merged_unary_transform=(
@@ -2557,7 +2662,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             )
             return ids, vals
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            lm_hidden, self.lm_head, self.candidate_selector.top_k
         )
         return ids, self._transform_unary_logits(vals)
 
