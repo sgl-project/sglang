@@ -233,6 +233,7 @@ class VLAPrefixGraphRunner:
     def clear(self) -> None:
         self._cache.clear()
         self._disabled_signatures.clear()
+        self._graph_pool = None
 
     def _capture(
         self,
@@ -315,6 +316,8 @@ class VLAPrefixGraphRunner:
             self._disabled_signatures.add(signature)
             self._cache.discard(signature)
             self._cache.mark_failure()
+            if not self._cache.entries:
+                self._graph_pool = None
             logger.warning(
                 "VLA prefix CUDA graph disabled for signature %s",
                 signature,
@@ -355,6 +358,7 @@ class VLADenoiseGraphRunner:
     def clear(self) -> None:
         self._cache.clear()
         self._disabled_signatures.clear()
+        self._graph_pool = None
         self._capacity_warning_emitted = False
 
     def _sync_context_if_needed(
@@ -490,6 +494,8 @@ class VLADenoiseGraphRunner:
             self._disabled_signatures.add(signature)
             self._cache.discard(signature)
             self._cache.mark_failure()
+            if not self._cache.entries:
+                self._graph_pool = None
             logger.warning(
                 "VLA denoise CUDA graph disabled for signature %s",
                 signature,
@@ -525,6 +531,8 @@ class VLATensorGraphRunner:
 
     def clear(self) -> None:
         self._cache.clear()
+        self._disabled_signatures.clear()
+        self._graph_pool = None
 
     def _capture(
         self,
@@ -585,6 +593,8 @@ class VLATensorGraphRunner:
             self._disabled_signatures.add(signature)
             self._cache.discard(signature)
             self._cache.mark_failure()
+            if not self._cache.entries:
+                self._graph_pool = None
             logger.warning(
                 "VLA %s CUDA graph disabled for signature %s",
                 self.name,
