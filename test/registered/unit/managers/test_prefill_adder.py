@@ -22,6 +22,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.invariant_checker import (
+    SchedulerInvariantChecker,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -593,6 +596,58 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertIsNone(adder.new_chunked_req)
                 self.assertIsNone(req.extend_end)
                 self.assertEqual(adder.rem_total_tokens, before)
+
+    def _admit_after_page_aligned_cut(self, later_ignore_eos):
+        """One pass over 2700-token prompts: the first is cut to 1984 tokens,
+        which leaves 58 tokens of chunk budget for the requests after it."""
+        self.create_shortest_prefill_adder()
+        self.mock_tree_cache.disable = True
+        # A chunk budget off the page grid, as mixed decode tokens leave it.
+        adder = self.create_adder(page_size=64, rem_chunk_tokens=2042)
+        reqs = []
+        for i, ignore_eos in enumerate((False, *later_ignore_eos)):
+            req = self.create_mock_req(f"req-{i}", priority=0, max_new_tokens=16)
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(2700))
+            req.sampling_params.ignore_eos = ignore_eos
+            _add_req(adder, req)
+            reqs.append(req)
+        return adder, reqs
+
+    def test_one_pass_cuts_only_the_request_it_tracks_as_chunked(self):
+        """A pass admits at most one request short of its prompt and tracks it
+        as the chunked request, also when its cut leaves chunk budget for a
+        later ignore_eos request; an untracked one would decode from a
+        truncated prompt."""
+        for later_ignore_eos in ((True,), (False, True), (True, True)):
+            with self.subTest(later_ignore_eos=later_ignore_eos):
+                adder, reqs = self._admit_after_page_aligned_cut(later_ignore_eos)
+                self.assertEqual(adder.can_run_list, [reqs[0]])
+                self.assertEqual(reqs[0].extend_end, 1984)
+                self.assertIs(adder.new_chunked_req, reqs[0])
+                self.assertEqual(adder.rem_chunk_tokens, 58)
+                for req in reqs[1:]:
+                    self.assertIsNone(req.extend_end)
+
+    def test_untracked_partial_prefill_ends_with_an_error(self):
+        """A request admitted short of its prompt without being the chunked
+        request is not decoded: it ends with a server error, and requests
+        admitted whole or tracked as chunked are left alone."""
+        adder, (cut,) = self._admit_after_page_aligned_cut(())
+        whole = self.create_mock_req("whole", priority=0, max_new_tokens=16)
+        whole.full_untruncated_fill_ids = list(range(32))
+        whole.extend_end = 32
+        for req in (cut, whole):
+            type(req).request_discard = Req.request_discard
+            req.discard_output_reason = None
+
+        discard = SchedulerInvariantChecker.discard_partial_prefills
+        discard([cut, whole], chunked_req=adder.new_chunked_req)
+        self.assertIsNone(cut.discard_output_reason)
+        self.assertIsNone(whole.discard_output_reason)
+
+        discard([cut, whole], chunked_req=None)
+        self.assertIsNone(whole.discard_output_reason)
+        self.assertEqual(cut.discard_output_reason.status_code, 500)
 
     def test_continuation_parks_when_decode_headroom_exhausts_budget(self):
         """A chunked continuation must not take KV reserved for running decodes;
