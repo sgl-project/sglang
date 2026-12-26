@@ -544,8 +544,6 @@ class SchedulerPPMixin:
     ) -> Tuple[None, GenerationBatchResult, torch.Event]:
         """This stage's own result for a micro-batch off the output ring."""
         if not self.pp_group.is_last_rank:
-            # The last stage owns the draft state decode needs.
-            batch.spec_info = None
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
@@ -1591,6 +1589,9 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
+        # A skipped result carries no draft. Drop the last stage's local
+        # proposal too so PD prefill sees the same draft on batch and result.
+        batch.spec_info = None
         # On the host: read back from the device, it would wait for the schedule
         # stream, which follows the newest forward.
         placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
