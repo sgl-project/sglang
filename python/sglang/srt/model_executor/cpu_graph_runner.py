@@ -1181,6 +1181,32 @@ def register_fake_ops(tp_size: int):
     _CPU_COMPILE_FAKE_OPS_REGISTERED = True
 
 
+def validate_cpu_graph_dp_support(
+    *,
+    attn_dp_enabled: bool,
+    require_mlp_tp_gather: bool,
+    require_mlp_sync: bool,
+    require_gathered_buffer: bool,
+    require_attn_tp_gather: bool,
+) -> None:
+    assert not require_mlp_tp_gather, (
+        "CPUGraphRunner does not support MLP TP gather yet."
+    )
+    assert not require_mlp_sync, "CPUGraphRunner does not support MLP sync yet."
+    assert not require_gathered_buffer, (
+        "CPUGraphRunner does not support gathered buffer yet."
+    )
+    assert not require_attn_tp_gather, (
+        "CPUGraphRunner does not support attn TP gather yet."
+    )
+    assert not attn_dp_enabled, "CPUGraphRunner does not support DP attention yet."
+
+
+def _is_primary_capture_rank() -> bool:
+    parallel = get_parallel()
+    return (getattr(parallel, "dp_rank", 0) or 0) == 0 and parallel.tp_rank == 0
+
+
 class CPUGraphRunner:
     """CPU torch.compile runner for decode and prefill buckets.
 
@@ -1280,20 +1306,17 @@ class CPUGraphRunner:
         assert not self.enable_two_batch_overlap, (
             "CPUGraphRunner does not support two batch overlap yet."
         )
-        assert not self.require_mlp_tp_gather, (
-            "CPUGraphRunner does not support MLP TP gather yet."
-        )
-        assert not self.require_mlp_sync, (
-            "CPUGraphRunner does not support MLP sync yet."
-        )
-        assert not self.require_gathered_buffer, (
-            "CPUGraphRunner does not support gathered buffer yet."
+        validate_cpu_graph_dp_support(
+            attn_dp_enabled=get_parallel().attn_dp_enabled,
+            require_mlp_tp_gather=self.require_mlp_tp_gather,
+            require_mlp_sync=self.require_mlp_sync,
+            require_gathered_buffer=self.require_gathered_buffer,
+            require_attn_tp_gather=self.require_attn_tp_gather,
         )
         assert model_runner.spec_algorithm.is_none(), (
             "CPUGraphRunner does not support speculative inference yet."
         )
 
-        assert self.dp_size == 1, "CPUGraphRunner does not support DP yet."
         assert self.pp_size == 1, "CPUGraphRunner does not support PP yet."
 
         decode_disabled = check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
@@ -1516,11 +1539,11 @@ class CPUGraphRunner:
     def _capture(self) -> None:
         capture_range = (
             tqdm.tqdm(list(reversed(self.capture_bs)))
-            if get_parallel().tp_rank == 0
+            if _is_primary_capture_rank()
             else reversed(self.capture_bs)
         )
         for bs in capture_range:
-            if get_parallel().tp_rank == 0:
+            if _is_primary_capture_rank():
                 avail_mem = get_free_cpu_memory() / (1 << 30)
                 capture_range.set_description(
                     f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
@@ -1930,7 +1953,9 @@ class CPUGraphRunner:
                 forward_batch,
                 include_extend_metadata=False,
             )
-            self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
+            self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+                captured_forward_batch
+            )
             return captured_forward_batch
 
         raw_num_token = raw_bs * self.captured_req_width
@@ -1987,7 +2012,9 @@ class CPUGraphRunner:
             include_extend_metadata=False,
         )
 
-        self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
+        self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+            captured_forward_batch
+        )
         return captured_forward_batch
 
     def execute(
@@ -2034,7 +2061,7 @@ class CPUGraphRunner:
                             forward_batch, skip
                         )
                         self._mark_dynamic_decode_inputs(dynamic_forward_batch)
-                        self.model_runner.attn_backend.init_forward_metadata(
+                        self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
                             dynamic_forward_batch
                         )
                         with forward_context(
@@ -2277,7 +2304,9 @@ class CPUGraphRunner:
             forward_batch=forward_batch,
         ):
             try:
-                self.model_runner.attn_backend.init_forward_metadata(forward_batch)
+                self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+                    forward_batch
+                )
                 if self.enable_torch_compile and forward_batch.batch_size >= 2:
                     self._mark_dynamic_prefill_metadata()
                 with _disable_cpu_graph_custom_op_aliasing_check(), torch.no_grad():
@@ -2523,11 +2552,11 @@ class CPUGraphRunner:
     def capture_prefill(self) -> None:
         capture_range = (
             tqdm.tqdm(list(reversed(self.capture_num_tokens)))
-            if get_parallel().tp_rank == 0
+            if _is_primary_capture_rank()
             else reversed(self.capture_num_tokens)
         )
         for num_tokens in capture_range:
-            if get_parallel().tp_rank == 0:
+            if _is_primary_capture_rank():
                 capture_range.set_description(
                     f"Capturing prefill num_tokens ({num_tokens=})"
                 )
