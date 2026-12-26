@@ -258,9 +258,9 @@ class Mm(msgspec.Struct):
             help=(
                 "Transport multimodal features through CPU memory, a bounded CUDA IPC "
                 "pool, or a bounded CUDA VMM pool. "
-                "Unset uses cpu except for validated multi-node GB200/GB300 MNNVL models, "
-                "which use cuda_vmm when an IMEX channel is available. Select cuda_ipc "
-                "explicitly for single-node GPU transport. GPU transports reserve "
+                "Defaults to cpu unless a single-node model profile selects cuda_ipc "
+                "or a supported multi-node GB200/GB300 MNNVL deployment has an "
+                "IMEX channel for cuda_vmm. GPU transports reserve "
                 "SGLANG_MM_FEATURE_CACHE_MB (default 1024 MiB) on the base GPU and fall "
                 "back to CPU transport when the pool is full."
             ),
