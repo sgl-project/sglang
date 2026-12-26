@@ -115,4 +115,15 @@ def create_unified_cache_linker(
     linker.prefetch_policy = prefetch_policy
     if prefetch_async_lookup is not None or not isinstance(linker_cls, type):
         linker.prefetch_async_lookup = effective_async_lookup
+    if path := extra_config.get("session_hints"):
+        from sglang.srt.mem_cache.unified_cache.linker_hints import HintReceiver
+
+        try:
+            if capabilities := linker.hint_capabilities():
+                receiver = HintReceiver(path, capabilities, linker.handle_hint)
+                receiver.start()
+                linker.hint_receiver = receiver
+        except Exception:
+            linker.close()
+            raise
     return linker

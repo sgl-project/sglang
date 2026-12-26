@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
+import re
 import threading
 import time
 from collections.abc import Sequence
@@ -24,6 +27,13 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.unified_cache.linker_hints import (
+    HintCapabilities,
+    HintResult,
+    StorageHint,
+    restorable_prefixes,
+    select_hint_keys,
+)
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -44,6 +54,11 @@ device_module = get_device_module()
 DEFAULT_LOAD_LAYER_GROUP = 8
 DEFAULT_LOAD_THREADS = 4
 MAX_RANGES_PER_READ = 4096
+_SESSION_CALLS = {
+    "session_pin": "pin_kv_session",
+    "unpin": "unpin_kv_session",
+    "close": "close_kv_session",
+}
 
 
 def _storage_suffix(
@@ -123,21 +138,6 @@ def _storage_sharing(
         )
     }
     return suffixes, offload_pools, tp_shared
-
-
-def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> list[int]:
-    num_pages = len(page_exists)
-    if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-        boundary = page_exists.index(False) if False in page_exists else num_pages
-        return list(range(1, boundary + 1))
-    if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-        window = max(1, len(transfer.keys))
-        return [
-            prefix
-            for prefix in range(1, num_pages + 1)
-            if all(page_exists[max(0, prefix - window) : prefix])
-        ]
-    raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
 
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
@@ -276,6 +276,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.uniform_attn_keys,
             )
 
+        self._hint_layout = None
+        if extra_config.get("session_hints"):
+            if (
+                params.attn_cp_size > 1
+                or get_parallel().attn_dcp_size > 1
+                or kv_sharded
+            ):
+                raise ValueError("session_hints requires unsharded CP and DCP")
+            if tp_rank == 0 and params.pp_rank == 0:
+                self._hint_layout = self._build_hint_layout(params, tp_size)
         self.register_buffers()
         self.mla_broadcaster = None
         self.tp_group = tp_group
@@ -340,6 +350,192 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+    def _build_hint_layout(self, params, tp_size):
+        """Use the same writer selection and physical keys as offload."""
+        replicated = self.pool_group.rank_replicated
+        writers = {name: [] for name in self.pools}
+        for stage in range(params.pp_size):
+            for rank in range(1 if replicated else tp_size):
+                topology = dict(
+                    rank_replicated=replicated,
+                    tp_rank=rank,
+                    attn_cp_rank=params.attn_cp_rank,
+                    pp_rank=stage,
+                )
+                suffixes, owners, _ = _storage_sharing(
+                    self.pools,
+                    **topology,
+                    tp_size=tp_size,
+                    offload_owner=True,
+                    dcp_size=1,
+                    dcp_rank=0,
+                )
+                default_suffix = _storage_suffix(**topology)
+                for name in owners:
+                    writers[name].append(suffixes.get(name, default_suffix))
+
+        windows = {PoolName.MAMBA: 1}
+        if any(pool.indices_from_pool == PoolName.SWA for pool in self.pools.values()):
+            windows[PoolName.SWA] = math.ceil(params.swa_retain_window / self.page_size)
+        pools = []
+        for name in sorted(writers):
+            entry = self.storage.describe_l3_pool(
+                name, self.pools[name].indices_from_pool, windows, writers=writers[name]
+            )
+            if not entry or not entry["suffixes"]:
+                raise ValueError(f"Invalid session hint layout for pool {name}")
+            # Hint layouts encode ALL_PAGES as a zero window.
+            entry.pop("hit_policy")
+            entry.setdefault("trailing_pages", 0)
+            pools.append(entry)
+        if not pools:
+            raise ValueError("Session hints require storage pools")
+        return dict(
+            page_size=self.page_size,
+            key_prefix=self.storage._tag_keys([""])[0],
+            pools=pools,
+        )
+
+    def hint_capabilities(self) -> HintCapabilities | None:
+        layout = self._hint_layout
+        if layout is None:
+            return None
+        client = self.storage.store
+        actions, tiers = [], {}
+        if self.storage.enable_ssd_prefetch:
+            from mooncake.store import ExistOptions
+
+            self._hint_options = ExistOptions()
+            self._hint_options.prefetch_to_memory = True
+            tiers.update(source="storage_ssd", destination="storage_dram")
+            if getattr(self.storage, "use_probe_key", True) and hasattr(
+                client, "batch_probe_key"
+            ):
+                actions.append("prefetch")
+            if hasattr(client, "list_kv_session_keys"):
+                actions.append("session_prefetch")
+        if self.storage.session_membership:
+            actions.append("attach")
+            if all(hasattr(client, method) for method in _SESSION_CALLS.values()):
+                actions.extend(_SESSION_CALLS)
+                tiers.update(location="storage", protection="eviction_priority")
+        return HintCapabilities(
+            backend="mooncake",
+            tenant=self.storage.config.tenant_id,
+            layout_id=hashlib.sha256(
+                json.dumps(layout, sort_keys=True).encode()
+            ).hexdigest(),
+            page_size=layout["page_size"],
+            windows={pool["pool"]: pool["trailing_pages"] for pool in layout["pools"]},
+            actions=actions,
+            tiers=tiers,
+        )
+
+    def handle_hint(self, hint: StorageHint) -> HintResult:
+        client = self.storage.store
+        try:
+            if method := _SESSION_CALLS.get(hint.action):
+                getattr(client, method)(hint.session_id)
+                return HintResult("completed")
+            if hint.action == "session_prefetch":
+                keys, truncated = self._session_keys(hint)
+            elif hint.action in ("prefetch", "attach"):
+                keys, truncated = self._prefix_keys(hint)
+            else:
+                return HintResult("unsupported")
+        except RuntimeError as error:
+            if str(error) == "SESSION_NOT_FOUND":
+                return HintResult("missing", "session_missing")
+            raise
+        if not keys:
+            if truncated:
+                return HintResult("deferred", "expired" if hint.expired() else "budget")
+            return HintResult("missing")
+
+        attach = hint.action == "attach"
+        submitted = 0
+        batch_size = self.storage.SESSION_BATCH_SIZE
+        for start in range(0, len(keys), batch_size):
+            if hint.expired():
+                return HintResult(
+                    "partial" if start else "deferred", "expired", submitted
+                )
+            batch = keys[start : start + batch_size]
+            if attach:
+                attached = self.storage.attach_session_keys(hint.session_id, batch)
+                if attached is None:
+                    return HintResult("unknown", "incomplete_reply")
+                submitted += attached
+            else:
+                results = client.batch_is_exist(batch, options=self._hint_options)
+                if len(results) != len(batch):
+                    return HintResult("unknown", "incomplete_reply")
+                if any(code not in (0, 1) for code in results):
+                    return HintResult("unknown", "lookup_failed")
+                submitted += results.count(1)
+        # A successful existence probe requests promotion without confirming residency.
+        status = "completed" if attach else "submitted"
+        if not submitted:
+            status = "failed" if attach else "missing"
+        elif truncated or submitted != len(keys):
+            status = "partial"
+        return HintResult(status, submitted=submitted, missing=len(keys) - submitted)
+
+    def _session_keys(self, hint: StorageHint) -> tuple[list[str], bool]:
+        prefix = self._hint_layout["key_prefix"]
+        pools = self._hint_layout["pools"]
+        suffixes = {suffix for pool in pools for suffix in pool["suffixes"]}
+        cursor, remaining = "", hint.max_objects
+        keys = []
+        while remaining > 0:
+            if hint.expired():
+                return [], True
+            page = self.storage.store.list_kv_session_keys(
+                hint.session_id, cursor, min(remaining, self.storage.SESSION_BATCH_SIZE)
+            )
+            remaining -= len(page.keys)
+            for key in page.keys:
+                digest = key[len(prefix) : len(prefix) + 64]
+                if (
+                    key.startswith(prefix)
+                    and re.fullmatch("[0-9a-f]{64}", digest)
+                    and key[len(prefix) + 64 :] in suffixes
+                ):
+                    keys.append(key)
+            if not page.next_cursor:
+                return keys, False
+            if not page.keys or page.next_cursor <= cursor:
+                raise ValueError("Invalid Mooncake session cursor")
+            cursor = page.next_cursor
+        return keys, True
+
+    def _prefix_keys(self, hint: StorageHint) -> tuple[list[str], bool]:
+        prefix = self._hint_layout["key_prefix"]
+        suffixes = {
+            pool["pool"]: pool["suffixes"] for pool in self._hint_layout["pools"]
+        }
+        widths = {name: len(parts) for name, parts in suffixes.items()}
+
+        def build_keys(name, pages):
+            return [
+                prefix + digest + suffix
+                for digest in pages
+                for suffix in suffixes[name]
+            ]
+
+        # Probe every writer without leasing speculative pages. Attach can
+        # register existing keys directly and returns a status for each key.
+        probe = (
+            self.storage.store.batch_probe_key if hint.action == "prefetch" else None
+        )
+        return select_hint_keys(
+            hint,
+            widths,
+            build_keys,
+            probe=probe,
+            batch_size=self.storage.SESSION_BATCH_SIZE,
+        )
 
     def register_buffers(self) -> None:
         from sglang.srt.mem_cache.memory_pool import KVCache
@@ -453,7 +649,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     result == 1 for result in exists[start : start + num_pages]
                 ]
                 restorable.intersection_update(
-                    _restorable_prefixes(transfer, page_exists)
+                    restorable_prefixes(transfer, page_exists)
                 )
             results[index] = sorted(restorable)
             self._record_lookup(requests[index][0], results[index])
@@ -1076,6 +1272,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.layer_done_counter.reset()
 
     def close(self) -> None:
+        super().close()
         self.reset()
         if self.lookup_thread is not None:
             self.lookup_queue.put(None)

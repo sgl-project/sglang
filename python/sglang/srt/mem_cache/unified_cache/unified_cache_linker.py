@@ -62,6 +62,12 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LinkerTransferPhase,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.linker_hints import (
+    HintCapabilities,
+    HintReceiver,
+    HintResult,
+    StorageHint,
+)
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -237,6 +243,16 @@ class UnifiedCacheLinker(ABC):
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
+    hint_receiver: HintReceiver | None = None
+
+    def hint_capabilities(self) -> HintCapabilities | None:
+        """Return the storage operations served by this rank, or opt out."""
+        return None
+
+    def handle_hint(self, hint: StorageHint) -> HintResult:
+        """Run on the receiver thread, independently of inference and GPU I/O."""
+        return HintResult("unsupported")
+
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
 
@@ -409,7 +425,13 @@ class UnifiedCacheLinker(ABC):
 
     @abstractmethod
     def close(self) -> None:
-        """Quiesce all transfers and release backend resources."""
+        """Quiesce all transfers and release backend resources.
+
+        Hint providers call super().close() before releasing storage.
+        """
+        if self.hint_receiver is not None:
+            self.hint_receiver.close()
+            self.hint_receiver = None
 
 
 class ExternalCacheHitMarker(NamedTuple):

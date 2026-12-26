@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     parse_hbm_segment_size,
     resolve_hbm_segment_bytes,
 )
+from sglang.srt.mem_cache.unified_cache.linker_hints import restorable_prefixes
 from sglang.srt.observability.metrics_collector import StorageMetrics
 from sglang.srt.runtime_context import get_schedule
 
@@ -630,6 +631,7 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    SESSION_BATCH_SIZE = 1024
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
@@ -703,6 +705,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.config = self._load_config(storage_config)
             self._validate_egm_store_pool(store_cls=MooncakeDistributedStore)
             extra_config = storage_config.extra_config
+            self._configure_hints(extra_config or {})
             self.replica_num = _parse_replica_count(
                 "replica_num",
                 extra_config.get("replica_num", 1) if extra_config else 1,
@@ -856,13 +859,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self._shared_mooncake_transfer_engine = None
                     logger.debug("Failed to reuse initialized mooncake transfer engine")
 
+                # The dictionary overload for SSD prefetch takes no shared engine.
                 # Only reuse the shared MooncakeTransferEngine when its
                 # configuration matches the one used by MooncakeStore.
                 # PD may already have created an NVLink engine even when
                 # storage opted out of sharing in order to use RDMA.
                 # A TENT engine has no classic engine object for the store to drive.
                 if (
-                    envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+                    not self.enable_ssd_prefetch
+                    and envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
                     and isinstance(
                         self._shared_mooncake_transfer_engine, MooncakeTransferEngine
                     )
@@ -903,8 +908,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                if self.config.enable_egm_store_pool:
-                    ret_code = self._setup_egm_store_pool(
+                if self.enable_ssd_prefetch:
+                    setup_kwargs["enable_ssd_prefetch"] = True
+                if self.config.enable_egm_store_pool or self.enable_ssd_prefetch:
+                    ret_code = self._setup_with_config(
                         local_hostname=client_hostname,
                         device_name=device_name,
                         global_segment_size=per_rank_global_segment_size,
@@ -1029,6 +1036,29 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("An error occurred while loading the configuration: %s", exc)
             raise
 
+    def _configure_hints(self, extra_config: dict) -> None:
+        hints = extra_config.get("session_hints")
+        membership = extra_config.get("session_membership", False)
+        self.session_membership = bool(hints or membership) and hasattr(
+            self.store, "attach_kv_session"
+        )
+        if membership and not self.session_membership:
+            raise ValueError("session_membership requires Mooncake attach_kv_session")
+
+        # A remote receiver delegates promotion to the client holding the SSD.
+        supports_prefetch = "enable_ssd_prefetch" in (self.store.setup.__doc__ or "")
+        self.enable_ssd_prefetch = extra_config.get(
+            "enable_ssd_prefetch",
+            supports_prefetch
+            and bool(hints or (membership and self.config.enable_ssd_offload)),
+        )
+        if self.enable_ssd_prefetch and (
+            not supports_prefetch or self.config.standalone_storage
+        ):
+            raise ValueError(
+                "SSD prefetch requires a Mooncake client with enable_ssd_prefetch support"
+            )
+
     def _validate_egm_store_pool(self, *, store_cls) -> None:
         if not self.config.enable_egm_store_pool:
             return
@@ -1048,7 +1078,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Please upgrade Mooncake to 0.3.14 or later."
             )
 
-    def _setup_egm_store_pool(
+    def _setup_with_config(
         self,
         *,
         local_hostname: str,
@@ -1056,8 +1086,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         global_segment_size: int,
         setup_kwargs: dict,
     ) -> int:
-        # Only the setup(config) overload accepts the EGM keys; every value is
-        # passed as a string, matching Mooncake's ConfigDict.
+        # Only setup(config) accepts EGM and SSD prefetch keys.
+        # Mooncake's ConfigDict expects string values.
         setup_config = {
             "local_hostname": local_hostname,
             "metadata_server": self.config.metadata_server,
@@ -1066,19 +1096,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             "protocol": self.config.protocol,
             "rdma_devices": device_name,
             "master_server_addr": self.config.master_server_address,
-            "enable_egm_store_pool": "true",
-            "egm_numa_nodes": _resolve_egm_numa_nodes(self.config.egm_numa_nodes),
         }
+        if self.config.enable_egm_store_pool:
+            setup_config["enable_egm_store_pool"] = "true"
+            setup_config["egm_numa_nodes"] = _resolve_egm_numa_nodes(
+                self.config.egm_numa_nodes
+            )
+            logger.info(
+                "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
+                "NUMA node(s) %s.",
+                global_segment_size,
+                setup_config["egm_numa_nodes"],
+            )
         for key, value in setup_kwargs.items():
             setup_config[key] = (
                 str(value).lower() if isinstance(value, bool) else str(value)
             )
-        logger.info(
-            "Setting up Mooncake store with an EGM-backed pool of %d bytes on "
-            "NUMA node(s) %s.",
-            global_segment_size,
-            setup_config["egm_numa_nodes"],
-        )
         return self.store.setup(setup_config)
 
     @staticmethod
@@ -1247,6 +1280,35 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return None
         return [group_ids[i] for i in indices]
 
+    def describe_l3_pool(
+        self,
+        name: str,
+        source: str,
+        windows: Mapping[str, int],
+        *,
+        policy: PoolHitPolicy | None = None,
+        writers: Sequence[str | None] = (None,),
+    ) -> dict | None:
+        """Describe a pool using the keys written by the local or supplied ranks."""
+        if policy is None:
+            policy = (
+                PoolHitPolicy.TRAILING_PAGES
+                if source in windows
+                else PoolHitPolicy.ALL_PAGES
+            )
+        transfer = PoolTransfer(name=name)
+        suffixes = []
+        for writer in writers:
+            keys, _ = self._get_hybrid_page_component_keys([""], transfer, writer)
+            suffixes.extend(keys)
+        entry = {"pool": str(name), "suffixes": suffixes, "hit_policy": policy.value}
+        if policy == PoolHitPolicy.TRAILING_PAGES:
+            window = windows.get(source)
+            if window is None or window <= 0:
+                return None
+            entry["trailing_pages"] = window
+        return entry
+
     def describe_l3_object_layout(
         self,
         *,
@@ -1317,33 +1379,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if pool_name == PoolName.KV and kv_described:
                 continue
             spec = specs.get(pool_name)
-            policy = (
-                spec.hit_policy
-                if spec is not None
-                else (
-                    PoolHitPolicy.TRAILING_PAGES
-                    if pool_name in trailing_pages
-                    else PoolHitPolicy.ALL_PAGES
+            entry = self.describe_l3_pool(
+                pool_name,
+                spec.indices_from_pool if spec else pool_name,
+                trailing_pages,
+                policy=spec.hit_policy if spec else None,
+            )
+            if entry is None:
+                return disabled_l3_layout(
+                    f"Unknown or non-positive trailing-page window for pool {pool_name}",
+                    backend="mooncake",
+                    page_size=page_size,
                 )
-            )
-            suffixes, _ = self._get_hybrid_page_component_keys(
-                [""], PoolTransfer(name=pool_name)
-            )
-            entry = {
-                "pool": str(pool_name),
-                "suffixes": suffixes,
-                "hit_policy": policy.value,
-            }
-            if policy == PoolHitPolicy.TRAILING_PAGES:
-                source = spec.indices_from_pool if spec is not None else pool_name
-                window = trailing_pages.get(source)
-                if window is None or window <= 0:
-                    return disabled_l3_layout(
-                        f"Unknown or non-positive trailing-page window for pool {pool_name}",
-                        backend="mooncake",
-                        page_size=page_size,
-                    )
-                entry["trailing_pages"] = window
             pools.append(entry)
         draft_pool = self.registered_pools.get(PoolName.DRAFT)
         draft_swa_pool = self.registered_pools.get(PoolName.DRAFT_SWA)
@@ -1574,42 +1621,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 ]
             else:
                 page_exists = [False] * kv_pages
-            boundary = 0
-            pool_restorable = []
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = page_exists.index(False)
-                except ValueError:
-                    boundary = kv_pages
-                pool_restorable = list(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
-                # Compressed-block pools (DeepSeek-V4 C128) keep one key per
-                # block. Only endpoints of leading complete blocks are valid
-                # restore boundaries; the query span starts on a block boundary.
-                block = max(1, int(transfer.block_pages))
-                complete = 0
-                for idx in range(block - 1, kv_pages, block):
-                    if not page_exists[idx]:
-                        break
-                    complete += 1
-                boundary = complete * block
-                pool_restorable = list(range(block, boundary + 1, block))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                # A stop point works when the window ending there is complete,
-                # so scan every one instead of stopping at the longest.
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[transfer.name] = boundary
+            pool_restorable = restorable_prefixes(transfer, page_exists)
+            if pool_restorable:
+                hit_count[transfer.name] = pool_restorable[-1]
             pool_restorable_set = set(pool_restorable)
             restorable = [p for p in restorable if p in pool_restorable_set]
 
@@ -1632,6 +1646,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         keys, pool_transfers, extra_info, probe=False
                     )
         return PoolTransferResult(final_pages, hit_count, restorable)
+
+    def attach_session_keys(self, session_id: str, keys: list[str]) -> int | None:
+        """Count successful associations, or report an incomplete batch reply."""
+        codes = self.store.attach_kv_session(session_id, keys)
+        return codes.count(0) if len(codes) == len(keys) else None
 
     def _batch_io_v2(
         self,
@@ -1721,6 +1740,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
+            if session_id and self.session_membership:
+                # Shared hits skip put but still belong to this session.
+                keys = [key for key, code in zip(all_key_strs, io_results) if code == 0]
+                try:
+                    for start in range(0, len(keys), self.SESSION_BATCH_SIZE):
+                        batch = keys[start : start + self.SESSION_BATCH_SIZE]
+                        if self.attach_session_keys(session_id, batch) != len(batch):
+                            logger.warning(
+                                "Incomplete Mooncake KV session registration"
+                            )
+                except Exception:
+                    logger.warning(
+                        "Mooncake KV session registration failed", exc_info=True
+                    )
         else:
             io_results = self._get_batch_zero_copy_impl(
                 all_key_strs, all_ptrs, all_sizes
