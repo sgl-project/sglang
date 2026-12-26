@@ -573,7 +573,8 @@ void marlin_mm(
     int sms,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool batch_invariant) {
   if (has_zp) {
     host::RuntimeCheck(
         q_type == host::kU4 || q_type == host::kU8, "q_type must be u4 or u8 when has_zp = True. Got = ", q_type.str());
@@ -654,8 +655,9 @@ void marlin_mm(
     int thread_k = thread_k_init;
     int thread_n = thread_n_init;
 
-    int thread_m_blocks = min(div_ceil(prob_m_split, 16), max_thread_m_blocks);
-    int m_block_size_8 = prob_m_split <= 8;
+    int thread_m_blocks = batch_invariant ? max_thread_m_blocks : min(div_ceil(prob_m_split, 16), max_thread_m_blocks);
+    int tile_rows = thread_m_blocks * 16;
+    bool m_block_size_8 = !batch_invariant && prob_m_split <= 8;
 
     // Set thread config
     exec_config_t exec_cfg;
@@ -669,7 +671,7 @@ void marlin_mm(
       // Auto config
       exec_cfg = determine_exec_config<scalar_t>(
           q_type,
-          prob_m_split,
+          batch_invariant ? tile_rows : prob_m_split,
           prob_n,
           prob_k,
           thread_m_blocks,
@@ -692,7 +694,9 @@ void marlin_mm(
     int num_threads = thread_tfg.num_threads;
     thread_k = thread_tfg.thread_k;
     thread_n = thread_tfg.thread_n;
-    int blocks = sms * exec_cfg.blocks_per_sm;
+    // One block per output tile keeps its K reduction independent of row count and offset.
+    int blocks =
+        batch_invariant ? div_ceil(prob_m_split, tile_rows) * (prob_n / thread_n) : sms * exec_cfg.blocks_per_sm;
     if (exec_cfg.blocks_per_sm > 1) max_shared_mem_new = max_shared_mem / exec_cfg.blocks_per_sm - 1024;
 
     int thread_k_blocks = thread_k / 16;
@@ -787,7 +791,7 @@ void marlin_mm(
     host::RuntimeDeviceCheck(
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_shared_mem_new));
 
-    bool part_use_atomic_add = use_atomic_add && div_ceil(prob_m_split, 64) * prob_n <= 2048;
+    bool part_use_atomic_add = !batch_invariant && use_atomic_add && div_ceil(prob_m_split, 64) * prob_n <= 2048;
 
     host::LaunchKernel(blocks, num_threads, stream, max_shared_mem_new)(
         kernel,
@@ -836,7 +840,8 @@ void gptq_marlin_gemm(
     bool is_k_full,
     bool use_atomic_add,
     bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float,
+    bool batch_invariant) {
   using namespace host;
 
   ScalarType const b_q_type = ScalarType::from_id(b_q_type_id);
@@ -969,6 +974,9 @@ void gptq_marlin_gemm(
     }
   }
 
+  RuntimeCheck(
+      !batch_invariant || (b_q_type == kFE2M1f && group_size == 16), "batch_invariant is only supported for NVFP4.");
+
   // Verify global_scale (Optional unwrap done in Python).
   // Only NVFP4 (group_size 16) carries one; MXFP4 folds its scale into the E8M0
   // group scales.
@@ -1046,7 +1054,8 @@ void gptq_marlin_gemm(
       sms,
       use_atomic_add,
       use_fp32_reduce,
-      is_zp_float);
+      is_zp_float,
+      batch_invariant);
 }
 
 }  // namespace sglang

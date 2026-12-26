@@ -69,6 +69,7 @@ def fake_apply_fp4_marlin_linear(
     size_k: int,
     bias: torch.Tensor | None = None,
     use_fp32_reduce: bool = USE_FP32_REDUCE_DEFAULT,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     del weight, weight_scale, weight_global_scale, workspace, size_k, bias
     out_shape = input.shape[:-1] + (size_n,)
@@ -86,6 +87,7 @@ def apply_fp4_marlin_linear(
     size_k: int,
     bias: torch.Tensor | None = None,
     use_fp32_reduce: bool = USE_FP32_REDUCE_DEFAULT,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     if input.dtype not in (torch.float16, torch.bfloat16):
         raise RuntimeError("FP4 Marlin requires FP16 or BF16 activations.")
@@ -125,6 +127,7 @@ def apply_fp4_marlin_linear(
         is_k_full=True,
         use_atomic_add=use_atomic_add,
         use_fp32_reduce=use_fp32_reduce,
+        batch_invariant=batch_invariant,
     )
 
     # A narrowed N dimension has the padded row stride, so materialize it
