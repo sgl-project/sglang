@@ -113,6 +113,84 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
+    @parametrize(
+        M=[1, 8, 37],
+        K=[32 * 16],
+        has_bias=[False, True],
+        dtype=[torch.bfloat16, torch.float16],
+        post_mul_layout=[
+            "contiguous",
+            "col_slice",
+            "col_slice_offset",
+            "row_slice",
+            "expand",
+        ],
+    )
+    def test_fused_linear_sigmoid_mul(self, M, K, has_bias, dtype, post_mul_layout):
+        mat1 = torch.randn(M, K, dtype=dtype)
+        mat2 = torch.randn(1, K, dtype=dtype)
+        packed = torch.ops.sgl_kernel.convert_weight_packed(mat2)
+        bias = torch.randn(1, dtype=torch.float32) if has_bias else None
+
+        if post_mul_layout == "contiguous":
+            post_mul = torch.randn(M, 2 * K, dtype=dtype)
+        elif post_mul_layout == "col_slice":
+            base = torch.randn(M, 4 * K, dtype=dtype)
+            post_mul = base[:, : 2 * K]
+        elif post_mul_layout == "col_slice_offset":
+            base = torch.randn(M, 4 * K, dtype=dtype)
+            post_mul = base[:, K : 3 * K]
+        elif post_mul_layout == "row_slice":
+            base = torch.randn(M * 2, 2 * K, dtype=dtype)
+            post_mul = base[::2, :]
+        elif post_mul_layout == "expand":
+            base = torch.randn(1, 2 * K, dtype=dtype)
+            post_mul = base.expand(M, 2 * K)
+        else:
+            raise ValueError(f"Unknown layout: {post_mul_layout}")
+
+        linear_ref = torch.nn.functional.linear(mat1.float(), mat2.float(), bias)
+        ref = (torch.nn.functional.sigmoid(linear_ref) * post_mul.float()).to(dtype)
+
+        out = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
+            mat1, packed, bias, True, post_mul
+        )
+        out_contig = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
+            mat1, packed, bias, True, post_mul.contiguous()
+        )
+
+        atol = rtol = precision[dtype]
+        torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
+        torch.testing.assert_close(out, out_contig, atol=0, rtol=0)
+
+    def test_fused_linear_sigmoid_mul_rejects_invalid_post_mul_mat(self):
+        M, K = 8, 64
+        mat1 = torch.randn(M, K, dtype=torch.bfloat16)
+        mat2 = torch.randn(1, K, dtype=torch.bfloat16)
+        packed = torch.ops.sgl_kernel.convert_weight_packed(mat2)
+
+        invalid_cases = [
+            (
+                "non_contiguous_last_dim_transpose",
+                torch.randn(2 * K, M, dtype=torch.bfloat16).t(),
+            ),
+            (
+                "non_contiguous_last_dim_step2",
+                torch.randn(M, 4 * K, dtype=torch.bfloat16)[:, ::2],
+            ),
+            ("mismatched_rows", torch.randn(M + 1, 2 * K, dtype=torch.bfloat16)),
+            ("wrong_rank_0d", torch.tensor(1.0, dtype=torch.bfloat16)),
+            ("wrong_rank_1d", torch.randn(2 * K, dtype=torch.bfloat16)),
+            ("wrong_rank_3d", torch.randn(1, M, 2 * K, dtype=torch.bfloat16)),
+            ("mismatched_dtype", torch.randn(M, 2 * K, dtype=torch.float16)),
+        ]
+        for name, post_mul in invalid_cases:
+            with self.subTest(case=name):
+                with self.assertRaises(RuntimeError):
+                    torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
+                        mat1, packed, None, True, post_mul
+                    )
+
     @parametrize(M=[2, 128], N=[32 * 12], K=[32 * 17], has_bias=[False, True])
     def test_int8_gemm(self, M, N, K, has_bias):
         dtype = torch.bfloat16
