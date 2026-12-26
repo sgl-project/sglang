@@ -233,6 +233,12 @@ OUTPUTS = {
         [("test_fn", {"s": "hello", "i": 3})],
         None,
     ),
+    "crlf_inside_parameter_value": (
+        _call("test_fn", s="first\r\nsecond\nthird"),
+        "",
+        [("test_fn", {"s": "first\r\nsecond\nthird"})],
+        None,
+    ),
     "no_parameters": (_call("ping"), "", [("ping", {})], None),
     "empty_value": (_call("test_fn", s=""), "", [("test_fn", {"s": ""})], None),
     "required_parameter_not_written": (
