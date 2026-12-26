@@ -37,8 +37,19 @@ import msgspec
 import zmq
 from pydantic import BaseModel, model_validator
 
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.runtime_context import (
+    describe_kv_events_publisher,
+    get_exec,
+    get_observability,
+    get_parallel,
+)
+from sglang.srt.utils.network import (
+    NetworkAddress,
+    get_local_ip_auto,
+    is_unreachable_host,
+    is_zmq_endpoint_ipv6,
+    parse_peer_host_port,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +99,172 @@ LOAD_TOPIC = "load"
 # host, not a substring: "::" appears inside every IPv6 address, so a
 # substring test would wrongly call a concrete remote host bindable.
 _BIND_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0", "::"})
+# Same set in the bracketed form `parse_advertisable_tcp` emits on /server_info.
+_ADVERTISED_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0", "::", "[::]"})
+
+
+_IPV4_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0"})
+_IPV6_WILDCARD_HOSTS = frozenset({"::", "[::]"})
+
+
+def _bound_socket_hosts(
+    server_args: Any, descriptor: dict[str, Any]
+) -> tuple[str, ...]:
+    """Return the bind hosts of every locally bound ZMQ socket described by ``descriptor``."""
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+
+    hosts = [descriptor["endpoint_host"]]
+    resolved = resolving_view(server_args)
+    raw = resolved.kv_events_config
+    if raw:
+        try:
+            cfg = KVEventsConfig.from_cli(raw)
+        except Exception:
+            return tuple(hosts)
+        if "replay_endpoint_port_base" in descriptor:
+            replay = parse_advertisable_tcp(cfg.replay_endpoint)
+            if replay is not None:
+                hosts.append(replay[0])
+        if "load_endpoint_port_base" in descriptor:
+            load_range, _ = resolve_load_pub_range(
+                kv_endpoint=cfg.endpoint,
+                replay_endpoint=cfg.replay_endpoint,
+                dp_size=descriptor["dp_size"],
+                load_publish_endpoint=resolved.load_publish_endpoint,
+            )
+            if load_range is not None:
+                hosts.append(load_range[0])
+    return tuple(hosts)
+
+
+def resolve_kv_events_advertise_host(
+    dist_init_addr: Optional[str] = None,
+    *,
+    endpoint_host: Optional[str] = None,
+    bound_hosts: Optional[tuple[str, ...]] = None,
+) -> Optional[str]:
+    """Return this node's routable host for multi-node KV/load ZMQ endpoints.
+
+    IPv6 literals are returned bracketed (e.g. ``[fd00::2]``) so subscribers
+    can splice ``tcp://{host}:{port}`` without ambiguity. Returns ``None`` if
+    no non-loopback address compatible with every locally bound socket family
+    can be determined.
+    """
+    active_hosts = bound_hosts or ((endpoint_host,) if endpoint_host else ())
+    requires_ipv4 = any(h in _IPV4_WILDCARD_HOSTS for h in active_hosts)
+    prefer_ipv6 = (
+        bool(active_hosts)
+        and not requires_ipv4
+        and all(h in _IPV6_WILDCARD_HOSTS for h in active_hosts)
+    )
+    allow_loopback = False
+    if dist_init_addr:
+        dist_host, _ = parse_peer_host_port(dist_init_addr)
+        allow_loopback = bool(
+            dist_host and is_unreachable_host(dist_host.split("%", 1)[0])
+        )
+
+    try:
+        ip = get_local_ip_auto(
+            fallback="127.0.0.1" if allow_loopback else None,
+            peer_addr=dist_init_addr,
+            prefer_ipv6=prefer_ipv6,
+        )
+    except (ValueError, ImportError) as e:
+        logger.warning(
+            "kv-events: failed to resolve local advertise host (%s); "
+            "set SGLANG_HOST_IP or install optional netifaces for SGLANG_LOCAL_IP_NIC",
+            e,
+        )
+        return None
+    raw = ip.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    raw = raw.split("%", 1)[0].strip()
+    if not raw:
+        return None
+    addr = NetworkAddress(raw, 0)
+    if not allow_loopback and is_unreachable_host(addr.host):
+        return None
+    if requires_ipv4 and addr.is_ipv6:
+        logger.warning(
+            "kv-events: resolved IPv6 host %r while bound sockets %r include "
+            "IPv4-only wildcard binds; set SGLANG_HOST_IP to an IPv4 address "
+            "or bind all ZMQ endpoints to tcp://[::]:<port>",
+            addr.host,
+            active_hosts,
+        )
+        return None
+    return f"[{addr.host}]" if addr.is_ipv6 else addr.host
+
+
+def gather_kv_events_dp_rank_hosts(server_args: Any) -> Optional[list[str]]:
+    """Gather the reachable host for each publishing DP rank across nodes.
+
+    Collective over ``pp_rank == 0``'s TP group when DP-attention spans
+    multiple nodes (``nnodes >= 2`` and ``attn_dp_size >= 2``). Only
+    group-uniform topology and joiner checks gate entry into the collective so
+    per-node config mismatches or local IP-detection errors never strand peers.
+    """
+    parallel = get_parallel()
+    if (
+        parallel.pp_rank != 0
+        or parallel.attn_dp_size < 2
+        or parallel.nnodes < 2
+        or get_exec().moe.is_ep_joiner
+    ):
+        return None
+
+    kv_events_config = get_observability().kv_events_config
+    descriptor = describe_kv_events_publisher(server_args) if kv_events_config else None
+    wildcard_kv = (
+        descriptor is not None
+        and descriptor["endpoint_host"] in _ADVERTISED_WILDCARD_HOSTS
+    )
+
+    local_entry: Optional[tuple[int, Optional[str], int]] = None
+    if wildcard_kv and is_kv_publisher_rank(kv_events_config):
+        dp_rank = select_kv_publisher_dp_rank(
+            parallel.attn_dp_size, parallel.attn_dp_rank, parallel.dp_rank
+        )
+        host = resolve_kv_events_advertise_host(
+            parallel.dist_init_addr,
+            bound_hosts=_bound_socket_hosts(server_args, descriptor),
+        )
+        local_entry = (dp_rank, host, parallel.node_rank)
+
+    gathered = parallel.tp_group.all_gather_object(local_entry)
+    if not wildcard_kv:
+        return None
+
+    dp_size = descriptor["dp_size"]
+    hosts_by_rank: dict[int, str] = {}
+    node_ranks: set[int] = set()
+    for item in gathered:
+        if item is not None:
+            rank, host, node_rank = item
+            if 0 <= rank < dp_size:
+                node_ranks.add(node_rank)
+                if host is not None:
+                    hosts_by_rank[rank] = host
+
+    # When every pp_rank 0 publisher runs on node 0 (e.g. PP stages that each
+    # fit on one node), single-host worker_url substitution already reaches all
+    # ranks and avoids overriding proxies/port-forwards.
+    if node_ranks == {0}:
+        return None
+
+    if len(hosts_by_rank) != dp_size:
+        logger.warning(
+            "kv-events: resolved hosts for only %d/%d multi-node DP ranks "
+            "(rank=%s); omitting dp_rank_hosts from /server_info. Set "
+            "SGLANG_HOST_IP or SGLANG_LOCAL_IP_NIC if auto-detection fails.",
+            len(hosts_by_rank),
+            dp_size,
+            parallel.tp_rank,
+        )
+        return None
+    return [hosts_by_rank[r] for r in range(dp_size)]
 
 
 def parse_tcp_port(endpoint: Optional[str]) -> Optional[int]:
@@ -1193,6 +1370,8 @@ class ZmqEventPublisher(EventPublisher):
         if self._pub is None:
             self._pub = self._ctx.socket(zmq.PUB)
             self._pub.set_hwm(self._hwm)
+            if is_zmq_endpoint_ipv6(self._endpoint):
+                self._pub.setsockopt(zmq.IPV6, 1)
             # Default heuristic: bind if wildcard / * present, else connect.
             # bind stable, connect volatile convention.
             # ``0.0.0.0`` is the IPv4 bind-all wildcard alongside ``*``
@@ -1225,6 +1404,8 @@ class ZmqEventPublisher(EventPublisher):
             self._replay = self._ctx.socket(zmq.ROUTER)
             # Default ROUTER sends silently drop messages at the peer's HWM.
             self._replay.setsockopt(zmq.ROUTER_MANDATORY, 1)
+            if is_zmq_endpoint_ipv6(self._replay_endpoint):
+                self._replay.setsockopt(zmq.IPV6, 1)
             logger.debug(
                 f"ZmqEventPublisher socket replay_endpoint bind to {self._replay_endpoint}"
             )

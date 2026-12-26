@@ -13,7 +13,9 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
+    _resolve_cp_sharing,
     _storage_sharing,
+    _storage_suffix,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -253,6 +255,67 @@ class TestStorageSharing(CustomTestCase):
     def test_non_owner_rank_offloads_nothing(self):
         _, offload, _ = _sharing(tp_rank=3, tp_size=8, offload_owner=False)
         self.assertEqual(offload, set())
+
+    def test_cp_sharing_and_pp_compact_indexer_lookup(self):
+        kw = dict(rank_replicated=True, tp_rank=0, kv_sharded=False, dcp_sharded=False)
+        self.assertEqual(_resolve_cp_sharing(**kw, attn_cp_rank=0), (True, 0))
+        self.assertEqual(_resolve_cp_sharing(**kw, attn_cp_rank=2), (False, 0))
+        self.assertEqual(
+            _storage_suffix(rank_replicated=True, tp_rank=1, attn_cp_rank=0, pp_rank=0),
+            "cp0_pp0",
+        )
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=True,
+                tp_rank=0,
+                attn_cp_rank=2,
+                kv_sharded=True,
+                dcp_sharded=False,
+            ),
+            (True, None),
+        )
+        self.assertEqual(
+            _resolve_cp_sharing(
+                rank_replicated=True,
+                tp_rank=0,
+                attn_cp_rank=2,
+                kv_sharded=False,
+                dcp_sharded=True,
+            ),
+            (True, 2),
+        )
+
+        kv_t, idx_t = (
+            PoolTransfer(PoolName.KV, keys=["p0"]),
+            PoolTransfer(PoolName.INDEXER, keys=["p0"]),
+        )
+        probed: list[str] = []
+        linker = SimpleNamespace(
+            pp_rank=0,
+            pp_stage_suffixes=[
+                {PoolName.KV: "cp0_pp0", PoolName.INDEXER: "cp0_pp0_c5"},
+                {PoolName.KV: "cp0_pp1"},
+            ],
+            pool_group=SimpleNamespace(resolve_transfers=lambda _: [kv_t, idx_t]),
+            storage=SimpleNamespace(
+                _get_hybrid_page_component_keys=lambda ks, t, s: (
+                    [f"{k}_{s}_{t.name}" for k in ks],
+                    1,
+                ),
+                _tag_keys=lambda ks: ks,
+                _batch_exist=lambda ks: probed.extend(ks) or [1] * len(ks),
+            ),
+            _record_lookup=lambda *_: None,
+        )
+        self.assertEqual(
+            MooncakeDirectLinker.lookup_many(linker, [("r1", [kv_t])]), [[1]]
+        )
+        self.assertEqual(
+            probed, ["p0_cp0_pp0_kv", "p0_cp0_pp0_c5_indexer", "p0_cp0_pp1_kv"]
+        )
+        linker.pp_stage_suffixes = [{PoolName.KV: "cp0_pp0"}, {}]
+        with self.assertRaises(KeyError):
+            MooncakeDirectLinker.lookup_many(linker, [("r1", [kv_t])])
 
 
 if __name__ == "__main__":

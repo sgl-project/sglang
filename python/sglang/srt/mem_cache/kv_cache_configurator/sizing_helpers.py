@@ -74,7 +74,7 @@ def should_elide_dsa_index_k(
             or memory_config.enable_unified_cache_external_linker
         )
         or get_spec().speculative_algorithm is None
-    )
+    ) and not (_is_npu and memory_config.enable_unified_cache_external_linker)
 
 
 def should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
