@@ -928,6 +928,31 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
 
+    def test_text_only_vlm_request_skips_prompt_decode(self):
+        self.tm.model_config.is_multimodal = True
+        self.tm.model_config.hf_config.architectures = [
+            "GlmLoopForConditionalGeneration"
+        ]
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.encode = Mock(
+            side_effect=lambda s, **kw: [] if s == "" else [11, 22, 33]
+        )
+        self.tm.tokenizer.apply_chat_template = Mock(return_value="rendered prompt")
+        self.tm.tokenizer.decode = Mock(return_value="decoded")
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat._prompt_text_round_trip_is_lossy = False
+        chat._tokenizer_auto_adds_specials = False
+        self.tm.tokenizer.decode.reset_mock()
+
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "hello world"}],
+        )
+        res = chat._apply_jinja_template(req, None, is_multimodal=True)
+        self.assertEqual(res.prompt_ids, [11, 22, 33])
+        self.assertTrue(chat._can_reuse_text_only_prompt_ids(res, is_multimodal=True))
+        self.tm.tokenizer.decode.assert_not_called()
+
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
             "image_url": {

@@ -40,6 +40,11 @@ try:
 except ImportError:
     Glm5NextForConditionalGeneration = None
 
+try:
+    from sglang.srt.models.glm_loop import GlmLoopForConditionalGeneration
+except ImportError:
+    GlmLoopForConditionalGeneration = None
+
 _is_cuda = is_cuda()
 
 GLM_VIDEO_DEFAULT_FPS = 2.0
@@ -527,6 +532,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             Glm4vForConditionalGeneration,
             Glm4vMoeForConditionalGeneration,
             Glm5NextForConditionalGeneration,
+            GlmLoopForConditionalGeneration,
             GlmOcrForConditionalGeneration,
         ]
         if m is not None

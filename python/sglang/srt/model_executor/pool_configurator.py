@@ -1169,14 +1169,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             from sglang.srt.mem_cache.kv_cache_configurator import (
                 _should_elide_dsa_index_k,
                 calculate_mla_kv_cache_dim,
+                calculate_swa_mla_kv_cache_dim,
             )
 
             full_kv_elements = calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
             )
-            swa_kv_elements = (
-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+            swa_kv_elements = calculate_swa_mla_kv_cache_dim(
+                model_config=model_config, kv_cache_dtype=kv_cache_dtype
             )
             self._full_per_token = full_kv_elements * kv_size
             if is_deepseek_dsa(model_config.hf_config):

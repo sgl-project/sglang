@@ -69,6 +69,7 @@ def _has_position_shift_param(fn: Any) -> bool:
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
     {
+        "GlmLoopForConditionalGeneration",
         "Qwen3_5ForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
@@ -76,7 +77,11 @@ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
     }
 )
 
-_SHARDED_DRAFT_TOPK1_MODEL_CLASSES: frozenset[str] = frozenset()
+_SHARDED_DRAFT_TOPK1_MODEL_CLASSES = frozenset(
+    {
+        "GlmLoopForConditionalGenerationNextN",
+    }
+)
 
 
 def bind_eagle_draft_sharded_topk1(

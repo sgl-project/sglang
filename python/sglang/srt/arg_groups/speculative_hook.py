@@ -1755,6 +1755,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "GlmLoopForConditionalGeneration",
         "GigaChat35ForCausalLM",
         "GigaChat4ForCausalLM",
         "BailingMoeForCausalLM",
@@ -1789,6 +1790,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             if model_arch not in [
                 "MistralLarge3ForCausalLM",
                 "PixtralForConditionalGeneration",
+                # An NVFP4 target serves its draft from the FP8 checkpoint.
+                "GlmLoopForConditionalGeneration",
             ]:
                 logger.warning(
                     "DeepSeek MTP does not require setting speculative_draft_model_path."

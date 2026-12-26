@@ -522,7 +522,7 @@ def _draft_has_window(pool: Any) -> bool:
 
 def _mtp_full_device_pools(params: CacheInitParams) -> tuple[Any, ...]:
     # Each draft depth may use full or sliding-window attention; a draft pool
-    # with no window sub-pool is all full attention.
+    # with no window sub-pool (GLM LoopLM's NextN) is all full attention.
     pools = []
     for pool in params.mtp_draft_device_pools:
         full_pool = pool.full_kv_pool if _draft_has_window(pool) else pool

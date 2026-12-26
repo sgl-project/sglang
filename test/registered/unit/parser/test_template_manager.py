@@ -1038,6 +1038,29 @@ class TestResolveAutoParsers(CustomTestCase):
         self.assertIsNone(_declared(args, "reasoning_parser"))
         self.assertIsNone(_declared(args, "tool_call_parser"))
 
+    def test_glm_loop_architecture_fallback_is_specific(self):
+        for arch, model_type, expected in (
+            ("GlmLoopForConditionalGeneration", "glm_loop", ("glm45", "glm47")),
+            ("Glm4vForConditionalGeneration", "glm4v", (None, None)),
+            ("Glm4MoeForCausalLM", "glm4_moe", (None, None)),
+        ):
+            with self.subTest(arch=arch):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                config = SimpleNamespace(architectures=[arch], model_type=model_type)
+                with _patch_hf_transformers(
+                    Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
+                ):
+                    resolve_auto_parsers(args)
+                self.assertEqual(
+                    (
+                        _declared(args, "reasoning_parser"),
+                        _declared(args, "tool_call_parser"),
+                    ),
+                    expected,
+                )
+
     def test_qwen4_compat_template_resolves_qwen4_parsers(self):
         """The checkpoint's Jinja template shares Qwen3-Coder's tool-call form
         and DeepSeek-R1's think tags; it must resolve to neither, and thinking

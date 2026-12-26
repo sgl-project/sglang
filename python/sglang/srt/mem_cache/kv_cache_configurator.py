@@ -161,6 +161,15 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
+def kv_fp8_cast_on_write(hf_config) -> bool:
+    """Whether an fp8 MLA pool takes bf16 rows and casts them as it writes them (one
+    cast + scatter kernel), so the attention backend need not cast K first. Includes
+    GLM LoopLM, whose split-K decode reads the bf16 query and needs no fp8 copy of it."""
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    return uses_dsa_fp8_cast_on_write(hf_config) or is_glm_loop_config(hf_config)
+
+
 def _should_elide_dsa_index_k(
     *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
 ) -> bool:
@@ -3006,7 +3015,7 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=uses_dsa_fp8_cast_on_write(self.model_config.hf_config),
+            fp8_cast_on_write=kv_fp8_cast_on_write(self.model_config.hf_config),
             use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             **pool_kwargs,
         )
@@ -3053,7 +3062,7 @@ class KVCacheConfigurator:
                 tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
                 max_running_requests=max_running_requests,
                 kv_scale_ue8m0=is_kimi_k31(hf_config),
-                fp8_cast_on_write=uses_dsa_fp8_cast_on_write(hf_config),
+                fp8_cast_on_write=kv_fp8_cast_on_write(hf_config),
             )
             if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
                 # Indexed by the full sub-pool's own layer order.
@@ -3061,6 +3070,20 @@ class KVCacheConfigurator:
                     dsa_layer_skips_topk(hf_config, layer_id)
                     for layer_id in self.layer_info.full_attention_layer_ids
                 ]
+
+        swa_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+        }
+        swa_row_width = calculate_swa_mla_kv_cache_dim(
+            model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
+        )
+        if swa_row_width != (
+            self.model_config.swa_kv_lora_rank + self.model_config.swa_qk_rope_head_dim
+        ):
+            # Later loop cycles store the same packed DSA rows as the full pool.
+            swa_pool_kwargs.update(use_dsa=True, override_kv_cache_dim=swa_row_width)
 
         self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
@@ -3076,11 +3099,7 @@ class KVCacheConfigurator:
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,
             full_kv_pool_kwargs=full_pool_kwargs,
-            swa_kv_pool_kwargs={
-                **common,
-                "kv_lora_rank": self.model_config.swa_kv_lora_rank,
-                "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
-            },
+            swa_kv_pool_kwargs=swa_pool_kwargs,
         )
 
     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
@@ -3333,9 +3352,7 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=uses_dsa_fp8_cast_on_write(
-                        self.model_config.hf_config
-                    ),
+                    fp8_cast_on_write=kv_fp8_cast_on_write(self.model_config.hf_config),
                     skip_topk_layers=(
                         None
                         if self.is_draft_worker
@@ -4872,6 +4889,29 @@ class KVCacheConfigurator:
             (main_slots + 1) * (stage_per_req + extra_per_slot) + fixed_state_bytes
         ) / (1 << 30)
         return total_rest_memory - mamba_state_memory
+
+
+def calculate_swa_mla_kv_cache_dim(
+    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
+) -> int:
+    """Row width of a hybrid pool's sliding-window MLA sub-pool.
+
+    A GLM LoopLM later cycle reads its window rows next to its prefix bank's
+    full rows in one softmax, so the window rows are packed whenever those are.
+    """
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    row_width = model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+    if not is_glm_loop_config(model_config.hf_config):
+        return row_width
+    full_is_packed = calculate_mla_kv_cache_dim(
+        model_config=model_config, kv_cache_dtype=kv_cache_dtype
+    ) != (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+    if full_is_packed:
+        return fp8_ds_mla_row_width(
+            model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
+        )
+    return row_width
 
 
 def calculate_mla_kv_cache_dim(

@@ -22,7 +22,13 @@ from sglang.srt.environ import envs
 from sglang.srt.managers import io_struct, mm_utils, req, req_types, tokenizer_manager
 from sglang.srt.mem_cache import base_prefix_cache, common, radix_cache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.models import glm5_next, glm5_next_nextn, registry
+from sglang.srt.models import (
+    glm5_next,
+    glm5_next_nextn,
+    glm_loop,
+    glm_loop_nextn,
+    registry,
+)
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors import base_processor, hash_executor
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy as Ipc
@@ -35,6 +41,8 @@ _TM, _MI = tokenizer_manager.TokenizerManager, ModelImpl
 _DEC, _EMB = DisaggregationMode.DECODE, MultimodalInputFormat.PRECOMPUTED_EMBEDDING
 _TARGET, _DRAFT = "Glm5NextForConditionalGeneration", "LlamaForCausalLM"
 _NEXTN, _FP = f"{_TARGET}NextN", "sha256:" + "4a" * 32
+_LOOP = "GlmLoopForConditionalGeneration"
+_LOOP_NEXTN = f"{_LOOP}NextN"
 _META = "offsets hash pad_value pad_values identity modality format".split()
 _OPT = type("MetadataOnly", (), {"supports_pd_decode_metadata_only_mm_inputs": True})
 _SUB, _PLAIN = type("Sub", (_OPT,), {}), type("Plain", (), {})
@@ -55,7 +63,13 @@ class _Processor(base_processor.BaseMultimodalProcessor):
 class TestPDDecodeMMFeatures(CustomTestCase):
     def setUp(self):
         super().setUp()
-        m = {_TARGET: _OPT, _NEXTN: _OPT, _DRAFT: _PLAIN}
+        m = {
+            _TARGET: _OPT,
+            _NEXTN: _OPT,
+            _LOOP: _OPT,
+            _LOOP_NEXTN: _OPT,
+            _DRAFT: _PLAIN,
+        }
         m["MllamaForConditionalGeneration"] = _PLAIN
         m["TransformersMultiModalForCausalLM"] = _PLAIN
         ec, po = self.enterContext, patch.object
@@ -262,8 +276,14 @@ class TestPDDecodeMMFeatures(CustomTestCase):
 
     def test_ineligible_opt_in_and_draft_resolution(self):
         opt, po = "supports_pd_decode_metadata_only_mm_inputs", patch.object
-        clss = (getattr(glm5_next, _TARGET), getattr(glm5_next_nextn, _NEXTN))
+        clss = (
+            getattr(glm5_next, _TARGET),
+            getattr(glm5_next_nextn, _NEXTN),
+            getattr(glm_loop, _LOOP),
+            getattr(glm_loop_nextn, _LOOP_NEXTN),
+        )
         self.assertTrue(all(vars(c).get(opt) is True for c in clss))
+        self._assert_stripped(arch=_LOOP)
         for k, vs in (("room", (None, 0)), ("host", (None, FAKE_BOOTSTRAP_HOST))):
             for v in vs:
                 self._assert_kept(**{k: v})
@@ -300,14 +320,17 @@ class TestPDDecodeMMFeatures(CustomTestCase):
             for cls in (_PLAIN, _SUB):
                 with patch.dict(registry.ModelRegistry.models, {arch: cls}):
                     self._assert_kept(**kw)
-        c = NS(architectures=[_NEXTN])
-        dm = NS(hf_config=c, hf_text_config=c, model_impl=_MI.SGLANG, quantization=None)
-        dk = dict(model_path="t", revision="r", speculative_draft_model_path="d")
-        dk |= dict(speculative_draft_model_revision="dr", **ea)
-        with po(*fa, return_value=dm) as mf:
-            self._assert_stripped(**dk)
-        keys = ("model_path", "model_revision", "is_draft_model")
-        self.assertEqual([mf.call_args.kwargs[k] for k in keys], ["d", "dr", True])
+        for target_arch, draft_arch in ((_TARGET, _NEXTN), (_LOOP, _LOOP_NEXTN)):
+            c = NS(architectures=[draft_arch])
+            dm = NS(
+                hf_config=c, hf_text_config=c, model_impl=_MI.SGLANG, quantization=None
+            )
+            dk = dict(model_path="t", revision="r", speculative_draft_model_path="d")
+            dk |= dict(speculative_draft_model_revision="dr", arch=target_arch, **ea)
+            with po(*fa, return_value=dm) as mf:
+                self._assert_stripped(**dk)
+            keys = ("model_path", "model_revision", "is_draft_model")
+            self.assertEqual([mf.call_args.kwargs[k] for k in keys], ["d", "dr", True])
         dec = base | {"decrypted_draft_config_file": "draft.json"}
         for alg in ("EAGLE", "EAGLE3"):
             self._assert_kept(speculative_algorithm=alg, **dec)
