@@ -1819,11 +1819,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         special_tokens_mask,
                     ) = await self._tokenize_texts(input_text, is_cross_encoder_request)
 
-        if contains_mm_input and get_disagg().language_model_only:
-            raise ValueError(
-                "Multimodal inputs are not supported when --language-model-only "
-                "is set; the encoder is not loaded. Restart without the flag."
-            )
+        if contains_mm_input:
+            if getattr(get_disagg(), "language_model_only", False) is True:
+                raise ValueError(
+                    "Multimodal inputs are not supported when --language-model-only "
+                    "is set; the encoder is not loaded. Restart without the flag."
+                )
+            if getattr(self.model_config, "is_lm_only", False) is True:
+                raise ValueError(
+                    "Multimodal inputs are not supported for a language-model-only "
+                    "checkpoint; the encoder is not loaded."
+                )
 
         # Reject audio early when audio_config is explicitly None (audio
         # tower disabled, e.g. gemma-4-31B-it); otherwise the audio items

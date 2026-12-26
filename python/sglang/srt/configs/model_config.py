@@ -1020,8 +1020,8 @@ class ModelConfig:
         # or the --language-model-only flag; every capability flag below
         # (is_multimodal, is_*_understandable_model) must see both sources,
         # since /model_info advertises them and drives media warmup requests.
-        self.is_lm_only = language_model_only or getattr(
-            self.hf_config, "language_model_only", False
+        self.is_lm_only = bool(
+            language_model_only or getattr(self.hf_config, "language_model_only", False)
         )
         self.model_is_mrope = (
             not self.is_lm_only

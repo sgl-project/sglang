@@ -1828,11 +1828,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
     ) -> None:
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
-        vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
         self.encoder_only = bool(getattr(config, "encoder_only", False))
         self.language_only = bool(getattr(config, "language_only", False))
+        self.language_model_only = bool(getattr(config, "language_model_only", False))
 
         self.fuse_qkv_a_proj = (
             not self.encoder_only
@@ -1893,6 +1893,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
         if not self.language_only and not should_skip_vision_tower(config):
+            vision_utils.update_vit_attn_dummy_heads_config(config)
             vision_quant_config = resolve_vision_quant_config(
                 quant_config,
                 allow_serialized_fp8=True,
@@ -1905,8 +1906,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
-        self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
-            self.config.rope_scaling or {}
+        self.is_mrope_enabled = (
+            not self.encoder_only
+            and not self.language_model_only
+            and "mrope_section" in (self.config.rope_scaling or {})
         )
 
     def prepare_kda_cp_async_graph(self, max_local_tokens, device):
