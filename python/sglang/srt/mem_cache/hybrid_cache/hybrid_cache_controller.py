@@ -268,6 +268,37 @@ class PrefetchOperation(StorageOperation):
             return self._terminated_flag
 
 
+def prefetch_hit_vector(
+    operation: PrefetchOperation, storage_hit_count: int, page_size: int
+) -> list[int]:
+    """Encode a contiguous hit or sparse checkpoint set for a rank-wise MIN."""
+    if any(
+        transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+        for transfer in operation.pool_transfers or []
+    ):
+        # A trailing state can exist at 512 and 1024 but not at 768. Taking
+        # MIN of each rank's longest hit would choose a missing checkpoint,
+        # so reduce one restorable flag per prefix length instead. Use the
+        # request span (identical on every rank) for the collective shape,
+        # including when one rank skipped its query due to cancellation.
+        hits = [0] * (len(operation.token_ids) // page_size + 1)
+        hits[0] = 1
+        if storage_hit_count > 0:
+            pages = operation.pool_storage_result.restorable_prefix_pages
+            if pages is None:
+                # Backends without sparse-boundary results keep their
+                # contiguous-prefix contract. File and Mooncake return a set.
+                pages = range(1, storage_hit_count // page_size + 1)
+            # Callers may cap the hit to allocated host space after the
+            # query; a checkpoint past that cap has nowhere to load.
+            for page in pages:
+                if 0 < page <= storage_hit_count // page_size:
+                    hits[page] = 1
+    else:
+        hits = [storage_hit_count]
+    return hits
+
+
 @dataclass(frozen=True)
 class PrefetchSubmission:
     operation: Optional[PrefetchOperation] = None
@@ -1820,30 +1851,7 @@ class HybridCacheController(BaseHiCacheController):
         own boundary, named windows included (`_host_pool_schema`), so
         per-pool beliefs stay rank-identical. A pool omitted by any rank
         heals from the folded cut without learning presence."""
-        if any(
-            transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
-            for transfer in operation.pool_transfers or []
-        ):
-            # A trailing state can exist at 512 and 1024 but not at 768. Taking
-            # MIN of each rank's longest hit would choose a missing checkpoint,
-            # so reduce one restorable flag per prefix length instead. Use the
-            # request span (identical on every rank) for the collective shape,
-            # including when one rank skipped its query due to cancellation.
-            hits = [0] * (len(operation.token_ids) // self.page_size + 1)
-            hits[0] = 1
-            if storage_hit_count > 0:
-                pages = operation.pool_storage_result.restorable_prefix_pages
-                if pages is None:
-                    # Backends without sparse-boundary results keep their
-                    # contiguous-prefix contract. File and Mooncake return a set.
-                    pages = range(1, storage_hit_count // self.page_size + 1)
-                # Callers may cap the hit to allocated host space after the
-                # query; a checkpoint past that cap has nowhere to load.
-                for page in pages:
-                    if 0 < page <= storage_hit_count // self.page_size:
-                        hits[page] = 1
-        else:
-            hits = [storage_hit_count]
+        hits = prefetch_hit_vector(operation, storage_hit_count, self.page_size)
         pools = self._host_pool_schema(self.prefetch_hits_sync_groups)
         local = operation.query_pool_hit_pages
         packed = torch.tensor(

@@ -22,11 +22,20 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.events import KVCacheEventRecorder, KvEventLoraNames
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+    PoolTransferResult,
+    SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.component_type import (
+    BASE_COMPONENT_TYPE,
+    ComponentType,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.multimodal.modality import Modality
@@ -79,6 +88,9 @@ def _decode_probe(page_size, kv_events, batch_exists, consumes_kv_hints=True):
     cache.tree_core = SimpleNamespace(
         enable_storage=True, is_eagle=False, kv_events=kv_events
     )
+    cache.tree_components = (BASE_COMPONENT_TYPE,)
+    cache.host_memory_mode = "cache"
+    cache.sidecar_pool_specs = []
     cache.page_size = cache.prefetch_threshold = page_size
     cache._all_reduce_attn_groups = Mock()
     cache.prefix_device_indices = lambda req: torch.arange(page_size)
@@ -100,6 +112,68 @@ def _decode_probe(page_size, kv_events, batch_exists, consumes_kv_hints=True):
 
 
 class TestDecodeHiCacheTreeCore(CustomTestCase):
+    def test_decode_probe_requires_indexer_pages(self):
+        page = 4
+        recorder = KVCacheEventRecorder(enabled=False, page_size=page)
+        kv_only = Mock(return_value=3)
+        cache, probe = _decode_probe(page, recorder, kv_only)
+        cache.get_last_hash_value = lambda node: "00" * 32
+        cache.sidecar_pool_specs = [SidecarPoolSpec(PoolName.INDEXER, PoolName.KV)]
+        lookup = Mock(return_value=PoolTransferResult(0, {PoolName.INDEXER: 0}))
+        cache.cache_controller.storage_backend.batch_exists_v2 = lookup
+        req = SimpleNamespace(
+            origin_input_ids=array("q", range(4 * page)),
+            extra_key=None,
+            cache_salt=None,
+            kv_hints=_HINT,
+        )
+
+        self.assertEqual(probe(req).l3_storage_hit_length, 0)
+        kv_only.assert_not_called()
+        lookup.assert_called_once()
+        keys, transfers, info = lookup.call_args.args
+        self.assertEqual(len(keys), 3)
+        self.assertEqual([x.name for x in transfers], [PoolName.INDEXER])
+        self.assertIsNone(transfers[0].host_indices)
+        self.assertEqual(info.extra_info["kv_hints"], _HINT)
+
+    def test_decode_probe_intersects_sparse_state_boundaries(self):
+        page = 4
+        recorder = KVCacheEventRecorder(enabled=False, page_size=page)
+        cache, _ = _decode_probe(page, recorder, Mock())
+        cache.tree_components = (BASE_COMPONENT_TYPE, ComponentType.MAMBA)
+        cache.components = {
+            ComponentType.MAMBA: SimpleNamespace(
+                prepare_prefetch=Mock(return_value=SimpleNamespace(staging_tokens=1))
+            )
+        }
+        cache.tree_core.build_hicache_transfers = Mock(
+            return_value=[
+                PoolTransfer(
+                    name=PoolName.MAMBA, hit_policy=PoolHitPolicy.TRAILING_PAGES
+                )
+            ]
+        )
+        lookup = Mock(
+            return_value=PoolTransferResult(
+                3, {PoolName.MAMBA: 3}, restorable_prefix_pages=[1, 3]
+            )
+        )
+        cache.cache_controller.storage_backend.batch_exists_v2 = lookup
+
+        def intersect(hits, op):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            self.assertEqual(hits.tolist(), [1, 1, 0, 1])
+            # The peer can restore one or two pages. Only one is shared.
+            hits[3] = 0
+
+        cache._all_reduce_attn_groups.side_effect = intersect
+        self.assertEqual(cache.query_storage_hit_length(1, list(range(3 * page))), page)
+        self.assertEqual(lookup.call_count, 2)
+        first, lease = lookup.call_args_list
+        self.assertEqual(lease.kwargs["keys"], first.args[0][:1])
+        self.assertEqual(lease.kwargs["pool_transfers"][0].name, PoolName.MAMBA)
+
     def test_appended_image_uses_prefills_storage_pages_only_for_same_prefix(self):
         page = 4
 
