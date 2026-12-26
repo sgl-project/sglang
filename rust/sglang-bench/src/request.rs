@@ -215,7 +215,11 @@ pub async fn send(
     if !template.stream && template.api == Api::OpenaiChat {
         match response.json::<Value>().await {
             Ok(data) => {
-                finish_non_streaming_chat(&data, start.elapsed().as_secs_f64(), &mut output)
+                if let Err(error) =
+                    finish_non_streaming_chat(&data, start.elapsed().as_secs_f64(), &mut output)
+                {
+                    output.error = error;
+                }
             }
             Err(error) => output.error = format!("response was not JSON: {error}"),
         }
@@ -521,19 +525,49 @@ impl StreamState {
 
 /// A non-streaming chat reply, whose content sits under `message` rather than
 /// arriving as `delta` frames. TTFT is the whole latency, as in Python.
-fn finish_non_streaming_chat(data: &Value, latency: f64, output: &mut RequestOutput) {
-    record_server_prompt_len(data, output);
-    let message = data
+fn finish_non_streaming_chat(
+    data: &Value,
+    latency: f64,
+    output: &mut RequestOutput,
+) -> Result<(), String> {
+    if let Some(error) = data.get("error").filter(|error| py_truthy(error)) {
+        return Err(format!("Error in response: {error}"));
+    }
+    let malformed = || "Missing or malformed choices in non-streaming chat response".to_owned();
+    let choices = data
         .get("choices")
-        .and_then(|choices| choices.get(0))
-        .and_then(|choice| choice.get("message"));
-    output.generated_text = message.map(chat_content).unwrap_or_default();
+        .and_then(Value::as_array)
+        .filter(|choices| !choices.is_empty())
+        .ok_or_else(malformed)?;
+    if !choices
+        .iter()
+        .all(|choice| choice.get("message").is_some_and(Value::is_object))
+    {
+        return Err(malformed());
+    }
+    let message = choices[0].get("message").expect("validated as an object");
+    output.generated_text = chat_content(message);
+    record_server_prompt_len(data, output);
     output.latency = latency;
     output.ttft = latency;
     if let Some(tokens) = completion_tokens(data) {
         output.output_len = tokens;
     }
     output.success = true;
+    Ok(())
+}
+
+/// Python truthiness for a decoded JSON value, as the reference chat handler's
+/// `if response_json.get("error"):` test evaluates it.
+fn py_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
 }
 
 /// Reasoning models stream their thoughts in `reasoning_content`, and vLLM's
@@ -904,6 +938,17 @@ mod tests {
         assert_eq!(output.generated_text, "xy");
     }
 
+    fn non_streaming_chat_output(data: &Value) -> RequestOutput {
+        let mut output = RequestOutput {
+            output_len: 16,
+            ..Default::default()
+        };
+        if let Err(error) = finish_non_streaming_chat(data, 1.5, &mut output) {
+            output.error = error;
+        }
+        output
+    }
+
     #[test]
     fn non_streaming_chat_reports_latency_as_ttft() {
         let mut output = RequestOutput {
@@ -914,7 +959,7 @@ mod tests {
             "choices": [{"message": {"content": "hello"}}],
             "usage": {"completion_tokens": 2, "prompt_tokens": 6},
         });
-        finish_non_streaming_chat(&data, 1.5, &mut output);
+        finish_non_streaming_chat(&data, 1.5, &mut output).unwrap();
         assert!(output.success);
         assert_eq!(output.generated_text, "hello");
         assert_eq!(output.ttft, 1.5);
@@ -922,5 +967,43 @@ mod tests {
         assert_eq!(output.output_len, 2);
         assert_eq!(output.prompt_len, 6);
         assert!(output.itl.is_empty());
+    }
+
+    /// A 200 non-streaming chat body with an error or malformed choices must
+    /// fail instead of counting as a zero-token success; valid shapes still pass.
+    #[test]
+    fn non_streaming_chat_rejects_error_and_malformed_choices() {
+        let error = non_streaming_chat_output(
+            &serde_json::json!({"error": {"message": "boom", "code": 500}}),
+        );
+        assert!(!error.success);
+        assert!(error.error.contains("Error in response"), "{}", error.error);
+
+        let malformed = [
+            serde_json::json!({}),
+            serde_json::json!({"choices": []}),
+            serde_json::json!({"choices": {}}),
+            serde_json::json!({"choices": [{}]}),
+            serde_json::json!({"choices": [{"message": null}]}),
+            serde_json::json!({"choices": [{"message": "text"}]}),
+            serde_json::json!({"choices": [{"message": {"content": "ok"}}, "bad"]}),
+        ];
+        for data in malformed {
+            let output = non_streaming_chat_output(&data);
+            assert!(!output.success, "accepted {data}");
+            assert!(
+                output.error.contains("Missing or malformed choices"),
+                "{data}: {}",
+                output.error
+            );
+        }
+
+        let valid = serde_json::json!({
+            "error": null,
+            "choices": [{"message": {"reasoning_content": "think", "content": "!"}}],
+        });
+        let output = non_streaming_chat_output(&valid);
+        assert!(output.success, "{}", output.error);
+        assert_eq!(output.generated_text, "think!");
     }
 }
