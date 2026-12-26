@@ -795,24 +795,54 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     # the NPU operators validate today.
     quant_block_size: int = DSA_KV_QUANT_BLOCK_SIZE
 
+    def _validate_move_kv_cache(self) -> None:
+        self._raise_if_native_kv_cache_disabled()
+        if self.index_k_buffer is not None and self.index_kpool != 1:
+            raise NotImplementedError(
+                "Moving pooled index keys requires regrouping tokens"
+            )
+
+    def _can_use_move_mla_kv_cache(self) -> bool:
+        return (
+            self.index_k_buffer is None
+            and self.k_buffer.device.type == "npu"
+            and self.k_buffer.numel() > 0
+            and self.v_buffer.numel() > 0
+            and not self.use_combined_kv_buffer
+            and self.k_buffer.dtype in (torch.float16, torch.bfloat16)
+            and self.v_buffer.dtype == self.k_buffer.dtype
+        )
+
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         """Relocate accepted latent/RoPE rows, preserving overlapping sources."""
         if tgt_loc.numel() == 0:
             return
-        self._raise_if_native_kv_cache_disabled()
-        if self.index_k_buffer is None and self.k_buffer.dtype in (
-            torch.float16,
-            torch.bfloat16,
-        ):
+        self._validate_move_kv_cache()
+        is_fia_nz = (
+            self.use_fia_nz
+            and not self.dsa_kv_cache_store_fp8
+            and not self.use_combined_kv_buffer
+        )
+        if self._can_use_move_mla_kv_cache():
             from sgl_kernel_npu.operators.mem_cache import move_mla_kv_cache
 
+            k_cache = self.k_buffer
+            v_cache = self.v_buffer
+            physical_page_size = self.physical_page_size
+            if physical_page_size != k_cache.shape[2]:
+                k_cache = k_cache.view(
+                    k_cache.shape[0], -1, physical_page_size, *k_cache.shape[3:]
+                )
+                v_cache = v_cache.view(
+                    v_cache.shape[0], -1, physical_page_size, *v_cache.shape[3:]
+                )
             move_mla_kv_cache(
-                self.k_buffer,
-                self.v_buffer,
+                k_cache,
+                v_cache,
                 tgt_loc,
                 src_loc,
-                self.page_size,
-                self.use_fia_nz,
+                physical_page_size,
+                is_fia_nz,
             )
             return
         tgt_loc = tgt_loc.flatten().long()
@@ -820,22 +850,33 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         for cache in (self.k_buffer, self.v_buffer):
             if cache.numel() == 0:
                 continue
-            if self.use_fia_nz and not self.dsa_kv_cache_store_fp8:
-                head_dim = cache.shape[-1]
+            buf = (
+                cache.view(torch.uint8)
+                if cache.is_floating_point() and cache.element_size() == 1
+                else cache
+            )
+            if is_fia_nz:
+                head_dim = buf.shape[-1]
+                tile_size = 32 // buf.element_size()
                 src_rows = _mla_fia_nz_scatter_indices(
-                    src_loc, head_dim, self.page_size
+                    src_loc, head_dim, self.physical_page_size, tile_size
                 ).flatten()
                 tgt_rows = _mla_fia_nz_scatter_indices(
-                    tgt_loc, head_dim, self.page_size
+                    tgt_loc, head_dim, self.physical_page_size, tile_size
                 ).flatten()
-                rows = cache.view(self.layer_num, -1, 16)
+                rows = buf.view(buf.shape[0], -1, tile_size)
             else:
                 src_rows, tgt_rows = src_loc, tgt_loc
-                rows = cache.flatten(1, 2)
+                rows = buf.flatten(1, 2)
             rows.index_copy_(1, tgt_rows, rows.index_select(1, src_rows))
         for cache in (self.index_k_buffer, self.index_k_scale_buffer):
-            if cache is not None:
-                rows = cache.flatten(1, 2)
+            if cache is not None and cache.numel() > 0:
+                buf = (
+                    cache.view(torch.uint8)
+                    if cache.is_floating_point() and cache.element_size() == 1
+                    else cache
+                )
+                rows = buf.flatten(1, 2)
                 rows.index_copy_(1, tgt_loc, rows.index_select(1, src_loc))
 
     def __init__(
