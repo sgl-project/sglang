@@ -152,13 +152,14 @@ attention module reuses it through
 
 On ROCm, `SGLANG_DIFFUSION_IPC_A2A_MULTI=1` pipelines dense attention at batch
 size 1 and MiniMax-H3's attention over the SDMA copy engines, which take no
-compute units from it. This needs a mori with `mori.ops.ulysses_a2a` and the
-Ulysses ranks on one node; otherwise every rank keeps RCCL. With two sequence
-ranks, `USPAttention` models also need `--ulysses-degree 2`, since their default
-there is the K/V gather. The SDMA pipeline takes GPU memory of six times a
-rank's Q, four of them outside torch's allocator; Ulysses over RCCL takes more.
-The waits have no time limit (`SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS` does not
-apply): when a rank fails during a call, the others hang, as over RCCL.
+compute units from it. This needs HIP 7.14 or newer (the ROCm 10 images), a mori
+with `mori.ops.ulysses_a2a`, and the Ulysses ranks on one node; otherwise every
+rank keeps RCCL. With two sequence ranks, `USPAttention` models also need
+`--ulysses-degree 2`, since their default there is the K/V gather. The SDMA
+pipeline takes GPU memory of six times a rank's Q, four of them outside torch's
+allocator; Ulysses over RCCL takes more. The waits have no time limit
+(`SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS` does not apply): when a rank fails during a
+call, the others hang, as over RCCL.
 
 Over RCCL, the exchange is pipelined when
 `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS` is at least 2 (MiniMax-H3 defaults

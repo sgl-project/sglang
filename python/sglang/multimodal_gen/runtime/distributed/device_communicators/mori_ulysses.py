@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.srt.utils import get_hip_version
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,10 @@ class MoriUlyssesState:
         os.environ.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
         rank, world = dist.get_rank(group), dist.get_world_size(group)
         with _on_every_rank(group):
+            # HIP 7.0 to 7.2 can fail to map mori's second window on random ranks, and
+            # their peers can hang (fixed by ROCm/rocm-systems#2451).
+            if get_hip_version() < (7, 14):
+                raise RuntimeError("needs HIP 7.14 or newer")
             from mori.cco import Communicator, UniqueId
             from mori.ops.ulysses_a2a import UlyssesA2AOp
 

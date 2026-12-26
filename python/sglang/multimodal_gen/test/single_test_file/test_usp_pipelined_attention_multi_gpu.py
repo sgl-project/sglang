@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.srt.utils import get_hip_version
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -341,6 +342,8 @@ class TestUspPipelinedAttentionMultiGpu(CustomTestCase):
         self._run(4, 29567, worker="--collective-worker")
 
     def test_sdma_pipeline_matches_sequential_bitwise(self):
+        if get_hip_version() < (7, 14):
+            self.skipTest("the SDMA pipeline needs HIP 7.14")
         pytest.importorskip("mori.ops.ulysses_a2a")
         self._run(2, 29577, worker="--sdma-worker")
 
