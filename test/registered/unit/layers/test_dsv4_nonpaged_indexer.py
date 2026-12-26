@@ -3,6 +3,7 @@ import sys
 import unittest
 import weakref
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -10,6 +11,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer import (
     C4IndexerBackendMixin,
+    c4_logits_group_rows,
     topk_transform_pytorch_vectorized,
 )
 from sglang.srt.layers.attention.dsv4.metadata import (
@@ -501,6 +503,182 @@ class TestGroupedVerifyRows(CustomTestCase):
             torch.equal(lens, metadata.compressed_seq_lens[6:18].view(2, 6))
         )
         self.assertTrue(torch.equal(table, per_request_table[1:]))
+
+
+class TestC4GroupRequestRows(CustomTestCase):
+    """Static verify hands the C4 logits kernel each request's rows as one
+    request, only where that kernel is DeepGEMM's paged kernel on SM100."""
+
+    def test_only_the_deepgemm_kernels_on_sm100_group(self):
+        def groups(sm100=True, tilelang=False, torch_logits=False):
+            platform = SimpleNamespace(is_sm100=sm100)
+            with (
+                patch(f"{_INDEXER}.get_platform", return_value=platform),
+                envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(tilelang),
+                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(torch_logits),
+            ):
+                return c4_logits_group_rows()
+
+        self.assertTrue(groups())
+        self.assertFalse(groups(sm100=False))
+        self.assertFalse(groups(tilelang=True))
+        # The metadata builds no DeepGEMM schedule under the torch override.
+        self.assertFalse(groups(torch_logits=True))
+
+    def _verify_rows_per_request(self, *, groups: bool, ragged: bool) -> int:
+        from sglang.srt.layers.attention import deepseek_v4_backend as backend_mod
+
+        backend = MagicMock(
+            speculative_num_draft_tokens=4,
+            has_c4=True,
+            has_c128=False,
+            group_c4_verify_rows=groups,
+        )
+        backend.make_core_attn_metadata.return_value = SimpleNamespace(low_ratios=())
+        backend.expand_extend_with_same_length.return_value = (None, None)
+        backend._expand_prefill_casually_vectorized.return_value = (None, None)
+        raw = SimpleNamespace(
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.tensor([100, 200]),
+            out_cache_loc=torch.zeros(8, dtype=torch.int64),
+            extend_seq_lens=torch.tensor([4, 4]),
+            extend_start_loc=torch.tensor([0, 4]),
+            verify_lens=torch.tensor([4, 4]) if ragged else None,
+            total_verify_tokens=8,
+            c128_compress_metadata=None,
+        )
+        with patch.object(backend_mod, "create_paged_compressor_data"):
+            backend_mod.DeepseekV4AttnBackend.make_forward_metadata_from_raw_verify(
+                backend, raw
+            )
+        (call,) = backend.init_forward_metadata_indexer.call_args_list
+        return call.kwargs.get("rows_per_request", 1)
+
+    def test_only_static_verify_groups_c4_rows(self):
+        self.assertEqual(self._verify_rows_per_request(groups=True, ragged=False), 4)
+        self.assertEqual(self._verify_rows_per_request(groups=False, ragged=False), 1)
+        self.assertEqual(self._verify_rows_per_request(groups=True, ragged=True), 1)
+
+    def _paged_call(
+        self, rows_per_request: int, *, fp4: bool, rows_per_chunk: Optional[int] = None
+    ):
+        requests, group, heads, dim, pages = 3, 4, 2, 8, 5
+        rows = requests * group
+        lens = torch.arange(rows, dtype=torch.int32) // 2 + 100
+        per_request = torch.arange(requests * pages, dtype=torch.int32).view(
+            requests, pages
+        )
+        table = per_request.repeat_interleave(group, dim=0)
+        deep_gemm = SimpleNamespace(
+            get_num_sms=MagicMock(return_value=1),
+            # Each schedule records the lengths it was built over.
+            get_paged_mqa_logits_metadata=MagicMock(
+                side_effect=lambda lens, *_: lens.new_full((2, 2), int(lens.sum()))
+            ),
+            fp8_paged_mqa_logits=MagicMock(
+                side_effect=lambda *args: torch.zeros((rows, pages * 64))
+            ),
+            fp8_fp4_paged_mqa_logits=MagicMock(
+                side_effect=lambda *args: torch.zeros((rows, pages * 64))
+            ),
+        )
+        q = torch.arange(rows * heads * dim, dtype=torch.float32).view(rows, heads, dim)
+        q_indexer = (q.to(torch.int8), q[..., 0].to(torch.int32)) if fp4 else q
+        weights = torch.arange(rows * heads, dtype=torch.float32).view(rows, heads, 1)
+        topk = MagicMock()
+        with (
+            patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
+            envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
+            envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.override(False),
+            patch(f"{_METADATA}.is_hip", return_value=False),
+            patch(f"{_METADATA}.is_xpu", return_value=False),
+            patch(f"{_METADATA}._IS_SM120", False),
+            patch.object(PagedIndexerMetadata, "_mqa_logits_budget", return_value=None),
+            patch(f"{_METADATA}.plan_indexer_row_chunks", return_value=rows_per_chunk),
+            patch(f"{_INDEXER}.is_hip", return_value=False),
+            patch(f"{_INDEXER}.is_xpu", return_value=False),
+            patch(f"{_INDEXER}.get_global_indexer_capturer", return_value=None),
+            patch(f"{_INDEXER}.topk_transform_pytorch_vectorized", topk),
+        ):
+            metadata = PagedIndexerMetadata(
+                page_size=256,
+                compressed_page_size=64,
+                page_table=table,
+                compressed_seq_lens=lens,
+                use_topk_v2=False,
+                rows_per_request=rows_per_request,
+            )
+            backend = SimpleNamespace(
+                token_to_kv_pool=SimpleNamespace(
+                    get_index_k_with_scale_buffer=lambda layer_id: torch.zeros(
+                        (pages, 64 * (68 if fp4 else 132)), dtype=torch.uint8
+                    )
+                ),
+                forward_metadata=SimpleNamespace(
+                    indexer_metadata=metadata,
+                    core_metadata=SimpleNamespace(
+                        positions=torch.arange(rows),
+                        c4_sparse_page_indices=torch.full(
+                            (rows, 512), -1, dtype=torch.int32
+                        ),
+                        c4_sparse_raw_indices=None,
+                    ),
+                ),
+                _forward_prepare_normal=lambda **_: (q_indexer, weights),
+                _get_nonpaged_indexer_plan=lambda **_: None,
+                hisparse_coordinator=None,
+                dsa_topk_backend=SimpleNamespace(is_torch=lambda: True),
+            )
+            C4IndexerBackendMixin.forward_c4_indexer(
+                backend,
+                x=torch.zeros(rows, 1),
+                q_lora=torch.zeros(rows, 1),
+                c4_indexer=SimpleNamespace(use_fp4_indexer=fp4, layer_id=0),
+                forward_batch=SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY),
+            )
+        called, unused = (
+            (deep_gemm.fp8_fp4_paged_mqa_logits, deep_gemm.fp8_paged_mqa_logits)
+            if fp4
+            else (deep_gemm.fp8_paged_mqa_logits, deep_gemm.fp8_fp4_paged_mqa_logits)
+        )
+        unused.assert_not_called()
+        logits_calls = [call.args for call in called.call_args_list]
+        topk_calls = [call.args for call in topk.call_args_list]
+        return logits_calls, topk_calls, per_request
+
+    def test_c4_paged_call_takes_a_request_per_verify_block(self):
+        for fp4 in (False, True):
+            with self.subTest(fp4=fp4):
+                (flat,), (flat_topk,), _ = self._paged_call(1, fp4=fp4)
+                (grouped,), (grouped_topk,), per_request = self._paged_call(4, fp4=fp4)
+                q, lens, table = grouped[0], grouped[3], grouped[4]
+                for g, f in zip(q, flat[0]) if fp4 else [(q, flat[0])]:
+                    self.assertEqual(g.shape[:2], (3, 4))
+                    self.assertTrue(torch.equal(g.reshape(f.shape), f))
+                self.assertTrue(torch.equal(lens, flat[3].view(3, 4)))
+                self.assertTrue(torch.equal(table, per_request))
+                self.assertTrue(torch.equal(grouped[2], flat[2]))
+                # Top-k still reads one row per query, with its own length and pages.
+                for g, f in zip(grouped_topk[1:3], flat_topk[1:3]):
+                    self.assertTrue(torch.equal(g, f))
+
+    def test_c4_row_chunks_keep_whole_requests(self):
+        # A 5-row memory budget rounds down to one 4-row request per chunk.
+        (flat,), _, _ = self._paged_call(1, fp4=False)
+        chunks, topk_chunks, per_request = self._paged_call(
+            4, fp4=False, rows_per_chunk=5
+        )
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(len(topk_chunks), 3)
+        for i, (args, topk_args) in enumerate(zip(chunks, topk_chunks)):
+            rows = slice(4 * i, 4 * i + 4)
+            lens, table, schedule = args[3], args[4], args[5]
+            self.assertTrue(torch.equal(lens, flat[3][rows].view(1, 4)))
+            self.assertTrue(torch.equal(table, per_request[i : i + 1]))
+            # The chunk's own schedule, built over the same request's rows.
+            self.assertEqual(int(schedule[0, 0]), int(lens.sum()))
+            self.assertTrue(torch.equal(topk_args[1], flat[3][rows].view(-1)))
 
 
 if __name__ == "__main__":

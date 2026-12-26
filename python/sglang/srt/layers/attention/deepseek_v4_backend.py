@@ -76,7 +76,10 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     fused_low_ratio_compress_supported,
     token_req_indices,
 )
-from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
+from sglang.srt.layers.attention.dsv4.indexer import (
+    C4IndexerBackendMixin,
+    c4_logits_group_rows,
+)
 from sglang.srt.layers.attention.dsv4.metadata import (
     _LARGE_INDEXER_QUERY_THRESHOLD,
     PagedIndexerMetadata,
@@ -1473,6 +1476,7 @@ class DeepseekV4AttnBackend(
 
         kernel = get_exec().kernel
         self.enable_deepseek_v4_fp4_indexer = kernel.enable_deepseek_v4_fp4_indexer
+        self.group_c4_verify_rows = c4_logits_group_rows()
         self.enable_decoder_swa_bounded_replay: bool = (
             get_exec().features.enable_decoder_swa_bounded_replay
         )
@@ -2488,9 +2492,12 @@ class DeepseekV4AttnBackend(
             need_compress=True,
             num_groups=bs,
         )
+        rows_per_request = 1 if is_ragged else num_draft_tokens
         indexer_metadata = (
             self.init_forward_metadata_indexer(
-                core_attn_metadata, use_prefill_cuda_graph=graph_backed
+                core_attn_metadata,
+                rows_per_request=rows_per_request if self.group_c4_verify_rows else 1,
+                use_prefill_cuda_graph=graph_backed,
             )
             if self.has_c4
             else None
@@ -2513,7 +2520,6 @@ class DeepseekV4AttnBackend(
         if c128_compress_metadata is None and self.has_c128:
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
-        rows_per_request = 1 if is_ragged else num_draft_tokens
         return self.metadata_type(
             core_attn_metadata,
             indexer_metadata,
