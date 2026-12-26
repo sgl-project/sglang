@@ -270,18 +270,27 @@ SGLang enables XPU graph capture to reduce per-step kernel-launch overhead.
 
 | Phase | Backend | Mechanism | Default |
 |---|---|---|---|
-| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, captured on startup | **Off** (opt-in) |
+| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, with context-aware variants where supported | **On** (`full`) |
 | Prefill | `full` | One `torch.xpu.XPUGraph` per token-length bucket, capturing the whole prefill forward | **Off** (opt-in) |
-| Prefill | `breakable` | Segmented `torch.xpu.XPUGraph` capture/replay (no `torch.compile`); eager break points at attention / MoE boundaries | **Off** (opt-in) |
+| Prefill | `breakable` | Segmented graph capture/replay (no `torch.compile`), with eager breaks at attention / MoE boundaries | **Off** (opt-in) |
 
-### Enable Decode Graph
+### Decode Graph
 
-Decode graph capture is **opt-in** on XPU. Enable it explicitly:
+Decode graph capture uses the `full` backend by default on XPU. Graphs are
+captured at startup; to opt out, see [Disable XPU Graph](#disable-xpu-graph).
+You can also specify the default backend explicitly:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode full
 ```
+
+When the decode graph backend is not explicitly set, SGLang disables it for PD
+`prefill` roles. If either attention phase uses `intel_xpu`, decode graphs are
+also disabled for DCP, encoder-decoder attention, and MHA `page_size=1`
+(including Mamba `no_buffer`), because those paths require Eager execution.
+Explicit decode graph backend settings are preserved, and pure `triton`
+attention keeps the default `full` decode graph.
 
 ### Enable Prefill Graph
 
@@ -297,7 +306,7 @@ explicitly, SGLang derives it from `chunked_prefill_size // 512` and
 clamps it by the phase-level `max_bs`.
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill full
 ```
 
@@ -305,7 +314,7 @@ To override the request-slot cap for `full` prefill, pass it through
 `--cuda-graph-config`, for example:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-config '{"prefill":{"backend":"full","bs":[64,128,256],"full_prefill_max_req":8}}'
 ```
 
@@ -315,14 +324,14 @@ Captures the transformer stack as segmented `XPUGraph`s with eager break points
 at attention / MoE boundaries, without `torch.compile`:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill breakable
 ```
 
 You can also configure both phases together with a single `--cuda-graph-config` JSON argument:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-config '{"decode":{"backend":"full"},"prefill":{"backend":"breakable"}}'
 ```
 
@@ -334,25 +343,26 @@ then captured as an `XPUGraph`. This can reduce per-kernel overhead further
 but increases startup time.
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --enable-torch-compile
 ```
 
 ### Disable XPU Graph
 
-Both phases are disabled by default. To explicitly disable them anyway:
+Decode full-graph capture is enabled by default; both prefill graph backends
+remain disabled by default. To explicitly disable either phase:
 
 ```bash
-# Disable decode graph (already off by default; explicit form)
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+# Disable decode graph (explicit form)
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode=disabled
 
 # Disable prefill graph (already off by default; explicit form)
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill=disabled
 
 # Disable both phases
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode=disabled \
     --cuda-graph-backend-prefill=disabled
 ```
@@ -363,7 +373,7 @@ By default, prefill capture sizes are derived from `--chunked-prefill-size`.
 To specify explicit token-length buckets:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill breakable \
     --cuda-graph-bs-prefill 64 128 256 512
@@ -372,7 +382,7 @@ python -m sglang.launch_server \
 To specify explicit decode graph batch sizes:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path <MODEL> --device xpu \
     --cuda-graph-bs-decode 1 2 4 8
 ```
@@ -381,7 +391,7 @@ python -m sglang.launch_server \
 
 | Argument | XPU allowed values | Default | Description |
 |---|---|---|---|
-| `--cuda-graph-backend-decode` | `full`, `disabled` | `disabled` | Backend for the decode phase. Set to `full` to enable. |
+| `--cuda-graph-backend-decode` | `full`, `disabled` | `full` | Backend for the decode phase. Set to `disabled` to opt out. |
 | `--cuda-graph-backend-prefill` | `full`, `breakable`, `disabled` | `disabled`* | Backend for the prefill phase. Set to `full` or `breakable` explicitly to enable. |
 | `--cuda-graph-bs-prefill` | list of ints | auto | Explicit token-length buckets to capture for prefill. |
 | `--cuda-graph-bs-decode` | list of ints | auto | Explicit batch sizes to capture for decode. |
@@ -410,7 +420,7 @@ otherwise replicate, and decode gets slower, so use it only when the context you
 does not fit.
 
 ```bash
-python -m sglang.launch_server --model-path Qwen/Qwen3.5-4B --device xpu \
+sglang serve --model-path Qwen/Qwen3.5-4B --device xpu \
     --attention-backend intel_xpu --tp 2 --dcp-size 2 \
     --disable-radix-cache --mem-fraction-static 0.60
 ```
@@ -434,7 +444,7 @@ exchanges the all-reduce values with the peer card through P2P mailboxes.
 Other steps (prefill, unsupported batch sizes) use the standard forward.
 
 ```bash
-python -m sglang.launch_server --model-path Qwen/Qwen3.6-35B-A3B-FP8 --device xpu \
+sglang serve --model-path Qwen/Qwen3.6-35B-A3B-FP8 --device xpu \
     --tp 2 --attention-backend intel_xpu --page-size 64 \
     --cuda-graph-backend-decode full --enable-xpu-monokernel
 ```
@@ -513,7 +523,7 @@ and the calls must carry that key (exported as `SGLANG_ADMIN_API_KEY` below):
 
 ```bash
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
+sglang serve --model-path Qwen/Qwen3-0.6B \
     --trust-remote-code --device xpu --enable-memory-saver
 ```
 
@@ -597,7 +607,7 @@ tested on XPU with sliding-window attention (SWA) models (Gemma 4), gated-delta-
 (GDN) state models (Qwen3.5), and MLA with KDA state models (Kimi Linear).
 
 ```bash
-python -m sglang.launch_server --model-path <hybrid model> --device xpu \
+sglang serve --model-path <hybrid model> --device xpu \
     --enable-unified-memory --enable-hierarchical-cache --hicache-ratio 2 \
     --attention-backend triton
 ```
@@ -644,7 +654,7 @@ Inside a container, run with `--cap-add SYS_PTRACE`, or `--privileged` as in the
 **Start the prefill server (GPU 0):**
 
 ```bash
-ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 sglang serve \
     --model-path Qwen/Qwen2.5-1.5B-Instruct --trust-remote-code --device xpu \
     --disaggregation-mode prefill --disaggregation-transfer-backend mooncake \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30000
@@ -653,7 +663,7 @@ ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
 **Start the decode server (GPU 1):**
 
 ```bash
-ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 sglang serve \
     --model-path Qwen/Qwen2.5-1.5B-Instruct --trust-remote-code --device xpu --base-gpu-id 1 \
     --disaggregation-mode decode --disaggregation-transfer-backend mooncake \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30001
@@ -661,7 +671,7 @@ ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
 
 Start the router and send a request as shown for NIXL below, using `Qwen/Qwen2.5-1.5B-Instruct` as the model.
 
-`SGLANG_MOONCAKE_CUSTOM_MEM_POOL` (`NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`) selects Mooncake's CUDA allocators and is CUDA-only; do not set it on XPU.
+`SGLANG_CUSTOM_MEM_POOL` (`NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`) selects Mooncake's CUDA allocators and is CUDA-only; do not set it on XPU.
 
 ### NIXL backend
 
@@ -672,7 +682,7 @@ Inside a container, run with `--cap-add SYS_PTRACE`, or `--privileged` as in the
 **Start the prefill server (GPU 0):**
 
 ```bash
-ZE_AFFINITY_MASK=0 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=0 sglang serve \
     --model-path Qwen/Qwen3-0.6B --trust-remote-code --device xpu \
     --disaggregation-mode prefill --disaggregation-transfer-backend nixl \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30000
@@ -681,7 +691,7 @@ ZE_AFFINITY_MASK=0 python -m sglang.launch_server \
 **Start the decode server (GPU 1):**
 
 ```bash
-ZE_AFFINITY_MASK=1 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=1 sglang serve \
     --model-path Qwen/Qwen3-0.6B --trust-remote-code --device xpu \
     --disaggregation-mode decode --disaggregation-transfer-backend nixl \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30001
@@ -706,3 +716,9 @@ curl http://127.0.0.1:8000/v1/completions \
 ```
 
 > **Note:** If UCX's shared-memory transport fails to attach a peer's segment (it opens `/proc/<pid>/fd/<fd>`, which needs ptrace rights), set `UCX_POSIX_USE_PROC_LINK=n` to have it open the segment by its `/dev/shm` path instead.
+
+### Decode radix cache
+
+`--disaggregation-decode-enable-radix-cache` works on XPU with both Mooncake and NIXL: decode reports the prefix it already holds, and prefill sends only the KV pages after it. The XPU nightly P/D test covers it.
+
+The decode server can also publish KV destinations off the schedule stream (deferred destination publish). On XPU this needs `SGLANG_ENABLE_WAR_BARRIER=1` on the decode server, because the WAR barrier is on by default only on CUDA. The decode log shows `Decode deferred destination publish: enabled|disabled` at startup.

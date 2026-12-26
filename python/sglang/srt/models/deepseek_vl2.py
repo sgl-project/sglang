@@ -9,7 +9,6 @@ from torch import nn
 from sglang.srt.configs.deepseekvl2 import (
     DeepseekVL2Config,
     DeepseekVL2MlpProjectorConfig,
-    DeepseekVL2VisionEncoderConfig,
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -189,8 +188,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
         super().__init__()
 
         # ----------- vision encoder ------------
-        vision_config = config.vision_config
-        self.vision = self._init_vision_module(vision_config, quant_config)
+        self.vision = self._init_vision_module()
 
         # ----------- vl projector ------------
         projector_config = config.projector_config
@@ -221,10 +219,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
             self.language_model = DeepseekForCausalLM(language_config)
 
     @staticmethod
-    def _init_vision_module(
-        vision_config: DeepseekVL2VisionEncoderConfig,
-        quant_config: Optional[QuantizationConfig],
-    ) -> nn.Module:
+    def _init_vision_module() -> nn.Module:
         # TODO: refactor vision model through timm wrapper from transformers
         try:
             import timm

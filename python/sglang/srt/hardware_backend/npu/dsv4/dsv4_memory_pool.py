@@ -26,12 +26,14 @@ from sgl_kernel_npu.operators.mem_cache import (
     scatter_nd_update_,
 )
 from sgl_kernel_npu.operators.norm import rms_norm
+from typing_extensions import override
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
     pa_nd_num_pages,
+    uses_full_bf16,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
@@ -45,7 +47,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_schedule, process_model_config
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -433,6 +435,21 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     chain, which the community base leaves as ``NotImplementedError``.
     """
 
+    def __new__(cls, *args, npu_window_generation=None, **kwargs):
+        # The target owns the process model config. Draft pools pin their
+        # generation explicitly and must never inherit the target's layout.
+        if (
+            cls is DSV4NPUTokenToKVPool
+            and (args or kwargs)
+            and npu_window_generation is None
+            and is_npu_arch35()
+            and uses_full_bf16(process_model_config().hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
+
+            return super().__new__(BF16TokenToKVPool)
+        return super().__new__(cls)
+
     def __init__(
         self,
         *args,
@@ -455,6 +472,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{npu_window_generation!r}"
             )
         self._npu_window_generation = npu_window_generation
+        # The shared base sets this only for a draft ring; default it so the
+        # SWA sink selection can tell a ring from a paged pool.
+        self.swa_req_ring_size = None
         super().__init__(*args, **kwargs)
 
     def _is_v41_model(self) -> bool:
@@ -504,6 +524,17 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 else NPUDSV4KVLayout.V41_BF16
             )
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+
+    @override
+    def _request_window_config(self, layout, dtype):
+        from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
+            NPURequestWindowMemory,
+        )
+
+        dim, storage_dtype = layout.kv_info(
+            self.qk_nope_head_dim, self.qk_rope_head_dim
+        )
+        return NPURequestWindowMemory, storage_dtype, dim * storage_dtype.itemsize
 
     def _make_kv_pool(
         self,
@@ -560,7 +591,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             kernel_page_size = self.c128_page_size
         else:
             kernel_page_size = global_page_size
-        return NPUDeepSeekV4SingleKVPool(
+        pool_cls = getattr(type(self), "_v4_kv_pool_cls", NPUDeepSeekV4SingleKVPool)
+        return pool_cls(
             *pool_args,
             layout=kv_layout,
             kernel_page_size=kernel_page_size,
@@ -673,7 +705,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             pool.index_k_rne = pool.use_fp4_indexer
             return pool
         # Indexer shares C4 addresses and therefore uses the same native page.
-        return NPUDeepSeekV4IndexerPool(
+        pool_cls = getattr(type(self), "_v4_indexer_pool_cls", NPUDeepSeekV4IndexerPool)
+        return pool_cls(
             size,
             page_size,
             dtype,
@@ -740,9 +773,15 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
         return data_ptrs, data_lens, item_lens
 
+    @override
     def get_state_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         """SWA KV, C4 attention state, then C4 indexer state, all SWA-page indexed."""
-        buffers = self.swa_kv_pool.kv_buffer
+        swa_pool = (
+            self.request_window.state
+            if self.request_window is not None
+            else self.swa_kv_pool
+        )
+        buffers = swa_pool.kv_buffer
         data_ptrs = [buf.data_ptr() for buf in buffers]
         data_lens = [buf.nbytes for buf in buffers]
         item_lens = [buf[0].nbytes for buf in buffers]
@@ -864,6 +903,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         flatten across (num_pages, page_size) and gather the matching tokens,
         so the shape becomes (num_tokens, 1, dim).
         """
+        if self.request_window is not None:
+            window = self.request_window
+            local = self._swa_local_layer_id(layer_id)
+            kv = window.buffer(local)
+            if loc is not None:
+                return kv[loc.to(torch.int64)].unsqueeze(1)
+            return kv.view(-1, window.page_size, 1, kv.shape[-1])
         self.wait_layer_transfer(layer_id)
         # Index by PP-stage-local layer_id, not compress_layer_id (a per-bucket
         # counter that would collide across ratios). swa_kv_pool is sized
@@ -922,22 +968,78 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             kv = kv.flatten(0, 1)[loc]
         return kv
 
+    @staticmethod
+    def _dead_rows_to_sink(
+        cache: torch.Tensor, loc: torch.Tensor, sink: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Map -1 rows to ``sink`` and zero their payload, without a host sync."""
+        dead = loc < 0
+        loc = torch.where(dead, loc.new_full((), sink), loc)
+        rows = dead.reshape(-1, *([1] * (cache.dim() - 1)))
+        return torch.where(rows, cache.new_zeros(()), cache), loc
+
     def set_swa_buffer(
         self,
         layer_id: int,
         loc: torch.Tensor,
         cache: torch.Tensor,
         cp_gathered_full: bool = False,
+        *,
+        all_valid: bool = False,
     ) -> None:
-        """Write ``cache`` into the SWA pool at flat token positions ``loc``.
-
-        ``cache`` shape: (num_tokens, num_kv_heads=1, dim). The buffer view is
-        (num_pages, page_size, 1, dim) so we flatten the first two dims and
-        index_put. ``cp_gathered_full`` only drives the layer-split override's
-        seeding; the unsplit pool writes every rank locally and ignores it.
-        """
+        """Write SWA rows at flat token locations.
+        Use all_valid when every cache row already has a valid slot."""
+        if self.request_window is not None:
+            window = self.request_window
+            local = self._swa_local_layer_id(layer_id)
+            if cache.ndim == 3:
+                cache = cache.squeeze(1)
+            if all_valid and loc.numel() != cache.shape[0]:
+                all_valid = False
+            # MLP-sync padding can extend the model's KV rows past the
+            # layout's valid slots; park those rows on the sink.
+            if not all_valid:
+                if loc.numel() < cache.shape[0]:
+                    loc = torch.cat(
+                        [
+                            loc.reshape(-1),
+                            torch.full(
+                                (cache.shape[0] - loc.numel(),),
+                                -1,
+                                dtype=loc.dtype,
+                                device=loc.device,
+                            ),
+                        ]
+                    )
+                elif loc.numel() > cache.shape[0]:
+                    raise ValueError(
+                        "request-window SWA write has more slots than KV rows: "
+                        f"{loc.numel()} > {cache.shape[0]}"
+                    )
+            buf = window.buffer(local)
+            # Direct mode parks dead rows on the ring sink; staged mode on workspace tail.
+            window_layout = getattr(window, "layout", None)
+            sink = (
+                window.sink_row
+                if window_layout is not None and window_layout.direct
+                else buf.shape[0] - 1
+            )
+            if not all_valid:
+                cache, loc = self._dead_rows_to_sink(cache, loc, sink)
+            layout = self._window_kv_layout()
+            if layout is NPUDSV4KVLayout.V41_SWA_FP8:
+                # Packed V4.1 window rows (FP8 + BF16 scales) need the epilog
+                # writer, not a plain bf16 copy.
+                self._write_dsv41_packed_kv(
+                    buf=buf, loc=loc, cache=cache, layout=layout
+                )
+            else:
+                buf[loc.to(torch.int64)] = cache.to(buf.dtype)
+            return
         # Index by PP-stage-local layer_id (see get_swa_buffer).
         pool = self.swa_kv_pool
+        if self.swa_req_ring_size is not None:
+            cache, loc = self._dead_rows_to_sink(cache, loc, pool.size)
         buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
         if isinstance(pool, DSV41NPUSingleKVPool):
             if pool.layout is NPUDSV4KVLayout.V41_BF16:
@@ -1031,6 +1133,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             x_scale=1.0,
         )
 
+    @override
     def set_swa_key_buffer_radix_fused_norm_rope(
         self,
         layer_id: int,
@@ -1062,10 +1165,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             qk_nope_dim=kv_out.shape[-1] - rope_dim,
         )
 
-        safe_swa_loc = swa_loc.clamp_min(0).to(torch.int64)
+        # Window and draft-ring stores resolve dead rows to their own sinks.
+        if self.request_window is None and self.swa_req_ring_size is None:
+            swa_loc = swa_loc.clamp_min(0)
         self.set_swa_buffer(
             layer_id,
-            safe_swa_loc,
+            swa_loc.to(torch.int64),
             kv_out,
         )
 

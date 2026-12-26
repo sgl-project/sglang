@@ -113,7 +113,7 @@ template → wire up the nav/card → validate → fill in measured benchmarks. 
 | `src/snippets/configs/deepseek-ai/deepseek-v4-benchmarks.jsx` | One entry per cell with measured speed/accuracy + the `sglang_version` it ran on. Optional — skip until you have numbers. |
 | `cookbook/autoregressive/DeepSeek/DeepSeek-V4.mdx` | The page: imports the engines + config, renders `<Deployment>` / `<Playground>`, and adds prose (intro + specs + license, config tips, advanced usage). |
 | `docs.json` | Nav entry under Cookbook → category → vendor. |
-| `cookbook/autoregressive/intro.mdx` | Vendor `<Card>` on the category homepage. |
+| `src/snippets/cookbook/provider-marks.jsx` | New vendor only: its brand mark for the category overview, with the artwork in `cards/providers/`. The overview itself is generated from the model index. |
 
 Note the two folder conventions: under `configs/` the folder is the **HuggingFace org**
 (`deepseek-ai`); under `cookbook/` it's the **display vendor** (`DeepSeek`). The page wires

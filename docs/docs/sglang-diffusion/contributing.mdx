@@ -63,7 +63,7 @@ For PRs that impact **latency**, **throughput**, or **memory usage**, you **shou
 
 ## CI-Based Change Protection
 
-Consider adding tests to the `pr-test` or `nightly-test` suites to safeguard your changes, especially for PRs that:
+When existing suites do not already cover the change, consider adding a case to the `pr-test` or `nightly-test` suites (following [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) for any unit test), especially for PRs that:
 
 - support a new model
     - add a testcase for this new model to `test/server/gpu_cases.py` (e.g. `ONE_GPU_CASES` / `TWO_GPU_CASES`)
@@ -90,6 +90,6 @@ Use the `sglang.multimodal_gen.platforms` entry-point group when a hardware inte
 
 When you change the platform interface or discovery implementation in SGLang:
 
-- Add focused CPU-only tests with a fake OOT platform.
+- Validate platform-interface or discovery changes against existing plugin tests; add a new unit test only when it guards a concrete contract regression per [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) (never register vendor-specific paths in `base-a-test-cpu`).
 - Run the relevant SRT plugin tests when changing shared hook-registry behavior.
 - Document workload-specific kernels or optimized paths that still require vendor integration.

@@ -174,6 +174,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
+        prompt_alignment: int | None = None,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 
@@ -183,9 +184,13 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         cache's `window_checkpoint_interval`) matter only to pools that keep
         windows.
         """
-        paged_input = -(-input_tokens // self.page_size) * self.page_size
+        # Block admission charges the exact prompt plus the entire output
+        # span. The guard page already covers a partial prompt page. Rounding
+        # the prompt as well can turn a fitting last block into a short one.
+        alignment = prompt_alignment or self.page_size
+        input_tokens = -(-input_tokens // alignment) * alignment
         return max(
-            0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
+            0, min(max_new_tokens, token_capacity - input_tokens - self.page_size - 1)
         )
 
     def window_pool_names(self) -> Tuple[str, ...]:
