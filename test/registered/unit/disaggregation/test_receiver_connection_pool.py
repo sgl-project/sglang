@@ -457,6 +457,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"1",
                 b"0",
                 b"0",
+                b"0",
             ],
             "nixl": [
                 b"NixlMsgGuard",
@@ -552,11 +553,11 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy_info = mooncake_legacy.parse_register(frames[:-2]).layout
+                    legacy_info = mooncake_legacy.parse_register(frames[:22]).layout
                     self.assertIsNone(legacy_info.num_draft_entries)
                     self.assertEqual(legacy_info.kv_item_lens, [16])
                     with_draft = mooncake_legacy.parse_register(
-                        frames[:-2] + [b"1"]
+                        frames[:22] + [b"1"]
                     ).layout
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":

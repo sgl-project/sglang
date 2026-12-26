@@ -460,12 +460,15 @@ class TestDisaggregationWire(unittest.TestCase):
         manager._peers = {"decode": previous}
         manager._peer_sessions = {}
 
-        def register(dst_item_len):
+        manager.engine = Mock()
+
+        def register(dst_item_len, refresh=False):
             registration = _registration(
                 state=[[0x2000]],
                 state_item_lens=[[dst_item_len]],
                 state_layer_ids=[[]],
             )
+            registration = msgspec.structs.replace(registration, refresh_rkeys=refresh)
             with get_context().override_server_args(enable_unified_memory=False):
                 manager._on_register(registration)
             peer = manager._peers[registration.session_id]
@@ -481,10 +484,24 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertEqual(manager.fan_in_rejections, {previous: "fan-in mismatch"})
         self.assertFalse(manager.failed_peer_probes)
 
-        bad = register(64)
+        bad = register(64, refresh=True)
         self.assertIn("item length mismatch", bad.layout_rejection)
         # The new Peer does not inherit the previous one's stride clearance.
         self.assertFalse(bad.state_strides_validated)
+        manager.engine.refresh_peer_registration.assert_not_called()
+        manager.engine.refresh_peer_registration.side_effect = RuntimeError(
+            "unavailable"
+        )
+        rejected = register(32, refresh=True)
+        self.assertIn("unavailable", rejected.layout_rejection)
+        self.assertFalse(rejected.state_strides_validated)
+        manager.engine.refresh_peer_registration.side_effect = None
+        self.assertIsNone(register(32, refresh=True).layout_rejection)
+        self.assertIn("unavailable", rejected.layout_rejection)
+        self.assertEqual(
+            manager.engine.refresh_peer_registration.call_args_list,
+            [call("decode"), call("decode")],
+        )
 
     def _validate_dflash_layout(self, manager, peer):
         with get_context().override_server_args(
@@ -3518,13 +3535,22 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         return manager
 
     def test_registration_carries_draft_entry_count(self):
-        msg = self._manager(2).build_receiver_registration_message()
+        manager = self._manager(2)
+        msg = manager.build_receiver_registration_message()
 
         info = mooncake_legacy.parse_register(msg)
 
         self.assertEqual(info.layout.num_draft_entries, 2)
         kv_ptrs, _, _ = info.keys.unflatten(info.desc.bases)
         self.assertEqual(kv_ptrs, [0x1000, 0x2000])
+        self.assertEqual(msg[24], b"0")
+        self.assertFalse(info.refresh_rkeys)
+        self.assertFalse(mooncake_legacy.parse_register(msg[:24]).refresh_rkeys)
+        self.assertFalse(mooncake_legacy.parse_register(msg + [b"1"]).refresh_rkeys)
+        manager._refresh_rkeys = True
+        rebuilt = manager.build_receiver_registration_message()
+        self.assertEqual(rebuilt[24], b"1")
+        self.assertTrue(mooncake_legacy.parse_register(rebuilt).refresh_rkeys)
 
 
 class TestMooncakePPStaging(unittest.TestCase):
@@ -3637,6 +3663,31 @@ class _RegistrationWireTests:
         parsed = prefill._parse_prefill_inbound(frames)
         if parsed is not None:
             prefill._on_prefill_inbound(parsed)
+
+    def test_v2_registration_carries_rkey_refresh(self):
+        manager = self._manager()
+        version = WireVersion(header_ver=1, transport_ver=2)
+        for refresh in (False, True):
+            manager._refresh_rkeys = refresh
+            frames = manager.build_registration_frames(version=version)
+            info = manager._parse_prefill_inbound(frames)
+            self.assertIs(info.refresh_rkeys, refresh)
+            self.assertEqual(manager.peer_wire_version(*info.addr), version)
+
+    def test_rebuilt_decode_rejects_tv1_registration(self):
+        manager = self._manager()
+        manager._refresh_rkeys = True
+        manager.record_failure = Mock()
+        manager.update_status = Mock()
+        manager.defer_decode_allocation = False
+        manager.addr_to_rooms_tracker = defaultdict(set)
+        manager.prefill_response_tracker = {}
+        receiver = MooncakeKVReceiver(manager, "127.0.0.1:1234", bootstrap_room=7)
+        receiver.prefill_info = SimpleNamespace(header_ver=1, transport_ver=1)
+        self.assertFalse(receiver._register_kv_args())
+        manager.update_status.assert_has_calls(
+            [call(7, KVPoll.Bootstrapping), call(7, KVPoll.Failed)]
+        )
 
     def _transfer(self, manager, version, room):
         return manager.build_transfer_frames(

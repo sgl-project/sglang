@@ -118,6 +118,7 @@ def encode_register(registration: KVArgsRegisterInfo) -> List[bytes]:
         b"1" if layout.draft_rows_dcp_collapsed else b"0",
         b"" if layout.num_draft_entries is None else _ascii(layout.num_draft_entries),
         b"1" if layout.needs_full_draft_kv else b"0",
+        b"1" if registration.refresh_rkeys else b"0",
     ]
 
 
@@ -142,6 +143,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         dst_port=int(msg[2].decode("ascii")),
         keys=BufferKeys.for_buffers(kv, aux, state),
         desc=MooncakeBufferDesc(session_id=msg[3].decode("ascii"), bases=bases),
+        refresh_rkeys=len(msg) > 24 and msg[24] == b"1",
         layout=PeerLayout(
             aux_item_lens=_unpack_u64s(msg[6]) if msg[6] else None,
             tp_rank=int(msg[8].decode("ascii")),

@@ -29,10 +29,18 @@ from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
 
+
+class WireRegisterV2(WireRegister):
+    refresh_rkeys: bool = False
+
+
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
 }
+# Only REGISTER changes in tv2. Keep every tv1 decoder and its pinned bytes.
+BODIES.update({(kind, 2): body for (kind, _), body in BODIES.items()})
+BODIES[(MsgType.REGISTER, 2)] = WireRegisterV2
 
 
 class MooncakeExport(
@@ -69,7 +77,7 @@ def decode_export(buf: bytes) -> MooncakeExport:
 
 
 def encode_register(
-    registration: KVArgsRegisterInfo,
+    registration: KVArgsRegisterInfo, *, transport_ver: int = 1
 ) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
     layout = registration.layout
@@ -82,7 +90,8 @@ def encode_register(
             f"REGISTER exports {len(registration.desc.bases)} buffers, "
             f"its keys say {len(registration.export_keys)}"
         )
-    register = WireRegister(
+    register_type = WireRegisterV2 if transport_ver == 2 else WireRegister
+    register = register_type(
         host=registration.endpoint,
         port=registration.dst_port,
         export=0,
@@ -107,6 +116,7 @@ def encode_register(
         needs_full_draft_kv=layout.needs_full_draft_kv,
         staging_total_size=layout.staging_total_size,
         staging_slot_layer_ids=layout.staging_slot_layer_ids,
+        **({"refresh_rkeys": registration.refresh_rkeys} if transport_ver == 2 else {}),
     )
     export = MooncakeExport(
         session_id=registration.desc.session_id, bases=registration.desc.bases
@@ -125,6 +135,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_port=register.port,
         keys=BufferKeys.for_buffers(bases.kv, bases.aux, bases.state),
         desc=MooncakeBufferDesc(session_id=export.session_id, bases=export.bases),
+        refresh_rkeys=isinstance(register, WireRegisterV2) and register.refresh_rkeys,
         layout=PeerLayout(
             aux_item_lens=(
                 None if register.aux_item_lens is None else list(register.aux_item_lens)

@@ -125,6 +125,9 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
@@ -276,8 +279,9 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
+    _refresh_rkeys = False
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
@@ -449,6 +453,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 t.start()
                 self._worker_threads.append(t)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            if (
+                server_args.enable_pd_role_switch
+                and server_args.disaggregation_transfer_backend == "mooncake"
+                and isinstance(self.engine, MooncakeTransferEngine)
+            ):
+                self._refresh_rkeys = self.engine.had_pd_decode_pool
+                self.engine.had_pd_decode_pool = True
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_allocator()
@@ -1102,6 +1113,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _on_register(self, registration: KVArgsRegisterInfo) -> None:
         peer = self._import_peer(registration)
         peer = self._validate_peer(peer)
+        if peer.layout_rejection is None and registration.refresh_rkeys:
+            try:
+                self.engine.refresh_peer_registration(peer.session_id)
+            except (AttributeError, RuntimeError) as exc:
+                # Rooms bound to this registration must fail even after a retry.
+                peer = msgspec.structs.replace(
+                    peer,
+                    layout_rejection=(
+                        f"Cannot refresh rebuilt decode's Mooncake registration: {exc}"
+                    ),
+                    state_strides_validated=False,
+                )
         self._publish_peer(peer)
 
         if peer.layout_rejection is not None:
@@ -4377,6 +4400,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_port=self.rank_port,
             keys=self._local_keys,
             desc=self.transport.export_buffers(keys),
+            refresh_rkeys=self._refresh_rkeys,
             layout=PeerLayout(
                 aux_item_lens=(
                     list(self.kv_args.aux_item_lens)
@@ -4413,7 +4437,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), transport_ver=version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(
@@ -4477,7 +4503,16 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    def _register_kv_args(self) -> bool:
+        if self.kv_mgr._refresh_rkeys and self.wire_version == WireVersion(1, 1):
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                "Mooncake transport v1 cannot refresh a rebuilt decode pool; upgrade prefill",
+            )
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            return False
+        return super()._register_kv_args()
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
