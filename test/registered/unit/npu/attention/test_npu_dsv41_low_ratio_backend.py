@@ -551,7 +551,7 @@ class TestPdBufferEnumeration(CustomTestCase):
     V4.1 has no C4 pool, so keying the description off ``c4_kv_pool`` returned
     an empty main component: a PD peer would register no compressed KV and
     transfer nothing. V4.1's main component is the per-ratio compressed KV
-    followed by that ratio's index K then index scale, one item per full page
+    followed by that ratio's packed index pages, one item per full page
     (the index pools page at ``DSV41_INDEX_PAGE_SIZE``, so their item is the run
     of index pages tiling a full page).
     """
@@ -566,15 +566,12 @@ class TestPdBufferEnumeration(CustomTestCase):
                     for _ in range(kv_layers)
                 ]
             )
+            pages = [
+                torch.zeros((8, DSV41_INDEX_PAGE_SIZE * 68), dtype=torch.uint8)
+                for _ in range(index_layers)
+            ]
             index_pools[ratio] = SimpleNamespace(
-                index_k_buffer=[
-                    torch.zeros((8, DSV41_INDEX_PAGE_SIZE, 1, 64), dtype=torch.uint8)
-                    for _ in range(index_layers)
-                ],
-                index_scale_buffer=[
-                    torch.zeros((8, DSV41_INDEX_PAGE_SIZE, 1, 4), dtype=torch.uint8)
-                    for _ in range(index_layers)
-                ],
+                contiguous_page_row_buffers=lambda pages=pages: pages,
                 page_size=DSV41_INDEX_PAGE_SIZE,
             )
         fake = SimpleNamespace(
@@ -597,13 +594,13 @@ class TestPdBufferEnumeration(CustomTestCase):
             ([], [], []),
         )
 
-    def test_each_ratio_registers_its_kv_then_index_k_then_index_scale(self):
+    def test_each_ratio_registers_its_kv_then_packed_index_pages(self):
         page_size = 256
         (ptrs, lens, items), kv_pools, index_pools = self._pool(
             ratios=(1, 2), page_size=page_size, kv_layers=2, index_layers=1
         )
         index_pages = page_size // DSV41_INDEX_PAGE_SIZE
-        # Ratio 1 first (KV, K, scale), then ratio 2 -- the fixed order both PD
+        # Ratio 1 first (KV, index pages), then ratio 2 -- the fixed order both PD
         # peers derive from the shared compression config. Ratio-1 compressed KV
         # item is one physical page; ratio 2 pages at half the full page.
         self.assertEqual(
@@ -611,22 +608,18 @@ class TestPdBufferEnumeration(CustomTestCase):
             [
                 page_size * 320,
                 page_size * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * index_pages,
-                DSV41_INDEX_PAGE_SIZE * 4 * index_pages,
+                DSV41_INDEX_PAGE_SIZE * 68 * index_pages,
                 (page_size // 2) * 320,
                 (page_size // 2) * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2),
-                DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2),
+                DSV41_INDEX_PAGE_SIZE * 68 * (index_pages // 2),
             ],
         )
         for buf, ptr in zip(
             (
                 *kv_pools[1].kv_buffer,
-                *index_pools[1].index_k_buffer,
-                *index_pools[1].index_scale_buffer,
+                *index_pools[1].contiguous_page_row_buffers(),
                 *kv_pools[2].kv_buffer,
-                *index_pools[2].index_k_buffer,
-                *index_pools[2].index_scale_buffer,
+                *index_pools[2].contiguous_page_row_buffers(),
             ),
             ptrs,
         ):
@@ -1322,7 +1315,14 @@ class TestGraphBuffers(CustomTestCase):
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=4, cols=2)
-        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
+        batch = SimpleNamespace(forward_mode=dsv4_backend.ForwardMode.DECODE)
+        backend._init_dsv41_graph_metadata(
+            metadata,
+            bs=4,
+            device="cpu",
+            num_tokens=4,
+            forward_batch=batch,
+        )
 
         # Decode bucket: one row per request, tail filled with the skip sentinel.
         self.assertEqual(metadata.c1_loc.shape, (4,))
@@ -1335,15 +1335,20 @@ class TestGraphBuffers(CustomTestCase):
         self.assertEqual(metadata.kernel_metadata["win_metadata"].shape, (48,))
         self.assertEqual(metadata.kernel_metadata["c1a_metadata"].shape, (48,))
         self.assertEqual(metadata.kernel_metadata["c2a_metadata"].shape, (48,))
-        # QLI metadata is the fixed 1024.
-        self.assertEqual(metadata.kernel_metadata["c1a_qli_metadata"].shape, (1024,))
-        self.assertEqual(metadata.kernel_metadata["c2a_qli_metadata"].shape, (1024,))
+        self.assertNotIn("c1a_qli_metadata", metadata.kernel_metadata)
+        self.assertNotIn("c2a_qli_metadata", metadata.kernel_metadata)
 
         metadata.request_window_layout = SimpleNamespace()
         indices = metadata.dsv41_win_sparse_indices
         lengths = metadata.dsv41_win_topk_length
         lengths.fill_(3)
-        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
+        backend._init_dsv41_graph_metadata(
+            metadata,
+            bs=4,
+            device="cpu",
+            num_tokens=4,
+            forward_batch=batch,
+        )
         self.assertIs(metadata.dsv41_win_sparse_indices, indices)
         self.assertIs(metadata.dsv41_win_topk_length, lengths)
         self.assertTrue((lengths == 3).all())
@@ -1981,6 +1986,98 @@ class TestCompressedRowIdentity(CustomTestCase):
                 page = int(table[0, logical // slots_per_page])
                 read = page * slots_per_page + logical % slots_per_page
                 self.assertEqual(read, written, (ratio, position))
+
+
+class TestPagedIndexScoring(CustomTestCase):
+    def test_paged_indexer_requires_a5_decode_or_target_verify(self):
+        backend = _low_ratio_backend()
+        for arch35 in (False, True):
+            with patch.object(dsv4_backend, "is_npu_arch35", return_value=arch35):
+                for name in ("decode", "target_verify", "extend", "draft_extend_v2"):
+                    with self.subTest(arch35=arch35, mode=name):
+                        batch = SimpleNamespace(forward_mode=_Mode(name))
+                        self.assertEqual(
+                            backend._uses_paged_indexer(batch),
+                            arch35 and name in ("decode", "target_verify"),
+                        )
+
+    def test_candidates_follow_current_forward_and_index_k_source(self):
+        # Load with a private set of vendor stubs. A CPU test must not
+        # require the Ascend wheels or leave mocked imports for other tests.
+        import runpy
+
+        ops, context = MagicMock(), MagicMock()
+        modules = {
+            "sgl_kernel_npu.operators.indexer": ops,
+            "sglang.srt.model_executor.forward_context": context,
+        }
+        with patch.dict("sys.modules", modules):
+            score = runpy.run_module(
+                "sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa"
+            )["paged_index_topk"]
+
+        pages = torch.tensor([[3]], dtype=torch.int32)
+        fm = SimpleNamespace(
+            start_pos=torch.tensor([15], dtype=torch.int32),
+            seqused=torch.tensor([2], dtype=torch.int32),
+            actual_seq_lengths_q_pa=torch.tensor([0, 2], dtype=torch.int32),
+            c1_index_page_table=pages,
+        )
+        lengths = torch.tensor([[16], [17]], dtype=torch.int32)
+        owners = torch.zeros(2, dtype=torch.int32)
+        ops.prepare_paged_mqa_rows.return_value = lengths, owners, pages.expand(2, -1)
+        logits = torch.empty((2, 64), dtype=torch.bfloat16)
+        ops.paged_mqa_logits.return_value = logits
+        ops.paged_sparse_mqa_logits.return_value = logits
+        ids = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32)
+        ops.indexer_topk.return_value = ids
+        counts = torch.tensor([2, 3], dtype=torch.int32)
+        ops.candidate_block_max.return_value = logits, counts
+        compact = torch.tensor([16, 9], dtype=torch.int32)
+        ops.prepare_mqa_candidate_blocks.return_value = ids, compact
+        cache = torch.empty((4, 64 * 68), dtype=torch.uint8)
+        q = torch.empty((2, 32, 64), dtype=torch.uint8)
+        scales = torch.empty((2, 32, 2, 2), dtype=torch.uint8)
+        weights = torch.empty((2, 32), dtype=torch.bfloat16)
+
+        def run(source, buf=cache):
+            indexer = SimpleNamespace(
+                uses_candidates=not source,
+                is_candidate_source=source,
+                candidate_topk_blocks=2,
+                candidate_block_size=8,
+            )
+            layer = SimpleNamespace(compress_ratio=1, indexer=indexer)
+            return score(fm, layer, q, scales, weights, buf, 64, 2)
+
+        run(True)
+        prepare = ops.prepare_paged_mqa_rows
+        self.assertEqual(prepare.call_args.args[0].tolist(), [17])
+        self.assertEqual(counts.tolist(), [2, 2])
+        self.assertIs(
+            ops.paged_mqa_logits.call_args.args[-1],
+            ops.paged_mqa_logits_metadata.return_value,
+        )
+        self.assertIs(ops.paged_mqa_logits.call_args.args[3], cache)
+        for _ in range(2):
+            self.assertIs(run(False), ops.restore_mqa_indices.return_value)
+        self.assertIs(ops.indexer_topk.call_args.args[1], compact)
+        self.assertEqual(prepare.call_count, 1)
+        schedule = ops.paged_sparse_mqa_logits_metadata
+        self.assertEqual(schedule.call_count, 1)
+        self.assertIs(
+            ops.paged_sparse_mqa_logits.call_args.args[-1], schedule.return_value
+        )
+        run(False, cache.clone())
+        self.assertEqual(schedule.call_count, 2)
+
+        context.get_forward_context.return_value = object()
+        fm.start_pos.add_(8)
+        with self.assertRaisesRegex(RuntimeError, "candidates from this forward"):
+            run(False)
+        run(True)
+        self.assertEqual(prepare.call_args.args[0].tolist(), [25])
+        self.assertEqual(prepare.call_count, 2)
 
 
 class TestIndexStepGuards(CustomTestCase):
@@ -2845,58 +2942,14 @@ class TestQliKvLens(CustomTestCase):
         )
         self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [9])
 
-    def test_verify_dispatch_tables_use_the_final_length(self):
+    @patch.object(dsv4_backend, "is_npu_arch35", return_value=True)
+    def test_decode_and_verify_skip_qli_tables(self, _):
         backend = _low_ratio_backend()
-        seen = []
-        real = DS41.quant_lightning_indexer_metadata_dsl
-
-        def spy(**kwargs):
-            seen.append(kwargs)
-            return real(**kwargs)
-
-        backend.forward_metadata = SimpleNamespace(
-            actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([9, 8], dtype=torch.int32),
-            kernel_metadata={},
-        )
-        batch = _verify_batch(
-            positions=[6, 7, 8, 5, 6, 7],
-            out_cache_loc=[300, 301, 302, 400, 401, 402],
-            seq_lens=[6, 5],
-            batch_size=2,
-            draft_token_num=3,
-        )
-        with patch.object(DS41, "quant_lightning_indexer_metadata_dsl", spy):
-            backend._dsv41_index_kernel_metadata(batch)
-        # ratio 1 first, then ratio 2; the bound is the final length:
-        # 9//2 == 4 covers the group pos 7 closes.
-        self.assertIsNone(seen[0]["cmp_residual_k"])
-        self.assertEqual(seen[0]["seqused_k"].tolist(), [9, 8])
-        self.assertEqual(seen[1]["seqused_k"].tolist(), [4, 4])
-        self.assertEqual(seen[1]["cmp_residual_k"].tolist(), [1, 0])
-
-    def test_decode_dispatch_tables_keep_reading_seq_lens(self):
-        backend = _low_ratio_backend()
-        seen = []
-        real = DS41.quant_lightning_indexer_metadata_dsl
-
-        def spy(**kwargs):
-            seen.append(kwargs)
-            return real(**kwargs)
-
-        backend.forward_metadata = SimpleNamespace(
-            actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
-            seq_lens_cpu_int=torch.tensor([9, 8], dtype=torch.int32),
-            kernel_metadata={},
-        )
-        batch = _batch(
-            positions=[6, 5], out_cache_loc=[0, 0], seq_lens=[6, 5], batch_size=2
-        )
-        batch.forward_mode = _Mode("decode")
-        with patch.object(DS41, "quant_lightning_indexer_metadata_dsl", spy):
-            backend._dsv41_index_kernel_metadata(batch)
-        # Decode ignores the final mirror.
-        self.assertEqual(seen[1]["seqused_k"].tolist(), [3, 2])
+        for mode in ("decode", "target_verify"):
+            batch = SimpleNamespace(forward_mode=_Mode(mode))
+            with patch.object(backend, "_dsv41_index_dispatch_metadata") as build:
+                self.assertEqual(backend._dsv41_index_kernel_metadata(batch), {})
+                build.assert_not_called()
 
 
 class TestVerifyPaddingRows(CustomTestCase):
@@ -3159,12 +3212,12 @@ class TestVerifyGraphRefresh(CustomTestCase):
                         metadata.positions_cmp_padding_c2.tolist(), expected_pos
                     )
                     torch.testing.assert_close(
-                        indexer.call_args.kwargs["kv_lens"], final
+                        metadata.start_pos + metadata.seqused, final
                     )
             refresh.assert_not_called()
             self.assertEqual(pages.call_count, 3)
             self.assertEqual(attention.call_count, 3)
-            self.assertEqual(indexer.call_count, 3)
+            indexer.assert_not_called()
 
     def test_replay_refreshes_the_index_page_tables(self):
         backend = _low_ratio_backend()
