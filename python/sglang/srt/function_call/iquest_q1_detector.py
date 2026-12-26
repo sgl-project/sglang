@@ -16,6 +16,31 @@ class IQuestQ1Detector(Glm47MoeDetector):
         self.eot_token = "</iquest_tool_call>"
         self._inside_call = False
 
+    def _find_call_end(self, text, tools, begin=0):
+        search = begin
+        while (end := text.find(self.eot_token, search)) >= 0:
+            value = text.rfind("<arg_value>", search, end)
+            if value < 0 or text.find("</arg_value>", value, end) >= 0:
+                return end
+
+            # A string can contain the call delimiter. A malformed argument
+            # must not consume the next call or delay a non-string fallback.
+            key_start = text.rfind("<arg_key>", search, value)
+            key_end = text.find("</arg_key>", key_start, value)
+            if key_end < 0:
+                return end
+            key = text[key_start + len("<arg_key>") : key_end].strip()
+            name = text[begin : text.find("<arg_key>", begin, value)].strip()
+            if get_argument_type(name, key, tools) != "string":
+                return end
+            close = text.find("</arg_value>", end)
+            if text.find(self.bot_token, end, close if close >= 0 else None) >= 0:
+                return end
+            if close < 0:
+                return -1
+            search = close + len("</arg_value>")
+        return -1
+
     def _parse_body(self, body, tools):
         cursor = body.find("<arg_key>")
         name = body[:cursor].strip() if cursor >= 0 else body.strip()
@@ -41,7 +66,7 @@ class IQuestQ1Detector(Glm47MoeDetector):
         search = 0
         while (start := text.find(self.bot_token, search)) >= 0:
             begin = start + len(self.bot_token)
-            end = text.find(self.eot_token, begin)
+            end = self._find_call_end(text, tools, begin)
             if end < 0:
                 break
             action = self._parse_body(text[begin:end], tools)
@@ -60,6 +85,8 @@ class IQuestQ1Detector(Glm47MoeDetector):
 
     def parse_streaming_increment(self, new_text, tools):
         self._buffer += new_text
+        if self._inside_call and ">" not in new_text:
+            return StreamingParseResult()
         normal, calls = [], []
         while True:
             if not self._inside_call:
@@ -73,7 +100,7 @@ class IQuestQ1Detector(Glm47MoeDetector):
                 normal.append(self._buffer[:start])
                 self._buffer = self._buffer[start + len(self.bot_token) :]
                 self._inside_call = True
-            end = self._buffer.find(self.eot_token)
+            end = self._find_call_end(self._buffer, tools)
             if end < 0:
                 break
             body = self._buffer[:end]

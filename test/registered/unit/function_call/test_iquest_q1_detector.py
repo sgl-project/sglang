@@ -84,6 +84,29 @@ class TestIQuestQ1Detector(CustomTestCase):
                         self.assertEqual("".join(normal), expected_text)
                         self.assertEqual(streamed, calls)
 
+    def test_literal_call_end_in_string_argument(self):
+        """A quoted end tag must survive chunk boundaries and subsequent calls."""
+        code = "print('</iquest_tool_call>')"
+        wire = (
+            "<iquest_tool_call>run<arg_key>count</arg_key><arg_value>2</arg_value>"
+            f"<arg_key>code</arg_key><arg_value>{code}</arg_value></iquest_tool_call>"
+            "between<iquest_tool_call>run</iquest_tool_call>"
+        )
+        parser = FunctionCallParser(self.tools, "iquest_q1")
+        text, calls = parser.parse_non_stream(wire)
+        self.assertEqual(text, "between")
+        self.assertEqual(
+            [json.loads(call.parameters) for call in calls],
+            [{"count": 2, "code": code}, {}],
+        )
+        for split in range(len(wire) + 1):
+            with self.subTest(split=split):
+                parser = FunctionCallParser(self.tools, "iquest_q1")
+                first, left = parser.parse_stream_chunk(wire[:split])
+                second, right = parser.parse_stream_chunk(wire[split:])
+                self.assertEqual((first + second, left + right), (text, calls))
+                self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_non_stream_preserves_unparsed_text_around_valid_calls(self):
         malformed = (
             "<iquest_tool_call>run<arg_key>count</arg_key>"
