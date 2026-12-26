@@ -138,7 +138,10 @@ def test_mhc_fused_post_pre_matches_unfused(
     torch.testing.assert_close(post_out, post_ref, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(comb_out, comb_ref, atol=1e-3, rtol=1e-3)
     layer_atol = 2e-2 if use_norm else 2e-3
-    layer_rtol = 2e-2 if use_norm else 2e-3
+    # layer_out is bfloat16: adjacent values are up to 2**-7 apart relative to their
+    # magnitude. The fused and unfused paths accumulate in a different order, so one
+    # element may round to the neighbouring value; a tighter rtol rejects that.
+    layer_rtol = 2e-2 if use_norm else 2**-7
     torch.testing.assert_close(layer_out, layer_ref, atol=layer_atol, rtol=layer_rtol)
 
 
