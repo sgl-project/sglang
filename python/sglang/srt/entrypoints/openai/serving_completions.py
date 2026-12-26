@@ -58,6 +58,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
     ):
         super().__init__(tokenizer_manager)
         self.template_manager = template_manager
+        self.default_sampling_params = (
+            self.tokenizer_manager.model_config.get_default_sampling_params()
+        )
 
     def _request_id_prefix(self) -> str:
         return "cmpl-"
@@ -175,6 +178,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
             "sampling_seed": request.seed,
             "watermark": request.watermark,
         }
+
+        for name, value in self.default_sampling_params.items():
+            if name not in request.model_fields_set:
+                sampling_params[name] = value
 
         # Handle response_format constraints
         if request.response_format and request.response_format.type == "json_schema":
