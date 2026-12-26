@@ -4,14 +4,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import grpc
 import msgspec
 import numpy as np
 import torch
 import zmq
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
+from sglang.encoder.v1 import encoder_pb2
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
 from sglang.srt.disaggregation.encoder import wire
+from sglang.srt.disaggregation.encoder.grpc_server import SGLangEncoderServer
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -248,6 +251,177 @@ class TestEncodeRequestInputEdges(CustomTestCase):
             "part_idx": 0,
         }
         self.assertIsNotNone(validate_encode_request(request))
+
+
+class TestEncoderImageBudget(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.encoder = MMEncoder.__new__(MMEncoder)
+        self.encoder.rank = 0
+        self.encoder.use_mooncake = False
+        self.encoder._embedding_dims = {Modality.IMAGE: 2}
+        self.encoder._embedding_dtype = torch.float32
+        self.encoder._element_size = 4
+        self.encoder.model_type = "qwen3_vl"
+        self.encoder.cache_namespace = "sha256:" + "12" * 32
+        self.encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        self.encoder.preprocessor.model_type = self.encoder.model_type
+        grids = torch.tensor([[1, 2, 4], [1, 2, 2], [1, 2, 4]])
+        features = torch.arange(40, dtype=torch.float32).reshape(20, 2)
+        self.ctx = EncodeContext(
+            req_id="budget",
+            modality=Modality.IMAGE,
+            preprocess_result=EncoderPreprocessResult(
+                mm_inputs={"pixel_values": features, "image_grid_thw": grids},
+                grid_thw=grids,
+                token_counts=[2, 1, 2],
+            ),
+            get_feature_fn=Mock(side_effect=lambda items: items[0].feature[::4]),
+            mm_feature=features,
+            num_items=3,
+            items_per_req=[1, 2],
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+
+    def plan(self, patches=0, output_bytes=0, prefix_cache=False):
+        env = encoder_server.envs
+        with (
+            env.SGLANG_ENCODER_MAX_IMAGE_PATCHES_PER_FORWARD.override(patches),
+            env.SGLANG_ENCODER_MAX_IMAGE_OUTPUT_BYTES_PER_FORWARD.override(
+                output_bytes
+            ),
+            patch.object(
+                encoder_server,
+                "get_mm",
+                return_value=SimpleNamespace(enable_prefix_mm_cache=prefix_cache),
+            ),
+        ):
+            return self.encoder._plan_image_forwards(self.ctx)
+
+    def test_budget_preflight_and_layout_agreement(self):
+        self.assertEqual(self.plan(patches=12), (2, 3))
+        self.assertEqual(self.plan(output_bytes=24), (2, 3))
+        self.assertEqual(self.plan(patches=12, output_bytes=23), (1, 2, 3))
+        self.ctx.image_forward_ends = self.plan(patches=12)
+        digest = encoder_server._preprocess_layout_digest(self.ctx)
+        self.ctx.image_forward_ends = self.plan(output_bytes=23)
+        self.assertNotEqual(encoder_server._preprocess_layout_digest(self.ctx), digest)
+        for limits in (dict(patches=7), dict(output_bytes=15), dict(output_bytes=1)):
+            with self.assertRaises(encoder_server.BadRequestError):
+                self.plan(**limits)
+        self.ctx.get_feature_fn.assert_not_called()
+
+    def test_late_oversize_item_rejected_before_metadata_or_forward(self):
+        self.ctx.preprocess_result.token_counts[-1] = 4
+        self.encoder._prepare_encode_context = AsyncMock(return_value=self.ctx)
+        self.encoder._publish_preprocess_metadata = AsyncMock()
+        with (
+            encoder_server.envs.SGLANG_ENCODER_MAX_IMAGE_OUTPUT_BYTES_PER_FORWARD.override(
+                24
+            ),
+            patch.object(
+                encoder_server,
+                "get_mm",
+                return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+            ),
+            patch.object(
+                encoder_server,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=SimpleNamespace(world_size=1)),
+            ),
+            self.assertRaisesRegex(encoder_server.BadRequestError, "Image 2 needs 32"),
+        ):
+            asyncio.run(
+                self.encoder._prepare_encode_context_on_all_ranks(
+                    [], Modality.IMAGE, use_global_cache=False
+                )
+            )
+        self.encoder._publish_preprocess_metadata.assert_not_awaited()
+        self.ctx.get_feature_fn.assert_not_called()
+
+    def test_ineligible_paths_keep_fused_forward(self):
+        self.assertEqual(self.plan(), ())
+        self.assertEqual(self.plan(patches=12, prefix_cache=True), ())
+        for attr, value in (
+            ("is_health_check", True),
+            ("use_global_cache", True),
+            ("modality", Modality.VIDEO),
+        ):
+            with patch.object(self.ctx, attr, value):
+                self.assertEqual(self.plan(patches=12), ())
+        self.encoder.use_mooncake = True
+        self.assertEqual(self.plan(patches=12), ())
+
+    @patch.object(
+        encoder_server, "get_parallel", return_value=SimpleNamespace(tp_size=1)
+    )
+    def test_batches_keep_rows_in_order_across_request_boundaries(self, _):
+        self.ctx.image_forward_ends = self.plan(output_bytes=24)
+        result = asyncio.run(
+            self.encoder._compute_embedding(self.ctx, keep_on_gpu=False)
+        )
+        torch.testing.assert_close(result, self.ctx.mm_feature[::4])
+        self.assertEqual(self.ctx.get_feature_fn.call_count, 2)
+        self.encoder.rank = 1
+        self.assertIsNone(self.encoder._encode_image_ranges(self.ctx))
+
+    @patch.object(
+        encoder_server, "get_parallel", return_value=SimpleNamespace(tp_size=1)
+    )
+    def test_invalid_projection_and_oom_stop_before_next_forward(self, _):
+        self.ctx.image_forward_ends = self.plan(patches=12)
+        for output in (torch.ones(2, 2), torch.ones(3, 1), torch.ones(3, 2).half()):
+            self.ctx.get_feature_fn = Mock(return_value=output)
+            with self.assertRaises(encoder_server.InternalError):
+                self.encoder._encode_image_ranges(self.ctx)
+            self.ctx.get_feature_fn.assert_called_once()
+        self.ctx.get_feature_fn = Mock(side_effect=torch.OutOfMemoryError())
+        with self.assertRaises(MMError) as failure:
+            self.encoder._encode_image_ranges(self.ctx)
+        self.assertEqual(failure.exception.code, 429)
+
+    def test_peer_staging_failure_stops_next_forward(self):
+        self.ctx.image_forward_ends = self.plan(patches=12)
+        group = SimpleNamespace(world_size=2, cpu_group=None)
+        parallel = SimpleNamespace(tp_size=2, tp_group=group)
+
+        def gather(statuses, local, group):
+            for status in statuses:
+                status.copy_(local)
+            if local[1].item() == encoder_server._EncodePhase.STAGE_IMAGES:
+                statuses[1][0] = 429
+
+        with (
+            patch.object(encoder_server, "get_parallel", return_value=parallel),
+            patch.object(torch.distributed, "all_gather", side_effect=gather),
+            patch.object(encoder_server, "gather_errors", return_value=[None, "oom"]),
+            self.assertRaisesRegex(MMError, "TP rank 1") as failure,
+        ):
+            self.encoder._encode_image_ranges(self.ctx)
+        self.assertEqual(failure.exception.code, 429)
+        self.ctx.get_feature_fn.assert_called_once()
+
+    def test_grpc_distinguishes_oversize_and_oom(self):
+        for code, expected in (
+            (400, grpc.StatusCode.INVALID_ARGUMENT),
+            (429, grpc.StatusCode.RESOURCE_EXHAUSTED),
+            (500, grpc.StatusCode.INTERNAL),
+        ):
+            encoder = SimpleNamespace(
+                encode_dispatch_lock=asyncio.Lock(),
+                encode_request=AsyncMock(return_value=(0, 0, 0, "failed", code)),
+                release_request=AsyncMock(),
+            )
+            context = Mock()
+            request = encoder_pb2.EncodeRequest(
+                req_id="r", num_parts=1, mm_items=["image"]
+            )
+            asyncio.run(SGLangEncoderServer(encoder, []).Encode(request, context))
+            context.set_code.assert_called_once_with(expected)
+            encoder.release_request.assert_awaited_once_with("r")
 
 
 class TestEncoderCacheIdentity(CustomTestCase):

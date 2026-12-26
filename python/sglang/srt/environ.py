@@ -2278,6 +2278,9 @@ class Envs:
     SGLANG_ENCODER_DISPATCH_MIN_ITEMS = EnvInt(2)
     SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU = EnvBool(False)
     SGLANG_ENCODER_MAX_BATCH_SIZE = EnvInt(8)
+    # Direct CPU-staged image encoding. Zero disables each per-forward limit.
+    SGLANG_ENCODER_MAX_IMAGE_PATCHES_PER_FORWARD = EnvInt(0)
+    SGLANG_ENCODER_MAX_IMAGE_OUTPUT_BYTES_PER_FORWARD = EnvInt(0)
     SGLANG_ENCODER_PREPROC_WORKERS = EnvInt(8)
     SGLANG_ENCODER_MM_LOAD_WORKERS = EnvInt(4)
     # EncoderBootstrapServer health-check tuning.  Interval == 0 disables it.
