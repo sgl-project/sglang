@@ -649,69 +649,7 @@ def test_draft_extend_in_graph_uses_captured_static_q_stride(monkeypatch):
     assert calls[0]["q_stride"] == 4
 
 
-@pytest.mark.parametrize(
-    ("forward_mode", "seq_lens", "q_len", "expected_prefix", "expected_total"),
-    [
-        (ForwardMode.TARGET_VERIFY, [9, 17], 4, [9, 17], [13, 21]),
-        (ForwardMode.DRAFT_EXTEND_V2, [13, 21], 4, [9, 17], [13, 21]),
-    ],
-)
-def test_dcp_spec_metadata_keeps_global_prefix_and_local_total(
-    forward_mode, seq_lens, q_len, expected_prefix, expected_total
-):
-    backend = _make_backend_for_hook_test(q_len)
-    backend.dcp_size = 4
-    backend.dcp_rank = 2
-    backend.speculative_step_id = 0
-    backend.page_size = PAGE_SIZE
-    backend.max_num_pages = 2
-    backend._swa_kv_pool = None
-    backend.expand_encoder_only_verify = False
-    backend.use_sliding_window_kv_pool = False
-    backend._fill_page_table_device = lambda *_args, **_kwargs: None
-    backend._maybe_build_cp_zigzag_page_tables = lambda *_args, **_kwargs: None
-
-    batch_size = len(seq_lens)
-    spec_info = SimpleNamespace(
-        num_tokens_per_req=q_len,
-        ragged_verify_layout=None,
-    )
-    forward_batch = SimpleNamespace(
-        batch_size=batch_size,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
-        forward_mode=forward_mode,
-        spec_info=spec_info,
-        input_ids=torch.zeros(batch_size * q_len, dtype=torch.int64),
-        req_pool_indices=torch.arange(batch_size, dtype=torch.int64),
-        out_cache_loc=None,
-        ragged_verify_layout=None,
-        iteration_ids=SimpleNamespace(
-            req_pool_indices=torch.arange(batch_size, dtype=torch.int64)
-        ),
-    )
-
-    backend.init_forward_metadata(forward_batch)
-    metadata = backend.forward_metadata
-    expected_total = torch.tensor(expected_total, dtype=torch.int32)
-    expected_local = expected_total // backend.dcp_size + (
-        backend.dcp_rank < expected_total % backend.dcp_size
-    )
-    torch.testing.assert_close(
-        metadata.causal_seqlens_kv_global,
-        torch.tensor(expected_prefix, dtype=torch.int32),
-    )
-    torch.testing.assert_close(metadata.cache_seqlens_int32, expected_local)
-    assert metadata.max_seq_len_q == q_len
-    torch.testing.assert_close(
-        metadata.cu_seqlens_q,
-        torch.arange(0, batch_size * q_len + 1, q_len, dtype=torch.int32),
-    )
-
-
-@pytest.mark.parametrize("q_len", [1, 4])
-def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(
-    make_xqa_backend, monkeypatch, q_len
-):
+def test_dcp_decode_returns_lse_and_merges_base2(make_xqa_backend, monkeypatch):
     monkeypatch.setattr(
         trtllm_mha_backend,
         "get_parallel",
@@ -750,8 +688,7 @@ def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(
     monkeypatch.setattr(trtllm_mha_backend, "cp_lse_ag_out_rs_mha", fake_merge)
 
     batch_size, num_heads, head_dim = 2, 16, 256
-    query = torch.zeros(batch_size * q_len, num_heads, head_dim, dtype=torch.bfloat16)
-    causal_prefix = torch.tensor([1024, 2048], dtype=torch.int32)
+    query = torch.zeros(batch_size, num_heads, head_dim, dtype=torch.bfloat16)
     output = backend._run_fixed_q_len_decode(
         query,
         (torch.empty(0), torch.empty(0)),
@@ -761,20 +698,14 @@ def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(
         bmm2_scale=1.0,
         window_left=-1,
         sinks=None,
-        q_len_per_req=q_len,
-        causal_seqlens_kv_global=causal_prefix,
     )
 
-    assert output.shape == (batch_size * q_len, num_heads // 4, head_dim)
+    assert output.shape == (batch_size, num_heads // 4, head_dim)
     assert len(kernel_calls) == 1
     call = kernel_calls[0]
-    assert call["cp_world"] == 4
-    assert call["cp_rank"] == 1
-    assert call["causal_seqlens_kv_global"] is causal_prefix
-    assert call["q_len_per_req"] == q_len
+    assert "cp_world" not in call and "causal_seqlens_kv_global" not in call
     assert call["max_seq_len"] == backend.dcp_max_context_len
     assert call["return_lse"] is True
-    assert call["skip_softmax_threshold_scale_factor"] is None
     assert len(merge_calls) == 1
     assert merge_calls[0][2] == {"is_lse_base_on_e": False}
 
@@ -802,66 +733,6 @@ def test_dcp_hands_no_fused_kv_write_target(dcp_size):
     fb = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=torch.arange(4))
     target = backend.fused_kv_write_target(layer, fb)
     assert (target is None) == (dcp_size > 1)
-
-
-def test_dcp_spec_q_gather_reuses_graph_stable_buffer():
-    class FakeGroup:
-        def all_gather_into_tensor(self, output, query):
-            rows = query.shape[0]
-            for rank in range(4):
-                output[rank * rows : (rank + 1) * rows].copy_(query + rank * 100)
-
-    backend = SimpleNamespace(
-        dcp_size=4,
-        dcp_group=FakeGroup(),
-        num_q_heads=2,
-        head_dim=3,
-        dcp_cuda_graph_q_gather_buffer=torch.empty(6 * 4, 2, 3),
-        dcp_cuda_graph_q_buffer=torch.empty(6, 8, 3),
-    )
-    gather = TRTLLMHAAttnBackend._all_gather_dcp_spec_q
-
-    query = torch.arange(2 * 2 * 3, dtype=torch.float32).view(2, 2, 3)
-    stable_query = gather(backend, query)
-    expected = torch.cat([query + rank * 100 for rank in range(4)], dim=1)
-    torch.testing.assert_close(stable_query, expected)
-
-    stable_ptr = stable_query.data_ptr()
-    stable_query = gather(backend, query + 1)
-    assert stable_query.data_ptr() == stable_ptr
-    torch.testing.assert_close(
-        stable_query,
-        torch.cat([query + 1 + rank * 100 for rank in range(4)], dim=1),
-    )
-
-
-@pytest.mark.parametrize("capturing", [False, True])
-def test_dcp_spec_q_gather_overflow_falls_back_unless_capturing(monkeypatch, capturing):
-    monkeypatch.setattr(
-        trtllm_mha_backend, "is_device_stream_capturing", lambda _device: capturing
-    )
-
-    class FakeGroup:
-        def all_gather(self, query, dim):
-            return torch.cat([query + rank * 100 for rank in range(4)], dim=dim)
-
-    backend = SimpleNamespace(
-        dcp_size=4,
-        dcp_group=FakeGroup(),
-        dcp_cuda_graph_q_gather_buffer=torch.empty(1 * 4, 2, 3),
-        dcp_cuda_graph_q_buffer=torch.empty(1, 8, 3),
-    )
-    gather = TRTLLMHAAttnBackend._all_gather_dcp_spec_q
-    query = torch.arange(2 * 2 * 3, dtype=torch.float32).view(2, 2, 3)
-
-    if capturing:
-        with pytest.raises(RuntimeError, match="CUDA Graph buffer"):
-            gather(backend, query)
-        return
-    torch.testing.assert_close(
-        gather(backend, query),
-        torch.cat([query + rank * 100 for rank in range(4)], dim=1),
-    )
 
 
 @pytest.mark.parametrize("num_rows, capturing", [(4, False), (6, False), (6, True)])
@@ -1895,7 +1766,6 @@ def test_dcp_metadata_uses_local_lens_and_page_table():
     )
     req_pool_indices = torch.arange(bs, dtype=torch.int64, device=DEVICE)
     cache_seqlens = torch.zeros(bs, dtype=torch.int32, device=DEVICE)
-    causal_seqlens_kv_global = torch.zeros(bs, dtype=torch.int32, device=DEVICE)
     cu_seqlens_k = torch.zeros(bs + 1, dtype=torch.int32, device=DEVICE)
     page_table = torch.full((bs, max_seq_pages), -1, dtype=torch.int32, device=DEVICE)
 
@@ -1910,8 +1780,6 @@ def test_dcp_metadata_uses_local_lens_and_page_table():
         seqlen_offset=0,
         max_seq_pages=max_seq_pages,
         page_size=PAGE_SIZE,
-        causal_seqlens_kv_global=causal_seqlens_kv_global,
-        causal_seqlen_offset=-1,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
     )
@@ -1921,9 +1789,6 @@ def test_dcp_metadata_uses_local_lens_and_page_table():
         torch.int32
     )
     torch.testing.assert_close(cache_seqlens, local_lens, rtol=0, atol=0)
-    torch.testing.assert_close(
-        causal_seqlens_kv_global, global_lens - 1, rtol=0, atol=0
-    )
     torch.testing.assert_close(
         cu_seqlens_k[1:],
         torch.cumsum(local_lens, dim=0, dtype=torch.int32),
@@ -2004,18 +1869,17 @@ def test_shared_draft_metadata_reads_what_each_step_writes(bs):
 
 
 @pytest.mark.parametrize(
-    "runtime_optimization,steps,swa,translating,dcp_size,expected",
+    "runtime_optimization,steps,swa,translating,expected",
     [
-        (False, 3, False, False, 1, False),
-        (True, 1, False, False, 1, False),
-        (True, 3, True, False, 1, False),
-        (True, 3, False, True, 1, False),
-        (True, 3, False, False, 1, True),
-        (True, 3, False, False, 4, False),
+        (False, 3, False, False, False),
+        (True, 1, False, False, False),
+        (True, 3, True, False, False),
+        (True, 3, False, True, False),
+        (True, 3, False, False, True),
     ],
 )
 def test_shared_draft_metadata_policy_is_runtime_only_and_safe(
-    monkeypatch, runtime_optimization, steps, swa, translating, dcp_size, expected
+    monkeypatch, runtime_optimization, steps, swa, translating, expected
 ):
     """The generic runtime switch, never plugin presence, owns metadata sharing."""
     from sglang.srt.layers.attention.trtllm_mha_backend import (
@@ -2024,7 +1888,6 @@ def test_shared_draft_metadata_policy_is_runtime_only_and_safe(
 
     backends = [
         SimpleNamespace(
-            dcp_size=dcp_size,
             use_sliding_window_kv_pool=swa,
             runner_ids=SimpleNamespace(is_translating=translating),
         )

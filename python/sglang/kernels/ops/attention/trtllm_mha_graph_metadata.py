@@ -40,7 +40,6 @@ def update_trtllm_mha_graph_metadata_kernel(
     swa_mapping_ptr,  # [full_size + page_size + 1] int64, or None
     out_cache_loc_ptr,  # [num_out_tokens] int64, or None
     qlens_ptr,  # [bs] int, or None (Q_MODE_CUMSUM only)
-    causal_seqlens_kv_global_ptr,  # [bs] int32, or None
     # outputs
     cache_seqlens_ptr,  # [bs] int32
     cu_seqlens_k_ptr,  # [bs + 1] int32
@@ -53,7 +52,6 @@ def update_trtllm_mha_graph_metadata_kernel(
     seqlen_offset,  # added to seq_lens for cache_seqlens / cu_seqlens_k
     max_seq_pages,  # page-table columns to (re)write per row
     q_stride,  # Q_MODE_STRIDED stride
-    causal_seqlen_offset,  # added to raw seq_lens for the speculative prefix
     num_out_tokens,  # valid prefix of out_cache_loc
     swa_out_len,  # full swa_out_cache_loc length (zero-padded tail)
     req_to_token_stride,
@@ -66,7 +64,6 @@ def update_trtllm_mha_graph_metadata_kernel(
     HAS_SWA: tl.constexpr,
     HAS_SWA_OUT: tl.constexpr,
     Q_MODE: tl.constexpr,
-    HAS_CAUSAL_SEQLENS: tl.constexpr,
     PAGE_BLOCK: tl.constexpr,
     BS_BLOCK: tl.constexpr,
     # 1: the page tables are refreshed out-of-graph, so rebuild only the
@@ -81,17 +78,11 @@ def update_trtllm_mha_graph_metadata_kernel(
     pid = pid // ROW_TILES
 
     if pid < bs:
-        raw_seqlen = tl.load(seq_lens_ptr + pid)
-        global_seqlen = (raw_seqlen + seqlen_offset).to(tl.int32)
+        global_seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
         seqlen = (global_seqlen // DCP_SIZE + (DCP_RANK < global_seqlen % DCP_SIZE)).to(
             tl.int32
         )
         if tile == 0:
-            if HAS_CAUSAL_SEQLENS:
-                tl.store(
-                    causal_seqlens_kv_global_ptr + pid,
-                    (raw_seqlen + causal_seqlen_offset).to(tl.int32),
-                )
             tl.store(cache_seqlens_ptr + pid, seqlen)
 
         if not SKIP_PAGE_TABLE:
@@ -188,8 +179,6 @@ def update_trtllm_mha_graph_metadata(
     qlens=None,
     q_stride: int = 0,
     q_mode: int = Q_MODE_NONE,
-    causal_seqlens_kv_global=None,
-    causal_seqlen_offset: int = 0,
     dcp_size: int = 1,
     dcp_rank: int = 0,
     skip_page_table: bool = False,
@@ -220,7 +209,6 @@ def update_trtllm_mha_graph_metadata(
         swa_page_table = None
     has_swa = swa_page_table is not None
     has_swa_out = swa_out_cache_loc is not None
-    has_causal_seqlens = causal_seqlens_kv_global is not None
     if full_v2p is not None:
         assert not has_swa_out and full_v2p.stride(0) == 1
         assert not has_swa or (swa_v2p is not None and swa_v2p.stride(0) == 1)
@@ -251,7 +239,6 @@ def update_trtllm_mha_graph_metadata(
         swa_mapping,
         out_cache_loc,
         qlens,
-        causal_seqlens_kv_global,
         cache_seqlens,
         cu_seqlens_k,
         cu_seqlens_q,
@@ -262,7 +249,6 @@ def update_trtllm_mha_graph_metadata(
         seqlen_offset,
         max_seq_pages,
         q_stride,
-        causal_seqlen_offset,
         num_out_tokens,
         swa_out_len,
         req_to_token.stride(0),
@@ -274,7 +260,6 @@ def update_trtllm_mha_graph_metadata(
         HAS_SWA=has_swa,
         HAS_SWA_OUT=has_swa_out,
         Q_MODE=q_mode,
-        HAS_CAUSAL_SEQLENS=has_causal_seqlens,
         PAGE_BLOCK=PAGE_BLOCK,
         BS_BLOCK=triton.next_power_of_2(bs),
         SKIP_PAGE_TABLE=1 if skip_page_table else 0,

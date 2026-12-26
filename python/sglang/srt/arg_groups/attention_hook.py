@@ -58,9 +58,25 @@ logger = logging.getLogger(__name__)
 XPU_DECODE_MAX_Q_GROUP_SIZE = 16
 
 
-def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
+def _check_dcp_kv_head_layout(model_config: Any, tp_size: int, dcp_size: int) -> None:
     from sglang.srt.configs.model_config import is_qwen3_5
 
+    # Every rank of a DCP group must hold the same KV heads: qwen3_5 shards qkv that
+    # way, other models only when kv_heads <= tp / dcp. Otherwise KV silently corrupts.
+    kv_head_layout_supported = is_qwen3_5(model_config.hf_config) or (
+        model_config.get_num_kv_heads(tp_size, dcp_size)
+        == model_config.get_num_kv_heads(tp_size)
+    )
+    if not kv_head_layout_supported:
+        raise ValueError(
+            f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
+            f"its DCP group's KV heads, which "
+            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
+            "--dcp-size."
+        )
+
+
+def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     view = resolved_view(server_args)
     tp_size, dcp_size = view.tp_size, view.dcp_size
     if set(attention_backends_of(view)) != {"intel_xpu"}:
@@ -75,19 +91,7 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         raise ValueError("--dcp-size > 1 on Intel XPU needs equal K and V head dims.")
     if tp_size % dcp_size != 0:
         raise ValueError(f"--dcp-size {dcp_size} must divide --tp-size {tp_size}.")
-    # Every rank of a DCP group must hold the same KV heads: qwen3_5 shards qkv that
-    # way, other models only when kv_heads <= tp / dcp. Otherwise KV silently corrupts.
-    kv_head_layout_supported = is_qwen3_5(model_config.hf_config) or (
-        model_config.get_num_kv_heads(tp_size, dcp_size)
-        == model_config.get_num_kv_heads(tp_size)
-    )
-    if not kv_head_layout_supported:
-        raise ValueError(
-            f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
-            f"its DCP group's KV heads, which "
-            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
-            "--dcp-size."
-        )
+    _check_dcp_kv_head_layout(model_config, tp_size, dcp_size)
 
     attn_tp_size = tp_size // view.attn_cp_size
     q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
@@ -247,6 +251,19 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "requires SM100 (trtllm-gen context kernel): the SM90/SM120 "
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
+        if decode_backend == "trtllm_mha" and cfg.dcp_size > 1:
+            # Only plain decode merges the per-rank LSE; trtllm-gen (SM100) returns it.
+            if (
+                prefill_backend == "trtllm_mha"
+                or cfg.speculative_algorithm is not None
+                or not get_platform().is_sm100
+            ):
+                raise ValueError(
+                    "--dcp-size > 1 with the TRTLLM MHA decode backend needs SM100, "
+                    "a separate prefill backend (e.g. --prefill-attention-backend "
+                    "triton) and no speculative decoding."
+                )
+            _check_dcp_kv_head_layout(model_config, cfg.tp_size, cfg.dcp_size)
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 

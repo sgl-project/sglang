@@ -2583,6 +2583,40 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestTrtllmMhaDcpStartupCheck(CustomTestCase):
+    """TRTLLM MHA serves DCP for plain decode only; the rest fails at startup."""
+
+    def _check(self, prefill="triton", arch="Qwen3_5MoeForCausalLM", **overrides):
+        args = ServerArgs(model_path="dummy", tp_size=4, dcp_size=4, **overrides)
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = "trtllm_mha"
+        model_config = MagicMock()
+        model_config.hf_config.architectures = [arch]
+        model_config.get_num_kv_heads = lambda tp, dcp=1: 8 // (tp // dcp)
+        args._model_config = model_config
+        handle_attention_backend_compatibility(args)
+
+    @override_platform(is_sm100=True)
+    def test_plain_decode_with_a_separate_prefill_backend_starts(self):
+        self._check()
+
+    @override_platform(is_sm100=True)
+    def test_rejects_what_the_decode_kernel_cannot_serve(self):
+        cases = {
+            "trtllm_mha prefill": dict(prefill="trtllm_mha"),
+            "speculative decoding": dict(speculative_algorithm="EAGLE"),
+            "KV heads differ across the DCP group": dict(arch="LlamaForCausalLM"),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "dcp-size"):
+                self._check(**kwargs)
+
+    @override_platform(is_sm100=False, is_sm90=True)
+    def test_rejects_xqa_platforms(self):
+        with self.assertRaisesRegex(ValueError, "SM100"):
+            self._check()
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
