@@ -447,6 +447,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE` | FlashInfer prefill split-tile size for deterministic attention. | `4096` |
 | `SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE` | FlashInfer decode split-tile size for deterministic attention. | `2048` |
 | `SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE` | Triton decode split-tile size for deterministic attention. | `256` |
+| `SGLANG_DETERMINISTIC_NCCL_NCHANNELS` | Overrides the NCCL tree channel count for deterministic CUDA TP all-reduce. At TP>2, multiple channels can improve throughput but may break batch invariance on some GPU topologies. | `1` when TP>2, `8` otherwise |
 
 ## Speculative Decoding & Overlap
 

@@ -784,6 +784,24 @@ def handle_multi_item_scoring(server_args: Any):
     )
 
 
+def deterministic_nccl_nchannels(tp_size: int) -> int:
+    """Choose the NCCL tree channel count for deterministic TP all-reduce.
+
+    On some GPU topologies, NCCL channels use different reduction trees.
+    Even with a fixed channel count, the buffer size and row offset can change
+    which tree reduces a token. Default to one channel to avoid this variation
+    above two ranks. With two ranks each sum has only two operands.
+
+    tp_size is the largest reduction group the server forms, so this setting
+    also covers smaller attention and expert groups. An explicit
+    SGLANG_DETERMINISTIC_NCCL_NCHANNELS always wins.
+    """
+    field = envs.SGLANG_DETERMINISTIC_NCCL_NCHANNELS
+    if field.is_set():
+        return field.get()
+    return 1 if tp_size > 2 else field.get()
+
+
 def handle_deterministic_inference(server_args: Any):
     from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
@@ -917,12 +935,18 @@ def handle_deterministic_inference(server_args: Any):
                     "_handle_deterministic_inference",
                     enable_torch_symm_mem=False,
                 )
-                # Each channel carries a differently shaped tree and the
-                # channel count is picked from the message size, so a
-                # token's reduction order would follow the token count.
-                nchannels = str(envs.SGLANG_DETERMINISTIC_NCCL_NCHANNELS.get())
-                os.environ["NCCL_MIN_NCHANNELS"] = nchannels
-                os.environ["NCCL_MAX_NCHANNELS"] = nchannels
+                nchannels = deterministic_nccl_nchannels(cfg.tp_size)
+                os.environ["NCCL_MIN_NCHANNELS"] = str(nchannels)
+                os.environ["NCCL_MAX_NCHANNELS"] = str(nchannels)
+                if cfg.tp_size > 2 and nchannels > 1:
+                    logger.warning(
+                        "Deterministic inference at TP size %d uses %d NCCL tree channels, "
+                        "which may break batch invariance on some GPU topologies. "
+                        "Set SGLANG_DETERMINISTIC_NCCL_NCHANNELS=1 to use a single "
+                        "channel. This may reduce all-reduce throughput.",
+                        cfg.tp_size,
+                        nchannels,
+                    )
                 logger.warning(
                     "NCCL_ALGO is set to 'allreduce:tree', the NCCL channel count is pinned, and custom and symmetric-memory all reduce are disabled for deterministic inference when TP size > 1."
                 )

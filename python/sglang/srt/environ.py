@@ -2006,9 +2006,9 @@ class Envs:
     # Set to 1: force enable (even without --enable-deterministic-inference)
     # Set to 0: force disable (use default Aiter AR even with --enable-deterministic-inference)
     SGLANG_USE_1STAGE_ALLREDUCE = EnvBool(False)
-    # NCCL channel count pinned on CUDA so the all-reduce reduces a token the
-    # same way whatever else shares its batch. Raise it to buy back bandwidth
-    # on links that can drive more channels.
+    # Override the deterministic CUDA all-reduce channel count. Above two
+    # ranks, an unset value selects one channel to avoid topology-dependent
+    # changes in reduction order across batches.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
     # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the BF16 MoE,
