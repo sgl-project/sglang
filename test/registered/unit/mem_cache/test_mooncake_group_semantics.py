@@ -1,7 +1,7 @@
 import types
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -110,9 +110,16 @@ def _fake_store_class():
             self.objects = {}
             type(self).instances.append(self)
 
+        def attach_kv_session(self, session, keys):
+            return [0] * len(keys)
+
         def setup(self, *args, **kwargs):
+            """setup(config) accepts enable_ssd_prefetch."""
             self.setup_calls.append((args, kwargs))
-            self.has_memory_segment = args[2] > 0
+            size = (
+                args[0]["global_segment_size"] if isinstance(args[0], dict) else args[2]
+            )
+            self.has_memory_segment = int(size) > 0
             return 0
 
         def setup_dummy(self, *args, **kwargs):
@@ -826,6 +833,32 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             call["args"][0].group_ids,
             ["sglang-hicache:page0", "sglang-hicache:page1"],
         )
+
+    def test_remote_hint_holder_registers_hits_and_successful_writes(self):
+        config = _make_config(is_mla_model=True)
+        config.extra_config.update(session_membership=True, enable_ssd_offload=True)
+        store, client = _make_store(storage_config=config)
+        setup = client.setup_calls[0][0][0]
+        self.assertEqual(setup["enable_ssd_prefetch"], "true")
+        self.assertNotIn("enable_egm_store_pool", setup)
+        self.assertNotIn("egm_numa_nodes", setup)
+
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+        client.existing_keys.add("shared__indexer")
+        client.batch_put_from = Mock(return_value=[0, -1])
+        client.attach_kv_session = Mock(side_effect=RuntimeError("unavailable"))
+        transfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=["shared", "new", "failed"],
+            host_indices=torch.arange(3),
+        )
+        result = store.batch_set_v2(
+            [transfer], HiCacheStorageExtraInfo(extra_info={"session_id": "s"})
+        )
+        client.attach_kv_session.assert_called_once_with(
+            "s", ["shared__indexer", "new__indexer"]
+        )
+        self.assertEqual(result[PoolName.INDEXER], [True, True, False])
 
     def test_v2_put_attributes_keys_to_the_writing_session(self):
         store, fake_store = _make_store(

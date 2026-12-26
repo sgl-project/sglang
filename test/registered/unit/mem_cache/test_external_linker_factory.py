@@ -5,13 +5,17 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import argparse
+import hmac
 import importlib
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import zmq
 
 from sglang.srt.arg_groups.hicache_hook import handle_hicache
 from sglang.srt.mem_cache.unified_cache.linker_config import UnifiedCacheLinkerConfig
@@ -48,6 +52,25 @@ class ExternalLinker(UnifiedCacheLinker):
 class AsyncPrefetchLinker(ExternalLinker):
     load_mode = "prefetch"
     prefetch_async_lookup = True
+
+
+class HintLinker(ExternalLinker):
+    calls = 0
+
+    def hint_capabilities(self):
+        from sglang.srt.mem_cache.unified_cache.linker_hints import HintCapabilities
+        return HintCapabilities(
+            backend="test", tenant="tenant", layout_id="layout", page_size=16,
+            windows={"kv": 0}, actions=["prefetch"], tiers={},
+        )
+
+    def handle_hint(self, hint):
+        from sglang.srt.mem_cache.unified_cache.linker_hints import HintResult
+        self.calls += 1
+        return HintResult("submitted", submitted=hint.max_objects)
+
+    def close(self):
+        UnifiedCacheLinker.close(self)
 
 
 class AbstractLinker(UnifiedCacheLinker):
@@ -175,6 +198,7 @@ class TestExternalLinkerFactory(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
         Path(directory.name, "test_external_linker_plugin.py").write_text(_PLUGIN)
         self.path_patch = patch.object(sys, "path", [directory.name, *sys.path])
         self.path_patch.start()
@@ -230,6 +254,49 @@ class TestExternalLinkerFactory(unittest.TestCase):
         )
         self.assertEqual(overridden.load_mode, "layer_wise")
         self.assertFalse(overridden.prefetch_async_lookup)
+
+    def test_dynamic_linker_receives_signed_hints_once(self):
+        with zmq.Context.instance().socket(zmq.ROUTER) as router:
+            router.rcvtimeo = 5000
+            port = router.bind_to_random_port("tcp://127.0.0.1")
+            config = {
+                "endpoint": f"tcp://127.0.0.1:{port}",
+                "secret": "test",
+                "workers": ["worker"],
+                "pool": "pool",
+                "namespace": "model",
+                "max_objects": 1,
+            }
+            path = self.directory / "hints.json"
+            path.write_text(json.dumps(config))
+            linker = self._create(
+                linker="HintLinker", linker_extra_config={"session_hints": str(path)}
+            )
+            try:
+                peer, _, payload = router.recv_multipart()
+                registration = json.loads(payload)
+                self.assertEqual(registration["backend"], "test")
+                hint = {
+                    "id": "1",
+                    "domain": registration["domain"],
+                    "action": "prefetch",
+                    "session_id": "s",
+                    "pages": ["a" * 64],
+                    "max_objects": 2,
+                    "deadline_ms": time.time_ns() // 1_000_000 + 5000,
+                }
+                payload = json.dumps(hint).encode()
+                signature = hmac.digest(b"test", peer + payload, "sha256")
+                for _ in range(2):
+                    router.send_multipart([peer, signature, payload])
+                    for _heartbeat in range(5):
+                        reply = json.loads(router.recv_multipart()[2])
+                        if reply["kind"] == "reply":
+                            break
+                    self.assertEqual(reply["update"]["submitted"], 1)
+                self.assertEqual(linker.calls, 1)
+            finally:
+                linker.close()
 
     def test_invalid_class(self):
         for name in ("Missing", "not_a_class", "AbstractLinker"):
