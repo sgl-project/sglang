@@ -1648,6 +1648,7 @@ def extend_attention_fwd_unified(
     score_mod=None,
     aux_tensors=None,
     lse=None,
+    is_target_verify: bool = False,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1672,6 +1673,7 @@ def extend_attention_fwd_unified(
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
+        is_target_verify: Whether this batch verifies speculative tokens.
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
@@ -1691,6 +1693,27 @@ def extend_attention_fwd_unified(
     # head_num lives at dim 1 (3-D) or dim 2 (4-D view).
     kv_head_num = k_buffer.shape[-2]
     kv_group_num = q.shape[1] // kv_head_num
+
+    # Short verify batches still use one query tile per request.
+    # Keep the KV tile and warp count to preserve the reduction order.
+    if (
+        is_target_verify
+        and 0 < max_len_extend <= 16
+        and Lq == Lv
+        and Lq in (256, 512)
+        and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+        and o.dtype == torch.bfloat16
+        and lse is None
+        and page_size in (1, 64)
+        and is_causal
+        and logit_cap == 0
+        and sinks is None
+        and score_mod is None
+        and xai_temperature_len <= 0
+        and not _is_hip
+        and current_arch().is_sm(12, 0)
+    ):
+        BLOCK_M = 16
 
     USE_CUSTOM_MASK = custom_mask is not None
     HAS_SINK = sinks is not None
