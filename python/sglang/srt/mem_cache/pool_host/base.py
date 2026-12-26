@@ -460,6 +460,10 @@ class HostKVCache(abc.ABC):
     # Whether a retraction backup into this pool needs the host to wait for its copy.
     backup_needs_host_wait = False
 
+    @property
+    def storage_rank_sharded(self) -> bool:
+        return False
+
     def __init__(
         self,
         *,

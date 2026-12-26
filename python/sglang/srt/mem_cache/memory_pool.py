@@ -2396,6 +2396,20 @@ class KVCache(abc.ABC):
         The default does nothing, and no pool overrides the call yet. A pool
         made of other pools forwards it when a member pool overrides it."""
 
+    def get_host_pool_wrapper(self, native_pool: Any) -> Any:
+        """Return a HostKVCache wrapper to replace ``native_pool``, or None.
+
+        Returning ``None`` or ``native_pool`` keeps ``native_pool`` unchanged.
+        A returned wrapper must be a ``HostKVCache`` (or ``PageInterleaveHostPool``
+        for logical-page sharding) and preserve ``native_pool``'s layout,
+        page geometry (``page_size``, ``page_num``), DCP coordinates
+        (``dcp_size``, ``dcp_rank``), and storage identity
+        (``storage_format_tag``, ``storage_rank_sharded``).
+        ``HostPoolGroup.destroy()`` calls only the wrapper's ``destroy()``, so it
+        must release its own resources and forward to ``native_pool.destroy()``.
+        """
+        return None
+
     @cached_property
     def layer_router(self) -> KVLayerRouter:
         """Routes each layer this pool serves to the sub-pool view holding it."""

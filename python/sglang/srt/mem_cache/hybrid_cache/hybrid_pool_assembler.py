@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv import HostPoolOptions
+from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     DeepSeekV4StateHostPool,
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -147,6 +149,38 @@ def _mha_host_inputs(pool, info, drafts=()):
     )
 
 
+def _validate_host_pool_wrapper(
+    wrapped: Any, host_pool: Any, *, device_pool: Any
+) -> None:
+    mismatched = [
+        f"{name} ({actual!r} != {expected!r})"
+        for name, actual, expected in (
+            ("layout", wrapped.layout, host_pool.layout),
+            ("page_size", wrapped.page_size, host_pool.page_size),
+            ("page_num", wrapped.page_num, host_pool.page_num),
+            (
+                "storage_format_tag",
+                wrapped.storage_format_tag,
+                host_pool.storage_format_tag,
+            ),
+            (
+                "storage_rank_sharded",
+                wrapped.storage_rank_sharded,
+                host_pool.storage_rank_sharded,
+            ),
+            ("dcp_size", wrapped.dcp_size, host_pool.dcp_size),
+            ("dcp_rank", wrapped.dcp_rank, host_pool.dcp_rank),
+        )
+        if actual != expected
+    ]
+    if mismatched:
+        raise ValueError(
+            f"{type(device_pool).__name__}.get_host_pool_wrapper returned "
+            f"{type(wrapped).__name__} with mismatched host-pool metadata: "
+            f"{', '.join(mismatched)}"
+        )
+
+
 def build_kv_host_pool(
     *,
     kv_pool: Any,
@@ -221,8 +255,37 @@ def build_kv_host_pool(
         io_backend=get_memory().hicache_io_backend,
         **kwargs,
     )
-    if isinstance(kv_pool, PageInterleaveKVPoolMixin):
-        return PageInterleaveHostPool(host_pool, kv_pool.placement)
+    if isinstance(kv_pool, KVCache):
+        owner = host_pool
+        try:
+            wrapped = kv_pool.get_host_pool_wrapper(host_pool)
+            if wrapped is not None and wrapped is not host_pool:
+                if not isinstance(wrapped, (HostKVCache, PageInterleaveHostPool)):
+                    raise TypeError(
+                        f"{type(kv_pool).__name__}.get_host_pool_wrapper returned "
+                        f"{type(wrapped).__name__}, expected HostKVCache"
+                    )
+                owner = wrapped
+                _validate_host_pool_wrapper(wrapped, host_pool, device_pool=kv_pool)
+                return wrapped
+        except BaseException:
+            try:
+                owner.destroy()
+            except BaseException:
+                logger.exception(
+                    "Failed to destroy host pool %s while handling host-wrapper "
+                    "construction failure",
+                    type(owner).__name__,
+                )
+                if owner is not host_pool:
+                    try:
+                        host_pool.destroy()
+                    except BaseException:
+                        logger.exception(
+                            "Failed to destroy native host pool %s during cleanup",
+                            type(host_pool).__name__,
+                        )
+            raise
     return host_pool
 
 
@@ -354,13 +417,23 @@ def build_hybrid_swa_group(
         mtp_draft_device_pools=mtp_full_device_pools,
         pool_label="full",
     )
-    swa_host_pool = build_kv_host_pool(
-        kv_pool=swa_kv_pool,
-        page_size=page_size,
-        host_size=swa_host_size,
-        mtp_draft_device_pools=mtp_swa_device_pools,
-        pool_label="swa",
-    )
+    try:
+        swa_host_pool = build_kv_host_pool(
+            kv_pool=swa_kv_pool,
+            page_size=page_size,
+            host_size=swa_host_size,
+            mtp_draft_device_pools=mtp_swa_device_pools,
+            pool_label="swa",
+        )
+    except BaseException:
+        try:
+            kv_host_pool.destroy()
+        except BaseException:
+            logger.exception(
+                "Failed to destroy the full host pool after the SWA host pool "
+                "build failed"
+            )
+        raise
     if mtp_full_device_pools:
         full_layer_mapping = with_packed_draft_layer_mapping(
             full_layer_mapping,
