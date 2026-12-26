@@ -2033,6 +2033,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
+        if not is_finished and req.lock is not None:
+            # The final insert of a finished request walks the whole path, so
+            # every node is touched once at request end.
+            insert_params.walk_start = req.lock.node
         if insert_params.mamba_reuse_value is not None:
             # Cleanup must not free the tree's borrowed slot.
             insert_params = replace(
@@ -2087,16 +2091,20 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey.from_req(
-            req,
-            req.origin_input_ids,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
-        if (
+        only_full = (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
-        ):
+        )
+        prompt_key = (
+            RadixKey.from_req(
+                req,
+                req.origin_input_ids,
+                is_bigram=self.tree_core.is_eagle,
+            ).page_aligned(self.page_size)
+            if only_full
+            else None
+        )
+        if only_full and 0 < len(prompt_key) < len(radix_key):
             self.insert(
                 replace(
                     insert_params,

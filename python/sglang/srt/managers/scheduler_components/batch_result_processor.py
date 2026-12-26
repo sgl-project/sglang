@@ -825,11 +825,14 @@ class SchedulerBatchResultProcessor:
         # None on decode->extend converted batches; they are decode work and
         # have no prefill stats to report.
         if batch.prefill_stats is not None:
-            self.metrics_reporter.report_prefill_stats(
-                batch=batch,
-                prefill_stats=batch.prefill_stats,
-                can_run_cuda_graph=can_run_cuda_graph,
-                dp_cooperation_info=batch.dp_cooperation_info,
+            self.metrics_reporter.report_after_next_launch(
+                partial(
+                    self.metrics_reporter.report_prefill_stats,
+                    batch=batch,
+                    prefill_stats=batch.prefill_stats,
+                    can_run_cuda_graph=can_run_cuda_graph,
+                    dp_cooperation_info=batch.dp_cooperation_info,
+                )
             )
 
     def _convert_embeddings(
@@ -1636,10 +1639,13 @@ class SchedulerBatchResultProcessor:
         self.metrics_reporter.forward_ct_decode = (
             self.metrics_reporter.forward_ct_decode + 1
         ) % (1 << 30)
-        self.metrics_reporter.report_decode_stats(
-            can_run_cuda_graph,
-            running_batch=batch,
-            num_generated_tokens=num_generated_tokens,
+        self.metrics_reporter.report_after_next_launch(
+            partial(
+                self.metrics_reporter.report_decode_stats,
+                can_run_cuda_graph,
+                running_batch=batch,
+                num_generated_tokens=num_generated_tokens,
+            )
         )
 
     def _normalize_decode_outputs(

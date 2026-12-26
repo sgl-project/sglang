@@ -101,6 +101,9 @@ BINDINGS: dict[str, WorkerMember] = {
     "set_draft_sampler_buffers": WorkerMember("set_draft_sampler_buffers", Callable),
     "draft_context": WorkerMember("_draft_context", Callable),
     "observe_acceptance": WorkerMember("_observe_acceptance", Callable),
+    # the stock round's verify-window inputs (alloc_verify_window)
+    "block_pos_offsets": WorkerMember("_block_pos_offsets", torch.Tensor),
+    "prepare_inputs_once": WorkerMember("_prepare_inputs_once", bool),
     "commit_target_mamba_states": WorkerMember(
         "_commit_target_mamba_states_after_verify", Callable
     ),
@@ -136,10 +139,19 @@ def bind_dspark_runtime(
 ) -> Optional[DSparkRuntime]:
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
-    different batches). Collective."""
-    if not megakernel_enabled():
-        return None
-    built = built_megakernel(target_model)
+    different batches). Collective. Under --enable-amd-monokernel the AMD build may
+    name a runtime too."""
+    if megakernel_enabled():
+        built = built_megakernel(target_model)
+    else:
+        from sglang.srt.kernel_plugins.amd.binding import (
+            amd_monokernel_enabled,
+            built_monokernel,
+        )
+
+        if not amd_monokernel_enabled():
+            return None
+        built = built_monokernel(target_model)
     offers = isinstance(built, SupportsDSparkRuntime)
     path = built.dspark_runtime if offers else ""
     attn_dp = get_parallel().attn_dp_enabled

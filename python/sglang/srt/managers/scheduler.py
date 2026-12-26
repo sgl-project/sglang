@@ -2131,13 +2131,17 @@ class Scheduler(
         # at once (they wait on each other); a kernel on another stream that takes a CU
         # while one is dispatched can leave it waiting forever. Keep the scheduler's GPU
         # work and the result readback on the forward stream (the host side still
-        # overlaps; its kernels queue behind the forward's).
+        # overlaps; its kernels queue behind the forward's). The DSv4.1 step kernel has
+        # the same need, and a second stream only adds event waits between its launches.
         architectures = self.model_config.hf_config.architectures
         return bool(
             _is_hip
             and get_exec().kernel.enable_amd_monokernel
             and architectures
-            and is_muse_spark_architecture(architectures[0])
+            and (
+                is_muse_spark_architecture(architectures[0])
+                or architectures[0].startswith("DeepseekV4")
+            )
         )
 
     def init_overlap(self):
@@ -2629,6 +2633,8 @@ class Scheduler(
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         self.enable_skip_finishing_decode = True
+        if envs.SGLANG_OPT_STATS_AFTER_NEXT_LAUNCH.get():
+            self.metrics_reporter.held_reports = []
 
         def pop_and_process():
             # Process the results of the last batch
@@ -2677,6 +2683,8 @@ class Scheduler(
                 self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 self._sched_idled = True
+            if self.metrics_reporter.held_reports:
+                self.metrics_reporter.run_held_reports()
 
             # Process the last batch
             if self.last_batch:
@@ -6701,11 +6709,17 @@ class Scheduler(
                     self._confidence_budget_prepare(batch, self.future_map)
 
                 with self.forward_stream_ctx:
-                    _order_stream_after(
-                        self.forward_stream,
-                        self.schedule_stream,
-                        self._sched_to_fwd_event,
-                    )
+                    # On ROCm a wait on another stream leaves the GPU idle for a while
+                    # even when that stream has no work left; a done stream needs none,
+                    # and neither does the same stream (an event wait on itself).
+                    if self.schedule_stream is not self.forward_stream and not (
+                        _is_hip and self.schedule_stream.query()
+                    ):
+                        _order_stream_after(
+                            self.forward_stream,
+                            self.schedule_stream,
+                            self._sched_to_fwd_event,
+                        )
                     if gpu_only_lens:
                         # publish_ready was recorded on forward_stream: stream order
                         # fences the gather, no host sync / event wait needed.

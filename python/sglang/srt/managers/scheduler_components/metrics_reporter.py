@@ -8,7 +8,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple, Union
 
 import msgspec
 
@@ -260,9 +260,24 @@ class SchedulerMetricsReporter:
             deque(maxlen=window_size) for window_size in EPLB_BALANCEDNESS_WINDOW_SIZES
         ]
         self.cache_hit_rate_window = _CacheHitRateWindow()
+        # Reports held until the overlap loop's next launch; None: report at once.
+        self.held_reports: Optional[List[Callable[[], None]]] = None
         # Windowed rate for waiting-queue load estimation only; the exported
         # cache_hit_rate stats keep their per-report semantics.
         self.recent_cache_hit_rate = 0.0
+
+    def report_after_next_launch(self, report: Callable[[], None]) -> None:
+        """Run report now, or hold it until the overlap loop launches its next
+        batch (SGLANG_OPT_STATS_AFTER_NEXT_LAUNCH)."""
+        if self.held_reports is None:
+            report()
+        else:
+            self.held_reports.append(report)
+
+    def run_held_reports(self) -> None:
+        held, self.held_reports = self.held_reports, []
+        for report in held:
+            report()
 
     def _current_gen_throughput(self, now: float) -> float:
         """last_gen_throughput, decayed to 0 once decode-stats stop arriving.

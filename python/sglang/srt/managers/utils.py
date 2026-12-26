@@ -382,6 +382,8 @@ class GenerationBatchResult:
             if self.dllm_output_ready is not None:
                 self.dllm_decision_ready = torch.cuda.Event()
                 self.dllm_decision_ready.record()
+        # a worker may pass the accept lengths as both: one copy serves both
+        accept_lens = self.accept_lens
         if pinned_ring is not None and copy_stream is not None:
             slot_idx = pinned_ring.next_slot()
             self.next_token_ids = pinned_ring.copy(
@@ -392,8 +394,15 @@ class GenerationBatchResult:
                     slot_idx, "accept_lens", self.accept_lens, copy_stream
                 )
             if self.block_accept_lens is not None:
-                self.block_accept_lens = pinned_ring.copy(
-                    slot_idx, "block_accept_lens", self.block_accept_lens, copy_stream
+                self.block_accept_lens = (
+                    self.accept_lens
+                    if self.block_accept_lens is accept_lens
+                    else pinned_ring.copy(
+                        slot_idx,
+                        "block_accept_lens",
+                        self.block_accept_lens,
+                        copy_stream,
+                    )
                 )
             if self.cap_lens is not None:
                 self.cap_lens = pinned_ring.copy(
@@ -406,7 +415,11 @@ class GenerationBatchResult:
                 self.accept_lens = _async_d2h(self.accept_lens)
 
             if self.block_accept_lens is not None:
-                self.block_accept_lens = _async_d2h(self.block_accept_lens)
+                self.block_accept_lens = (
+                    self.accept_lens
+                    if self.block_accept_lens is accept_lens
+                    else _async_d2h(self.block_accept_lens)
+                )
 
             if self.cap_lens is not None:
                 self.cap_lens = _async_d2h(self.cap_lens)

@@ -141,7 +141,13 @@ SGL_DEVICE uint8_t cvt_float_to_fp8_e4m3(float val) {
       mant3 = 0;
       exp8++;
     }
+#if defined(__gfx1250__)
+    // gfx1250 reads OCP E4M3FN: exponent field 15 is a normal binade (256..448);
+    // only its mantissa 7 (NaN) saturates to the max.
+    if (exp8 > kMaxExp || (exp8 == kMaxExp && mant3 > (kSaturate & 7))) return sign | kSaturate;
+#else
     if (exp8 >= kMaxExp) return sign | kSaturate;
+#endif
   }
   return sign | (static_cast<uint8_t>(exp8) << 3) | mant3;
 }

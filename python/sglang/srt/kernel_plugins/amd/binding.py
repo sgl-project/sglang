@@ -710,6 +710,19 @@ def _install_forward(
     model.forward = forward
     # attention backends ask is_metadata_unread before building per-step metadata
     model._monokernel_unread_metadata = (served, spec.unread_metadata)
+    # bind_dspark_runtime reads the build: it may name a whole-round DSpark runtime
+    model._monokernel_built = built
+
+
+def built_monokernel(model: torch.nn.Module) -> Optional[Any]:
+    """The build --enable-amd-monokernel installed on model, or None."""
+    return getattr(model, "_monokernel_built", None)
+
+
+def amd_monokernel_enabled() -> bool:
+    """Whether this server runs with --enable-amd-monokernel."""
+    selection = _selection()
+    return selection is not None and selection[1] == FLAG
 
 
 def _format_steps(keys: Iterable[ShapeKey]) -> str:
