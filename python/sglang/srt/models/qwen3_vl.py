@@ -612,6 +612,19 @@ class Qwen3VLMoeVisionModel(nn.Module):
                 for layer_idx in range(vision_config.depth)
             ]
         )
+        self._init_mergers(vision_config, norm_layer, head_dim, quant_config, prefix)
+
+        self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
+        self._pos_embed_load_version = 0
+        self._geometry_cache: Optional[BoundedVisionGeometryCache] = None
+        if self.pp_group.is_first_rank:
+            self._geometry_cache = BoundedVisionGeometryCache()
+            for param in self.pos_embed.parameters():
+                _wrap_param_weight_loader(param, self.clear_geometry_cache)
+        self.graph_runners = graph_runners_dict[self.device.type](self)
+
+    def _init_mergers(self, vision_config, norm_layer, head_dim, quant_config, prefix):
+        use_data_parallel = self.use_data_parallel
         self.merger = Qwen3VLMoeVisionPatchMerger(
             dim=vision_config.out_hidden_size,
             context_dim=self.hidden_size,
@@ -641,15 +654,6 @@ class Qwen3VLMoeVisionModel(nn.Module):
                 for layer_idx in range(len(self.deepstack_visual_indexes))
             ]
         )
-
-        self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
-        self._pos_embed_load_version = 0
-        self._geometry_cache: Optional[BoundedVisionGeometryCache] = None
-        if self.pp_group.is_first_rank:
-            self._geometry_cache = BoundedVisionGeometryCache()
-            for param in self.pos_embed.parameters():
-                _wrap_param_weight_loader(param, self.clear_geometry_cache)
-        self.graph_runners = graph_runners_dict[self.device.type](self)
 
     def clear_geometry_cache(self) -> None:
         self._pos_embed_load_version += 1
@@ -1437,21 +1441,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         if should_skip_vision_tower(config):
             self.visual = None
         else:
-            vision_quant_config = resolve_vision_quant_config(
-                quant_config,
-                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
-                preserved_types=(ModelSlimConfig,),
-                preserved_name_mapper=Qwen3VLForConditionalGeneration.hf_to_sglang_mapper,
-            )
             # MoE and Qwen3.5 keep only the text config in self.config.
             self.vision_config = config.vision_config
-            self.visual = Qwen3VLMoeVisionModel(
-                self.vision_config,
-                quant_config=vision_quant_config,
-                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                prefix=add_prefix("model.visual", prefix),
-                use_data_parallel=self.use_data_parallel,
-            )
+            self.visual = self._build_vision_encoder(config, quant_config, prefix)
 
         # TODO: make it more elegant
         if language_model_cls is Qwen3LLMModel:
@@ -1524,6 +1516,21 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+    def _build_vision_encoder(self, config, quant_config, prefix):
+        vision_quant_config = resolve_vision_quant_config(
+            quant_config,
+            vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            preserved_types=(ModelSlimConfig,),
+            preserved_name_mapper=Qwen3VLForConditionalGeneration.hf_to_sglang_mapper,
+        )
+        return Qwen3VLMoeVisionModel(
+            self.vision_config,
+            quant_config=vision_quant_config,
+            norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+            prefix=add_prefix("model.visual", prefix),
+            use_data_parallel=self.use_data_parallel,
+        )
 
     def video_embedding_bytes_per_token(self) -> int:
         # The weights' element size; a quantized tower can only make this an underestimate.
