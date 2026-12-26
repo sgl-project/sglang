@@ -20,6 +20,28 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
+def test_workspace_replacement_invalidates_head():
+    """Only a live prefix in the same allocation can skip dequantization."""
+    buf = SparsePrefillKVBuffer(torch.device("cpu"))
+    source = (123, 456, 2)
+    for size, dtype in (
+        (4, torch.bfloat16),
+        (4, torch.float8_e4m3fn),
+        (8, torch.float8_e4m3fn),
+        (8, torch.bfloat16),
+    ):
+        rows, reused = buf.get_with_head(size, source, dtype=dtype)
+        assert not reused and rows.dtype == dtype
+        rows[:2].copy_(torch.ones_like(rows[:2], dtype=torch.bfloat16))
+        same, reused = buf.get_with_head(3, source, dtype=dtype)
+        assert reused and same.data_ptr() == rows.data_ptr()
+        assert (same[:2].float() == 1).all()
+
+    buf.forget_head()
+    _, reused = buf.get_with_head(3, source)
+    assert not reused
+
+
 def test_shared_compressed_dequant_lifetime():
     device = "cuda"
     obj = object.__new__(backend.DeepseekV4AttnBackend)

@@ -1366,6 +1366,7 @@ class DeepseekV4AttnBackend(
     needs_cpu_seq_lens: bool = False
     trtllm_attn: bool = False
     mega_attn: bool = False
+    _fp8_mega_prefill: bool = False
     enable_decode_dp_for_prefill_cp: bool = False
     metadata_type = DSV4Metadata
 
@@ -4899,8 +4900,9 @@ class DeepseekV4AttnBackend(
         cos_sin_cache: Optional[torch.Tensor] = None,
         use_cutedsl_h16: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """Gathers each request's SWA window and c4/c128 cache into a flat bf16
-        workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
+        """Gathers each request's SWA window and c4/c128 cache into a flat bf16 (or,
+        for MegaAttention, optionally e4m3) workspace that flash_mla_sparse_fwd reads
+        through per-query rebased indices."""
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
@@ -4917,8 +4919,18 @@ class DeepseekV4AttnBackend(
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
+        # FlashMLA dispatches on the gathered KV dtype, not the cache format.
+        # Check the packed head count actually passed to the kernel.
+        use_fp8_ws = (
+            cos_sin_cache is not None
+            and self._fp8_mega_prefill
+            and q_flat.shape[1] == 64
+        )
+        ws_dtype = fp8_dtype if use_fp8_ws else torch.bfloat16
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
+            workspace = self.sparse_prefill_kv_buffer.get(
+                cache.swa_token_ids.shape[0], dtype=ws_dtype
+            )
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
             swa_slice = workspace
@@ -4948,6 +4960,7 @@ class DeepseekV4AttnBackend(
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        dtype=ws_dtype,
                     )
                 )
                 if not compressed_filled:

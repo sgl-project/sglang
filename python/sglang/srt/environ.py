@@ -2346,6 +2346,9 @@ class Envs:
     # only way to ask; on separate-KV it is the reverse -- --kv-cache-dtype
     # picks the buffer dtype and this switch is inert.
     SGLANG_DSV4_UNIFIED_KV_FP8 = EnvBool(False)
+    # V4.1 MegaAttention: gather the sparse-prefill workspace as unit-scale
+    # e4m3 (64 heads, interleaved KV, sgl-project/FlashMLA#29).
+    SGLANG_DSV41_FP8_PREFILL_WORKSPACE = EnvBool(False)
     # ROCm gfx950, DeepSeek-V4 128x128 block-fp8 dense linears: run the GEMM as
     # aiter's e8m0 mxscale bpreshuffle (flydsl) instead of the fp32-scale
     # CK/asm/triton bpreshuffle. The weight bytes are shared; only an e8m0 copy

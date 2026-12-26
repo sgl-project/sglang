@@ -75,6 +75,13 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             rows_per_request=self.speculative_num_draft_tokens or 1,
         )
         self._packed_query: Optional[torch.Tensor] = None
+        # Only the current FlashMLA kernels accept unit-scale e4m3 KV. The
+        # block-split layout selects use_legacy=True in _forward_mega_prefill.
+        self._fp8_mega_prefill = (
+            envs.SGLANG_DSV41_FP8_PREFILL_WORKSPACE.get()
+            and self.is_dsv41
+            and self._swa_interleaved
+        )
 
     def packed_query_buffer(
         self, rows: int, padded_heads: int, dtype: torch.dtype

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.flash_mla_interface import (
     flash_mla_mega_decode,
     flash_mla_mega_prefill,
@@ -20,6 +21,7 @@ from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
     pack_query,
     quantize_wo_a,
 )
+from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import SparsePrefillKVBuffer
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -174,6 +176,106 @@ class TestMegaAttention(CustomTestCase):
                     error.item() / expected.square().mean().sqrt().item(), 0.04
                 )
 
+    def test_fp8_mega_prefill(self):
+        """Gather real V4.1 pages into the workspace consumed by FlashMLA."""
+        torch.manual_seed(73)
+        n = 64
+        pos = torch.arange(n, device="cuda", dtype=torch.int32)
+        lens = torch.tensor([n], device="cuda", dtype=torch.int32)
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([n]),
+            seq_lens=lens,
+            extend_seq_lens=lens,
+            extend_seq_lens_cpu=[n],
+            req_pool_indices=pos[:1],
+        )
+        core = SimpleNamespace(
+            positions=pos,
+            seq_lens_casual=pos + 1,
+            request_window_layout=None,
+            page_table=torch.zeros(n, 1, dtype=torch.int32, device="cuda"),
+            sparse_raw_indices=lambda ratio: pos.repeat(n, 1),
+        )
+
+        def rows(count, width):
+            return (
+                torch.randn(count, width, 512, device="cuda", dtype=torch.bfloat16) / 4
+            )
+
+        q = rows(n, 64)
+        angle = pos[:, None] / torch.arange(1, 33, device="cuda")[None, :]
+        rope = torch.cat((angle.cos(), angle.sin()), dim=1)
+        # The two layers share compressed KV, but have different SWA pages.
+        swa = quantize_k_cache_v41(rows(2, n))
+        extra = interleave_pages(quantize_k_cache_v41_fp4(rows(1, n)), n, 256, 32)
+
+        def run(ratio, enabled, *, interleaved=True, heads=64):
+            with envs.SGLANG_DSV41_FP8_PREFILL_WORKSPACE.override(enabled):
+                backend = mega_backend(n, interleaved=interleaved)
+            pages = interleave_pages(swa, n, 512, 16) if interleaved else swa
+            pool = SimpleNamespace(
+                get_swa_key_layout=lambda: (
+                    KVLayout.V41_NEW if interleaved else KVLayout.V41
+                ),
+                get_swa_key_buffer_radix=lambda i: pages[i : i + 1],
+                get_swa_key_page_size=lambda: n,
+                full_to_swa_index_mapping=pos.long(),
+                get_extra_key_layout=lambda i: KVLayout.V41_FP4_NEW,
+                get_extra_key_page_size=lambda i: n,
+                get_extra_key_buffer=lambda i: extra,
+            )
+            backend.req_to_token = pos[None, :]
+            backend.token_to_kv_pool = pool
+            backend.softmax_scale = 512**-0.5
+            backend.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(backend.device)
+            backend.forward_metadata = SimpleNamespace(
+                sparse_prefill_cache=None, late_layer_tail=None
+            )
+            packed = pack_query(q, heads).unsqueeze(1)
+            outputs = []
+            for layer in range(2):
+                result = backend._forward_prefill_sparse(
+                    q=packed,
+                    layer_id=layer,
+                    compress_ratio=ratio,
+                    forward_batch=batch,
+                    token_to_kv_pool=pool,
+                    core_attn_metadata=core,
+                    attn_sink=torch.zeros(heads, device="cuda"),
+                    cos_sin_cache=rope,
+                )
+                outputs.append(unpack_output(*result))
+            workspace = backend.sparse_prefill_kv_buffer._buffer
+            self.assertEqual(
+                workspace.shape, (n + (n // ratio if ratio else 0), 1, 512)
+            )
+            return workspace, torch.cat(outputs)
+
+        for interleaved, heads in ((False, 64), (True, 128)):
+            workspace, _ = run(0, True, interleaved=interleaved, heads=heads)
+            self.assertEqual(workspace.dtype, torch.bfloat16)
+        for ratio in (0, 1, 2):
+            with self.subTest(ratio=ratio):
+                bf16, ref = run(ratio, False)
+                try:
+                    fp8, actual = run(ratio, True)
+                except RuntimeError as exc:
+                    if "sgl-project/FlashMLA#29" in str(exc):
+                        self.skipTest(str(exc))
+                    raise
+                self.assertEqual(bf16.dtype, torch.bfloat16)
+                self.assertEqual(fp8.dtype, torch.float8_e4m3fn)
+                self.assertEqual(fp8.nbytes * 2, bf16.nbytes)
+                expected = bf16.to(fp8.dtype)
+                self.assertTrue(
+                    torch.equal(fp8.view(torch.uint8), expected.view(torch.uint8))
+                )
+                cosine = torch.nn.functional.cosine_similarity(
+                    actual.flatten(1), ref.flatten(1)
+                )
+                self.assertGreater(cosine.min().item(), 0.99)
+                self.assertLess(((actual - ref).norm() / ref.norm()).item(), 0.1)
+
     def test_mega_kernels_leave_q_unchanged(self):
         torch.manual_seed(789)
         tokens, topk, extra_topk, page = 48, 128, 512, 64
@@ -279,9 +381,11 @@ class _MegaQueryLayer:
         return q
 
 
-def mega_backend(max_rows):
+def mega_backend(max_rows, *, interleaved=True):
     # DeepseekV4MegaAttnBackend.__init__ over a base class that sets only what it reads.
     def base_init(self, model_runner, **kwargs):
+        self.is_dsv41 = True
+        self._swa_interleaved = interleaved
         self.device = torch.device("cuda")
         self.speculative_num_draft_tokens = None
 
@@ -292,6 +396,48 @@ def mega_backend(max_rows):
         ),
     ):
         return DeepseekV4MegaAttnBackend(SimpleNamespace(max_running_requests=1))
+
+
+class TestMegaWorkspace(CustomTestCase):
+    def test_old_wheel_error(self):
+        args = dict(
+            q=torch.empty(1, 64, 512),
+            kv=torch.empty(1, 1, 512, dtype=torch.float8_e4m3fn),
+            indices=None,
+            positions=None,
+            cos_sin_cache=None,
+            softmax_scale=1.0,
+            use_legacy=False,
+        )
+        with patch(
+            "sglang.kernels.ops.attention.flash_mla_interface._mega.prefill"
+        ) as prefill:
+            prefill.side_effect = RuntimeError(
+                "kv must have dtype ScalarType::BFloat16"
+            )
+            with self.assertRaisesRegex(RuntimeError, "FlashMLA#29"):
+                flash_mla_mega_prefill(**args)
+            prefill.side_effect = RuntimeError("unrelated kernel failure")
+            with self.assertRaisesRegex(RuntimeError, "unrelated kernel failure"):
+                flash_mla_mega_prefill(**args)
+
+    def test_unsupported_fp8_combinations(self):
+        for heads, legacy, norm in (
+            (128, False, False),
+            (64, True, False),
+            (64, False, True),
+        ):
+            with self.assertRaisesRegex(ValueError, "FP8 MegaAttention"):
+                flash_mla_mega_prefill(
+                    torch.empty(1, heads, 512),
+                    torch.empty(1, 1, 512, dtype=torch.float8_e4m3fn),
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    use_legacy=legacy,
+                    enable_q_norm=norm,
+                )
 
 
 def poison_allocator(rows, padded_heads):

@@ -537,6 +537,41 @@ class TestV41KVDequant(CustomTestCase):
     def _gather_ref(self, dequant, pages, page_size, ids):
         return dequant(pages, page_size).view(-1, 512)[ids.long()].unsqueeze(1)
 
+    @unittest.skipIf(is_hip(), "FP8 workspace is for CUDA MegaAttention")
+    def test_fp8_workspace(self):
+        # Cover both encodings and both page arrangements, including padding,
+        # non-monotonic ids, saturation, subnormals and a masked tail.
+        g = torch.Generator(device="cuda").manual_seed(42)
+        ids = torch.tensor(
+            [5, 1, 0, 4, 2, 5, 3, 6, 7], device="cuda", dtype=torch.int32
+        )
+        k = random_rows(8, g).view(4, 2, 512)
+        k[0, 0, :32] = 1024
+        k[0, 0, 32:64] = -1024
+        k[0, 1, :32] = 2.0**-9
+        for layout, (quant, dequant) in CASES.items():
+            with self.subTest(layout=layout.name):
+                pages = quant(k, page_bytes=layout.page_bytes(2))
+                expected = self._gather_ref(dequant, pages, 2, ids)
+                expected = expected.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+                raw = torch.full(
+                    (len(ids) + 2, 1, 512), 123, device="cuda", dtype=torch.uint8
+                )
+                out = raw[1:-1].view(torch.float8_e4m3fn)
+                got = dequantize_k_cache_paged_dsv4(
+                    pages, ids, 2, out=out, layout=layout
+                )
+                self.assertEqual(got.data_ptr(), out.data_ptr())
+                self.assertTrue(torch.equal(raw[1:-1], expected.view(torch.uint8)))
+                self.assertTrue((raw[[0, -1]] == 123).all())
+                empty = out[:0]
+                self.assertIs(
+                    dequantize_k_cache_paged_dsv4(
+                        pages, ids[:0], 2, out=empty, layout=layout
+                    ),
+                    empty,
+                )
+
     def test_quantized_pages(self):
         g = torch.Generator(device="cuda").manual_seed(0)
         for layout, (quant, dequant) in CASES.items():
