@@ -46,6 +46,7 @@ STAGE_LEVEL: dict[Stage, Level] = {
     Stage.POOLS: Level.WARM_RESTART,
     Stage.BACKENDS: Level.MODEL_FORWARD,
     Stage.GRAPHS: Level.MODEL_FORWARD,
+    Stage.WORKER_STATE: Level.WARM_RESTART,
     Stage.POST_CAPTURE: Level.WARM_RESTART,
     Stage.SCHED_INIT: Level.WARM_RESTART,
     Stage.SERVE: Level.RUNTIME,
