@@ -651,3 +651,19 @@ register_op(
     spec.CUDA_SM9X_SM10X,
     module="clover_gdn_triton",
 )
+
+# Inkling2's gated decode on gfx950: the Triton backend dispatches it at every decode
+# batch on global and window layers (a serving A/B); the global layers' bf16 partials
+# run in HIP, the kernel registered after it.
+register_op(
+    "attention.inkling2_split_decode_attention",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.inkling2_decode_split_hip:split_decode_attention",
+)
+register_op(
+    "attention.inkling2_split_decode_partials_gfx950",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.inkling2_decode_split_gfx950:partials",
+)

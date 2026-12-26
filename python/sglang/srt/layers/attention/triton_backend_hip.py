@@ -26,6 +26,24 @@ _DECODE_SPLIT_MIN_TOKENS = 32
 _DECODE_SPLIT_MAX = 128
 
 
+def should_use_split_decode(
+    *, is_inkling2, is_gfx95, deterministic, dcp_size, kv_cache_dtype, model_dtype
+) -> bool:
+    """Whether Inkling2's gated decode takes the split-KV kernel, on global and window
+    layers at every batch size: per-call timing on gfx950 favours it or ties. Tuned on
+    gfx950 only; it reads 16-bit keys without scales, in q's dtype (the model's);
+    deterministic mode, decode context parallelism and a KV dtype other than the
+    model's keep decode_attention_fwd."""
+    return (
+        is_inkling2
+        and is_gfx95
+        and not deterministic
+        and dcp_size == 1
+        and kv_cache_dtype in (torch.bfloat16, torch.float16)
+        and kv_cache_dtype == model_dtype
+    )
+
+
 def _windows_every_layer(hf_config) -> bool:
     from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
 
@@ -104,6 +122,16 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         # KV splits of 32 keys, up to 128 per request (swept on MI350X)
         backend.decode_split_min_tokens = _DECODE_SPLIT_MIN_TOKENS
         backend.max_kv_splits = max(backend.max_kv_splits, _DECODE_SPLIT_MAX)
+    is_inkling2 = arch.startswith(INKLING2_ARCHS)
+    # only Inkling2 reads the runner's dtypes: other runners need not carry them
+    backend.use_split_decode = is_inkling2 and should_use_split_decode(
+        is_inkling2=is_inkling2,
+        is_gfx95=is_gfx95_supported(),
+        deterministic=backend.enable_deterministic,
+        dcp_size=backend.dcp_size,
+        kv_cache_dtype=model_runner.kv_cache_dtype,
+        model_dtype=model_runner.dtype,
+    )
     # the sub-pool's window is w - 1 keys behind the new token; decode reads all w
     window = getattr(
         getattr(model_runner.model_config.hf_config, "text_config", None),
@@ -325,6 +353,93 @@ def _fill_full_cg_extend_window_out_cache_loc(backend, forward_batch, name, in_c
         buf[:n].copy_(backend.runner_ids.write_ids(forward_batch, name))
     buf[n:].zero_()
     return buf[:n]
+
+
+def takes_split_decode(
+    backend,
+    *,
+    layer,
+    forward_batch,
+    rel_bias,
+    gate_sink,
+    return_lse,
+    logits_soft_cap,
+    sinks,
+):
+    """Whether forward_decode takes forward_split_decode: Inkling2 decode (one query
+    per request, relative bias, gate + sink epilogue) where use_split_decode holds.
+    decode_attention_fwd stays for logits soft-capping, attention sinks without the
+    gate, LSE outputs and scaled KV."""
+    if not backend.use_split_decode:
+        return False
+    return (
+        rel_bias is not None
+        and gate_sink is not None
+        and not return_lse
+        and sinks is None
+        and not logits_soft_cap
+        and layer.k_scale is None
+        and forward_batch.forward_mode.is_decode()
+    )
+
+
+def forward_split_decode(
+    backend, *, q, o, layer, kv_indptr, kv_indices, rel_bias, gate_sink
+):
+    """Inkling2's gated decode attention on the split-KV kernel; returns o. Global
+    layers take the 3-wave launch (GLOBAL_* in inkling2_decode_split_hip) with its
+    bf16 partials in the gfx950 HIP kernel, the entry point picked by partials_kernel;
+    window layers keep 64-key blocks, 2 stages and the Triton partials: the pick is
+    built on the global layers' split plan."""
+    from sglang.kernels.ops.attention.inkling2_decode_split_gfx950 import (
+        partials_kernel,
+    )
+    from sglang.kernels.ops.attention.inkling2_decode_split_hip import (
+        GLOBAL_BLOCK_N,
+        GLOBAL_NUM_STAGES,
+        GLOBAL_WAVES_PER_EU,
+        plan_splits,
+        split_decode_attention,
+    )
+
+    tokens = q.shape[0]
+    is_window = layer.sliding_window_size is not None and layer.sliding_window_size > -1
+    launch = (
+        dict(num_stages=2)
+        if is_window
+        else dict(
+            num_stages=GLOBAL_NUM_STAGES,
+            block_n=GLOBAL_BLOCK_N,
+            waves_per_eu=GLOBAL_WAVES_PER_EU,
+        )
+    )
+    num_splits = plan_splits(
+        is_window=is_window,
+        batch=tokens,
+        kv_heads=layer.tp_k_head_num,
+        extent=rel_bias.shape[2],
+        num_cus=backend.device_core_count,
+    )
+    if not is_window:
+        launch["hip_partials"] = partials_kernel(
+            num_programs=num_splits * layer.tp_k_head_num * tokens,
+            num_cus=backend.device_core_count,
+        )
+    split_decode_attention(
+        q=q.view(tokens, layer.tp_q_head_num, layer.qk_head_dim),
+        k_buf=backend.kv_layers.read(layer.layer_id).key(),
+        v_buf=backend.kv_layers.read(layer.layer_id).value(),
+        o=o.view(tokens, layer.tp_q_head_num, layer.v_head_dim),
+        kv_indptr=kv_indptr,
+        kv_indices=kv_indices,
+        rel_bias=rel_bias,
+        gate=gate_sink[0],
+        sinks=gate_sink[1],
+        sm_scale=layer.scaling,
+        num_splits=num_splits,
+        **launch,
+    )
+    return o
 
 
 def takes_rel_extend(backend, rel_bias, sinks, layer):
