@@ -2737,5 +2737,142 @@ def test_qsa_large_fp8_prefill_float_reference(head_dim, heads):
         torch.testing.assert_close(actual[row].double(), expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.fixture(scope="module")
+def _qsa_1m_stride_req_to_token():
+    """Allocate one 1M-stride req_to_token table shared by high-row tests."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 12 * 1024**3:
+        pytest.skip("Needs >= 12 GiB free VRAM to allocate 1M-stride req_to_token")
+
+    req_stride = 1_048_640
+    table = torch.empty((2049, req_stride), dtype=torch.int32, device="cuda")
+    yield table
+    del table
+
+
+@pytest.mark.parametrize("req_row", [2047, 2048])
+@pytest.mark.parametrize("req_idx_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("zero_fill_cols", [0, 64])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qsa_compact_kv_high_request_row_int32_offset(
+    _qsa_1m_stride_req_to_token,
+    req_row,
+    req_idx_dtype,
+    zero_fill_cols,
+    cache_dtype,
+):
+    """Regression test: req * req_stride must use int64 in _compact_kv.
+
+    At 1M context (req_stride = 1_048_640), int32 req_indices >= 2048 overflow
+    signed int32 (2048 * 1_048_640 = 2_147_614_720 > 2^31 - 1) under CUDA graph
+    replay where request indices are stored as int32.
+    """
+    if cache_dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (
+        8,
+        9,
+    ):
+        pytest.skip("FP8 requires SM89+")
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    heads, dim, topk = 2, 256, 32
+    pad_cols = zero_fill_cols if zero_fill_cols > 0 else topk
+    req_to_token = _qsa_1m_stride_req_to_token
+
+    row0 = req_row - 1
+    row1 = req_row
+    slots0 = torch.arange(10, 10 + topk, dtype=torch.int32, device=device)
+    slots1 = torch.arange(50, 50 + topk, dtype=torch.int32, device=device)
+    req_to_token[row0, :topk] = slots0
+    req_to_token[row1, :topk] = slots1
+
+    k_base = torch.randn((100, heads, dim), dtype=torch.bfloat16, device=device)
+    v_base = torch.randn((100, heads, dim), dtype=torch.bfloat16, device=device)
+    k_cache = k_base.to(cache_dtype)
+    v_cache = v_base.to(cache_dtype)
+
+    req_indices = torch.tensor([row0, row1], dtype=req_idx_dtype, device=device)
+    indices = (
+        torch.arange(topk, dtype=torch.int32, device=device)
+        .view(1, topk)
+        .expand(2, topk)
+        .contiguous()
+    )
+    seq_lens = torch.tensor([topk, topk], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, pad_cols, 2 * pad_cols], dtype=torch.int32, device=device)
+    out_k = torch.full(
+        (2 * pad_cols, heads, dim), 7.0, dtype=torch.bfloat16, device=device
+    )
+    out_v = torch.full(
+        (2 * pad_cols, heads, dim), -7.0, dtype=torch.bfloat16, device=device
+    )
+
+    def launch():
+        qwen_sparse_kv_extraction_compact_triton(
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_indices,
+            indices,
+            seq_lens,
+            cu_k,
+            out_k,
+            out_v,
+            batch=2,
+            topk=topk,
+            zero_fill_cols=zero_fill_cols,
+        )
+
+    launch()
+    torch.cuda.synchronize()
+
+    def assert_matches(expected_slots0, expected_slots1):
+        for batch_idx, exp_slots in enumerate((expected_slots0, expected_slots1)):
+            base = batch_idx * pad_cols
+            ref_k = k_cache[exp_slots.long()].to(torch.bfloat16)
+            ref_v = v_cache[exp_slots.long()].to(torch.bfloat16)
+            torch.testing.assert_close(out_k[base : base + topk], ref_k, rtol=0, atol=0)
+            torch.testing.assert_close(out_v[base : base + topk], ref_v, rtol=0, atol=0)
+            if zero_fill_cols > 0:
+                tail_k = out_k[base + topk : base + pad_cols]
+                tail_v = out_v[base + topk : base + pad_cols]
+                torch.testing.assert_close(
+                    tail_k, torch.zeros_like(tail_k), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    tail_v, torch.zeros_like(tail_v), rtol=0, atol=0
+                )
+
+    assert_matches(slots0, slots1)
+
+    # Also verify CUDA Graph capture at safe rows [2046, 2047] followed by
+    # in-place int32 metadata update to [2047, 2048] and replay.
+    if req_row == 2048 and req_idx_dtype == torch.int32:
+        slots_safe = torch.arange(2, 2 + topk, dtype=torch.int32, device=device)
+        req_to_token[2046, :topk] = slots_safe
+        req_indices.copy_(torch.tensor([2046, 2047], dtype=torch.int32, device=device))
+        out_k.fill_(3.0)
+        out_v.fill_(-3.0)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        torch.cuda.current_stream().wait_stream(stream)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+
+        req_indices.copy_(torch.tensor([2047, 2048], dtype=torch.int32, device=device))
+        out_k.fill_(5.0)
+        out_v.fill_(-5.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_matches(slots0, slots1)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

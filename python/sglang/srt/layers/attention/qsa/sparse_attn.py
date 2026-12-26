@@ -958,7 +958,9 @@ def _compact_kv(
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
     length = tl.load(seq_lens + batch)
-    req = tl.load(req_indices + batch)
+    # 64-bit row offset: int32 req_indices * req_stride overflows signed int32
+    # once req >= 2048 at 1M context (req_stride >= 1,048,576).
+    req = tl.load(req_indices + batch).to(tl.int64)
     pack_start = tl.load(cu_k + batch)
     valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
