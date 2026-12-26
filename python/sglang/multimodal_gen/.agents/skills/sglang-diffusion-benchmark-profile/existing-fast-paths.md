@@ -395,7 +395,7 @@ framework-specific optimization workflow.
   `--performance-mode memory` does so at every level, and FastH3 sets the tile
   cap to 0 (all of a rank's tiles).
 - Validation: `test/registered/kernels/ops/diffusion/test_minimax_h3_vae_output.py` and
-  `multimodal_gen/test/unit/test_minimax_h3_vae_fast_path.py`.
+  `multimodal_gen/test/cpu/test_minimax_h3_vae_fast_path.py`.
 - Workflow rule: if a `lossless` H3 decode trace still runs one decoder
   forward per tile, check the gate around the decode (`use_vae_fast_path`)
   and the config caps before proposing another kernel. If the temporal blend
