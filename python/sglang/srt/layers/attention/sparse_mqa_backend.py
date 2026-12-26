@@ -26,8 +26,10 @@ from typing import TYPE_CHECKING, Callable
 import msgspec
 import torch
 
+from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_text_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa.utils import kv_balanced_row_bounds
 from sglang.srt.layers.attention.graph_variants import (
     DSA_DENSE,
     DSA_SPARSE,
@@ -42,8 +44,9 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
+    get_is_capture_mode,
 )
-from sglang.srt.runtime_context import get_exec, get_memory
+from sglang.srt.runtime_context import get_exec, get_memory, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -53,6 +56,33 @@ logger = logging.getLogger(__name__)
 
 
 _MAX_SPARSE_FMHA_ROWS = 32768
+# Minimum query rows in an extend batch to shard indexer scoring + top-k across attn-TP.
+_TP_SPLIT_MIN_ROWS = 128
+
+
+def _is_mistral_large_5_flash_config(config) -> bool:
+    # Flash 422B uses logit-space router bias and non-shortcut MTP layers (Nano uses score-space / shortcut MTP).
+    return (
+        is_mistral_large_5_text_config(config)
+        and config.moe_router_bias_space == "logit"
+        and not config.mtp_shortcut_moe
+    )
+
+
+def _agree_tp_split_communicator(tp_group) -> bool:
+    if (
+        tp_group is None
+        or tp_group.world_size <= 1
+        or tp_group.cpu_group is None
+        or not torch.distributed.is_initialized()
+    ):
+        return False
+    local_ok = int(tp_group.get_available_pynccl_comm() is not None)
+    flag = torch.tensor([local_ok], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
+    )
+    return flag.item() == 1
 
 
 def _dense_prefix_rows(kv_len: int, q_len: int, topk: int) -> int:
@@ -178,6 +208,14 @@ class SparseMqaAttnBackend(AttentionBackend):
 
         self._decode: SparseMqaDecodeMetadata | None = None
         self._dense: tuple[torch.Tensor, torch.Tensor] | None = None
+        parallel = get_parallel()
+        self._enable_flash_tp_split: bool = (
+            _is_mistral_large_5_flash_config(text_config)
+            and parallel.attn_tp_size > 1
+            and not parallel.dcp_enabled
+            and parallel.attn_cp_size == 1
+            and _agree_tp_split_communicator(parallel.attn_tp_group)
+        )
 
     def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
         # Verify lengths exclude the proposed tokens. Unknown host lengths
@@ -589,8 +627,42 @@ class SparseMqaAttnBackend(AttentionBackend):
         num_rows = rows.requests.numel()
         slots = rows.requests.new_empty((num_rows, self.index_topk))
         chunk = _score_chunk_size(width)
-        for start in range(0, num_rows, chunk):
-            part = slice(start, start + chunk)
+        row_lo = 0
+        row_hi = num_rows
+        sizes = None
+        tp_group = None
+        if (
+            self._enable_flash_tp_split
+            and decode is None
+            and not self.ordered
+            and not forward_batch.forward_mode.is_decode()
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+            and forward_batch.extend_seq_lens_cpu is not None
+        ):
+            parallel = get_parallel()
+            tp_size = parallel.attn_tp_size
+            if num_rows >= max(tp_size, _TP_SPLIT_MIN_ROWS):
+                tp_group = parallel.attn_tp_group
+                bounds = kv_balanced_row_bounds(
+                    forward_batch.seq_lens_cpu,
+                    forward_batch.extend_seq_lens_cpu,
+                    num_rows,
+                    tp_size,
+                )
+                rank = parallel.attn_tp_rank
+                row_lo, row_hi = bounds[rank], bounds[rank + 1]
+                sizes = [hi - lo for lo, hi in zip(bounds, bounds[1:])]
+
+        local_slots = (
+            rows.requests.new_empty((row_hi - row_lo, self.index_topk))
+            if sizes is not None
+            else slots
+        )
+        for start in range(row_lo, row_hi, chunk):
+            end = min(row_hi, start + chunk)
+            part = slice(start, end)
+            dst = slice(start - row_lo, end - row_lo)
             requests = rows.requests[part]
             context_lens = rows.context_lens[part]
             if packed:
@@ -622,7 +694,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                     scores,
                     context_lens,
                     page_table[part],
-                    slots[part],
+                    local_slots[dst],
                     INDEX_PAGE,
                     decode.topk_plans[start // chunk],
                 )
@@ -631,7 +703,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                     scores,
                     context_lens,
                     page_table,
-                    slots[part],
+                    local_slots[dst],
                     INDEX_PAGE,
                     row_starts=starts[part],
                     row_to_batch=requests,
@@ -641,7 +713,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                     scores,
                     context_lens,
                     out_offsets=starts[part],
-                    out_indices=slots[part],
+                    out_indices=local_slots[dst],
                     row_starts=starts[part],
                     deterministic=self.ordered,
                 )
@@ -654,13 +726,13 @@ class SparseMqaAttnBackend(AttentionBackend):
                 pos = _deterministic_group_topk(
                     scores, context_lens, self.index_topk, None
                 )
-                slots[part] = self.req_to_token[
+                local_slots[dst] = self.req_to_token[
                     req[requests, None], pos.clamp_min(0)
                 ].masked_fill_(pos < 0, -1)
             else:
                 from flashinfer import top_k_page_table_transform
 
-                slots[part] = top_k_page_table_transform(
+                local_slots[dst] = top_k_page_table_transform(
                     scores,
                     self.req_to_token,
                     context_lens,
@@ -669,6 +741,8 @@ class SparseMqaAttnBackend(AttentionBackend):
                     dsa_graph_safe=True,
                 )
             del scores
+        if sizes is not None:
+            tp_group.all_gatherv(local_slots, sizes=sizes, output=slots)
         if fmha and not self.ordered:
             # Single-request FMHA uses identical logical offsets for K and V.
             return torch.stack((slots, slots), dim=1)
