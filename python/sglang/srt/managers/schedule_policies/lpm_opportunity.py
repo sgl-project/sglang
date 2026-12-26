@@ -1,7 +1,7 @@
 """Bounded-window opportunity estimates for cache-aware scheduling."""
 
 from array import array
-from itertools import chain
+from itertools import accumulate, chain
 
 import numpy as np
 
@@ -64,8 +64,37 @@ def competition_opportunity(requests, capacity, *, include_pairs=True):
     else:
         sequences = [tuple(chain(r.origin_input_ids, r.output_ids)) for r in requests]
     namespaces = [(r.extra_key, r.cache_salt) for r in requests]
+    offsets = None
+
+    def guaranteed_to_fit(left, right):
+        nonlocal offsets
+        if offsets is None:
+            offsets = list(accumulate(map(len, sequences), initial=0))
+        # Omit the longer endpoint. This bound can only shrink on a subinterval.
+        return (
+            min(offsets[right] - offsets[left], offsets[right + 1] - offsets[left + 1])
+            <= capacity
+        )
+
+    candidates = range(len(sequences))
+    if vectorized and not include_pairs:
+        # A matching prefix must also match its last eight tokens. Avoid copying
+        # and hashing 32 KiB per request for buckets that cannot contribute risk.
+        buckets = defaultdict(list)
+        for i, tokens in enumerate(sequences):
+            if len(tokens) >= PREFIX_TOKENS:
+                tail = tokens[PREFIX_TOKENS - 8 : PREFIX_TOKENS].tobytes()
+                buckets[namespaces[i], tail].append(i)
+        candidates = [
+            i
+            for bucket in buckets.values()
+            if len(bucket) > 1 and not guaranteed_to_fit(bucket[0], bucket[-1])
+            for i in bucket
+        ]
+
     groups = defaultdict(list)
-    for index, tokens in enumerate(sequences):
+    for index in candidates:
+        tokens = sequences[index]
         if len(tokens) >= PREFIX_TOKENS:
             head = tokens[:PREFIX_TOKENS]
             if vectorized:
@@ -126,6 +155,8 @@ def competition_opportunity(requests, capacity, *, include_pairs=True):
     pairs = []
     for positions in groups.values():
         for left, right in zip(positions, positions[1:]):
+            if not include_pairs and guaranteed_to_fit(left, right):
+                continue
             prefix = common(left, right, PREFIX_TOKENS)
             intervening = defaultdict(list)
             for index in range(left + 1, right):
