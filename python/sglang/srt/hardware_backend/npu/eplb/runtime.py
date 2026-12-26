@@ -25,6 +25,7 @@ from sglang.srt.hardware_backend.npu.eplb.exchange import (
     ExchangePlan,
     RotationBuffers,
     RotationPlan,
+    SingleRowRotation,
     _plan_exchange,
     plan_rotation,
     stage_exchange,
@@ -221,27 +222,28 @@ class NpuEplbRuntime:
         self.staging_rows = min(limit or spec.local_experts, spec.local_experts)
         self._weight_staging = adapter.create_temp_buffers(self.staging_rows)
         self.device = self._weight_staging[0].device
+        from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION
+
+        can_exchange = not self.log_metrics and _use_layer_batches(
+            world_size, ranks_per_node
+        )
+        soc = torch.npu.get_soc_version() if can_exchange else 0
+        # torch_npu assigns the Ascend 910C family SoC versions starting at 250.
+        self.use_grouped_p2p = 250 <= soc < ASCEND_950_SOC_VERSION
+        # Grouped P2P packs only the rows in a rotation. Keep the staging
+        # fields contiguous so larger moves can gather directly by peer.
         self._packed_fields = (
             _PackedExpertFields.create(
                 self._weight_staging,
                 ordered=order_submissions,
                 send_rows=spec.local_experts,
             )
-            if pack_small_fields
+            if pack_small_fields and not self.use_grouped_p2p
             else None
         )
-        from sglang.srt.hardware_backend.npu.utils import ASCEND_950_SOC_VERSION
-
-        # Packed staging views and per-expert metrics require the regular updater.
-        can_exchange = (
-            not self.log_metrics
-            and self._packed_fields is None
-            and _use_layer_batches(world_size, ranks_per_node)
+        self.use_all_to_all = (
+            soc >= ASCEND_950_SOC_VERSION and self._packed_fields is None
         )
-        soc = torch.npu.get_soc_version() if can_exchange else 0
-        self.use_all_to_all = soc >= ASCEND_950_SOC_VERSION
-        # torch_npu assigns the Ascend 910C family SoC versions starting at 250.
-        self.use_grouped_p2p = 250 <= soc < ASCEND_950_SOC_VERSION
         # Packing removes per-field P2P submissions even without an enqueue
         # fence. For AllToAllV it only pays off on the ordered decode path.
         self._rotation_buffers = (
@@ -265,7 +267,7 @@ class NpuEplbRuntime:
         buffers = self._rotation_buffers
         self.prefetch_route = (
             _RoutingTensors.allocate_layer(metadata)
-            if buffers is not None and buffers.send.size(0) == 2
+            if buffers is not None and buffers.send.size(0) >= 2
             else None
         )
         self._prefetched: tuple[int, WeightWriteback] | None = None
@@ -326,7 +328,13 @@ class NpuEplbRuntime:
                 if self._warm_rotation:
                     buffers = self._rotation_buffers
                     with self.device_module.stream(self._migration_stream):
-                        torch.cat(buffers.fields, dim=1, out=buffers.send)
+                        # One packed row warms the kernel without touching
+                        # the entire rotation capacity during the first plan.
+                        torch.cat(
+                            [field[:1] for field in buffers.fields],
+                            dim=1,
+                            out=buffers.send[:1],
+                        )
                     self._warm_rotation = False
                 if self.rank == 0 and error is None:
                     assert device_window is not None
@@ -454,12 +462,11 @@ class NpuEplbRuntime:
             source, target.physical_to_logical, lookahead=lookahead
         )
         routing.next_weights = plan
-        # Two-row rotations use both rows on every rank. A one-row rotation
-        # may leave ranks idle, but they must still agree on the next step.
+        # Pair only when every rank contributes at most one row. A locally
+        # idle rank must agree with ranks that have several rows to move.
         if (
             self.prefetch_route is None
-            or not isinstance(plan, RotationPlan)
-            or len(plan.indices) > 1
+            or not isinstance(plan, SingleRowRotation)
             or len(routing.host_rows) < 2
         ):
             return
@@ -472,6 +479,7 @@ class NpuEplbRuntime:
                 self.rank,
                 self.world_size,
                 self.spec.local_experts,
+                grouped_p2p=self.use_grouped_p2p,
             )
 
     def take_prefetched(self, step: int) -> WeightWriteback | None:
@@ -572,6 +580,7 @@ class NpuEplbRuntime:
                 self.world_size,
                 local,
                 packed_rows=buffers.send.size(0) if buffers is not None else 0,
+                grouped_p2p=self.use_grouped_p2p and buffers is not None,
             )
             if rotation is not None:
                 return rotation
@@ -630,7 +639,9 @@ class NpuEplbRuntime:
                     other_host.logical_to_physical.size(-1)
                 )
                 other_device.copy_from(other_host)
-                write_other = _make_weight_writeback(other, buffers.fields, later)
+                write_other = _make_weight_writeback(
+                    other, buffers.fields, later, grouped_p2p=self.use_grouped_p2p
+                )
                 self._prefetched = (
                     step,
                     _make_layer_writeback(
@@ -638,7 +649,9 @@ class NpuEplbRuntime:
                     ),
                 )
 
-            return _make_weight_writeback(weights, buffers.fields, rows)
+            return _make_weight_writeback(
+                weights, buffers.fields, rows, grouped_p2p=self.use_grouped_p2p
+            )
 
         rows = stage_exchange(
             weights,
@@ -650,7 +663,7 @@ class NpuEplbRuntime:
             on_submitted=on_submitted,
         )
         return _make_weight_writeback(
-            weights, self._weight_staging, rows, int8_scatter=self.use_grouped_p2p
+            weights, self._weight_staging, rows, grouped_p2p=self.use_grouped_p2p
         )
 
     def _stage_p2p(self, weights, plan: _P2PPlan, work_handles) -> WeightWriteback:

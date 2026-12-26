@@ -12,6 +12,13 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.eplb.expert_location_updater import _ChunkUtils
+from sglang.srt.hardware_backend.npu.eplb.transport import (
+    _HCCL_BATCH_OP_LIMIT,
+    _SMALL_FIELD_BYTES,
+)
+
+# Bound the local pack before the first P2P submission.
+_MAX_P2P_ROTATION_ROWS = 8
 
 
 class _Round(NamedTuple):
@@ -32,22 +39,30 @@ class RotationPlan(ExchangePlan):
     """Participating ranks replace singleton experts in place."""
 
 
+class SingleRowRotation(RotationPlan):
+    """At most one slot changes on each rank, so two layers can share a transfer."""
+
+
 def plan_rotation(
-    source, target, rank, world_size, local, *, packed_rows=1
+    source, target, rank, world_size, local, *, packed_rows=1, grouped_p2p=False
 ) -> RotationPlan | None:
     """Recognize a permutation of singleton experts from the shared CPU layout."""
     old, new = source.numpy(), target.numpy()
     changed = np.flatnonzero(old != new)
-    # Keep small swaps on the regular updater. All ranks must agree on pairing.
-    paired = packed_rows >= 2 and len(changed) == 2 * world_size
-    if not paired and not world_size // 2 < len(changed) <= world_size:
+    # P2P skips idle ranks. AllToAllV needs a majority to amortize the collective.
+    minimum = 2 if grouped_p2p else world_size // 2 + 1
+    if not minimum <= len(changed) <= max(1, packed_rows) * world_size:
         return None
     ranks = (changed // local).tolist()
-    if paired:
-        if any(owner != i // 2 for i, owner in enumerate(ranks)):
+    single = len(set(ranks)) == len(ranks)
+    if not single:
+        if grouped_p2p:
+            if np.bincount(ranks).max() > packed_rows:
+                return None
+        elif len(changed) != 2 * world_size or any(
+            owner != i // 2 for i, owner in enumerate(ranks)
+        ):
             return None
-    elif len(set(ranks)) != len(ranks):
-        return None
     outgoing, incoming = old[changed], new[changed]
     if (np.bincount(old)[outgoing] != 1).any():
         return None
@@ -58,16 +73,18 @@ def plan_rotation(
 
     send, recv = [0] * world_size, [0] * world_size
     indices, rows = [], []
-    if paired:
+    if not single:
         # Reject local copies on every rank before building the local plan.
         if any(owners[e] == dst for e, dst in destinations.items()):
             return None
 
         # Group by peer and use the expert ID to break ties on both ends.
+        local_indices = [i for i, owner in enumerate(ranks) if owner == rank]
+
         def ordered_slots(experts, peers):
             return sorted(
                 (peers[experts[i]], experts[i], int(changed[i]) % local)
-                for i in (2 * rank, 2 * rank + 1)
+                for i in local_indices
             )
 
         for peer, _, slot in ordered_slots(outgoing, destinations):
@@ -84,7 +101,8 @@ def plan_rotation(
         indices.append(slot)
         rows.append((0, slot))
     span = slice(0, len(rows))
-    return RotationPlan([_Round(send, recv, span, span)], indices, len(indices), rows)
+    kind = SingleRowRotation if single else RotationPlan
+    return kind([_Round(send, recv, span, span)], indices, len(indices), rows)
 
 
 class RotationBuffers(NamedTuple):
@@ -102,7 +120,12 @@ class RotationBuffers(NamedTuple):
         scratch = max(staging, key=torch.Tensor.numel).view(-1)
         if len(widths) < 2 or scratch.numel() < 2 * width:
             return None
-        rows = min(2, scratch.numel() // (2 * width))
+        # Bound the per-layer pack. The two-layer prefetch still uses only
+        # one row per layer, regardless of the staging budget.
+        rows = min(
+            2 if use_all_to_all else _MAX_P2P_ROTATION_ROWS,
+            scratch.numel() // (2 * width),
+        )
         send, recv = scratch[: 2 * rows * width].view(2 * rows, width).split(rows)
         return cls(send, recv, recv.split(widths, dim=1), use_all_to_all)
 
@@ -171,8 +194,13 @@ def _exchange_rows(send, recv, send_splits, recv_splits, group, *, use_all_to_al
         )
         return [work]
 
-    # Each peer's rows are contiguous, including two layers sent to one peer.
     ops = []
+    _append_peer_ops(ops, send, recv, send_splits, recv_splits, group)
+    return dist.batch_isend_irecv(ops) if ops else []
+
+
+def _append_peer_ops(ops, send, recv, send_splits, recv_splits, group):
+    # Each peer's rows are contiguous, including two layers sent to one peer.
     for op, rows, splits in (
         (dist.isend, send, send_splits),
         (dist.irecv, recv, recv_splits),
@@ -182,7 +210,6 @@ def _exchange_rows(send, recv, send_splits, recv_splits, group, *, use_all_to_al
             if count:
                 ops.append(dist.P2POp(op, rows[start : start + count], peer, group))
                 start += count
-    return dist.batch_isend_irecv(ops) if ops else []
 
 
 def _ordered_moves(comm_ranks, world_size, by_pair):
@@ -381,12 +408,28 @@ def stage_exchange(
         else:
             source = slice(recv_rows.stop, recv_rows.stop + count)
         selection = picks[send_rows] if count > 1 else None
+        # Start large weights as soon as each gather is ready. Submit the
+        # small scale, offset and bias rows in one batch without packing.
+        batch_small = (
+            not use_all_to_all
+            and 2 * len(send_splits) * len(weights) <= _HCCL_BATCH_OP_LIMIT
+        )
+        small_ops = []
+        first_small = None
         for i, (weight, buffer) in enumerate(zip(weights, buffers, strict=True)):
             for work in pending[i]:
                 work.wait()
             send = weight[source] if count == 1 else buffer[source]
             if selection is not None:
                 torch.index_select(weight, 0, selection, out=send)
+            if batch_small and weight.size(1) <= _SMALL_FIELD_BYTES:
+                if first_small is None:
+                    first_small = i
+                _append_peer_ops(
+                    small_ops, send, buffer[recv_rows], send_splits, recv_splits, group
+                )
+                pending[i] = []
+                continue
             pending[i] = _exchange_rows(
                 send,
                 buffer[recv_rows],
@@ -395,6 +438,9 @@ def stage_exchange(
                 group,
                 use_all_to_all=use_all_to_all,
             )
+        if first_small is not None and small_ops:
+            # Wait on the whole batch before reusing its first field.
+            pending[first_small] = dist.batch_isend_irecv(small_ops)
     # All ranks have the same round order. Once the last field is enqueued
     # locally, overlap routing H2D with the outstanding transfers.
     try:

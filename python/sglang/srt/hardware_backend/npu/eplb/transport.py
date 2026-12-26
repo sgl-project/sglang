@@ -13,6 +13,8 @@ from sglang.srt.environ import envs
 
 # Per-peer warmup payload in bytes, independent of HCCL buffer capacity.
 _EPLB_WARMUP_BYTES_PER_PEER = 4 << 20
+# Scale and bias rows up to this size can share a P2P submission.
+_SMALL_FIELD_BYTES = 64 * 1024
 
 
 # Forward votes use a Gloo group separate from the background plan exchange.

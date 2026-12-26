@@ -27,7 +27,10 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 import torch
 import torch.distributed as dist
 
-from sglang.srt.hardware_backend.npu.eplb.transport import _validate_migration_topology
+from sglang.srt.hardware_backend.npu.eplb.transport import (
+    _SMALL_FIELD_BYTES,
+    _validate_migration_topology,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -444,7 +447,7 @@ class _PackedExpertFields:
         # Ordered decode waits for submission. Keep its existing packing limit.
         # Unified serving can also combine the 18-40 KiB W4A8 scale/bias rows
         # on the migration worker without delaying forward submission.
-        max_field_bytes = (16 if ordered else 64) * 1024
+        max_field_bytes = 16 * 1024 if ordered else _SMALL_FIELD_BYTES
         packed_indices = tuple(
             i for i, field in enumerate(staging) if 0 < field.size(1) <= max_field_bytes
         )
@@ -492,10 +495,15 @@ class _PackedExpertFields:
         return False
 
 
-def _should_batch_writeback(buffers, rows, num_ranges: int) -> bool:
+def _should_batch_writeback(
+    buffers, rows, num_ranges: int, *, grouped_p2p: bool
+) -> bool:
     if buffers[0].device.type != "npu" or not hasattr(torch, "_foreach_copy_"):
         return False
-    if num_ranges >= 8 and len({src for src, _ in rows}) == len(rows):
+    # With six or more weight and quantization fields, even a short
+    # rotation can save multiple submissions on the forward stream.
+    short_batch = grouped_p2p and num_ranges > 0 and len(buffers) >= 6
+    if (num_ranges >= 8 or short_batch) and len({src for src, _ in rows}) == len(rows):
         return True
     # Many quantization fields amortize a batched submission even for a
     # few ranges. Repeated sources are read-only; destinations are distinct.
@@ -531,7 +539,7 @@ def _prepare_scatter_slots(buffers, rows) -> list[int] | None:
 
 
 def _make_weight_writeback(
-    weights, buffers, rows, *, int8_scatter: bool = False
+    weights, buffers, rows, *, grouped_p2p: bool = False
 ) -> WeightWriteback:
     # The NPU adapter exposes dense byte rows. Merge adjacent copies only
     # when they are contiguous in both the staging and live storage.
@@ -550,7 +558,9 @@ def _make_weight_writeback(
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
         if (
-            (int8_scatter or is_ascend_950())
+            # Rotation fields are strided slices of a packed receive buffer.
+            # Scatter only from the dense per-field staging buffers.
+            ((grouped_p2p and buffers[0].is_contiguous()) or is_ascend_950())
             and hasattr(torch_npu, "npu_scatter_nd_update_")
             and (destinations := _prepare_scatter_slots(buffers, rows)) is not None
         ):
@@ -562,7 +572,7 @@ def _make_weight_writeback(
             )
             indices = slots[:, None].to(weights[0].device, non_blocking=True)
             updates = [buffer[: len(rows)] for buffer in buffers]
-            if int8_scatter:
+            if grouped_p2p:
                 # Ascend 910C ScatterNdUpdate accepts signed bytes. Keep the bit patterns.
                 weights = [w.view(torch.int8) for w in weights]
                 updates = [u.view(torch.int8) for u in updates]
@@ -586,7 +596,7 @@ def _make_weight_writeback(
         for weight, buffer in zip(weights, buffers, strict=True)
     ]
 
-    if _should_batch_writeback(buffers, rows, len(ranges)):
+    if _should_batch_writeback(buffers, rows, len(ranges), grouped_p2p=grouped_p2p):
         destinations, sources = zip(*copies, strict=True)
 
         def batch_writeback():
