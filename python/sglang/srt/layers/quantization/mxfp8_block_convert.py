@@ -35,7 +35,7 @@ def dequant_mxfp8_2d_to_bf16(
     weight: [N, K] float8_e4m3fn; scale_u8: [N, K//32] uint8.
     """
     n, k = weight.shape
-    descale = _ue8m0_to_fp32(scale_u8).unsqueeze(-1)  # [N, K//32, 1]
+    descale = scale_u8.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
     deq = weight.to(torch.float32).view(n, k // MXFP8_BLOCK_SIZE, MXFP8_BLOCK_SIZE)
     return (deq * descale).view(n, k).to(torch.bfloat16)
 
