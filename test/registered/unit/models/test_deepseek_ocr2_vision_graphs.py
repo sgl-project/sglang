@@ -115,6 +115,17 @@ class TestOCR2VisionGraphs(CustomTestCase):
             actual = self.model._process_image_input(items)
         self.assertTrue(torch.equal(actual, expected))
 
+    def test_uint8_pixels_are_restored_before_the_graphs(self):
+        image = torch.randint(0, 256, (1, 3, BASE_SIZE, BASE_SIZE), device="cuda")
+        crops = torch.randint(
+            0, 256, (2, 3, OCR2_IMAGE_SIZE, OCR2_IMAGE_SIZE), device="cuda"
+        )
+        item = _item(image.byte(), crops.byte())
+        expected = self.model._process_image_input([item])
+        self.assertLess(self.model._pixels_as(item.feature, torch.float32).max(), 2)
+        self._precompile()
+        self.assertTrue(torch.equal(self.model._process_image_input([item]), expected))
+
     def test_outputs_do_not_alias_the_graph_buffer(self):
         graphs = self._precompile()
         first = graphs.encode(*_views(0))
