@@ -3725,6 +3725,9 @@ def apply_fp8_linear(
                 if smallm_fp8_gemm_supported(qinput, weight.T, x_scale, output_dtype)
                 else gemm_a8w8_bpreshuffle
             )
+            if gemm is gemm_a8w8_bpreshuffle:
+                # CK reads per-token scales from a packed array.
+                x_scale = x_scale.contiguous()
             output = gemm(
                 XQ=qinput,
                 WQ=weight.T,

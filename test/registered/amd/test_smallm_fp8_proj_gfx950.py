@@ -87,6 +87,56 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
                 ref = gemm_a8w8_bpreshuffle(q, w.t(), xs, s, None, torch.bfloat16)
                 yield w.shape[1], m, w, s, m <= max_m, x, q, xs, ref.float()
 
+    def test_aiter_fallback_packs_per_token_scales(self):
+        from aiter.ops import gemm_op_a8w8
+        from aiter.ops.shuffle import shuffle_weight
+
+        fp8 = self.fp8_utils
+        n, k = 4608, 4096
+        weight = torch.zeros(n, k, device="cuda", dtype=torch.bfloat16)
+        weight[:, 128] = 1
+        weight = shuffle_weight(weight.to(torch.float8_e4m3fn), (16, 16)).t()
+        weight_scale = torch.ones(n, 1, device=weight.device)
+
+        for m, activation_pad, scale_stride in itertools.product(
+            (28, 29), (0, 16), (1, 4)
+        ):
+            with self.subTest(
+                m=m, activation_pad=activation_pad, scale_stride=scale_stride
+            ):
+                q = torch.zeros(m, k + activation_pad, device=weight.device)
+                q[:, 128] = 8
+                q = q.to(torch.float8_e4m3fn)[:, :k]
+                rows = torch.arange(1, m + 1, device=q.device, dtype=torch.float32)
+                scale = torch.zeros(m, scale_stride, device=q.device)[:, :1]
+                scale[:, 0] = rows / 8
+                expected = rows.to(torch.bfloat16)[:, None].expand(m, n)
+                with (
+                    patch.object(
+                        fp8, "smallm_fp8_gemm", wraps=fp8.smallm_fp8_gemm
+                    ) as smallm,
+                    patch.object(
+                        gemm_op_a8w8,
+                        "gemm_a8w8_bpreshuffle_ck",
+                        wraps=gemm_op_a8w8.gemm_a8w8_bpreshuffle_ck,
+                    ) as ck,
+                ):
+                    out = self.linear((q, scale), weight, weight_scale)
+                self.assertEqual(smallm.call_count, int(m == 28))
+                self.assertEqual(ck.call_count, int(m == 29))
+                if not torch.equal(out, expected):
+                    wrong = (out != expected).count_nonzero().item()
+                    self.fail(
+                        f"{wrong} of {out.numel()} outputs disagree with the reference"
+                    )
+                if m == 28:
+                    self.assertIs(smallm.call_args.kwargs["x_scale"], scale)
+                else:
+                    ck_scale = ck.call_args.args[2]
+                    self.assertEqual(ck_scale.stride(0), 1)
+                    if scale_stride == 1:
+                        self.assertEqual(ck_scale.data_ptr(), scale.data_ptr())
+
     def test_gemm_matches_aiter(self):
         for n, m, w, s, in_range, x, _, _, ref in self.cases():
             with self.subTest(n=n, m=m):
