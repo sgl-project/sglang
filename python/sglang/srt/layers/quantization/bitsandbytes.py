@@ -21,7 +21,6 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
-    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
         StandardDispatchOutput,
@@ -48,6 +47,8 @@ class BitsAndBytesConfig(QuantizationConfig):
 
     Reference: https://arxiv.org/abs/2305.14314
     """
+
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
 
     def __init__(
         self,
@@ -102,15 +103,6 @@ class BitsAndBytesConfig(QuantizationConfig):
     def get_min_capability(cls) -> int:
         return 70
 
-    @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=True,
-            supports_online=True,
-        )
-
     @staticmethod
     def get_config_filenames() -> list[str]:
         return []
@@ -163,24 +155,6 @@ class BitsAndBytesConfig(QuantizationConfig):
             llm_int8_skip_modules=llm_int8_skip_modules,
             llm_int8_threshold=llm_int8_threshold,
         )
-
-    @classmethod
-    def from_online_config(
-        cls,
-        method: str,
-        *,
-        model_config: Optional[ModelConfig] = None,
-        packed_modules_mapping: Optional[dict[str, list[str]]] = None,
-        source_quant_config: Optional[dict[str, Any]] = None,
-    ) -> BitsAndBytesConfig:
-        if method != "bitsandbytes":
-            raise ValueError(
-                f"BitsAndBytesConfig does not support online quantization method {method!r}."
-            )
-        cfg = cls()
-        if packed_modules_mapping:
-            cfg.update_packed_modules_mapping(packed_modules_mapping)
-        return cfg
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str

@@ -85,6 +85,12 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR).
     """
 
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_offline=False,
+        supports_online=True,
+        requantization_sources=frozenset({"fp8", "modelopt_fp8"}),
+    )
+
     # Marker consumed by the ModelOpt FP4 layout and the model loader. Serialized
     # NVFP4 checkpoints use ModelOptFp4Config instead.
     is_nvfp4_online = True
@@ -174,16 +180,6 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
         return 100
 
     @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=False,
-            supports_online=True,
-            requantization_sources=frozenset({"fp8", "modelopt_fp8"}),
-        )
-
-    @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
 
@@ -217,34 +213,34 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         source_quant_config: Optional[Dict[str, Any]] = None,
     ) -> NvFp4OnlineConfig:
-        if method not in ("nvfp4", "nvfp4_online"):
+        if method != cls.get_name() and not (cls.is_nvfp4_online and method == "nvfp4"):
             raise ValueError(
-                f"{cls.__name__} does not support online quantization method {method!r}."
+                f"Unsupported online method {method!r} for {cls.__name__}."
             )
-        if source_quant_config is not None:
-            config = dict(source_quant_config)
-            quant_method = str(config.get("quant_method", "")).lower()
-            if quant_method in ("", "modelopt"):
-                canonical = canonicalize_modelopt_quant_algo(config.get("quant_algo"))
-                if canonical is not None:
-                    config["quant_method"] = canonical
-                    quant_method = canonical
-            is_embedded_draft_source = bool(
-                getattr(model_config, "is_draft_model", False)
-                and quant_method in ("modelopt_fp4", "modelopt_mixed")
-            )
-            if is_embedded_draft_source:
-                return cls(packed_modules_mapping=packed_modules_mapping)
-            if not cls.get_mode_capabilities(method).supports_requantization_from(
-                quant_method
-            ):
-                raise NotImplementedError(
-                    f"Online {method} requantization from {quant_method!r} is not supported."
+        if source_quant_config is None:
+            return cls(packed_modules_mapping=packed_modules_mapping)
+
+        config = dict(source_quant_config)
+        source = str(config.get("quant_method", "")).lower()
+        if cls.is_nvfp4_online:
+            if source in ("", "modelopt"):
+                source = (
+                    canonicalize_modelopt_quant_algo(config.get("quant_algo")) or source
                 )
-            if packed_modules_mapping is not None:
-                config["packed_modules_mapping"] = packed_modules_mapping
-            return cls.from_config(config)
-        return cls(packed_modules_mapping=packed_modules_mapping)
+                config["quant_method"] = source
+            # A packed target may ship an unquantized embedded draft.
+            if getattr(model_config, "is_draft_model", False) and source in (
+                "modelopt_fp4",
+                "modelopt_mixed",
+            ):
+                return cls(packed_modules_mapping=packed_modules_mapping)
+        if not cls.get_mode_capabilities(method).supports_requantization_from(source):
+            raise NotImplementedError(
+                f"Online {method} requantization from {source!r} is not supported."
+            )
+        if packed_modules_mapping is not None:
+            config["packed_modules_mapping"] = packed_modules_mapping
+        return cls.from_config(config)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         from sglang.srt.layers.linear import LinearBase
@@ -434,18 +430,14 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
 class _ModelOptFp4OnlineConfig(NvFp4OnlineConfig):
     """`modelopt_fp4` adapter for online per-tensor activation scaling."""
 
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_offline=False,
+        supports_online=True,
+        requantization_sources=frozenset({"fp8"}),
+    )
+
     is_nvfp4_online = False
     _use_per_token_activation = False
-
-    @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=False,
-            supports_online=True,
-            requantization_sources=frozenset({"fp8"}),
-        )
 
     @classmethod
     def get_name(cls) -> str:
@@ -458,31 +450,6 @@ class _ModelOptFp4OnlineConfig(NvFp4OnlineConfig):
     @classmethod
     def get_min_capability(cls) -> int:
         return ModelOptFp4Config.get_min_capability()
-
-    @classmethod
-    def from_online_config(
-        cls,
-        method: str,
-        *,
-        model_config: Optional[ModelConfig] = None,
-        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
-        source_quant_config: Optional[Dict[str, Any]] = None,
-    ) -> _ModelOptFp4OnlineConfig:
-        if method != "modelopt_fp4":
-            raise ValueError(
-                f"{cls.__name__} does not support online quantization method {method!r}."
-            )
-        if source_quant_config is not None:
-            quant_method = str(source_quant_config.get("quant_method", "")).lower()
-            if quant_method != "fp8":
-                raise NotImplementedError(
-                    f"Online modelopt_fp4 requantization from {quant_method!r} is not supported."
-                )
-            config = dict(source_quant_config)
-            if packed_modules_mapping is not None:
-                config["packed_modules_mapping"] = packed_modules_mapping
-            return cls.from_config(config)
-        return cls(packed_modules_mapping=packed_modules_mapping)
 
 
 def make_modelopt_fp4_online_config(

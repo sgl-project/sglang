@@ -1683,6 +1683,10 @@ class ModelOptFp4Config(ModelOptQuantConfig):
     - BF16/FP16/FP8 MoE + per-token FP32 activation scales: use `nvfp4_online`.
     """
 
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_online=True, requantization_sources=frozenset({"fp8"})
+    )
+
     needs_hf_config_for_sidecar = True
 
     def __init__(
@@ -1724,16 +1728,6 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         return cls._modelopt_override_quantization_method(hf_quant_config, user_quant)
 
     @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=True,
-            supports_online=True,
-            requantization_sources=frozenset({"fp8"}),
-        )
-
-    @classmethod
     def get_name(cls) -> str:
         return "modelopt_fp4"
 
@@ -1758,10 +1752,6 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         source_quant_config: Optional[Dict[str, Any]] = None,
     ) -> QuantizationConfig:
-        if method != "modelopt_fp4":
-            raise ValueError(
-                f"{cls.__name__} does not support online quantization method {method!r}."
-            )
         from sglang.srt.layers.quantization.nvfp4_online import (
             _ModelOptFp4OnlineConfig,
         )

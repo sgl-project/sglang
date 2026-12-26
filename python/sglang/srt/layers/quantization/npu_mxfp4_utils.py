@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
 from typing_extensions import Self
@@ -13,7 +13,6 @@ from sglang.srt.layers.quantization.base_config import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.linear import LinearBase
 
 MXFP4_BLOCK_SIZE = 32
@@ -32,6 +31,10 @@ def local_input_size(layer: LinearBase) -> int:
 class NpuMxfp4ConfigBase(QuantizationConfig):
     """Configuration shared by online Ascend MXFP4 activation formats."""
 
+    mode_capabilities = QuantizationModeCapabilities(
+        supports_offline=False, supports_online=True
+    )
+
     def __init__(
         self,
         ignored_layers: Optional[List[str]] = None,
@@ -48,30 +51,6 @@ class NpuMxfp4ConfigBase(QuantizationConfig):
     @classmethod
     def get_min_capability(cls) -> int:
         return 0  # NPU bypasses CUDA capability checks
-
-    @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=False,
-            supports_online=True,
-        )
-
-    @classmethod
-    def from_online_config(
-        cls,
-        method: str,
-        *,
-        model_config: Optional[ModelConfig] = None,
-        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
-        source_quant_config: Optional[Dict[str, Any]] = None,
-    ) -> Self:
-        if method != cls.get_name():
-            raise ValueError(
-                f"{cls.__name__} does not support online quantization method {method!r}."
-            )
-        return cls(packed_modules_mapping=packed_modules_mapping)
 
     @classmethod
     def get_config_filenames(cls) -> List[str]:

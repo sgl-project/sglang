@@ -20,7 +20,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import Parameter
@@ -224,7 +224,6 @@ def _get_flashinfer_mxfp4_device_permute_indices(
 
 
 if TYPE_CHECKING:
-    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         FlashInferTrtllmGenMxfp4MoeQuantInfo,
     )
@@ -327,6 +326,8 @@ def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> in
 
 
 class Mxfp4Config(QuantizationConfig):
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
+
     def __init__(
         self,
         ignored_layers: Optional[list[str]] = None,
@@ -367,24 +368,6 @@ class Mxfp4Config(QuantizationConfig):
         return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
 
     @classmethod
-    def from_online_config(
-        cls,
-        method: str,
-        *,
-        model_config: Optional[ModelConfig] = None,
-        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
-        source_quant_config: Optional[Dict[str, Any]] = None,
-    ) -> Mxfp4Config:
-        if method != "mxfp4":
-            raise ValueError(
-                f"Mxfp4Config does not support online quantization method {method!r}."
-            )
-        cfg = cls(is_checkpoint_mxfp4_serialized=False)
-        if packed_modules_mapping:
-            cfg.update_packed_modules_mapping(packed_modules_mapping)
-        return cfg
-
-    @classmethod
     def get_min_capability(cls) -> int:
         return 80
 
@@ -395,15 +378,6 @@ class Mxfp4Config(QuantizationConfig):
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
         return [torch.bfloat16, torch.float16]
-
-    @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=True,
-            supports_online=True,
-        )
 
     @classmethod
     def get_config_filenames(cls) -> list[str]:

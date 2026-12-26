@@ -424,11 +424,8 @@ def get_quant_config(
     return quant_config
 
 
-def _resolve_hf_folder(
-    model_name_or_path: str,
-    model_config: ModelConfig,
-    load_config: LoadConfig,
-) -> str:
+def _resolve_hf_folder(model_config: ModelConfig, load_config: LoadConfig) -> str:
+    model_name_or_path = model_config.model_path
     if os.path.isdir(model_name_or_path):
         return model_name_or_path
     with get_lock(model_name_or_path, load_config.download_dir):
@@ -447,54 +444,23 @@ def _load_sidecar_source_quant_config(
     caps: QuantizationModeCapabilities,
 ) -> Optional[Dict[str, Any]]:
     """Read sidecar ``hf_quant_config.json`` when it describes a supported requant source."""
-    if not caps.requantization_sources:
+    path = Path(hf_folder, "hf_quant_config.json")
+    if not path.is_file():
         return None
-    sidecar_path = os.path.join(hf_folder, "hf_quant_config.json")
-    if not os.path.isfile(sidecar_path):
+    with path.open() as f:
+        section = _modelopt_quant_section(json.load(f))
+    algo = section.get("quant_algo")
+    if algo is None:
+        source = str(section.get("quant_method", "")).lower()
+    elif str(algo).upper() == "MIXED_PRECISION":
+        source = "modelopt_mixed"
+    else:
+        source = canonicalize_modelopt_quant_algo(algo)
+    if not source or not caps.supports_requantization_from(source):
         return None
-    with open(sidecar_path) as f:
-        raw_quant_config = json.load(f)
-    quant_section = _modelopt_quant_section(raw_quant_config)
-    quant_algo = quant_section.get("quant_algo")
-    source_method: Optional[str] = None
-    if quant_algo is not None:
-        algo_upper = str(quant_algo).upper()
-        if algo_upper == "MIXED_PRECISION":
-            source_method = "modelopt_mixed"
-        else:
-            source_method = canonicalize_modelopt_quant_algo(algo_upper)
-    elif quant_section.get("quant_method"):
-        source_method = str(quant_section["quant_method"]).lower()
-    if source_method is None or not caps.supports_requantization_from(source_method):
-        return None
-    flat_quant_config = dict(quant_section)
-    if not flat_quant_config.get("quant_method"):
-        flat_quant_config["quant_method"] = source_method
-    return flat_quant_config
-
-
-def _build_online_quant_config(
-    quant_cls: type[QuantizationConfig],
-    quant_method: str,
-    caps: QuantizationModeCapabilities,
-    model_config: ModelConfig,
-    load_config: LoadConfig,
-    packed_modules_mapping: Dict[str, List[str]],
-    source_quant_config: Optional[Dict[str, Any]] = None,
-) -> QuantizationConfig:
-    if source_quant_config is None and caps.requantization_sources:
-        hf_folder = _resolve_hf_folder(
-            model_config.model_path, model_config, load_config
-        )
-        source_quant_config = _load_sidecar_source_quant_config(hf_folder, caps)
-    quant_config = quant_cls.from_online_config(
-        quant_method,
-        model_config=model_config,
-        packed_modules_mapping=packed_modules_mapping,
-        source_quant_config=source_quant_config,
-    )
-    _maybe_attach_checkpoint_tensor_names(quant_config, model_config, load_config)
-    return quant_config
+    if not section.get("quant_method"):
+        section["quant_method"] = source
+    return section
 
 
 def _get_quant_config(
@@ -516,16 +482,24 @@ def _get_quant_config(
         checkpoint_quant_spec.config if checkpoint_quant_spec is not None else None
     )
 
-    if not caps.supports_offline:
-        return _build_online_quant_config(
-            quant_cls,
+    def _build_online_quant_config(
+        source: Optional[dict] = None, *, folder: Optional[str] = None
+    ) -> QuantizationConfig:
+        if source is None and caps.requantization_sources:
+            if folder is None:
+                folder = _resolve_hf_folder(model_config, load_config)
+            source = _load_sidecar_source_quant_config(folder, caps)
+        config = quant_cls.from_online_config(
             quant_method,
-            caps,
-            model_config,
-            load_config,
-            packed_modules_mapping,
-            source_quant_config=hf_quant_config,
+            model_config=model_config,
+            packed_modules_mapping=packed_modules_mapping,
+            source_quant_config=source,
         )
+        _maybe_attach_checkpoint_tensor_names(config, model_config, load_config)
+        return config
+
+    if not caps.supports_offline:
+        return _build_online_quant_config(hf_quant_config)
 
     if hf_quant_config is not None:
         source_method = str(hf_quant_config.get("quant_method", "")).lower()
@@ -535,27 +509,22 @@ def _get_quant_config(
             and source_method != quant_method
             and caps.supports_requantization_from(source_method)
         ):
-            return _build_online_quant_config(
-                quant_cls,
-                quant_method,
-                caps,
-                model_config,
-                load_config,
-                packed_modules_mapping,
-                source_quant_config=hf_quant_config,
-            )
+            return _build_online_quant_config(hf_quant_config)
 
         # ModelOpt can put the layer map or KV-cache settings in the sidecar.
-        modelopt_mixed_config_incomplete = quant_method == "modelopt_mixed" and (
-            "quantized_layers" not in hf_quant_config
-            or (
-                "kv_cache_quant_algo" not in hf_quant_config
-                and "kv_cache_scheme" not in hf_quant_config
+        modelopt_mixed_config_incomplete = (
+            model_config.quantization == "modelopt_mixed"
+            and (
+                "quantized_layers" not in hf_quant_config
+                or (
+                    "kv_cache_quant_algo" not in hf_quant_config
+                    and "kv_cache_scheme" not in hf_quant_config
+                )
             )
         )
         # Backend-only ModelSlim metadata has its per-layer descriptions in
         # quant_model_description.json rather than config.json.
-        modelslim_config_incomplete = quant_method == "modelslim" and not (
+        modelslim_config_incomplete = model_config.quantization == "modelslim" and not (
             hf_quant_config.keys() - {"quant_method"}
         )
         if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
@@ -573,18 +542,9 @@ def _get_quant_config(
     possible_config_filenames = quant_cls.get_config_filenames()
 
     if not possible_config_filenames:
-        if caps.supports_online:
-            return _build_online_quant_config(
-                quant_cls,
-                quant_method,
-                caps,
-                model_config,
-                load_config,
-                packed_modules_mapping,
-            )
-        return quant_cls()
+        return _build_online_quant_config() if caps.supports_online else quant_cls()
 
-    hf_folder = _resolve_hf_folder(model_config.model_path, model_config, load_config)
+    hf_folder = _resolve_hf_folder(model_config, load_config)
 
     config_files = glob.glob(os.path.join(glob.escape(hf_folder), "*.json"))
 
@@ -593,7 +553,7 @@ def _get_quant_config(
     ]
     if len(quant_config_files) == 0:
         if (
-            quant_method == "modelopt_mixed"
+            model_config.quantization == "modelopt_mixed"
             and hf_quant_config is not None
             and hf_quant_config.get("quantized_layers")
         ):
@@ -603,18 +563,12 @@ def _get_quant_config(
                 model_config, quant_cls.from_config(hf_quant_config)
             )
         if caps.supports_online:
-            return _build_online_quant_config(
-                quant_cls,
-                quant_method,
-                caps,
-                model_config,
-                load_config,
-                packed_modules_mapping,
-            )
-        raise ValueError(f"Cannot find the config file for {quant_method}")
+            return _build_online_quant_config(folder=hf_folder)
+        raise ValueError(f"Cannot find the config file for {model_config.quantization}")
     if len(quant_config_files) > 1:
         raise ValueError(
-            f"Found multiple config files for {quant_method}: {quant_config_files}"
+            f"Found multiple config files for {model_config.quantization}: "
+            f"{quant_config_files}"
         )
 
     quant_config_file = quant_config_files[0]
@@ -635,7 +589,7 @@ def _get_quant_config(
         if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
             config["hf_config"] = model_config.hf_config
 
-        if quant_method.startswith("modelopt") and (
+        if model_config.quantization.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
             quant_algo = quant_section.get("quant_algo")
@@ -643,11 +597,11 @@ def _get_quant_config(
                 # (yizhang2077) workaround for nvidia/Llama-4-Maverick-17B-128E-Eagle3
                 if model_config.hf_config.architectures[0] != "LlamaForCausalLMEagle3":
                     raise ValueError(
-                        f"Invalid quant_config, quantization method: {quant_method},"
+                        f"Invalid quant_config, quantization method: {model_config.quantization},"
                         f"hf architectures: {model_config.hf_config.architectures[0]}. "
                     )
                 return None
-            elif quant_algo == "FP8" or quant_method == "modelopt_fp8":
+            elif quant_algo == "FP8" or model_config.quantization == "modelopt_fp8":
                 if not issubclass(quant_cls, ModelOptFp8Config):
                     quant_cls = ModelOptFp8Config
                 return quant_cls.from_config(config)

@@ -209,6 +209,10 @@ class QuantizationModeCapabilities:
     supports_online: bool = False
     requantization_sources: frozenset[str] = frozenset()
 
+    @property
+    def is_online_only_requantizer(self) -> bool:
+        return not self.supports_offline and bool(self.requantization_sources)
+
     def supports_requantization_from(self, source_format: str) -> bool:
         return source_format.lower() in self.requantization_sources
 
@@ -216,6 +220,7 @@ class QuantizationModeCapabilities:
 class QuantizationConfig(ABC):
     """Base class for quantization configs."""
 
+    mode_capabilities = QuantizationModeCapabilities()
     weight_block_size: Optional[List[int]] = None
     # None means the global default applies; a config sets it to decide for
     # itself whether its MXFP8 weights are converted to block-FP8 at load.
@@ -265,7 +270,7 @@ class QuantizationConfig(ABC):
         cls, method: Optional[str] = None
     ) -> QuantizationModeCapabilities:
         """Declare offline, online, and requantization mode capabilities."""
-        return QuantizationModeCapabilities()
+        return cls.mode_capabilities
 
     @classmethod
     @abstractmethod
@@ -282,10 +287,25 @@ class QuantizationConfig(ABC):
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         source_quant_config: Optional[Dict[str, Any]] = None,
     ) -> QuantizationConfig:
-        """Create a config class for runtime weight quantization or online requantization."""
-        raise NotImplementedError(
-            f"{cls.__name__} does not support online weight quantization for method {method!r}."
-        )
+        """Build a runtime config. Requantizers override this to parse source metadata."""
+        if not cls.get_mode_capabilities(method).supports_online:
+            raise NotImplementedError(
+                f"{cls.__name__} does not support online weight quantization for method {method!r}."
+            )
+        config = cls._new_online_config(method)
+        if packed_modules_mapping:
+            config.update_packed_modules_mapping(packed_modules_mapping)
+        return config
+
+    @classmethod
+    def _new_online_config(cls, method: str) -> QuantizationConfig:
+        """Default constructor for methods with a single registered name."""
+        config = cls()
+        if method != config.get_name():
+            raise ValueError(
+                f"Unsupported online method {method!r} for {cls.__name__}."
+            )
+        return config
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:
@@ -308,16 +328,14 @@ class QuantizationConfig(ABC):
         # If the user explicitly requested an online-only requantization (e.g.
         # quark_mxfp4 on top of an NVFP4 checkpoint), do not override it back
         # to the source format.
-        if user_quant is not None:
-            from sglang.srt.layers.quantization import (
-                QUANTIZATION_METHODS,
-                get_quantization_capabilities,
-            )
+        from sglang.srt.layers.quantization import (
+            QUANTIZATION_METHODS,
+            get_quantization_capabilities,
+        )
 
-            if user_quant in QUANTIZATION_METHODS:
-                caps = get_quantization_capabilities(user_quant)
-                if not caps.supports_offline and caps.requantization_sources:
-                    return None
+        if user_quant in QUANTIZATION_METHODS:
+            if get_quantization_capabilities(user_quant).is_online_only_requantizer:
+                return None
 
         # Check if this is a ModelOpt config
         quant_algo = hf_quant_config.get("quant_algo", "").upper()

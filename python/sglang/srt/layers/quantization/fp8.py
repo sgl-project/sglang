@@ -151,7 +151,6 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 if TYPE_CHECKING:
-    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.moe_runner.aiter import AiterMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
@@ -282,6 +281,8 @@ def cast_e2m1fn_to_e4m3fn(
 class Fp8Config(QuantizationConfig):
     """Config class for FP8."""
 
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
+
     def __init__(
         self,
         is_checkpoint_fp8_serialized: bool = False,
@@ -371,15 +372,6 @@ class Fp8Config(QuantizationConfig):
         return 100 if self.use_mxfp8 else 80
 
     @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=True,
-            supports_online=True,
-        )
-
-    @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
 
@@ -428,27 +420,10 @@ class Fp8Config(QuantizationConfig):
         )
 
     @classmethod
-    def from_online_config(
-        cls,
-        method: str,
-        *,
-        model_config: Optional[ModelConfig] = None,
-        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
-        source_quant_config: Optional[Dict[str, Any]] = None,
-    ) -> Fp8Config:
-        if method == "fp8":
-            use_mxfp8 = False
-        elif method == "mxfp8":
-            use_mxfp8 = True
-        else:
-            raise ValueError(
-                f"Fp8Config does not support online quantization method {method!r}."
-            )
-        return cls(
-            is_checkpoint_fp8_serialized=False,
-            use_mxfp8=use_mxfp8,
-            packed_modules_mapping=packed_modules_mapping,
-        )
+    def _new_online_config(cls, method: str) -> Fp8Config:
+        if method not in ("fp8", "mxfp8"):
+            raise ValueError(f"Unsupported online FP8 method {method!r}.")
+        return cls(use_mxfp8=method == "mxfp8")
 
     def _online_fp8_shape_supported(self, layer: torch.nn.Module, prefix: str) -> bool:
         from sglang.srt.distributed.utils import get_group_rank_size

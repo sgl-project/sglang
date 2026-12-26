@@ -713,62 +713,46 @@ class QuarkConfig(QuantizationConfig):
     def get_mode_capabilities(
         cls, method: Optional[str] = None
     ) -> QuantizationModeCapabilities:
-        if method == "quark_mxfp4":
-            return QuantizationModeCapabilities(
-                supports_offline=False,
-                supports_online=True,
-                requantization_sources=frozenset(
-                    {
-                        "fp8",
-                        "mxfp8",
-                        "modelopt",
-                        "modelopt_fp4",
-                        "modelopt_mixed",
-                        "nvfp4",
-                        "quark",
-                    }
-                ),
-            )
+        if method != "quark_mxfp4":
+            return super().get_mode_capabilities(method)
         return QuantizationModeCapabilities(
-            supports_offline=True,
-            supports_online=False,
+            supports_offline=False,
+            supports_online=True,
+            requantization_sources=frozenset(
+                {
+                    "fp8",
+                    "mxfp8",
+                    "modelopt",
+                    "modelopt_fp4",
+                    "modelopt_mixed",
+                    "nvfp4",
+                    "quark",
+                }
+            ),
         )
 
     @classmethod
     def get_config_filenames(cls) -> list[str]:
         return []
 
-    @classmethod
-    def _maybe_draft_online_config(
-        cls,
-        model_config: Optional["ModelConfig"],
-        source_quant_config: Optional[dict[str, Any]],
-    ) -> Optional["QuarkConfig"]:
-        """Explicit online ``quark_mxfp4`` on a Quark checkpoint whose MTP/NextN
-        draft experts were exported in BF16 (listed under ``exclude``)."""
-        if model_config is None or source_quant_config is None:
-            return None
-        if not (
-            getattr(model_config, "is_draft_model", False)
-            and getattr(model_config, "is_draft_quantization_explicit", False)
-            and source_quant_config.get("quant_method") == "quark"
-            and is_hip()
-        ):
-            return None
+    @staticmethod
+    def _has_unquantized_draft_experts(
+        model_config: "ModelConfig", source: dict
+    ) -> bool:
+        """An explicit Quark MTP draft may have BF16 experts excluded at export."""
         from sglang.srt.configs.model_config import is_qwen3_5_mtp_draft
 
-        if not is_qwen3_5_mtp_draft(model_config.hf_config):
-            return None
-        excluded = source_quant_config.get("exclude") or []
-        if not any(
-            str(name).startswith("mtp.layers.0.mlp.experts") for name in excluded
-        ):
-            return None
-        logger.info(
-            "Draft MTP experts are unquantized in the Quark checkpoint; "
-            "quantizing them online to MXFP4 (quark_mxfp4) for the draft model."
+        return (
+            source.get("quant_method") == "quark"
+            and getattr(model_config, "is_draft_model", False)
+            and getattr(model_config, "is_draft_quantization_explicit", False)
+            and is_hip()
+            and is_qwen3_5_mtp_draft(model_config.hf_config)
+            and any(
+                str(name).startswith("mtp.layers.0.mlp.experts")
+                for name in source.get("exclude") or ()
+            )
         )
-        return cls(online_scheme="quark_mxfp4", hf_config=model_config.hf_config)
 
     @classmethod
     def from_online_config(
@@ -789,23 +773,29 @@ class QuarkConfig(QuantizationConfig):
                 "QuarkConfig online quantization requires model_config.hf_config."
             )
 
-        cfg = cls._maybe_draft_online_config(model_config, source_quant_config)
-        if cfg is None and source_quant_config is not None:
-            if isinstance(source_quant_config.get("quantization"), dict):
-                flat_quant_config = dict(source_quant_config["quantization"])
-                flat_quant_config.setdefault(
-                    "quant_method",
-                    source_quant_config.get("producer", {}).get("name") or "modelopt",
+        source = source_quant_config
+        if source is not None and cls._has_unquantized_draft_experts(
+            model_config, source
+        ):
+            logger.info(
+                "Draft MTP experts are unquantized in the Quark checkpoint; "
+                "quantizing them online to MXFP4 (quark_mxfp4) for the draft model."
+            )
+            source = None
+        if source is None:
+            cfg = cls(online_scheme=method, hf_config=hf_config)
+        else:
+            if isinstance(source.get("quantization"), dict):
+                config = dict(source["quantization"])
+                config.setdefault(
+                    "quant_method", source.get("producer", {}).get("name") or "modelopt"
                 )
             else:
-                flat_quant_config = dict(source_quant_config)
-            flat_quant_config["requantization_method"] = method
+                config = dict(source)
+            config.update(requantization_method=method, hf_config=hf_config)
             if packed_modules_mapping is not None:
-                flat_quant_config["packed_modules_mapping"] = packed_modules_mapping
-            flat_quant_config["hf_config"] = hf_config
-            cfg = cls.from_config(flat_quant_config)
-        elif cfg is None:
-            cfg = cls(online_scheme=method, hf_config=hf_config)
+                config["packed_modules_mapping"] = packed_modules_mapping
+            cfg = cls.from_config(config)
 
         if packed_modules_mapping:
             cfg.update_packed_modules_mapping(packed_modules_mapping)

@@ -2740,12 +2740,6 @@ class ModelConfig:
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
 
-        caps = (
-            get_quantization_capabilities(self.quantization)
-            if self.quantization in QUANTIZATION_METHODS
-            else None
-        )
-
         # Parse quantization method from the HF and ModelSlim model config, if available.
         # Only one function should return config, other should return None.
         cfg_list = []
@@ -2793,29 +2787,25 @@ class ModelConfig:
                 and self.quantization in ("nvfp4", "nvfp4_online")
                 and quant_method in ("modelopt_fp4", "modelopt_mixed")
             )
-            # An explicit online-only requantization request (e.g. quark_mxfp4
-            # or nvfp4 on top of a quantized checkpoint) must not be overridden
-            # back to the source format.
-            is_online_only_requant = (
-                caps is not None
-                and not caps.supports_offline
-                and bool(caps.requantization_sources)
+            caps = (
+                get_quantization_capabilities(self.quantization)
+                if self.quantization in QUANTIZATION_METHODS
+                else None
             )
-            if not is_online_only_requant and not preserve_online_draft_quantization:
+            # An explicit online-requantization request (e.g. quark_mxfp4 on top
+            # of an NVFP4/mixed checkpoint) must not be overridden back to the
+            # source format
+            if not (caps and caps.is_online_only_requantizer):
                 # Detect which checkpoint is it
-                for _, method in QUANTIZATION_METHODS.items():
-                    quantization_override = method.override_quantization_method(
-                        quant_cfg, self.quantization
-                    )
-                    if quantization_override:
-                        quant_method = quantization_override
-                        self.quantization = quantization_override
-                        caps = (
-                            get_quantization_capabilities(self.quantization)
-                            if self.quantization in QUANTIZATION_METHODS
-                            else None
+                if not preserve_online_draft_quantization:
+                    for _, method in QUANTIZATION_METHODS.items():
+                        quantization_override = method.override_quantization_method(
+                            quant_cfg, self.quantization
                         )
-                        break
+                        if quantization_override:
+                            quant_method = quantization_override
+                            self.quantization = quantization_override
+                            break
 
             # Verify quantization configurations.
             if self.quantization is None:
@@ -2824,18 +2814,16 @@ class ModelConfig:
                 is_requant = caps is not None and caps.supports_requantization_from(
                     quant_method
                 )
-                fp8_only_requant = bool(caps and caps.requantization_sources) and (
-                    caps.requantization_sources <= {"fp8", "modelopt_fp8"}
-                )
-                # Check if the CLI-specified quantization is compatible with HF config's quant_method
+                # Keep an inherited FP8-only target on drafts. Broader requantizers
+                # (Quark) must opt in explicitly when the draft has its own format.
                 is_compatible = (
                     preserve_online_draft_quantization
+                    or quant_method
+                    in compatible_quantization_methods.get(self.quantization, ())
                     or (
-                        self.quantization in compatible_quantization_methods
-                        and quant_method
-                        in compatible_quantization_methods[self.quantization]
+                        is_requant
+                        and caps.requantization_sources <= {"fp8", "modelopt_fp8"}
                     )
-                    or (is_requant and fp8_only_requant)
                 )
                 if is_compatible:
                     # Keep the CLI-specified quantization (e.g., modelopt_fp4) even if

@@ -26,7 +26,7 @@ this class is not a real PyTorch quantization implementation.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 
@@ -36,9 +36,6 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 
-if TYPE_CHECKING:
-    from sglang.srt.configs.model_config import ModelConfig
-
 
 class MlxQuantizationConfig(QuantizationConfig):
     """Marker config for MLX backend on-the-fly quantization presets.
@@ -47,6 +44,8 @@ class MlxQuantizationConfig(QuantizationConfig):
     itself. Any standard-PyTorch-path method that touches this class raises
     a helpful error pointing the user at ``SGLANG_USE_MLX=1``.
     """
+
+    mode_capabilities = QuantizationModeCapabilities(supports_online=True)
 
     _ERR = (
         "MLX on-the-fly quantization (--quantization mlx_q4 / mlx_q8) is "
@@ -76,15 +75,6 @@ class MlxQuantizationConfig(QuantizationConfig):
         return 0
 
     @classmethod
-    def get_mode_capabilities(
-        cls, method: Optional[str] = None
-    ) -> QuantizationModeCapabilities:
-        return QuantizationModeCapabilities(
-            supports_offline=True,
-            supports_online=True,
-        )
-
-    @classmethod
     def get_config_filenames(cls) -> List[str]:
         return []
 
@@ -93,22 +83,10 @@ class MlxQuantizationConfig(QuantizationConfig):
         raise NotImplementedError(cls._ERR)
 
     @classmethod
-    def from_online_config(
-        cls,
-        method: str,
-        *,
-        model_config: Optional[ModelConfig] = None,
-        packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
-        source_quant_config: Optional[Dict[str, Any]] = None,
-    ) -> MlxQuantizationConfig:
+    def _new_online_config(cls, method: str) -> MlxQuantizationConfig:
         if method not in ("mlx_q4", "mlx_q8"):
-            raise ValueError(
-                f"MlxQuantizationConfig does not support online quantization method {method!r}."
-            )
-        cfg = cls(preset=method)
-        if packed_modules_mapping:
-            cfg.update_packed_modules_mapping(packed_modules_mapping)
-        return cfg
+            raise ValueError(f"Unsupported MLX preset {method!r}.")
+        return cls(preset=method)
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:
