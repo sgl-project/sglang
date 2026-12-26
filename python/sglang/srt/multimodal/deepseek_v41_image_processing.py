@@ -5,8 +5,8 @@ after the 3x3 aligner downsample, which the LLM sees as
 
     [IMAGE_START] + ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]
 
-Every one of those positions carries `image_token_id` in `input_ids`; only the token type tells them
-apart. The IMAGE slots are filled with aligner rows in reading order.
+The processor reserves the whole span with one repeated image_token_id. The model
+fills its rows in reading order, including a newline after the final row.
 """
 
 import math
@@ -15,9 +15,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-
-IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
-
 
 GPU_PLAN_KEY = "dsv41_gpu_plan"
 PACKED_PATCHES_KEY = "dsv41_packed_patches"
@@ -47,7 +44,28 @@ def unpack_patches(
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
+    """One newline per row, plus the image start and end markers."""
     return n_llm_h * (n_llm_w + 1) + 2
+
+
+def pack_image_span(
+    features: torch.Tensor,
+    height: int,
+    width: int,
+    start: torch.Tensor,
+    newline: torch.Tensor,
+    end: torch.Tensor,
+) -> torch.Tensor:
+    """Write start, rows with trailing newlines, and end into one contiguous span."""
+    hidden = start.numel()
+    grid = features.reshape(height, width, hidden)
+    span = start.new_empty((num_image_tokens(height, width), hidden))
+    rows = span[1:-1].view(height, width + 1, hidden)
+    rows[:, :-1].copy_(grid)
+    rows[:, -1].copy_(newline)
+    span[0].copy_(start)
+    span[-1].copy_(end)
+    return span
 
 
 def llm_grid(best_height: int, best_width: int, patch_size: int, downsample_ratio: int):
@@ -143,13 +161,6 @@ def patchify_image(image, args):
         .reshape(n_vit_h * n_vit_w, 3, p, p)
     )
     return patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w
-
-
-def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
-    types = [IMAGE_START]
-    types += ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h
-    types.append(IMAGE_END)
-    return torch.tensor(types, dtype=torch.int64)
 
 
 def _plan_image_resize(image_width, image_height, args):
