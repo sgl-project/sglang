@@ -188,9 +188,11 @@ class Schedule(msgspec.Struct):
                 "'length' preserves the existing behavior and retracts short-output, "
                 "long-input requests first. 'priority' retracts lower-priority "
                 "requests first, using the same priority direction as priority "
-                "scheduling."
+                "scheduling. 'expected_remaining' retracts requests with the most "
+                "expected output tokens left first, estimated as the unused "
+                "max_new_tokens budget; ties fall back to 'length'."
             ),
-            choices=["length", "priority"],
+            choices=["length", "priority", "expected_remaining"],
         ),
     ] = "length"
     schedule_conservativeness: A[

@@ -262,6 +262,10 @@ def retract_victim(
     return False
 
 
+def _expected_tokens_left(req: Req) -> int:
+    return req.sampling_params.max_new_tokens - len(req.output_ids)
+
+
 def decode_retraction_order(reqs: List[Req]) -> List[int]:
     """Return indices ordered from most-preferred to least-preferred to keep.
 
@@ -290,6 +294,13 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
 
         sorted_indices.sort(
             key=lambda i: retraction_key(reqs[i]),
+            reverse=True,
+        )
+        return sorted_indices
+
+    if get_schedule().retraction_policy == "expected_remaining":
+        sorted_indices.sort(
+            key=lambda i: (-_expected_tokens_left(reqs[i]), *length_key(reqs[i])),
             reverse=True,
         )
         return sorted_indices
