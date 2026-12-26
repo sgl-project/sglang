@@ -233,6 +233,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+    requires_full_coverage_ragged_padding: bool = True
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
@@ -713,7 +714,42 @@ class FlashAttentionBackend(AttentionBackend):
             and forward_batch.ragged_verify_layout is None
         )
 
+    def _capture_direct_ragged_verify_metadata(
+        self, forward_batch: ForwardBatch, layout: Optional[RaggedVerifyLayout]
+    ) -> bool:
+        return (
+            layout is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and self.fa_impl_ver == 3
+            and self.topk <= 1
+            and not self.is_draft_runner
+            and not self.runner_ids.is_translating
+            and not self.runner_ids.reads_are_translated
+            and self._draft_kv_ring is None
+            and not self.needs_cpu_seq_lens
+            and not self.use_sliding_window_kv_pool
+            and not self.has_swa
+            and not self.has_local_attention
+            and not self.fa3_upgrades_to_fa4
+            and not self.use_mla
+            and forward_batch.encoder_lens is None
+        )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if forward_batch.forward_mode.is_target_verify() and (
+            self._capture_direct_ragged_verify_metadata(
+                forward_batch, forward_batch.ragged_verify_layout
+            )
+        ):
+            bs = forward_batch.batch_size
+            self._set_ragged_target_verify_metadata(
+                None,
+                self.target_verify_metadata[bs],
+                forward_batch.req_pool_indices[:bs],
+                forward_batch.seq_lens[:bs],
+                forward_batch.ragged_verify_layout,
+            )
+            return
         if self._capture_unified_verify_metadata(forward_batch):
             metadata = self.target_verify_metadata[forward_batch.batch_size]
             runner_ids = self.runner_ids
@@ -906,7 +942,14 @@ class FlashAttentionBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
 
-        if self._capture_unified_verify_metadata(forward_batch):
+        staged_layout = (
+            forward_batch.ragged_verify_layout
+            if in_capture
+            else getattr(forward_batch, "staged_ragged_verify_layout", None)
+        )
+        if self._capture_unified_verify_metadata(
+            forward_batch
+        ) or self._capture_direct_ragged_verify_metadata(forward_batch, staged_layout):
             if in_capture:
                 self._bind_metadata_buffers(
                     bs,
@@ -1019,6 +1062,7 @@ class FlashAttentionBackend(AttentionBackend):
                 forward_mode=forward_mode,
                 spec_info=spec_info,
                 ragged_verify_layout=forward_batch.ragged_verify_layout,
+                staged_ragged_verify_layout=staged_layout,
                 seq_lens_cpu=(
                     forward_batch.seq_lens_cpu if self.needs_cpu_seq_lens else None
                 ),
@@ -3806,6 +3850,15 @@ class FlashAttentionBackend(AttentionBackend):
                     kind=IdSpaceKind.SLIDING_WINDOW,
                 )
 
+    def _set_ragged_target_verify_metadata(
+        self, plan, metadata, req_pool_indices, seq_lens, layout
+    ) -> None:
+        metadata.cu_seqlens_q.copy_(layout.qo_indptr_device)
+        verify_seq_lens = (seq_lens + layout.verify_lens).to(torch.int32)
+        self._set_decode_page_metadata(
+            plan, metadata, req_pool_indices, verify_seq_lens, 0
+        )
+
     def _apply_cuda_graph_metadata(
         self,
         plan: IterationIds,
@@ -3818,6 +3871,7 @@ class FlashAttentionBackend(AttentionBackend):
         seq_lens_cpu: Optional[torch.Tensor],
         out_cache_loc: Optional[torch.Tensor] = None,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
+        staged_ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -3985,24 +4039,20 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata = self.target_verify_metadata[bs]
                 seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
                 if ragged_verify_layout is not None:
-                    padded = ragged_verify_layout.padded_to_bucket(padded_bs=bs)
-                    geometry = build_ragged_target_verify_geometry(
-                        seq_lens=seq_lens, layout=padded
+                    padded = staged_ragged_verify_layout
+                    if padded is None:
+                        padded = ragged_verify_layout.padded_to_bucket(padded_bs=bs)
+                    self._set_ragged_target_verify_metadata(
+                        plan, metadata, req_pool_indices, seq_lens, padded
                     )
-                    metadata.cu_seqlens_q.copy_(geometry.cu_seqlens_q)
-                    # Per-row verify lens; the builder re-derives
-                    # cache_seqlens from them at delta 0.
-                    verify_lens = geometry.cache_seqlens_int32
-                    verify_delta = 0
                 else:
-                    verify_lens = seq_lens
-                    verify_delta = self.speculative_num_draft_tokens
-
-                # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k keeps the value bound with the buffers.
-                self._set_decode_page_metadata(
-                    plan, metadata, req_pool_indices, verify_lens, verify_delta
-                )
+                    self._set_decode_page_metadata(
+                        plan,
+                        metadata,
+                        req_pool_indices,
+                        seq_lens,
+                        self.speculative_num_draft_tokens,
+                    )
             else:
                 # When topk > 1, we need two specific target verify metadata, and then merge states
                 # 1. The first half of metadata for prefix tokens

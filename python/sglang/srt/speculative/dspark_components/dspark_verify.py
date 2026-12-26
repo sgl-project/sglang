@@ -890,13 +890,16 @@ class DsparkVerifyEpilogue:
         if not runner.ragged_verify_mode:
             self._static_epilogue(out, forward_batch)
             return
+        # Ragged attention can append query-only slots beyond the logical
+        # request capacity. Acceptance and commit own only the request prefix.
+        bs = min(forward_batch.batch_size, self.max_bs)
         self(
             compact_logits=out.next_token_logits,
             compact_hidden=out.hidden_states,
             input_ids=forward_batch.input_ids,
-            seq_lens=forward_batch.seq_lens,
-            req_pool_indices=forward_batch.req_pool_indices,
-            bs=forward_batch.batch_size,
+            seq_lens=forward_batch.seq_lens[:bs],
+            req_pool_indices=forward_batch.req_pool_indices[:bs],
+            bs=bs,
         )
 
     def begin_step(self, verify_lens, armed: bool) -> None:
