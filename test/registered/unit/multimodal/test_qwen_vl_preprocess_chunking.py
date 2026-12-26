@@ -372,7 +372,8 @@ class TestImagePromptTokenization(CustomTestCase):
         processor._image_prompt_tokenizer = SimpleNamespace(encode=encode)
         processor.mm_tokens = SimpleNamespace(
             image_token=IMAGE_TOKEN,
-            image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
+            image_token_regex=re.compile(re.escape(IMAGE_TOKEN)),
+            image_token_alias_regex=re.compile("<image>"),
         )
         processor.io_executor = ThreadPoolExecutor(max_workers=1)
         return processor
