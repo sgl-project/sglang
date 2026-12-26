@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import sys
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -505,6 +506,36 @@ def test_group_desc_propagated_via_real_new_group(group_name):
     )
 
 
+def _check_aiter_reduce_scatter_limit(comm, rank):
+    """An all-reduce cutoff can reject a valid scatter or admit an oversized one."""
+    source = torch.arange(32, dtype=torch.float32).view(4, 8) + rank
+    out = torch.empty(2, 8)
+    ca = SimpleNamespace(
+        disabled=False,
+        should_custom_rs=lambda x, dim: dim == 0 and x.numel() <= 32,
+        should_custom_ar=lambda x: False,
+        reduce_scatter=lambda x, y, registered: comm._reduce_scatter_tensor(y, x),
+    )
+    with (
+        patch.object(parallel_state, "is_hip", return_value=True),
+        patch.object(comm, "ca_comm", ca),
+        parallel_state.envs.SGLANG_DP_USE_REDUCE_SCATTER.override(True),
+        parallel_state.envs.SGLANG_USE_1STAGE_ALLREDUCE.override(False),
+    ):
+        assert comm._maybe_aiter_reduce_scatter(out, source)
+        expected = torch.arange(32, dtype=torch.float32).view(4, 8) * 2 + 1
+        torch.testing.assert_close(out, expected.chunk(2)[rank])
+        assert not comm._maybe_aiter_reduce_scatter(out[:, :4].contiguous(), source)
+        ca.should_custom_ar = lambda x: True
+        assert not comm._maybe_aiter_reduce_scatter(source, source.repeat(2, 1))
+        with parallel_state.envs.SGLANG_USE_1STAGE_ALLREDUCE.override(True):
+            assert not comm._maybe_aiter_reduce_scatter(out, source)
+        del ca.should_custom_rs
+        assert comm._maybe_aiter_reduce_scatter(out, source)
+        ca.should_custom_ar = lambda x: False
+        assert not comm._maybe_aiter_reduce_scatter(out, source)
+
+
 def _run_variable_collectives_gloo(rank, init_method):
     world_size = 2
     dist.init_process_group(
@@ -529,6 +560,7 @@ def _run_variable_collectives_gloo(rank, init_method):
             patch.object(parallel_state, "_is_cpu", True),
             parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         ):
+            _check_aiter_reduce_scatter_limit(comm, rank)
             for sizes in (None, [2, 2], [1, 3], [0, 2], [2, 0], [0, 0]):
                 counts = sizes if sizes is not None else [2, 2]
                 base = torch.arange(sum(counts) * 3, dtype=torch.float32).reshape(-1, 3)
