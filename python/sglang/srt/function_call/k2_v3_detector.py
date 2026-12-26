@@ -90,7 +90,7 @@ class K2V3Detector(BaseFormatDetector):
         # Canonical template output wraps all calls in one group. Whitespace
         # inside that wrapper is formatting, while the prefix immediately
         # before it (notably the newline after </ifm|think>) is user-visible.
-        group_start = working.find(self._TOOL_CALLS_START)
+        group_start = self._find_group_start(working)
         if group_start != -1:
             group_body_start = group_start + len(self._TOOL_CALLS_START)
             group_end = working.find(self._TOOL_CALLS_END, group_body_start)
@@ -318,6 +318,19 @@ class K2V3Detector(BaseFormatDetector):
         for token in cls._GROUP_TOKENS:
             text = text.replace(token, "")
         return text
+
+    def _find_group_start(self, text: str) -> int:
+        # A literal <ifm|tool_calls> mentioned in prose or inside an argument
+        # is not a group: the canonical opener is immediately followed by a
+        # call, so a nested-opener scan must not skip the real group.
+        cursor = 0
+        while True:
+            start = text.find(self._TOOL_CALLS_START, cursor)
+            if start == -1:
+                return -1
+            cursor = start + len(self._TOOL_CALLS_START)
+            if text[cursor:].lstrip().startswith(self._TOOL_CALL_START):
+                return start
 
     @classmethod
     def _split_leading_reasoning(cls, text: str) -> tuple[str, str]:
