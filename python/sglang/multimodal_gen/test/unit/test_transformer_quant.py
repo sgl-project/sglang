@@ -343,20 +343,70 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             ["to_q", "to_k", "to_v"],
         )
 
-    def test_qwen_non_fp8_qkv_checkpoint_tensors_are_not_merged(self):
+    def test_qwen_modelopt_fp4_qkv_checkpoint_tensors_are_merged_with_scalar_scales(
+        self,
+    ):
+        mapping = get_param_names_mapping(
+            QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(
+                ModelOptFp4Config()
+            )
+        )
+        prefix = "transformer_blocks.2.attn"
+        source = {}
+        for proj_prefix, target_proj in (
+            ("to_", "to_qkv"),
+            ("add_", "to_added_qkv"),
+        ):
+            shard_names = (
+                ("q", "k", "v")
+                if proj_prefix == "to_"
+                else ("q_proj", "k_proj", "v_proj")
+            )
+            for shard_id, shard_name in enumerate(shard_names):
+                name = f"{prefix}.{proj_prefix}{shard_name}"
+                source[f"{name}.weight"] = torch.full(
+                    (2, 4), shard_id + 1, dtype=torch.uint8
+                )
+                source[f"{name}.bias"] = torch.full(
+                    (2,), shard_id + 1, dtype=torch.bfloat16
+                )
+                source[f"{name}.weight_scale"] = torch.full(
+                    (2, 1), shard_id + 1, dtype=torch.float8_e4m3fn
+                )
+                source[f"{name}.weight_scale_2"] = torch.tensor(
+                    0.1 * (shard_id + 1), dtype=torch.float32
+                )
+                source[f"{name}.input_scale"] = torch.tensor(
+                    0.2 * (shard_id + 1), dtype=torch.float32
+                )
+
+        merged, _ = hf_to_custom_state_dict(source, mapping)
+
+        for target_proj in ("to_qkv", "to_added_qkv"):
+            self.assertEqual(merged[f"{prefix}.{target_proj}.weight"].shape, (6, 4))
+            self.assertEqual(merged[f"{prefix}.{target_proj}.bias"].shape, (6,))
+            self.assertEqual(
+                merged[f"{prefix}.{target_proj}.weight_scale"].shape, (6, 1)
+            )
+            torch.testing.assert_close(
+                merged[f"{prefix}.{target_proj}.weight_scale_2"],
+                torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32),
+            )
+            torch.testing.assert_close(
+                merged[f"{prefix}.{target_proj}.input_scale"],
+                torch.tensor([0.2, 0.4, 0.6], dtype=torch.float32),
+            )
+
+    def test_qwen_unquantized_qkv_checkpoint_tensors_are_not_merged(self):
         prefix = "transformer_blocks.0.attn"
         source_name = f"{prefix}.to_q.weight"
-        for quant_config in (None, ModelOptFp4Config()):
-            with self.subTest(quant_config=quant_config):
-                mapping = get_param_names_mapping(
-                    QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(
-                        quant_config
-                    )
-                )
-                target_name, merge_index, total_shards = mapping(source_name)
-                self.assertEqual(target_name, source_name)
-                self.assertIsNone(merge_index)
-                self.assertIsNone(total_shards)
+        mapping = get_param_names_mapping(
+            QwenImageTransformer2DModel.get_param_names_mapping_for_quant_config(None)
+        )
+        target_name, merge_index, total_shards = mapping(source_name)
+        self.assertEqual(target_name, source_name)
+        self.assertIsNone(merge_index)
+        self.assertIsNone(total_shards)
 
     def test_flux2_modelopt_fp8_qkv_checkpoint_tensors_are_merged(self):
         mapping = get_param_names_mapping(Flux2Transformer2DModel.param_names_mapping)
