@@ -1065,6 +1065,7 @@ class TestMirrorlessReplayWidthHint(CustomTestCase):
     def _replay_backend(self):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend.page_size = self._PAGE
+        backend._dsv4_is_v41_model = False
         backend._dsv4_has_c4 = True
         backend._dsv4_has_c128 = False
         backend._dsv4_graph_tokens_per_req = 8
@@ -1088,6 +1089,31 @@ class TestMirrorlessReplayWidthHint(CustomTestCase):
             out_cache_loc=torch.zeros(16, dtype=torch.int64),
             max_seq_len_host=hint,
         )
+
+    def test_v41_verify_uses_device_prefix_with_padding(self):
+        backend = self._replay_backend()
+        backend._dsv4_is_v41_model = True
+        backend._dsv41_device_seq_lens = True
+        backend._dsv4_has_c4 = False
+        backend._is_dspark_algorithm = True
+        batch = self._replay_batch(hint=700)
+        batch.ragged_verify_layout = None
+        batch.num_padding = 1
+        fm = backend.forward_metadata = SimpleNamespace(
+            actual_seq_lengths_kv=torch.zeros(2, dtype=torch.int32),
+            dsv41_live_mask_buf=torch.zeros(16, dtype=torch.bool),
+            seq_lens_cpu_int=None,
+        )
+        for mirror in (None, torch.tensor([999, 999])):
+            with self.subTest(mirror=mirror):
+                batch.seq_lens_cpu = mirror
+                ctx = backend._build_dsv4_graph_replay_ctx(batch)
+                backend._refresh_graph_seq_metadata(ctx)
+                self.assertIsNone(fm.seq_lens_cpu_int)
+                self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [308, 1])
+                self.assertEqual(
+                    fm.dsv41_live_mask_buf.tolist(), [True] * 8 + [False] * 8
+                )
 
     def test_replay_ctx_caps_compress_width_at_hint(self):
         backend = self._replay_backend()
