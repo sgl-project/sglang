@@ -824,11 +824,7 @@ class Inkling2Attention(nn.Module):
             )
         parallel = get_parallel()
         multicast = parallel.moe_ep_size > 1
-        if self.group_all_reduce or (
-            multicast
-            and (mode.is_decode() or verify)
-            and envs.SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE.get()
-        ):
+        if self.group_all_reduce or (multicast and (mode.is_decode() or verify)):
             output, _ = self.wo_ud(output)
             return parallel.attn_tp_group.all_reduce(output)
         buffer = (

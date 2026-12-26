@@ -166,6 +166,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             return "FP8"
         return None
 
+    @property
+    def quant_description(self) -> list:
+        names = []
+        for targets in self.target_scheme_map:
+            names.extend(targets if isinstance(targets, (list, tuple)) else [targets])
+        names.extend(self.ignore)
+        return names
+
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
         return [torch.float16, torch.bfloat16]
 
@@ -222,14 +230,43 @@ class CompressedTensorsConfig(QuantizationConfig):
         return True
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
-        self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
-        self.ignore = hf_to_sglang_mapper.apply_list(self.ignore)
-        self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(
-            self.sparsity_scheme_map
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        non_path_mapper = WeightsMapper(
+            orig_to_new_substr=hf_to_sglang_mapper.orig_to_new_substr,
+            orig_to_new_prefix={
+                k: v for k, v in hf_to_sglang_mapper.orig_to_new_prefix.items() if k
+            },
+            orig_to_new_suffix=hf_to_sglang_mapper.orig_to_new_suffix,
         )
-        self.sparsity_ignore_list = hf_to_sglang_mapper.apply_list(
-            self.sparsity_ignore_list
-        )
+
+        def map_target(name: str) -> Optional[str]:
+            mapper = (
+                hf_to_sglang_mapper
+                if "." in name and not name.startswith("re:")
+                else non_path_mapper
+            )
+            mapped = mapper.apply_list([name])
+            return mapped[0] if mapped else None
+
+        self.target_scheme_map = {
+            new: value
+            for name, value in self.target_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.ignore = [
+            new for name in self.ignore if (new := map_target(name)) is not None
+        ]
+        self.sparsity_scheme_map = {
+            new: value
+            for name, value in self.sparsity_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.sparsity_ignore_list = [
+            new
+            for name in self.sparsity_ignore_list
+            if (new := map_target(name)) is not None
+        ]
         # kv_cache_scheme is deliberately not remapped: it holds schema fields
         # (type/num_bits/strategy), never module names, and apply_dict drops
         # keys a mapper deletion rule happens to match.
@@ -702,7 +739,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 "current device (a CRI-enabled build for Xe3P)."
             ) from error
 
-    def _is_fp8_w8a16(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
+    def _is_fp8_w8a16(self, weight_quant: BaseModel) -> bool:
         # Confirm weights quantized.
         if weight_quant is None:
             return False
@@ -989,7 +1026,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                     )
 
             # note: input_quant can be None
-            if self._is_fp8_w8a16(weight_quant, input_quant):
+            if self._is_fp8_w8a16(weight_quant):
                 is_static_input_scheme = input_quant and not input_quant.dynamic
                 return CompressedTensorsW8A16Fp8(
                     strategy=weight_quant.strategy,
