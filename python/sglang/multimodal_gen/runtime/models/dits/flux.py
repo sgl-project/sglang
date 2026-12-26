@@ -38,6 +38,7 @@ from sglang.kernels.ops.diffusion import (
     fused_layernorm_modulate,
     fused_linear_gelu_tanh,
     fused_ln_modulate,
+    fused_scale_residual_norm_scale_shift,
     is_plain_layer_norm,
     modulate_scale_shift,
     residual_gate_add,
@@ -65,7 +66,11 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
+    pack_rows_into_one_buffer,
+    rows_of_one_buffer,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.mlp import FeedForward
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -81,7 +86,10 @@ from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     CombinedTimestepGuidanceTextProjEmbeddings,
     CombinedTimestepTextProjEmbeddings,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -178,6 +186,186 @@ def _flux_norm_modulate(
     return modulate_scale_shift(norm(x), scale, shift)
 
 
+# Track warmed (device_idx, B, S, D, dtype) signatures for fused residual+LN+modulate
+# so cold CuTe-DSL JIT compilation never runs inside CUDA graph capture.
+_FLUX_RESNORM_WARMED: set[tuple[int, int, int, int, torch.dtype]] = set()
+_FLUX_RESNORM_DISABLED: bool = False
+# Empirically, fused CuTe-DSL residual+LN+modulate beats the two-kernel chain
+# up to 4608 tokens (1024x1024 single-stream), while at >=9216 tokens the
+# two-kernel chain is faster on Blackwell SM120.
+_FLUX_RESNORM_MAX_TOKENS = 4608
+# Packed single-stream QKV beats three separate projections up to 8192 tokens;
+# at larger sequence lengths (e.g. 1536x1536 M=9728) cuBLAS already saturates
+# the GPU on individual 3072x3072 GEMMs.
+_FLUX_SINGLE_PACKED_QKV_MAX_TOKENS = 8192
+
+
+def _is_unquantized_plain_linear(layer: nn.Module, device: torch.device) -> bool:
+    if isinstance(layer, BaseLayerWithLoRA) and layer.lora_active:
+        return False
+    if layer._forward_hooks or layer._forward_pre_hooks:
+        return False
+    if not isinstance(layer, ColumnParallelLinear):
+        return False
+    if not isinstance(layer.quant_method, UnquantizedLinearMethod):
+        return False
+    if layer.tp_size > 1 and layer.gather_output:
+        return False
+    w = getattr(layer, "weight", None)
+    if (
+        w is None
+        or not w.is_cuda
+        or w.device != device
+        or w.dim() != 2
+        or not w.is_contiguous()
+    ):
+        return False
+    b = getattr(layer, "bias", None)
+    if b is not None and (
+        not b.is_cuda
+        or b.device != device
+        or b.dim() != 1
+        or not b.is_contiguous()
+        or b.dtype != w.dtype
+    ):
+        return False
+    return True
+
+
+def _get_or_pack_rows(
+    layers: tuple[nn.Module, ...], device: torch.device
+) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Return zero-copy packed ``(weight, bias)`` rows across unquantized linears.
+
+    Packing shares one contiguous backing buffer across the layer parameters via
+    ``pack_rows_into_one_buffer`` so each layer retains an exact view (zero
+    extra weight memory, safe under ``quality="exact"``, LoRA, and offload).
+    """
+    if torch.compiler.is_compiling() or not layers:
+        return None
+    first = layers[0]
+    if not _is_unquantized_plain_linear(first, device):
+        return None
+    in_features = first.weight.shape[1]
+    dtype = first.weight.dtype
+    has_bias = first.bias is not None
+    for layer in layers[1:]:
+        if not _is_unquantized_plain_linear(layer, device):
+            return None
+        if (
+            layer.weight.shape[1] != in_features
+            or layer.weight.dtype != dtype
+            or (layer.bias is not None) != has_bias
+        ):
+            return None
+
+    weights = [layer.weight.data for layer in layers]
+    packed_w = rows_of_one_buffer(weights)
+    if packed_w is None:
+        if torch.cuda.is_current_stream_capturing() or torch.is_grad_enabled():
+            return None
+        pack_rows_into_one_buffer([layer.weight for layer in layers])
+        if has_bias:
+            pack_rows_into_one_buffer([layer.bias for layer in layers])
+        packed_w = rows_of_one_buffer([layer.weight.data for layer in layers])
+        if packed_w is None:
+            return None
+
+    if not has_bias:
+        return packed_w, None
+
+    biases = [layer.bias.data for layer in layers]
+    packed_b = rows_of_one_buffer(biases)
+    if packed_b is None:
+        if torch.cuda.is_current_stream_capturing() or torch.is_grad_enabled():
+            return None
+        pack_rows_into_one_buffer([layer.bias for layer in layers])
+        packed_b = rows_of_one_buffer([layer.bias.data for layer in layers])
+        if packed_b is None:
+            return None
+
+    return packed_w, packed_b
+
+
+def _try_flux_fused_resnorm(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    norm: nn.Module,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Fused ``(LN(residual + gate * x) * (1 + scale) + shift, residual + gate * x)``.
+
+    Returns ``(norm_out, updated_residual)`` or ``None`` when ineligible.
+    """
+    global _FLUX_RESNORM_DISABLED
+    if (
+        _FLUX_RESNORM_DISABLED
+        or not request_allows_lossless()
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.dim() != 3
+        or residual.shape != x.shape
+        or residual.dtype != x.dtype
+        or not x.is_contiguous()
+        or not residual.is_contiguous()
+        or x.shape[0] * x.shape[1] > _FLUX_RESNORM_MAX_TOKENS
+        or not is_plain_layer_norm(norm, x.shape[-1])
+        or gate.dtype != x.dtype
+        or scale.dtype != x.dtype
+        or shift.dtype != x.dtype
+    ):
+        return None
+
+    key = (x.device.index, x.shape[0], x.shape[1], x.shape[2], x.dtype)
+    if key not in _FLUX_RESNORM_WARMED and torch.cuda.is_current_stream_capturing():
+        return None
+    try:
+        norm_out, resi_out = fused_scale_residual_norm_scale_shift(
+            residual, x, gate, None, None, scale, shift, "layer", norm.eps
+        )
+    except (ImportError, RuntimeError):
+        _FLUX_RESNORM_DISABLED = True
+        return None
+    _FLUX_RESNORM_WARMED.add(key)
+    return norm_out, resi_out
+
+
+def _can_split_single_proj_out(proj_out: nn.Module, x: torch.Tensor) -> bool:
+    if (
+        not request_allows_lossless()
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not x.is_cuda
+        or not isinstance(proj_out, ColumnParallelLinear)
+        or proj_out.tp_size != 1
+        or not isinstance(proj_out.quant_method, UnquantizedLinearMethod)
+        or (isinstance(proj_out, BaseLayerWithLoRA) and proj_out.lora_active)
+        or proj_out._forward_hooks
+        or proj_out._forward_pre_hooks
+    ):
+        return False
+    w = getattr(proj_out, "weight", None)
+    if (
+        w is None
+        or not w.is_cuda
+        or w.device != x.device
+        or w.dtype != x.dtype
+        or w.dim() != 2
+        or not w.is_contiguous()
+    ):
+        return False
+    b = getattr(proj_out, "bias", None)
+    if b is not None and (
+        not b.is_cuda or b.device != x.device or b.dtype != x.dtype or b.dim() != 1
+    ):
+        return False
+    return True
+
+
 class FluxAdaLayerNormZero(AdaLayerNormZero):
     """diffusers ``AdaLayerNormZero`` with the modulate routed through
     :func:`_flux_norm_modulate`; parameters match the parent."""
@@ -186,6 +374,29 @@ class FluxAdaLayerNormZero(AdaLayerNormZero):
         super().__init__(*args, **kwargs)
         FUSED_LN_MODULATE.mark(self)
 
+    def project_modulation(
+        self,
+        emb: Optional[torch.Tensor] = None,
+        silu_emb: Optional[torch.Tensor] = None,
+        timestep: Optional[torch.Tensor] = None,
+        class_labels: Optional[torch.LongTensor] = None,
+        hidden_dtype: Optional[torch.dtype] = None,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        if self.emb is not None:
+            emb = self.emb(timestep, class_labels, hidden_dtype=hidden_dtype)
+            silu_emb = self.silu(emb)
+        elif silu_emb is None:
+            silu_emb = self.silu(emb)
+        proj = self.linear(silu_emb)
+        return proj.chunk(6, dim=1)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -193,12 +404,16 @@ class FluxAdaLayerNormZero(AdaLayerNormZero):
         class_labels: Optional[torch.LongTensor] = None,
         hidden_dtype: Optional[torch.dtype] = None,
         emb: Optional[torch.Tensor] = None,
+        silu_emb: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.emb is not None:
-            emb = self.emb(timestep, class_labels, hidden_dtype=hidden_dtype)
-        emb = self.linear(self.silu(emb))
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = emb.chunk(
-            6, dim=1
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self.project_modulation(
+                emb=emb,
+                silu_emb=silu_emb,
+                timestep=timestep,
+                class_labels=class_labels,
+                hidden_dtype=hidden_dtype,
+            )
         )
         x = _flux_norm_modulate(self, self.norm, x, scale_msa, shift_msa)
         return x, gate_msa, shift_mlp, scale_mlp, gate_mlp
@@ -212,13 +427,25 @@ class FluxAdaLayerNormZeroSingle(AdaLayerNormZeroSingle):
         super().__init__(*args, **kwargs)
         FUSED_LN_MODULATE.mark(self)
 
+    def project_modulation(
+        self,
+        emb: Optional[torch.Tensor] = None,
+        silu_emb: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if silu_emb is None:
+            silu_emb = self.silu(emb)
+        proj = self.linear(silu_emb)
+        return proj.chunk(3, dim=1)
+
     def forward(
         self,
         x: torch.Tensor,
         emb: Optional[torch.Tensor] = None,
+        silu_emb: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        emb = self.linear(self.silu(emb))
-        shift_msa, scale_msa, gate_msa = emb.chunk(3, dim=1)
+        shift_msa, scale_msa, gate_msa = self.project_modulation(
+            emb=emb, silu_emb=silu_emb
+        )
         x = _flux_norm_modulate(self, self.norm, x, scale_msa, shift_msa)
         return x, gate_msa
 
@@ -667,6 +894,7 @@ class FluxAttention(torch.nn.Module, AttentionModuleMixin):
             softmax_scale=None,
             causal=False,
             quant_config=quant_config,
+            capture_dense_attention=True,
             get_rotation_buffer=(
                 self.get_buffer if self.use_offline_qk_rotation else None
             ),
@@ -682,87 +910,268 @@ class FluxAttention(torch.nn.Module, AttentionModuleMixin):
         attn_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[Dict[str, int]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        (
-            query,
-            key,
-            value,
-            encoder_query,
-            encoder_key,
-            encoder_value,
-        ) = _get_qkv_projections(self, x, encoder_hidden_states)
-
         num_heads = self.local_heads if self.shard_qkv else self.heads
-        query = query.unflatten(-1, (num_heads, -1))
-        key = key.unflatten(-1, (num_heads, -1))
-        value = value.unflatten(-1, (num_heads, -1))
         # Raw (cos, sin) tuple, or the cache prebuilt by the transformer forward.
         cos_sin_cache = _rope_cos_sin_cache(freqs_cis)
+        sp_txt_pad = (attn_mask_meta or {}).get("local_pad", 0)
 
-        if self.added_kv_proj_dim is not None:
-            encoder_query = encoder_query.unflatten(-1, (num_heads, -1))
-            encoder_key = encoder_key.unflatten(-1, (num_heads, -1))
-            encoder_value = encoder_value.unflatten(-1, (num_heads, -1))
+        used_packed_qkv = False
+        if (
+            request_allows_lossless()
+            and not self.use_fused_qkv
+            and not self.use_offline_qk_rotation
+            and x.is_cuda
+        ):
+            if (
+                self.added_kv_proj_dim is not None
+                and encoder_hidden_states is not None
+                and not self.use_fused_added_qkv
+            ):
+                packed_img = _get_or_pack_rows(
+                    (self.to_q, self.to_k, self.to_v), x.device
+                )
+                packed_txt = _get_or_pack_rows(
+                    (self.add_q_proj, self.add_k_proj, self.add_v_proj),
+                    encoder_hidden_states.device,
+                )
+                if packed_img is not None and packed_txt is not None:
+                    img_w, img_b = packed_img
+                    txt_w, txt_b = packed_txt
+                    text_seq_len = encoder_hidden_states.shape[1]
+                    img_seq_len = x.shape[1]
+                    text_freqs_complex = (
+                        complex_freqs[:text_seq_len]
+                        if complex_freqs is not None
+                        else None
+                    )
+                    img_freqs_complex = (
+                        complex_freqs[text_seq_len : text_seq_len + img_seq_len]
+                        if complex_freqs is not None
+                        else None
+                    )
+                    if (
+                        x.shape[0] == 1
+                        and sp_txt_pad == 0
+                        and cos_sin_cache is not None
+                    ):
+                        # Project text and image directly into contiguous halves
+                        # of one pre-joined [1, T+I, 3*D] buffer, then run
+                        # in-place strided QK-Norm + RoPE to eliminate all three
+                        # join_seqs concatenations and contiguous copies.
+                        qkv = torch.empty(
+                            (1, text_seq_len + img_seq_len, img_w.shape[0]),
+                            device=x.device,
+                            dtype=x.dtype,
+                        )
+                        enc_2d = encoder_hidden_states.reshape(
+                            -1, encoder_hidden_states.shape[-1]
+                        )
+                        img_2d = x.reshape(-1, x.shape[-1])
+                        if txt_b is not None:
+                            torch.addmm(
+                                txt_b, enc_2d, txt_w.t(), out=qkv[0, :text_seq_len]
+                            )
+                        else:
+                            torch.mm(enc_2d, txt_w.t(), out=qkv[0, :text_seq_len])
+                        if img_b is not None:
+                            torch.addmm(
+                                img_b, img_2d, img_w.t(), out=qkv[0, text_seq_len:]
+                            )
+                        else:
+                            torch.mm(img_2d, img_w.t(), out=qkv[0, text_seq_len:])
+                        query, key, value = (
+                            t.unflatten(-1, (num_heads, self.head_dim))
+                            for t in qkv.chunk(3, dim=-1)
+                        )
+                        qt_view = query[0, :text_seq_len].unsqueeze(0)
+                        kt_view = key[0, :text_seq_len].unsqueeze(0)
+                        qt_out, kt_out = apply_qk_norm_with_optional_rope(
+                            q=qt_view,
+                            k=kt_view,
+                            q_norm=self.norm_added_q,
+                            k_norm=self.norm_added_k,
+                            head_dim=self.head_dim,
+                            cos_sin_cache=cos_sin_cache,
+                            freqs_complex=text_freqs_complex,
+                            is_neox=False,
+                            allow_inplace=True,
+                            allow_strided_qk=True,
+                        )
+                        if qt_out.data_ptr() != qt_view.data_ptr():
+                            qt_view.copy_(qt_out)
+                        if kt_out.data_ptr() != kt_view.data_ptr():
+                            kt_view.copy_(kt_out)
 
-            text_seq_len = encoder_query.shape[1]
-            # complex_freqs covers [text, image] positions in order (same
-            # table cos_sin_cache/positions index into); slice per call the
-            # same way position_offset selects rows below — the class's
-            # complex_freqs path does not do positional indexing itself.
-            text_freqs_complex = (
-                complex_freqs[:text_seq_len] if complex_freqs is not None else None
-            )
-            encoder_query, encoder_key = apply_qk_norm_with_optional_rope(
-                q=encoder_query,
-                k=encoder_key,
-                q_norm=self.norm_added_q,
-                k_norm=self.norm_added_k,
-                head_dim=self.head_dim,
-                cos_sin_cache=cos_sin_cache,
-                freqs_complex=text_freqs_complex,
-                is_neox=False,
-                allow_inplace=True,
-            )
-            img_seq_len = query.shape[1]
-            img_freqs_complex = (
-                complex_freqs[text_seq_len : text_seq_len + img_seq_len]
-                if complex_freqs is not None
-                else None
-            )
-            query, key = apply_qk_norm_with_optional_rope(
-                q=query,
-                k=key,
-                q_norm=self.norm_q,
-                k_norm=self.norm_k,
-                head_dim=self.head_dim,
-                cos_sin_cache=cos_sin_cache,
-                freqs_complex=img_freqs_complex,
-                is_neox=False,
-                position_offset=text_seq_len,
-                allow_inplace=True,
-            )
+                        qi_view = query[0, text_seq_len:].unsqueeze(0)
+                        ki_view = key[0, text_seq_len:].unsqueeze(0)
+                        qi_out, ki_out = apply_qk_norm_with_optional_rope(
+                            q=qi_view,
+                            k=ki_view,
+                            q_norm=self.norm_q,
+                            k_norm=self.norm_k,
+                            head_dim=self.head_dim,
+                            cos_sin_cache=cos_sin_cache,
+                            freqs_complex=img_freqs_complex,
+                            is_neox=False,
+                            position_offset=text_seq_len,
+                            allow_inplace=True,
+                            allow_strided_qk=True,
+                        )
+                        if qi_out.data_ptr() != qi_view.data_ptr():
+                            qi_view.copy_(qi_out)
+                        if ki_out.data_ptr() != ki_view.data_ptr():
+                            ki_view.copy_(ki_out)
+                        used_packed_qkv = True
+                    else:
+                        qkv_txt = F.linear(encoder_hidden_states, txt_w, txt_b)
+                        qkv_img = F.linear(x, img_w, img_b)
+                        encoder_query, encoder_key, encoder_value = (
+                            t.unflatten(-1, (num_heads, self.head_dim))
+                            for t in qkv_txt.chunk(3, dim=-1)
+                        )
+                        query, key, value = (
+                            t.unflatten(-1, (num_heads, self.head_dim))
+                            for t in qkv_img.chunk(3, dim=-1)
+                        )
+                        encoder_query, encoder_key = apply_qk_norm_with_optional_rope(
+                            q=encoder_query,
+                            k=encoder_key,
+                            q_norm=self.norm_added_q,
+                            k_norm=self.norm_added_k,
+                            head_dim=self.head_dim,
+                            cos_sin_cache=cos_sin_cache,
+                            freqs_complex=text_freqs_complex,
+                            is_neox=False,
+                            allow_inplace=True,
+                            allow_strided_qk=True,
+                        )
+                        query, key = apply_qk_norm_with_optional_rope(
+                            q=query,
+                            k=key,
+                            q_norm=self.norm_q,
+                            k_norm=self.norm_k,
+                            head_dim=self.head_dim,
+                            cos_sin_cache=cos_sin_cache,
+                            freqs_complex=img_freqs_complex,
+                            is_neox=False,
+                            position_offset=text_seq_len,
+                            allow_inplace=True,
+                            allow_strided_qk=True,
+                        )
+                        query = join_seqs(encoder_query, query, sp_txt_pad)
+                        key = join_seqs(encoder_key, key, sp_txt_pad)
+                        value = join_seqs(encoder_value, value, sp_txt_pad)
+                        used_packed_qkv = True
+            elif (
+                self.added_kv_proj_dim is None
+                and x.shape[0] * x.shape[1] <= _FLUX_SINGLE_PACKED_QKV_MAX_TOKENS
+            ):
+                packed_img = _get_or_pack_rows(
+                    (self.to_q, self.to_k, self.to_v), x.device
+                )
+                if packed_img is not None:
+                    img_w, img_b = packed_img
+                    qkv = F.linear(x, img_w, img_b)
+                    query, key, value = (
+                        t.unflatten(-1, (num_heads, self.head_dim))
+                        for t in qkv.chunk(3, dim=-1)
+                    )
+                    seq_len = query.shape[1]
+                    joint_freqs_complex = (
+                        complex_freqs[:seq_len] if complex_freqs is not None else None
+                    )
+                    query, key = apply_qk_norm_with_optional_rope(
+                        q=query,
+                        k=key,
+                        q_norm=self.norm_q,
+                        k_norm=self.norm_k,
+                        head_dim=self.head_dim,
+                        cos_sin_cache=cos_sin_cache,
+                        freqs_complex=joint_freqs_complex,
+                        is_neox=False,
+                        allow_inplace=True,
+                        allow_strided_qk=True,
+                    )
+                    used_packed_qkv = True
 
-            # join_seqs relocates any SP text tail-pad behind the image (see
-            # sp_shard.join_seqs for why).
-            sp_txt_pad = (attn_mask_meta or {}).get("local_pad", 0)
-            query = join_seqs(encoder_query, query, sp_txt_pad)
-            key = join_seqs(encoder_key, key, sp_txt_pad)
-            value = join_seqs(encoder_value, value, sp_txt_pad)
-        else:
-            seq_len = query.shape[1]
-            joint_freqs_complex = (
-                complex_freqs[:seq_len] if complex_freqs is not None else None
-            )
-            query, key = apply_qk_norm_with_optional_rope(
-                q=query,
-                k=key,
-                q_norm=self.norm_q,
-                k_norm=self.norm_k,
-                head_dim=self.head_dim,
-                cos_sin_cache=cos_sin_cache,
-                freqs_complex=joint_freqs_complex,
-                is_neox=False,
-                allow_inplace=True,
-            )
+        if not used_packed_qkv:
+            (
+                query,
+                key,
+                value,
+                encoder_query,
+                encoder_key,
+                encoder_value,
+            ) = _get_qkv_projections(self, x, encoder_hidden_states)
+
+            query = query.unflatten(-1, (num_heads, -1))
+            key = key.unflatten(-1, (num_heads, -1))
+            value = value.unflatten(-1, (num_heads, -1))
+
+            if self.added_kv_proj_dim is not None:
+                encoder_query = encoder_query.unflatten(-1, (num_heads, -1))
+                encoder_key = encoder_key.unflatten(-1, (num_heads, -1))
+                encoder_value = encoder_value.unflatten(-1, (num_heads, -1))
+
+                text_seq_len = encoder_query.shape[1]
+                # complex_freqs covers [text, image] positions in order (same
+                # table cos_sin_cache/positions index into); slice per call the
+                # same way position_offset selects rows below — the class's
+                # complex_freqs path does not do positional indexing itself.
+                text_freqs_complex = (
+                    complex_freqs[:text_seq_len] if complex_freqs is not None else None
+                )
+                encoder_query, encoder_key = apply_qk_norm_with_optional_rope(
+                    q=encoder_query,
+                    k=encoder_key,
+                    q_norm=self.norm_added_q,
+                    k_norm=self.norm_added_k,
+                    head_dim=self.head_dim,
+                    cos_sin_cache=cos_sin_cache,
+                    freqs_complex=text_freqs_complex,
+                    is_neox=False,
+                    allow_inplace=True,
+                )
+                img_seq_len = query.shape[1]
+                img_freqs_complex = (
+                    complex_freqs[text_seq_len : text_seq_len + img_seq_len]
+                    if complex_freqs is not None
+                    else None
+                )
+                query, key = apply_qk_norm_with_optional_rope(
+                    q=query,
+                    k=key,
+                    q_norm=self.norm_q,
+                    k_norm=self.norm_k,
+                    head_dim=self.head_dim,
+                    cos_sin_cache=cos_sin_cache,
+                    freqs_complex=img_freqs_complex,
+                    is_neox=False,
+                    position_offset=text_seq_len,
+                    allow_inplace=True,
+                )
+
+                # join_seqs relocates any SP text tail-pad behind the image (see
+                # sp_shard.join_seqs for why).
+                query = join_seqs(encoder_query, query, sp_txt_pad)
+                key = join_seqs(encoder_key, key, sp_txt_pad)
+                value = join_seqs(encoder_value, value, sp_txt_pad)
+            else:
+                seq_len = query.shape[1]
+                joint_freqs_complex = (
+                    complex_freqs[:seq_len] if complex_freqs is not None else None
+                )
+                query, key = apply_qk_norm_with_optional_rope(
+                    q=query,
+                    k=key,
+                    q_norm=self.norm_q,
+                    k_norm=self.norm_k,
+                    head_dim=self.head_dim,
+                    cos_sin_cache=cos_sin_cache,
+                    freqs_complex=joint_freqs_complex,
+                    is_neox=False,
+                    allow_inplace=True,
+                )
 
         x = self.attn(
             query,
@@ -887,27 +1296,76 @@ class FluxSingleTransformerBlock(nn.Module):
                 prefix=f"{prefix}.attn" if prefix else "attn",
             )
 
-    def forward(
+    def _compute_proj_out(
+        self,
+        norm_hidden_states: torch.Tensor,
+        freqs_cis: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, None],
+        complex_freqs: Optional[torch.Tensor],
+        joint_attention_kwargs: Dict[str, Any],
+        num_replicated_prefix: int,
+    ) -> torch.Tensor:
+        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
+            self.proj_mlp, norm_hidden_states
+        ):
+            mlp_hidden_states = fused_linear_gelu_tanh(
+                norm_hidden_states, self.proj_mlp.weight, self.proj_mlp.bias
+            )
+        else:
+            proj_hidden_states, _ = self.proj_mlp(norm_hidden_states)
+            mlp_hidden_states = self.act_mlp(proj_hidden_states)
+
+        attn_output = self.attn(
+            x=norm_hidden_states,
+            freqs_cis=freqs_cis,
+            complex_freqs=complex_freqs,
+            num_replicated_prefix=num_replicated_prefix,
+            **joint_attention_kwargs,
+        )
+
+        if _can_split_single_proj_out(self.proj_out, attn_output):
+            w = self.proj_out.weight
+            b = self.proj_out.bias
+            attn_dim = attn_output.shape[-1]
+            a2d = attn_output.reshape(-1, attn_dim)
+            m2d = mlp_hidden_states.reshape(-1, mlp_hidden_states.shape[-1])
+            if b is not None:
+                proj_2d = torch.addmm(b, a2d, w[:, :attn_dim].t())
+            else:
+                proj_2d = torch.mm(a2d, w[:, :attn_dim].t())
+            proj_2d.addmm_(m2d, w[:, attn_dim:].t())
+            return proj_2d.view_as(attn_output)
+
+        hidden_states = torch.cat([attn_output, mlp_hidden_states], dim=2)
+        proj_out, _ = self.proj_out(hidden_states)
+        return proj_out
+
+    def forward_joined(
         self,
         hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
         temb: torch.Tensor,
         freqs_cis: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, None] = None,
         complex_freqs: Optional[torch.Tensor] = None,
         joint_attention_kwargs: Optional[Dict[str, Any]] = None,
         num_replicated_prefix: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        text_seq_len = encoder_hidden_states.shape[1]
+        *,
+        silu_temb: Optional[torch.Tensor] = None,
+        pre_norm_hidden_states: Optional[torch.Tensor] = None,
+        pre_gate: Optional[torch.Tensor] = None,
+        next_block: Optional["FluxSingleTransformerBlock"] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         joint_attention_kwargs = joint_attention_kwargs or {}
-        # join_seqs relocates any SP text tail-pad behind the image; the caller
-        # hands single blocks a RoPE cache reordered the same way.
-        sp_txt_pad = (joint_attention_kwargs.get("attn_mask_meta") or {}).get(
-            "local_pad", 0
-        )
-        hidden_states = join_seqs(encoder_hidden_states, hidden_states, sp_txt_pad)
-
         residual = hidden_states
-        norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
+        if pre_norm_hidden_states is not None and pre_gate is not None:
+            norm_hidden_states, gate = pre_norm_hidden_states, pre_gate
+        elif isinstance(self.norm, FluxAdaLayerNormZeroSingle):
+            norm_hidden_states, gate = self.norm(
+                hidden_states, emb=temb, silu_emb=silu_temb
+            )
+        else:
+            norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
+
+        next_norm_out: Optional[torch.Tensor] = None
+        next_gate_out: Optional[torch.Tensor] = None
 
         if self.use_nunchaku_structure:
             if _nunchaku_fused_ops_available:
@@ -934,32 +1392,72 @@ class FluxSingleTransformerBlock(nn.Module):
             hidden_states = gate * hidden_states
             hidden_states = residual + hidden_states
         else:
-            if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
-                self.proj_mlp, norm_hidden_states
-            ):
-                mlp_hidden_states = fused_linear_gelu_tanh(
-                    norm_hidden_states, self.proj_mlp.weight, self.proj_mlp.bias
-                )
-            else:
-                proj_hidden_states, _ = self.proj_mlp(norm_hidden_states)
-                mlp_hidden_states = self.act_mlp(proj_hidden_states)
-
-            attn_output = self.attn(
-                x=norm_hidden_states,
+            proj_out = self._compute_proj_out(
+                norm_hidden_states=norm_hidden_states,
                 freqs_cis=freqs_cis,
                 complex_freqs=complex_freqs,
+                joint_attention_kwargs=joint_attention_kwargs,
                 num_replicated_prefix=num_replicated_prefix,
-                **joint_attention_kwargs,
             )
-
-            hidden_states = torch.cat([attn_output, mlp_hidden_states], dim=2)
-            gate = gate.unsqueeze(1)
-            proj_out, _ = self.proj_out(hidden_states)
-            hidden_states = residual_gate_add(residual, proj_out, gate)
+            fused_next = None
+            if (
+                next_block is not None
+                and request_allows_lossless()
+                and not _FLUX_RESNORM_DISABLED
+                and residual.shape[0] * residual.shape[1] <= _FLUX_RESNORM_MAX_TOKENS
+                and not next_block.use_nunchaku_structure
+                and isinstance(next_block.norm, FluxAdaLayerNormZeroSingle)
+            ):
+                next_shift, next_scale, next_gate = next_block.norm.project_modulation(
+                    emb=temb, silu_emb=silu_temb
+                )
+                fused_next = _try_flux_fused_resnorm(
+                    residual,
+                    proj_out,
+                    gate,
+                    next_block.norm.norm,
+                    next_scale,
+                    next_shift,
+                )
+                if fused_next is not None:
+                    next_norm_out, hidden_states = fused_next
+                    next_gate_out = next_gate
+            if fused_next is None:
+                hidden_states = residual_gate_add(residual, proj_out, gate.unsqueeze(1))
 
         if hidden_states.dtype == torch.float16:
             hidden_states = hidden_states.clip(-65504, 65504)
 
+        return hidden_states, next_norm_out, next_gate_out
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        freqs_cis: Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, None] = None,
+        complex_freqs: Optional[torch.Tensor] = None,
+        joint_attention_kwargs: Optional[Dict[str, Any]] = None,
+        num_replicated_prefix: int = 0,
+        silu_temb: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        text_seq_len = encoder_hidden_states.shape[1]
+        joint_attention_kwargs = joint_attention_kwargs or {}
+        # join_seqs relocates any SP text tail-pad behind the image; the caller
+        # hands single blocks a RoPE cache reordered the same way.
+        sp_txt_pad = (joint_attention_kwargs.get("attn_mask_meta") or {}).get(
+            "local_pad", 0
+        )
+        hidden_states = join_seqs(encoder_hidden_states, hidden_states, sp_txt_pad)
+        hidden_states, _, _ = self.forward_joined(
+            hidden_states=hidden_states,
+            temb=temb,
+            freqs_cis=freqs_cis,
+            complex_freqs=complex_freqs,
+            joint_attention_kwargs=joint_attention_kwargs,
+            num_replicated_prefix=num_replicated_prefix,
+            silu_temb=silu_temb,
+        )
         encoder_hidden_states, hidden_states = split_seqs(
             hidden_states, text_seq_len, sp_txt_pad
         )
@@ -1056,6 +1554,32 @@ class FluxTransformerBlock(nn.Module):
             self.ff.net[0] = FluxFusedGELUProj(self.ff.net[0].proj)
             self.ff_context.net[0] = FluxFusedGELUProj(self.ff_context.net[0].proj)
 
+    def _project_modulations(
+        self,
+        temb: torch.Tensor,
+        silu_temb: Optional[torch.Tensor] = None,
+    ) -> Tuple[
+        Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ],
+        Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ],
+    ]:
+        img_mod = self.norm1.project_modulation(emb=temb, silu_emb=silu_temb)
+        txt_mod = self.norm1_context.project_modulation(emb=temb, silu_emb=silu_temb)
+        return img_mod, txt_mod
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1065,18 +1589,64 @@ class FluxTransformerBlock(nn.Module):
         complex_freqs: Optional[torch.Tensor] = None,
         joint_attention_kwargs: Optional[Dict[str, Any]] = None,
         num_replicated_prefix: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(
-            hidden_states, emb=temb
-        )
-
-        (
-            norm_encoder_hidden_states,
-            c_gate_msa,
-            c_shift_mlp,
-            c_scale_mlp,
-            c_gate_mlp,
-        ) = self.norm1_context(encoder_hidden_states, emb=temb)
+        silu_temb: Optional[torch.Tensor] = None,
+        pre_norm_state: Optional[Tuple[Any, ...]] = None,
+        next_block: Optional["FluxTransformerBlock"] = None,
+    ) -> Union[
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[Any, ...]]],
+    ]:
+        if pre_norm_state is not None:
+            (
+                norm_hidden_states,
+                gate_msa,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+                norm_encoder_hidden_states,
+                c_gate_msa,
+                c_shift_mlp,
+                c_scale_mlp,
+                c_gate_mlp,
+            ) = pre_norm_state
+        elif (
+            isinstance(self.norm1, FluxAdaLayerNormZero)
+            and isinstance(self.norm1_context, FluxAdaLayerNormZero)
+            and self.norm1.emb is None
+            and self.norm1_context.emb is None
+        ):
+            (
+                (shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp),
+                (
+                    c_shift_msa,
+                    c_scale_msa,
+                    c_gate_msa,
+                    c_shift_mlp,
+                    c_scale_mlp,
+                    c_gate_mlp,
+                ),
+            ) = self._project_modulations(temb, silu_temb)
+            norm_hidden_states = _flux_norm_modulate(
+                self.norm1, self.norm1.norm, hidden_states, scale_msa, shift_msa
+            )
+            norm_encoder_hidden_states = _flux_norm_modulate(
+                self.norm1_context,
+                self.norm1_context.norm,
+                encoder_hidden_states,
+                c_scale_msa,
+                c_shift_msa,
+            )
+        else:
+            norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(
+                hidden_states, emb=temb
+            )
+            (
+                norm_encoder_hidden_states,
+                c_gate_msa,
+                c_shift_mlp,
+                c_scale_mlp,
+                c_gate_mlp,
+            ) = self.norm1_context(encoder_hidden_states, emb=temb)
 
         joint_attention_kwargs = joint_attention_kwargs or {}
         # Attention.
@@ -1090,50 +1660,155 @@ class FluxTransformerBlock(nn.Module):
         )
 
         # Process attention outputs for the `hidden_states`.
-        hidden_states = residual_gate_add(
-            hidden_states, attn_output, gate_msa.unsqueeze(1)
-        )
         if self.use_nunchaku_structure:
+            hidden_states = residual_gate_add(
+                hidden_states, attn_output, gate_msa.unsqueeze(1)
+            )
             norm_hidden_states = self.norm2(hidden_states)
             norm_hidden_states = (
                 norm_hidden_states * scale_mlp[:, None] + shift_mlp[:, None]
             )
         else:
-            norm_hidden_states = _flux_norm_modulate(
-                self, self.norm2, hidden_states, scale_mlp, shift_mlp
+            fused_img = _try_flux_fused_resnorm(
+                hidden_states, attn_output, gate_msa, self.norm2, scale_mlp, shift_mlp
             )
+            if fused_img is not None:
+                norm_hidden_states, hidden_states = fused_img
+            else:
+                hidden_states = residual_gate_add(
+                    hidden_states, attn_output, gate_msa.unsqueeze(1)
+                )
+                norm_hidden_states = _flux_norm_modulate(
+                    self, self.norm2, hidden_states, scale_mlp, shift_mlp
+                )
 
         ff_output = self.ff(norm_hidden_states)
-        hidden_states = residual_gate_add(
-            hidden_states, ff_output, gate_mlp.unsqueeze(1)
-        )
 
         # Process attention outputs for the `encoder_hidden_states`.
-        encoder_hidden_states = residual_gate_add(
-            encoder_hidden_states, context_attn_output, c_gate_msa.unsqueeze(1)
-        )
-
         if self.use_nunchaku_structure:
+            encoder_hidden_states = residual_gate_add(
+                encoder_hidden_states, context_attn_output, c_gate_msa.unsqueeze(1)
+            )
             norm_encoder_hidden_states = self.norm2_context(encoder_hidden_states)
             norm_encoder_hidden_states = (
                 norm_encoder_hidden_states * c_scale_mlp[:, None] + c_shift_mlp[:, None]
             )
         else:
-            norm_encoder_hidden_states = _flux_norm_modulate(
-                self,
-                self.norm2_context,
+            fused_txt = _try_flux_fused_resnorm(
                 encoder_hidden_states,
+                context_attn_output,
+                c_gate_msa,
+                self.norm2_context,
                 c_scale_mlp,
                 c_shift_mlp,
             )
+            if fused_txt is not None:
+                norm_encoder_hidden_states, encoder_hidden_states = fused_txt
+            else:
+                encoder_hidden_states = residual_gate_add(
+                    encoder_hidden_states, context_attn_output, c_gate_msa.unsqueeze(1)
+                )
+                norm_encoder_hidden_states = _flux_norm_modulate(
+                    self,
+                    self.norm2_context,
+                    encoder_hidden_states,
+                    c_scale_mlp,
+                    c_shift_mlp,
+                )
 
         context_ff_output = self.ff_context(norm_encoder_hidden_states)
-        encoder_hidden_states = residual_gate_add(
-            encoder_hidden_states, context_ff_output, c_gate_mlp.unsqueeze(1)
-        )
+
+        next_pre_norm_state: Optional[Tuple[Any, ...]] = None
+        if (
+            next_block is not None
+            and request_allows_lossless()
+            and not _FLUX_RESNORM_DISABLED
+            and hidden_states.shape[0] * hidden_states.shape[1]
+            <= _FLUX_RESNORM_MAX_TOKENS
+            and not next_block.use_nunchaku_structure
+            and isinstance(next_block.norm1, FluxAdaLayerNormZero)
+            and isinstance(next_block.norm1_context, FluxAdaLayerNormZero)
+            and next_block.norm1.emb is None
+            and next_block.norm1_context.emb is None
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            (
+                (
+                    n_shift_msa,
+                    n_scale_msa,
+                    n_gate_msa,
+                    n_shift_mlp,
+                    n_scale_mlp,
+                    n_gate_mlp,
+                ),
+                (
+                    nc_shift_msa,
+                    nc_scale_msa,
+                    nc_gate_msa,
+                    nc_shift_mlp,
+                    nc_scale_mlp,
+                    nc_gate_mlp,
+                ),
+            ) = next_block._project_modulations(temb, silu_temb)
+            fused_next_img = _try_flux_fused_resnorm(
+                hidden_states,
+                ff_output,
+                gate_mlp,
+                next_block.norm1.norm,
+                n_scale_msa,
+                n_shift_msa,
+            )
+            fused_next_txt = _try_flux_fused_resnorm(
+                encoder_hidden_states,
+                context_ff_output,
+                c_gate_mlp,
+                next_block.norm1_context.norm,
+                nc_scale_msa,
+                nc_shift_msa,
+            )
+            if fused_next_img is not None and fused_next_txt is not None:
+                n_norm_h, hidden_states = fused_next_img
+                n_norm_e, encoder_hidden_states = fused_next_txt
+                next_pre_norm_state = (
+                    n_norm_h,
+                    n_gate_msa,
+                    n_shift_mlp,
+                    n_scale_mlp,
+                    n_gate_mlp,
+                    n_norm_e,
+                    nc_gate_msa,
+                    nc_shift_mlp,
+                    nc_scale_mlp,
+                    nc_gate_mlp,
+                )
+            else:
+                if fused_next_img is not None:
+                    _, hidden_states = fused_next_img
+                else:
+                    hidden_states = residual_gate_add(
+                        hidden_states, ff_output, gate_mlp.unsqueeze(1)
+                    )
+                if fused_next_txt is not None:
+                    _, encoder_hidden_states = fused_next_txt
+                else:
+                    encoder_hidden_states = residual_gate_add(
+                        encoder_hidden_states,
+                        context_ff_output,
+                        c_gate_mlp.unsqueeze(1),
+                    )
+        else:
+            hidden_states = residual_gate_add(
+                hidden_states, ff_output, gate_mlp.unsqueeze(1)
+            )
+            encoder_hidden_states = residual_gate_add(
+                encoder_hidden_states, context_ff_output, c_gate_mlp.unsqueeze(1)
+            )
+
         if encoder_hidden_states.dtype == torch.float16:
             encoder_hidden_states = encoder_hidden_states.clip(-65504, 65504)
 
+        if next_block is not None:
+            return encoder_hidden_states, hidden_states, next_pre_norm_state
         return encoder_hidden_states, hidden_states
 
 
@@ -1267,6 +1942,44 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             "single_transformer_blocks",
         ]
 
+    def _maybe_pack_qkv_weights(self, device: torch.device) -> None:
+        if (
+            getattr(self, "_flux_qkv_packed_device", None) == device
+            or not request_allows_lossless()
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or not device.type == "cuda"
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        packed_any = False
+        for block in self.transformer_blocks:
+            attn = getattr(block, "attn", None)
+            if attn is None or attn.use_fused_qkv or attn.use_offline_qk_rotation:
+                continue
+            qkv = (attn.to_q, attn.to_k, attn.to_v)
+            if rows_of_one_buffer([l.weight.data for l in qkv]) is None:
+                if _get_or_pack_rows(qkv, device) is not None:
+                    packed_any = True
+            if attn.added_kv_proj_dim is not None and not attn.use_fused_added_qkv:
+                aqkv = (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)
+                if rows_of_one_buffer([l.weight.data for l in aqkv]) is None:
+                    if _get_or_pack_rows(aqkv, device) is not None:
+                        packed_any = True
+        for block in self.single_transformer_blocks:
+            attn = getattr(block, "attn", None)
+            if attn is None or attn.use_fused_qkv or attn.use_offline_qk_rotation:
+                continue
+            qkv = (attn.to_q, attn.to_k, attn.to_v)
+            if rows_of_one_buffer([l.weight.data for l in qkv]) is None:
+                if _get_or_pack_rows(qkv, device) is not None:
+                    packed_any = True
+        self._flux_qkv_packed_device = device
+        if packed_any:
+            # Release the freed per-projection weight blocks from the caching
+            # allocator before graph capture allocates its private memory pool.
+            torch.cuda.empty_cache()
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1375,34 +2088,108 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             # Block wrappers (e.g. cache-dit) break the index mapping.
             raise ValueError("ControlNet residuals need the unwrapped block lists")
         if run_transformer_blocks:
+            self._maybe_pack_qkv_weights(hidden_states.device)
+            silu_temb = F.silu(temb)
+            num_double = len(self.transformer_blocks)
+            can_fuse_double_cross = controlnet_block_samples is None and all(
+                type(b) is FluxTransformerBlock for b in self.transformer_blocks
+            )
+            pre_double_state = None
             for index, block in enumerate(self.transformer_blocks):
-                encoder_hidden_states, hidden_states = block(
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    temb=temb,
-                    freqs_cis=freqs_cis,
-                    complex_freqs=complex_freqs,
-                    joint_attention_kwargs=joint_attention_kwargs,
-                    num_replicated_prefix=num_replicated_prefix,
+                next_dbl = (
+                    self.transformer_blocks[index + 1]
+                    if (can_fuse_double_cross and index + 1 < num_double)
+                    else None
                 )
+                if type(block) is FluxTransformerBlock:
+                    res = block(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb=temb,
+                        freqs_cis=freqs_cis,
+                        complex_freqs=complex_freqs,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        num_replicated_prefix=num_replicated_prefix,
+                        silu_temb=silu_temb,
+                        pre_norm_state=pre_double_state,
+                        next_block=next_dbl,
+                    )
+                    if next_dbl is not None:
+                        encoder_hidden_states, hidden_states, pre_double_state = res
+                    else:
+                        encoder_hidden_states, hidden_states = res
+                        pre_double_state = None
+                else:
+                    encoder_hidden_states, hidden_states = block(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb=temb,
+                        freqs_cis=freqs_cis,
+                        complex_freqs=complex_freqs,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        num_replicated_prefix=num_replicated_prefix,
+                    )
+                    pre_double_state = None
                 if controlnet_block_samples is not None:
                     hidden_states = _add_control_residual(
                         hidden_states, controlnet_block_samples, index
                     )
-            for index, block in enumerate(self.single_transformer_blocks):
-                encoder_hidden_states, hidden_states = block(
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    temb=temb,
-                    freqs_cis=singles_freqs_cis,
-                    complex_freqs=singles_complex_freqs,
-                    joint_attention_kwargs=joint_attention_kwargs,
-                    num_replicated_prefix=num_replicated_prefix,
+
+            num_single = len(self.single_transformer_blocks)
+            can_join_single_loop = (
+                controlnet_single_block_samples is None
+                and num_single > 0
+                and all(
+                    type(b) is FluxSingleTransformerBlock
+                    for b in self.single_transformer_blocks
                 )
-                if controlnet_single_block_samples is not None:
-                    hidden_states = _add_control_residual(
-                        hidden_states, controlnet_single_block_samples, index
+            )
+            if can_join_single_loop:
+                text_seq_len = encoder_hidden_states.shape[1]
+                sp_txt_pad = (
+                    (joint_attention_kwargs or {}).get("attn_mask_meta") or {}
+                ).get("local_pad", 0)
+                joined_states = join_seqs(
+                    encoder_hidden_states, hidden_states, sp_txt_pad
+                )
+                pre_norm_s: Optional[torch.Tensor] = None
+                pre_gate_s: Optional[torch.Tensor] = None
+                for index, block in enumerate(self.single_transformer_blocks):
+                    next_sgl = (
+                        self.single_transformer_blocks[index + 1]
+                        if index + 1 < num_single
+                        else None
                     )
+                    joined_states, pre_norm_s, pre_gate_s = block.forward_joined(
+                        hidden_states=joined_states,
+                        temb=temb,
+                        freqs_cis=singles_freqs_cis,
+                        complex_freqs=singles_complex_freqs,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        num_replicated_prefix=num_replicated_prefix,
+                        silu_temb=silu_temb,
+                        pre_norm_hidden_states=pre_norm_s,
+                        pre_gate=pre_gate_s,
+                        next_block=next_sgl,
+                    )
+                encoder_hidden_states, hidden_states = split_seqs(
+                    joined_states, text_seq_len, sp_txt_pad
+                )
+            else:
+                for index, block in enumerate(self.single_transformer_blocks):
+                    encoder_hidden_states, hidden_states = block(
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        temb=temb,
+                        freqs_cis=singles_freqs_cis,
+                        complex_freqs=singles_complex_freqs,
+                        joint_attention_kwargs=joint_attention_kwargs,
+                        num_replicated_prefix=num_replicated_prefix,
+                    )
+                    if controlnet_single_block_samples is not None:
+                        hidden_states = _add_control_residual(
+                            hidden_states, controlnet_single_block_samples, index
+                        )
             if spectrum_enabled:
                 self.spectrum_record_features(hidden_states)
         else:
