@@ -67,9 +67,9 @@ def benchmark(operator: str, rows: int, impl: str):
     if (
         torch.version.cuda is None
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() != (9, 0)
+        or torch.cuda.get_device_capability()[0] < 9
     ):
-        return marker.skip("MAGI-2 BF16 refiner fusions require Hopper")
+        return marker.skip("MAGI-2 BF16 refiner fusions require SM90+")
 
     fused = impl == "jit"
     if operator == "swiglu7":
