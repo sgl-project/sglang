@@ -1138,6 +1138,16 @@ class ExecMoe(msgspec.Struct):
         "Disable FlashRebalance (fused, peer-grouped, pipelined expert weight "
         "transfers during online EPLB rebalancing) and use the standard updater.",
     ] = False
+    eplb_by_model: A[
+        bool,
+        Arg(
+            help="(Derived) under --enable-eplb the model places its own experts "
+            "and the generic EPLB manager is not built; resolved from the model "
+            "architecture, no CLI surface.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = False
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",

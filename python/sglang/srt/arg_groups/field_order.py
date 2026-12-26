@@ -633,5 +633,6 @@ POSITIONAL_FIELD_ORDER = (
     "hybrid_cache_checkpoint_policy",
     "max_mm_patch_tokens_per_request",
     "max_prefill_mm_patch_tokens",
+    "eplb_by_model",
 )
 # fmt: on
