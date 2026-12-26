@@ -484,6 +484,13 @@ def build_eagle_verify_input(
 
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
+    from sglang.srt.speculative import h44_glue
+
+    if h44_glue.DIAG:
+        h44_glue.log_chain_tree_conditions(
+            batch, draft_tokens, topk, num_steps, num_draft_tokens, mask_mode,
+            verify_mask, fill_mask, tree_mask_buf,
+        )
     if (
         batch.seq_lens.is_cuda
         and topk == 1

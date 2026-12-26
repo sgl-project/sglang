@@ -453,6 +453,17 @@ def commit_kda_replayssm_after_verify(
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
+    from sglang.srt.speculative import h44_glue
+
+    if h44_glue.CONV_MULTI and h44_glue.kda_conv_commit_multi(
+        spec_state,
+        state_batch_indices,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+        src_indices_raw,
+    ):
+        return
     for conv_states, interm_conv in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):
