@@ -2400,6 +2400,8 @@ class Envs:
     # bf16 logits vary with the tile's row count, so picks near the selection
     # floor can differ there. Also shard SM120 ratio-1 verify candidates
     # with static verification, deterministic top-k v2 and overlap disabled.
+    # On NPU A2/A3, also shards the ratio-1/2 eager prefill indexer
+    # (LightningIndexerV2 and SparseLightningIndexer) by query rows.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
