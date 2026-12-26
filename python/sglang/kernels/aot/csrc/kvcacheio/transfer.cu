@@ -4,7 +4,9 @@
 #include <c10/util/irange.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -15,6 +17,28 @@
 #else
 #include "pytorch_extension_utils_rocm.h"
 #include "utils.h"  // WARP_SIZE
+#endif
+
+
+#if !defined(USE_ROCM) && !defined(USE_MUSA) && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+// Process-wide flag set once cudaMemcpyBatchAsync reports that the runtime or
+// driver does not implement it (e.g. T-Head PPU/SAIL SDK 2.1.0 returns
+// hggcErrorNotImplemented (998), or cudaErrorCallRequiresNewerDriver),
+// avoiding repeated error logs on every copy. cudaErrorNotSupported is
+// intentionally NOT cached permanently because on NVIDIA CUDA it can be scoped
+// to a single call's memory or attribute combination.
+inline std::atomic<bool>& memcpy_batch_async_unsupported() {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+
+inline bool is_memcpy_batch_async_runtime_unimplemented(cudaError_t err) {
+  if (err == cudaErrorCallRequiresNewerDriver) {
+    return true;
+  }
+  const char* name = cudaGetErrorName(err);
+  return name != nullptr && std::strcmp(name, "hggcErrorNotImplemented") == 0;
+}
 #endif
 
 inline void* resolve_device_accessible_ptr(const at::Tensor& tensor) {
@@ -892,8 +916,9 @@ void transfer_embedding_ranges_direct(
   fallback_to_async_copies();
   return;
 #else
-  // cudaMemcpyBatchAsync rejects the legacy NULL stream.
-  if (stream == nullptr) {
+  // cudaMemcpyBatchAsync rejects the legacy NULL stream and may be unimplemented
+  // on compatibility runtimes (e.g. PPU/SAIL SDK 2.1.0).
+  if (stream == nullptr || memcpy_batch_async_unsupported().load(std::memory_order_relaxed)) {
     fallback_to_async_copies();
     return;
   }
@@ -960,13 +985,19 @@ void transfer_embedding_ranges_direct(
            stream);
   }
 
-  if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver) {
-    (void)cudaGetLastError();
-    fallback_to_async_copies();
-    return;
+  if (err != cudaSuccess) {
+    const bool permanently_unavailable = is_memcpy_batch_async_runtime_unimplemented(err);
+    if (permanently_unavailable || err == cudaErrorNotSupported) {
+      if (permanently_unavailable) {
+        memcpy_batch_async_unsupported().store(true, std::memory_order_relaxed);
+      }
+      (void)cudaGetLastError();
+      fallback_to_async_copies();
+      return;
+    }
+    TORCH_CHECK(
+        false, "cudaMemcpyBatchAsync failed. failIdx=", fail_idx, " error=", cudaGetErrorString(err));
   }
-  TORCH_CHECK(
-      err == cudaSuccess, "cudaMemcpyBatchAsync failed. failIdx=", fail_idx, " error=", cudaGetErrorString(err));
 #endif
 }
 
@@ -1107,6 +1138,11 @@ inline void transfer_kv_page_first_direct_impl(
   return;
 
 #else
+  if (memcpy_batch_async_unsupported().load(std::memory_order_relaxed)) {
+    fallback_to_page_copy();
+    return;
+  }
+
   // Driver capability gate: only use cudaMemcpyBatchAsync on CUDA 12.8+ drivers.
   int driver_version = 0;
   cudaError_t driver_version_err = cudaDriverGetVersion(&driver_version);
@@ -1268,11 +1304,16 @@ inline void transfer_kv_page_first_direct_impl(
              &fail_idx,
              stream);
     }
-    if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver) {
-      fallback_to_page_copy();
-      return;
-    }
     if (err != cudaSuccess) {
+      const bool permanently_unavailable = is_memcpy_batch_async_runtime_unimplemented(err);
+      if (permanently_unavailable || err == cudaErrorNotSupported) {
+        if (permanently_unavailable) {
+          memcpy_batch_async_unsupported().store(true, std::memory_order_relaxed);
+        }
+        (void)cudaGetLastError();
+        fallback_to_page_copy();
+        return;
+      }
       TORCH_CHECK(false, "cudaMemcpyBatchAsync failed. failIdx=", fail_idx, " error=", cudaGetErrorString(err));
     }
   }
