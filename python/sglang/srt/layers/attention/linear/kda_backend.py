@@ -203,6 +203,15 @@ class KDAKernelDispatcher:
         triton_kernel = TritonKDAKernel()
         self.triton_kernel = triton_kernel
         helion_kernel = None
+        fla_npu_kernel = None
+        if decode_backend.is_fla_npu() or prefill_backend.is_fla_npu():
+            if not is_npu():
+                raise ValueError("KDA fla_npu backend requires Ascend NPU")
+            from sglang.srt.layers.attention.linear.kernels.kda_fla_npu import (
+                FLANpuKDAKernel,
+            )
+
+            fla_npu_kernel = FLANpuKDAKernel(fallback_extend_kernel=triton_kernel)
         if (
             decode_backend.is_helion()
             or prefill_backend.is_helion()
@@ -238,10 +247,13 @@ class KDAKernelDispatcher:
             if not is_cuda():
                 raise ValueError("KDA FlashInfer backend requires CUDA")
             self.decode_kernel = FlashInferKDAKernel()
+        elif decode_backend.is_fla_npu():
+            assert fla_npu_kernel is not None
+            self.decode_kernel = fla_npu_kernel
         else:
             raise ValueError(
                 f"Unsupported KDA decode backend: {decode_backend}. "
-                "KDA supports 'triton', 'helion', 'cutedsl', or 'flashinfer'."
+                "KDA supports 'triton', 'helion', 'cutedsl', 'flashinfer', or 'fla_npu'."
             )
 
         # target_verify kernel, selected via --linear-attn-verify-backend (defaults
@@ -344,11 +356,14 @@ class KDAKernelDispatcher:
                 rank0_log(
                     "NVIDIA KDA prefill needs SM100; falling back to Triton extend."
                 )
+        elif prefill_backend.is_fla_npu():
+            assert fla_npu_kernel is not None
+            self.extend_kernel = fla_npu_kernel
         else:
             raise ValueError(
                 f"Unsupported KDA prefill backend: {prefill_backend}. "
                 "KDA supports 'triton', 'helion', 'flashinfer', 'flashkda', 'cutedsl', "
-                "'nvidia_kda', or 'ptx_kda' (cutedsl/nvidia_kda prefill need "
+                "'nvidia_kda', 'ptx_kda', or 'fla_npu' (cutedsl/nvidia_kda prefill need "
                 "SM100, ptx_kda SM100 or SM103)."
             )
 
@@ -415,12 +430,14 @@ class KDAKernelDispatcher:
         lower_bound: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
-        if lower_bound is not None and not isinstance(
-            self.decode_kernel, TritonKDAKernel
+        if (
+            lower_bound is not None
+            and not isinstance(self.decode_kernel, TritonKDAKernel)
+            and not getattr(self.decode_kernel, "supports_safe_gate_decode", False)
         ):
             raise NotImplementedError(
-                f"lower_bound (safe gate) is only supported by TritonKDAKernel; "
-                f"got {self.decode_kernel.__class__.__name__}."
+                f"lower_bound (safe gate) decode is not supported by "
+                f"{self.decode_kernel.__class__.__name__}."
             )
         return self.decode_kernel.decode(
             q,
