@@ -295,6 +295,8 @@ _EXPORTS: dict[str, str] = {
     "vdn_gather_linear_state": "attention.vdn_linear_branch_triton",
     "vdn_linear_epilogue": "attention.vdn_linear_branch_triton",
     "indexed_scale_shift_mxfp8_": "modulate.indexed_scale_shift_mxfp8_triton",
+    "can_use_cfg_combine": "layout.cfg_combine_triton",
+    "cfg_combine": "layout.cfg_combine_triton",
     "can_use_usp_merge_heads": "layout.usp_relayout_jit",
     "usp_merge_heads": "layout.usp_relayout_jit",
     "can_use_minimax_h3_vae_denorm_clamp": "layout.minimax_h3_vae_output_jit",
@@ -652,6 +654,7 @@ _register(
 _register(
     "fused_causal_conv3d_cat_pad", KernelBackend.TRITON, op="causal_conv3d_cat_pad"
 )
+_register("cfg_combine", KernelBackend.TRITON)
 for _symbol in (
     "cat_pad_channels_last_3d",
     "dup_up3d_add",
