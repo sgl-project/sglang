@@ -171,6 +171,7 @@ class TestRunSdpaForwardExtend(CustomTestCase):
         scaling=None,
         enable_gqa=False,
         causal=False,
+        encoder_lens=None,
     ):
         H, D = query.shape[1], query.shape[2]
         outputs = []
@@ -182,7 +183,8 @@ class TestRunSdpaForwardExtend(CustomTestCase):
             end_q = start_q + ext_len
 
             req_pool_idx = req_pool_indices[seq_idx]
-            tokens = req_to_token[req_pool_idx, :seq_len_kv]
+            start_kv = 0 if encoder_lens is None else int(encoder_lens[seq_idx].item())
+            tokens = req_to_token[req_pool_idx, start_kv : start_kv + seq_len_kv]
 
             # Build padded query [1, H, seq_len_kv, D] with extend tokens at pre_len
             q_pad = torch.zeros(1, H, seq_len_kv, D, dtype=query.dtype)
@@ -456,6 +458,45 @@ class TestRunSdpaForwardExtend(CustomTestCase):
             causal=False,
         )
         self.assertEqual(result.shape, (total_q, H, D))
+
+    def test_extend_with_encoder_self_attention_mixed_decode(self):
+        H, D, max_ctx = 2, 8, 6
+        extend_prefix_lens = torch.tensor([0, 1], dtype=torch.int32)
+        extend_seq_lens = torch.tensor([2, 1], dtype=torch.int32)
+        seq_lens = extend_prefix_lens + extend_seq_lens
+        query = torch.randn(3, H, D)
+        k_cache, v_cache = self._make_caches(max_ctx, H, D)
+        req_to_token = torch.arange(max_ctx).unsqueeze(0).expand(2, -1).contiguous()
+        req_pool_indices = torch.tensor([0, 1], dtype=torch.int32)
+        encoder_lens = torch.tensor([3, 4], dtype=torch.int32)
+
+        result = self.backend.run_sdpa_forward_extend(
+            query,
+            torch.empty_like(query),
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            extend_prefix_lens,
+            extend_seq_lens,
+            encoder_lens=encoder_lens,
+            is_cross_attention=False,
+            enable_gqa=False,
+            causal=False,
+        )
+        ref = self._ref_extend(
+            query,
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            extend_prefix_lens,
+            extend_seq_lens,
+            encoder_lens=encoder_lens,
+        )
+        self.assertTrue(torch.allclose(result, ref, atol=1e-5))
 
     def test_extend_with_sw(self):
         H, D = 2, 8

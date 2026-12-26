@@ -819,14 +819,27 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
             None
             if fused_write
             else batch.req_to_token_pool.req_to_token[
-                batch.req_pool_indices, seq_lens_gpu - 1
+                batch.req_pool_indices,
+                (
+                    batch.encoder_lens + seq_lens_gpu - 1
+                    if batch.model_config.is_encoder_decoder
+                    else seq_lens_gpu - 1
+                ),
             ]
         )
         seq_lens_next = seq_lens_gpu + token_per_req
+        seq_lens_next_cpu = batch.seq_lens_cpu + token_per_req
+        if batch.model_config.is_encoder_decoder:
+            # Row layout is [0:encoder_len) encoder KV + [encoder_len:...) decoder KV;
+            # page boundaries must be computed on full row positions.
+            seq_lens_next = seq_lens_next + batch.encoder_lens
+            seq_lens_next_cpu = seq_lens_next_cpu + torch.tensor(
+                batch.encoder_lens_cpu, dtype=torch.int64
+            )
         out_cache_loc = alloc_paged_token_slots_decode(
             tree_cache=batch.tree_cache,
             seq_lens=seq_lens_next,
-            seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
+            seq_lens_cpu=seq_lens_next_cpu,
             last_loc=last_loc,
             token_per_req=token_per_req,
             req_pool_indices=batch.req_pool_indices,
