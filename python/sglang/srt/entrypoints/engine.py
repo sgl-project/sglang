@@ -54,6 +54,7 @@ import msgspec
 import torch
 import uvloop
 
+from sglang.kernels.jit.utils.deps import FLASHINFER_MIN_VERSION
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
@@ -2127,7 +2128,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.8",
+                FLASHINFER_MIN_VERSION,
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
