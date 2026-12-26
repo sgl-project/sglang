@@ -3352,6 +3352,22 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+        elif (
+            _is_npu
+            and extra_args.get("use_dsa")
+            and get_model().indexer_kv_cache_dtype is not None
+        ):
+            from sglang.srt.mem_cache.kv_cache_dtype import resolve_indexer_quant_mode
+
+            full_pool_class = partial(
+                full_pool_class,
+                indexer_quant_mode=resolve_indexer_quant_mode(
+                    get_model().indexer_kv_cache_dtype,
+                    self.kv_cache_dtype,
+                    kpool_compressed=extra_args["index_kpool"] > 1
+                    and extra_args["index_kpool_compress"],
+                ),
+            )
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )
