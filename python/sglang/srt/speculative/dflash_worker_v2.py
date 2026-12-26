@@ -672,11 +672,6 @@ class DFlashWorkerV2(BaseSpecWorker):
     def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
 
-    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
-        if self.draft_worker is None:
-            return ()
-        return (self.draft_worker.model_runner,)
-
     def cuda_graph_runners(self) -> list:
         runners = super().cuda_graph_runners()
         if self._aux_graph_runner is not None:

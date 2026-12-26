@@ -47,16 +47,11 @@ class BaseSpecWorker(ABC):
 
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
-        if self.draft_worker is None:
-            return []
-        return [("draft", runner) for runner in self.draft_worker.draft_runners]
+        return []
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         """Draft ``ModelRunner`` instances that own draft KV pools; () when none."""
-        draft_worker = self.draft_worker
-        if draft_worker is None:
-            return ()
-        return tuple(draft_worker.draft_runners)
+        return tuple(runner for _, runner in self.weight_update_runners())
 
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
@@ -78,40 +73,33 @@ class BaseSpecWorker(ABC):
 
     @property
     def graph_memory_usage(self) -> dict[str, float]:
-        if self.draft_worker is None:
-            draft_memory_usage = None
-        else:
-            draft_memory_usage = self.draft_worker.graph_memory_usage
         return merge_graph_memory_usage(
-            draft_memory_usage,
+            *(runner.graph_memory_usage for _, runner in self.weight_update_runners()),
             self._additional_graph_memory_usage,
         )
 
     @property
     def graph_time_usage(self) -> dict[str, float]:
-        if self.draft_worker is None:
-            draft_time_usage = None
-        else:
-            draft_time_usage = self.draft_worker.graph_time_usage
         return merge_graph_time_usage(
-            draft_time_usage,
+            *(runner.graph_time_usage for _, runner in self.weight_update_runners()),
             self._additional_graph_time_usage,
         )
 
     @property
     def weight_load_time(self) -> float:
-        if self.draft_worker is None:
-            return 0.0
-        return self.draft_worker.weight_load_time
+        return sum(
+            (runner.weight_load_time for _, runner in self.weight_update_runners()),
+            0.0,
+        )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         return self.target_worker.model_runner.prewarm_sampling()
 
     @property
     def preloaded_weights_bytes(self) -> int:
-        if self.draft_worker is None:
-            return 0
-        return self.draft_worker.preloaded_weights_bytes
+        return sum(
+            runner.preloaded_weights_bytes for _, runner in self.weight_update_runners()
+        )
 
     @property
     def last_shared_read_runner(self):
@@ -192,9 +180,25 @@ class BaseSpecWorker(ABC):
         if self.draft_worker is not None:
             self.draft_worker.init_attention_backends()
 
+    def _record_additional_graph_usage(
+        self,
+        usage: Optional[tuple[dict[str, float], dict[str, float]]],
+    ) -> None:
+        if usage is None:
+            return
+        memory_usage, time_usage = usage
+        self._additional_graph_memory_usage = merge_graph_memory_usage(
+            self._additional_graph_memory_usage,
+            memory_usage,
+        )
+        self._additional_graph_time_usage = merge_graph_time_usage(
+            self._additional_graph_time_usage,
+            time_usage,
+        )
+
     def init_cuda_graphs(self):
         if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+            self._record_additional_graph_usage(self.draft_worker.init_cuda_graphs())
 
     def cuda_graph_runners(self) -> list:
         """The graph runners init_cuda_graphs() captured, for release at shutdown.

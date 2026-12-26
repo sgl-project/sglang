@@ -971,11 +971,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         self._observers.clear_info_records()
 
-    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
-        if self.draft_worker is None:
-            return ()
-        return (self.draft_worker.model_runner,)
-
     def extra_internal_state(self) -> dict[str, Any]:
         if not self._hosts_draft:
             return {}
