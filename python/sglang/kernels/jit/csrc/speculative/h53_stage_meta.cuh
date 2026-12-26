@@ -402,15 +402,21 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
     return;
   }
 
-  // ---- page tables over each row's live prefix: grid-stride, 4 independent loads in flight per thread ----
+  // ---- page tables over each row's live prefix: CTAs split over rows, 8 independent loads in flight per thread ----
   const int64_t rows = p.v[kRows];
   const int64_t max_len = p.v[kMaxLen];
   const int32_t pps = static_cast<int32_t>(p.v[kPps]);
   const int64_t page_ctas = p.v[kPageCtas];
   const int64_t r2t_s0 = p.v[kR2tS0], r2t_s1 = p.v[kR2tS1];
   const int32_t* r2t = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(p.v[kR2tPtr]));
-  const int64_t gt = (role - 4) * static_cast<int64_t>(kH53Threads) + tid;
-  const int64_t gs = page_ctas * kH53Threads;
+  // CTAs split over rows (rows are independent; a row's few dependent loads would serialise a per-thread row loop):
+  // cpr CTAs per row, each row grid-strided by its CTAs.
+  const int64_t prole = role - 4;
+  const int64_t cpr = page_ctas >= rows ? page_ctas / rows : 1;
+  const int64_t row_step = page_ctas / cpr;
+  const int64_t gt = (prole % cpr) * static_cast<int64_t>(kH53Threads) + tid;
+  const int64_t gs = cpr * kH53Threads;
+  constexpr int kU = 8;  // independent loads in flight per thread
   const int64_t mblocks = (max_len + 127) / 128;
   int32_t* pt1s[kH53MaxNb];
   int32_t* rpts[kH53MaxNb];
@@ -427,7 +433,7 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
     prpt_s0[j] = on ? h53_d(p, j, dPrptS0) : 0;
     prpt_cols[j] = on ? h53_d(p, j, dPrptCols) : 0;
   }
-  for (int64_t r = 0; r < rows; ++r) {
+  for (int64_t r = prole / cpr; r < rows; r += row_step) {
     const int64_t b = mode == 0 ? r : r / n;
     const int32_t s = h53_seq(p, b);
     const int32_t kv = mode == 0 ? s + add : (mode == 1 ? s + n : s);
@@ -440,10 +446,10 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
     const int32_t* src = r2t + req * r2t_s0;
     // page_table_1[r, c] = req_to_token[req, c]
     if (pt1s[0] != nullptr) {
-      for (int64_t c0 = gt; c0 < live; c0 += 4 * gs) {
-        int32_t v[4];
+      for (int64_t c0 = gt; c0 < live; c0 += kU * gs) {
+        int32_t v[kU];
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+        for (int u = 0; u < kU; ++u) {
           const int64_t c = c0 + u * gs;
           v[u] = c < live ? __ldg(src + c * r2t_s1) : 0;
         }
@@ -452,7 +458,7 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
           if (j >= nb) break;
           int32_t* dst = pt1s[j] + r * pt1_s0[j];
 #pragma unroll
-          for (int u = 0; u < 4; ++u) {
+          for (int u = 0; u < kU; ++u) {
             const int64_t c = c0 + u * gs;
             if (c < live) dst[c] = v[u];
           }

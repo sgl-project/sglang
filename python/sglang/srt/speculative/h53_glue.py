@@ -38,7 +38,7 @@ ENABLED = _on("SGLANG_OPT_H53_STAGE_META")
 CHECK = _on("SGLANG_OPT_H53_CHECK")
 DIAG = _on("SGLANG_OPT_H53_DIAG")
 STAGES = os.environ.get("SGLANG_OPT_H53_STAGES", "decode,verify,extend").split(",")
-PAGE_CTAS = int(os.environ.get("SGLANG_OPT_H53_PAGE_CTAS", "148"))
+PAGE_CTAS = int(os.environ.get("SGLANG_OPT_H53_PAGE_CTAS", "592"))
 
 MODE_DECODE, MODE_VERIFY, MODE_EXTEND = 0, 1, 2
 _MODE_NAME = {MODE_DECODE: "decode", MODE_VERIFY: "verify", MODE_EXTEND: "extend"}
