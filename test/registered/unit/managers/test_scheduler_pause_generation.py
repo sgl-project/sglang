@@ -921,6 +921,16 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.last_mbs = [mb_a, None]
         scheduler.mb_metadata = [None, None]
         scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
+        scheduler.enable_hierarchical_cache = True
+        scheduler.enable_hicache_storage = True
+        scheduler._process_storage_prefetch_retries = MagicMock()
+        pending_loads = set()
+
+        def reap_loads():
+            if scheduler.pause_state.paused:
+                pending_loads.clear()
+
+        scheduler.tree_cache.check_hicache_events.side_effect = reap_loads
         # A pause, then a later input, arrive while b is in flight.
         pause = PauseGenerationReqInput(mode="retract")
         later = MagicMock()
@@ -934,6 +944,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         def process_input_requests(reqs):
             for req in reqs:
                 if isinstance(req, PauseGenerationReqInput):
+                    pending_loads.add(req_a.rid)
                     scheduler.pause_generation(req)
                 events.append(
                     (
@@ -994,6 +1005,8 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             ],
         )
         scheduler.get_next_batch_to_run.assert_not_called()
+        self.assertFalse(pending_loads)
+        scheduler._process_storage_prefetch_retries.assert_not_called()
         self.assertTrue(scheduler.pause_state.paused)
         self.assertEqual(scheduler.last_mbs, [None, None])
         self.assertEqual([mb.reqs for mb in scheduler.running_mbs], [[], []])

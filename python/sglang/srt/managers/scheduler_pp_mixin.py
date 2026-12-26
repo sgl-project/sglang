@@ -284,6 +284,11 @@ class SchedulerPPMixin:
                         )
                         self.running_batch = plan.running_batch
                         batch = plan.batch_to_run
+                    elif self.enable_hierarchical_cache:
+                        # A flush waits for load-backs even when no batch can launch.
+                        self._process_hicache_events(
+                            should_retry_storage_prefetch=False
+                        )
                     self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
