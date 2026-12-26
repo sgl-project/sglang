@@ -42,6 +42,7 @@ from sglang.srt.configs.ernie55 import (
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
+from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
@@ -1110,7 +1111,10 @@ class ModelConfig:
             ):
                 from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
 
-                detected = try_detect_fp4_experts(self.model_path)
+                detected = try_detect_fp4_experts(
+                    self.model_path,
+                    weights_path=getattr(self, "model_weights", None),
+                )
                 if detected is not None:
                     self.is_fp4_experts = detected
                     logger.info(
@@ -1410,7 +1414,7 @@ class ModelConfig:
             and num_passes != checkpoint_passes
         ):
             raise ValueError(
-                "Inkling2 DSpark drafts read hidden states at fixed layer visits; "
+                "Inkling2 DSpark drafts read hidden states at fixed layer steps; "
                 f"serve them at the checkpoint's {checkpoint_passes} loop passes"
             )
         self.hf_config.configure_loop(num_passes=num_passes, share_cache=share_cache)
@@ -2205,18 +2209,15 @@ class ModelConfig:
             ):
                 self.hc_hidden_size = self.hidden_size * hc_mult
         self.num_hidden_layers = self.hf_text_config.num_hidden_layers
-        # Partially looped models cache one attention layer per layer visit.
+        # A partial loop can share KV slots across steps.
         self.num_attention_layers = getattr(
             self.hf_text_config, "num_attention_layers", self.num_hidden_layers
         )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
-        if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
-            loop_num = getattr(self.hf_text_config, "loop_num", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(loop_num))
-        if "NanbeigeForCausalLM" in self.hf_config.architectures:
-            num_loops = getattr(self.hf_text_config, "num_loops", 1)
-            self.num_attention_layers = int(self.num_hidden_layers * int(num_loops))
+        loop_builder = get_full_stack_loop_builder(self.hf_config.architectures)
+        if loop_builder is not None:
+            self.num_attention_layers = loop_builder(self.hf_text_config).num_steps
         if "WhisperForConditionalGeneration" in self.hf_config.architectures:
             # Whisper has unique layer ID scheme:
             # - Encoder self-attention: 0 to encoder_layers-1 (no KV cache)
@@ -3270,6 +3271,7 @@ multimodal_piecewise_cuda_graph_supported_model_archs = [
 # generic multimodal rule disabled prefill CG for them despite the LM prefill
 # capturing cleanly.
 multimodal_breakable_cuda_graph_supported_model_archs = [
+    "MistralLarge5ForConditionalGeneration",
     "BailingMoeV3VLForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
     "Cohere2VisionForConditionalGeneration",
