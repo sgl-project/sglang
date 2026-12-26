@@ -5,6 +5,9 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
+    contiguous_strided_rows,
+)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -26,6 +29,7 @@ from sglang.multimodal_gen.runtime.layers.attention import (
     build_varlen_mask_meta_from_lengths,
     build_varlen_mask_meta_from_ranges,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPAImpl
 from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
     get_request_skip_softmax_params,
 )
@@ -52,7 +56,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -116,7 +120,7 @@ def zimage_rmsnorm_tanh_mul_add(
         weight = lambda m: m.weight.data.to(  # noqa: E731
             device=residual.device, dtype=residual.dtype
         ).contiguous()
-        fuse_scale = peer and scale is not None
+        fuse_scale = scale is not None
         y = rmsnorm_tanh_residual(
             x,
             gate,
@@ -191,6 +195,31 @@ def zimage_native_qk_rmsnorm(
     if q_out is None or k_out is None:
         return None
     return q_out, k_out
+
+
+def zimage_native_qk_rmsnorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    norm_q: ZImageRMSNorm,
+    norm_k: ZImageRMSNorm,
+    head_dim: int,
+    cos_sin_cache: Optional[torch.Tensor],
+    positions: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch bit-exact Q/K RMSNorm + interleaved RoPE from strided QKV."""
+    if cos_sin_cache is None or norm_q.variance_epsilon != norm_k.variance_epsilon:
+        return None
+    from sglang.kernels.ops.diffusion import zimage_qk_rmsnorm_rope_native
+
+    return zimage_qk_rmsnorm_rope_native(
+        q,
+        k,
+        norm_q.weight.data,
+        norm_k.weight.data,
+        norm_q.variance_epsilon,
+        cos_sin_cache,
+        positions,
+    )
 
 
 class TimestepEmbedder(nn.Module):
@@ -450,6 +479,19 @@ class ZImageAttention(nn.Module):
             and self.enable_zimage_qk_fusion
             and not torch.compiler.is_compiling()
         )
+        keep_strided_v = (
+            _is_cuda
+            and attn_mask is None
+            and not torch.compiler.is_compiling()
+            and isinstance(getattr(self.attn, "attn_impl", None), SDPAImpl)
+            and not (
+                self.attn.sp_attention_mode == "ulysses"
+                and not (
+                    skip_sequence_parallel_override or self.attn.skip_sequence_parallel
+                )
+                and get_sp_world_size() > 1
+            )
+        )
         if self.use_fused_qkv:
             qkv, _ = self.to_qkv(hidden_states)
             q, k, v = qkv.split(
@@ -461,9 +503,10 @@ class ZImageAttention(nn.Module):
                 dim=-1,
             )
             if not try_native_qk_norm:
-                q = q.contiguous()
-                k = k.contiguous()
-            v = v.contiguous()
+                q = contiguous_strided_rows(q)
+                k = contiguous_strided_rows(k)
+            if not keep_strided_v:
+                v = contiguous_strided_rows(v)
         else:
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
@@ -472,63 +515,83 @@ class ZImageAttention(nn.Module):
         k = k.view(*k.shape[:-1], self.local_num_kv_heads, self.head_dim)
         v = v.view(*v.shape[:-1], self.local_num_kv_heads, self.head_dim)
 
+        fused_qk_rope = None
         fused_qk = None
         if try_native_qk_norm:
-            fused_qk = zimage_native_qk_rmsnorm(
-                q, k, self.norm_q, self.norm_k, self.head_dim
-            )
+            if (
+                self.rotary_emb.use_flashinfer
+                and not self.rotary_emb.use_precomputed_cache
+            ):
+                fused_qk_rope = zimage_native_qk_rmsnorm_rope(
+                    q,
+                    k,
+                    self.norm_q,
+                    self.norm_k,
+                    self.head_dim,
+                    rope_cos_sin_cache,
+                    rope_positions,
+                )
+            if fused_qk_rope is None:
+                fused_qk = zimage_native_qk_rmsnorm(
+                    q, k, self.norm_q, self.norm_k, self.head_dim
+                )
 
-        # The batched 3D table (the one with positions) may take the fused
-        # QKNorm+RoPE kernels anywhere; a 2D table reaches them on CUDA, on
-        # eligible XPU tables with matching Q/K shapes, and on ROCm for requests
-        # that allow lossless fusions, since the fused kernel changes the
-        # rounding of the ROCm split path. Other cases get qk-norm, then the
-        # class.
-        rope_in_qk_norm = (
-            _is_cuda
-            or _is_xpu
-            or (_is_rocm and request_allows_lossless())
-            or rope_positions is not None
-        )
-        if self.qk_norm and fused_qk is None and rope_in_qk_norm:
-            q, k = apply_qk_norm_with_optional_rope(
-                q=q.contiguous(),
-                k=k.contiguous(),
-                q_norm=self.norm_q,
-                k_norm=self.norm_k,
-                head_dim=self.head_dim,
-                cos_sin_cache=rope_cos_sin_cache,
-                # Without the fused kernel, the class rotates with the FP32
-                # complex table, as the split path does.
-                freqs_complex=rope_freqs_complex if (_is_xpu or _is_rocm) else None,
-                is_neox=False,
-                positions=rope_positions,
-                # CUDA lands here when native qk-norm is refused; keep it unfused.
-                allow_inplace=self.enable_zimage_qk_fusion and not _is_cuda,
-            )
+        if fused_qk_rope is not None:
+            q, k = fused_qk_rope
         else:
-            if fused_qk is not None:
-                q, k = fused_qk
-            elif self.qk_norm:
-                q, k = apply_qk_norm(
-                    q=q,
-                    k=k,
+            # The batched 3D table (the one with positions) may take the fused
+            # QKNorm+RoPE kernels anywhere; a 2D table reaches them on CUDA, on
+            # eligible XPU tables with matching Q/K shapes, and on ROCm for requests
+            # that allow lossless fusions, since the fused kernel changes the
+            # rounding of the ROCm split path. Other cases get qk-norm, then the
+            # class.
+            rope_in_qk_norm = (
+                _is_cuda
+                or _is_xpu
+                or (_is_rocm and request_allows_lossless())
+                or rope_positions is not None
+            )
+            if self.qk_norm and fused_qk is None and rope_in_qk_norm:
+                q, k = apply_qk_norm_with_optional_rope(
+                    q=q.contiguous(),
+                    k=k.contiguous(),
                     q_norm=self.norm_q,
                     k_norm=self.norm_k,
                     head_dim=self.head_dim,
-                    allow_inplace=self.enable_zimage_qk_fusion,
+                    cos_sin_cache=rope_cos_sin_cache,
+                    # Without the fused kernel, the class rotates with the FP32
+                    # complex table, as the split path does.
+                    freqs_complex=(
+                        rope_freqs_complex if (_is_xpu or _is_rocm) else None
+                    ),
+                    is_neox=False,
+                    positions=rope_positions,
+                    # CUDA lands here when native qk-norm is refused; keep it unfused.
+                    allow_inplace=self.enable_zimage_qk_fusion and not _is_cuda,
                 )
-            q, k = self.rotary_emb(
-                query=q,
-                key=k,
-                complex_freqs=(
-                    rope_freqs_complex.unsqueeze(-2)
-                    if rope_freqs_complex is not None
-                    else None
-                ),
-                cos_sin_cache=rope_cos_sin_cache,
-                positions=rope_positions,
-            )
+            else:
+                if fused_qk is not None:
+                    q, k = fused_qk
+                elif self.qk_norm:
+                    q, k = apply_qk_norm(
+                        q=q,
+                        k=k,
+                        q_norm=self.norm_q,
+                        k_norm=self.norm_k,
+                        head_dim=self.head_dim,
+                        allow_inplace=self.enable_zimage_qk_fusion,
+                    )
+                q, k = self.rotary_emb(
+                    query=q,
+                    key=k,
+                    complex_freqs=(
+                        rope_freqs_complex.unsqueeze(-2)
+                        if rope_freqs_complex is not None
+                        else None
+                    ),
+                    cos_sin_cache=rope_cos_sin_cache,
+                    positions=rope_positions,
+                )
 
         pad_heads = 0
         # Only the Ulysses exchange splits the heads over the ranks. Layers that
@@ -683,6 +746,10 @@ class ZImageTransformerBlock(nn.Module):
         skip_sequence_parallel_override: bool = False,
         *,
         rope_freqs_complex: Optional[torch.Tensor] = None,
+        pending_ffn: Optional[
+            Tuple[torch.Tensor | PartialSum, torch.Tensor, ZImageRMSNorm]
+        ] = None,
+        defer_ffn_residual: bool = False,
     ):
         if self.modulation:
             assert adaln_input is not None
@@ -692,14 +759,27 @@ class ZImageTransformerBlock(nn.Module):
             ).chunk(4, dim=2)
             scale_msa = 1.0 + scale_msa
 
-            # Attention block
+            # Attention block (optionally fuse prior block's FFN residual into attn_norm1)
             peer_partials = self.enable_zimage_native_norm_fusion
-            attn_hidden = self.attention(
-                self._norm_scale(
+            if pending_ffn is not None:
+                prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
+                x, attn_in = zimage_rmsnorm_tanh_mul_add(
+                    prev_ffn_out,
+                    prev_gate_mlp,
+                    x,
+                    prev_ffn_norm2,
+                    peer_partials,
+                    scale_msa,
+                    self.attention_norm1,
+                )
+            else:
+                attn_in = self._norm_scale(
                     x,
                     scale_msa,
                     self.attention_norm1,
-                ),
+                )
+            attn_hidden = self.attention(
+                attn_in,
                 freqs_cis=freqs_cis,
                 rope_cos_sin_cache=rope_cos_sin_cache,
                 rope_positions=rope_positions,
@@ -735,6 +815,8 @@ class ZImageTransformerBlock(nn.Module):
                 )
             else:
                 ffn_out = self.feed_forward(ffn_in)
+            if defer_ffn_residual and peer_partials:
+                return x, (ffn_out, gate_mlp, self.ffn_norm2)
             x = self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)
         else:
             # Attention block
@@ -1562,6 +1644,21 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         return self._pin_for_active_capture(result)
 
     @staticmethod
+    def _can_defer_block_boundary(blocks: nn.ModuleList) -> bool:
+        return (
+            _is_cuda
+            and len(blocks) > 1
+            and not torch.compiler.is_compiling()
+            and all(
+                getattr(block, "modulation", False)
+                and getattr(block, "enable_zimage_native_norm_fusion", False)
+                and not block._forward_pre_hooks
+                and not block._forward_hooks
+                for block in blocks
+            )
+        )
+
+    @staticmethod
     def _as_image_list(hidden_states) -> list[torch.Tensor]:
         """Normalize 4D/5D image latents into per-sample tensors."""
         if torch.is_tensor(hidden_states):
@@ -1837,7 +1934,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         sp_world_size = get_sp_world_size()
         joint_sp = self.shard_joint_sequence and sp_world_size > 1
         if joint_sp:
-            from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+            from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
                 gather_seq,
             )
             from sglang.multimodal_gen.runtime.models.dits.zimage_joint_sp import (
@@ -1847,17 +1944,39 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             x_length = x.shape[1]
             x, x_rope = shard_block_inputs(x, x_rope, x_attn_mask, x_attn_mask_meta)
         x_rope_cos_sin_cache, x_rope_positions, x_rope_freqs_complex = x_rope
+        defer_nr = self._can_defer_block_boundary(self.noise_refiner)
+        pending_nr = None
+        last_nr = len(self.noise_refiner) - 1
         for layer_id, layer in enumerate(self.noise_refiner):
-            x = layer(
-                x,
-                x_freqs_cis,
-                adaln_input,
-                rope_cos_sin_cache=x_rope_cos_sin_cache,
-                rope_positions=x_rope_positions,
-                attn_mask=x_attn_mask,
-                attn_mask_meta=x_attn_mask_meta,
-                rope_freqs_complex=x_rope_freqs_complex,
-            )
+            if defer_nr:
+                defer_here = layer_id < last_nr
+                out_nr = layer(
+                    x,
+                    x_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=x_rope_cos_sin_cache,
+                    rope_positions=x_rope_positions,
+                    attn_mask=x_attn_mask,
+                    attn_mask_meta=x_attn_mask_meta,
+                    rope_freqs_complex=x_rope_freqs_complex,
+                    pending_ffn=pending_nr,
+                    defer_ffn_residual=defer_here,
+                )
+                if defer_here:
+                    x, pending_nr = out_nr
+                else:
+                    x, pending_nr = out_nr, None
+            else:
+                x = layer(
+                    x,
+                    x_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=x_rope_cos_sin_cache,
+                    rope_positions=x_rope_positions,
+                    attn_mask=x_attn_mask,
+                    attn_mask_meta=x_attn_mask_meta,
+                    rope_freqs_complex=x_rope_freqs_complex,
+                )
 
         if joint_sp:
             x = gather_seq(x, x_length)
@@ -1952,18 +2071,41 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             ) = self._get_rope_cache("unified_sharded", unified_freqs_cis)
             num_replicated_suffix = 0
 
-        for layer in self.layers:
-            unified = layer(
-                unified,
-                unified_freqs_cis,
-                adaln_input,
-                rope_cos_sin_cache=unified_rope_cos_sin_cache,
-                rope_positions=unified_rope_positions,
-                attn_mask=unified_attn_mask,
-                attn_mask_meta=unified_attn_mask_meta,
-                num_replicated_suffix=num_replicated_suffix,
-                rope_freqs_complex=unified_rope_freqs_complex,
-            )
+        defer_layers = self._can_defer_block_boundary(self.layers)
+        pending_layer = None
+        last_layer = len(self.layers) - 1
+        for layer_id, layer in enumerate(self.layers):
+            if defer_layers:
+                defer_here = layer_id < last_layer
+                out_layer = layer(
+                    unified,
+                    unified_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=unified_rope_cos_sin_cache,
+                    rope_positions=unified_rope_positions,
+                    attn_mask=unified_attn_mask,
+                    attn_mask_meta=unified_attn_mask_meta,
+                    num_replicated_suffix=num_replicated_suffix,
+                    rope_freqs_complex=unified_rope_freqs_complex,
+                    pending_ffn=pending_layer,
+                    defer_ffn_residual=defer_here,
+                )
+                if defer_here:
+                    unified, pending_layer = out_layer
+                else:
+                    unified, pending_layer = out_layer, None
+            else:
+                unified = layer(
+                    unified,
+                    unified_freqs_cis,
+                    adaln_input,
+                    rope_cos_sin_cache=unified_rope_cos_sin_cache,
+                    rope_positions=unified_rope_positions,
+                    attn_mask=unified_attn_mask,
+                    attn_mask_meta=unified_attn_mask_meta,
+                    num_replicated_suffix=num_replicated_suffix,
+                    rope_freqs_complex=unified_rope_freqs_complex,
+                )
 
         if shard_unified:
             unified = self._take_image_shard(

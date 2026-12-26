@@ -76,6 +76,7 @@ class _Adder(PrefillAdder):
         self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
+        self.remaining_mm_patches = None
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
 
@@ -86,7 +87,8 @@ class _Adder(PrefillAdder):
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
+        match.keep()
         self._admit(req)
         return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
@@ -98,6 +100,7 @@ class _BatchBuilt(Exception):
 class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
         s = Scheduler.__new__(Scheduler)
+        s.device = "cpu"
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
