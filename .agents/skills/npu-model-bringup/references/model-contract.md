@@ -28,6 +28,8 @@ Inspect only relevant code and tests from a nearby adaptation and a later fix, r
 
 ## Hand off decisions, not raw files
 
+Seed the handoff before deeper reading. For each gap, write **known fact → source → unresolved assumption → smallest test** as soon as the evidence is available. If the checkout and imported implementation differ, record both revisions and the single path chosen for testing. Use S2 to decide disputed runtime behavior; do not reread both trees to resolve it statically. Never present unverified behavior as a fact.
+
 - **`MODEL_CONTRACT.md`**: record checkpoint revision and metadata hashes, text architecture, attention/KV/state, MoE, quantization, loader mappings, draft and excluded weights, tokenizer and serving choices. For key claims cite a file/field or commit/line and label `authoritative`, `reference-code`, `inferred` or `unverified`. End with a short S2 list: gap → relevant code → smallest test. Consult vendor recipes, shipped source as text and pinned implementations for unresolved semantics.
 - **`OPERATOR_CATALOG.md`**: follow the [operator guide](operator-catalog.md). Link existing KB searches; verify installed ABI and actual dispatch separately from source availability.
 - **`REFERENCES.md`**: record reproducible inputs, template/tokenizer hashes, sampling and source versions. Prefer same-checkpoint independent logits or logprobs (vendor, Transformers or another engine). CPU FP32 checks cover only the tested slices; `sgl-eval` measures aggregate accuracy. Eager/graph or draft parity tests G3, not G2. A simulator is not a numerical reference.

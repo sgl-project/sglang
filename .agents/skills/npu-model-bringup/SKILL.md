@@ -10,7 +10,7 @@ Act as PM for one model on one authorized target. Own the correctness gates, tun
 
 ## Intake and defaults
 
-Ask once for missing required inputs, not which tools are installed. Then go straight to E0: fill the example config and run `scripts/e0/e0_bootstrap.py` before any manual setup or probes.
+For a continuation, start at [resume](#resume--failure-rules) with the existing binding. For a new run, ask once for missing required inputs, then fill the example config and run `scripts/e0/e0_bootstrap.py` before any manual probes. Do not dump the environment or read installer internals to prepare a normal invocation.
 
 - **Required**:
   - model full name (with quant suffix, e.g. `<ModelName>` / `<ModelName>-<Quant>`)
@@ -77,7 +77,9 @@ Reuse a completed scan if checkpoint and script revisions match. Otherwise sync 
 python3 -I -B "$RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --out "$RUN/trials/$TRIAL/s1"
 ```
 
-Read the receipt and `summary.json`. Resolve `invalid` and investigate only gaps for `partial`. Query the KBs by architecture, quantization and platform (SGLang first, one pinned ref at a time). Check the pinned source and cookbook. [Search upstream PRs or local commits](references/model-contract.md#related-prs) and turn relevant fixes into boundary tests for the [S2 handoff](references/model-contract.md#hand-off-decisions-not-raw-files). Prompt IDs are inputs only. Never execute unapproved checkpoint code.
+Read the receipt and `summary.json`. Resolve `invalid`; investigate only gaps for `partial`. **Before further searches**, write the scan path, status and next open question to the container's `STATE.md` and seed `MODEL_CONTRACT.md` from the summary. On resume, recover missing entries from existing evidence first.
+
+Check the pinned source and cookbook; query the KBs by architecture, quantization and platform. [Search related PRs or local commits](references/model-contract.md#related-prs). Log each finding as you go. Start with matching paths or symbols and short excerpts, not full files. Put unresolved loader and operator behavior into the [S2 handoff](references/model-contract.md#hand-off-decisions-not-raw-files) as focused tests instead of extending the survey. Prompt IDs are inputs only. Never execute unapproved checkpoint code.
 
 ### S2 ADAPT (model adaptation, CPU-first)
 
@@ -160,5 +162,5 @@ Examples by stage: S2 code/kernel/test (`@large-class-style`, `@env-var-conventi
 
 ## Resume & failure rules
 
-- Update `STATE.md` on submission or progress: trial/job ID, latest evidence path and next action. After compaction or resume, start there. Reconcile pending jobs before retrying; wait for active ones. If the environment changed, recheck E0 with the original binding without `--apply`. Keep raw logs on target and earlier results under their original criteria.
-- If repeated analysis yields no new evidence, run a minimal test, try a reversible fix or move to an independent task. Keep the unresolved gate open. For a fresh worker, follow [progress checks](references/gates.md#progress-checks).
+- Maintain `STATE.md` in the **target container**, not at the same path on the coordinator. On resume read only that checkpoint and the named evidence first. If stale, reconcile pending jobs and existing trial receipts, repair the checkpoint, then do the next action. Do not restart intake, reread entire guides or repeat completed scans. Wait for live jobs. Recheck E0 without `--apply` only if the environment changed.
+- On every submission or finding save the trial/job ID, evidence path and next test. When reading stops producing evidence, run that test, try a reversible fix or move to independent work. Keep unresolved gates open and preserve raw evidence under the original criteria. See [progress checks](references/gates.md#progress-checks).
