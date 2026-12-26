@@ -159,8 +159,6 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             enable_page_major_kv_layout=enable_page_major_kv_layout,
             chunked_prefill_size=chunked_prefill_size,
             disaggregation_mode=disaggregation_mode,
-            # XPU keeps both phases off unless asked; handle_xpu_backends has
-            # resolved them by the time this pass runs.
             cuda_graph_config=(
                 self._graph_config() if cuda_graph_config is None else cuda_graph_config
             ),
@@ -551,7 +549,6 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                 self.assertEqual(
                     self._default(page_size=1, cuda_graph_config=graph_config), "triton"
                 )
-        # Both phases off is the XPU default, where page_size 1 does start.
         self.assertEqual(self._default(page_size=1), "intel_xpu")
         # Only page_size 1 takes that path, so a paged size stays eligible with
         # capture on.

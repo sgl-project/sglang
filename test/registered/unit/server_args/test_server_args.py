@@ -4500,6 +4500,7 @@ class TestXpuCudaGraphDefaults(CustomTestCase):
             patch("sglang.srt.utils.is_cuda", return_value=False),
             override_platform(
                 is_xpu=True,
+                xpu_arch=None,
                 is_cuda=False,
                 is_hip=False,
                 has_flashinfer=False,
