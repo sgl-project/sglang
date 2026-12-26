@@ -4011,7 +4011,15 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
-        batch_ingress = self._can_batch_linker_ingress_request(recv_req)
+        if mm_input_error is None and isinstance(
+            recv_req.mm_inputs, MMInputsProcessError
+        ):
+            mm_input_error = recv_req.mm_inputs.message
+
+        batch_ingress = (
+            mm_input_error is None
+            and self._can_batch_linker_ingress_request(recv_req)
+        )
         if not batch_ingress:
             self._flush_linker_ingress_batch()
         # Route: normal request / session request / session-not-found
