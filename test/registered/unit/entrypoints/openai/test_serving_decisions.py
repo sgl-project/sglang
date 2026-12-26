@@ -515,12 +515,8 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
 
 
 def _systemone_request(questions, **kwargs):
-    return SystemOneRequest(
-        state="The integration keeps failing.",
-        model="jev-latest",
-        questions=questions,
-        **kwargs,
-    )
+    kwargs.setdefault("state", "The integration keeps failing.")
+    return SystemOneRequest(model="jev-latest", questions=questions, **kwargs)
 
 
 class TestSystemOne(unittest.IsolatedAsyncioTestCase):
@@ -680,6 +676,187 @@ class TestSystemOne(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(answer["probabilities"], expected["probabilities"])
                 key = "choice" if question_id == "team" else "score"
                 self.assertEqual(answer[key], expected[key])
+
+
+class TestSystemOneAssets(unittest.IsolatedAsyncioTestCase):
+    """Assets placed where their references appear, as System One places them."""
+
+    PNG = "iVBORw0KGgo="
+    MARKER = "<|vision_start|><|image_pad|><|vision_end|>"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+
+    def setUp(self):
+        self.addCleanup(restore_context, snapshot_context())
+
+    def _asset(self, **fields):
+        return {"type": "image", "format": "png", "data_base64": self.PNG, **fields}
+
+    async def test_images_sit_where_their_references_are(self):
+        door = f"data:image/png;base64,{self.PNG}"
+        badge = "data:image/jpeg;base64,iVBORw0KGgoA"
+        request = _systemone_request(
+            {
+                # Inside longer text.
+                "same": {"type": "noul", "instructions": "Same person as ref-badge?"},
+                "pick": {
+                    "type": "choice",
+                    "instructions": "Which?",
+                    # An option name that equals a reference stays text, and
+                    # every use of a reference is another copy of its image.
+                    "criteria": {
+                        "ref-badge": "A badge.",
+                        "other": {"examples": ["ref-door", "ref-door"]},
+                    },
+                },
+                "level": {"type": "score", "criteria": ["like ref-badge", "plain"]},
+            },
+            # A whole value, nested in JSON.
+            state={"door": "ref-door"},
+            assets={
+                "ref-door": self._asset(),
+                "ref-badge": self._asset(format="jpg", data_base64="iVBORw0KGgoA"),
+            },
+        )
+        text_request = _systemone_request(
+            {
+                "same": {"type": "noul", "instructions": "Same person as ?"},
+                "pick": {
+                    "type": "choice",
+                    "instructions": "Which?",
+                    "criteria": {
+                        "ref-badge": "A badge.",
+                        "other": {"examples": ["", ""]},
+                    },
+                },
+                "level": {"type": "score", "criteria": ["like ", "plain"]},
+            },
+            state={"door": ""},
+        )
+        manager = ScoringManager(self.tokenizer)
+        handler = _handler(manager, serving_class=SystemOneServing)
+        text_prompts, text_labels = _encoded(handler, text_request)
+        response = await handler.handle_request(request, None)
+        self.assertEqual(response.status_code, 200, response.body)
+        self.assertEqual(len(manager.requests), 1)
+        generated = manager.requests[0]
+        self.assertEqual(generated.token_ids_logprob, text_labels)
+        expected = [[door, badge], [door, door, door], [door, badge]]
+        self.assertEqual(
+            [[item.url for item in media] for media in generated.image_data],
+            expected,
+        )
+        for index, prompt_ids in enumerate(generated.input_ids):
+            prompt = self.tokenizer.decode(prompt_ids)
+            self.assertIn('{"door":"' + self.MARKER + '"}', prompt)
+            self.assertNotIn("ref-door", prompt)
+            self.assertEqual(prompt.count(self.MARKER), len(expected[index]))
+            self.assertEqual(
+                prompt.replace(self.MARKER, ""),
+                self.tokenizer.decode(text_prompts[index]),
+            )
+        self.assertIn(
+            "A: ref-badge - A badge.", self.tokenizer.decode(generated.input_ids[1])
+        )
+        # Answers echo the references, not the images.
+        legend = json.loads(response.body)["answers"]["level"]["legend"]
+        self.assertEqual(list(legend.values()), ["like ref-badge", "plain"])
+
+    async def test_images_and_assets_together(self):
+        request = _systemone_request(
+            # Text in the request that looks like a mark stays text.
+            {"q": {"type": "noul", "instructions": "Is ref-door open? \ue0000\ue001"}},
+            images=["https://example.com/first.png"],
+            assets={"ref-door": self._asset()},
+        )
+        manager = ScoringManager(self.tokenizer)
+        response = await _handler(
+            manager, serving_class=SystemOneServing
+        ).handle_request(request, None)
+        self.assertEqual(response.status_code, 200, response.body)
+        (media,) = manager.requests[0].image_data
+        # Images go ahead of the text, assets where they are referenced.
+        self.assertEqual(
+            [item.url for item in media],
+            ["https://example.com/first.png", f"data:image/png;base64,{self.PNG}"],
+        )
+        prompt = self.tokenizer.decode(manager.requests[0].input_ids[0])
+        self.assertIn(f"Is {self.MARKER} open? \ue0000\ue001", prompt)
+        self.assertEqual(prompt.count(self.MARKER), 2)
+
+    async def test_asset_refusals_are_400_and_skip_scoring(self):
+        long_reference = "r" * 1025
+        many = {f"{i:04d}" + "r" * 1020: self._asset() for i in range(65)}
+        cases = {
+            "is not referenced": (
+                {"ref-door": self._asset(), "ref-x": self._asset()},
+                "ref-door",
+            ),
+            "multipart part": ({"ref-door": {"part": "door-photo"}}, "ref-door"),
+            "needs data_base64": ({"ref-door": {"format": "png"}}, "ref-door"),
+            "format must be": ({"ref-door": self._asset(format="gif")}, "ref-door"),
+            "not standard base64": (
+                {"ref-door": self._asset(data_base64="iVBO Rw0KGgo=")},
+                "ref-door",
+            ),
+            "not standard base64 ": (
+                {
+                    "ref-door": self._asset(
+                        data_base64=f"data:image/png;base64,{self.PNG}"
+                    )
+                },
+                "ref-door",
+            ),
+            "not standard base64  ": (
+                {"ref-door": self._asset(data_base64="")},
+                "ref-door",
+            ),
+            "must be 1 to 1024 bytes": ({" ": self._asset()}, " "),
+            "must be 1 to 1024 bytes ": (
+                {long_reference: self._asset()},
+                long_reference,
+            ),
+            "total at most 65536 bytes": (many, " ".join(many)),
+        }
+        for message, (assets, state) in cases.items():
+            with self.subTest(message):
+                manager = ScoringManager(self.tokenizer)
+                handler = _handler(manager, serving_class=SystemOneServing)
+                request = _systemone_request(
+                    {"q": {"type": "noul", "instructions": "Open?"}},
+                    state=state,
+                    assets=assets,
+                )
+                response = await handler.handle_request(request, None)
+                self.assertEqual(response.status_code, 400, response.body)
+                self.assertIn(message.strip(), json.loads(response.body)["message"])
+                self.assertEqual(manager.requests, [])
+
+    async def test_assets_need_a_chat_model_with_images(self):
+        request = _systemone_request(
+            {"q": {"type": "noul", "instructions": "Open?"}},
+            state="ref-door",
+            assets={"ref-door": self._asset()},
+        )
+        cases = {
+            "decision checkpoint": ("decision_config", {"codes": ["A", "B"]}),
+            "this checkpoint's head": ("joint_head_config", object()),
+            "multimodal input": (None, None),
+        }
+        for message, (attribute, value) in cases.items():
+            with self.subTest(message):
+                manager = ScoringManager(self.tokenizer)
+                handler = _handler(manager, serving_class=SystemOneServing)
+                if attribute is None:
+                    manager.model_config.is_multimodal = False
+                else:
+                    setattr(handler, attribute, value)
+                response = await handler.handle_request(request, None)
+                self.assertEqual(response.status_code, 400, response.body)
+                self.assertIn(message, json.loads(response.body)["message"])
+                self.assertEqual(manager.requests, [])
 
 
 if __name__ == "__main__":

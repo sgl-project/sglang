@@ -430,12 +430,43 @@ What to expect from this route:
 - A choice takes 1 to 255 options and a score 1 to 10 levels. Option names that are blank, contain control or line break characters, or repeat another name after trimming and case folding are refused, and so are blank or null levels, as on `/v1/decisions`.
 - For general generation models that score answer labels, options beyond 26 get two-letter labels (`AA`, `AB`, and so on), each checked to be one token for the served tokenizer. These labels include common words and have unequal priors, so answers can depend on option order. Supporting more than 26 options also requires a Hugging Face tokenizer that reports its added tokens and a compatible chat-template boundary, as the Qwen models have with `</think>`. Without those properties, these models are limited to 26 options. Clef's joint schema head scores the options directly and does not use letter labels.
 - `instructions` are optional. For general generation models, a choice or score question without them drops its question line; Clef uses the question id as its instructions. A `noul` question is answered from its `true` and `false` descriptions, and one with neither descriptions nor instructions, such as the SDK's bare `Noul()`, is refused.
-- Unknown top-level fields are ignored. Unknown keys inside a question or inside `noul` criteria are refused, and so are the `/v1/decisions` fields `temperature`, `prompt_format_version`, and `return_prompt_token_ids` with any value other than null. `images` is accepted as an SGLang extension. Clef rejects nonempty `chat_template_kwargs` because it uses the prompt its head was trained with; other models check this field against their own template rules.
+- Unknown top-level fields are ignored. Unknown keys inside a question or inside `noul` criteria are refused, and so are the `/v1/decisions` fields `temperature`, `prompt_format_version`, and `return_prompt_token_ids` with any value other than null. `images` is accepted as an SGLang extension, and `assets` as System One sends them, described in [Images by reference](#images-by-reference). Clef rejects nonempty `chat_template_kwargs` because it uses the prompt its head was trained with; other models check this field against their own template rules.
 - Unlike `/v1/decisions`, an empty `state` and empty or blank question ids are accepted, as the System One schema allows.
 - Invalid requests return 422 with the location of the error, other refusals return 400, and neither is retried by the SDKs.
 - `usage.input_tokens` counts the prompt of every question, so the state is counted once per question, or once for a joint schema checkpoint, and `usage.output_tokens` is 0.
 - The SDKs' `models.list()` and response `request_id` are not supported, because `GET /v1/models` keeps its OpenAI format and no request id header is sent.
 - The SDKs time out after 10 seconds and retry, so raise their timeout for requests with many questions over a long state. A request whose client gives up still finishes its encoding and part of its prefill, so each retry repeats at least the encoding.
+
+### Images by reference
+
+`/v1/systemone` also takes System One's `assets`: a map from a reference string to an image, placed in the prompt wherever its reference appears. Use it when an image belongs to one part of the text, such as an option or one field of the state, instead of ahead of all of it as `images` are.
+
+```python Example
+import base64
+from pathlib import Path
+
+import requests
+
+door = base64.b64encode(Path("door.jpg").read_bytes()).decode("ascii")
+response = requests.post(
+    "http://127.0.0.1:30000/v1/systemone",
+    json={
+        "model": "default",
+        "state": {"camera": "door-1"},
+        "assets": {"door-1": {"type": "image", "format": "jpg", "data_base64": door}},
+        "questions": {"open": {"type": "noul", "instructions": "Is the door open?"}},
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json()["answers"]["open"])
+```
+
+- References are matched in `state`, `instructions`, and criteria values, at any depth of their JSON and inside longer text. A value that is exactly a reference matches first; in longer text, longer references match before shorter ones, left to right without overlap, so a short reference can also match inside a longer word. Object keys, such as option names, stay text.
+- Every use of a reference adds another copy of its image to the prompt, and the prompt of every question that includes it. Answers echo the reference, not the image, for example in a score's `legend`. `images`, when also sent, still go ahead of the text.
+- An asset has `format` `png`, `jpg` or `jpeg`, `data_base64` in standard base64 without whitespace or a `data:` prefix, and an optional `type` of `image`. A reference is 1 to 1,024 bytes of UTF-8 and not blank, and all references together are at most 65,536 bytes.
+- These return 400: an asset that no value references, an asset with a multipart `part`, because the server reads JSON bodies only, and a bad `format` or `data_base64`. System One's own image limits, such as 280 to 1,568 pixels per side, are not applied: the model's processor reads assets as it reads `images`.
+- Assets need a general generation model with image input, as `images` do. Decision checkpoints, joint schema and pointer head checkpoints, and Nemotron Decision checkpoints refuse them, because they read the prompt they were trained with.
 
 ## Build decisions without `/v1/decisions`
 

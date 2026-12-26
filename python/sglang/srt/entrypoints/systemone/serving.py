@@ -6,7 +6,9 @@ import asyncio
 import dataclasses
 import json
 import math
+import re
 import string
+import uuid
 from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
@@ -15,6 +17,7 @@ import pybase64
 from fastapi import Request
 from PIL import Image
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentImageURL
 from sglang.srt.entrypoints.openai.serving_decisions import (
     EncodedQuestion,
     OpenAIServingDecisions,
@@ -34,6 +37,7 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.protocol import (
     NemotronDecisionRequest,
+    SystemOneAsset,
     SystemOneChoiceAnswer,
     SystemOneChoiceQuestion,
     SystemOneNoulAnswer,
@@ -99,9 +103,15 @@ class SystemOneServing(OpenAIServingDecisions):
                 request, NemotronDecisionRequest
             ) and request.long_mode not in (None, "full"):
                 return "This model reads the full prompt; compaction is not supported."
+        if request.assets and self.decision_config is not None:
+            return (
+                "assets need a chat model, a decision checkpoint reads the prompt "
+                "it was trained with; send images instead"
+            )
         return (
             self._validate_server(request.model)
-            or self._validate_images(request.images)
+            # Assets reach the processor as images, so they need the same server.
+            or self._validate_images([*request.images, *(request.assets or {})])
             or self._validate_reasoning(request.chat_template_kwargs)
         )
 
@@ -117,6 +127,11 @@ class SystemOneServing(OpenAIServingDecisions):
             return (
                 f"model names the LoRA adapter {adapter!r}, which {route} "
                 "does not support"
+            )
+        if request.assets:
+            return (
+                f"{route} assets are not supported by this checkpoint's head, "
+                "which places images ahead of the prompt; send images instead"
             )
         if request.images and self.tokenizer_manager.mm_processor is None:
             return f"{route} images require a model served with multimodal input"
@@ -141,6 +156,15 @@ class SystemOneServing(OpenAIServingDecisions):
             return self._joint_schema_request(request, views), (request, views)
         if self.pointer_head is not None:
             return self._pointer_request(request, views), (request, views)
+        if request.assets:
+            # Only a chat model gets here with assets. Answers echo the
+            # references, so only the prompt reads the marked copy.
+            marked, assets = _bind_assets(request)
+            marked_views = [_view(question) for question in marked.questions.values()]
+            return (
+                self._encoded_systemone_questions(marked, marked_views, assets),
+                (request, views),
+            )
         encode = (
             self._encoded_systemone_questions
             if self.decision_config is None
@@ -323,7 +347,10 @@ class SystemOneServing(OpenAIServingDecisions):
         )
 
     def _encoded_systemone_questions(
-        self, request: SystemOneRequest, views: List[QuestionView]
+        self,
+        request: SystemOneRequest,
+        views: List[QuestionView],
+        assets: Optional[Dict[str, ChatCompletionMessageContentImageURL]] = None,
     ) -> Iterator[EncodedQuestion]:
         """Prompt and label ids for each question, in request order."""
         if self.question_encoder is not None:
@@ -364,6 +391,7 @@ class SystemOneServing(OpenAIServingDecisions):
                     labels=labels,
                     chat_template_kwargs=chat_template_kwargs,
                     images=request.images,
+                    assets=assets,
                 )
             except ValueError as e:
                 raise ValueError(f"question {question_id!r}: {e}") from e
@@ -491,6 +519,101 @@ class SystemOneServing(OpenAIServingDecisions):
             else {"answers": {"__all__": {"x_label_mass"}}}
         )
         return ORJSONResponse(content=response.model_dump(exclude=exclude))
+
+
+# MIME subtype of each System One asset format.
+_ASSET_MIME = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg"}
+# Standard base64 with padding, checked without decoding the image.
+_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+# System One's limits on references, in UTF-8 bytes.
+_MAX_REFERENCE_BYTES = 1024
+_MAX_REFERENCES_BYTES = 65536
+
+
+def _asset_image(
+    reference: str, asset: SystemOneAsset
+) -> ChatCompletionMessageContentImageURL:
+    if not reference.strip() or len(reference.encode()) > _MAX_REFERENCE_BYTES:
+        raise ValueError(
+            f"asset reference {reference[:64]!r} must be 1 to "
+            f"{_MAX_REFERENCE_BYTES} bytes and not blank"
+        )
+    if asset.part is not None:
+        raise ValueError(
+            f"asset {reference!r} names a multipart part, which this server does "
+            "not read; send data_base64 instead"
+        )
+    if asset.data_base64 is None:
+        raise ValueError(f"asset {reference!r} needs data_base64")
+    mime = _ASSET_MIME.get(asset.format)
+    if mime is None:
+        raise ValueError(f"asset {reference!r} format must be png, jpg, or jpeg")
+    data = asset.data_base64
+    # Refuses whitespace, a data: prefix, and other non-alphabet text.
+    if not data or len(data) % 4 or not _BASE64.fullmatch(data):
+        raise ValueError(f"asset {reference!r} data_base64 is not standard base64")
+    # A data URL, since bare base64 could also be read as a file path.
+    return ChatCompletionMessageContentImageURL(
+        url=f"data:image/{mime};base64,{asset.data_base64}"
+    )
+
+
+def _bind_assets(
+    request: SystemOneRequest,
+) -> Tuple[SystemOneRequest, Dict[str, ChatCompletionMessageContentImageURL]]:
+    """A copy of the request with each asset reference in state, instructions, and
+    criteria values replaced by a mark, and the image of each mark.
+
+    As System One matches them: a value that is exactly a reference first, then,
+    inside longer text, longer references before shorter ones, left to right
+    without overlap. Object keys, such as option names, stay text. Every use is
+    another copy of the image, and an asset no value uses is refused."""
+    references = list(request.assets)
+    if sum(len(reference.encode()) for reference in references) > _MAX_REFERENCES_BYTES:
+        raise ValueError(
+            f"asset references must total at most {_MAX_REFERENCES_BYTES} bytes"
+        )
+    images = [_asset_image(r, request.assets[r]) for r in references]
+    # A fresh random token, so text in the request does not hold a mark by chance.
+    token = uuid.uuid4().hex
+    marks = {r: f"<asset {token} {i}>" for i, r in enumerate(references)}
+    pattern = re.compile(
+        "|".join(map(re.escape, sorted(references, key=len, reverse=True)))
+    )
+    used = set()
+
+    def use(reference: str) -> str:
+        used.add(reference)
+        return marks[reference]
+
+    def mark(value: Any) -> Any:
+        if isinstance(value, str):
+            if value in marks:
+                return use(value)
+            return pattern.sub(lambda match: use(match.group()), value)
+        if isinstance(value, dict):
+            return {key: mark(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [mark(item) for item in value]
+        return value
+
+    questions = {}
+    for question_id, question in request.questions.items():
+        fields = question.model_dump(exclude_unset=True)
+        for name in ("instructions", "criteria"):
+            if name in fields:
+                fields[name] = mark(fields[name])
+        questions[question_id] = type(question).model_validate(fields)
+    marked = request.model_copy(
+        update={"state": mark(request.state), "questions": questions}
+    )
+    unused = [r for r in references if r not in used]
+    if unused:
+        raise ValueError(
+            f"asset {unused[0]!r} is not referenced in the state, instructions, "
+            "or criteria"
+        )
+    return marked, {marks[r]: image for r, image in zip(references, images)}
 
 
 def _view(question: SystemOneQuestion) -> QuestionView:
