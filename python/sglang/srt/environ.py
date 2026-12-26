@@ -901,6 +901,9 @@ class Envs:
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
     SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES = EnvInt(0)
+    # Image-only P/D comparison. Both workers must use the same mode/capacity.
+    SGLANG_PD_MEDIA_METADATA_MODE = EnvStr("original")
+    SGLANG_PD_MEDIA_METADATA_MAX_BYTES = EnvInt(16384)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(300)
@@ -2269,6 +2272,8 @@ class Envs:
     SGLANG_ENCODER_GRPC_TIMEOUT_SECS = EnvInt(60)
     # A Rust language worker accepts the encoder an external router selected.
     SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF = EnvBool(False)
+    # Pin the producing encoder's model/processor cache namespace on Prefill.
+    SGLANG_EPD_IMAGE_EMBEDDING_NAMESPACE = EnvStr("")
     # Encoder receiver selection: http|grpc (used by EPD paths).
     SGLANG_ENCODER_MM_RECEIVER_MODE = EnvStr("http")
     SGLANG_ENCODER_RECV_TIMEOUT = EnvFloat(180.0)

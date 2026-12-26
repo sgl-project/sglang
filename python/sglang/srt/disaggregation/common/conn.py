@@ -430,8 +430,11 @@ class CommonKVManager(BaseKVManager):
         self.exchange_aux_item_lens = (
             self.customized_info_enabled
             or envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
-            or get_disagg().disaggregation_max_top_logprobs_num
-            != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+            or (
+                get_disagg().disaggregation_max_top_logprobs_num
+                != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+            )
+            or envs.SGLANG_PD_MEDIA_METADATA_MODE.get() == "transfer"
         )
         # Decode reports this at registration: with a radix cache it reuses
         # draft KV beyond the sliding window, so prefill must send all of it.

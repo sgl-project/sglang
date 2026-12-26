@@ -34,6 +34,7 @@ class EmbeddingMetadata(msgspec.Struct, forbid_unknown_fields=True):
     video_audio_segment_lens_flat: list[int] | None = None
     video_audio_per_video_num_units: list[int] | None = None
     video_audio_embedding: torch.Tensor | None = None
+    encoder_namespace: str | None = None
 
     def __post_init__(self):
         if not 0 <= self.part_idx < self.num_parts:
@@ -57,6 +58,7 @@ def encode_embedding_metadata(fields: dict) -> bytes:
             key: fields[key]
             for key in EmbeddingMetadata.__struct_fields__
             if key in fields
+            and not (key == "encoder_namespace" and fields[key] is None)
         }
     )
 

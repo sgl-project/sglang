@@ -1012,6 +1012,12 @@ class WaitingMMRequestBase(ABC):
                 )
                 self._fail_and_release(recv_obj.error_msg, recv_obj.error_code)
                 return
+            if getattr(self.recv_req, "ordered_image_handoff", False):
+                try:
+                    self._validate_ordered_image_part(recv_obj)
+                except ValueError as error:
+                    self._fail_and_release(str(error), int(HTTPStatus.BAD_REQUEST))
+                    return
             # ZMQ materializes frame 1; RDMA already wrote the registered buffer.
             self._extract_embedding_from_buffer(recv_obj, parts)
             self.recv_embedding_data = _aggregate_embedding_part(
@@ -1028,6 +1034,26 @@ class WaitingMMRequestBase(ABC):
             and self._assemble_mm_inputs_from_embeddings()
         ):
             self.close_recv_socket()
+
+    def _validate_ordered_image_part(self, part):
+        from sglang.srt.disaggregation.media_metadata import (
+            validate_encoded_image_layout,
+        )
+
+        _validate_embedding_part(part, self.recv_embedding_data)
+        counts = self.num_items_assigned[Modality.IMAGE]
+        if part.num_parts != len(counts) or part.modality != Modality.IMAGE:
+            raise ValueError(
+                "image embedding part does not match the requested handoff"
+            )
+        validate_encoded_image_layout(
+            part,
+            items=counts[part.part_idx],
+            merge_size=self.mm_processor._spatial_merge_size,
+            width=self.expected_embedding_width,
+            dtype=self.expected_embedding_dtype,
+            namespace=envs.SGLANG_EPD_IMAGE_EMBEDDING_NAMESPACE.get(),
+        )
 
     def close_recv_socket(self) -> None:
         if self.recv_socket is not None:
@@ -1091,10 +1117,11 @@ class WaitingMMRequestBase(ABC):
 
     def _finish_assemble(self, recv_embedding) -> None:
         """Build validated mm data, bind its pool slot, then publish it."""
+        extra = self.recv_embedding_data.get_mm_extra_meta()
         mm_inputs = self.mm_processor.get_validated_mm_data(
             _select_mm_processor_prompt(self.recv_req, self.mm_processor),
             recv_embedding,
-            **self.recv_embedding_data.get_mm_extra_meta(),
+            **extra,
         )
         indices = self.recv_req.token_indices_to_pool
         if indices is not None:
@@ -1108,6 +1135,19 @@ class WaitingMMRequestBase(ABC):
                     "token_indices_to_pool must be a non-empty list of prompt "
                     f"positions in [0, {seq_len}), got {indices!r}."
                 )
+        if envs.SGLANG_PD_MEDIA_METADATA_MODE.get() == "transfer":
+            from sglang.srt.disaggregation.media_metadata import (
+                attach_encoder_image_grids,
+            )
+
+            attach_encoder_image_grids(
+                mm_inputs.mm_items,
+                extra["img_grid_thw"],
+                merge_size=self.mm_processor._spatial_merge_size,
+            )
+            self.mm_processor.finalize_cache_identities(mm_inputs)
+            for item in mm_inputs.mm_items:
+                item.set_pad_value()
         attach_mm_routing_labels(
             mm_inputs.mm_items,
             self.recv_req.mm_routing_labels,
@@ -2508,6 +2548,18 @@ class MMReceiverBase(ABC):
                         embedding_port=self.scheduler_embedding_port,
                         **extra_kwargs,
                     )
+                    if recv_req.ordered_image_handoff:
+                        config = self.scheduler.model_config
+                        vision = config.hf_config.vision_config
+                        waiting_req.expected_embedding_width = getattr(
+                            vision, "out_hidden_size", config.hidden_size
+                        ) * (
+                            1
+                            + len(
+                                getattr(vision, "deepstack_visual_indexes", None) or ()
+                            )
+                        )
+                        waiting_req.expected_embedding_dtype = config.dtype
                     self.waiting_by_rid[waiting_req.rid] = waiting_req
                     waiting_req.send_encode_request()
                 except Exception as error:

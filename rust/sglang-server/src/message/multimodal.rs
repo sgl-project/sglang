@@ -22,6 +22,8 @@ pub enum MmItem {
 /// reads only `--mm-process-config`, so the two servers sample such a request differently.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaHints {
+    /// One grid row for a metadata-only image on an opt-in P/D decode worker.
+    pub image_grid_thw: Option<Vec<Vec<i64>>>,
     /// Video: the requested frame sampling rate.
     pub fps: Option<f64>,
     /// Image: the requested detail level ("auto" | "low" | "high").
@@ -52,7 +54,14 @@ impl HeapBytes for MmItem {
     fn heap_bytes(&self) -> usize {
         match self {
             MmItem::Source(s) => s.len(),
-            MmItem::Ref { url, hints } => url.len() + hints.detail.as_ref().map_or(0, String::len),
+            MmItem::Ref { url, hints } => {
+                url.len()
+                    + hints.detail.as_ref().map_or(0, String::len)
+                    + hints
+                        .image_grid_thw
+                        .as_ref()
+                        .map_or(0, |rows| rows.iter().map(|r| r.len() * 8).sum::<usize>())
+            }
         }
     }
 }

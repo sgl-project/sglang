@@ -75,6 +75,18 @@ class TestEncoderMessagePack(CustomTestCase):
                 (restored.error_msg, restored.error_code), ("missing", 400)
             )
 
+    def test_image_embedding_namespace_round_trip(self):
+        part = EmbeddingData(
+            "r", 1, 0, [[1, 4, 4]], Modality.IMAGE, embedding=torch.ones(4, 8)
+        )
+        part.encoder_namespace = None
+        legacy = part.encode_metadata()
+        self.assertNotIn("encoder_namespace", MediaDecoder((Modality,)).decode(legacy))
+        self.assertIsNone(EmbeddingData.decode_metadata(legacy).encoder_namespace)
+        part.encoder_namespace = "weights-A"
+        restored = EmbeddingData.decode_metadata(part.encode_metadata())
+        self.assertEqual(restored.encoder_namespace, "weights-A")
+
     def test_reject_bad_metadata(self):
         part = EmbeddingData(
             "r", 1, 0, None, Modality.IMAGE, embedding=torch.ones(6, 4)
@@ -83,6 +95,7 @@ class TestEncoderMessagePack(CustomTestCase):
         for change in (
             {"part_idx": 1},
             {"_mr_ptr": 123},
+            {"encoder_namespace": 123},
             {"embedding": None},
             {"shape": [-1, 4]},
             {"shape": [True, 4]},

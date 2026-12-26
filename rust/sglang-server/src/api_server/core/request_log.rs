@@ -863,6 +863,9 @@ fn media_item(item: &MmItem) -> Value {
             if let Some(detail) = &hints.detail {
                 item.insert("detail".into(), detail.as_str().into());
             }
+            if let Some(grid) = &hints.image_grid_thw {
+                item.insert("image_grid_thw".into(), serde_json::json!(grid));
+            }
             if let Some(num_frames) = hints.num_frames {
                 item.insert("num_frames".into(), num_frames.into());
             }
