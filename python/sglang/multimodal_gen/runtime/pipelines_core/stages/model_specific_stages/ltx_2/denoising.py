@@ -1250,9 +1250,19 @@ class LTX2DenoisingStage(DenoisingStage):
                 batch_size, int(latent_model_input.shape[1]), 1
             )
         elif use_ltx23_two_stage_prompt_timestep:
-            timestep_video = self._ltx23_token_timesteps(
-                timestep, int(latent_model_input.shape[1]), batch
-            )
+            if getattr(server_args, "enable_breakable_cuda_graph", False) is True:
+                # Keep T2V and TI2V video timestep shapes identical ([B, S])
+                # under BCG so TI2V requests hit the graphs captured during
+                # T2V server warmup instead of falling back to eager.
+                timestep_video = (
+                    timestep.view(-1, 1)
+                    .expand(-1, int(latent_model_input.shape[1]))
+                    .contiguous()
+                )
+            else:
+                timestep_video = self._ltx23_token_timesteps(
+                    timestep, int(latent_model_input.shape[1]), batch
+                )
         else:
             timestep_video = timestep
 
@@ -2161,12 +2171,19 @@ class LTX2DenoisingStage(DenoisingStage):
         # NOTE: this flag must be identical across all SP ranks so that every
         # rank executes the same number of model-forward calls (each of which
         # contains NCCL collectives).
+        # Under BCG + lossless quality, batch TI2V stage-1 guidance passes
+        # identically to T2V so TI2V replays the captured 1-segment graph
+        # instead of missing BCG and falling back to eager split passes.
+        bcg_batch_ti2v_stage1 = getattr(
+            server_args, "enable_breakable_cuda_graph", False
+        ) is True and quality_allows(batch.quality, "lossless")
         use_split_stage1_guided_passes = (
             server_args.pipeline_class_name == "LTX2TwoStageHQPipeline"
             or use_legacy_exact_passes
             or (
                 is_ltx2_two_stage_pipeline_name(server_args.pipeline_class_name)
                 and int(getattr(batch, "ltx2_num_image_tokens", 0)) > 0
+                and not bcg_batch_ti2v_stage1
             )
         )
         # "Perturbation" means disabling selected attention paths
