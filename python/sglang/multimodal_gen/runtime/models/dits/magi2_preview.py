@@ -292,20 +292,53 @@ class Magi2MoEMLP(nn.Module):
             modality_shared, hidden, num_modality=modality
         )
 
-    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
-        h = self.pre_norm(x, modality_ids)
+    def _shared_expert(self, h: torch.Tensor) -> torch.Tensor:
+        return self.shared_expert_fc2(swiglu7_interleaved(self.shared_expert_fc1(h)))
 
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(h)))
-
-        agnostic = self.shared_expert_fc2(
-            swiglu7_interleaved(self.shared_expert_fc1(h))
-        )
-        per_modality = self.modality_specific_shared_expert_fc2(
+    def _modality_expert(
+        self, h: torch.Tensor, modality_ids: torch.Tensor
+    ) -> torch.Tensor:
+        return self.modality_specific_shared_expert_fc2(
             swiglu7_interleaved(
                 self.modality_specific_shared_expert_fc1(h, modality_ids)
             ),
             modality_ids,
         )
+
+    def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
+        h = self.pre_norm(x, modality_ids)
+        moe = self.moe_mlp
+        split = self.split_linear(h)
+        if moe.pipeline == "off":
+            routed = self.merge_linear(moe(split))
+            agnostic = self._shared_expert(h)
+            per_modality = self._modality_expert(h, modality_ids)
+        elif moe.pipeline_heads():
+            owned, dispatch = moe.dispatch(split, async_op=True)
+            agnostic = self._shared_expert(h)
+            per_modality = self._modality_expert(h, modality_ids)
+            dispatch.wait()
+            routed = self.merge_linear(moe.run_and_return_heads(owned))
+        else:
+            # Split before dispatch so each return contains the same token range
+            # from every peer, including a shorter last chunk.
+            chunks = split.chunk(2) if moe.pipeline == "token" else (split,)
+            pending = [moe.dispatch(chunk, async_op=True) for chunk in chunks]
+            agnostic = self._shared_expert(h)
+            returns = []
+            for owned, dispatch in pending:
+                dispatch.wait()
+                returns.append(moe.combine(moe.run_owned_heads(owned), async_op=True))
+            per_modality = self._modality_expert(h, modality_ids)
+            for _, work in returns:
+                work.wait()
+            if len(returns) == 1:
+                returned = moe.unpack(returns[0][0])
+            else:
+                returned = torch.cat(
+                    [recv.transpose(0, 1) for recv, _ in returns]
+                ).flatten(1)
+            routed = self.merge_linear(returned)
         return routed + agnostic + per_modality
 
 
