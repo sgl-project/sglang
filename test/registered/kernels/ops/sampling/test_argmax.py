@@ -5,6 +5,10 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling.argmax_jit import argmax, can_argmax
+from sglang.kernels.ops.sampling.softcap_row_argmax import (
+    merge_row_argmax_shards,
+    softcap_row_argmax,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -128,6 +132,35 @@ def test_argmax_explicit_workspace() -> None:
     for _ in range(3):
         _check(logits, workspace=workspace)
     assert torch.all(workspace == 0)
+
+
+@pytest.mark.parametrize("vocab", [3, 32773])
+def test_row_argmax_over_four_vocab_shards(vocab) -> None:
+    """Merged shard pairs equal torch.argmax on ties and +-inf, a shard with no
+    valid column never wins, and a row with NaN still gives an in-vocab token."""
+    torch.manual_seed(168)
+    logits = torch.randn((11, vocab), device="cuda", dtype=torch.bfloat16)
+    logits[0].fill_(1)
+    logits[1].fill_(-float("inf"))
+    logits[2, [0, vocab - 1]] = float("inf")
+    logits[3].fill_(0)
+    logits[3, 0] = 1
+    logits[3, -1] = torch.nextafter(logits.new_tensor(1), logits.new_tensor(2))
+    logits[8, [1, vocab - 1]] = float("nan")
+    logits[9].fill_(float("nan"))
+    logits[10].fill_(-float("inf"))
+    logits[10, -1] = float("nan")
+    width = (vocab + 3) // 4
+    pairs = []
+    for rank in range(4):
+        start, end = min(rank * width, vocab), min((rank + 1) * width, vocab)
+        # Columns past the valid ones hold NaN, which the kernel must skip.
+        padded = torch.full((11, width + 3), float("nan"), device="cuda")
+        padded[:, : end - start] = logits[:, start:end]
+        pairs.append(softcap_row_argmax(padded, None, end - start, start))
+    actual = merge_row_argmax_shards(torch.stack(pairs))
+    torch.testing.assert_close(actual[:8], torch.argmax(logits[:8], -1))
+    assert ((actual[8:] >= 0) & (actual[8:] < vocab)).all(), actual[8:]
 
 
 if __name__ == "__main__":

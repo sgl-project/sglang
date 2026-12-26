@@ -1,9 +1,15 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
-from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
+from sglang.srt.distributed.device_communicators import vocab_exchange
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    distributed_argmax,
+    row_all_to_all,
+)
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     lm_head_vp_max_rows_for_group,
@@ -31,6 +37,64 @@ class _FakeGroup:
                 ]
             )
         )
+
+
+def _pair_stand_in(logits, softcap, valid_width, col_offset):
+    """softcap_row_argmax on finite logits, without its CUDA kernel."""
+    value, index = logits[:, :valid_width].float().max(dim=-1)
+    return torch.stack([value, (index + col_offset).float()], dim=-1)
+
+
+class _GatherGroup:
+    def __init__(self, rank: int, peers: list[torch.Tensor]):
+        self.world_size = self.size = len(peers)
+        self.rank_in_group = rank
+        self._peers = peers
+
+    def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        torch.testing.assert_close(tensor, self._peers[self.rank_in_group])
+        return torch.cat(self._peers, dim=dim)
+
+
+class TestDistributedArgmax(CustomTestCase):
+    def test_each_rank_gets_the_top1_of_its_own_rows(self):
+        world, rows, width, vocab = 4, 3, 8, 30
+        # Every rank projected the same gathered rows (rank-major blocks of 3).
+        gathered = torch.randn(world * rows, world * width)
+        slices = [
+            VocabSlice(
+                start=p * width,
+                valid=max(0, min(width, vocab - p * width)),
+                vocab_size=vocab,
+            )
+            for p in range(world)
+        ]
+        with mock.patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in):
+            pairs = [
+                _pair_stand_in(
+                    gathered[:, p * width : (p + 1) * width], None, s.valid, s.start
+                )
+                for p, s in enumerate(slices)
+            ]
+            want = gathered[:, :vocab].argmax(dim=-1, keepdim=True)
+            for distinct in (True, False):
+                for rank, vocab_slice in enumerate(slices):
+                    layout = LogitsLayout(
+                        kind="vocab",
+                        group="tp",
+                        vocab=vocab_slice,
+                    )
+                    with self.subTest(distinct=distinct, rank=rank):
+                        got = distributed_argmax(
+                            gathered[:, rank * width : (rank + 1) * width],
+                            layout,
+                            distinct_batches=distinct,
+                            group=_GatherGroup(rank, pairs),
+                        )
+                        expected = (
+                            want[rank * rows : (rank + 1) * rows] if distinct else want
+                        )
+                        self.assertEqual(got.tolist(), expected.tolist())
 
 
 class TestRowAllToAll(CustomTestCase):

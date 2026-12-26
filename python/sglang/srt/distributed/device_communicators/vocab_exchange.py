@@ -1,18 +1,23 @@
-"""Row exchanges for a vocab-parallel LM head whose group ranks hold different rows.
+"""Exchanges for a vocab-parallel LM head, including group ranks with different rows.
 
-Each rank gathers every peer's hidden rows, projects them through its vocab
-slice, and sends each peer back the slice of that peer's rows.
+Each rank gathers every peer's hidden rows and projects them through its vocab
+slice; it sends each peer back the slice of that peer's rows, or, for a greedy
+consumer, only the per-row ``(max, index)`` pair of its slice.
 """
 
 from __future__ import annotations
 
 import functools
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
+from sglang.kernels.ops.sampling.softcap_row_argmax import (
+    merge_row_argmax_shards,
+    softcap_row_argmax,
+)
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     v2_push_slot_bytes,
 )
@@ -21,6 +26,9 @@ from sglang.srt.distributed.device_communicators.vocab_gather import (
     VocabGather,
     make_vocab_gather,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.logits_layout import LogitsLayout
 
 logger = logging.getLogger(__name__)
 
@@ -132,3 +140,26 @@ def gather_full_logits(
     if softcap is not None:
         full = softcap * torch.tanh(full / softcap)
     return full
+
+
+def distributed_argmax(
+    logits: torch.Tensor,
+    layout: LogitsLayout,
+    *,
+    distinct_batches: bool = False,
+    group=None,
+) -> torch.Tensor:
+    """Greedy top-1 int64 ``[rows, 1]`` of ``vocab``-layout logits ``[rows, V / g]``.
+
+    Ties take the lowest token. Under ``distinct_batches`` the rows are the group's
+    rank-major gather of equal row blocks, and the result is this rank's block.
+    """
+    pg = layout.process_group() if group is None else group
+    pairs = softcap_row_argmax(logits, None, layout.vocab.valid, layout.vocab.start)
+    tokens = merge_row_argmax_shards(
+        pg.all_gather(pairs, dim=0).view(pg.world_size, -1, 2)
+    ).unsqueeze(1)
+    if not distinct_batches:
+        return tokens
+    rows = tokens.shape[0] // pg.world_size
+    return tokens[pg.rank_in_group * rows : (pg.rank_in_group + 1) * rows]

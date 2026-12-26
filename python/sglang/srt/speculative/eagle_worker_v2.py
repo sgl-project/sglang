@@ -12,7 +12,11 @@ from sglang.kernels.ops.speculative.topk1 import (
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.disaggregation.utils import metadata_buffer_device
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    distributed_argmax,
+)
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -30,6 +34,8 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
@@ -55,6 +61,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_lora,
     get_model,
     get_parallel,
     get_schedule,
@@ -141,6 +148,7 @@ from sglang.srt.utils.device import (
     is_pin_memory_available,
     is_xpu,
 )
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 _is_cpu = is_cpu()
@@ -198,6 +206,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    # Set before graph capture: the draft graphs keep their logits on vocab shards
+    # and take the top-1 with distributed_argmax.
+    vocab_shard_draft: bool = False
 
     def __init__(
         self,
@@ -372,6 +383,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
+            self.vocab_shard_draft = self._enable_vocab_shard_draft()
             self._capture_cuda_graphs()
 
         if (c := self.draft_runner.canary_manager) is not None:
@@ -487,6 +499,39 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
         )
+
+    def _enable_vocab_shard_draft(self) -> bool:
+        """Keep a greedy draft's captured logits on vocab shards under pure DP attention.
+
+        distributed_argmax needs every rank in one graph bucket and a top-1 consumer:
+        no draft probs, token map, LoRA, megakernel draft step or out-of-tree runner.
+        """
+        parallel, spec = get_parallel(), get_spec()
+        model = self.draft_runner.model
+        if not (
+            _is_cuda
+            and not current_platform.is_out_of_tree()
+            and parallel.attn_dp_size == parallel.tp_size
+            and self.topk == 1
+            and not spec.speculative_use_rejection_sampling
+            and not spec.speculative_adaptive
+            and self.hot_token_id is None
+            and not get_lora().enable_lora
+            and self.draft_runtime is eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
+            and megakernel_entry(model, "draft_step_fold") is None
+            # Without it each rank pads to its own draft graph bucket.
+            and require_mlp_tp_gather()
+            # Graph persistence restores the draft extend output without the top-1.
+            and not get_foundry_adapter().enabled
+            and isinstance(model.logits_processor, LogitsProcessor)
+        ):
+            return False
+        layout = model.logits_processor.draft_vocab_layout(model.lm_head)
+        if layout is None:
+            return False
+        model.logits_processor._draft_vocab_layout = layout
+        log_info_on_rank0(logger, f"Draft logits stay on vocab shards: {layout.vocab}")
+        return True
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1034,7 +1079,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                layout = logits_output.next_token_logits_layout
+                if layout is not None:
+                    # vocab_shard_draft: the pair exchange runs inside this graph.
+                    topk_index = distributed_argmax(
+                        logits_output.next_token_logits,
+                        layout,
+                        distinct_batches=True,
+                    )
+                    topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                    forward_batch.positions.add_(1)
+                    if draft_tokens_topk1 is not None:
+                        draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1078,11 +1135,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                vocab_bound = (
+                    logits_output.next_token_logits.shape[-1]
+                    if layout is None
+                    else layout.vocab.vocab_size
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    vocab_bound,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={vocab_bound}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1606,6 +1668,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
+            if can_run_decode_cuda_graph and self.vocab_shard_draft:
+                runner = self.cuda_graph_runner_for_draft_extend
+                ret_topk_index = runner.buffers.vocab_shard_topk_index[
+                    : runner.raw_bs
+                ].clone()
+                return (
+                    None,
+                    torch.ones_like(ret_topk_index, dtype=torch.float32),
+                    ret_topk_index,
+                )
             if get_spec().speculative_use_rejection_sampling:
                 if draft_logits_output.next_token_logits.device.type == "mlu":
                     from sglang.srt.hardware_backend.mlu.speculative.sampling import (

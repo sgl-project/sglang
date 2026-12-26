@@ -20,7 +20,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(self, *, steps=2, width=6, pp_size=1):
+    def _runner(self, *, steps=2, width=6, pp_size=1, vocab_shard_draft=False):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -48,6 +48,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
             seed_dsa_topk_from_draft_extend=False,
+            vocab_shard_draft=vocab_shard_draft,
             topk=1,
         )
         device_module = SimpleNamespace(
@@ -134,6 +135,17 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 self.assertEqual(runner.buffers.out_cache_loc.numel(), 4 * 6)
                 self.assertEqual(runner.buffers.select_index.tolist(), [5, 11, 17, 23])
 
+    def test_vocab_shard_draft_keeps_only_a_top1_buffer(self):
+        stock = self._runner()
+        self.assertEqual(tuple(stock.buffers.next_token_logits_buffer.shape), (4, 8))
+        self.assertIsNone(stock.buffers.vocab_shard_topk_index)
+
+        sharded = self._runner(vocab_shard_draft=True)
+        self.assertTrue(sharded.vocab_shard_draft)
+        self.assertIsNone(sharded.buffers.next_token_logits_buffer)
+        top1 = sharded.buffers.vocab_shard_topk_index
+        self.assertEqual((tuple(top1.shape), top1.dtype), ((4, 1), torch.int64))
+
     def test_top1_in_graph_needs_one_pp_stage_overlap_and_no_persistence(self):
         # Graph-owned rows must be consumed before another graph replays: the last
         # PP stage sends them after later microbatches replay, and without overlap
@@ -172,6 +184,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             mod.LogitsProcessorOutput(next_token_logits=logits, hidden_states=hidden),
             bs=4,
             num_tokens=24,
+            return_rows=True,
         )
         self.assertIs(out.next_token_logits, logits)
         self.assertIs(out.hidden_states, hidden)
@@ -183,6 +196,49 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 out.dsa_seed_topk, runner.buffers.dsa_seed_topk_capture[select_index]
             )
         )
+
+    def test_sharded_top1_and_seed_rows_follow_graph_ownership(self):
+        # Only the first two of four captured request slots belong to this shape.
+        runner = self._runner(vocab_shard_draft=True)
+        seeds = torch.arange(12 * 3).view(12, 3)
+        runner.buffers.dsa_seed_topk_capture = seeds
+        logits = torch.randn(8, 4)
+        hidden = torch.randn(2, 5)
+        layout = object()
+        indices = torch.tensor([[11], [8]])
+        for return_rows in (True, False):
+            with (
+                self.subTest(return_rows=return_rows),
+                mock.patch.object(
+                    mod, "distributed_argmax", return_value=indices
+                ) as argmax,
+                mock.patch.object(mod, "draft_top1_proposal") as stock,
+            ):
+                out = runner._capture_top1(
+                    mod.LogitsProcessorOutput(
+                        next_token_logits=logits,
+                        next_token_logits_layout=layout,
+                        hidden_states=hidden,
+                    ),
+                    bs=2,
+                    num_tokens=12,
+                    return_rows=return_rows,
+                )
+                argmax.assert_called_once_with(logits, layout, distinct_batches=True)
+                stock.assert_not_called()
+                self.assertIsNone(out.next_token_logits)
+                self.assertIs(out.hidden_states, hidden)
+                if return_rows:
+                    self.assertIsInstance(out, mod.DraftExtendLogitsOutput)
+                    self.assertTrue(torch.equal(out.topk_index, indices))
+                    self.assertTrue(torch.equal(out.topk_p, torch.ones(2, 1)))
+                    select = runner.buffers.select_index[:2]
+                    self.assertTrue(torch.equal(out.dsa_seed_topk, seeds[select]))
+                else:
+                    self.assertNotIsInstance(out, mod.DraftExtendLogitsOutput)
+                    buffer = runner.buffers.vocab_shard_topk_index
+                    self.assertTrue(torch.equal(buffer[:2], indices))
+                    self.assertEqual(buffer[2:].tolist(), [[0], [0]])
 
 
 if __name__ == "__main__":
