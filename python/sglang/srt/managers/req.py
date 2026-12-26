@@ -820,7 +820,7 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
-        # Wall seconds, agreed by the attention group, of the first pass that ranked it
+        # Monotonic seconds, agreed by the attention group, of the first pass that ranked it
         # under the shortest-prefill-first age caps; None until then.
         self.prefill_queue_clock: Optional[float] = None
 

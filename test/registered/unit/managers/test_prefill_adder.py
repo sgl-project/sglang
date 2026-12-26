@@ -514,11 +514,13 @@ class TestPrefillAdder(CustomTestCase):
                 adder = self.create_adder(
                     self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
                 )
-                self.assertIs(adder.hold_chunked_req(long_req, 512), long_req)
+                self.assertIs(
+                    adder.add_chunked_req(long_req, 512, expandable=True), long_req
+                )
                 adder.add_one_req(
                     short, has_chunked_req=True, truncation_align_size=None
                 )
-                self.assertIs(adder.expand_chunked_req(), long_req)
+                self.assertFalse(adder.expand_chunked_req())
                 self.assertEqual(short in adder.can_run_list, fits)
                 self.assertEqual(adder.can_run_list[0], long_req)
                 self.assertEqual(
@@ -539,7 +541,6 @@ class TestPrefillAdder(CustomTestCase):
                 adder = self.create_adder(
                     self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
                 )
-                adder.is_hybrid_swa = True
                 adder.memory_budget = SWAPrefillBudget(allocator, self.mock_tree_cache)
                 long_req = self.create_mock_req("chunked", priority=0, max_new_tokens=1)
                 long_req.prefix_len = 0
@@ -547,11 +548,13 @@ class TestPrefillAdder(CustomTestCase):
                 short = self.create_mock_req("short", priority=0, max_new_tokens=1)
                 short.origin_input_ids = list(range(100))
                 short.full_untruncated_fill_ids = list(range(100))
-                self.assertIs(adder.hold_chunked_req(long_req, 512), long_req)
+                self.assertIs(
+                    adder.add_chunked_req(long_req, 512, expandable=True), long_req
+                )
                 adder.add_one_req(
                     short, has_chunked_req=True, truncation_align_size=None
                 )
-                self.assertIs(adder.expand_chunked_req(), long_req)
+                self.assertFalse(adder.expand_chunked_req())
                 self.assertEqual(short in adder.can_run_list, fits)
                 if fits:
                     self.assertEqual(long_req.extend_end, 924)
@@ -614,18 +617,22 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                chunk_tokens = planner.next_chunk_tokens(
+                floor_tokens, allows = planner.plan_chunked_req(
                     continuation,
                     waiting,
                     adder.chunk_budget(continuation),
                     adder.page_size,
                     processed_tokens=0,
                 )
+                self.assertIsNotNone(allows)
                 self.assertIs(
-                    adder.add_chunked_req(continuation, chunk_tokens), continuation
+                    adder.add_chunked_req(continuation, floor_tokens, expandable=True),
+                    continuation,
                 )
                 for req in waiting:
-                    _add_req(adder, req, has_chunked_req=True)
+                    if allows(req, adder.rem_chunk_tokens):
+                        _add_req(adder, req, has_chunked_req=True)
+                self.assertFalse(adder.expand_chunked_req())
                 self.assertEqual(adder.can_run_list, [continuation, *waiting])
                 self.assertIsNone(adder.new_chunked_req)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)

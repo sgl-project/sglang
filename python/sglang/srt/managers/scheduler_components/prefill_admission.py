@@ -152,7 +152,6 @@ class AddReqResult(Enum):
 class _ChunkedHold(msgspec.Struct, frozen=True, kw_only=True):
     req: Req
     new_len: int
-    compute_charge: int
     cost: PrefillCost
     shard_block_pages: int
     shard_chunk_pages: int
@@ -563,13 +562,6 @@ class PrefillAdder:
             )
         )
 
-    def _compute_charge(self, extend_input_len: int, replay_len: int = 0) -> int:
-        return (
-            extend_input_len
-            if self.cuts.exact_fill
-            else self.ceil_paged_tokens(extend_input_len)
-        ) + replay_len
-
     def _update_prefill_budget(
         self,
         prefix_len: int,
@@ -577,27 +569,37 @@ class PrefillAdder:
         cost: PrefillCost | None,
         retracted_stain: bool,
         replay_len: int = 0,
+        *,
+        sign: int = 1,
     ) -> None:
-        """Reserve the selected KV write. Replay needs compute alone, as
-        does a block whose fixed-pool rows are already resident."""
-        compute_charge = self._compute_charge(extend_input_len, replay_len)
+        """Reserve (sign=1) or refund (sign=-1) the selected KV write. Replay
+        needs compute alone, as does a block whose fixed-pool rows are already
+        resident."""
+        compute_charge = (
+            extend_input_len
+            if self.cuts.exact_fill
+            else self.ceil_paged_tokens(extend_input_len)
+        ) + replay_len
         if cost is not None:
-            self.memory_budget.reserve(cost)
-        self.rem_input_tokens -= compute_charge
+            if sign > 0:
+                self.memory_budget.reserve(cost)
+            else:
+                self.memory_budget.unreserve(cost)
+        self.rem_input_tokens -= sign * compute_charge
 
         if self.rem_block_tokens is not None:
-            self.rem_block_tokens -= compute_charge
+            self.rem_block_tokens -= sign * compute_charge
         elif self.has_chunk_budget:
-            self.rem_chunk_tokens -= compute_charge
+            self.rem_chunk_tokens -= sign * compute_charge
 
         # reprocessed_log_* is a subset of log_*; metrics_reporter subtracts it
         # when computing the first-attempt prefix cache hit rate.
-        self.log_hit_tokens += prefix_len
-        self.log_input_tokens += extend_input_len
-        self.log_replay_tokens += replay_len
+        self.log_hit_tokens += sign * prefix_len
+        self.log_input_tokens += sign * extend_input_len
+        self.log_replay_tokens += sign * replay_len
         if retracted_stain:
-            self.reprocessed_log_hit_tokens += prefix_len
-            self.reprocessed_log_input_tokens += extend_input_len
+            self.reprocessed_log_hit_tokens += sign * prefix_len
+            self.reprocessed_log_input_tokens += sign * extend_input_len
 
     def _account_prefill_cache_admission(self, req: Req, prefix_len: int) -> None:
         if req.retracted_stain:
@@ -651,18 +653,22 @@ class PrefillAdder:
                 },
             )
 
-    def _kv_shard_reserve_scratch(self, prefix_len: int, extend_len: int) -> bool:
-        """Reserve scratch or return False to defer; no-op when sharding is off.
+    def _kv_shard_scratch_delta(
+        self, *, prefix_len: int, extend_len: int
+    ) -> Optional[Tuple[int, int]]:
+        """Page deltas for sharded assembly scratch, or None to defer.
 
         Prefixes use N * sum_i ceil(prefix_pages_i / N) pages; extends use
         sum_i ceil(extend_i / ps). A request must fit an empty batch or raise.
         """
         if self.kv_shard_scratch_spec is None:
-            return True
+            return 0, 0
         ps = self.kv_shard_granule
         shard_size = self.kv_shard_size
-        block = self.kv_shard_block_bound_pages + -(-(prefix_len // ps) // shard_size)
-        chunk = self.kv_shard_chunk_pages + -(-extend_len // ps)
+        block_delta = -(-(prefix_len // ps) // shard_size)
+        chunk_delta = -(-extend_len // ps)
+        block = self.kv_shard_block_bound_pages + block_delta
+        chunk = self.kv_shard_chunk_pages + chunk_delta
         if (
             shard_size * block * ps > self.kv_shard_scratch_spec.max_prefix_tokens
             or chunk * ps > self.kv_shard_scratch_spec.chunk_tokens
@@ -678,9 +684,17 @@ class PrefillAdder:
                     "KV sharding requires chunked prefill sized within the "
                     "assembly scratch"
                 )
+            return None
+        return block_delta, chunk_delta
+
+    def _kv_shard_reserve_scratch(self, prefix_len: int, extend_len: int) -> bool:
+        delta = self._kv_shard_scratch_delta(
+            prefix_len=prefix_len, extend_len=extend_len
+        )
+        if delta is None:
             return False
-        self.kv_shard_block_bound_pages = block
-        self.kv_shard_chunk_pages = chunk
+        self.kv_shard_block_bound_pages += delta[0]
+        self.kv_shard_chunk_pages += delta[1]
         return True
 
     def commit_staged_block(
@@ -718,72 +732,83 @@ class PrefillAdder:
             return len(req.full_untruncated_fill_ids) - req.prefix_len
         return max(self.rem_chunk_tokens, 0)
 
+    @property
+    def has_chunked_hold(self) -> bool:
+        return self._chunked_hold is not None
+
     @capacity_decision
     def add_chunked_req(
         self,
         req: Req,
         chunk_tokens: int,
         truncation_align_size: Optional[int] = None,
+        *,
+        expandable: bool = False,
     ):
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. A 0-token chunk is a skip: it runs nothing and holds its rest;
-        a chunk that finds no room waits and closes this pass."""
+        a chunk that finds no room waits and closes this pass. When ``expandable``
+        is True, retains the committed floor for ``expand_chunked_req``."""
+        assert not expandable or chunk_tokens > 0
         committed = self._commit_chunked_req(req, chunk_tokens, truncation_align_size)
         if committed is None:
             self.chunked_req_waits = True
             return req
-        rest, _ = committed
+        rest, hold = committed
+        if expandable and rest:
+            self._chunked_hold = hold
         return req if rest else None
 
-    @capacity_decision
-    def hold_chunked_req(
-        self,
-        req: Req,
-        floor_tokens: int,
-        truncation_align_size: Optional[int] = None,
-    ) -> Optional[Req]:
-        """Reserve unfinished KV and floor before scanning waiters; pair with expand_chunked_req."""
-        assert floor_tokens > 0
-        committed = self._commit_chunked_req(req, floor_tokens, truncation_align_size)
-        if committed is None:
-            self.chunked_req_waits = True
-            return req
-        rest, hold = committed
-        if rest:
-            self._chunked_hold = hold
-            return req
-        return None
+    def _toggle_chunked_hold(
+        self, hold: _ChunkedHold, *, apply: bool, at_front: bool = False
+    ) -> None:
+        req = hold.req
+        sign = 1 if apply else -1
+        # Earlier chunks have already counted this prefix as a cache hit.
+        self._update_prefill_budget(
+            0, hold.new_len, hold.cost, req.retracted_stain, sign=sign
+        )
+        self.kv_shard_block_bound_pages += sign * hold.shard_block_pages
+        self.kv_shard_chunk_pages += sign * hold.shard_chunk_pages
+        if self.remaining_mm_patches is not None:
+            self.remaining_mm_patches -= sign * hold.mm_patches
+        if apply:
+            req.extend_end = req.prefix_len + hold.new_len
+            if hold.new_len:
+                if at_front:
+                    self.can_run_list.insert(0, req)
+                    self.counted_reqs.insert(0, req)
+                else:
+                    self.can_run_list.append(req)
+                    self.counted_reqs.append(req)
+            else:
+                self.counted_reqs.append(req)
+        else:
+            if hold.new_len:
+                self.can_run_list.remove(req)
+            self.counted_reqs.remove(req)
 
     @capacity_decision
     def expand_chunked_req(
         self,
         truncation_align_size: Optional[int] = None,
-    ) -> Optional[Req]:
+    ) -> bool:
+        """Expand the held chunk into remaining pass budget; returns True if it finished."""
         hold = self._chunked_hold
         if hold is None:
-            return None
+            return False
         self._chunked_hold = None
         req = hold.req
         if self.chunk_budget(req) <= 0:
-            return req
+            return False
 
-        self.memory_budget.unreserve(hold.cost)
-        self.rem_input_tokens += hold.compute_charge
-        if self.rem_block_tokens is not None:
-            self.rem_block_tokens += hold.compute_charge
-        elif self.has_chunk_budget:
-            self.rem_chunk_tokens += hold.compute_charge
-        self.log_input_tokens -= hold.new_len
-        if req.retracted_stain:
-            self.reprocessed_log_input_tokens -= hold.new_len
-        self.kv_shard_block_bound_pages -= hold.shard_block_pages
-        self.kv_shard_chunk_pages -= hold.shard_chunk_pages
-        if self.remaining_mm_patches is not None:
-            self.remaining_mm_patches += hold.mm_patches
-        self.can_run_list.remove(req)
-        self.counted_reqs.remove(req)
-
-        target = max(hold.new_len, self.chunk_budget(req))
+        self._toggle_chunked_hold(hold, apply=False)
+        budget = self.chunk_budget(req)
+        if not self.cuts.exact_fill:
+            # Page alignment keeps continuation boundaries allocator-compatible
+            # and prevents ceiling-paged charges from exceeding rem_chunk_tokens.
+            budget = budget // self.page_size * self.page_size
+        target = max(hold.new_len, budget)
         committed = self._commit_chunked_req(
             req,
             target,
@@ -793,25 +818,10 @@ class PrefillAdder:
         if committed is None:
             # Restore the floor directly: DecodeProjection waiters can leave
             # remaining_total below hold.new_len, or MM/tile/scratch limits can reject expand.
-            self.memory_budget.reserve(hold.cost)
-            self.rem_input_tokens -= hold.compute_charge
-            if self.rem_block_tokens is not None:
-                self.rem_block_tokens -= hold.compute_charge
-            elif self.has_chunk_budget:
-                self.rem_chunk_tokens -= hold.compute_charge
-            self.log_input_tokens += hold.new_len
-            if req.retracted_stain:
-                self.reprocessed_log_input_tokens += hold.new_len
-            self.kv_shard_block_bound_pages += hold.shard_block_pages
-            self.kv_shard_chunk_pages += hold.shard_chunk_pages
-            if self.remaining_mm_patches is not None:
-                self.remaining_mm_patches -= hold.mm_patches
-            req.extend_end = req.prefix_len + hold.new_len
-            self.can_run_list.insert(0, req)
-            self.counted_reqs.insert(0, req)
-            return req
+            self._toggle_chunked_hold(hold, apply=True, at_front=True)
+            return False
         rest, _ = committed
-        return req if rest else None
+        return rest == 0
 
     def _commit_chunked_req(
         self,
@@ -866,47 +876,36 @@ class PrefillAdder:
             and not self.memory_budget.can_allocate_prefill(cost)
         ):
             return None
-        block_before = self.kv_shard_block_bound_pages
-        chunk_before = self.kv_shard_chunk_pages
         if new_len:
-            reserved = self._kv_shard_reserve_scratch(
+            scratch_delta = self._kv_shard_scratch_delta(
                 prefix_len=req.prefix_len, extend_len=new_len
             )
-            if not reserved:
+            if scratch_delta is None:
                 if expanding:
                     return None
                 raise RuntimeError(
                     "chunked request exceeds the sharded assembly scratch"
                 )
-        req.extend_end = req.prefix_len + new_len
+        else:
+            scratch_delta = (0, 0)
         mm_patches = (
-            req.multimodal_inputs.vit_patch_tokens(req.prefix_len, req.extend_end)
+            req.multimodal_inputs.vit_patch_tokens(
+                req.prefix_len, req.prefix_len + new_len
+            )
             if new_len
             and self.remaining_mm_patches is not None
             and req.multimodal_inputs is not None
             else 0
         )
-        if new_len:
-            if expanding:
-                if self.remaining_mm_patches is not None:
-                    self.remaining_mm_patches -= mm_patches
-                self.can_run_list.insert(0, req)
-                self.counted_reqs.insert(0, req)
-            else:
-                self._admit(req)
-        else:
-            self.counted_reqs.append(req)
-        # Earlier chunks have already counted this prefix as a cache hit.
-        self._update_prefill_budget(0, new_len, cost, req.retracted_stain)
         hold = _ChunkedHold(
             req=req,
             new_len=new_len,
-            compute_charge=self._compute_charge(new_len),
             cost=cost,
-            shard_block_pages=self.kv_shard_block_bound_pages - block_before,
-            shard_chunk_pages=self.kv_shard_chunk_pages - chunk_before,
+            shard_block_pages=scratch_delta[0],
+            shard_chunk_pages=scratch_delta[1],
             mm_patches=mm_patches,
         )
+        self._toggle_chunked_hold(hold, apply=True, at_front=expanding)
         return rest, hold
 
     def _fit_next_chunk(
@@ -1214,18 +1213,15 @@ class PrefillAdder:
             if not self.memory_budget.prepare_state_slots(state_slots):
                 return _REJECTED[AddReqResult.NO_TOKEN]
 
-            # Reserve sharded scratch before any load-back is queued: a load
+            # Check sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
-            if self.kv_shard_scratch_spec is not None:
-                scratch_mark = (
-                    self.kv_shard_block_bound_pages,
-                    self.kv_shard_chunk_pages,
-                )
-                reserved_for = (admission.prefix_len, admission.extend_len)
-                if not self._kv_shard_reserve_scratch(
+            if (
+                self._kv_shard_scratch_delta(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
-                ):
-                    return _REJECTED[AddReqResult.OTHER]
+                )
+                is None
+            ):
+                return _REJECTED[AddReqResult.OTHER]
 
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
@@ -1335,19 +1331,10 @@ class PrefillAdder:
                     ),
                 )
 
-            if (
-                self.kv_shard_scratch_spec is not None
-                and (admission.prefix_len, admission.extend_len) != reserved_for
+            if not self._kv_shard_reserve_scratch(
+                prefix_len=admission.prefix_len, extend_len=admission.extend_len
             ):
-                # No FULL was loaded (sharded trees have no aux components),
-                # so deferring here leaves no H2D without its consumer.
-                self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
-                    scratch_mark
-                )
-                if not self._kv_shard_reserve_scratch(
-                    prefix_len=admission.prefix_len, extend_len=admission.extend_len
-                ):
-                    return _REJECTED[AddReqResult.OTHER]
+                return _REJECTED[AddReqResult.OTHER]
 
             self._commit_prefill_admission(req, admission)
 

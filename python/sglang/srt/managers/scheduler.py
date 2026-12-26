@@ -287,13 +287,11 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policies.planner import (
     WAITING_QUEUE_PREFIX_MATCH_MAX,
-    ChunkSharePlan,
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
-from sglang.srt.managers.schedule_policies.shortest_prefill_tiers import (
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillTiers,
-    consensus_wall_time,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -568,6 +566,19 @@ def _order_stream_after(dst_stream, src_stream, ev) -> None:
         return
     ev.record(src_stream)
     dst_stream.wait_event(ev)
+
+
+def _consensus_monotonic_time(
+    groups: Sequence[Optional[torch.distributed.ProcessGroup]],
+) -> float:
+    now = torch.tensor([time.monotonic()], dtype=torch.float64)
+    for group in groups:
+        if group is not None and torch.distributed.get_world_size(group) > 1:
+            # Collective: every rank in the attention group must enter in the same pass.
+            torch.distributed.all_reduce(
+                now, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+    return float(now.item())
 
 
 def _accumulate_decode_moment(
@@ -5685,7 +5696,7 @@ class Scheduler(
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
         consensus_now = (
-            consensus_wall_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
+            _consensus_monotonic_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
             if self.schedule_planner.needs_consensus_clock and self.waiting_queue
             else None
         )
@@ -5725,47 +5736,32 @@ class Scheduler(
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
-        chunk_share_plan = None
+        share_allows = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
             if adder.has_chunk_budget:
-                chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                chunk_tokens, share_allows = self.schedule_planner.plan_chunked_req(
                     resumed_req,
                     self.waiting_queue,
                     chunk_tokens,
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
+                    now=consensus_now,
                 )
-                if chunk_tokens > 0:
-                    chunk_share_plan = self.schedule_planner.chunk_share_plan(
-                        resumed_req,
-                        self.waiting_queue,
-                        chunk_tokens,
-                        self.page_size,
-                        now=consensus_now,
-                    )
-            if chunk_share_plan is not None:
-                if (
-                    adder.hold_chunked_req(
-                        resumed_req,
-                        chunk_share_plan.floor_tokens,
-                        self.truncation_align_size,
-                    )
-                    is None
-                ):
-                    move([resumed_req], self.prefill_launched_reqs)
-                    chunk_share_plan = None
-                elif adder.chunked_req_waits:
-                    chunk_share_plan = None
-            elif (
+            if (
                 adder.add_chunked_req(
-                    resumed_req, chunk_tokens, self.truncation_align_size
+                    resumed_req,
+                    chunk_tokens,
+                    self.truncation_align_size,
+                    expandable=share_allows is not None,
                 )
                 is None
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            if share_allows is not None and not adder.has_chunked_hold:
+                share_allows = None
 
         running_loras = (
             self._prefill_running_loras(adder=adder, running_batch=running_batch)
@@ -5781,12 +5777,11 @@ class Scheduler(
                 scan=scan,
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
-                chunk_share_plan=chunk_share_plan,
+                chunk_share_allows=share_allows,
             )
 
-        if (
-            chunk_share_plan is not None
-            and adder.expand_chunked_req(self.truncation_align_size) is None
+        if share_allows is not None and adder.expand_chunked_req(
+            self.truncation_align_size
         ):
             move([resumed_req], self.prefill_launched_reqs)
 
@@ -5933,7 +5928,7 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
-        chunk_share_plan: Optional[ChunkSharePlan] = None,
+        chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
     ) -> None:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
@@ -5976,12 +5971,10 @@ class Scheduler(
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
-            if chunk_share_plan is not None and not chunk_share_plan.allows(
-                req, adder.rem_chunk_tokens, self.page_size
+            if chunk_share_allows is not None and not chunk_share_allows(
+                req, adder.rem_chunk_tokens
             ):
                 passed_over += 1
-                # Under a page left, no request fits; and pass-over stays within
-                # the prefix-match scan window.
                 if (
                     adder.rem_chunk_tokens < self.page_size
                     or passed_over >= WAITING_QUEUE_PREFIX_MATCH_MAX

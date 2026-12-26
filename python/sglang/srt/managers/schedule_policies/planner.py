@@ -4,7 +4,6 @@ import logging
 import math
 import os
 import random
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 from sglang.srt.environ import envs
@@ -28,12 +27,10 @@ from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
 from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillFirstRanker,
+    ShortestPrefillTiers,
+    validate_chunk_share_and_tiers,
 )
 from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanker
-from sglang.srt.managers.schedule_policies.shortest_prefill_tiers import (
-    HARD_AGED,
-    ShortestPrefillTiers,
-)
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
@@ -88,12 +85,6 @@ class ForcedChunkSkip:
             return True
         self._in_a_row = 0
         return False
-
-
-@dataclass(frozen=True)
-class ChunkSharePlan:
-    floor_tokens: int
-    allows: Callable[[Req, int, int], bool]
 
 
 class SchedulePlanner:
@@ -200,28 +191,12 @@ class SchedulePlanner:
         if isinstance(self.ranker.match_plan, QueueMatch) and tree_cache.disable:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
-        if prefill_chunk_share_min_tokens < 0:
-            raise ValueError(
-                f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
-            )
-        is_spf = policy_enum == SchedulePolicy.SHORTEST_PREFILL_FIRST
-        if shortest_prefill_tiers is not None and not is_spf:
-            raise ValueError(
-                "the shortest-prefill-first small class and age caps require "
-                "schedule_policy=shortest-prefill-first"
-            )
-        if prefill_chunk_share_min_tokens and (
-            policy_enum == SchedulePolicy.UNIBOOST
-            or (is_spf and shortest_prefill_tiers is None)
-        ):
-            raise ValueError(
-                "prefill_chunk_share_min_tokens does not apply to schedule_policy="
-                f"{policy_enum.value}, which reserves room for shorter prefills itself; "
-                "with the shortest-prefill-first small class or age caps it sets "
-                "the chunked prompt's floor"
-            )
-        self._tiers = shortest_prefill_tiers
-        # Under the tiers it is only the chunked prompt's floor per pass.
+        validate_chunk_share_and_tiers(
+            policy=policy_enum.value,
+            share_min_tokens=prefill_chunk_share_min_tokens,
+            has_tiers=shortest_prefill_tiers is not None,
+            aging_factor=shortest_prefill_aging_factor,
+        )
         self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
         self._lpm_with_priority = (
             policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
@@ -261,14 +236,13 @@ class SchedulePlanner:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them. Under the
         shortest-prefill-first age caps, `consensus_now` is the attention group's
-        agreed wall clock (see `needs_consensus_clock`)."""
+        agreed monotonic clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
-        if self._tiers is not None:
-            self.ranker.clock_now = consensus_now
-            if consensus_now is not None and self.needs_consensus_clock:
-                for r in waiting_queue:
-                    if r.prefill_queue_clock is None:
-                        r.prefill_queue_clock = consensus_now
+        self.ranker.set_consensus_clock(consensus_now)
+        if consensus_now is not None and self.needs_consensus_clock:
+            for r in waiting_queue:
+                if r.prefill_queue_clock is None:
+                    r.prefill_queue_clock = consensus_now
         if (
             self._bounded is not None
             and self._bounded.refresh(waiting_queue)
@@ -564,103 +538,53 @@ class SchedulePlanner:
         sign = self._priority_fcfs.priority_sign
         return req.priority * sign if sign is not None else 0
 
-    def _continuing_chunk_charge(self, req: Req, page_size: int) -> int:
-        work = prefill_work(self.tree_cache, req)
-        # Admission also charges the chunk a hit's encoder replay rows. It
-        # re-matches the prefix, but a longer page-aligned match adds at most
-        # as many replay rows as it drops extend tokens, so this still fits.
-        cached = len(req.origin_input_ids) + len(req.output_ids) - work
-        return ceil_div(work, page_size) * page_size + prefill_replay_len(req, cached)
-
     @property
     def needs_consensus_clock(self) -> bool:
-        return self._tiers is not None and self._tiers.uses_clock
+        return self.ranker.uses_consensus_clock
 
-    def next_chunk_tokens(
-        self,
-        chunked_req: Req,
-        waiting_queue: List[Req],
-        budget: int,
-        page_size: int,
-        *,
-        processed_tokens: int,
-    ) -> int:
-        """The most tokens the chunked request may take this pass out of
-        ``budget``; 0 skips it. Chunk sharing and the shortest-prefill-first
-        tiers size the chunk after waiters join (see `chunk_share_plan`)."""
-        if self._forced_skip.skips():
-            return 0
-        if (
-            self._chunk_share_min_tokens
-            or self._tiers is not None
-            or not self.ranker.ranks_by_prefill_work
-            or budget < 2 * page_size
-        ):
-            return budget
-        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_rank = self.ranker.prefill_rank(
-            chunked_req, remaining, processed_tokens
-        )
-        reserved = 0
-        for req in waiting_queue:
-            work = prefill_work(self.tree_cache, req)
-            charge = self._continuing_chunk_charge(req, page_size)
-            if (
-                self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-            ):
-                break
-            reserved += charge
-        if not reserved:
-            return budget
-        # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
-
-    def chunk_share_plan(
+    def plan_chunked_req(
         self,
         chunked_req: Req,
         waiting_queue: Iterable[Req],
         budget: int,
         page_size: int,
         *,
+        processed_tokens: int = 0,
         now: Optional[float] = None,
-    ) -> Optional[ChunkSharePlan]:
-        if not (self._chunk_share_min_tokens or self._tiers is not None):
-            return None
+    ) -> tuple[int, Optional[Callable[[Req, int], bool]]]:
+        """Return ``(tokens, share_allows)`` for the resumed chunked request:
+        ``(0, None)`` skips it, ``(budget, None)`` runs it without sharing, and
+        ``(floor, allows)`` holds ``floor`` tokens while waiters approved by
+        ``allows(req, rem_chunk_tokens)`` join before expanding."""
+        if self._forced_skip.skips():
+            return 0, None
         candidates = list(waiting_queue)
         if not candidates:
-            return None
+            return budget, None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        if self._tiers is not None:
-            chunked_rank = self.ranker.tiered_rank(chunked_req, remaining, now=now)
-            chunked_priority, chunked_class, _ = chunked_rank
-            hard_aged = chunked_class == HARD_AGED
-            floor = self._chunk_share_min_tokens
-            if not floor and hard_aged:
-                # Arbitrary: half the pass, so the small class cannot hold a
-                # hard-aged prompt to one page a pass and its wait stays bounded.
-                floor = budget // 2
-            keep = max(page_size, ceil_div(floor, page_size) * page_size)
-        else:
+        rule = self.ranker.chunk_share_rule(
+            self.tree_cache,
+            chunked_req,
+            remaining,
+            budget,
+            self._chunk_share_min_tokens,
+            page_size,
+            processed_tokens=processed_tokens,
+            now=now,
+        )
+        if rule is not None:
+            keep, eligible = rule
+        elif self._chunk_share_min_tokens:
             keep = ceil_div(self._chunk_share_min_tokens, page_size) * page_size
-        if budget - keep < page_size:
-            return None
-
-        if self._tiers is not None:
-
-            def eligible(req: Req) -> bool:
-                work = prefill_work(self.tree_cache, req)
-                # A small chunk keeps the class's shortest-first order, and no
-                # request passes the chunk's priority.
-                return self.ranker.tiered_rank(req, work, now=now) < chunked_rank or (
-                    hard_aged
-                    and self._tiers.is_small(work)
-                    and self.ranker.priority_tier(req) <= chunked_priority
-                )
-
+            eligible = None
         else:
+            return budget, None
+        if budget - keep < page_size:
+            return budget, None
+        if eligible is None:
             if (
-                not self.waiting_queue_prefix_matched(candidates)
+                not self.tree_cache.disable
+                and not self.waiting_queue_prefix_matched(candidates)
                 and get_disagg().disaggregation_mode != "decode"
             ):
                 # Fit is judged by uncached length. Head last, as in
@@ -675,10 +599,17 @@ class SchedulePlanner:
                     and prefill_work(self.tree_cache, req) < remaining
                 )
 
-        def allows(req: Req, rem_chunk_tokens: int, page_size: int) -> bool:
-            return (
-                eligible(req)
-                and self._continuing_chunk_charge(req, page_size) <= rem_chunk_tokens
+        def allows(req: Req, rem_chunk_tokens: int) -> bool:
+            if not eligible(req):
+                return False
+            work = prefill_work(self.tree_cache, req)
+            # Admission also charges the chunk a hit's encoder replay rows. It
+            # re-matches the prefix, but a longer page-aligned match adds at most
+            # as many replay rows as it drops extend tokens, so this still fits.
+            cached = len(req.origin_input_ids) + len(req.output_ids) - work
+            charge = ceil_div(work, page_size) * page_size + prefill_replay_len(
+                req, cached
             )
+            return charge <= rem_chunk_tokens
 
-        return ChunkSharePlan(floor_tokens=keep, allows=allows)
+        return keep, allows
