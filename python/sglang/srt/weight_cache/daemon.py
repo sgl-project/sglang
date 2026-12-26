@@ -63,6 +63,7 @@ from sglang.srt.runtime_context import (
     publish,
     spawn_world_rank,
 )
+from sglang.srt.utils.common import redact_url_credentials
 
 from .coordinator import RankMessage, sync_ranks
 from .protocol import (
@@ -447,7 +448,9 @@ class WeightCacheDaemon:
 
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
-            f"Loading model from disk: {self.model_path}"
+            # The raw path still drives the loader; the log shows it without
+            # any URL userinfo.
+            f"Loading model from disk: {redact_url_credentials(self.model_path)}"
         )
         tic = time.perf_counter()
 
