@@ -159,18 +159,22 @@ class SparseTableBackend:
             DSv41ThrowawayTopK() if can_use_dsv41_throwaway_prefill() else None
         )
 
-    def publish_prefill(self, inputs: PrefillInputs):
+    def publish_prefill(self, inputs: PrefillInputs, *, allow_throwaway: bool = True):
         inputs.reset_outputs()
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
             return None
         if (
-            self._throwaway is not None
-            and inputs.row_shard is None
-            and inputs.compress_ratio == 1
+            allow_throwaway
+            and self._throwaway is not None
             and self.topk_blocks == 2048
-            and inputs.indexer.n_local_heads == 32
-            and inputs.indexer.index_topk == 512
+            and self._throwaway.can_prefill(
+                num_heads=inputs.indexer.n_local_heads,
+                top_k=inputs.indexer.index_topk,
+                compression_ratio=inputs.compress_ratio,
+                expected_ratio=1,
+                has_row_shard=inputs.row_shard is not None,
+            )
         ):
             kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
                 inputs.layer_id, data.k_slots
@@ -228,6 +232,13 @@ class SparseTableBackend:
         assert published is not None
         if isinstance(published, _ThrowawayPrefillCandidates):
             assert self._throwaway is not None
+            assert self._throwaway.can_prefill(
+                num_heads=inputs.indexer.n_local_heads,
+                top_k=inputs.indexer.index_topk,
+                compression_ratio=inputs.compress_ratio,
+                expected_ratio=1,
+                has_row_shard=inputs.row_shard is not None,
+            )
             kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
                 inputs.layer_id, data.k_slots
             )
@@ -326,7 +337,7 @@ class SparseTableBackend:
         """Writes the candidate source's table into ``table``, padded to ``num_rows``
         rows by repeating the last live row; allocates new buffers for the layer when
         ``table`` is None."""
-        published = self.publish_prefill(inputs)
+        published = self.publish_prefill(inputs, allow_throwaway=False)
         assert published is not None, "candidate source published no sparse table"
         live = published.blocks.shape[0]
         rows = torch.arange(num_rows, device=published.blocks.device).clamp_max(

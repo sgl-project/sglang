@@ -15,6 +15,10 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
+from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
+    DSv41ThrowawayTopK,
+    can_use_dsv41_throwaway_prefill,
+)
 
 from .scoring import (
     decode_scores,
@@ -68,11 +72,6 @@ class FullTopKIndexer:
             and not use_deep_gemm_decode
             and is_deep_select_supported()
         )
-        from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
-            DSv41ThrowawayTopK,
-            can_use_dsv41_throwaway_prefill,
-        )
-
         self._throwaway = (
             DSv41ThrowawayTopK() if can_use_dsv41_throwaway_prefill() else None
         )
@@ -113,12 +112,12 @@ class FullTopKIndexer:
                 out.copy_(shard.gather(local, data.num_rows))
             data.write_page_indices(inputs)
             return
-        if (
-            self._throwaway is not None
-            and shard is None
-            and inputs.compress_ratio == 2
-            and inputs.indexer.n_local_heads == 32
-            and inputs.indexer.index_topk == 512
+        if self._throwaway is not None and self._throwaway.can_prefill(
+            num_heads=inputs.indexer.n_local_heads,
+            top_k=inputs.indexer.index_topk,
+            compression_ratio=inputs.compress_ratio,
+            expected_ratio=2,
+            has_row_shard=shard is not None,
         ):
             kv_fp4, kv_sf = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
                 inputs.layer_id, data.k_slots

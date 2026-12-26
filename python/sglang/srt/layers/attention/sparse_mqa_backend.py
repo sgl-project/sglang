@@ -28,6 +28,12 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
+    ML5ThrowawayTopK,
+    _pack_page_slots,
+    _pad_heads_for_deepgemm,
+    can_use_ml5_throwaway_primsts,
+)
 from sglang.srt.layers.attention.graph_variants import (
     DSA_DENSE,
     DSA_SPARSE,
@@ -74,6 +80,7 @@ class SparseMqaDecodeMetadata(msgspec.Struct, frozen=True):
     topk_lens: torch.Tensor
     schedules: tuple[torch.Tensor, ...]
     topk_plans: tuple[torch.Tensor, ...]
+    use_throwaway_paged: bool = False
 
 
 def _causal_slots(req_to_token, req, rows, topk):
@@ -178,21 +185,16 @@ class SparseMqaAttnBackend(AttentionBackend):
 
         self._decode: SparseMqaDecodeMetadata | None = None
         self._dense: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._throwaway = None
-        self._use_throwaway = False
         self.index_n_heads = text_config.index_n_heads
-        from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
-            ML5ThrowawayTopK,
-            can_use_ml5_throwaway_primsts,
-        )
-
-        if can_use_ml5_throwaway_primsts():
-            self._throwaway = ML5ThrowawayTopK(
+        self._throwaway = (
+            ML5ThrowawayTopK(
                 num_heads=self.index_n_heads,
                 top_k=self.index_topk,
                 page_size=INDEX_PAGE,
             )
-            self._use_throwaway = True
+            if can_use_ml5_throwaway_primsts()
+            else None
+        )
 
     def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
         # Verify lengths exclude the proposed tokens. Unknown host lengths
@@ -232,8 +234,13 @@ class SparseMqaAttnBackend(AttentionBackend):
                 if mode.is_target_verify()
                 else 1
             )
-            use_throwaway_paged = self._use_throwaway and self._throwaway.can_paged_decode(
-                req.numel(), next_n, self.score_width
+            # FP8PagedMQATopKWrapper requires eager warmup per shape and one wrapper per graph.
+            use_throwaway_paged = (
+                self._throwaway is not None
+                and not torch.cuda.is_current_stream_capturing()
+                and self._throwaway.can_paged_decode(
+                    req.numel(), next_n, self.score_width
+                )
             )
             if use_throwaway_paged:
                 seq_lens = (
@@ -249,7 +256,9 @@ class SparseMqaAttnBackend(AttentionBackend):
                     deterministic=self.ordered,
                     sort=self.ordered,
                 )
-            planned = self.index_topk == 2048 and not self.ordered and not use_throwaway_paged
+            planned = (
+                self.index_topk == 2048 and not self.ordered and not use_throwaway_paged
+            )
             if mode.is_target_verify() and planned:
                 # Reuse the same per-query block table across all verify layers.
                 pages = pages[rows.requests]
@@ -272,6 +281,7 @@ class SparseMqaAttnBackend(AttentionBackend):
                 )
                 if not use_throwaway_paged
                 else (),
+                use_throwaway_paged=use_throwaway_paged,
             )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
@@ -626,21 +636,14 @@ class SparseMqaAttnBackend(AttentionBackend):
                 starts = torch.zeros_like(rows.context_lens)
 
         num_rows = rows.requests.numel()
+        positions = None
+        throwaway_pages = None
         if (
-            self._use_throwaway
+            self._throwaway is not None
             and decode is not None
-            and decode.pages.shape[0] == req.numel()
-            and self._throwaway.can_paged_decode(
-                req.numel(),
-                num_rows // req.numel(),
-                self.score_width,
-            )
+            and decode.use_throwaway_paged
             and index_q.shape[1] == self.index_n_heads
         ):
-            from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
-                _pack_page_slots,
-            )
-
             index_keys = self.token_to_kv_pool.get_index_k_with_scale_buffer(
                 layer.layer_id
             ).view(-1, INDEX_PAGE, 1, 132)
@@ -649,41 +652,24 @@ class SparseMqaAttnBackend(AttentionBackend):
                 weights=index_weights,
                 kv_fused=index_keys,
             )
-            if fmha and not self.ordered:
-                return torch.stack((positions, positions), dim=1)
-            slots = rows.requests.new_empty((num_rows, self.index_topk))
-            return _pack_page_slots(
-                positions,
-                rows.requests,
-                decode.pages,
-                INDEX_PAGE,
-                slots,
-            )
-
-        if (
-            self._use_throwaway
+            throwaway_pages = decode.pages
+        elif (
+            self._throwaway is not None
             and packed
             and index_q.shape[1] == self.index_n_heads
-            and self._throwaway.can_prefill(
-                total, forward_batch.batch_size, num_rows
-            )
+            and self._throwaway.can_prefill(total, forward_batch.batch_size, num_rows)
         ):
-            from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
-                _pack_page_slots,
-            )
-
+            use_indptr = not fmha and forward_batch.batch_size > 1
             qo_indptr = (
                 torch.nn.functional.pad(
                     forward_batch.extend_seq_lens.cumsum(0, dtype=torch.int32), (1, 0)
                 )
-                if forward_batch.batch_size > 1
+                if use_indptr
                 else None
             )
             kv_indptr = (
-                torch.nn.functional.pad(
-                    lens.cumsum(0, dtype=torch.int32), (1, 0)
-                )
-                if forward_batch.batch_size > 1
+                torch.nn.functional.pad(lens.cumsum(0, dtype=torch.int32), (1, 0))
+                if use_indptr
                 else None
             )
             positions = self._throwaway.prefill_topk(
@@ -700,22 +686,25 @@ class SparseMqaAttnBackend(AttentionBackend):
                 deterministic=self.ordered,
                 sort=self.ordered,
             )
-            if fmha and not self.ordered:
-                return torch.stack((positions, positions), dim=1)
+            throwaway_pages = page_table
+
+        if positions is not None:
+            if fmha:
+                return (
+                    positions
+                    if self.ordered
+                    else torch.stack((positions, positions), dim=1)
+                )
             slots = rows.requests.new_empty((num_rows, self.index_topk))
             return _pack_page_slots(
                 positions,
                 rows.requests,
-                page_table,
+                throwaway_pages,
                 INDEX_PAGE,
                 slots,
             )
 
         if index_q.shape[1] < 32:
-            from sglang.srt.layers.attention.dsa.flashinfer_throwaway_topk import (
-                _pad_heads_for_deepgemm,
-            )
-
             index_q, index_weights = _pad_heads_for_deepgemm(index_q, index_weights)
 
         slots = rows.requests.new_empty((num_rows, self.index_topk))

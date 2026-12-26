@@ -5,18 +5,20 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import flashinfer_throwaway_topk as ft
+from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+    _ThrowawayPrefillCandidates,
+)
 
 
 class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
-    def setUp(self):
+    @staticmethod
+    def _clear_caches():
         ft.is_sm100_plus.cache_clear()
-        ft.has_flashinfer_mqa_topk.cache_clear()
-        ft.has_flashinfer_paged_mqa_topk.cache_clear()
+        ft._has_flashinfer_attn_score_cls.cache_clear()
 
-    def tearDown(self):
-        ft.is_sm100_plus.cache_clear()
-        ft.has_flashinfer_mqa_topk.cache_clear()
-        ft.has_flashinfer_paged_mqa_topk.cache_clear()
+    def setUp(self):
+        self._clear_caches()
+        self.addCleanup(self._clear_caches)
 
     def test_refuses_pre_sm100(self):
         mock_arch = MagicMock()
@@ -43,6 +45,172 @@ class TestFlashInferThrowawayTopKCPU(unittest.TestCase):
                 self.assertFalse(ft.throwaway_topk_enabled())
             with envs.SGLANG_OPT_FLASHINFER_THROWAWAY_TOPK.override(True):
                 self.assertTrue(ft.throwaway_topk_enabled())
+
+    def test_ml5_contract_guards(self):
+        with (
+            patch.object(ft, "is_sm100_plus", return_value=True),
+            patch.object(ft, "has_flashinfer_mqa_topk", return_value=True),
+            patch.object(ft, "has_flashinfer_paged_mqa_topk", return_value=True),
+        ):
+            ok = ft.ML5ThrowawayTopK(num_heads=8, top_k=2048, page_size=64)
+            self.assertTrue(ok.can_prefill(1024, 1, 512))
+            self.assertTrue(ok.can_prefill(1024, 1, 10000))
+            self.assertFalse(ok.can_prefill(1024, 2, 10000))
+            self.assertFalse(ok.can_prefill(0, 1, 512))
+            self.assertFalse(ok.can_prefill((1 << 20) + 1, 1, 512))
+            self.assertFalse(ok.can_prefill(1024, 0, 512))
+            self.assertFalse(ok.can_prefill(1024, 1, 0))
+            self.assertTrue(ok.can_paged_decode(16, 1, 32768))
+            self.assertTrue(ok.can_paged_decode(8, 8, 1 << 20))
+            self.assertFalse(ok.can_paged_decode(0, 1, 1024))
+            self.assertFalse(ok.can_paged_decode(257, 1, 1024))
+            self.assertFalse(ok.can_paged_decode(4, 9, 1024))
+            self.assertFalse(ok.can_paged_decode(4, 1, (1 << 20) + 1))
+
+            # H=16 is supported by paged decode only, not prefill.
+            h16 = ft.ML5ThrowawayTopK(num_heads=16, top_k=2048, page_size=64)
+            self.assertFalse(h16.can_prefill(1024, 1, 64))
+            self.assertTrue(h16.can_paged_decode(4, 1, 1024))
+
+            bad_topk = ft.ML5ThrowawayTopK(num_heads=8, top_k=256, page_size=64)
+            self.assertFalse(bad_topk.can_prefill(1024, 1, 64))
+            self.assertFalse(bad_topk.can_paged_decode(4, 1, 1024))
+
+            bad_page = ft.ML5ThrowawayTopK(num_heads=8, top_k=2048, page_size=16)
+            self.assertFalse(bad_page.can_paged_decode(4, 1, 1024))
+
+    def test_ml5_prefill_chunking_and_alignment(self):
+        calls = []
+
+        class _FakeWrapper:
+            def plan_ranges(
+                self, starts, ends, qo_indptr=None, physical_kv_indptr=None
+            ):
+                calls.append(("plan", starts.shape[0], qo_indptr, physical_kv_indptr))
+
+            def run_scaled(self, q, kv, w, out=None):
+                calls.append(("run", q.shape[0], out is not None))
+                res = torch.full((q.shape[0], 2048), 7, dtype=torch.int32)
+                if out is not None:
+                    out.copy_(res)
+                    return out
+                return res
+
+        with patch.object(ft, "is_sm100_plus", return_value=True):
+            helper = ft.ML5ThrowawayTopK(num_heads=8, top_k=2048, page_size=64)
+            with patch.object(
+                helper, "_get_prefill_wrapper", return_value=_FakeWrapper()
+            ):
+                num_rows = 8200
+                q = torch.zeros((num_rows, 8, 128), dtype=torch.float8_e4m3fn)
+                w = torch.ones((num_rows, 8), dtype=torch.float32)
+                k = torch.zeros((1024, 128), dtype=torch.float8_e4m3fn)
+                ks = torch.ones((1024,), dtype=torch.float32)
+                starts = torch.zeros((num_rows,), dtype=torch.int32)
+                ends = torch.full((num_rows,), 1024, dtype=torch.int32)
+                out = helper.prefill_topk(
+                    q_fp8=q,
+                    weights=w,
+                    k_fp8=k,
+                    k_scale=ks,
+                    starts=starts,
+                    ends=ends,
+                    qo_indptr=None,
+                    kv_indptr=None,
+                    max_context_length=1024,
+                    batch_size=1,
+                    deterministic=True,
+                    sort=False,
+                )
+        self.assertEqual(out.shape, (num_rows, 2048))
+        self.assertTrue((out == 7).all())
+        # Chunk 1: 8192 (aligned to 32), chunk 2: 8 padded to 32.
+        self.assertEqual(
+            calls,
+            [
+                ("plan", 8192, None, None),
+                ("run", 8192, True),
+                ("plan", 32, None, None),
+                ("run", 32, False),
+            ],
+        )
+
+    def test_dsv41_contract_and_prepare_inputs(self):
+        with (
+            patch.object(ft, "is_sm100_plus", return_value=True),
+            patch.object(ft, "has_flashinfer_mqa_topk", return_value=True),
+        ):
+            helper = ft.DSv41ThrowawayTopK(num_heads=32, top_k=512)
+            self.assertTrue(
+                helper.can_prefill(
+                    num_heads=32,
+                    top_k=512,
+                    compression_ratio=2,
+                    expected_ratio=2,
+                    has_row_shard=False,
+                )
+            )
+            self.assertFalse(
+                helper.can_prefill(
+                    num_heads=32,
+                    top_k=512,
+                    compression_ratio=2,
+                    expected_ratio=2,
+                    has_row_shard=True,
+                )
+            )
+            self.assertFalse(
+                helper.can_prefill(
+                    num_heads=64,
+                    top_k=512,
+                    compression_ratio=1,
+                    expected_ratio=1,
+                    has_row_shard=False,
+                )
+            )
+
+            prep = helper._prepare_inputs(
+                q_fp4=torch.zeros((5, 32, 64), dtype=torch.int8),
+                q_sf=torch.zeros((5, 32), dtype=torch.int32),
+                weights=torch.ones((5, 32), dtype=torch.float32),
+                k_fp4=torch.zeros((300, 64), dtype=torch.int8),
+                k_sf=torch.zeros((300,), dtype=torch.int32),
+                request_starts=torch.tensor([0, 0, 100, 100, 100], dtype=torch.int32),
+                compress_lens=torch.tensor([1, 2, 1, 2, 3], dtype=torch.int32),
+                lens_per_request=[100, 200],
+                rows_per_request=[2, 3],
+            )
+            self.assertEqual(prep.num_rows, 5)
+            self.assertEqual(prep.padded_rows, 8)
+            self.assertEqual(prep.k_fp4.shape[0], 512)
+            self.assertEqual(prep.k_sf.shape[0], 512)
+            self.assertEqual(prep.qo_indptr.tolist(), [0, 2, 5])
+            self.assertEqual(prep.kv_indptr.tolist(), [0, 100, 300])
+
+            prep_single = helper._prepare_inputs(
+                q_fp4=torch.zeros((8, 32, 64), dtype=torch.int8),
+                q_sf=torch.zeros((8, 32), dtype=torch.int32),
+                weights=torch.ones((8, 32), dtype=torch.float32),
+                k_fp4=torch.zeros((256, 64), dtype=torch.int8),
+                k_sf=torch.zeros((256,), dtype=torch.int32),
+                request_starts=torch.zeros((8,), dtype=torch.int32),
+                compress_lens=torch.full((8,), 10, dtype=torch.int32),
+                lens_per_request=[256],
+                rows_per_request=[8],
+            )
+            self.assertIsNone(prep_single.qo_indptr)
+            self.assertIsNone(prep_single.kv_indptr)
+
+    def test_throwaway_prefill_candidates_tail(self):
+        blocks = torch.arange(10, dtype=torch.int32).unsqueeze(1).expand(10, 4).clone()
+        valid_lens = torch.arange(10, dtype=torch.int32)
+        cand = _ThrowawayPrefillCandidates(
+            blocks=blocks, valid_lens=valid_lens, rows_per_request=[4, 6]
+        )
+        tail = cand.tail([2, 3])
+        self.assertEqual(tail.rows_per_request, [2, 3])
+        self.assertEqual(tail.valid_lens.tolist(), [2, 3, 7, 8, 9])
+        self.assertEqual(tail.blocks[:, 0].tolist(), [2, 3, 7, 8, 9])
 
     def test_pad_heads_for_deepgemm(self):
         q = torch.randn(4, 8, 128, dtype=torch.float32).to(torch.float8_e4m3fn)

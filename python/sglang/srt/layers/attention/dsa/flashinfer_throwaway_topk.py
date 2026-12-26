@@ -15,9 +15,9 @@
 from __future__ import annotations
 
 import functools
-import logging
 from typing import Dict, List, Optional, Tuple
 
+import msgspec
 import torch
 import torch.nn.functional as F
 
@@ -25,43 +25,42 @@ from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
 from sglang.srt.utils.common import ceil_align
 
-logger = logging.getLogger(__name__)
-
-# FlashInfer Throwaway TopK hard limits (from flashinfer/attn_scores/mqa_topk.py).
+# FlashInfer Throwaway TopK hard limits (flashinfer/attn_scores/mqa_topk.py).
 _PRIMSTS_MAX_QUERY_ROWS = 8192
 _PRIMSTS_MAX_KEYS = 1 << 20
 _PRIMSTS_MAX_DECODE_BS = 256
 _PRIMSTS_MAX_NEXT_N = 8
+_PRIMSTS_PREFILL_HEADS = (4, 8, 32, 64)
+_PRIMSTS_DECODE_HEADS = (4, 8, 16, 32, 64)
+_PRIMSTS_TOPKS = (512, 1024, 2048)
+_PRIMSTS_PAGE_SIZES = (32, 64, 128)
 _MXFP4_K_ROW_ALIGN = 256
 _CANDIDATE_CAPACITY = 2048
+_INT32_MAX = (1 << 31) - 1
 
 
 @functools.cache
 def is_sm100_plus() -> bool:
-    """SM100+ (Blackwell) only. Never run throwaway MQA TopK on <SM100."""
     return current_arch().is_sm_at_least(10)
 
 
 @functools.cache
+def _has_flashinfer_attn_score_cls(name: str) -> bool:
+    if not is_sm100_plus():
+        return False
+    try:
+        from flashinfer import attn_scores
+    except (ImportError, OSError):
+        return False
+    return hasattr(attn_scores, name)
+
+
 def has_flashinfer_mqa_topk() -> bool:
-    if not is_sm100_plus():
-        return False
-    try:
-        from flashinfer.attn_scores import FP8MQATopKWrapper  # noqa: F401
-    except (ImportError, OSError):
-        return False
-    return True
+    return _has_flashinfer_attn_score_cls("FP8MQATopKWrapper")
 
 
-@functools.cache
 def has_flashinfer_paged_mqa_topk() -> bool:
-    if not is_sm100_plus():
-        return False
-    try:
-        from flashinfer.attn_scores import FP8PagedMQATopKWrapper  # noqa: F401
-    except (ImportError, OSError):
-        return False
-    return True
+    return _has_flashinfer_attn_score_cls("FP8PagedMQATopKWrapper")
 
 
 def throwaway_topk_enabled() -> bool:
@@ -103,15 +102,26 @@ def _pack_page_slots(
     page_size: int,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    """Convert request-local key indices [Q, K] (-1 padded) to physical pool slots."""
     valid = positions >= 0
     pos = positions.clamp_min(0)
-    page_idx = pos // page_size
-    page_off = pos % page_size
-    phys_page = page_table[requests[:, None], page_idx]
-    slots = phys_page * page_size + page_off
+    phys_page = page_table[requests[:, None], pos // page_size]
+    slots = phys_page * page_size + pos % page_size
     out.copy_(torch.where(valid, slots, -1).to(torch.int32))
     return out
+
+
+class _PreparedDSv41Inputs(msgspec.Struct, frozen=True):
+    q_fp4: torch.Tensor
+    q_sf: torch.Tensor
+    weights: torch.Tensor
+    k_fp4: torch.Tensor
+    k_sf: torch.Tensor
+    starts: torch.Tensor
+    ends: torch.Tensor
+    qo_indptr: Optional[torch.Tensor]
+    kv_indptr: Optional[torch.Tensor]
+    num_rows: int
+    padded_rows: int
 
 
 class ML5ThrowawayTopK:
@@ -140,22 +150,17 @@ class ML5ThrowawayTopK:
     ):
         from flashinfer.attn_scores import FP8MQATopKWrapper
 
-        # Round capacities up to powers of two / alignments to reuse compiled wrappers.
         q_align = _q_row_align(self.num_heads)
         cap_q = min(
             _PRIMSTS_MAX_QUERY_ROWS,
             max(q_align, ceil_align(max_chunk_size, q_align)),
         )
-        cap_ctx = min(_PRIMSTS_MAX_KEYS, max(self.page_size, 1 << (max_context_length - 1).bit_length()))
-        cap_bs = max(1, 1 << (max_batch_size - 1).bit_length())
-        key = (
-            device.index,
-            cap_ctx,
-            cap_q,
-            cap_bs,
-            deterministic,
-            sort,
+        cap_ctx = min(
+            _PRIMSTS_MAX_KEYS,
+            max(self.page_size, 1 << (max_context_length - 1).bit_length()),
         )
+        cap_bs = max(1, 1 << (max_batch_size - 1).bit_length())
+        key = (device.index, cap_ctx, cap_q, cap_bs, deterministic, sort)
         wrapper = self._prefill_wrappers.get(key)
         if wrapper is None:
             wrapper = FP8MQATopKWrapper(
@@ -176,7 +181,7 @@ class ML5ThrowawayTopK:
                 sort=sort,
             )
             self._prefill_wrappers[key] = wrapper
-        return wrapper, cap_q
+        return wrapper
 
     def _get_paged_wrapper(
         self,
@@ -193,14 +198,7 @@ class ML5ThrowawayTopK:
         cap_keys = min(_PRIMSTS_MAX_KEYS, max(self.page_size, max_keys))
         cap_bs = min(_PRIMSTS_MAX_DECODE_BS, max(1, max_batch_size))
         cap_q = max(cap_bs, max_chunk_size)
-        key = (
-            device.index,
-            cap_keys,
-            cap_bs,
-            cap_q,
-            deterministic,
-            sort,
-        )
+        key = (device.index, cap_keys, cap_bs, cap_q, deterministic, sort)
         wrapper = self._paged_wrappers.get(key)
         if wrapper is None:
             wrapper = FP8PagedMQATopKWrapper(
@@ -228,6 +226,8 @@ class ML5ThrowawayTopK:
         return (
             is_sm100_plus()
             and has_flashinfer_mqa_topk()
+            and self.num_heads in _PRIMSTS_PREFILL_HEADS
+            and self.top_k in _PRIMSTS_TOPKS
             and 0 < total_keys <= _PRIMSTS_MAX_KEYS
             and 0 < batch_size
             and 0 < num_rows
@@ -238,6 +238,9 @@ class ML5ThrowawayTopK:
         return (
             is_sm100_plus()
             and has_flashinfer_paged_mqa_topk()
+            and self.num_heads in _PRIMSTS_DECODE_HEADS
+            and self.top_k in _PRIMSTS_TOPKS
+            and self.page_size in _PRIMSTS_PAGE_SIZES
             and 1 <= batch_size <= _PRIMSTS_MAX_DECODE_BS
             and 1 <= next_n <= _PRIMSTS_MAX_NEXT_N
             and 1 <= max_keys <= _PRIMSTS_MAX_KEYS
@@ -259,10 +262,6 @@ class ML5ThrowawayTopK:
         deterministic: bool,
         sort: bool,
     ) -> torch.Tensor:
-        """Run PrimsTS throwaway TopK on packed contiguous FP8 keys.
-
-        Returns request-local int32 [num_rows, top_k] indices, -1 padded.
-        """
         num_rows = q_fp8.shape[0]
         if num_rows == 0:
             return starts.new_empty((0, self.top_k), dtype=torch.int32)
@@ -273,13 +272,12 @@ class ML5ThrowawayTopK:
         out = torch.empty(
             (num_rows, self.top_k), device=q_fp8.device, dtype=torch.int32
         )
-        # Process in chunks <= _PRIMSTS_MAX_QUERY_ROWS if needed.
+        q_align = _q_row_align(self.num_heads)
         for start in range(0, num_rows, _PRIMSTS_MAX_QUERY_ROWS):
             end = min(start + _PRIMSTS_MAX_QUERY_ROWS, num_rows)
             chunk_rows = end - start
-            q_align = _q_row_align(self.num_heads)
             padded_rows = ceil_align(chunk_rows, q_align)
-            wrapper, cap_q = self._get_prefill_wrapper(
+            wrapper = self._get_prefill_wrapper(
                 device=q_fp8.device,
                 max_context_length=max_context_length,
                 max_chunk_size=padded_rows,
@@ -297,17 +295,15 @@ class ML5ThrowawayTopK:
                 w_chunk = F.pad(w_chunk, (0, 0, 0, pad)).contiguous()
                 s_chunk = F.pad(s_chunk, (0, pad)).contiguous()
                 e_chunk = F.pad(e_chunk, (0, pad)).contiguous()
-            # If this is a sub-chunk of a multi-chunk call, slice qo_indptr appropriately
-            # by passing a single-request or shifted range plan.
-            if num_rows <= _PRIMSTS_MAX_QUERY_ROWS and qo_indptr is not None and kv_indptr is not None:
+            # Packed batches are gated to num_rows <= _PRIMSTS_MAX_QUERY_ROWS in can_prefill.
+            chunk_qo = chunk_kv = None
+            if (
+                num_rows <= _PRIMSTS_MAX_QUERY_ROWS
+                and qo_indptr is not None
+                and kv_indptr is not None
+            ):
                 chunk_qo = qo_indptr.to(torch.int32).contiguous()
                 chunk_kv = kv_indptr.to(torch.int32).contiguous()
-            elif batch_size == 1:
-                chunk_qo = None
-                chunk_kv = None
-            else:
-                chunk_qo = None
-                chunk_kv = None
             wrapper.plan_ranges(
                 s_chunk,
                 e_chunk,
@@ -373,6 +369,24 @@ class DSv41ThrowawayTopK:
         self.num_heads = num_heads
         self.top_k = top_k
         self._wrappers: Dict[tuple, object] = {}
+
+    def can_prefill(
+        self,
+        *,
+        num_heads: int,
+        top_k: int,
+        compression_ratio: int,
+        expected_ratio: int,
+        has_row_shard: bool,
+    ) -> bool:
+        return (
+            is_sm100_plus()
+            and has_flashinfer_mqa_topk()
+            and not has_row_shard
+            and compression_ratio == expected_ratio
+            and num_heads == self.num_heads
+            and top_k == self.top_k
+        )
 
     def _get_wrapper(
         self,
@@ -443,7 +457,7 @@ class DSv41ThrowawayTopK:
         compress_lens: torch.Tensor,
         lens_per_request: List[int],
         rows_per_request: List[int],
-    ):
+    ) -> _PreparedDSv41Inputs:
         num_rows = q_fp4.shape[0]
         q_align = _q_row_align(self.num_heads)
         padded_rows = ceil_align(num_rows, q_align)
@@ -460,9 +474,9 @@ class DSv41ThrowawayTopK:
             starts = F.pad(starts, (0, pad_q)).contiguous()
             ends = F.pad(ends, (0, pad_q)).contiguous()
 
-        # MXFP4 K storage must be a multiple of 256 rows.
+        # Round K row count up to a power of two (>= 256) so variable lengths reuse engines.
         num_k = k_fp4.shape[0]
-        padded_k = ceil_align(num_k, _MXFP4_K_ROW_ALIGN)
+        padded_k = max(_MXFP4_K_ROW_ALIGN, 1 << (max(num_k, 1) - 1).bit_length())
         k_fp4 = k_fp4.contiguous()
         k_sf = k_sf.contiguous()
         if padded_k != num_k:
@@ -470,8 +484,8 @@ class DSv41ThrowawayTopK:
             k_fp4 = F.pad(k_fp4, (0, 0, 0, pad_k)).contiguous()
             k_sf = F.pad(k_sf, (0, pad_k)).contiguous()
 
-        bs = len(lens_per_request)
-        if bs > 1:
+        qo_indptr = kv_indptr = None
+        if len(lens_per_request) > 1:
             qo_list = [0]
             kv_list = [0]
             for r in rows_per_request:
@@ -480,23 +494,83 @@ class DSv41ThrowawayTopK:
                 kv_list.append(kv_list[-1] + l)
             qo_indptr = torch.tensor(qo_list, dtype=torch.int32, device=q_fp4.device)
             kv_indptr = torch.tensor(kv_list, dtype=torch.int32, device=q_fp4.device)
-        else:
-            qo_indptr = None
-            kv_indptr = None
 
-        return (
-            q_fp4,
-            q_sf,
-            weights,
-            k_fp4,
-            k_sf,
-            starts,
-            ends,
-            qo_indptr,
-            kv_indptr,
-            num_rows,
-            padded_rows,
+        return _PreparedDSv41Inputs(
+            q_fp4=q_fp4,
+            q_sf=q_sf,
+            weights=weights,
+            k_fp4=k_fp4,
+            k_sf=k_sf,
+            starts=starts,
+            ends=ends,
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            num_rows=num_rows,
+            padded_rows=padded_rows,
         )
+
+    def _run_prefill(
+        self,
+        *,
+        q_fp4: torch.Tensor,
+        q_sf: torch.Tensor,
+        weights: torch.Tensor,
+        k_fp4: torch.Tensor,
+        k_sf: torch.Tensor,
+        request_starts: torch.Tensor,
+        compress_lens: torch.Tensor,
+        lens_per_request: List[int],
+        rows_per_request: List[int],
+        compression_ratio: int,
+        out: torch.Tensor,
+        publish_candidate_blocks: bool = False,
+        candidate_capacity: int = 0,
+        candidate_blocks: Optional[torch.Tensor] = None,
+    ):
+        prep = self._prepare_inputs(
+            q_fp4=q_fp4,
+            q_sf=q_sf,
+            weights=weights,
+            k_fp4=k_fp4,
+            k_sf=k_sf,
+            request_starts=request_starts,
+            compress_lens=compress_lens,
+            lens_per_request=lens_per_request,
+            rows_per_request=rows_per_request,
+        )
+        wrapper = self._get_wrapper(
+            device=q_fp4.device,
+            compression_ratio=compression_ratio,
+            max_context_length=max(lens_per_request) * compression_ratio,
+            max_chunk_size=prep.padded_rows,
+            max_batch_size=len(lens_per_request),
+            weights_dtype=weights.dtype,
+            publish_candidate_blocks=publish_candidate_blocks,
+            candidate_capacity=candidate_capacity,
+        )
+        wrapper.plan_ranges(
+            prep.starts,
+            prep.ends,
+            qo_indptr=prep.qo_indptr,
+            physical_kv_indptr=prep.kv_indptr,
+        )
+        blocks_p = None
+        if candidate_blocks is not None:
+            blocks_p = candidate_blocks.contiguous()
+            if prep.padded_rows != prep.num_rows:
+                blocks_p = F.pad(
+                    blocks_p,
+                    (0, 0, 0, prep.padded_rows - prep.num_rows),
+                    value=_INT32_MAX,
+                ).contiguous()
+        res = wrapper.run_scaled(
+            (prep.q_fp4, prep.q_sf),
+            (prep.k_fp4, prep.k_sf),
+            prep.weights,
+            candidate_blocks=blocks_p,
+        )
+        out[: prep.num_rows].copy_(res[: prep.num_rows])
+        return wrapper, prep.num_rows
 
     def prefill_full_topk(
         self,
@@ -513,20 +587,7 @@ class DSv41ThrowawayTopK:
         compression_ratio: int,
         out: torch.Tensor,
     ) -> None:
-        """Select request-local top-k indices for full-domain DSv4.1 prefill."""
-        (
-            q_fp4_p,
-            q_sf_p,
-            w_p,
-            k_fp4_p,
-            k_sf_p,
-            starts,
-            ends,
-            qo_indptr,
-            kv_indptr,
-            num_rows,
-            padded_rows,
-        ) = self._prepare_inputs(
+        self._run_prefill(
             q_fp4=q_fp4,
             q_sf=q_sf,
             weights=weights,
@@ -536,24 +597,9 @@ class DSv41ThrowawayTopK:
             compress_lens=compress_lens,
             lens_per_request=lens_per_request,
             rows_per_request=rows_per_request,
-        )
-        max_ctx = max(lens_per_request) * compression_ratio
-        wrapper = self._get_wrapper(
-            device=q_fp4.device,
             compression_ratio=compression_ratio,
-            max_context_length=max_ctx,
-            max_chunk_size=padded_rows,
-            max_batch_size=len(lens_per_request),
-            weights_dtype=weights.dtype,
+            out=out,
         )
-        wrapper.plan_ranges(
-            starts,
-            ends,
-            qo_indptr=qo_indptr,
-            physical_kv_indptr=kv_indptr,
-        )
-        res = wrapper.run_scaled((q_fp4_p, q_sf_p), (k_fp4_p, k_sf_p), w_p)
-        out[:num_rows].copy_(res[:num_rows])
 
     def publish_prefill_candidates(
         self,
@@ -569,20 +615,7 @@ class DSv41ThrowawayTopK:
         rows_per_request: List[int],
         out: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Publish DSv4.1 ratio-1 candidate blocks [Q, 2048] and valid token lens [Q]."""
-        (
-            q_fp4_p,
-            q_sf_p,
-            w_p,
-            k_fp4_p,
-            k_sf_p,
-            starts,
-            ends,
-            qo_indptr,
-            kv_indptr,
-            num_rows,
-            padded_rows,
-        ) = self._prepare_inputs(
+        wrapper, num_rows = self._run_prefill(
             q_fp4=q_fp4,
             q_sf=q_sf,
             weights=weights,
@@ -592,28 +625,14 @@ class DSv41ThrowawayTopK:
             compress_lens=compress_lens,
             lens_per_request=lens_per_request,
             rows_per_request=rows_per_request,
-        )
-        max_ctx = max(lens_per_request)
-        wrapper = self._get_wrapper(
-            device=q_fp4.device,
             compression_ratio=1,
-            max_context_length=max_ctx,
-            max_chunk_size=padded_rows,
-            max_batch_size=len(lens_per_request),
-            weights_dtype=weights.dtype,
+            out=out,
             publish_candidate_blocks=True,
         )
-        wrapper.plan_ranges(
-            starts,
-            ends,
-            qo_indptr=qo_indptr,
-            physical_kv_indptr=kv_indptr,
+        return (
+            wrapper.candidate_blocks[:num_rows].clone(),
+            wrapper.candidate_valid_lens[:num_rows].clone(),
         )
-        res = wrapper.run_scaled((q_fp4_p, q_sf_p), (k_fp4_p, k_sf_p), w_p)
-        out[:num_rows].copy_(res[:num_rows])
-        blocks = wrapper.candidate_blocks[:num_rows].clone()
-        valid_lens = wrapper.candidate_valid_lens[:num_rows].clone()
-        return blocks, valid_lens
 
     def consume_prefill_candidates(
         self,
@@ -630,20 +649,7 @@ class DSv41ThrowawayTopK:
         candidate_blocks: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        """Consume DSv4.1 ratio-1 candidate blocks [Q, 2048] into top-k indices."""
-        (
-            q_fp4_p,
-            q_sf_p,
-            w_p,
-            k_fp4_p,
-            k_sf_p,
-            starts,
-            ends,
-            qo_indptr,
-            kv_indptr,
-            num_rows,
-            padded_rows,
-        ) = self._prepare_inputs(
+        self._run_prefill(
             q_fp4=q_fp4,
             q_sf=q_sf,
             weights=weights,
@@ -653,32 +659,8 @@ class DSv41ThrowawayTopK:
             compress_lens=compress_lens,
             lens_per_request=lens_per_request,
             rows_per_request=rows_per_request,
-        )
-        blocks_p = candidate_blocks.contiguous()
-        if padded_rows != num_rows:
-            blocks_p = F.pad(
-                blocks_p, (0, 0, 0, padded_rows - num_rows), value=(1 << 31) - 1
-            ).contiguous()
-        max_ctx = max(lens_per_request)
-        wrapper = self._get_wrapper(
-            device=q_fp4.device,
             compression_ratio=1,
-            max_context_length=max_ctx,
-            max_chunk_size=padded_rows,
-            max_batch_size=len(lens_per_request),
-            weights_dtype=weights.dtype,
+            out=out,
             candidate_capacity=_CANDIDATE_CAPACITY,
+            candidate_blocks=candidate_blocks,
         )
-        wrapper.plan_ranges(
-            starts,
-            ends,
-            qo_indptr=qo_indptr,
-            physical_kv_indptr=kv_indptr,
-        )
-        res = wrapper.run_scaled(
-            (q_fp4_p, q_sf_p),
-            (k_fp4_p, k_sf_p),
-            w_p,
-            candidate_blocks=blocks_p,
-        )
-        out[:num_rows].copy_(res[:num_rows])
