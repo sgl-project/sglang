@@ -149,6 +149,18 @@ class TestSpecKVLayout(CustomTestCase):
                         )
                     self.assertNotIn("spec_kv_layout", get.call_args.args[0])
 
+    def test_dsa_layout_mismatch_identifies_both_peers(self):
+        """Reject incompatible index keys before caching the prefill route."""
+        manager = decode_manager(None)
+        manager.kv_layout = "dsa:index-k:row-major"
+        with patch(
+            "sglang.srt.disaggregation.common.conn.requests.get",
+            return_value=prefill_info(None, kv_layout="dsa:index-k:preshuffle-16"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "preshuffle-16.*row-major.*DSA"):
+                manager.try_ensure_parallel_info("prefill:8998")
+        self.assertEqual(manager.prefill_info_table, {})
+
     def test_decode_discovers_only_compatible_watermark_peers(self):
         for local, remote in (("x", "x"), ("x", None), (None, "x"), ("x", "y")):
             manager = decode_manager({})
@@ -215,6 +227,21 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
         for _ in range(2):
             self.assertEqual(register(server, self.row).status, 200)
         self.assertFalse(server._is_ready())
+
+    def test_prefill_ranks_cannot_advertise_conflicting_index_layouts(self):
+        """A route must not hide a rank that stores index keys differently."""
+        server = bootstrap_server()
+        plain = "dsa:index-k:row-major"
+        self.assertEqual(register(server, self.row, kv_layout=plain).status, 200)
+        conflict = register(
+            server, self.row, pp_rank=1, kv_layout="dsa:index-k:preshuffle-16"
+        )
+        self.assertEqual(conflict.status, 400)
+        self.assertEqual(route(server)[0], 503)
+        self.assertEqual(
+            register(server, self.row, pp_rank=1, kv_layout=plain).status, 200
+        )
+        self.assertEqual(route(server)[1]["kv_layout"], plain)
 
     def test_known_layouts_must_agree_across_ranks(self):
         server = bootstrap_server()

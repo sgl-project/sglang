@@ -3,6 +3,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -79,6 +80,19 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             kv_args, storage, draft_token_to_kv_pool=draft, total_kv_layers=NUM_LAYERS
         )
         return kv_args
+
+    def test_index_key_layout_distinguishes_equal_size_pages(self):
+        """Peers must distinguish row-major and preshuffled keys even at equal strides."""
+        with patch(
+            "sglang.srt.layers.attention.dsa.utils.aiter_can_use_preshuffle_paged_mqa",
+            side_effect=[False, True],
+        ):
+            plain = self._run(None)
+            tiled = self._run(None)
+        self.assertEqual(plain.state_item_lens, tiled.state_item_lens)
+        self.assertIsNotNone(plain.kv_layout)
+        self.assertIsNotNone(tiled.kv_layout)
+        self.assertNotEqual(plain.kv_layout, tiled.kv_layout)
 
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
