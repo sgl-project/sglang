@@ -41,6 +41,10 @@ def radix_topk(
 
 @cache
 def _get_npu_deep_select():
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return None
     try:
         import deep_select
     except ImportError:

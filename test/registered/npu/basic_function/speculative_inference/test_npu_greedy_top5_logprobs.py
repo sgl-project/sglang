@@ -42,6 +42,26 @@ def test_deepselect_dispatch_on_cpu(vocab_size, installed, sorted_flag, use_kern
     torch.testing.assert_close(indices, expected.indices)
 
 
+def test_deepselect_skipped_on_non_arch35_npu(monkeypatch):
+    scores = torch.arange(2 * 256, dtype=torch.float32).reshape(2, 256)
+    expected = scores.topk(5, sorted=True)
+    backend = Mock()
+    backend.get_stride_requirement.return_value = (32, 32)
+    monkeypatch.setitem(sys.modules, "deep_select", backend)
+    sampling_topk._get_npu_deep_select.cache_clear()
+    try:
+        with patch(
+            "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+            return_value=False,
+        ):
+            values, indices = sampling_topk._npu_topk(scores, 5, sorted=True)
+    finally:
+        sampling_topk._get_npu_deep_select.cache_clear()
+    backend.topk.assert_not_called()
+    torch.testing.assert_close(values, expected.values)
+    torch.testing.assert_close(indices, expected.indices)
+
+
 @pytest.mark.parametrize(
     ("vocab_size", "greedy", "k", "expect_deepselect"),
     [
