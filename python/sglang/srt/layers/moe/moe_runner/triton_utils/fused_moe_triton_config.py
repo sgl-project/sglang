@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -304,6 +305,92 @@ def get_default_config(
     return config
 
 
+# gfx950 int4 defaults apply only to the measured Triton 3.9 family.
+_HIP_INT4_W4A16_TRITON_FAMILIES = ((3, 9),)
+
+# Measured Kimi-K2.5/K2.6 group-32 shapes, with logical K:
+# (E, top_k, (w1 N, w1 K), (w2 N, w2 K)).
+_HIP_INT4_W4A16_MEASURED_SHAPES = frozenset(
+    {
+        (384, 8, (1024, 7168), (7168, 512)),  # TP4
+        (384, 8, (512, 7168), (7168, 256)),  # TP8
+    }
+)
+
+
+def _parse_triton_major_minor(version: str) -> Optional[Tuple[int, int]]:
+    m = re.match(r"(\d+)\.(\d+)", version)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _hip_int4_w4a16_defaults_eligible(
+    E: int,
+    top_k: int,
+    w1_nk: Tuple[int, int],
+    w2_nk: Tuple[int, int],
+    dtype: Optional[str],
+    block_shape: Optional[List[int]],
+    has_zp: Optional[bool],
+    device_index: Optional[int],
+) -> bool:
+    """Restrict untuned defaults to measured symmetric int4 shapes on gfx950.
+
+    Unknown zero-point presence or execution device preserves the existing policy.
+    """
+    return (
+        _is_hip
+        and dtype == "int4_w4a16"
+        and block_shape is not None
+        and block_shape[0] == 0
+        and block_shape[1] == 32
+        and has_zp is False
+        and (E, top_k, tuple(w1_nk), tuple(w2_nk)) in _HIP_INT4_W4A16_MEASURED_SHAPES
+        and not get_exec().deterministic.enable_deterministic_inference
+        and _parse_triton_major_minor(triton.__version__)
+        in _HIP_INT4_W4A16_TRITON_FAMILIES
+        and device_index is not None
+        and is_gfx95_supported(device_index)
+    )
+
+
+def _get_hip_int4_w4a16_default_configs(
+    M: int, E: int
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """Return independent untuned up/down configs within the eligible scope.
+
+    Both GEMMs share the token sort, so their BLOCK_SIZE_M must match.
+    """
+    small = {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 1,
+        "num_stages": 1,
+    }
+    if M <= 4:
+        up = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 16,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 1,
+            "num_stages": 2,
+        }
+        return up, small
+    if M <= E:
+        return small, dict(small)
+    large = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 1,
+        "num_stages": 1,
+    }
+    return large, dict(large)
+
+
 @functools.lru_cache
 def _get_down_max_block_m(
     E: int,
@@ -335,7 +422,11 @@ def try_get_optimal_moe_config(
     block_shape: Optional[List[int]] = None,
     per_channel_quant: bool = False,
     return_down_config: bool = False,
+    has_zp: Optional[bool] = None,
+    device_index: Optional[int] = None,
 ):
+    """has_zp: whether either GEMM's weights have zero points; None if unknown.
+    device_index: the GPU that runs the GEMMs; None if unknown."""
     from sglang.srt.layers.moe.moe_runner.triton_utils import (
         get_config,
         get_config_lookup,
@@ -345,6 +436,7 @@ def try_get_optimal_moe_config(
     if lookup is not None:
         M, top_k = lookup
     down_config = None
+    default_down_config = None
     max_block_m = None
     override_config = get_config()
     if override_config:
@@ -374,6 +466,18 @@ def try_get_optimal_moe_config(
             # If an optimal configuration map has been found, look up the
             # optimal config
             config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
+        elif _hip_int4_w4a16_defaults_eligible(
+            E,
+            top_k,
+            # int4 weights are packed two values per byte along K.
+            (w1_shape[1], 2 * w1_shape[2]),
+            (w2_shape[1], 2 * w2_shape[2]),
+            dtype,
+            block_shape,
+            has_zp,
+            device_index,
+        ):
+            config, default_down_config = _get_hip_int4_w4a16_default_configs(M, E)
         else:
             # Else use the default config
             config = get_default_config(
@@ -401,6 +505,8 @@ def try_get_optimal_moe_config(
                 max_block_m = _get_down_max_block_m(
                     E, N, dtype, block_n, block_k, per_channel_quant
                 )
+            elif default_down_config is not None:
+                down_config = default_down_config
     if return_down_config:
         if (
             down_config is not None

@@ -32,6 +32,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_padding_size
 from sglang.srt.utils import (
     is_cuda,
+    is_gfx95_supported,
     is_hip,
     is_sm90_supported,
 )
@@ -133,6 +134,9 @@ def fused_moe_kernel_gptq_awq(
     use_int4_w4a16: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
     even_Ks: tl.constexpr,
+    # int4 only: load each packed byte once and reconstruct logical K from
+    # both nibbles. False keeps the original per-logical-K byte load.
+    INT4_LOAD_PACKED_ONCE: tl.constexpr = False,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -208,7 +212,16 @@ def fused_moe_kernel_gptq_awq(
         offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
     )
 
-    if use_int4_w4a16:
+    if use_int4_w4a16 and INT4_LOAD_PACKED_ONCE:
+        # [BLOCK_SIZE_K // 2, BLOCK_SIZE_N] packed bytes, each loaded once.
+        offs_kb = tl.arange(0, BLOCK_SIZE_K // 2)
+        b_ptrs = (
+            b_ptr
+            + off_experts * stride_be
+            + offs_kb[:, None] * stride_bk
+            + offs_bn[None, :] * stride_bn
+        )
+    elif use_int4_w4a16:
         b_ptrs = (
             b_ptr
             + off_experts * stride_be
@@ -253,9 +266,31 @@ def fused_moe_kernel_gptq_awq(
             mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
             other=0.0,
         )
-        b = tl.load(b_ptrs, mask=k_mask, other=k_other)
-        if use_int4_w4a16:
-            b = (b >> b_shifter) & 0xF
+        if use_int4_w4a16 and INT4_LOAD_PACKED_ONCE:
+            if not even_Ks:
+                # A packed byte is needed if its low nibble (logical k = 2 * byte)
+                # is inside K.
+                b = tl.load(
+                    b_ptrs,
+                    mask=offs_kb[:, None] * 2 < K - k * BLOCK_SIZE_K,
+                    other=0,
+                )
+            else:
+                b = tl.load(b_ptrs)
+            # Reconstruct logical K: [BK/2, BN] bytes -> [BK/2, 2, BN] with the
+            # low nibble at even k -> [BK, BN].
+            b = tl.reshape(
+                tl.permute(tl.join(b & 0xF, (b >> 4) & 0xF), (0, 2, 1)),
+                (BLOCK_SIZE_K, BLOCK_SIZE_N),
+            )
+            if not even_Ks:
+                # Zero the nibbles past K (incl. the high nibble of a partial
+                # last byte), as the per-logical-K masked load does.
+                b = tl.where(k_mask, b, 0)
+        else:
+            b = tl.load(b_ptrs, mask=k_mask, other=k_other)
+            if use_int4_w4a16:
+                b = (b >> b_shifter) & 0xF
 
         b_scale_ptrs = (
             b_scale_ptr
@@ -1090,6 +1125,7 @@ def invoke_fused_moe_kernel(
             use_int8_w8a16=use_int8_w8a16,
             # This kernel iterates over logical K, not the int4 packed width.
             even_Ks=A.shape[1] % config["BLOCK_SIZE_K"] == 0,
+            INT4_LOAD_PACKED_ONCE=use_int4_w4a16 and is_gfx95_supported(A.device.index),
             **config,
         )
 
