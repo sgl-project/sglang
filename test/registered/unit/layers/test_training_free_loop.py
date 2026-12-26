@@ -6,6 +6,7 @@ forward_batch.kv_cache."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -934,7 +935,6 @@ class TestMakeLayers(CustomTestCase):
     def test_disjoint_windows_bind_once_and_replay_their_own_physical_layers(self):
         class Replay:
             def windows(self):
-                builds.append("plan")
                 return [(1, 3), (4, 6)]
 
             def should_loop(self, forward_batch):
@@ -949,21 +949,29 @@ class TestMakeLayers(CustomTestCase):
                 self.idx = idx
 
             def forward(self, hidden_states, forward_batch):
-                return hidden_states * 10 + self.idx + 1
+                forward_batch.trace.append(self.idx)
+                return hidden_states + self.idx
 
-        builds = []
-        layers = make_layers(
-            7, Record, loop=StackLoop(rule=Replay(), contract=LayerCallContract())
-        )
-        self.assertIs(type(layers), LoopedLayerList)
-        for repeat in (True, False, True):
-            batch = SimpleNamespace(repeat=repeat)
-            result = 0
-            for index in range(len(layers)):
-                result = layers[index](result, batch)
-            expected = 12323456567 if repeat else 1234567
-            self.assertEqual(result, expected)
-        self.assertEqual(builds, ["plan"])
+        with patch(
+            "sglang.srt.layers.utils.looped_layers.build_loop_plan",
+            wraps=build_loop_plan,
+        ) as build:
+            layers = make_layers(
+                7, Record, loop=StackLoop(rule=Replay(), contract=LayerCallContract())
+            )
+            self.assertIs(type(layers), LoopedLayerList)
+            self.assertEqual(build.call_count, 2)
+            for repeat in (True, False, True):
+                batch = SimpleNamespace(repeat=repeat, trace=[])
+                result = torch.tensor(0.0)
+                for index in range(len(layers)):
+                    result = layers[index](result, batch)
+                expected = (
+                    [0, 1, 2, 1, 2, 3, 4, 5, 4, 5, 6] if repeat else list(range(7))
+                )
+                self.assertEqual(batch.trace, expected)
+                self.assertEqual(result.item(), sum(expected))
+            self.assertEqual(build.call_count, 2)
 
     def test_pass_boundaries_are_local_to_each_forward(self):
         def restart(state, batch):
