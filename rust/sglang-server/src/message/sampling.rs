@@ -274,6 +274,13 @@ pub struct SamplingParams {
     /// strip that wrapper from its own grammar, so it is a pipeline output only.
     #[serde(skip_deserializing)]
     pub ebnf_full_assistant: bool,
+
+    // Keep all existing positional MessagePack slots aligned with Python.
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub disable_speculative_decoding: bool,
 }
 
 impl Default for SamplingParams {
@@ -318,6 +325,7 @@ impl Default for SamplingParams {
             stop_regex_max_len: 0,
             is_normalized: false,
             ebnf_full_assistant: false,
+            disable_speculative_decoding: bool_false::default(),
         }
     }
 }
@@ -780,7 +788,7 @@ mod tests {
         assert_eq!(sp.min_new_tokens, 4096);
     }
 
-    /// The 31 wire slots, in Python's declaration order.
+    /// The wire slots, in Python's declaration order.
     ///
     /// `SamplingParams` is `msgspec.Struct(array_like=True)` on the Python side, so
     /// the header carries an ARRAY and every field is identified by POSITION. Two
@@ -827,6 +835,7 @@ mod tests {
         "stop_regex_max_len",
         "is_normalized",
         "ebnf_full_assistant",
+        "disable_speculative_decoding",
     ];
 
     /// Every field reaches the wire, at the position Python expects.
@@ -862,6 +871,7 @@ mod tests {
             ignore_stop_in_reasoning: true,
             stream_interval: Some(30),
             sampling_seed: Some(31),
+            disable_speculative_decoding: true,
             ..Default::default()
         };
         let buf = rmp_serde::to_vec(&sp).expect("serializes");
@@ -903,10 +913,13 @@ mod tests {
         assert!(arr[at("logit_bias")].is_nil());
         assert!(arr[at("custom_params")].is_nil());
         assert!(arr[at("watermark")].is_nil());
-        // `normalize` outputs occupy the tail.
         assert!(arr[at("stop_strs")].is_array());
         assert_eq!(arr[at("is_normalized")].as_bool(), Some(false));
         assert_eq!(arr[at("ebnf_full_assistant")].as_bool(), Some(false));
+        assert_eq!(
+            arr[at("disable_speculative_decoding")].as_bool(),
+            Some(true)
+        );
     }
 
     #[test]

@@ -474,6 +474,7 @@ from sglang.srt.speculative.dfly_validation import (
 )
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
+    validate_spec_opt_out_request,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
@@ -4241,6 +4242,12 @@ class Scheduler(
                     self.init_req_max_new_tokens(req)
                     self._add_request_to_queue(req)
                     return
+
+        if error_msg := validate_spec_opt_out_request(req, self.spec_algorithm):
+            req.set_finish_with_abort(error_msg)
+            self.init_req_max_new_tokens(req)
+            self._add_request_to_queue(req)
+            return
 
         if self.spec_algorithm.is_clover():
             from sglang.srt.speculative.clover_config import validate_clover_request

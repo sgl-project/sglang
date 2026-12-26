@@ -279,6 +279,10 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     is_normalized: bool = False  # set by normalize()
     ebnf_full_assistant: bool = False
 
+    # Append new inputs after the existing positional MessagePack fields.
+    # Accept one target token per step while keeping the draft KV state warm.
+    disable_speculative_decoding: bool = False
+
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
         # (e.g. /generate) can pass null without crashing verify().
