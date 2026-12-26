@@ -59,8 +59,8 @@ def _transfers():
     trailing = PoolHitPolicy.TRAILING_PAGES
     return [
         PoolTransfer(name=PoolName.SWA, keys=["w0", "w1"], hit_policy=trailing),
-        PoolTransfer(name=PoolName.MAMBA, keys=["m0"], hit_policy=trailing),
         PoolTransfer(name=PoolName.INDEXER, keys=["i0"]),
+        PoolTransfer(name=PoolName.MAMBA, keys=["m0"], hit_policy=trailing),
     ]
 
 
@@ -78,14 +78,21 @@ class TestMooncakeTrailingWindowLease(CustomTestCase):
         self.assertEqual(
             binding.calls,
             [
-                ("batch_probe_key", [f"{p}_swa" for p in PAGES]),
-                ("batch_probe_key", _mamba(*PAGES)),
+                ("batch_probe_key", [f"{p}_swa" for p in PAGES] + _mamba(*PAGES)),
                 ("batch_is_exist", [f"{p}_indexer" for p in PAGES + ("p4",)]),
                 ("batch_is_exist", ["p1_swa", "p2_swa", *_mamba("p2")]),
             ],
         )
         self.assertEqual(result.restorable_prefix_pages, [1, 2, 3])
         self.assertEqual(result.kv_hit_pages, 3)
+
+    def test_short_probe_reply_does_not_shift_other_pool_results(self):
+        binding = _ProbeBinding()
+        binding.batch_probe_key = lambda keys: [1] * (len(keys) - 1)
+        store = _make_store(binding, kv_pages=4)
+
+        with self.assertRaisesRegex(ValueError, "wrong number of probe results"):
+            store.batch_exists_v2(list(PAGES), _transfers())
 
     def test_window_evicted_after_probe_is_looked_up_again(self):
         binding = _ProbeBinding(
