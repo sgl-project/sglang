@@ -112,6 +112,7 @@ struct H53Params {
 
 constexpr int kH53Threads = 256;
 constexpr int kH53MaxSchedRows = 4096;
+constexpr int kH53MaxBs = 1024;
 
 SGL_DEVICE int64_t h53_g(const H53Params& p, int s) {
   return p.v[s];
@@ -187,18 +188,23 @@ SGL_DEVICE uint32_t h53_sched_ctx(const H53Params& p, int which, int64_t i) {
   return static_cast<uint32_t>(v);
 }
 
-// deep_gemm legacy sm100_paged_mqa_logits_metadata (non-varlen), one CTA.
+// deep_gemm legacy sm100_paged_mqa_logits_metadata (non-varlen), one CTA. Per-request work in parallel, then a
+// sequential inclusive uint32 scan in shared memory (same sums, same order as deep_gemm's prefix).
 SGL_DEVICE void h53_schedule(
     const H53Params& p, int which, int64_t num_req, uint32_t next_n, uint32_t split_kv, int32_t* out_ptrs[kH53MaxNb],
     int nb, uint32_t* prefix) {
   const uint32_t tid = threadIdx.x;
   const uint32_t num_sms = static_cast<uint32_t>(p.v[kNumSms]);
   const uint32_t R = static_cast<uint32_t>(num_req);
+  for (uint32_t i = tid; i < R; i += blockDim.x) {
+    const uint32_t ctx = h53_sched_ctx(p, which, i);
+    prefix[i] = ((ctx + split_kv - 1) / split_kv) * next_n;
+  }
+  __syncthreads();
   if (tid == 0) {
     uint32_t acc = 0;
     for (uint32_t i = 0; i < R; ++i) {
-      const uint32_t ctx = h53_sched_ctx(p, which, i);
-      acc += ((ctx + split_kv - 1) / split_kv) * next_n;
+      acc += prefix[i];
       prefix[i] = acc;
     }
   }
@@ -246,47 +252,69 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
   const uint32_t tid = threadIdx.x;
 
   if (role == 0) {
-    // ---- seqlens (program 0 of the fused metadata kernels; torch.cumsum order is a sequential int32 sum) ----
+    // ---- seqlens (program 0 of the fused metadata kernels; torch.cumsum = sequential int32 sum) ----
+    __shared__ int32_t s_seq[kH53MaxBs];
+    __shared__ uint32_t s_cu[kH53MaxBs + 1];
+    uint32_t* s_dcu = prefix;  // [rows + 1]
+    const int64_t rows0 = mode == 0 ? bs : bs * n;
+    for (int64_t b = tid; b < bs; b += blockDim.x) s_seq[b] = h53_seq(p, b);
+    __syncthreads();
+    // expanded length of row e (mode 1/2) or cache length of request e (mode 0)
+    auto row_len = [&](int64_t e) -> int32_t {
+      if (mode == 0) return s_seq[e] + add;
+      const int64_t b = e / n;
+      const int32_t k = static_cast<int32_t>(e - b * n);
+      int32_t ex = mode == 1 ? s_seq[b] + k + 1 : s_seq[b] - n + k + 1;
+      if (mode == 2 && ex < 0) ex = 0;
+      return ex;
+    };
+    auto cache_len = [&](int64_t b) -> int32_t {
+      const int32_t sb = s_seq[b];
+      return mode == 0 ? sb + add : (mode == 1 ? sb + n : sb);
+    };
     if (tid == 0) {
-      int32_t cu = 0, dcu = 0;
-      for (int j = 0; j < nb; ++j) {
-        h53_ptr<int32_t>(p, j, dCu)[0] = 0;
-        h53_ptr<int32_t>(p, j, dDsaCu)[0] = 0;
-      }
+      uint32_t cu = 0;
+      s_cu[0] = 0;
       for (int64_t b = 0; b < bs; ++b) {
-        const int32_t s = h53_seq(p, b);
-        const int32_t cache = mode == 0 ? s + add : (mode == 1 ? s + n : s);
-        cu += cache;
-        for (int j = 0; j < nb; ++j) {
-          h53_ptr<int32_t>(p, j, dCache)[b] = cache;
-          h53_ptr<int32_t>(p, j, dCu)[1 + b] = cu;
-        }
+        cu += static_cast<uint32_t>(cache_len(b));
+        s_cu[b + 1] = cu;
+      }
+    } else if (tid == 32) {
+      uint32_t dcu = 0;
+      s_dcu[0] = 0;
+      for (int64_t e = 0; e < rows0; ++e) {
+        dcu += static_cast<uint32_t>(h53_dsa_seq(row_len(e), topk, kpool));
+        s_dcu[e + 1] = dcu;
+      }
+    }
+    __syncthreads();
+    for (int64_t b = tid; b <= bs; b += blockDim.x) {
+      const int32_t cache = b < bs ? cache_len(b) : 0;
+      for (int j = 0; j < nb; ++j) {
+        h53_ptr<int32_t>(p, j, dCu)[b] = static_cast<int32_t>(s_cu[b]);
+        if (b == bs) continue;
+        h53_ptr<int32_t>(p, j, dCache)[b] = cache;
         if (mode == 0) {
-          const int32_t d = h53_dsa_seq(cache, topk, kpool);
-          dcu += d;
-          for (int j = 0; j < nb; ++j) {
-            h53_ptr<int32_t>(p, j, dDsa)[b] = d;
-            h53_ptr<int32_t>(p, j, dDsaCu)[1 + b] = dcu;
-            if (int32_t* ctx = h53_ptr<int32_t>(p, j, dCtx)) ctx[b * h53_d(p, j, dCtxS0)] = cache;
-            if (int32_t* ps = h53_ptr<int32_t>(p, j, dPseq)) ps[b] = h53_floordiv(cache, kpool);
-          }
-        } else {
-          for (int32_t k = 0; k < n; ++k) {
-            const int64_t e = b * n + k;
-            int32_t ex = mode == 1 ? s + k + 1 : s - n + k + 1;
-            if (mode == 2 && ex < 0) ex = 0;
-            const int32_t d = h53_dsa_seq(ex, topk, kpool);
-            dcu += d;
-            for (int j = 0; j < nb; ++j) {
-              h53_ptr<int32_t>(p, j, dSexp)[e] = ex;
-              h53_ptr<int32_t>(p, j, dDsa)[e] = d;
-              h53_ptr<int32_t>(p, j, dDsaCu)[1 + e] = dcu;
-              if (int32_t* ctx = h53_ptr<int32_t>(p, j, dCtx)) {
-                // verify: [bs, next_n] = seq + next_n (fused verify kernel); extend: _to_2d(dsa_seqlens_expanded)
-                const int32_t cv = mode == 1 ? s + n : ex;
-                ctx[(mode == 1 ? b : e) * h53_d(p, j, dCtxS0) + (mode == 1 ? k * h53_d(p, j, dCtxS1) : 0)] = cv;
-              }
-            }
+          if (int32_t* ctx = h53_ptr<int32_t>(p, j, dCtx)) ctx[b * h53_d(p, j, dCtxS0)] = cache;
+          if (int32_t* ps = h53_ptr<int32_t>(p, j, dPseq)) ps[b] = h53_floordiv(cache, kpool);
+        }
+      }
+    }
+    for (int64_t e = tid; e <= rows0; e += blockDim.x) {
+      const int32_t len = e < rows0 ? row_len(e) : 0;
+      const int32_t d = e < rows0 ? h53_dsa_seq(len, topk, kpool) : 0;
+      for (int j = 0; j < nb; ++j) {
+        h53_ptr<int32_t>(p, j, dDsaCu)[e] = static_cast<int32_t>(s_dcu[e]);
+        if (e == rows0) continue;
+        h53_ptr<int32_t>(p, j, dDsa)[e] = d;
+        if (mode != 0) {
+          h53_ptr<int32_t>(p, j, dSexp)[e] = len;
+          if (int32_t* ctx = h53_ptr<int32_t>(p, j, dCtx)) {
+            // verify: [bs, next_n] = seq + next_n (fused verify kernel); extend: _to_2d(dsa_seqlens_expanded)
+            const int64_t b = e / n;
+            const int64_t k = e - b * n;
+            const int32_t cv = mode == 1 ? s_seq[b] + n : len;
+            ctx[(mode == 1 ? b : e) * h53_d(p, j, dCtxS0) + (mode == 1 ? k * h53_d(p, j, dCtxS1) : 0)] = cv;
           }
         }
       }
@@ -325,11 +353,19 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
     const int max_closed = static_cast<int>(p.v[kKpMaxClosed]);
     const int64_t cols = p.v[kKpRptCols];
     const int npq = mode == 0 ? 1 : n;
-    for (int64_t b = tid; b < bs; b += blockDim.x) {
+    const int32_t* r2t = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(p.v[kR2tPtr]));
+    auto wstart = [&](int64_t b) -> int32_t {
       const int32_t s = h53_seq(p, b);
-      const int32_t ws = mode == 0 ? s + add - 1 : (mode == 1 ? s : s - n);
+      return mode == 0 ? s + add - 1 : (mode == 1 ? s : s - n);
+    };
+    // per request (and per query) scalars
+    for (int64_t b = tid; b < bs; b += blockDim.x) {
+      const int32_t ws = wstart(b);
       const int64_t req = h53_req(p, b);
       const int32_t base_pool = ws / kpool;
+      const int32_t eff = h53_ptr<int32_t>(p, 0, dKEffN) != nullptr
+          ? static_cast<int32_t>(h53_load_int(p.v[kAccPtr], p.v[kAccIs64] != 0, b * p.v[kAccStride]))
+          : 0;
       for (int j = 0; j < nb; ++j) {
         if (p.v[kKpHasPerQ]) {
           for (int k = 0; k < npq; ++k) {
@@ -342,60 +378,107 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
         h53_ptr<int64_t>(p, j, dKReq)[b] = req;
         h53_ptr<int32_t>(p, j, dKWs)[b] = ws;
         h53_ptr<int32_t>(p, j, dKTls)[b] = base_pool * kpool;
-        for (int q = 0; q < max_closed; ++q) {
-          const int32_t pool_id = base_pool + q;
-          const int32_t group = pool_id / ips;
-          int64_t tpr = static_cast<int64_t>(group) * kpool;
-          tpr = tpr < 0 ? 0 : tpr;
-          tpr = tpr > cols - 1 ? cols - 1 : tpr;
-          // real_page_table[b * batch_stride, tpr] as this launch writes it: req_to_token[req, tpr * pps] / pps
-          const int32_t tok = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(
-              p.v[kR2tPtr]))[req * p.v[kR2tS0] + tpr * pps * p.v[kR2tS1]];
-          const int64_t packed = static_cast<int64_t>(tok / pps) / kpool;
-          h53_ptr<int64_t>(p, j, dKWloc)[b * h53_d(p, j, dKWlocS0) + q] = packed * ips + (pool_id % ips);
-        }
-        if (int32_t* eff = h53_ptr<int32_t>(p, j, dKEffN)) {
-          eff[b] = static_cast<int32_t>(h53_load_int(p.v[kAccPtr], p.v[kAccIs64] != 0, b * p.v[kAccStride]));
-        }
+        if (int32_t* e = h53_ptr<int32_t>(p, j, dKEffN)) e[b] = eff;
       }
+    }
+    // write locations, one (request, closed pool) per thread
+    for (int64_t it = tid; it < bs * max_closed; it += blockDim.x) {
+      const int64_t b = it / max_closed;
+      const int q = static_cast<int>(it - b * max_closed);
+      const int32_t ws = wstart(b);
+      const int64_t req = h53_req(p, b);
+      const int32_t base_pool = ws / kpool;
+      const int32_t pool_id = base_pool + q;
+      const int32_t group = pool_id / ips;
+      int64_t tpr = static_cast<int64_t>(group) * kpool;
+      tpr = tpr < 0 ? 0 : tpr;
+      tpr = tpr > cols - 1 ? cols - 1 : tpr;
+      // real_page_table[b * batch_stride, tpr] as this launch writes it: req_to_token[req, tpr * pps] / pps
+      const int32_t tok = r2t[req * p.v[kR2tS0] + tpr * pps * p.v[kR2tS1]];
+      const int64_t packed = static_cast<int64_t>(tok / pps) / kpool;
+      const int64_t val = packed * ips + (pool_id % ips);
+      for (int j = 0; j < nb; ++j) h53_ptr<int64_t>(p, j, dKWloc)[b * h53_d(p, j, dKWlocS0) + q] = val;
     }
     return;
   }
 
-  // ---- page tables over each row's live prefix ----
+  // ---- page tables over each row's live prefix: grid-stride, 4 independent loads in flight per thread ----
   const int64_t rows = p.v[kRows];
   const int64_t max_len = p.v[kMaxLen];
   const int32_t pps = static_cast<int32_t>(p.v[kPps]);
   const int64_t page_ctas = p.v[kPageCtas];
   const int64_t r2t_s0 = p.v[kR2tS0], r2t_s1 = p.v[kR2tS1];
   const int32_t* r2t = reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(p.v[kR2tPtr]));
-  const int64_t prole = role - 4;
+  const int64_t gt = (role - 4) * static_cast<int64_t>(kH53Threads) + tid;
+  const int64_t gs = page_ctas * kH53Threads;
+  const int64_t mblocks = (max_len + 127) / 128;
+  int32_t* pt1s[kH53MaxNb];
+  int32_t* rpts[kH53MaxNb];
+  int32_t* prpts[kH53MaxNb];
+  int64_t pt1_s0[kH53MaxNb], rpt_s0[kH53MaxNb], prpt_s0[kH53MaxNb], prpt_cols[kH53MaxNb];
+#pragma unroll
+  for (int j = 0; j < kH53MaxNb; ++j) {
+    const bool on = j < nb;
+    pt1s[j] = on ? h53_ptr<int32_t>(p, j, dPt1) : nullptr;
+    rpts[j] = on ? h53_ptr<int32_t>(p, j, dRpt) : nullptr;
+    prpts[j] = on ? h53_ptr<int32_t>(p, j, dPrpt) : nullptr;
+    pt1_s0[j] = on ? h53_d(p, j, dPt1S0) : 0;
+    rpt_s0[j] = on ? h53_d(p, j, dRptS0) : 0;
+    prpt_s0[j] = on ? h53_d(p, j, dPrptS0) : 0;
+    prpt_cols[j] = on ? h53_d(p, j, dPrptCols) : 0;
+  }
   for (int64_t r = 0; r < rows; ++r) {
     const int64_t b = mode == 0 ? r : r / n;
     const int32_t s = h53_seq(p, b);
     const int32_t kv = mode == 0 ? s + add : (mode == 1 ? s + n : s);
     int64_t blocks = (static_cast<int64_t>(kv) + 127) / 128;  // tl.cdiv on int32 (C division)
-    const int64_t mblocks = (max_len + 127) / 128;
     blocks = blocks < mblocks ? blocks : mblocks;
     int64_t live = blocks * 128;
     live = live < max_len ? live : max_len;
     if (live <= 0) continue;
     const int64_t req = h53_req(p, b);
     const int32_t* src = r2t + req * r2t_s0;
-    for (int64_t c = prole * kH53Threads + tid; c < live; c += page_ctas * kH53Threads) {
-      const int32_t v = src[c * r2t_s1];
-      const bool real_col = (c % pps) == 0;
-      for (int j = 0; j < nb; ++j) {
-        if (int32_t* pt1 = h53_ptr<int32_t>(p, j, dPt1)) pt1[r * h53_d(p, j, dPt1S0) + c] = v;
-        if (real_col) {
-          const int64_t rc = c / pps;
-          const int32_t rv = v / pps;
-          h53_ptr<int32_t>(p, j, dRpt)[r * h53_d(p, j, dRptS0) + rc] = rv;
-          if (int32_t* prpt = h53_ptr<int32_t>(p, j, dPrpt)) {
-            if (rc % kpool == 0 && rc / kpool < h53_d(p, j, dPrptCols)) {
-              prpt[r * h53_d(p, j, dPrptS0) + rc / kpool] = h53_floordiv(rv, kpool);
-            }
+    // page_table_1[r, c] = req_to_token[req, c]
+    if (pt1s[0] != nullptr) {
+      for (int64_t c0 = gt; c0 < live; c0 += 4 * gs) {
+        int32_t v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int64_t c = c0 + u * gs;
+          v[u] = c < live ? __ldg(src + c * r2t_s1) : 0;
+        }
+#pragma unroll
+        for (int j = 0; j < kH53MaxNb; ++j) {
+          if (j >= nb) break;
+          int32_t* dst = pt1s[j] + r * pt1_s0[j];
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            const int64_t c = c0 + u * gs;
+            if (c < live) dst[c] = v[u];
           }
+        }
+      }
+    }
+    // real_page_table[r, rc] = req_to_token[req, rc * pps] / pps, rc < cdiv(live, pps)
+    const int64_t rlive = (live + pps - 1) / pps;
+    for (int64_t rc = gt; rc < rlive; rc += gs) {
+      const int32_t rv = __ldg(src + rc * pps * r2t_s1) / pps;
+#pragma unroll
+      for (int j = 0; j < kH53MaxNb; ++j) {
+        if (j >= nb) break;
+        rpts[j][r * rpt_s0[j] + rc] = rv;
+      }
+    }
+    // pooled_real_page_table[r, pc] = floor(real_page_table[r, pc * kpool] / kpool), pc < cols
+    if (prpts[0] != nullptr) {
+      const int64_t plive = (rlive + kpool - 1) / kpool;
+      for (int64_t pc = gt; pc < plive; pc += gs) {
+        const int32_t rv = __ldg(src + pc * kpool * pps * r2t_s1) / pps;
+        const int32_t pv = h53_floordiv(rv, kpool);
+#pragma unroll
+        for (int j = 0; j < kH53MaxNb; ++j) {
+          if (j >= nb) break;
+          if (pc < prpt_cols[j]) prpts[j][r * prpt_s0[j] + pc] = pv;
         }
       }
     }
@@ -415,7 +498,8 @@ inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anch
   RuntimeCheck(p.v[kNb] >= 1 && p.v[kNb] <= kH53MaxNb, "h53_stage_meta: bad backend count");
   const int64_t bs = p.v[kBs];
   const int64_t sched_rows = p.v[kMode] == 0 ? bs : bs * p.v[kNextN];
-  RuntimeCheck(sched_rows <= kH53MaxSchedRows, "h53_stage_meta: too many schedule rows");
+  RuntimeCheck(sched_rows < kH53MaxSchedRows, "h53_stage_meta: too many schedule rows");
+  RuntimeCheck(bs <= kH53MaxBs, "h53_stage_meta: batch too large");
   if (bs == 0) return;
   const int64_t grid = 4 + p.v[kPageCtas];
   LaunchKernel(static_cast<uint32_t>(grid), kH53Threads, anchor.device())(h53_stage_meta_kernel, p);
