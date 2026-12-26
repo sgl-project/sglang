@@ -68,26 +68,6 @@ size, GitHub asset digest, and SHA256 marker match the local file; any mismatch
 is treated as a version conflict. After three failed index pushes, use the
 `Release` URL printed by the script to inspect the uploaded asset.
 
-### `bump_sglang_version.py`
-Updates SGLang version across all relevant files following the pattern from [PR #10468](https://github.com/sgl-project/sglang/pull/10468).
-
-**Usage:**
-```bash
-python scripts/release/bump_sglang_version.py 0.5.3rc0
-```
-
-**Files updated:**
-- `Makefile`
-- `benchmark/deepseek_v3/README.md`
-- `docker/rocm.Dockerfile`
-- `docs/docs/get-started/install.mdx`
-- `docs/docs/hardware-platforms/amd_gpu.mdx`
-- `docs/docs/hardware-platforms/ascend-npus/ascend_npu.mdx`
-- `python/pyproject.toml`
-- `python/pyproject_other.toml`
-- `python/pyproject_npu.toml`
-- `python/sglang/version.py`
-
 ### `bump_docs_install_version.py`
 Bumps the release version pinned in the Mintlify install docs' `git clone -b v<version> ...sglang.git` "install from source" line. Docker image tags (`latest`, and the historical last CUDA 12 tag) are intentionally left untouched. Driven automatically on release-tag push by [`.github/workflows/bot-bump-docs-version.yml`](../../.github/workflows/bot-bump-docs-version.yml), which opens a PR with the change.
 
@@ -128,30 +108,6 @@ python scripts/release/bump_kernel_version.py 0.4.0
 - `python/sglang/kernels/aot/python/sgl_kernel/version.py`
 
 ## Manual Testing Instructions
-
-### Test SGLang Version Bump
-
-1. **Run the script:**
-   ```bash
-   python scripts/release/bump_sglang_version.py 0.5.4rc0
-   ```
-
-2. **Verify changes with git diff:**
-   ```bash
-   git diff
-   ```
-
-3. **Check specific files contain the new version:**
-   ```bash
-   grep -r "0.5.4rc0" python/sglang/version.py
-   grep -r "0.5.4rc0" python/pyproject.toml
-   grep -r "0.5.4rc0" docs/docs/get-started/install.mdx
-   ```
-
-4. **Reset changes (if testing):**
-   ```bash
-   git checkout .
-   ```
 
 ### Test Kernel Version Bump
 
