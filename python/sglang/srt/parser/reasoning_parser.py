@@ -238,12 +238,15 @@ class BaseReasoningFormatDetector:
         processed_text = text
         while processed_text.startswith(think_start_text):
             processed_text = processed_text[len(think_start_text) :]
+        stripped_think_start = bool(think_start_text) and len(processed_text) < len(
+            text
+        )
 
         end_idx, matched_end_token = self._find_first_think_end(processed_text)
         has_prev_end = any(
             tok in self.previous_content for tok in self._think_end_tokens
         )
-        if self._in_reasoning or not has_prev_end:
+        if self._in_reasoning or not has_prev_end or stripped_think_start:
             # Check for tool_start_token interruption. A marker before the think end
             # still ends the block: streaming and the grammar cannot see that end yet.
             tool_idx = self._find_tool_start(processed_text)
@@ -254,6 +257,7 @@ class BaseReasoningFormatDetector:
                 return StreamingParseResult(
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
+        if self._in_reasoning or not has_prev_end:
             if end_idx == -1:
                 # Assume reasoning was truncated before end token
                 return StreamingParseResult(

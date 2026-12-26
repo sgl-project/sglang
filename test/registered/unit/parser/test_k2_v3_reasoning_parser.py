@@ -93,6 +93,48 @@ class TestK2V3ReasoningParser(CustomTestCase):
                     self.assertEqual(reasoning, "")
                     self.assertEqual(normal, "Hello")
 
+    def test_continued_message_reopened_reasoning_with_tool_call_quoting_end_tag(self):
+        tool_block = (
+            "<ifm|tool_calls><ifm|tool_call>write"
+            "<ifm|arg_key>text</ifm|arg_key>"
+            "<ifm|arg_value>quote </ifm|think> inside arg</ifm|arg_value>"
+            "</ifm|tool_call></ifm|tool_calls>"
+        )
+        for effort, start_tag in (
+            ("low", "<ifm|think_faster>"),
+            ("medium", "<ifm|think_fast>"),
+            ("high", "<ifm|think>"),
+        ):
+            wire = f"{start_tag}plan\n{tool_block}"
+            with self.subTest(effort=effort):
+                detector = K2V3Detector(
+                    continue_final_message=True,
+                    previous_content="prior thinking</ifm|think>prior answer",
+                    reasoning_effort=effort,
+                )
+                res = detector.detect_and_parse(wire)
+                self.assertEqual(res.reasoning_text, "plan\n")
+                self.assertEqual(res.normal_text, tool_block)
+
+                stream_detector = K2V3Detector(
+                    continue_final_message=True,
+                    previous_content="prior thinking</ifm|think>prior answer",
+                    reasoning_effort=effort,
+                )
+                s_reasoning = ""
+                s_normal = ""
+                for idx in range(0, len(wire), 5):
+                    part = stream_detector.parse_streaming_increment(
+                        wire[idx : idx + 5]
+                    )
+                    s_reasoning += part.reasoning_text
+                    s_normal += part.normal_text
+                tail = stream_detector.finish()
+                s_reasoning += tail.reasoning_text
+                s_normal += tail.normal_text
+                self.assertEqual(s_reasoning, "plan\n")
+                self.assertEqual(s_normal, tool_block)
+
 
 if __name__ == "__main__":
     unittest.main()
