@@ -296,6 +296,10 @@ SGL_DEVICE void store_relaxed_sys(uint64_t* ptr, uint64_t val) {
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
 }
 
+SGL_DEVICE void store_relaxed_sys(uint32_t* ptr, uint32_t val) {
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
+}
+
 SGL_DEVICE void multimem_store_relaxed(uint64_t* mc_ptr, uint64_t val) {
   asm volatile("multimem.st.relaxed.sys.global.b64 [%0], %1;" : : "l"(mc_ptr), "l"(val) : "memory");
 }
@@ -548,6 +552,10 @@ SGL_DEVICE uint64_t load_relaxed_sys(const uint64_t* ptr) {
 }
 
 SGL_DEVICE void store_relaxed_sys(uint64_t* ptr, uint64_t val) {
+  __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+SGL_DEVICE void store_relaxed_sys(uint32_t* ptr, uint32_t val) {
   __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 

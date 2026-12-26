@@ -156,6 +156,19 @@ SGL_DEVICE fp8x2_e4m3_t pack_fp8(float x, float y) {
 #endif  // SGL_ROCM_FP8_HW_CVT
 #endif
 
+SGL_DEVICE void zero_padded_mxfp8_scales(
+    uint8_t* scales, uint32_t num_tokens, uint32_t col_blocks, uint64_t global_tid, uint64_t total_threads) {
+  const uint32_t rem = num_tokens & 127u;
+  if (rem == 0u) return;
+  const uint64_t base = ((static_cast<uint64_t>(num_tokens) >> 7) * col_blocks) << 7;
+  const uint64_t total_slots = static_cast<uint64_t>(col_blocks) * 128ull;
+  auto* scales_u32 = reinterpret_cast<uint32_t*>(scales);
+  for (uint64_t idx = global_tid; idx < total_slots; idx += total_threads) {
+    const uint32_t r_in_tile = static_cast<uint32_t>(((idx & 3ull) << 5) + ((idx & 127ull) >> 2));
+    if (r_in_tile >= rem) scales_u32[base + idx] = 0u;
+  }
+}
+
 }  // namespace device::fp8
 
 }  // namespace sglang

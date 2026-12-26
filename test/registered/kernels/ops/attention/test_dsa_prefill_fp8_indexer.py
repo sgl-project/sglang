@@ -27,7 +27,7 @@ TILE_KEYS, MAX_SAMPLE_TILES, ALPHA = 256, 32, 4.0
 
 
 def sample_stride(span: int) -> int:
-    return 65 if span <= 524288 else 129 if span <= 1048576 else 257
+    return 67 if span <= 524288 else 131 if span <= 1048576 else 257
 
 
 def make_ragged(
@@ -132,8 +132,8 @@ def expected_thresholds(
         if S == 0:
             out.append(-math.inf)
             continue
-        j = topk * S / m
-        jp = math.ceil((1 + ALPHA * math.sqrt(2 / j)) * j)
+        j = torch.tensor(float(topk), dtype=torch.float32) * float(S) / float(m)
+        jp = int(torch.ceil((1.0 + ALPHA * torch.sqrt(2.0 / j)) * j).item())
         if jp > S or jp == 0:
             out.append(-math.inf)
             continue

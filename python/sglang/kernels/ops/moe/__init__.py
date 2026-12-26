@@ -189,6 +189,12 @@ register_op(
     module="kimi_k3_situ_and_mul_quant",
 )
 
+register_op(
+    "moe.sigmoid_topk_mega_pre_dispatch",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+)
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_op(

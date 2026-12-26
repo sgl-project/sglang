@@ -55,6 +55,7 @@ def assign_draft_cache_locs_contiguous(
     BS=0,
     WRITE_POSITIONS: tl.constexpr = False,
     WRITE_MROPE: tl.constexpr = False,
+    POS_SHIFT: tl.constexpr = 0,
 ):
     BLOCK_SIZE: tl.constexpr = 128
     pid = tl.program_id(axis=0)
@@ -73,13 +74,14 @@ def assign_draft_cache_locs_contiguous(
         tl.store(out_cache_ptr + copy_offset, data, mask=mask)
 
     if WRITE_POSITIONS:
+        pos_val = kv_start + POS_SHIFT
         topk_offset = tl.arange(0, BLOCK_SIZE)
-        tl.store(positions + pid * topk + topk_offset, kv_start, topk_offset < topk)
+        tl.store(positions + pid * topk + topk_offset, pos_val, topk_offset < topk)
         if WRITE_MROPE:
             for axis in tl.static_range(3):
                 tl.store(
                     mrope + axis * BS * topk + pid * topk + topk_offset,
-                    kv_start,
+                    pos_val,
                     topk_offset < topk,
                 )
 
@@ -93,6 +95,7 @@ def assign_draft_cache_locs_contiguous_func(
     num_cols: int,
     positions: Optional[torch.Tensor] = None,  # mutable
     mrope: Optional[torch.Tensor] = None,  # mutable
+    position_shift: int = 0,
 ):
     """Copy each request's ``topk * num_cols`` slots from ``seq_lens`` on, and
     write the draft positions when ``positions`` is given."""
@@ -122,6 +125,7 @@ def assign_draft_cache_locs_contiguous_func(
         BS=bs,
         WRITE_POSITIONS=positions is not None,
         WRITE_MROPE=mrope is not None,
+        POS_SHIFT=position_shift,
     )
 
 
