@@ -50,7 +50,8 @@ class ConfigArgumentMerger:
     """Handles merging of configuration file arguments with command-line arguments."""
 
     def __init__(self, parser: argparse.ArgumentParser):
-        # NOTE: Only boolean flags, store and other single-value actions are supported.
+        from sglang.srt.arg_groups.argparse_actions import LoRAPathAction
+
         self.parser = parser
         self.boolean_flags = [
             key
@@ -59,7 +60,11 @@ class ConfigArgumentMerger:
             for key in _config_keys(action)
         ]
         supported = [
-            a for a in parser._actions if _is_boolean_flag(a) or _takes_one_value(a)
+            a
+            for a in parser._actions
+            if _is_boolean_flag(a)
+            or _takes_one_value(a)
+            or isinstance(a, LoRAPathAction)
         ]
         supported_keys = {key for a in supported for key in _config_keys(a)}
         self.unsupported_actions = {
@@ -210,7 +215,10 @@ class ConfigArgumentMerger:
         """Add list argument to the list."""
         if value:  # Only add if list is not empty
             args.append(f"--{key}")
-            args.extend(str(item) for item in value)
+            args.extend(
+                json.dumps(item) if isinstance(item, dict) else str(item)
+                for item in value
+            )
 
     def _add_scalar_arg(self, args: List[str], key: str, value: Any) -> None:
         """Add scalar argument to the list."""
