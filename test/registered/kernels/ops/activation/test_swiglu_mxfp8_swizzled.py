@@ -37,6 +37,42 @@ def test_silu_mul_mxfp8_is_byte_exact(monkeypatch: pytest.MonkeyPatch) -> None:
     assert_matches_flashinfer_mxfp8(silu_mul_mxfp8(x), ref)
 
 
+@pytest.mark.parametrize("width", [7168, 14336])
+def test_silu_mul_nvfp4_is_byte_exact(width: int) -> None:
+    """Match the packed bytes, swizzled scales and folded GEMM alpha."""
+    from flashinfer import SfLayout, nvfp4_quantize
+
+    from sglang.kernels.ops.activation.activation import (
+        silu_and_mul_with_activation_rounding,
+    )
+    from sglang.kernels.ops.activation.swiglu_nvfp4 import (
+        can_use_silu_mul_nvfp4,
+        silu_mul_nvfp4,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(19)
+    hidden = torch.randn(
+        (256, 2 * width), device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    hidden[0].zero_()
+    hidden[1, :16].zero_()
+    scale = torch.tensor([1.0 / (448 * 6)], device="cuda")
+    weight_scale = torch.tensor([0.000126], device="cuda")
+    ref = nvfp4_quantize(
+        silu_and_mul_with_activation_rounding(hidden),
+        scale,
+        sfLayout=SfLayout.layout_128x4,
+        per_token_activation=True,
+        backend="cute-dsl",
+        out_scale=weight_scale,
+    )
+    got = silu_mul_nvfp4(hidden, scale, weight_scale)
+    for actual, expected in zip(got, ref, strict=True):
+        assert actual.dtype == expected.dtype
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert not can_use_silu_mul_nvfp4(hidden[:-1])
+
+
 def _poison_scale_alloc(monkeypatch: pytest.MonkeyPatch) -> None:
     alloc = swiglu_mxfp8_swizzled._alloc
 

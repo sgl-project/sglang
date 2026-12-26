@@ -386,6 +386,28 @@ class NVFP4PerTokenLinearMethod(_SrtNvFp4OnlineLinearMethod):
         self.prefix = prefix
         self.fallback = UnquantizedLinearMethod()
 
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not isinstance(x, tuple):
+            return super().apply(layer, x, bias)
+        from sglang.srt.layers.quantization.modelopt_quant import fp4_gemm
+
+        q, s, alpha = x
+        out = fp4_gemm(
+            q,
+            layer.weight.T,
+            s,
+            layer.weight_scale.T,
+            alpha,
+            torch.bfloat16,
+            layer.weight.shape[0],
+        )
+        return out if bias is None else out + bias
+
     def create_weights(
         self,
         layer: torch.nn.Module,
