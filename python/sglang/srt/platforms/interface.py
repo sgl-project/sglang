@@ -63,6 +63,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``graph_capture``: the decode graph runner (``get_graph_runner_cls``)
     runs. ``piecewise_graph``: the prefill piecewise compilation backend
     runs.
+    ``uses_unaligned_decode_graph_buckets``: the decode graph runner owns
+    batch alignment and compilation. Core passes the configured positive
+    sizes that fit the request pool and supplies no torch.compile buckets.
     ``hicache_device_kernels``: the sgl_kernel HiCache transfer / write-back
     kernels are available; otherwise the host pools skip their staging
     buffers.
@@ -84,6 +87,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_triton: bool = False
     graph_capture: bool = False
     piecewise_graph: bool = False
+    uses_unaligned_decode_graph_buckets: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     supports_megakernel: bool = False
