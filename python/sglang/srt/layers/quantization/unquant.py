@@ -462,6 +462,35 @@ _BF16_GLM_TP4_WARP_SPLITK_TACTICS: dict = {
     (15, 4096, 4096): (32, 16, 256, 9, 2),  # FI 6.06 -> 5.69
     (18, 4096, 4096): (32, 32, 128, 13, 2),  # TGV 7.66 -> 6.64
 }
+# H47: opt-in on top of the table above (SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM=1, needs ..._TACTICS=1).
+_BF16_GLM_TP4_BIGM_TACTICS: dict = {
+    # H47 (kb-h47b g1, same bench): B=4/B=5 verify M (K=4: 20/25, K=5: 24/30), where the stock path is
+    # cuBLAS/nvjet (+ splitKreduce) or TGV; us = server path -> listed. qkvbfg 6416x4096 keeps TGV 21.
+    (20, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.29 -> 4.22
+    (24, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.31 -> 4.20
+    (25, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.33 -> 4.23
+    (30, 4096, 2048): (32, 32, 256, 6, 2),  # cuBLAS 5.36 -> 4.28
+    (20, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.91 -> 2.28
+    (24, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.93 -> 2.28
+    (25, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.93 -> 2.28
+    (30, 4096, 512): (32, 32, 128, 4, 2),  # cuBLAS 2.97 -> 2.31
+    (20, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.48 -> 3.51
+    (24, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.67 -> 3.55
+    (25, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.66 -> 3.55
+    (30, 1024, 4096): (16, 16, 256, 13, 2),  # TGV 4.67 -> 3.57
+    (20, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.12 -> 4.29
+    (24, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.17 -> 4.30
+    (25, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.18 -> 4.33
+    (30, 2048, 4096): (32, 16, 256, 9, 2),  # TGV 5.19 -> 4.35
+    (20, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.53 -> 3.80
+    (24, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.54 -> 3.77
+    (25, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.55 -> 3.80
+    (30, 4096, 1536): (32, 16, 256, 4, 2),  # cuBLAS 4.57 -> 3.88
+    (20, 4096, 4096): (32, 32, 256, 6, 2),  # TGV 7.43 -> 6.62
+    (24, 4096, 4096): (32, 32, 128, 13, 2),  # TGV 7.70 -> 6.69
+    (25, 4096, 4096): (32, 32, 128, 13, 2),  # TGV 7.72 -> 6.68
+    (30, 4096, 4096): (32, 32, 256, 6, 2),  # TGV 7.74 -> 6.72
+}
 _use_glm_tp4_tactics = False
 _glm_tp4_compiled: set = set()
 # fused_qkv_a keys that leave the fused_a JIT (M <= 16) for warp split-K on SM107.
@@ -612,6 +641,10 @@ def initialize_bf16_gemm_config() -> None:
         _use_glm_tp4_tactics = os.environ.get(
             "SGLANG_OPT_BF16_GLM_TP4_TACTICS", "0"
         ).strip().lower() in ("1", "true", "yes") and get_platform().device_sm == 103
+        if _use_glm_tp4_tactics and os.environ.get(
+            "SGLANG_OPT_BF16_GLM_TP4_TACTICS_BIGM", "0"
+        ).strip().lower() in ("1", "true", "yes"):
+            _BF16_GLM_TP4_WARP_SPLITK_TACTICS.update(_BF16_GLM_TP4_BIGM_TACTICS)
         if _use_glm_tp4_tactics:
             logger.info(
                 "BF16 GEMM: GLM TP4 warp split-K tactics on (%d keys)",
