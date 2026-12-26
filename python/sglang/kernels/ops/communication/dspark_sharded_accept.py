@@ -9,6 +9,9 @@ fully accepted chain from the last row's p.
 No rank holds the whole draft vocab.
 
 The bonus follows AcceptSampling's distribution.
+
+The target logits are either the whole vocab, read at columns [vocab_start, vocab_start + width), or this rank's vocab
+shard (SGLANG_INKLING2_DSPARK_SHARDED_VERIFY), read at columns [0, width): ``target_col_offset``.
 """
 
 from typing import Callable, Optional
@@ -56,6 +59,18 @@ def _philox(KEY, c0, row, step, OFFSET):
 
 
 @triton.jit
+def _target_row(TARGET, row, TARGET_S, TARGET_OFF, T_ALIGN: tl.constexpr):
+    """Row ``row`` of the target logits at column TARGET_OFF. T_ALIGN > 1 states that the row's offset is a multiple
+    of T_ALIGN elements (true for a vocab shard whose row stride is), so that the shard's loads get the vectorization,
+    and with it the reduction order, that the gathered logits get at a 16-aligned vocab_start."""
+    if T_ALIGN > 1:
+        return TARGET + tl.multiple_of(
+            row.to(tl.int64) * TARGET_S + TARGET_OFF, T_ALIGN
+        )
+    return TARGET + row.to(tl.int64) * TARGET_S + TARGET_OFF
+
+
+@triton.jit
 def _stats_kernel(
     TARGET,
     DRAFT,
@@ -63,13 +78,14 @@ def _stats_kernel(
     TEMP,
     STATS,
     TARGET_S,
-    TARGET_COL_OFFSET,
+    TARGET_OFF,
     START,
     WIDTH,
     PADDED,
     SLOTS: tl.constexpr,
     GAMMA: tl.constexpr,
     BLOCK: tl.constexpr,
+    T_ALIGN: tl.constexpr,
 ):
     """
     Row r over this rank's vocab slice, logits divided by the temperature,
@@ -82,7 +98,7 @@ def _stats_kernel(
     has_x = i < SLOTS - 1
     raw_t = tl.load(TEMP + b)
     inv_t = tl.where(raw_t > 0.0, 1.0 / tl.maximum(raw_t, 1e-5), 1.0)
-    target = TARGET + r.to(tl.int64) * TARGET_S + TARGET_COL_OFFSET
+    target = _target_row(TARGET, r, TARGET_S, TARGET_OFF, T_ALIGN)
     draft = DRAFT + (b * GAMMA + i).to(tl.int64) * PADDED
     t_m, t_s, d_m, d_s = -float("inf"), 0.0, -float("inf"), 0.0
     for k in range(0, WIDTH, BLOCK):
@@ -118,7 +134,7 @@ def _accept_kernel(
     PARTIAL,
     BS,
     TARGET_S,
-    TARGET_COL_OFFSET,
+    TARGET_OFF,
     START,
     WIDTH,
     PADDED,
@@ -133,6 +149,7 @@ def _accept_kernel(
     HAS_SIM: tl.constexpr,
     SIM_LEN_PER_ROW: tl.constexpr,
     BLOCK: tl.constexpr,
+    T_ALIGN: tl.constexpr,
 ):
     """
     For request b and vocab block ``part``:
@@ -192,7 +209,7 @@ def _accept_kernel(
     valid = j < WIDTH
     raw_t = tl.load(TEMP + b)
     inv_t = tl.where(raw_t > 0.0, 1.0 / tl.maximum(raw_t, 1e-5), 1.0)
-    t_row = TARGET + (b * SLOTS + accepted).to(tl.int64) * TARGET_S + TARGET_COL_OFFSET
+    t_row = _target_row(TARGET, b * SLOTS + accepted, TARGET_S, TARGET_OFF, T_ALIGN)
     t = tl.load(t_row + j, valid, -float("inf")).to(tl.float32)
     p = tl.where(
         t_s > 0.0, tl.exp(t * inv_t - t_m) / tl.where(t_s > 0.0, t_s, 1.0), 0.0
@@ -235,25 +252,39 @@ def accept_sampling_sharded(
     verify_lens: Optional[torch.Tensor] = None,
     target_sharded: bool = False,
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
+    target_col_offset: Optional[int] = None,
+    target_row_align: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Returns (correct_len int32, bonus int64, cap_trim_lens int32), each [bs].
 
     candidates     [bs, slots]
-    target_logits  [bs * slots, vocab] (or [bs * slots, shard_width] if sharded)
+    target_logits  [bs * slots, vocab], or [bs * slots, >= width] for a vocab shard
     draft_logits   [bs, gamma, padded]
     temperatures   [bs]
     key, offset    the draft's Philox key and its block counter
+    target_col_offset  overrides the default column (0 for target_sharded, otherwise vocab_start)
+    target_row_align   > 1: every target row offset is a multiple of it (_target_row)
     """
     bs, slots = candidates.shape
     _, gamma, padded = draft_logits.shape
     assert slots - 1 <= gamma and target_logits.stride(1) == 1
     assert candidates.is_contiguous() and draft_logits.is_contiguous()
     assert vocab_start % 4 == 0, vocab_start
+    target_off = (
+        (0 if target_sharded else vocab_start)
+        if target_col_offset is None
+        else target_col_offset
+    )
+    assert 0 <= target_off <= target_logits.shape[1] - width, target_off
+    assert target_row_align >= 1, target_row_align
+    assert target_row_align == 1 or (
+        target_logits.stride(0) % target_row_align == 0
+        and target_off % target_row_align == 0
+    )
 
     device = candidates.device
     parts = 2 * triton.cdiv(padded, 2 * _BLOCK)
-    target_col_offset = 0 if target_sharded else vocab_start
 
     # Per row, target then draft: (max logit, sum-exp, drafted token's logit),
     # padded to 8 FP32 (32B/row) so NVLinkVocabGather meets 16B alignment.
@@ -265,13 +296,14 @@ def accept_sampling_sharded(
         temperatures,
         stats,
         target_logits.stride(0),
-        target_col_offset,
+        target_off,
         vocab_start,
         width,
         padded,
         slots,
         gamma,
         _BLOCK,
+        target_row_align,
         num_warps=8,
     )
     stats = gather_stacked(stats)
@@ -303,7 +335,7 @@ def accept_sampling_sharded(
         partial,
         bs,
         target_logits.stride(0),
-        target_col_offset,
+        target_off,
         vocab_start,
         width,
         padded,
@@ -322,6 +354,7 @@ def accept_sampling_sharded(
         simulated_num_correct_drafts is not None,
         sim_len_per_row,
         _BLOCK,
+        target_row_align,
         num_warps=8,
     )
     gathered = gather_stacked(partial)

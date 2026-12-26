@@ -849,7 +849,7 @@ class TestGetKvIndices(CustomTestCase):
         mock_get_attn_backend.return_value = SimpleNamespace(page_size=1)
         page_table = torch.arange(16, dtype=torch.int32).reshape(2, 8)
         # req_idx=0, seqlen=5, kv_len=5 -> logic_start=0, logic_end=5
-        result = _get_kv_indices(MagicMock(), 5, page_table, 0, 5)
+        result = _get_kv_indices(5, page_table, 0, 5)
         expected = page_table[0, 0:5]
         self.assertEqual(result.tolist(), expected.tolist())
 
@@ -858,7 +858,7 @@ class TestGetKvIndices(CustomTestCase):
         mock_get_attn_backend.return_value = SimpleNamespace(page_size=1)
         page_table = torch.arange(16, dtype=torch.int32).reshape(2, 8)
         # req_idx=0, seqlen=10, kv_len=4 -> logic_start=6, logic_end=10
-        result = _get_kv_indices(MagicMock(), 4, page_table, 0, 10)
+        result = _get_kv_indices(4, page_table, 0, 10)
         expected = page_table[0, 6:10]
         self.assertEqual(result.tolist(), expected.tolist())
 
@@ -871,7 +871,7 @@ class TestGetKvIndices(CustomTestCase):
         )
         # req_idx=0, seqlen=6, kv_len=6 -> logic_pos=[0..5]; block_id=[0,0,0,0,1,1]
         # page_table[0, block_id]=[10,10,10,10,20,20]; physical=[40,41,42,43,80,81]
-        result = _get_kv_indices(MagicMock(), 6, page_table, 0, 6)
+        result = _get_kv_indices(6, page_table, 0, 6)
         expected = [40, 41, 42, 43, 80, 81]
         self.assertEqual(result.tolist(), expected)
 
@@ -884,7 +884,7 @@ class TestGetKvIndices(CustomTestCase):
         )
         # req_idx=0, seqlen=10, kv_len=4 -> logic_pos=[6,7,8,9]; block_id=[1,1,2,2]
         # physical=[82,83,120,121]
-        result = _get_kv_indices(MagicMock(), 4, page_table, 0, 10)
+        result = _get_kv_indices(4, page_table, 0, 10)
         expected = [82, 83, 120, 121]
         self.assertEqual(result.tolist(), expected)
 
@@ -897,7 +897,7 @@ class TestGetKvIndices(CustomTestCase):
         )
         # req_idx=1, seqlen=6 -> page_table[1, block_id]=[50,50,50,50,60,60]
         # physical=[200,201,202,203,240,241]
-        result = _get_kv_indices(MagicMock(), 6, page_table, 1, 6)
+        result = _get_kv_indices(6, page_table, 1, 6)
         expected = [200, 201, 202, 203, 240, 241]
         self.assertEqual(result.tolist(), expected)
 
@@ -906,7 +906,7 @@ class TestGetKvIndices(CustomTestCase):
         # kv_len > seqlen -> logic_start = max(0, seqlen - kv_len) = 0
         mock_get_attn_backend.return_value = SimpleNamespace(page_size=1)
         page_table = torch.arange(16, dtype=torch.int32).reshape(2, 8)
-        result = _get_kv_indices(MagicMock(), 100, page_table, 0, 3)
+        result = _get_kv_indices(100, page_table, 0, 3)
         expected = page_table[0, 0:3]
         self.assertEqual(result.tolist(), expected.tolist())
 
@@ -1065,6 +1065,7 @@ class TestMirrorlessReplayWidthHint(CustomTestCase):
     def _replay_backend(self):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend.page_size = self._PAGE
+        backend._dsv4_is_v41_model = False
         backend._dsv4_has_c4 = True
         backend._dsv4_has_c128 = False
         backend._dsv4_graph_tokens_per_req = 8
@@ -1088,6 +1089,31 @@ class TestMirrorlessReplayWidthHint(CustomTestCase):
             out_cache_loc=torch.zeros(16, dtype=torch.int64),
             max_seq_len_host=hint,
         )
+
+    def test_v41_verify_uses_device_prefix_with_padding(self):
+        backend = self._replay_backend()
+        backend._dsv4_is_v41_model = True
+        backend._dsv41_device_seq_lens = True
+        backend._dsv4_has_c4 = False
+        backend._is_dspark_algorithm = True
+        batch = self._replay_batch(hint=700)
+        batch.ragged_verify_layout = None
+        batch.num_padding = 1
+        fm = backend.forward_metadata = SimpleNamespace(
+            actual_seq_lengths_kv=torch.zeros(2, dtype=torch.int32),
+            dsv41_live_mask_buf=torch.zeros(16, dtype=torch.bool),
+            seq_lens_cpu_int=None,
+        )
+        for mirror in (None, torch.tensor([999, 999])):
+            with self.subTest(mirror=mirror):
+                batch.seq_lens_cpu = mirror
+                ctx = backend._build_dsv4_graph_replay_ctx(batch)
+                backend._refresh_graph_seq_metadata(ctx)
+                self.assertIsNone(fm.seq_lens_cpu_int)
+                self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [308, 1])
+                self.assertEqual(
+                    fm.dsv41_live_mask_buf.tolist(), [True] * 8 + [False] * 8
+                )
 
     def test_replay_ctx_caps_compress_width_at_hint(self):
         backend = self._replay_backend()

@@ -121,15 +121,15 @@ def find_base(in_ci: bool) -> str | None:
         mains = [ref for ref in MAIN_REFS if has_commit(ref)]
         if not mains:
             return None
-        merging = ["MERGE_HEAD"] if has_commit("MERGE_HEAD") else []
-        # For a merge from main, only count changes relative to the incoming base.
-        if merging and any(
+        # During a sync, HEAD is still the topic tip. Compare with the incoming
+        # main tree even if main has advanced since the merge started.
+        if has_commit("MERGE_HEAD") and any(
             git("merge-base", "--is-ancestor", "MERGE_HEAD", ref).returncode == 0
             for ref in mains
         ):
             result = git("rev-parse", "--verify", "MERGE_HEAD^{commit}")
         else:
-            result = git("merge-base", "HEAD", *mains, *merging)
+            result = git("merge-base", "HEAD", *mains)
     return result.stdout.decode().strip() if result.returncode == 0 else None
 
 

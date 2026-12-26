@@ -41,10 +41,6 @@ from sglang.srt.mem_cache.kv.alloc.chain import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import FLUSH_ENDS, plan
-from sglang.srt.mem_cache.kv.decl import StateGeometry
-from sglang.srt.mem_cache.layout.fused_draft import (
-    FusedDraftPlacement,
-)
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_memory_pool import (
@@ -946,9 +942,6 @@ class TestTriFactorySizing(_PoolTestCase):
                                 ),
                             ),
                             patch.object(
-                                cfg, "_should_enable_lazy_compaction", return_value=True
-                            ),
-                            patch.object(
                                 cfg, "mamba_cache_chunk_size", return_value=64
                             ),
                             patch.object(
@@ -988,6 +981,10 @@ class TestTriFactorySizing(_PoolTestCase):
                                 ),
                             )
                             pool = storage.requests
+                        self.assertTrue(
+                            storage.allocator.full_attn_allocator.lazy_compaction
+                        )
+                        self.assertIsNotNone(storage.allocator.forward_steps)
                         self.assertEqual(pool.enable_mamba_extra_buffer_lazy, lazy)
                         state = storage.allocator.state
                         allocator = state.slots
@@ -1140,17 +1137,6 @@ class TestTriFactorySizing(_PoolTestCase):
         self.assertTrue(outcomes[False][0] and outcomes[False][1])
         self.assertGreater(outcomes[False][2], 0)
         self.assertEqual(outcomes[True], outcomes[False])
-
-    def _state_placement(self):
-        state = StateGeometry(
-            conv_state_shapes=((3, 8),),
-            conv_dtype=torch.bfloat16,
-            temporal_state_shape=(0, 0, 0),
-            temporal_dtype=torch.float32,
-        )
-        return FusedDraftPlacement.from_counts(
-            counts={"mamba": [1, 1]}, geometries={"mamba": state}
-        )
 
     def test_bs1_floor_fails_loud_before_construction(self):
         """A budget far below one worst-case request must raise BEFORE any
