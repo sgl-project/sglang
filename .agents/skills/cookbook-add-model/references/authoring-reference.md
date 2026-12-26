@@ -17,10 +17,14 @@ Engine extension (adding a new playground axis) lives in [engine-axis.md](engine
 the HuggingFace org (`deepseek-ai`, `Qwen`, `moonshotai`, ...); the file
 name is a short hyphenated model id (`deepseek-v4`, `qwen3.5`, ...).
 
-**Shape**: must be a single `export const config = { ... }` literal. Do not
-use function calls, spreads, fragment refs, or IIFE — Mintlify re-evaluates
-this export at hydration time with module-level identifiers out of scope,
-and any non-literal value crashes with `ReferenceError`.
+**Shape**: write a single `export const config = { ... }` literal. Mintlify
+re-evaluates this export at hydration time with module-level identifiers out
+of scope, so anything that reads a module-level name (a helper call, a
+spread, a fragment ref) crashes with `ReferenceError`. A self-contained IIFE
+does hydrate — the `commandBuilder` configs and the wrapped-legacy configs
+are written that way — but a new model config has no use for one. Never give
+a new config `resolveCommand`: that field exists only for pages carried over
+from the retired per-model pickers (see the `cookbook-migrate-model` skill).
 
 **Required fields** (engine reads these — see the `_deployment.jsx` header for
 the full contract):
@@ -44,7 +48,7 @@ the full contract):
 | Field | Type | Purpose |
 |---|---|---|
 | `multiNodeHints` | `{[hwId]: string[]}` | Lines prepended as `# ...` comments to multi-node commands (env-var hints). Per-hw, and only for hw whose **cluster fabric needs manual NIC config** (e.g. `gb200` NVL72/MNNVL → NVSHMEM/Gloo hints). NOT every multi-N hw needs an entry — standard-IB DeepEP (h200) auto-detects the HCA, and Marlin multi-node (h100) uses no DeepEP/NVSHMEM at all. Hints render above **both** run modes, so keep them mode-agnostic: `docker run` flags belong in the hardware entry's `multiNodeDockerFlags` (above), which the engine puts in the command itself. |
-| `dockerImages` | `{[key]: string}` | Image for `docker run` framing, keyed by `hw\|variant\|quant` (most specific), then `variant\|quant`, `hw\|quant\|strategy`, `hw\|quant`, `hw`. Key by plain `hw` unless a subset needs a different image: `hw\|quant` when one quant on a shared GPU needs its own build (e.g. an NVFP4 dev build on b300/gb300 while FP8/BF16 stay on the release image); the `variant` keys when one checkpoint needs its own build (e.g. a preview image for a not-yet-released variant); the `strategy` key when one tier needs one (e.g. a spec-decoding preview). **Ask the user which sglang build the recipes ran on; don't guess a supporting release.** Falls back to `lmsysorg/sglang:dev` if missing — also the sensible default when unsure. |
+| `dockerImages` | `{[key]: string}` | Image for `docker run` framing, keyed by `hw\|variant\|quant` (most specific), then `variant\|quant`, `hw\|quant\|strategy`, `hw\|quant`, `hw`. Key by plain `hw` unless a subset needs a different image: `hw\|quant` when one quant on a shared GPU needs its own build (e.g. an NVFP4 dev build on b300/gb300 while FP8/BF16 stay on the release image); the `variant` keys when one checkpoint needs its own build (e.g. a preview image for a not-yet-released variant); the `strategy` key when one tier needs one (e.g. a spec-decoding preview). **Ask the user which sglang build the recipes ran on; don't guess a supporting release.** Falls back to `lmsysorg/sglang-nightly:dev` if missing — also the sensible default when unsure. |
 | `playgroundFeatures` | `{[axisId]: {...}}` | Opts into the Playground widget. See §2.3. |
 | `benchmarkCommands` | `{speed: string, accuracy: {[accKey]: string \| {[variant]: string}}, numPromptsByConc?: {[c]: number}}` | Powers the benchmark card's **"⚡ Reproduce"** modal. `speed` is ONE `server_traffic` template; the engine fills `{{DATASET}}`/`{{ISL}}`/`{{OSL}}` from each cell's `speed[].workload`, the chip-picked `{{MAX_CONCURRENCY}}`, and `{{NUM_PROMPTS}}` (resolved `workload.num_prompts ?? numPromptsByConc[c] ?? max(c*2, 200)`). `accuracy` maps an accuracy field (e.g. `gsm8k_pct`) to a per-eval template — a string, OR a `{flash, pro, …}` object keyed by variant when the command differs per variant (e.g. GPQA/AIME `--max-tokens`). The modal renders a chip per eval (one command area, like Speed). Both also use `{{MODEL_NAME}}` + `{{CURL_HOST}}`/`{{CURL_PORT}}` like `curl`. `speed` should carry `--flush-cache` (server_traffic's `random` prompts are deterministic — warm reruns hit the radix cache and inflate throughput; measure cache-cold). Optional; the button only appears when this AND `benchmarks` are present. |
 | `defaultAccuracy` | `{[variant]: {[accKey]: number}}` | Model-level accuracy applied to **every** cell of a variant (e.g. GPQA Diamond / AIME25 — hardware-independent). Merged UNDER each cell's measured `accuracy` (a per-cell value wins), so you set a variant's score once instead of copying it onto every benchmark entry. Keys must match `accuracyLabels` (below) + `benchmarkCommands.accuracy`. |
@@ -347,9 +351,10 @@ option id stops notes tagged with the old id from matching "This setup" (they
 still show under "Whole page").
 
 **Mintlify constraints** — Module-level statements are stripped. The config
-MUST be a single `export const config = { ... }` literal — no function calls,
-spreads, fragment refs, or IIFE (Mintlify re-evaluates the export at hydration
-with module-level identifiers out of scope; any non-literal crashes with
+MUST be self-contained — for a new model, a single
+`export const config = { ... }` literal with no calls to, spreads of, or refs
+to anything at module scope (Mintlify re-evaluates the export at hydration
+with module-level identifiers out of scope; reading one crashes with
 `ReferenceError`). In MDX, capitalized JSX tags get rebound — use the built-in
 Mintlify components (`<Accordion>`, `<Tabs>`, `<Card>`, ...) as documented.
 Avoid `!(x in y)` anywhere (Mintlify's AST walker crashes on it) — use
@@ -359,3 +364,59 @@ Avoid `!(x in y)` anywhere (Mintlify's AST walker crashes on it) — use
 not factor them into a shared `commonFlags` array — Mintlify will fail
 to inline the reference. If you need to sweep a flag across cells, do it
 with a global find-replace in the config file.
+
+---
+
+## Shared Cookbook Rules (add / migrate / review)
+
+Canonical rules shared across `cookbook-add-model`, `cookbook-migrate-model`,
+and `cookbook-review-pr`. Follow these directly rather than restating them per skill.
+
+### Strategy mapping
+
+- **Canonical IDs**: `low-latency`, `balanced`, `high-throughput` (never model-specific IDs like `mtp`).
+- **Count**: 1 recipe -> `balanced`; 2 recipes -> `low-latency` + `high-throughput`; 3 recipes -> full trio. Never invent a recipe just to fill strategy chips.
+- **Per-combo placement**: tiers apply per `(hw * variant * quant)` combination; the page's `strategies` list is the union and unused chips grey out automatically. A single-recipe combination parks under its semantically honest tier (clear slant -> that tier, e.g. workstation card -> `low-latency`; no slant -> `balanced`, e.g. CPU/Xeon).
+- **Signal-driven tiering**: assign `low-latency` or `high-throughput` only on an explicit signal (performance toggle, named recipe, or operating-point prose); no signal -> `balanced`.
+- **Deterministic speculative default**: when two recipes differ by MTP / speculative decoding, MTP ON -> `low-latency`, MTP OFF -> `high-throughput` (at saturation, draft+verify overhead outweighs speedup). Reversing requires explicit maintainer confirmation.
+- **Other markers**: dp-attention ON (MLA models) and EP / DP+EP ON (MoE models) -> `high-throughput`.
+- **MDX prose**: strategy bullets describe serving semantics (DSv4 style: single-user chat / typical multi-user / batch throughput), not internal toggles or migration mechanics.
+
+### Accuracy-degrading flags
+
+- A cell's output quality must match what its quantization chip declares.
+- Runtime quant below checkpoint precision (e.g. MegaMoE W4A4) and lossy `--kv-cache-dtype` (e.g. `fp8_e4m3` over higher-precision KV) default to Playground opt-ins (`megamoeQuant`, `flagSelects`) or Section 2 tips, not cells.
+- **New models / PR reviews**: flag any accuracy-degrading flag inside `cells[]` for explicit maintainer confirmation before allowing it.
+- **Migrations**: deterministic rule -- if offered as a legacy selectable option, keep cells on the accuracy-safe side and preserve the option as a Playground axis (`flagSelects` or an existing axis); if baked into the legacy recipe's default/unconditional command, keep it verbatim (the recipe was measured with it, and stripping FP8 KV could OOM).
+
+### Benchmarks and reproducibility
+
+- **Reproducible `sglang_version` anchor**: required for every kept result -- a release tag/version (`v0.5.9`), commit hash, or (for Day-0 support before merge/release) a specific PR (`PR #27944`) or commit. Never guess a release, leave placeholder `0.0.0`, keep moving refs (`main`, `main (YYYY-MM-DD)`, `0.5.8+` -- drop both speed and accuracy), or inherit cross-model measurements.
+- **Throughput**: store `tokens_per_sec_per_gpu` as total `(in+out)/GPU` = `output tok/s/GPU * (isl+osl)/osl` (equivalently `output tok/s / (tp * nnodes) * (isl+osl)/osl`); the card renders it as-is.
+- **Latency percentile**: `config.latencyPercentile` defaults to `"P50"`; `"Mean"` is temporary for legacy Mean-recorded data only. Entry-level `latencyPercentile` overrides config-level per cell (`entry -> config -> "P50"`). Put `num_prompts` into `workload`.
+- **Accuracy**: `config.accuracyLabels` is required whenever benchmarks carry accuracy data (no engine default). Every key in `defaultAccuracy`, per-cell `accuracy`, and `benchmarkCommands.accuracy` must appear in `accuracyLabels`. Every value in one `accuracyLabels` column must come from the same eval harness (matching `benchmarkCommands.accuracy`) or carry an explicit per-entry note.
+- **Speed reproduce command**: `benchmarkCommands.speed` uses `python3 -m sglang.benchmark.server_traffic` with `--flush-cache` (random prompts are deterministic; warm reruns inflate throughput). Zero-measured-data pages omit the benchmarks file/prop while keeping `benchmarkCommands`.
+- **Quantization match**: each benchmark entry's `match` tuple must match a real cell and a quantization actually shipped by the model.
+
+### Rating keys, multi-picker pages, and Community notes
+
+- `_deployment.jsx` builds each recipe's rating key (`ratingKey`) from `<page path>|hw=...&<dim>=<option id>...` (including visible non-disabled `overlayDims` and `pickerId`).
+- Renaming/removing a hardware, dim, or option id, or moving/renaming the MDX page, resets affected recipe ratings to zero -- name the affected recipes in the PR body.
+- Migrating a wrapped-legacy page replaces legacy dim ids (`quantization=...`, multi-select `strategy=dp,tp`, ...) with the 5 cell dims, which restarts ratings; state this in the PR body and keep `hw` ids and `pickerId` unchanged. On multi-picker pages, keep each `pickerId` and ensure at most one picker sets `syncHash`.
+- On pages with `## Community notes` (`<CommunityNotes />`), keep the section at the end of the page and keep the page path to avoid orphaning notes (moving/renaming requires a `page_path` DB migration; renaming ids prevents older notes from matching "This setup").
+
+### Output examples, parsers, and doc/config parity
+
+- **Collapsible examples**: Section 3 Advanced Usage commands and outputs must be collapsible (DeepSeek-V4 pattern): code inside `<Accordion title="... (Python)">`, real verbatim output in an immediately following `<Accordion title="Example Output">` (`Pending update...` only with explicit user acknowledgement). Never use inline `**Output Example:**` headings or bare example blocks.
+- **Doc/config parity**: any `sglang serve` command in MDX prose must match the corresponding cell emitted by the engine (same flags, same order).
+- **Parser flags**: never bake `--reasoning-parser` or `--tool-call-parser` into `cells[]` (Playground-only). Every parser id named in prose or `playgroundFeatures.parsers` must exist in `python/sglang/srt/parser/reasoning_parser.py` (DetectorMap) or `python/sglang/srt/function_call/function_call_parser.py` (ToolCallParserEnum); `auto` is valid only when `python/sglang/srt/parser/template_detection.py` matches the model's chat template.
+
+### ComfyUI section (diffusion pages)
+
+- Every diffusion cookbook page ends with `## <n>. Run in ComfyUI` importing `{ ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx'` and rendering `<ComfyUISupport model="<key>" />`. Never inline ComfyUI support prose (facts drift from the plugin).
+- Pick `model` from `docs/src/snippets/diffusion/comfyui-support.jsx`: use a model-specific key only when the plugin treats it specially -- an entry in `executor_class_dict` (`python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/core/generator.py`) or a dedicated node. Otherwise use the generic `image` or `video` key.
+
+### Hardware catalog and quantization sanity
+
+- **Quantization**: NVFP4 is Blackwell-only (`b200`/`b300`/`gb200`/`gb300`/`dgx-spark`), never AMD. An AMD FP4 cell is valid only when the vendor published an MXFP4 checkpoint (verify the HF repo resolves); otherwise omit or disable AMD FP4. BF16 and FP8 work on NVIDIA and AMD.
+- **TP sizing**: sanity-check `weight_GB / gpu_mem` rounded up to a power of 2 with ~20-30% headroom (BF16 ~= params * 2 GB, FP8 ~= * 1, FP4 ~= * 0.5; MoE uses total weights, not active params). GB200/GB300 single-node hosts are typically 4 GPUs (TP=4 ceiling); DGX Spark is 1 GPU (multi-GPU = TP=2 across 2 nodes).

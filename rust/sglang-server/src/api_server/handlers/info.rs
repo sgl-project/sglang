@@ -20,14 +20,14 @@ impl CoreHandle {
     /// because a scheduler is busy.
     pub(crate) async fn model_facts(&self) -> Arc<ModelFacts> {
         let frontend = &self.inner.frontend;
-        if !frontend.is_stale() {
-            return frontend.cached().await;
-        }
+        let Some(generation) = frontend.stale_generation() else {
+            return frontend.cached();
+        };
         match self.local_model_facts().await {
-            Ok(facts) => frontend.store(facts, true).await,
+            Ok(facts) => frontend.store(facts, generation),
             Err(error) => {
                 tracing::warn!(%error, "model facts refresh failed; serving the last known");
-                frontend.cached().await
+                frontend.cached()
             }
         }
     }
@@ -104,6 +104,7 @@ impl CoreHandle {
                 .map(|endpoint| DpListener {
                     dp_rank: endpoint.dp_rank,
                     url: endpoint.endpoint.clone(),
+                    tls_url: endpoint.tls_endpoint.clone(),
                 })
                 .collect()
         } else {

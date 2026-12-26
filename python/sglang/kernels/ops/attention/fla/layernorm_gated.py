@@ -137,6 +137,7 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    STORE_STATS: tl.constexpr = True,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -183,10 +184,10 @@ def _layer_norm_fwd_1pass_kernel(
     # Compute mean and variance per row (reduce along axis 1)
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
-        # Store mean for each row
-        mean_offsets = group * M + rows
-        mean_mask = rows < M
-        tl.store(Mean + mean_offsets, mean, mask=mean_mask)
+        if STORE_STATS:
+            mean_offsets = group * M + rows
+            mean_mask = rows < M
+            tl.store(Mean + mean_offsets, mean, mask=mean_mask)
         # Broadcast mean back to 2D for subtraction
         xbar = tl.where(mask, x - mean[:, None], 0.0)
         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
@@ -197,10 +198,10 @@ def _layer_norm_fwd_1pass_kernel(
 
     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
 
-    # Store rstd for each row
-    rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    if STORE_STATS:
+        rstd_offsets = group * M + rows
+        rstd_mask = rows < M
+        tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -280,6 +281,7 @@ def _layer_norm_fwd(
     is_rms_norm=False,
     activation: str = "swish",
     quant_heads: int = 0,
+    return_stats: bool = True,
 ):
     M, N = x.shape
     if group_size is None:
@@ -306,12 +308,18 @@ def _layer_norm_fwd(
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
+    # return_stats=False returns (out, None, None): no per-row statistics
+    # are allocated or written.
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
-        if not is_rms_norm
+        if return_stats and not is_rms_norm
         else None
     )
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    rstd = (
+        torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+        if return_stats
+        else None
+    )
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
@@ -379,6 +387,7 @@ def _layer_norm_fwd(
             IS_RMS_NORM=is_rms_norm,
             num_warps=num_warps,
             ACTIVATION=activation,
+            STORE_STATS=return_stats,
             **pdl_kwargs,
             **quant,
         )
@@ -426,54 +435,22 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
-        if activation == "sigmoid":
-            # Qwen3.8-Flash-Next needs output = RMSNorm(x) * sigmoid(z).
-            #
-            # The current NPU _layer_norm_fwd computes the following, where
-            # norm is RMSNorm if is_rms_norm=True, otherwise LayerNorm:
-            #   z provided, norm_before_gate=True:  y = norm(x) * swish(z)
-            #   z provided, norm_before_gate=False: y = norm(x * swish(z))
-            #   z=None, either order:               y = norm(x)
-            # Its activation argument is currently ignored: with z provided,
-            # the gate is always swish(z) = z * sigmoid(z), not sigmoid(z).
-            # With z=None, gating is skipped entirely, so even specifying
-            # activation="swish" would not apply swish to anything.
-            #
-            # We therefore pass z=None and omit activation to use only the
-            # kernel's normalization, then apply sigmoid(z) ourselves:
-            #   norm_before_gate=True:
-            #     norm_input = x; y = norm(x); output = y * sigmoid(z).
-            #   norm_before_gate=False:
-            #     norm_input = x * sigmoid(z); output = y = norm(norm_input).
-            # For this model, the first case gives RMSNorm(x) * sigmoid(z).
-            #
-            # TODO: Replace this adapter with a fused sgl-kernel-npu kernel
-            # once it supports sigmoid gating and passes accuracy and NPU
-            # graph tests for both gate orders and supported layouts.
-            gate = None
-            if z is not None:
-                gate = torch.sigmoid(z.reshape_as(x).float())
-
-            norm_input = x
-            if gate is not None and not norm_before_gate:
-                norm_input = (x.float() * gate).to(x.dtype)
-
-            y, _, _ = _layer_norm_fwd(
-                norm_input,
-                weight,
-                bias,
-                eps,
-                z=None,
-                group_size=group_size,
-                norm_before_gate=norm_before_gate,
-                is_rms_norm=is_rms_norm,
+        assert activation in ("swish", "sigmoid")
+        # TODO: Drop this check and its marker once SGLang requires a kernel version
+        # with sigmoid gating.
+        if (
+            activation == "sigmoid"
+            # Both sigmoid and swish act on z. Without z, the old kernel
+            # just normalizes x.
+            and z is not None
+            and not getattr(_layer_norm_fwd, "supports_sigmoid_gate", False)
+        ):
+            raise RuntimeError(
+                "Install a version of sgl-kernel-npu that supports sigmoid gating."
             )
-            if gate is not None and norm_before_gate:
-                y = (y.float() * gate).to(x.dtype)
-
-            return y.reshape(x_shape_og)
-        assert activation == "swish", "NPU only supports swish or sigmoid activation"
-    y, mean, rstd = _layer_norm_fwd(
+        if z is not None:
+            z = z.reshape_as(x)
+    y, _, _ = _layer_norm_fwd(
         x,
         weight,
         bias,
@@ -483,6 +460,7 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
+        return_stats=False,
     )
     return y.reshape(x_shape_og)
 
@@ -622,11 +600,13 @@ class RMSNorm(BaseFusedOp):
         assert (
             self.norm_before_gate
             and self.group_size is None
-            and self.activation == "swish"
+            and self.activation in ("swish", "silu", "sigmoid")
         ), (
-            "CPU rmsnorm_gated currently only supports norm before gate without group size or activation other than swish"
+            "CPU rmsnorm_gated currently only supports norm before gate without group size and silu/swish/sigmoid activation"
         )
-        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, self.weight, z, self.eps)
+        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+            x, self.weight, z, self.eps, self.activation
+        )
 
     def forward_triton(self, x, z=None):
         return layernorm_fn(

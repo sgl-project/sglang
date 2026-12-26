@@ -82,11 +82,12 @@ from sglang.srt.utils import (
     BAR_FORMAT,
     find_local_repo_dir,
     is_cpu,
+    is_cuda_alike,
     is_hip,
+    is_xpu,
     log_info_on_rank0,
     print_warning_once,
 )
-from sglang.srt.utils.device import is_cuda_alike
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -107,48 +108,56 @@ _ROUTED_EXPERT_KEY_RE = re.compile(
 )
 
 
-def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
+def probe_routed_expert_weight_dtype(
+    model_path: str, weights_path: Optional[str] = None
+) -> Optional[str]:
     """Return the safetensors dtype string (e.g. ``F8_E4M3``, ``U8``) of one
-    routed-expert weight tensor, or ``None`` if the checkpoint is remote or has
-    no matching key. Reads only the safetensors header of the relevant shard.
+    routed-expert weight tensor, or ``None`` if no matching key is found.
+    Reads only the safetensors header of the relevant shard(s).
+
+    ``weights_path`` is the RunAI object-storage URI when ``model_path`` is its
+    metadata-only cache; shard headers are then read from object storage.
     """
+    from sglang.srt.utils.runai_utils import (
+        is_runai_obj_uri,
+        list_safetensors,
+        read_safetensors_header,
+    )
+
     if not os.path.isdir(model_path):
         return None
+    remote = weights_path if weights_path and is_runai_obj_uri(weights_path) else None
+
+    def _read_header(shard_path: str) -> dict:
+        if remote:
+            return read_safetensors_header(shard_path)
+        with open(shard_path, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            return json.loads(f.read(header_len))
 
     index_file = os.path.join(model_path, "model.safetensors.index.json")
-    target_key = None
-    target_shard_path = None
-
     if os.path.exists(index_file):
         with open(index_file) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map", {}) or {}
+            weight_map = json.load(f).get("weight_map") or {}
         for k, shard in weight_map.items():
             if _ROUTED_EXPERT_KEY_RE.search(k):
-                target_key = k
-                target_shard_path = os.path.join(model_path, shard)
-                break
-        if target_key is None:
-            return None
-    else:
-        shards = sorted(Path(model_path).glob("*.safetensors"))
-        if not shards:
-            return None
-        target_shard_path = str(shards[0])
+                meta = _read_header(os.path.join(remote or model_path, shard)).get(k)
+                return meta.get("dtype") if meta else None
+        return None
 
-    with open(target_shard_path, "rb") as f:
-        (header_len,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(header_len))
-
-    if target_key is not None:
-        meta = header.get(target_key)
-        return meta.get("dtype") if meta else None
-
-    for k, meta in header.items():
-        if k == "__metadata__" or not isinstance(meta, dict):
-            continue
-        if _ROUTED_EXPERT_KEY_RE.search(k):
-            return meta.get("dtype")
+    shards = sorted(
+        list_safetensors(remote)
+        if remote
+        else (str(p) for p in Path(model_path).glob("*.safetensors"))
+    )
+    for shard_path in shards:
+        for k, meta in _read_header(shard_path).items():
+            if (
+                k != "__metadata__"
+                and isinstance(meta, dict)
+                and _ROUTED_EXPERT_KEY_RE.search(k)
+            ):
+                return meta.get("dtype")
     return None
 
 
@@ -156,6 +165,8 @@ def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
 _PREFETCH_BLOCK_SIZE = None
 _PREFETCH_STOP_TIMEOUT_SECONDS = 60.0
 CAPTURE_SAFE_WEIGHT_SENTINEL = 1e-3
+# Arbitrary; bounds the float16 buffer of a dummy FP8 fill to 128 MiB.
+_DUMMY_FP8_CHUNK_NUMEL = 1 << 26
 
 
 def _get_prefetch_block_size() -> int:
@@ -1029,9 +1040,10 @@ def filter_duplicate_safetensors_files(
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Fail fast if the index references shard files that are not on disk (e.g. an
-    # incomplete or interrupted download). For subfolder-scoped loads, only
-    # validate the indexed shards that match the requested source patterns.
+    # Fail fast if the index references shard files missing from the directory
+    # listing or from disk (e.g. an incomplete download, or stale FUSE/cache
+    # metadata where stat and readdir disagree). For subfolder-scoped loads,
+    # only validate the indexed shards that match the requested source patterns.
     if allow_patterns is None:
         files_to_validate = weight_files_in_index
     else:
@@ -1041,18 +1053,35 @@ def filter_duplicate_safetensors_files(
             if any(fnmatch.fnmatch(rel_path, pattern) for pattern in allow_patterns):
                 files_to_validate.add(f)
 
-    if "://" in hf_folder:
-        missing_files = sorted(files_to_validate.difference(hf_weights_files))
-    else:
-        missing_files = sorted(f for f in files_to_validate if not os.path.isfile(f))
+    is_uri = "://" in hf_folder
+    norm = (lambda p: p) if is_uri else os.path.abspath
+
+    listed_files = {norm(f) for f in hf_weights_files}
+    sorted_files_to_validate = sorted(files_to_validate)
+    unlisted_files = [
+        f for f in sorted_files_to_validate if norm(f) not in listed_files
+    ]
+    missing_files = (
+        unlisted_files
+        if is_uri
+        else [f for f in sorted_files_to_validate if not os.path.isfile(f)]
+    )
     if missing_files:
         raise RuntimeError(
             f"{index_file} references {len(missing_files)} shard file(s) missing "
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
+    if unlisted_files:
+        raise RuntimeError(
+            f"{index_file} references {len(unlisted_files)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in unlisted_files]}"
+        )
     # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    indexed_files = {norm(f) for f in weight_files_in_index}
+    hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
     return hf_weights_files
 
 
@@ -1179,6 +1208,66 @@ def np_cache_weights_iterator(
         with open(param_path, "rb") as f:
             param = np.load(f)
         yield name, torch.from_numpy(param)
+
+
+_PREFETCH_RAM_THRESHOLD_PCT = 90
+
+
+def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+    """Enable prefetch on shared storage when the checkpoint fits in available RAM."""
+    if not files:
+        return False
+
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+    from sglang.srt.utils.weight_page_cache_prefetch import (
+        _filesystem_type,
+        _is_shared_filesystem,
+        _mount_table,
+    )
+
+    try:
+        fs_type = _filesystem_type(files[0], _mount_table())
+    except OSError:
+        fs_type = None
+    is_shared_fs = _is_shared_filesystem(fs_type)
+
+    try:
+        total_bytes = sum(os.path.getsize(f) for f in files)
+        avail_bytes = host_memory_headroom_bytes()
+    except (OSError, RuntimeError):
+        logger.debug("Could not size checkpoints or RAM; skipping auto-prefetch.")
+        return False
+
+    fits_in_ram = total_bytes <= (_PREFETCH_RAM_THRESHOLD_PCT / 100.0) * avail_bytes
+    fs_name = fs_type.upper() if fs_type else "unknown"
+
+    if not is_shared_fs:
+        logger.debug(
+            "Auto-prefetch disabled: %s is not a shared filesystem. "
+            "Pass --weight-loader-prefetch-checkpoints to force it.",
+            fs_name,
+        )
+        return False
+
+    if not fits_in_ram:
+        logger.warning(
+            "Shared filesystem (%s) detected, but checkpoint (%.2f GiB) "
+            "exceeds %d%% of available RAM (%.2f GiB); skipping auto-prefetch.",
+            fs_name,
+            total_bytes / 1024**3,
+            _PREFETCH_RAM_THRESHOLD_PCT,
+            avail_bytes / 1024**3,
+        )
+        return False
+
+    logger.info(
+        "Shared filesystem (%s) detected; enabling checkpoint prefetch (%.2f GiB / %.2f GiB available). "
+        "Pass --no-weight-loader-prefetch-checkpoints to disable.",
+        fs_name,
+        total_bytes / 1024**3,
+        avail_bytes / 1024**3,
+    )
+    return True
 
 
 def _prefetch_checkpoint_file(
@@ -1602,6 +1691,17 @@ def fastsafetensors_weights_iterator(
         "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
     )
 
+    import importlib.metadata
+
+    from packaging.version import Version
+
+    try:
+        fb_close_safe = Version(
+            importlib.metadata.version("fastsafetensors")
+        ) >= Version("0.5.0")
+    except importlib.metadata.PackageNotFoundError:
+        fb_close_safe = True
+
     for f_list in tqdm(
         weight_files_sub_lists,
         desc="Loading safetensors using Fastsafetensor loader",
@@ -1613,10 +1713,14 @@ def fastsafetensors_weights_iterator(
         loader.add_filenames(rank_file_map)
         try:
             fb = loader.copy_files_to_device()
-            keys = list(fb.key_to_rank_lidx.keys())
-            for k in keys:
-                t = fb.get_tensor(k)
-                yield k, t
+            try:
+                keys = list(fb.key_to_rank_lidx.keys())
+                for k in keys:
+                    t = fb.get_tensor(k)
+                    yield k, t
+            finally:
+                if fb_close_safe:
+                    fb.close()
         finally:
             loader.close()
         if drop_cache_after_load:
@@ -1995,6 +2099,8 @@ def runai_safetensors_weights_iterator(
     """Iterate over the weights in the model safetensor files."""
     from runai_model_streamer import SafetensorsStreamer
 
+    from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
     # RunAI's distributed mode spans the whole world; a stage-local draft load
     # must stream independently to avoid waiting for the other PP stages.
     if load_group is None or (
@@ -2006,7 +2112,16 @@ def runai_safetensors_weights_iterator(
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and is_cuda_alike() else "cpu"
+    # Without distributed streaming every rank reads each whole tensor and keeps
+    # one slice of it. Streaming to the GPU would put the whole tensor on every
+    # rank's GPU, so those ranks stream to host memory and copy only the slice.
+    one_rank = model_parallel_is_initialized() and get_parallel().tp_size == 1
+    device = (
+        device
+        if (is_distributed and (is_cuda_alike() or is_xpu()))
+        or (one_rank and is_cuda_alike())
+        else "cpu"
+    )
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(
@@ -2113,11 +2228,14 @@ def initialize_dummy_weights(
             # storage dtype through `.data`, but their wrapper `uniform_` also
             # updates side tensors such as block scales.
             if torch.finfo(param.dtype).bits < 16:
-                # uniform_ doesn't support < 16-bit datatypes (FP8)
-                dtype = param.data.dtype
-                tmp_param = param.data.to(torch.float16)
-                tmp_param = tmp_param.uniform_(low, high, generator=generator).to(dtype)
-                param.data.copy_(tmp_param)
+                # uniform_ doesn't support < 16-bit datatypes (FP8);
+                # a float16 copy of a whole weight may not fit in free memory.
+                for chunk in param.data.view(-1).split(_DUMMY_FP8_CHUNK_NUMEL):
+                    chunk.copy_(
+                        torch.empty_like(chunk, dtype=torch.float16).uniform_(
+                            low, high, generator=generator
+                        )
+                    )
             else:
                 param.uniform_(low, high, generator=generator)
 

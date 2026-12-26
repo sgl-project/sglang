@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::finish_reason::FinishReason;
+use super::prompt_columns::{PromptColumn, PromptColumnLayout, prompt_columns_len};
 use crate::message::ids::Rid;
 use crate::message::types::TokenIds;
 use crate::utils::error::Error;
@@ -64,6 +65,15 @@ pub enum ResponseItem {
     Data(Bytes),
     /// Reply to `RequestKind::Tokenize`: the encoded token ids.
     TokenIds(TokenIds),
+    /// Reply to `RequestKind::ProcessMultimodal`: the placeholder-expanded
+    /// ids and the feature buffers, laid out as for the scheduler, and the
+    /// request's acceptance count, which they carry on until the scheduler
+    /// takes them.
+    Processed {
+        input_ids: TokenIds,
+        buffers: Vec<crate::message::buffers::Buffer>,
+        unpushed: Option<crate::tokenizer_manager::channel::Unpushed>,
+    },
     /// Terminal runtime failure; the core maps it to a semantic error.
     Error(Error),
 }
@@ -313,6 +323,10 @@ pub struct BatchHeader {
     /// decoding is on; empty otherwise.
     #[serde(default)]
     pub spec_verify_ct: Vec<u32>,
+    /// Optional per-request column layouts. The corresponding little-endian
+    /// buffers follow each other in that same request/column order.
+    #[serde(default)]
+    pub in_prompt_columns: Vec<Vec<PromptColumnLayout>>,
 }
 
 /// The `meta_info` keys Python's TokenizerManager derives from scheduler
@@ -669,6 +683,7 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
         || !(h.request_stats.is_empty() || h.request_stats.len() == n)
         || !(h.in_top_weights_lens.is_empty() || h.in_top_weights_lens.len() == n)
         || !(h.spec_verify_ct.is_empty() || h.spec_verify_ct.len() == n)
+        || !(h.in_prompt_columns.is_empty() || h.in_prompt_columns.len() == n)
     {
         reject!()
     }
@@ -724,6 +739,27 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
         .map(|w| w.unwrap_or(0) as usize)
         .sum::<usize>();
     let mut c_w = col(n_w, 4);
+    let Some(prompt_bytes) =
+        h.in_prompt_columns
+            .iter()
+            .enumerate()
+            .try_fold(0usize, |total, (i, layouts)| {
+                if let Some(layout) = layouts.first()
+                    && [h.in_lp_lens.get(i), h.in_top_reqlens.get(i)]
+                        .into_iter()
+                        .flatten()
+                        .any(|&positions| {
+                            positions != 0 && layout.rows.checked_add(1) != Some(positions)
+                        })
+                {
+                    return None;
+                }
+                total.checked_add(prompt_columns_len(layouts)?)
+            })
+    else {
+        reject!()
+    };
+    let mut c_prompt = base;
 
     // `col` summed every column's span into `base`, so a truncated frame is caught
     // here — the one rejection that is genuinely whole-frame, since it precedes the
@@ -733,7 +769,7 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
     // a data buffer longer than `base` means the header and the buffer disagree.
     // Accepting the surplus let a producer-side val/idx mismatch through with a
     // 200, every later column reading off by the difference.
-    if base != data.len() {
+    if base.checked_add(prompt_bytes) != Some(data.len()) {
         reject!()
     }
 
@@ -746,7 +782,8 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
         && h.out_tokids_lp_reqlens.is_empty()
         && h.in_tokids_lp_reqlens.is_empty()
         && h.hidden_reqlens.is_empty()
-        && h.in_top_weights_lens.is_empty());
+        && h.in_top_weights_lens.is_empty()
+        && h.in_prompt_columns.is_empty());
 
     // Position cursors into the header's per-request `poslens` (ragged + hidden).
     let (mut p_ot, mut p_it, mut p_od, mut p_id, mut p_h) =
@@ -871,6 +908,17 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
                 &mut p_h,
                 lens_i(&h.hidden_reqlens, i),
             )?;
+            let in_prompt_columns = match h.in_prompt_columns.get_mut(i) {
+                Some(layouts) if !layouts.is_empty() => {
+                    let mut columns = Vec::with_capacity(layouts.len());
+                    for layout in layouts.drain(..) {
+                        let data = take_bytes(&frame_data, &mut c_prompt, layout.byte_len()?)?;
+                        columns.push(PromptColumn { layout, data });
+                    }
+                    Some(Arc::from(columns))
+                }
+                _ => None,
+            };
 
             // Even in an extras batch, most requests carry none — box only if this
             // one actually does, so its `ChunkEvent` stays the small common frame.
@@ -886,6 +934,7 @@ pub fn for_each_chunk(body: &Bytes, mut route: impl FnMut(ChunkEvent)) -> Decode
                 in_top_idx,
                 in_top_lens,
                 in_top_weights,
+                in_prompt_columns,
                 out_tid_val,
                 out_tid_idx,
                 out_tid_lens,
@@ -1081,6 +1130,7 @@ pub struct ChunkExtras {
     /// An input candidate selector's weights, one per `in_top_val` entry
     /// (`[rows, k]`); `None` for a request without a selector.
     pub in_top_weights: Option<LeF32s>,
+    pub in_prompt_columns: Option<Arc<[PromptColumn]>>,
     /// Token-ids logprobs (same ragged layout); set only when `token_ids_logprob` was.
     pub out_tid_val: Vec<f32>,
     pub out_tid_idx: Vec<i32>,
@@ -1131,6 +1181,7 @@ impl ChunkExtras {
             && self.out_top_lens.is_empty()
             && self.in_top_lens.is_empty()
             && self.in_top_weights.is_none()
+            && self.in_prompt_columns.is_none()
             && self.out_tid_lens.is_empty()
             && self.in_tid_lens.is_empty()
             && self.hidden_lens.is_empty()
@@ -1229,12 +1280,7 @@ mod tests {
         // The whole reason survives msgpack (type + matched), not just the type.
         assert_eq!(
             events[1].finish_reason,
-            Some(
-                FinishKind::Stop {
-                    matched: Some(Matched::Token(5))
-                }
-                .into()
-            )
+            Some(FinishKind::stop(Some(Matched::Token(5))).into())
         );
         assert_eq!(events[2].rid, Rid::from("3"));
         assert_eq!(events[2].token_ids, vec![12]);

@@ -60,7 +60,7 @@ Hy3 has 295B total parameters. If you need to download model weights, check the 
 
 <Tip>
 The BF16 variant (597.60GB) can be deployed on 16 × 64GB of device memory (`--tp-size 16`), which corresponds to one full
-A3 Series node (8 cards × 2 dies).
+A3 Series node (8 cards × 2 dies each).
 </Tip>
 
 It is recommended to download the model weights to a shared directory accessible from within the container.
@@ -124,8 +124,7 @@ docker exec -it "$NAME" bash
 ### Single-node online deployment
 
 Single-node deployment completes both prefill and decode within the same node (PD mixed mode). Hy3 with 295B
-parameters requires all 16 logical NPUs on an A3 Series server (8 physical NPUs × 2 logical cores each, 64GB HBM
-per logical NPU).
+parameters requires all 16 dies on an A3 Series node (8 cards × 2 dies each, 64GB HBM per die).
 
 Run the following script inside the container:
 
@@ -166,7 +165,7 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 
 MODEL_PATH="/path/to/Hy3"
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path ${MODEL_PATH} \
     --attention-backend ascend \
     --reasoning-parser auto \
@@ -190,8 +189,9 @@ python3 -m sglang.launch_server \
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-hy3 bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:9999/v1/chat/completions \
@@ -316,7 +316,7 @@ This section only covers model-specific issues.
 
 ### Out-of-memory error during graph capture
 
-On an A3 Series node, each logical NPU has 64GB of HBM. With `--prefill-max-requests 40`, `--max-running-requests 40`,
+On an A3 Series node, each die has 64GB of HBM. With `--prefill-max-requests 40`, `--max-running-requests 40`,
 and decode graphs captured up to batch size 40, graph capture can exhaust the available memory at the largest batch
 size:
 

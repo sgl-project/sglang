@@ -94,6 +94,7 @@ def _build_server_args(
         "prefill": ext.DisaggregationMode.Prefill,
         "decode": ext.DisaggregationMode.Decode,
     }[get_disagg().disaggregation_mode]
+    kv_event_block_size = scheduler.page_size * get_parallel().dcp_size
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
         "node_rank": get_parallel().node_rank,
@@ -129,7 +130,11 @@ def _build_server_args(
         # initialized KV publisher directly instead of calling get_init_info()
         # on a partially initialized scheduler.
         "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
-            scheduler.page_size * get_parallel().dcp_size
+            kv_event_block_size
+        ),
+        # Private to this process: the listener reports only the gRPC stream.
+        "kv_event_relay": scheduler.kv_events_publisher.local_kv_event_relay(
+            kv_event_block_size
         ),
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
@@ -165,6 +170,30 @@ def _build_server_args(
             if get_serving().enable_http2
             else None
         ),
+        tls=(
+            ext.TlsConfig(
+                port=get_serving().ssl_port,
+                certfile=get_serving().ssl_certfile,
+                keyfile=get_serving().ssl_keyfile,
+                client_auth=(
+                    ext.TlsClientAuth(
+                        ca_certs=get_serving().ssl_ca_certs,
+                        allowed_client_identities=list(
+                            get_serving().ssl_allowed_client_identities
+                        ),
+                    )
+                    if get_serving().ssl_client_auth == "required"
+                    else None
+                ),
+                refresh=get_serving().enable_ssl_refresh,
+            )
+            if get_serving().ssl_port is not None
+            else None
+        ),
+        plaintext_listener_routes={
+            "all": ext.PlaintextListenerRoutes.All,
+            "probe": ext.PlaintextListenerRoutes.Probe,
+        }[get_serving().plaintext_listener_routes],
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
         api_key=get_serving().api_key,
@@ -196,6 +225,9 @@ def _build_server_args(
         ),
         enable_request_header_overrides=envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get(),
         enable_request_decompression=envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get(),
+        mm_family_admission_high_water=envs.SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER.get(),
+        mm_queue_capacity=envs.SGLANG_MM_QUEUE_CAPACITY.get(),
+        mm_queue_full_shed=envs.SGLANG_MM_QUEUE_FULL_SHED.get(),
         incremental_streaming_output=get_serving().incremental_streaming_output,
         disaggregation_mode=disaggregation_mode,
         model_config=ext.ModelConfig(
@@ -467,6 +499,7 @@ def _build_metrics_config(ext: ModuleType):
         bucket_e2e_request_latency=obs.bucket_e2e_request_latency,
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
+        mount_metrics_route=obs.metrics_server_port is None,
     )
 
 
