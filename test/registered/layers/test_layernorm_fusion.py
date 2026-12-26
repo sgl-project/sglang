@@ -45,6 +45,56 @@ class TestRMSNormInputShape(CustomTestCase):
                 torch.testing.assert_close(actual[1], expected[1], atol=1e-2, rtol=1e-2)
 
 
+class TestRMSNormWithoutWeight(CustomTestCase):
+    def test_has_weight_false_registers_non_persistent_buffer(self):
+        with torch.device("cpu"):
+            layer = RMSNorm(128, eps=1e-6, has_weight=False)
+
+        self.assertNotIn("weight", dict(layer.named_parameters()))
+        self.assertIn("weight", dict(layer.named_buffers()))
+        self.assertNotIn("weight", layer.state_dict())
+
+        layer.to(dtype=torch.bfloat16)
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+
+    def test_has_weight_false_cuda_transfer_and_forward(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is not available")
+
+        torch.manual_seed(0)
+        for dtype, add_residual in itertools.product(
+            (torch.bfloat16, torch.half), (False, True)
+        ):
+            with self.subTest(dtype=dtype, add_residual=add_residual):
+                with torch.device("cpu"):
+                    layer = RMSNorm(128, eps=1e-6, has_weight=False)
+                layer = layer.to(device="cuda", dtype=dtype)
+
+                self.assertEqual(layer.weight.device.type, "cuda")
+                self.assertEqual(layer.weight.dtype, dtype)
+
+                x = torch.randn((4, 128), device="cuda", dtype=dtype)
+                residual = torch.randn_like(x) if add_residual else None
+
+                with torch.inference_mode():
+                    expected = layer.forward_native(
+                        x.clone(), residual.clone() if residual is not None else None
+                    )
+                    actual = layer(
+                        x.clone(), residual.clone() if residual is not None else None
+                    )
+
+                if add_residual:
+                    torch.testing.assert_close(
+                        actual[0], expected[0], atol=1e-2, rtol=1e-2
+                    )
+                    torch.testing.assert_close(
+                        actual[1], expected[1], atol=1e-2, rtol=1e-2
+                    )
+                else:
+                    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
 class TestGemma3RMSNormInputShape(CustomTestCase):
     @classmethod
     def setUpClass(cls):
