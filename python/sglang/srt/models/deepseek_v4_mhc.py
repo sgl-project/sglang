@@ -394,7 +394,11 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     parts = bf16_parts = None
     hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
-    min_bf16_rows = 16 if get_platform().device_sm == 103 else 32
+    min_bf16_rows = 32
+    if get_platform().device_sm == 103:
+        min_bf16_rows = 16
+    elif get_platform().device_sm == 100 and hc.sm103_packed is not None:
+        min_bf16_rows = 1
     if (
         x.is_cuda
         and x_flat.shape[0] >= min_bf16_rows
