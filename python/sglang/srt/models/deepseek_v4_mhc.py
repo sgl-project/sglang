@@ -29,11 +29,13 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.jit.utils import parallel_compile
 from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
 )
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+    decode_module_builders,
     mhc_post_combine_norm_decode,
 )
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
@@ -46,6 +48,7 @@ from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
+    batch_invariant_or_deterministic,
     deepgemm_mxfp8_linear_input,
     deepgemm_pair_takes_flashinfer,
 )
@@ -859,6 +862,25 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     )
 
 
+def prewarm_post_combine_norm(cfg: HcConfig, norm: RMSNorm) -> None:
+    if not make_boundary(norm, accepts_mxfp8=False).norm_fusable:
+        return
+
+    builders = []
+    # Mega-mHC only takes local extends. Large verify batches can still land here.
+    if can_fuse_post(cfg):
+        from sglang.kernels.ops.layernorm import mhc_post_combine_norm_prefill
+
+        builders.append(mhc_post_combine_norm_prefill._module)
+    # The runner enables batch-invariant mode after loading the weights.
+    if (
+        _can_use_decode_post_combine(cfg, rows=1)
+        and not batch_invariant_or_deterministic()
+    ):
+        builders.extend(decode_module_builders())
+    parallel_compile(builders)
+
+
 def _post_fusion(
     hc: HcSubLayer,
     y: torch.Tensor,
@@ -946,13 +968,8 @@ def _post_fusion(
     if (
         next is not None
         and next.norm_fusable
-        and cfg.pre_from_prev
-        and get_platform().is_blackwell
         and 4096 <= y.shape[0] <= 65536
-        and cfg.hidden == 5120
-        and cfg.mult == 4
-        and get_parallel().attn_dp_size == 1
-        and not cfg.cp_prefill
+        and can_fuse_post(cfg)
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_prefill import (
             mhc_post_combine_norm_prefill,
