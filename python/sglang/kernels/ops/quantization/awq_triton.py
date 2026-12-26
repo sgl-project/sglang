@@ -19,6 +19,12 @@ def awq_dequantize_kernel(
     result_ptr,  # Output matrix
     num_cols,  # input num cols in qweight
     num_rows,  # input num rows in qweight
+    qweight_stride_y,
+    qweight_stride_x,
+    scales_stride_y,
+    scales_stride_x,
+    zeros_stride_y,
+    zeros_stride_x,
     BLOCK_SIZE_X: tl.constexpr,
     BLOCK_SIZE_Y: tl.constexpr,
 ):
@@ -29,7 +35,9 @@ def awq_dequantize_kernel(
     # Compute offsets and masks for qweight_ptr.
     offsets_y = pid_y * BLOCK_SIZE_Y + tl.arange(0, BLOCK_SIZE_Y)
     offsets_x = pid_x * BLOCK_SIZE_X + tl.arange(0, BLOCK_SIZE_X)
-    offsets = num_cols * offsets_y[:, None] + offsets_x[None, :]
+    offsets = (
+        offsets_y[:, None] * qweight_stride_y + offsets_x[None, :] * qweight_stride_x
+    )
 
     masks_y = offsets_y < num_rows
     masks_x = offsets_x < num_cols
@@ -71,7 +79,10 @@ def awq_dequantize_kernel(
     # Compute zero offsets and masks.
     zero_offsets_y = pid_y * BLOCK_SIZE_Y // group_size + tl.arange(0, 1)
     zero_offsets_x = pid_x * BLOCK_SIZE_X + tl.arange(0, BLOCK_SIZE_X)
-    zero_offsets = num_cols * zero_offsets_y[:, None] + zero_offsets_x[None, :]
+    zero_offsets = (
+        zero_offsets_y[:, None] * zeros_stride_y
+        + zero_offsets_x[None, :] * zeros_stride_x
+    )
 
     zero_masks_y = zero_offsets_y < num_rows // group_size
     zero_masks_x = zero_offsets_x < num_cols
@@ -90,7 +101,10 @@ def awq_dequantize_kernel(
     # Compute scale offsets and masks.
     scale_offsets_y = pid_y * BLOCK_SIZE_Y // group_size + tl.arange(0, 1)
     scale_offsets_x = pid_x * BLOCK_SIZE_X * 8 + tl.arange(0, BLOCK_SIZE_X * 8)
-    scale_offsets = num_cols * 8 * scale_offsets_y[:, None] + scale_offsets_x[None, :]
+    scale_offsets = (
+        scale_offsets_y[:, None] * scales_stride_y
+        + scale_offsets_x[None, :] * scales_stride_x
+    )
     scale_masks_y = scale_offsets_y < num_rows // group_size
     scale_masks_x = scale_offsets_x < num_cols * 8
     scale_masks = scale_masks_y[:, None] & scale_masks_x[None, :]
@@ -127,6 +141,11 @@ def awq_dequantize_triton(
     assert group_size <= K
     assert group_size in AWQ_TRITON_SUPPORTED_GROUP_SIZES or group_size == K
 
+    # The kernel broadcasts one set of scales and zeros across each tile.
+    # Both the tile height and supported multi-group sizes are powers of two.
+    if group_size != K:
+        block_size_y = min(block_size_y, group_size)
+
     # Result tensor:
     # number of rows = same as input tensor
     # number of cols = 8 x input tensor num cols
@@ -152,6 +171,12 @@ def awq_dequantize_triton(
         result,
         X,
         Y,
+        qweight.stride(0),
+        qweight.stride(1),
+        scales.stride(0),
+        scales.stride(1),
+        zeros.stride(0),
+        zeros.stride(1),
         BLOCK_SIZE_X=block_size_x,
         BLOCK_SIZE_Y=block_size_y,
     )
