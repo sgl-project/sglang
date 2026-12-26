@@ -21,7 +21,9 @@ class Token:
     end: int
 
 
-def prefix_hold(text: str, tokens: List[str]) -> Tuple[str, str]:
+def prefix_hold(
+    text: str, tokens: List[str], *, ignore_case: bool = False
+) -> Tuple[str, str]:
     """
     Holds back the longest suffix of `text` that could be a prefix of any token.
     Returns (emit_now, keep_for_later).
@@ -32,10 +34,12 @@ def prefix_hold(text: str, tokens: List[str]) -> Tuple[str, str]:
     for tok in tokens:
         if not tok:
             continue
-        # Check for prefixes of tok in the suffix of text
+        if ignore_case:
+            tok = tok.lower()
         L = min(len(tok) - 1, len(text))
         for k in range(L, 0, -1):
-            if tok.startswith(text[-k:]):
+            suffix = text[-k:]
+            if tok.startswith(suffix.lower() if ignore_case else suffix):
                 max_hold = max(max_hold, k)
                 break
     if max_hold == 0:
@@ -420,6 +424,7 @@ class TextStrategy:
     """Parses the text-based Harmony fallback format."""
 
     def __init__(self):
+        self._in_final = False
         self.patterns = {
             "analysis_then_final": re.compile(
                 r"^\s*(?:assistant)?\s*(analysis|commentary)(.*?)\s*assistantfinal\s*(.*)\s*$",
@@ -436,9 +441,14 @@ class TextStrategy:
 
     def parse(self, text: str) -> Tuple[List[Event], str]:
         events = []
+        if self._in_final:
+            if text:
+                events.append(Event("normal", text))
+            return events, ""
 
         m = self.patterns["analysis_then_final"].match(text)
         if m:
+            self._in_final = True
             channel, reasoning, final = m.groups()
             if channel.lower() == "analysis" and reasoning.strip():
                 events.append(Event("reasoning", reasoning.strip()))
@@ -448,16 +458,9 @@ class TextStrategy:
                 events.append(Event("normal", final.strip()))
             return events, ""
 
-        # If assistantfinal appears to be incomplete (e.g., 'assistantfin'), hold entire buffer
-        if re.search(
-            r"(?:^|\s)(?:assistant)?\s*(analysis|commentary)", text, re.IGNORECASE
-        ):
-            low = text.lower()
-            if "assistantfin" in low and "assistantfinal" not in low:
-                return events, text
-
         m = self.patterns["final_only"].match(text)
         if m:
+            self._in_final = True
             final = m.group(1)
             if final.strip():
                 events.append(Event("normal", final.strip()))
@@ -466,7 +469,9 @@ class TextStrategy:
         m = self.patterns["analysis_only"].match(text)
         if m:
             channel, content = m.groups()
-            emit, hold = prefix_hold(content, ["assistantfinal"])
+            emit, hold = prefix_hold(content, ["assistantfinal"], ignore_case=True)
+            if hold.lower().startswith("assistantfin"):
+                return events, text
             if channel.lower() == "analysis" and emit:
                 # Stream reasoning content as-is based on structural markers only.
                 events.append(Event("reasoning", emit))
@@ -488,7 +493,9 @@ class TextStrategy:
             # If no emit, just return the held content
             return events, text[: m.start(2)] + hold
 
-        emit, hold = prefix_hold(text, ["analysis", "commentary", "assistantfinal"])
+        emit, hold = prefix_hold(
+            text, ["analysis", "commentary", "assistantfinal"], ignore_case=True
+        )
         if emit:
             events.append(Event("normal", emit))
         return events, hold
