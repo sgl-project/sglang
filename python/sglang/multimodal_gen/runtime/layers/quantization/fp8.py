@@ -179,6 +179,10 @@ class Fp8Config(SRTFp8Config, QuantizationConfig):
     over multiple tokens/channels, using the Triton block GEMM without repacking.
     """
 
+    @property
+    def quantize_weights_on_load(self) -> bool:
+        return not self.is_checkpoint_fp8_serialized
+
     def __init__(
         self,
         *args,

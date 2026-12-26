@@ -38,6 +38,8 @@ class QuantizationConfig(SRTQuantizationConfig):
     supports_srt_linear_layers: bool = False
     supports_fsdp: bool = True
     supports_quantized_cpu_load: bool = False
+    quantize_weights_on_load: bool = False
+    supports_streaming_cpu_offload: bool = True
 
     def get_scaled_act_names(self) -> list[str]:
         return []

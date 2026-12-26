@@ -267,11 +267,37 @@ def hf_to_custom_state_dict(
         reverse_param_names_mapping (Dict[str, Tuple[str, Any, Any]]): Maps back from custom to hf
     """
     custom_param_sd = {}
-    to_merge_params = defaultdict(dict)  # type: ignore
     reverse_param_names_mapping = {}
+    for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
+        hf_param_sd,
+        param_names_mapping,
+        valid_target_names=valid_target_names,
+        fused_tensor_factory=fused_tensor_factory,
+        strict=strict,
+    ):
+        custom_param_sd[target_param_name] = full_tensor
+        reverse_param_names_mapping[target_param_name] = reverse_entry
+    return custom_param_sd, reverse_param_names_mapping
+
+
+def iter_hf_to_custom_state_dict(
+    hf_param_sd: dict[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]],
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    valid_target_names: set[str] | None = None,
+    fused_tensor_factory: (
+        Callable[[str, torch.Size, torch.dtype], tuple[torch.Tensor, bool] | None]
+        | None
+    ) = None,
+    *,
+    strict: bool = False,
+    streaming: bool = False,
+) -> Iterator[tuple[str, torch.Tensor, tuple[str, Any, Any]]]:
+    """Stream Hugging Face checkpoint entries, fusing split shards as each target completes."""
+    to_merge_params: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    seen_dtypes: dict[str, torch.dtype] = {}
     if isinstance(hf_param_sd, dict):
-        hf_param_sd = hf_param_sd.items()  # type: ignore
-    for source_param_name, full_tensor in hf_param_sd:  # type: ignore
+        hf_param_sd = hf_param_sd.items()
+    for source_param_name, full_tensor in hf_param_sd:
         target_param_name, merge_index, num_params_to_merge = param_names_mapping(
             source_param_name
         )
@@ -286,13 +312,24 @@ def hf_to_custom_state_dict(
             num_params_to_merge = None
         if target_param_name == "" or target_param_name is None:  # type: ignore[comparison-overlap]
             continue
-        reverse_param_names_mapping[target_param_name] = (
+        # Streaming assigns each target immediately. A second write could
+        # overwrite an already quantized weight without updating its scales.
+        known_target = (
+            valid_target_names is None or target_param_name in valid_target_names
+        )
+        if streaming and not strict and not known_target and merge_index is not None:
+            # Extra adapter slices have no destination and may never complete.
+            continue
+        reject_duplicates = strict or (streaming and known_target)
+        if reject_duplicates and target_param_name in seen_dtypes:
+            raise ValueError(f"Duplicate checkpoint mapping for {target_param_name!r}")
+        reverse_entry = (
             source_param_name,
             merge_index,
             num_params_to_merge,
         )
         if merge_index is not None:
-            if strict and merge_index in to_merge_params[target_param_name]:
+            if reject_duplicates and merge_index in to_merge_params[target_param_name]:
                 raise ValueError(
                     f"Duplicate checkpoint slice for {target_param_name!r}"
                 )
@@ -303,23 +340,22 @@ def hf_to_custom_state_dict(
                     to_merge_params[target_param_name][i]
                     for i in range(num_params_to_merge)
                 ]
+                del to_merge_params[target_param_name]
                 full_tensor = _fuse_tensors(
                     target_param_name, sorted_tensors, fused_tensor_factory
                 )
-                del to_merge_params[target_param_name]
+                del sorted_tensors
             else:
                 continue
-        existing_tensor = custom_param_sd.get(target_param_name)
-        if strict and existing_tensor is not None:
-            raise ValueError(f"Duplicate checkpoint mapping for {target_param_name!r}")
-        if existing_tensor is not None and existing_tensor.dtype != full_tensor.dtype:
-            existing_is_quantized = existing_tensor.dtype in _QUANTIZED_DTYPES
+        existing_dtype = seen_dtypes.get(target_param_name)
+        if existing_dtype is not None and existing_dtype != full_tensor.dtype:
+            existing_is_quantized = existing_dtype in _QUANTIZED_DTYPES
             current_is_quantized = full_tensor.dtype in _QUANTIZED_DTYPES
             if existing_is_quantized and not current_is_quantized:
                 logger.debug(
                     "Keeping quantized duplicate for %s: existing=%s new=%s",
                     target_param_name,
-                    existing_tensor.dtype,
+                    existing_dtype,
                     full_tensor.dtype,
                 )
                 continue
@@ -327,13 +363,15 @@ def hf_to_custom_state_dict(
                 logger.debug(
                     "Replacing non-quantized duplicate for %s: existing=%s new=%s",
                     target_param_name,
-                    existing_tensor.dtype,
+                    existing_dtype,
                     full_tensor.dtype,
                 )
-        custom_param_sd[target_param_name] = full_tensor
-    if strict and to_merge_params:
+        seen_dtypes[target_param_name] = full_tensor.dtype
+        yield target_param_name, full_tensor, reverse_entry
+    # Unmatched streaming slices were filtered above. Never synthesize a
+    # missing parameter in place of a partially supplied model weight.
+    if (strict or streaming) and to_merge_params:
         raise ValueError(f"Incomplete checkpoint slices for {sorted(to_merge_params)}")
-    return custom_param_sd, reverse_param_names_mapping
 
 
 class skip_init_modules:

@@ -84,6 +84,10 @@ def _comfy_kitchen_available() -> bool:
 class ConvRotInt8Config(QuantizationConfig):
     """Dispatch online or serialized Comfy ConvRot layers to a kernel backend."""
 
+    @property
+    def quantize_weights_on_load(self) -> bool:
+        return not self.is_checkpoint_int8_serialized
+
     def __init__(
         self,
         group_size: int = 256,

@@ -50,7 +50,9 @@ from sglang.multimodal_gen.runtime.loader.checkpoints import (
 )
 from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
 from sglang.multimodal_gen.runtime.loader.quantization import (
+    iter_post_load_modules,
     process_model_weights_after_loading,
+    process_single_module_weights_after_loading,
 )
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_copy_to_device,
@@ -61,6 +63,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     get_param_names_mapping,
     hf_to_custom_state_dict,
     initialize_model,
+    iter_hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
@@ -353,6 +356,9 @@ def maybe_load_fsdp_model(
         logger.info("Disabling FSDP for MPS platform as it's not compatible")
 
     weight_load_plan = weight_load_plan or WeightLoadPlan(checkpoint_load_device=device)
+    stream_online_quant_device = (
+        None if use_fsdp else weight_load_plan.stream_online_quant_device
+    )
     keep_checkpoint_mapping = bool(
         current_platform.is_mps()
         and weight_load_plan.mps_layerwise_cpu_staging
@@ -441,6 +447,7 @@ def maybe_load_fsdp_model(
         and preprocess_loaded_state_dict is None
         and checkpoint_key_filter is None
         and not is_bnb_quantized
+        and stream_online_quant_device is None
     ):
         preconverted_state_dict = (
             rank_local_checkpoint.try_load_rank_local_tp_state_dict(
@@ -481,6 +488,7 @@ def maybe_load_fsdp_model(
     else:
         weight_iterator = iter(())
 
+    processed_module_ids: set[int] = set()
     load_model_from_full_model_state_dict(
         model,
         weight_iterator,
@@ -496,6 +504,8 @@ def maybe_load_fsdp_model(
         preconverted_state_dict=preconverted_state_dict,
         host_spill=host_spill,
         replicated_group=None if use_fsdp else replicated_group,
+        stream_online_quant_device=stream_online_quant_device,
+        processed_module_ids=processed_module_ids,
     )
     if host_spill is not None:
         host_spill.log_summary(type(model).__name__)
@@ -509,10 +519,19 @@ def maybe_load_fsdp_model(
         # move to device to perform postprocessing
         _move_to_device_preserving_meta(model, weight_postprocess_device)
 
-    process_model_weights_after_loading(
-        model,
-        None if use_fsdp else weight_load_plan.layerwise_postprocess_device,
+    postprocess_device = (
+        None if use_fsdp else weight_load_plan.layerwise_postprocess_device
     )
+    if stream_online_quant_device is not None and postprocess_device is None:
+        postprocess_device = _stage_device(
+            weight_load_plan.checkpoint_load_device, stream_online_quant_device
+        )
+    if processed_module_ids:
+        process_model_weights_after_loading(
+            model, postprocess_device, skip_module_ids=processed_module_ids
+        )
+    else:
+        process_model_weights_after_loading(model, postprocess_device)
     model.post_load_weights()
 
     finalize_loaded_model(model)
@@ -598,7 +617,67 @@ def shard_model(
     )
 
 
-# TODO(mick): need refactor, to move out checkpoint-specific adjustments
+def _stage_device(source: torch.device, target: torch.device) -> torch.device | None:
+    return target if source.type == "cpu" and target.type != "cpu" else None
+
+
+class _StreamingLoad:
+    """Track checkpoint paths separately from the physical slots shared by aliases."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        meta_sd: dict[str, torch.Tensor],
+        stage_device: torch.device | None,
+        processed: set[int] | None,
+    ) -> None:
+        self.stage_device = stage_device
+        self.processed = processed if processed is not None else set()
+        self.slots: dict[str, tuple[nn.Module, str, int]] = {}
+        self.winners: dict[tuple[int, str], int] = {}
+        self.quantized: set[str] = set()
+        self.pending: dict[int, set[str]] = defaultdict(set)
+        quantized_ids = {
+            id(m) for m, plain in iter_post_load_modules(model) if not plain
+        }
+        for path, owner in model.named_modules(remove_duplicate=False):
+            for name, value in (*owner._parameters.items(), *owner._buffers.items()):
+                key = f"{path}.{name}" if path else name
+                if value is None or key not in meta_sd:
+                    continue
+                self.slots[key] = (owner, name, len(self.slots))
+                if id(owner) in quantized_ids and name in owner._parameters:
+                    self.quantized.add(key)
+                    self.pending[id(owner)].add(key)
+
+    def loaded(self, key: str) -> bool:
+        owner, name, _ = self.slots[key]
+        return (id(owner), name) in self.winners
+
+    def assign(
+        self, key: str, tensor: torch.Tensor, param: nn.Parameter | None
+    ) -> None:
+        owner, name, priority = self.slots[key]
+        slot = (id(owner), name)
+        # Match load_state_dict registration order even for reversed shards.
+        if priority > self.winners.get(slot, -1):
+            self.winners[slot] = priority
+            if name in owner._buffers:
+                owner._buffers[name] = tensor.detach()
+            else:
+                assert param is not None
+                owner._parameters[name] = _make_param_like(param, tensor)
+
+    def quantize_if_ready(self, key: str) -> None:
+        if key in self.quantized:
+            owner = self.slots[key][0]
+            pending = self.pending[id(owner)]
+            pending.remove(key)
+            if not pending and id(owner) not in self.processed:
+                process_single_module_weights_after_loading(owner, self.stage_device)
+                self.processed.add(id(owner))
+
+
 def load_model_from_full_model_state_dict(
     model: FSDPModule | torch.nn.Module,
     full_sd_iterator: Generator[tuple[str, torch.Tensor], None, None],
@@ -623,6 +702,8 @@ def load_model_from_full_model_state_dict(
     allow_device_tensor_assignment: bool = False,
     host_spill: HostSpill | None = None,
     replicated_group: dist.ProcessGroup | None = None,
+    stream_online_quant_device: torch.device | None = None,
+    processed_module_ids: set[int] | None = None,
 ) -> _IncompatibleKeys:
     """
     Converting full state dict into a sharded state dict
@@ -644,6 +725,8 @@ def load_model_from_full_model_state_dict(
             loads the same checkpoint into the same model at the same time; large
             host tensors then reach the device through one host slice per rank
             and an all-gather (same bytes).
+        stream_online_quant_device: quantize complete non-FSDP layers on this device.
+        processed_module_ids: record streamed modules to skip during postprocessing.
     Returns:
         ``NamedTuple`` with ``missing_keys`` and ``unexpected_keys`` fields:
             * **missing_keys** is a list of str containing the missing keys
@@ -651,10 +734,39 @@ def load_model_from_full_model_state_dict(
 
     """
     meta_sd = model.state_dict()
-    param_dict = dict(model.named_parameters())
+    param_dict = dict(model.named_parameters(remove_duplicate=False))
+    is_fsdp_model = isinstance(model, FSDPModule) or any(
+        isinstance(param, dist_tensor.DTensor) for param in meta_sd.values()
+    )
 
-    # map names from checkpoint to customized names
-    if preconverted_state_dict is None:
+    stream = None
+    if (
+        stream_online_quant_device is not None
+        and not is_fsdp_model
+        and preconverted_state_dict is None
+    ):
+        stage = _stage_device(checkpoint_load_device, stream_online_quant_device)
+        stream = _StreamingLoad(model, meta_sd, stage, processed_module_ids)
+        reverse_param_names_mapping = {}
+        if param_names_mapping is None:
+            param_names_mapping = get_param_names_mapping(
+                model.param_names_mapping, valid_target_names=set(meta_sd)
+            )
+
+        def spill_fused(name, shape, dtype):
+            if host_spill is not None and name not in stream.quantized:
+                return host_spill.tensor(name, shape, dtype)
+            return None
+
+        entries = iter_hf_to_custom_state_dict(
+            full_sd_iterator,
+            param_names_mapping,
+            valid_target_names=set(meta_sd),
+            fused_tensor_factory=spill_fused if host_spill is not None else None,
+            strict=strict,
+            streaming=True,
+        )
+    elif preconverted_state_dict is None:
         custom_param_sd, reverse_param_names_mapping = hf_to_custom_state_dict(
             full_sd_iterator,
             param_names_mapping,
@@ -668,12 +780,11 @@ def load_model_from_full_model_state_dict(
     else:
         custom_param_sd, reverse_param_names_mapping = preconverted_state_dict
 
-    is_fsdp_model = isinstance(model, FSDPModule) or any(
-        isinstance(param, dist_tensor.DTensor) for param in meta_sd.values()
-    )
-
-    # sort parameter names to ensure all ranks process parameters in the same order
-    sorted_param_names = sorted(custom_param_sd.keys())
+    if stream is None:
+        # All ranks must process the same keys in the same order.
+        entries = (
+            (name, custom_param_sd[name], None) for name in sorted(custom_param_sd)
+        )
 
     sharded_sd = {}
     skipped_checkpoint_keys: list[str] = []
@@ -690,9 +801,15 @@ def load_model_from_full_model_state_dict(
         tuple[torch.dtype, torch.dtype], list[str]
     ] = defaultdict(list)
 
-    # shard from loaded state_dict, custom_param_sd -> sharded_sd
-    for target_param_name in sorted_param_names:
-        loaded_tensor = custom_param_sd[target_param_name]
+    # Both paths use the same dtype conversion, TP slicing and weight loaders.
+    for target_param_name, loaded_tensor, reverse_entry in entries:
+        spill = host_spill
+        if stream is not None:
+            reverse_param_names_mapping[target_param_name] = reverse_entry
+            if target_param_name in stream.quantized:
+                spill = None
+            elif spill is not None:
+                spill.seal(target_param_name, loaded_tensor.shape, loaded_tensor.dtype)
         meta_sharded_param = meta_sd.get(target_param_name)
 
         if meta_sharded_param is None:
@@ -717,7 +834,12 @@ def load_model_from_full_model_state_dict(
         is_rank_local_shard = is_rank_local_fsdp_shard or is_rank_local_tp_shard
         full_tensor = loaded_tensor.tensor if is_rank_local_shard else loaded_tensor
 
-        if not is_rank_local_shard:
+        if stream is not None:
+            if full_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                raise ValueError(
+                    f"FP8 checkpoint tensor {target_param_name} requires scale-aware loading"
+                )
+        elif not is_rank_local_shard:
             full_tensor = _maybe_dequantize_fp8(
                 full_tensor,
                 target_dtype,
@@ -817,8 +939,8 @@ def load_model_from_full_model_state_dict(
                 else:
                     spilled = (
                         None
-                        if host_spill is None or checkpoint_load_device.type != "cpu"
-                        else host_spill.tensor(
+                        if spill is None or checkpoint_load_device.type != "cpu"
+                        else spill.tensor(
                             target_param_name, meta_sharded_param.shape, target_dtype
                         )
                     )
@@ -850,8 +972,9 @@ def load_model_from_full_model_state_dict(
                             f"param_cls={type(actual_param).__name__}"
                         ) from exc
                     sharded_tensor = temp_param.data
-                    if host_spill is not None and spilled is not None:
-                        host_spill.seal(
+                    del temp_param
+                    if spill is not None and spilled is not None:
+                        spill.seal(
                             target_param_name, meta_sharded_param.shape, target_dtype
                         )
             else:
@@ -914,7 +1037,27 @@ def load_model_from_full_model_state_dict(
                 sharded_tensor = sharded_tensor.to("cpu")
 
         actual_param = param_dict.get(target_param_name)
-        if actual_param is not None:
+        if stream is not None:
+            if sharded_tensor.shape != meta_sharded_param.shape:
+                raise ValueError(
+                    f"Shape mismatch for {target_param_name}: expected "
+                    f"{tuple(meta_sharded_param.shape)}, got {tuple(sharded_tensor.shape)}"
+                )
+            # Small CPU parameters must not retain whole checkpoint mappings.
+            if (
+                stream.stage_device is not None
+                and stream.stage_device.type == "npu"
+                and not keep_checkpoint_mapping
+                and host_spill is None
+                and sharded_tensor is loaded_tensor
+                and target_param_name not in stream.quantized
+                and reverse_entry[1] is None
+            ):
+                sharded_tensor = sharded_tensor.clone()
+            stream.assign(target_param_name, sharded_tensor, actual_param)
+            del loaded_tensor, full_tensor, sharded_tensor
+            stream.quantize_if_ready(target_param_name)
+        elif actual_param is not None:
             sharded_sd[target_param_name] = _make_param_like(
                 actual_param, sharded_tensor
             )
@@ -963,7 +1106,10 @@ def load_model_from_full_model_state_dict(
             )
 
     # parameters in nn.Module that doesn't exist in safetensor files
-    unused_keys = set(meta_sd.keys()) - set(sharded_sd.keys())
+    if stream is None:
+        unused_keys = set(meta_sd.keys()) - set(sharded_sd.keys())
+    else:
+        unused_keys = sorted(key for key in meta_sd if not stream.loaded(key))
     if unused_keys:
         logger.warning("Found unloaded parameters in meta state dict: %s", unused_keys)
 
@@ -981,6 +1127,8 @@ def load_model_from_full_model_state_dict(
         "weight_scale",
     ]
     for new_param_name in unused_keys:
+        if stream is not None and stream.loaded(new_param_name):
+            continue
         meta_sharded_param = meta_sd.get(new_param_name)
         meta_sharded_param_dtype = meta_sharded_param.dtype
         actual_param = param_dict.get(new_param_name)
@@ -1051,7 +1199,13 @@ def load_model_from_full_model_state_dict(
             )
             if cpu_offload:
                 sharded_tensor = sharded_tensor.cpu()
-        sharded_sd[new_param_name] = nn.Parameter(sharded_tensor)
+        if stream is None:
+            sharded_sd[new_param_name] = nn.Parameter(sharded_tensor)
+        else:
+            stream.assign(new_param_name, sharded_tensor, actual_param)
+
+    if stream is not None:
+        return _IncompatibleKeys([], [])
 
     # choose `assign=True` since we cannot call `copy_` on meta tensor
     return model.load_state_dict(sharded_sd, strict=strict, assign=True)
