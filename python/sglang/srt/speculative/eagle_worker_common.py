@@ -278,6 +278,11 @@ def prepare_for_draft_extend(
         # Supply CPU mirror (extend_seq_lens are all num_window_tokens) so
         # backend max() reads from list without a per-iter D2H sync.
         forward_batch.extend_seq_lens_cpu = [num_window_tokens] * bs
+        if forward_batch.seq_lens_cpu_upper_bound is not None:
+            # Post-write length, as for seq_lens above.
+            forward_batch.seq_lens_cpu_upper_bound = [
+                x + num_draft_tokens for x in forward_batch.seq_lens_cpu_upper_bound
+            ]
     can_run_decode_cuda_graph = cuda_graph_runner and cuda_graph_runner.can_run_graph(
         forward_batch
     )
