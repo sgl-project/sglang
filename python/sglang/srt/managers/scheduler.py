@@ -285,8 +285,14 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+    ShortestPrefillTiers,
+)
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -422,6 +428,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -564,6 +571,19 @@ def _order_stream_after(dst_stream, src_stream, ev) -> None:
     dst_stream.wait_event(ev)
 
 
+def _consensus_monotonic_time(
+    groups: Sequence[Optional[torch.distributed.ProcessGroup]],
+) -> float:
+    now = torch.tensor([time.monotonic()], dtype=torch.float64)
+    for group in groups:
+        if group is not None and torch.distributed.get_world_size(group) > 1:
+            # Collective: every rank in the attention group must enter in the same pass.
+            torch.distributed.all_reduce(
+                now, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+    return float(now.item())
+
+
 def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
@@ -631,6 +651,8 @@ class Scheduler(
     _copy_done_events: Optional[tuple] = None
     _copy_done_idx: int = 0
     _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
+    # Class-level default so stub schedulers built via __new__ keep the merge order.
+    sort_running_longest_kv_first: bool = False
 
     def __init__(
         self,
@@ -1495,7 +1517,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker.draft_model_runners()
+                    self.draft_worker.draft_kv_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -1706,6 +1728,13 @@ class Scheduler(
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
         attn_backend = self.tp_worker.model_runner.attn_backend
+        # Two-batch overlap splits the batch by row index; HiSparse is untested.
+        self.sort_running_longest_kv_first = (
+            attn_backend is not None
+            and attn_backend.resolve(ForwardMode.DECODE).prefers_longest_kv_first
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not self.enable_hisparse
+        )
         self.session_controller = SessionController(
             self.tree_cache,
             # Publishing a streaming turn needs the recurrent state saved at an
@@ -1855,6 +1884,12 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
+            prefill_chunk_share_min_tokens=get_schedule().prefill_chunk_share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
+                soft_age_s=get_schedule().shortest_prefill_age_cap_s,
+                hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
+            ),
         )
         self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -5389,6 +5424,8 @@ class Scheduler(
                 else:
                     # Merge running_batch with prefill batch
                     running_batch.merge_batch(last_batch)
+                    if self.sort_running_longest_kv_first:
+                        running_batch.sort_longest_kv_first()
 
         # Every step, not only after a merge: overlap merges a prefill's requests
         # before its result finishes them, and update_running_batch may never run.
@@ -5676,6 +5713,11 @@ class Scheduler(
         self._ack_waiting_health_checks()
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
+        consensus_now = (
+            _consensus_monotonic_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
+            if self.schedule_planner.needs_consensus_clock and self.waiting_queue
+            else None
+        )
         self.waiting_queue.reorder(
             self.schedule_planner.calc_priority(
                 self.waiting_queue,
@@ -5686,6 +5728,7 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
+                consensus_now=consensus_now,
             )
         )
 
@@ -5711,25 +5754,32 @@ class Scheduler(
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        share_allows = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
             if adder.has_chunk_budget:
-                chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                chunk_tokens, share_allows = self.schedule_planner.plan_chunked_req(
                     resumed_req,
                     self.waiting_queue,
                     chunk_tokens,
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
+                    now=consensus_now,
                 )
             if (
                 adder.add_chunked_req(
-                    resumed_req, chunk_tokens, self.truncation_align_size
+                    resumed_req,
+                    chunk_tokens,
+                    self.truncation_align_size,
+                    expandable=share_allows is not None,
                 )
                 is None
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+            if share_allows is not None and not adder.has_chunked_hold:
+                share_allows = None
 
         running_loras = (
             self._prefill_running_loras(adder=adder, running_batch=running_batch)
@@ -5745,7 +5795,13 @@ class Scheduler(
                 scan=scan,
                 waiting_held_rows=waiting_held_rows,
                 running_loras=running_loras,
+                chunk_share_allows=share_allows,
             )
+
+        if share_allows is not None and adder.expand_chunked_req(
+            self.truncation_align_size
+        ):
+            move([resumed_req], self.prefill_launched_reqs)
 
         return self._finish_prefill_batch(
             adder=adder,
@@ -5890,6 +5946,7 @@ class Scheduler(
         scan: PrefillScan,
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
+        chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
     ) -> None:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
@@ -5915,6 +5972,7 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
+        passed_over = 0
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5928,6 +5986,18 @@ class Scheduler(
                 running_loras=running_loras,
                 enable_mis=enable_mis,
             ):
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
+            if chunk_share_allows is not None and not chunk_share_allows(
+                req, adder.rem_chunk_tokens
+            ):
+                passed_over += 1
+                if (
+                    adder.rem_chunk_tokens < self.page_size
+                    or passed_over >= WAITING_QUEUE_PREFIX_MATCH_MAX
+                ):
+                    break
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue

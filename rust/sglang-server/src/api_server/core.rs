@@ -28,8 +28,8 @@ pub(crate) use metrics::{
 };
 pub(crate) use peer::{FORWARD_PEER_PATH, PEER_TOKEN_HEADER, own_peer_token, peer_endpoints};
 pub(crate) use request_log::{
-    BodySnapshot, LoggedHeaders, OpenAiRequest, RawBody, ReceivedAs, RequestLog, RequestRecord,
-    flush_request_log,
+    BodySnapshot, DumpedResponse, LoggedHeaders, OpenAiRequest, RawBody, ReceivedAs, RequestDump,
+    RequestLog, RequestLogControl, RequestRecord, flush_request_log,
 };
 pub use validator::GenerateValidator;
 #[cfg(test)]
