@@ -1,5 +1,6 @@
 """Unit tests for AscendAttnBackend."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -1135,6 +1136,60 @@ class TestInitCudaGraphState(CustomTestCase):
         self.assertEqual(backend.cuda_graph_swa_out_cache_loc.dtype, torch.int64)
 
 
+class TestLoadCANNFlashAttn(CustomTestCase):
+    def test_sdk_and_operator_availability(self):
+        flash_attn = MagicMock()
+        flash_attn_metadata = MagicMock()
+        for version, detect_error, missing_wrapper, missing_native, warning in (
+            ("9.2.0", None, False, False, None),
+            ("9.3.0", None, False, False, "requires CANN 9.2.x"),
+            (None, RuntimeError("missing SDK metadata"), False, False, "missing SDK"),
+            ("9.2.0", None, True, False, "flash_attn_metadata is unavailable"),
+            ("9.2.0", None, False, True, "flash_attn_metadata is unavailable"),
+        ):
+            with (
+                self.subTest(
+                    version=version,
+                    missing_wrapper=missing_wrapper,
+                    missing_native=missing_native,
+                ),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sgl_kernel_npu.operators.utils.cann": SimpleNamespace(
+                            detect_cann_version=MagicMock(
+                                return_value=version, side_effect=detect_error
+                            )
+                        ),
+                        "cann_ops_transformer": SimpleNamespace(
+                            ops=SimpleNamespace(
+                                flash_attn=flash_attn,
+                                flash_attn_metadata=(
+                                    None if missing_native else flash_attn_metadata
+                                ),
+                            )
+                        ),
+                    },
+                ),
+                patch.multiple(
+                    "sgl_kernel_npu.operators.attention",
+                    flash_attn=flash_attn,
+                    flash_attn_metadata=None
+                    if missing_wrapper
+                    else flash_attn_metadata,
+                    create=True,
+                ),
+            ):
+                if warning is None:
+                    self.assertEqual(
+                        ab._load_cann_flash_attn(), (flash_attn, flash_attn_metadata)
+                    )
+                else:
+                    with self.assertLogs(ab.logger, level="WARNING") as logs:
+                        self.assertIsNone(ab._load_cann_flash_attn())
+                    self.assertIn(warning, logs.output[-1])
+
+
 class TestSelectAttentionPath(CustomTestCase):
     def test_context_parallelism_keeps_fia(self):
         model_runner = _model_runner(
@@ -1171,25 +1226,30 @@ class TestSelectAttentionPath(CustomTestCase):
             patch.object(ab, "get_flags") as flags,
             patch.object(ab, "get_spec") as spec,
             patch.object(ab.DllmConfig, "from_server_args", return_value=None),
-            patch.multiple(
-                "sgl_kernel_npu.operators.attention",
-                flash_attn=MagicMock(),
-                flash_attn_metadata=MagicMock(),
-                create=True,
-            ),
+            patch.object(ab, "_load_cann_flash_attn") as load_flash_attn,
         ):
             flags.return_value.capture.enable_torch_compile = False
             spec.return_value.speculative_num_draft_tokens = None
-            for cp_size, path in (
-                (1, ab._AttentionPath.FLASH_ATTN),
-                (2, ab._AttentionPath.FIA),
+            for cp_size, available, path in (
+                (1, True, ab._AttentionPath.FLASH_ATTN),
+                (1, False, ab._AttentionPath.FIA),
+                (2, True, ab._AttentionPath.FIA),
             ):
-                with self.subTest(cp_size=cp_size):
+                with self.subTest(cp_size=cp_size, available=available):
                     parallel.attn_cp_size = cp_size
+                    load_flash_attn.reset_mock()
+                    load_flash_attn.return_value = (
+                        (MagicMock(), MagicMock()) if available else None
+                    )
                     backend = AscendAttnBackend(model_runner)
-                    self.assertEqual(backend.use_flash_attn, cp_size == 1)
-                    self.assertEqual(hasattr(backend, "flash_attn"), cp_size == 1)
-                    self.assertEqual(backend.needs_cpu_seq_lens, cp_size == 2)
+                    if cp_size == 1:
+                        load_flash_attn.assert_called_once_with()
+                    else:
+                        load_flash_attn.assert_not_called()
+                    enabled = path is ab._AttentionPath.FLASH_ATTN
+                    self.assertEqual(backend.use_flash_attn, enabled)
+                    self.assertEqual(hasattr(backend, "flash_attn"), enabled)
+                    self.assertEqual(backend.needs_cpu_seq_lens, not enabled)
                     for graph in (False, True):
                         for mode in (
                             ForwardMode.EXTEND,

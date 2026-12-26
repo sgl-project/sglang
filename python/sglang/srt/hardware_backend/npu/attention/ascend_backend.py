@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 import torch_npu
@@ -111,6 +111,38 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+
+
+def _load_cann_flash_attn() -> Optional[tuple[Callable, Callable]]:
+    try:
+        from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+        version = detect_cann_version()
+        if not isinstance(version, str) or not version.startswith("9.2."):
+            logger.warning(
+                "CANN FlashAttention requires CANN 9.2.x, found %s.", version
+            )
+            return None
+
+        from sgl_kernel_npu.operators.attention import flash_attn, flash_attn_metadata
+
+        from cann_ops_transformer import ops as cann_ops
+
+        if not all(
+            callable(op)
+            for op in (
+                flash_attn,
+                flash_attn_metadata,
+                getattr(cann_ops, "flash_attn", None),
+                getattr(cann_ops, "flash_attn_metadata", None),
+            )
+        ):
+            raise ImportError("flash_attn or flash_attn_metadata is unavailable")
+    except (ImportError, OSError, RuntimeError, UnicodeError) as exc:
+        logger.warning("CANN FlashAttention is unavailable: %s", exc)
+        return None
+
+    return flash_attn, flash_attn_metadata
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -455,7 +487,8 @@ class AscendAttnBackend(AttentionBackend):
         parallel = get_parallel()
         self.attn_cp_size = parallel.attn_cp_size
         # Keep masks and non-causal DFlash draft attention on FIA.
-        self.use_flash_attn = (
+        flash_attn_ops = None
+        if (
             envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
             and self.attn_cp_size <= 1
             and not self.use_mla
@@ -464,15 +497,11 @@ class AscendAttnBackend(AttentionBackend):
             and not model_runner.spec_algorithm.is_dflash_family()
             and not model_runner.is_hybrid_swa
             and not model_runner.model_config.has_attention_sinks
-        )
-        if self.use_flash_attn:
-            from sgl_kernel_npu.operators.attention import (
-                flash_attn,
-                flash_attn_metadata,
-            )
-
-            self.flash_attn = flash_attn
-            self.flash_attn_metadata = flash_attn_metadata
+        ):
+            flash_attn_ops = _load_cann_flash_attn()
+        self.use_flash_attn = flash_attn_ops is not None
+        if flash_attn_ops is not None:
+            self.flash_attn, self.flash_attn_metadata = flash_attn_ops
             self.flash_attn_num_heads = (
                 model_runner.model_config.get_num_attention_heads(
                     get_parallel().attn_tp_size
