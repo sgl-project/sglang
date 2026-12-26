@@ -224,6 +224,20 @@ class L2TransferEngine:
             completion,
         ):
             for transfer in transfers:
+                if getattr(transfer.host_pool, "shares_host_buffer", False):
+                    # Ranks share one host buffer: each writes only its own pages.
+                    from sglang.srt.mem_cache.pool_host.shared import owner_filter
+
+                    host_indices, device_indices = owner_filter(
+                        transfer.host_pool,
+                        transfer.host_indices,
+                        transfer.device_indices,
+                    )
+                    if host_indices.numel() == 0:
+                        continue
+                    transfer = transfer._replace(
+                        host_indices=host_indices, device_indices=device_indices
+                    )
                 transfer.host_pool.backup_from_device_all_layer_physical(
                     transfer.device_pool,
                     transfer.host_indices,

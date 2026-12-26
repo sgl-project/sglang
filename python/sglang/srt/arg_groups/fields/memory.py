@@ -134,6 +134,21 @@ class Memory(msgspec.Struct):
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",
     ] = 0.8
+    hicache_share_host_pool: A[
+        bool,
+        "Keep one host KV pool per node and map it in every tensor-parallel rank, instead of one pool per rank. Valid only when all ranks hold identical KV pages (a model with a single, replicated KV head), on one node, with the cache mode, no storage backend and a write-through policy. --hicache-size is then the size of the one shared pool, times --hicache-share-host-pool-multiplier. Recurrent-state host pools stay private to each rank.",
+    ] = False
+    hicache_share_host_pool_multiplier: A[
+        int,
+        "With --hicache-share-host-pool, the shared pool holds this many times --hicache-size. Without sharing each rank stores its own copy, so 1 keeps the cache capacity and divides host memory by the TP size, and larger values spend the saved memory on capacity.",
+    ] = 1
+    hicache_share_host_pool_numa: A[
+        str,
+        Arg(
+            help="Placement of the shared host pool across NUMA nodes: interleave its pages over every node the process may use, or leave placement to the process memory policy. Interleaving keeps one socket from running out of memory at a large pool size.",
+            choices=["interleave", "default"],
+        ),
+    ] = "interleave"
     hicache_write_policy: A[
         str,
         Arg(

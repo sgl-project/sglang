@@ -36,7 +36,10 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
-from sglang.srt.mem_cache.pool_host.common import get_allocator_type
+from sglang.srt.mem_cache.pool_host.common import (
+    SHARED_ALLOCATOR_TYPE,
+    get_allocator_type,
+)
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
@@ -154,9 +157,15 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    share_across_ranks: bool = False,
 ):
     host_input = kv_pool.get_device_pool_infos()[0].buffer_info
     use_mla = isinstance(host_input, MLABufferInfo)
+    if share_across_ranks and use_mla:
+        raise ValueError(
+            "--hicache-share-host-pool does not apply to MLA pools, which "
+            "already deduplicate their host cache across ranks."
+        )
     if use_mla:
         kv_host_pool_cls, mha_kwargs = MLATokenToKVPoolHost, {}
         # An fp8 DSA store is wider than kv_lora_rank + qk_rope_head_dim. NPU bf16
@@ -216,7 +225,9 @@ def build_kv_host_pool(
         get_memory().hicache_size if host_size is None else host_size,
         page_size,
         get_memory().hicache_mem_layout,
-        allocator_type=_get_allocator_type(),
+        allocator_type=(
+            SHARED_ALLOCATOR_TYPE if share_across_ranks else _get_allocator_type()
+        ),
         pool_label=pool_label,
         io_backend=get_memory().hicache_io_backend,
         **kwargs,
@@ -1560,6 +1571,7 @@ def build_hybrid_mamba_stack(
         page_size=params.page_size,
         host_size=kv_host_size,
         mtp_draft_device_pools=config.packed_draft_device_pools,
+        share_across_ranks=get_memory().hicache_share_host_pool,
     )
     entries = _build_pool_entries(config=config, root_host_pool=kv_host_pool) + [
         _mamba_entry(
@@ -1910,6 +1922,7 @@ def build_unified_host_stack(
 
 def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
     root_host_pool = build_kv_host_pool(
+        share_across_ranks=get_memory().hicache_share_host_pool,
         kv_pool=config.root,
         page_size=config.transfer_page_size,
         mtp_draft_device_pools=config.packed_draft_device_pools,
@@ -1982,7 +1995,12 @@ def _build_qsa_indexer_host_pool(
         layout=root_host_pool.layout,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
-        allocator_type=_get_allocator_type(),
+        # Index keys ride the KV slots, so they share the KV pool's buffer.
+        allocator_type=(
+            SHARED_ALLOCATOR_TYPE
+            if getattr(root_host_pool, "shares_host_buffer", False)
+            else _get_allocator_type()
+        ),
     )
 
 
@@ -2004,7 +2022,12 @@ def _build_sdsa_indexer_host_pool(
         layout=root_host_pool.layout,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
-        allocator_type=_get_allocator_type(),
+        # Index keys ride the KV slots, so they share the KV pool's buffer.
+        allocator_type=(
+            SHARED_ALLOCATOR_TYPE
+            if getattr(root_host_pool, "shares_host_buffer", False)
+            else _get_allocator_type()
+        ),
     )
 
 
