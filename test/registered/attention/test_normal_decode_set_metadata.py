@@ -434,6 +434,215 @@ class TestNormalDecodeSetMetadata(CustomTestCase):
             )
         )
 
+    def test_batch_size_zero_early_return(self):
+        """Test B=0 early return without launching the kernel."""
+        cache_seqlens_int32 = torch.zeros(0, dtype=torch.int32, device=self.device)
+        cu_seqlens_k = torch.zeros(1, dtype=torch.int32, device=self.device)
+        page_table = torch.zeros((0, 8), dtype=torch.int32, device=self.device)
+        req_to_token = torch.zeros((0, 8), dtype=torch.int32, device=self.device)
+        req_pool_indices = torch.zeros(0, dtype=torch.int32, device=self.device)
+        seq_lens = torch.zeros(0, dtype=torch.int64, device=self.device)
+
+        normal_decode_set_metadata(
+            cache_seqlens_int32,
+            cu_seqlens_k,
+            page_table,
+            req_to_token,
+            req_pool_indices,
+            8,
+            seq_lens,
+            0,
+            16,
+        )
+
+        self.assertEqual(page_table.numel(), 0)
+        self.assertEqual(cu_seqlens_k.sum().item(), 0)
+
+    def test_batch_size_300_vectorized_cumsum(self):
+        """Test 256-chunk vectorized cumsum with B=300 (multi-chunk)."""
+        test_data = self._create_test_data(
+            batch_size=300, max_seq_len=257, page_size=16, has_swa=False
+        )
+        expected_cache = test_data["seq_lens"].to(torch.int32)
+        ref_cu = torch.zeros(301, dtype=torch.int32, device=self.device)
+        ref_cu[1:] = torch.cumsum(expected_cache, dim=0, dtype=torch.int32)
+
+        normal_decode_set_metadata(
+            test_data["cache_seqlens_int32"],
+            test_data["cu_seqlens_k"],
+            test_data["page_table"],
+            test_data["req_to_token"],
+            test_data["req_pool_indices"],
+            test_data["max_seq_pages"],
+            test_data["seq_lens"],
+            0,
+            16,
+        )
+
+        self.assertTrue(
+            torch.equal(test_data["cache_seqlens_int32"], expected_cache),
+            f"cache_seqlens_int32 mismatch. Got:\n{test_data['cache_seqlens_int32']}",
+        )
+        self.assertTrue(
+            torch.equal(test_data["cu_seqlens_k"], ref_cu),
+            f"cu_seqlens_k mismatch. Got:\n{test_data['cu_seqlens_k']}",
+        )
+
+    def test_zero_tail_exact_zeroing(self):
+        """Test zero_tail=True zeroes slots up to max_seq_pages exactly."""
+        page_size = 16
+        test_data = self._create_test_data(
+            batch_size=4, max_seq_len=256, page_size=page_size, has_swa=False
+        )
+        test_data["seq_lens"] = torch.tensor(
+            [1, 33, 65, 129], dtype=torch.int64, device=self.device
+        )
+        max_seq_pages = test_data["max_seq_pages"]
+        test_data["page_table"].fill_(1)
+
+        normal_decode_set_metadata(
+            test_data["cache_seqlens_int32"],
+            test_data["cu_seqlens_k"],
+            test_data["page_table"],
+            test_data["req_to_token"],
+            test_data["req_pool_indices"],
+            max_seq_pages,
+            test_data["seq_lens"],
+            0,
+            page_size,
+            zero_tail=True,
+        )
+
+        live_pages = (
+            test_data["seq_lens"].to(torch.int32) + page_size - 1
+        ) // page_size
+        for row in range(4):
+            tail = test_data["page_table"][row, live_pages[row].item() : max_seq_pages]
+            self.assertTrue(
+                torch.equal(tail, torch.zeros_like(tail)),
+                f"tail not zeroed at row={row}: {tail}",
+            )
+            self.assertTrue(
+                torch.all(test_data["page_table"][row, max_seq_pages:] == 1),
+                f"headroom overwritten at row={row}",
+            )
+
+    def test_bounded_grid_max_seq_pages_32768(self):
+        """Test bounded grid-stride over column tiles at max_seq_pages=32768."""
+        test_data = self._create_test_data(
+            batch_size=128, max_seq_len=32768, page_size=1, has_swa=False
+        )
+        max_seq_pages = test_data["page_table"].shape[1]
+        ref_page_table = test_data["page_table"].clone()
+        page_indices = test_data["req_to_token"][
+            test_data["req_pool_indices"][:, None],
+            torch.arange(0, max_seq_pages, device=self.device)[None, :],
+        ]
+        ref_page_table[:, :max_seq_pages].copy_(page_indices)
+
+        normal_decode_set_metadata(
+            test_data["cache_seqlens_int32"],
+            test_data["cu_seqlens_k"],
+            test_data["page_table"],
+            test_data["req_to_token"],
+            test_data["req_pool_indices"],
+            max_seq_pages,
+            test_data["seq_lens"],
+            0,
+            1,
+        )
+
+        live_mask = page_table_live_mask(
+            test_data["seq_lens"], 0, 1, max_seq_pages, max_seq_pages
+        )
+        self.assertTrue(
+            torch.equal(
+                test_data["page_table"][:, :max_seq_pages][live_mask],
+                ref_page_table[:, :max_seq_pages][live_mask],
+            )
+        )
+
+    def test_v2p_translation(self):
+        """Test virtual-to-physical page mapping on the fused kernel."""
+        page_size = 16
+        test_data = self._create_test_data(
+            batch_size=8, max_seq_len=256, page_size=page_size, has_swa=False
+        )
+        max_seq_pages = test_data["max_seq_pages"]
+        v2p = torch.randperm(2000, device=self.device).int()
+        tokens = test_data["req_to_token"][:, : max_seq_pages * page_size : page_size]
+        expected = v2p[tokens // page_size]
+
+        normal_decode_set_metadata(
+            test_data["cache_seqlens_int32"],
+            test_data["cu_seqlens_k"],
+            test_data["page_table"],
+            test_data["req_to_token"],
+            test_data["req_pool_indices"],
+            max_seq_pages,
+            test_data["seq_lens"],
+            0,
+            page_size,
+            full_v2p=v2p,
+        )
+
+        live_mask = page_table_live_mask(
+            test_data["seq_lens"],
+            0,
+            page_size,
+            max_seq_pages,
+            max_seq_pages,
+        )
+        self.assertTrue(
+            torch.equal(
+                test_data["page_table"][:, :max_seq_pages][live_mask],
+                expected[live_mask],
+            )
+        )
+
+    def test_as_strided_int64_offset(self):
+        """Test int64 row-offset arithmetic on a >2 GiB as_strided pool."""
+        page_size = 1
+        num_live = 16
+        stride = 2**31 - 8
+        storage = torch.empty(2**31 + 4096, dtype=torch.int8, device=self.device)
+        try:
+            req_to_token = torch.as_strided(storage, (2, 8), (stride, 1))
+            storage[stride : stride + num_live] = torch.arange(
+                1, num_live + 1, dtype=torch.int8, device=self.device
+            )
+            seq_lens = torch.tensor([num_live], dtype=torch.int64, device=self.device)
+            cache_seqlens_int32 = torch.zeros(1, dtype=torch.int32, device=self.device)
+            cu_seqlens_k = torch.zeros(2, dtype=torch.int32, device=self.device)
+            page_table = torch.zeros((1, 32), dtype=torch.int32, device=self.device)
+            req_pool_indices = torch.tensor([1], dtype=torch.int32, device=self.device)
+
+            normal_decode_set_metadata(
+                cache_seqlens_int32,
+                cu_seqlens_k,
+                page_table,
+                req_to_token,
+                req_pool_indices,
+                num_live,
+                seq_lens,
+                0,
+                page_size,
+                skip_page_table=False,
+            )
+
+            expected = torch.arange(
+                1, num_live + 1, dtype=torch.int32, device=self.device
+            )
+            self.assertTrue(torch.equal(page_table[0, :num_live], expected))
+            expected_cu = torch.tensor(
+                [0, num_live], dtype=torch.int32, device=self.device
+            )
+            self.assertTrue(torch.equal(cu_seqlens_k, expected_cu))
+        finally:
+            del storage
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
