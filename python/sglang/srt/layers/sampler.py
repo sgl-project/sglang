@@ -936,20 +936,21 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     top-k, top-p, and min-p remove. Pass top_ps=None when the supplied ranks
     already account for top-p."""
     probs_sum = torch.cumsum(probs_sort, dim=-1) if top_ps is not None else None
-    probs_sort[
+    probs_sort.masked_fill_(
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
-        >= top_ks.view(-1, 1)
-    ] = 0.0
+        >= top_ks.view(-1, 1),
+        0.0,
+    )
     if top_ps is not None:
         # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
         # sum, i.e. exactly the operand the subtraction below used to allocate.
         probs_sum.sub_(probs_sort)
-        probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+        probs_sort.masked_fill_(probs_sum > top_ps.view(-1, 1), 0.0)
         del probs_sum
 
     if need_min_p_sampling:
         min_p_thresholds = probs_sort[:, 0] * min_ps
-        probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
+        probs_sort.masked_fill_(probs_sort < min_p_thresholds.view(-1, 1), 0.0)
 
 
 def top_k_top_p_min_p_sampling_from_probs_torch(
