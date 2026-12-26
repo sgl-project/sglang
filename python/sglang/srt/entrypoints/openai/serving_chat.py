@@ -156,6 +156,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
 from sglang.srt.observability.req_time_stats import monotonic_time
+from sglang.srt.parser.answer_frame import MuseAnswerFrame
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
@@ -321,7 +322,7 @@ def _incomplete_tool_call_indices(parser) -> set[int]:
     return getattr(detector, "incomplete_tool_call_indices", set())
 
 
-def normalize_tool_content(role: str, content):
+def normalize_tool_content(role: str, content, *, separator: str = " "):
     """Normalize tool message content from OpenAI array format to plain string.
 
     OpenAI clients may send tool content as a list of content parts
@@ -339,7 +340,7 @@ def normalize_tool_content(role: str, content):
     )
     if is_openai_text_parts:
         text_parts = [p.get("text", "") if isinstance(p, dict) else p for p in parts]
-        return " ".join(text_parts)
+        return separator.join(text_parts)
     return content
 
 
@@ -1445,6 +1446,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
             and self.tokenizer_manager.model_config.hf_config.model_type == "gigachat4"
         )
+        # Glimmer's render_content concatenates adjacent text parts verbatim.
+        hf_config = getattr(self.tokenizer_manager.model_config, "hf_config", None)
+        self._tool_text_separator = (
+            "" if getattr(hf_config, "model_type", None) == "muse_glimmer" else " "
+        )
         self.is_qwen4_tokenizer = any(
             cls.__name__.startswith("Qwen4Tokenizer")
             for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
@@ -1590,7 +1596,7 @@ class OpenAIServingChat(OpenAIServingBase):
         If continue_final_message is enabled and the last message is from assistant,
         extract its content and remove it from the message list.
         Otherwise, convert a final text reply to a user message only when
-        it has no reasoning_content for the template to render.
+        it has neither reasoning_content nor an explicit recipient.
 
         Only processes text-based content (strings), ignoring multimodal content (lists).
 
@@ -1605,15 +1611,22 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         assistant_prefix = None
         if messages and messages[-1].get("role") == "assistant":
-            last_content = messages[-1].get("content")
+            last = messages[-1]
+            last_content = last.get("content")
             # Only process string content, ignore multimodal content (lists)
             if isinstance(last_content, str):
                 if request.continue_final_message:
                     # Extract content and remove the assistant message
                     assistant_prefix = last_content
+                    if self.reasoning_parser == "muse" and last.get("recipient"):
+                        assistant_prefix = MuseAnswerFrame.with_recipient(
+                            last["recipient"], last_content
+                        )
                     request._continuation_prefix = assistant_prefix
                     messages = messages[:-1]
-                elif messages[-1].get("reasoning_content") is None:
+                elif last.get("reasoning_content") is None and not last.get(
+                    "recipient"
+                ):
                     # Convert the last assistant message to user message
                     messages[-1] = {"role": "user", "content": last_content}
         return messages, assistant_prefix
@@ -1749,6 +1762,11 @@ class OpenAIServingChat(OpenAIServingBase):
         encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
         if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
             encoded = encoded[1:]
+        if self.reasoning_parser == "muse":
+            opener = MuseAnswerFrame.continued_answer_opener(
+                prompt_ids, assistant_prefix
+            )
+            encoded = opener + encoded
         return prompt_ids + encoded
 
     def _resolve_inline_system_support(self) -> bool:
@@ -3759,7 +3777,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 if not self.is_gigachat4:
                     processed_msg["content"] = normalize_tool_content(
-                        processed_msg["role"], processed_msg.get("content")
+                        processed_msg["role"],
+                        processed_msg.get("content"),
+                        separator=self._tool_text_separator,
                     )
 
                 openai_compatible_messages.append(processed_msg)
@@ -3865,7 +3885,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     raise ValueError(str(template_error)) from template_error
 
             # Append assistant prefix if continue_final_message is enabled
-            if assistant_prefix:
+            if assistant_prefix or (
+                assistant_prefix == "" and self.reasoning_parser == "muse"
+            ):
                 prompt_ids = self._append_assistant_prefix_to_prompt_ids(
                     prompt_ids, assistant_prefix
                 )

@@ -778,6 +778,9 @@ class ChatCompletionMessageGenericParam(BaseModel):
     )
     tool_call_id: Optional[str] = None
     name: Optional[str] = None
+    # Muse uses these fields to route assistant messages and close a turn.
+    recipient: Optional[str] = None
+    end_turn: Optional[bool] = None
     phase: Optional[Literal["commentary", "final_answer"]] = None
     reasoning_content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
