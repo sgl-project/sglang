@@ -16,10 +16,29 @@ def _copy_mla_rows_into_pack_kernel(
     layer_id = tl.program_id(0)
     block_id = tl.program_id(1)
     metadata_offset = layer_id * 4
-    src = tl.load(src_metadata + metadata_offset).to(pack.dtype)
+    src_address = tl.load(src_metadata + metadata_offset)
+    src = src_address.to(pack.dtype)
     row_nbytes = tl.load(src_metadata + metadata_offset + 1)
     pack_offset = tl.load(src_metadata + metadata_offset + 2)
     src_row_stride = tl.load(src_metadata + metadata_offset + 3)
+
+    # Byte data with an 8-byte-aligned source, destination, width, and
+    # stride copies as int64 words. Other layers keep the byte path below.
+    if pack.dtype.element_ty == tl.uint8:
+        dst = pack + pack_offset
+        if ((src_address | dst.to(tl.int64) | row_nbytes | src_row_stride) & 7) == 0:
+            words = row_nbytes // 8
+            positions = block_id * (BLOCK_SIZE // 8) + tl.arange(0, BLOCK_SIZE // 8)
+            mask = positions < num_rows * words
+            src_row = tl.load(row_indices + positions // words, mask=mask, other=0)
+            src_words = src_address.to(tl.pointer_type(tl.int64))
+            dst_words = dst.to(tl.pointer_type(tl.int64))
+            values = tl.load(
+                src_words + src_row * (src_row_stride // 8) + positions % words,
+                mask=mask,
+            )
+            tl.store(dst_words + positions, values, mask=mask)
+            return
 
     offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     layer_nbytes = num_rows * row_nbytes
