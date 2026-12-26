@@ -1,3 +1,5 @@
+import re
+
 from sglang.srt.entrypoints.openai.protocol import ToolChoice
 from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallItem
 from sglang.srt.function_call.glm47_moe_detector import (
@@ -10,31 +12,41 @@ from sglang.srt.utils.json_response import loads_json
 
 
 class IQuestQ1Detector(Glm47MoeDetector):
+    # A literal opening tag alone doesn't establish a new call inside a value.
+    _call_header = re.compile(
+        r"<iquest_tool_call>\s*[^<\s]+\s*(?:<arg_key>|</iquest_tool_call>)"
+    )
+
     def __init__(self):
         super().__init__()
         self.bot_token = "<iquest_tool_call>"
         self.eot_token = "</iquest_tool_call>"
         self._inside_call = False
 
-    def _find_call_end(self, text, tools, begin=0):
+    def _find_call_end(self, text: str, tools, begin: int = 0) -> int:
         search = begin
         while (end := text.find(self.eot_token, search)) >= 0:
             value = text.rfind("<arg_value>", search, end)
             if value < 0 or text.find("</arg_value>", value, end) >= 0:
                 return end
 
-            # A string can contain the call delimiter. A malformed argument
-            # must not consume the next call or delay a non-string fallback.
+            # A union or an unspecified type can still admit a string. Only
+            # fall back immediately when the schema fixes a non-string type.
             key_start = text.rfind("<arg_key>", search, value)
+            if key_start < 0:
+                return end
             key_end = text.find("</arg_key>", key_start, value)
             if key_end < 0:
                 return end
             key = text[key_start + len("<arg_key>") : key_end].strip()
             name = text[begin : text.find("<arg_key>", begin, value)].strip()
-            if get_argument_type(name, key, tools) != "string":
+            arg_type = get_argument_type(
+                func_name=name, arg_key=key, defined_tools=tools
+            )
+            if arg_type not in (None, "string"):
                 return end
             close = text.find("</arg_value>", end)
-            if text.find(self.bot_token, end, close if close >= 0 else None) >= 0:
+            if self._call_header.search(text, end, close if close >= 0 else len(text)):
                 return end
             if close < 0:
                 return -1
@@ -66,7 +78,7 @@ class IQuestQ1Detector(Glm47MoeDetector):
         search = 0
         while (start := text.find(self.bot_token, search)) >= 0:
             begin = start + len(self.bot_token)
-            end = self._find_call_end(text, tools, begin)
+            end = self._find_call_end(text=text, tools=tools, begin=begin)
             if end < 0:
                 break
             action = self._parse_body(text[begin:end], tools)
@@ -100,7 +112,7 @@ class IQuestQ1Detector(Glm47MoeDetector):
                 normal.append(self._buffer[:start])
                 self._buffer = self._buffer[start + len(self.bot_token) :]
                 self._inside_call = True
-            end = self._find_call_end(self._buffer, tools)
+            end = self._find_call_end(text=self._buffer, tools=tools)
             if end < 0:
                 break
             body = self._buffer[:end]

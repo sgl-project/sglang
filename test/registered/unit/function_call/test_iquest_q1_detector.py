@@ -86,10 +86,15 @@ class TestIQuestQ1Detector(CustomTestCase):
 
     def test_literal_call_end_in_string_argument(self):
         """A quoted end tag must survive chunk boundaries and subsequent calls."""
-        code = "print('</iquest_tool_call>')"
+        self.tools[0].function.parameters["properties"]["note"] = {
+            "type": ["string", "null"]
+        }
+        code = "print('</iquest_tool_call>', '<iquest_tool_call>')"
+        note = "The end tag is </iquest_tool_call>."
         wire = (
             "<iquest_tool_call>run<arg_key>count</arg_key><arg_value>2</arg_value>"
-            f"<arg_key>code</arg_key><arg_value>{code}</arg_value></iquest_tool_call>"
+            f"<arg_key>code</arg_key><arg_value>{code}</arg_value>"
+            f"<arg_key>note</arg_key><arg_value>{note}</arg_value></iquest_tool_call>"
             "between<iquest_tool_call>run</iquest_tool_call>"
         )
         parser = FunctionCallParser(self.tools, "iquest_q1")
@@ -97,7 +102,7 @@ class TestIQuestQ1Detector(CustomTestCase):
         self.assertEqual(text, "between")
         self.assertEqual(
             [json.loads(call.parameters) for call in calls],
-            [{"count": 2, "code": code}, {}],
+            [{"count": 2, "code": code, "note": note}, {}],
         )
         for split in range(len(wire) + 1):
             with self.subTest(split=split):
