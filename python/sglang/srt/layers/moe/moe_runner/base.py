@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     )
 
 
-def moe_output_buffer_ctx(buf: torch.Tensor):
-    """Provide the MoE output buffer for the current forward scope."""
+def moe_output_buffer_ctx(buf: Optional[torch.Tensor]):
+    """Provide a reusable MoE output buffer, or disable reuse for this scope."""
 
     return get_forward().scoped(moe_output_buffer=buf)
 
