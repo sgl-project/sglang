@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,6 +22,9 @@ from sglang.multimodal_gen.runtime.layers.attention import build_varlen_mask_met
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
 )
 from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
     maybe_nvtx_range,
@@ -48,6 +52,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
+from sglang.srt.utils import is_gfx95_supported
 
 SEQUENCE_PADDING_INDICATOR = -1
 OUTPUT_IMAGE_INDICATOR = 2
@@ -742,7 +747,14 @@ class Ideogram4DecodingStage(PipelineStage):
         z = z.permute(0, 5, 1, 3, 2, 4).contiguous()
         z = z.view(batch_size, ae_channels, grid_h * patch, grid_w * patch)
         vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
-        with self.use_declared_component(component_name="vae", module=self.vae) as vae:
+        with (
+            self.use_declared_component(component_name="vae", module=self.vae) as vae,
+            (
+                use_vae_decode_quality(vae, batch.sampling_params.quality)
+                if is_gfx95_supported()
+                else nullcontext()
+            ),
+        ):
             z = z.to(vae_dtype)
             decoded = vae.decode(z)
             frames = _ensure_tensor_decode_output(decoded)
@@ -759,6 +771,31 @@ class Ideogram4DecodingStage(PipelineStage):
     @staticmethod
     def _normalize_pixels(frames):
         return (frames / 2 + 0.5).clamp(0, 1)
+
+
+def _dilate_ellipse(mask: np.ndarray, size: int) -> np.ndarray:
+    """Dilate a binary mask by an odd-sized OpenCV ellipse."""
+    import cv2
+
+    # Each row is a centered run. Reuse one horizontal dilation for all
+    # offsets of the same width, keeping only one temporary mask at a time.
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    height = mask.shape[0]
+    shifts: dict[int, list[int]] = {}
+    for row, width in enumerate(kernel.sum(1).tolist()):
+        shift = row - size // 2
+        if abs(shift) < height:
+            shifts.setdefault(width, []).append(shift)
+
+    out = np.zeros_like(mask)
+    for width, offsets in shifts.items():
+        run = cv2.dilate(mask, np.ones((1, width), np.uint8))
+        for shift in offsets:
+            if shift >= 0:
+                out[: height - shift] |= run[shift:]
+            else:
+                out[-shift:] |= run[: height + shift]
+    return out
 
 
 class Ideogram46DecodingStage(Ideogram4DecodingStage):
@@ -811,8 +848,7 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
         alpha = np.clip(1 - dist / 60.0, 0, 1)
         alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
         if changed.any():
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
-            ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+            ring = _dilate_ellipse(changed, 121).astype(bool) & ~changed.astype(bool)
             if ring.sum() > 50:
                 lab = cv2.cvtColor(out / 255, cv2.COLOR_RGB2LAB)
                 ref_lab = cv2.cvtColor(ref / 255, cv2.COLOR_RGB2LAB)

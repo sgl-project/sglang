@@ -946,15 +946,20 @@ class TestIdeogram4(unittest.TestCase):
 
     def test_ideogram_attention_backend_is_declared_by_runtime_model(self):
         import sglang.multimodal_gen.runtime.server_args as server_args_module
+        from sglang.srt.utils import is_gfx95_supported
 
         config = Ideogram4DiTConfig()
+        expected = {
+            AttentionBackendEnum.FA,
+            AttentionBackendEnum.TORCH_SDPA,
+            AttentionBackendEnum.AMX_ATTN,
+        }
+        if is_gfx95_supported():
+            expected.update(
+                {AttentionBackendEnum.AITER, AttentionBackendEnum.AITER_QUANT}
+            )
         self.assertEqual(
-            Ideogram4Transformer2DModel._supported_attention_backends,
-            {
-                AttentionBackendEnum.FA,
-                AttentionBackendEnum.TORCH_SDPA,
-                AttentionBackendEnum.AMX_ATTN,
-            },
+            Ideogram4Transformer2DModel._supported_attention_backends, expected
         )
         prev_args = server_args_module._global_server_args
         try:
@@ -1895,6 +1900,75 @@ def test_decode_reuses_uploaded_latent_constants():
     torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
     # the second request scales with the first request's device tensors
     assert stats[0] is stats[1]
+
+
+def test_w8a8_fp16_avoids_bf16_only_rowwise_gemm():
+    from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX95
+
+    if not USE_AITER_GFX95:
+        pytest.skip("requires gfx950 with aiter")
+
+    layer = WeightOnlyFP8Linear(256, 128, bias=False, enable_fused_w8a8=True).cuda()
+    layer.weight.data = torch.ones(128, 256, device="cuda").to(FP8_WEIGHT_DTYPE)
+    layer.weight_scale.fill_(0.5)
+    x = torch.ones(1, 37, 256, device="cuda", dtype=torch.float16)
+    expected = torch.full((1, 37, 128), 128.0, device="cuda", dtype=x.dtype)
+    torch.testing.assert_close(layer(x), expected)
+
+
+def test_w8a8_shared_projection_tracks_reloaded_weights():
+    from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
+        w8a8_shared_input_gemm,
+    )
+    from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX95
+
+    if not USE_AITER_GFX95:
+        pytest.skip("requires gfx950 with aiter")
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 17, 256, device="cuda", dtype=torch.bfloat16)
+    pair = [
+        WeightOnlyFP8Linear(256, 128, bias=False, enable_fused_w8a8=True).cuda()
+        for _ in range(2)
+    ]
+    for layer in pair:
+        layer.weight.data = torch.randn(128, 256, device="cuda").to(FP8_WEIGHT_DTYPE)
+        layer.weight_scale.uniform_(0.01, 0.1)
+
+    def check():
+        expected = torch.cat([layer(x) for layer in pair], dim=-1)
+        actual = w8a8_shared_input_gemm(pair, x)
+        torch.testing.assert_close(actual, expected)
+
+    check()
+    # A reload can replace just one projection's storage after packing.
+    pair[1].weight.data = torch.zeros_like(pair[1].weight)
+    check()
+
+
+def test_snapback_dilation_matches_cv2_ellipse():
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ideogram import (
+        _dilate_ellipse,
+    )
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
+    rng = np.random.default_rng(0)
+    masks = [
+        np.zeros((256, 384), np.uint8),
+        np.pad(np.ones((1, 1), np.uint8), ((8, 4), (9, 91))),
+        np.pad(np.ones((1, 1), np.uint8), ((0, 300), (0, 200))),
+    ]
+    masks += [
+        (rng.random((h, w)) < p).astype(np.uint8)
+        for h, w, p in ((640, 512, 1e-4), (300, 700, 0.01))
+    ]
+    for mask in masks:
+        np.testing.assert_array_equal(
+            _dilate_ellipse(mask, 121), cv2.dilate(mask, kernel)
+        )
 
 
 if __name__ == "__main__":

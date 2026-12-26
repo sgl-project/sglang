@@ -73,6 +73,24 @@ def test_aten_head_rmsnorm_rope_matches_rms_norm_then_rotary_embedding(rot_dim):
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("tokens", [37, 513])
+def test_aten_rms_norm_rocm_weight_matches_aten(tokens):
+    from sglang.kernels.ops.diffusion import (
+        aten_rms_norm_rocm,
+        can_use_aten_rms_norm_rocm,
+    )
+
+    torch.cuda.manual_seed(0)
+    # q of a fused [B, S, 3, H, D] QKV, as Ideogram's attention normalizes it
+    qkv = (torch.randn(1, tokens, 3, 18, 256, device=DEVICE) * 5).bfloat16()
+    q = qkv[:, :, 0]
+    weight = (1 + 0.3 * torch.randn(256, device=DEVICE)).bfloat16()
+    assert can_use_aten_rms_norm_rocm(q)
+    expected = F.rms_norm(q, (256,), weight, 1e-5)
+    assert torch.equal(aten_rms_norm_rocm(q, 1e-5, weight), expected)
+    assert torch.equal(aten_rms_norm_rocm(q, 1e-5), F.rms_norm(q, (256,), None, 1e-5))
+
+
 def test_aten_head_rmsnorm_guards():
     from sglang.kernels.ops.diffusion import can_use_aten_head_rmsnorm
 
