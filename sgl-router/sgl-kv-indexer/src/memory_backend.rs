@@ -8,8 +8,8 @@
 //! with another server, and lost when the process exits.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tonic::Status;
 
 use crate::pb::{
@@ -55,6 +55,18 @@ struct WorkerRecord {
     /// Number of non-legacy component placements. A spec-less worker can use
     /// the derived fast path only while this is zero.
     component_placement_count: usize,
+    /// Assigned from `State::next_invalidation_generation` on whole-worker
+    /// invalidations (`CLEAR_ALL_AT_TIER` or address/spec changes). Chunked
+    /// prefix scans freeze any candidate whose generation advances mid-scan so
+    /// a query never stitches a phantom prefix across a concurrent clear or
+    /// worker restart.
+    invalidation_generation: u64,
+    /// Monotonically incremented on each per-block `REVOKE` or component-mask
+    /// shrink for this worker, paired with a bounded ring of recent invalidated
+    /// hashes so chunked scans only freeze when an already-scanned prefix hash
+    /// was invalidated (or the ring overflowed).
+    revoke_seq: u64,
+    recent_revokes: VecDeque<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +74,9 @@ struct State {
     blocks: HashMap<i64, BlockRecord>,
     workers: HashMap<String, WorkerRecord>,
     hit_counts: HashMap<i64, u64>,
+    /// Global monotonic counter for `WorkerRecord::invalidation_generation` so
+    /// a recreated worker record cannot collide with an earlier generation.
+    next_invalidation_generation: u64,
 }
 
 struct WorkerView {
@@ -77,6 +92,9 @@ struct PrefixCandidate {
     worker_id: String,
     address: String,
     scanner: WorkerPrefixScanner,
+    expected_generation: u64,
+    expected_revoke_seq: u64,
+    frozen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +102,16 @@ enum FastPathKind {
     Legacy,
     FullOnly { tier_mask: u32 },
 }
+
+/// Per-acquisition limits for the component-aware prefix scan slow path:
+/// each read guard scans at most `PREFIX_SCAN_MAX_CHUNK_BLOCKS` blocks and
+/// stops early once `PREFIX_SCAN_WORK_BUDGET` placement/candidate visits have
+/// been performed (always scanning at least one block per acquisition for
+/// forward progress).
+const PREFIX_SCAN_MAX_CHUNK_BLOCKS: usize = 128;
+const PREFIX_SCAN_WORK_BUDGET: usize = 8_192;
+const MAX_RECENT_REVOKES: usize = 256;
+const MAX_TRACKED_SCANNED_HASHES: usize = 16_384;
 
 /// Single-process, soft-state KV placement index.
 #[derive(Debug, Default)]
@@ -96,23 +124,19 @@ impl InMemoryKvIndexerBackend {
         Self::default()
     }
 
-    fn read_state(&self) -> Result<RwLockReadGuard<'_, State>, Status> {
-        self.state
-            .read()
-            .map_err(|_| Status::internal("in-memory backend lock poisoned"))
+    async fn read_state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().await
     }
 
-    fn write_state(&self) -> Result<RwLockWriteGuard<'_, State>, Status> {
-        self.state
-            .write()
-            .map_err(|_| Status::internal("in-memory backend lock poisoned"))
+    async fn write_state(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().await
     }
 
-    fn apply(
+    async fn apply(
         &self,
         req: ApplyExternalKvBatchRequest,
     ) -> Result<ApplyExternalKvBatchResponse, Status> {
-        let mut state = self.write_state()?;
+        let mut state = self.write_state().await;
         let worker_id = req.worker_id;
 
         validate_actions(&state, &req.actions)?;
@@ -121,8 +145,13 @@ impl InMemoryKvIndexerBackend {
 
         // Address and spec are snapshots carried on every batch. Empty address
         // makes the worker unroutable; absent spec returns it to legacy mode.
+        let mut worker_invalidated = false;
         {
+            let is_new = !state.workers.contains_key(&worker_id);
             let worker = state.workers.entry(worker_id.clone()).or_default();
+            if is_new || worker.address != req.worker_address || worker.spec != req.cache_spec {
+                worker_invalidated = true;
+            }
             worker.address = req.worker_address;
             worker.spec = req.cache_spec;
         }
@@ -130,6 +159,7 @@ impl InMemoryKvIndexerBackend {
         let mut dirty_roots = Vec::new();
         let mut reported_chains = Vec::new();
         let mut revoked_hashes = Vec::new();
+        let mut block_invalidations = Vec::new();
         // Only a fast-path worker identity change requires a full recompute.
         // REPORT, REVOKE, and CLEAR enqueue their affected hashes directly.
         let mut recompute_from_graph_roots = false;
@@ -169,6 +199,11 @@ impl InMemoryKvIndexerBackend {
                             .or_default()
                             .placements
                             .insert((worker_id.clone(), action.tier), mask);
+                        if old_mask
+                            .is_some_and(|prev| prev != mask && (prev == 0 || (prev & !mask) != 0))
+                        {
+                            block_invalidations.push(hash);
+                        }
                         adjust_component_placement_count(
                             &mut state,
                             &worker_id,
@@ -195,12 +230,15 @@ impl InMemoryKvIndexerBackend {
                 }
                 Ok(ExternalKvActionType::ActionRevoke) => {
                     for hash in action.hashes {
-                        revoke_one(&mut state, &worker_id, &hash, action.tier);
+                        if revoke_one(&mut state, &worker_id, &hash, action.tier) {
+                            block_invalidations.push(hash);
+                        }
                         dirty_roots.push(hash);
                         revoked_hashes.push(hash);
                     }
                 }
                 Ok(ExternalKvActionType::ActionClearAllAtTier) => {
+                    worker_invalidated = true;
                     let hashes = state
                         .workers
                         .get(&worker_id)
@@ -240,6 +278,24 @@ impl InMemoryKvIndexerBackend {
             }
         }
         recompute_worker_subtrees(&mut state, &worker_id, dirty_roots);
+        if worker_invalidated {
+            state.next_invalidation_generation = state.next_invalidation_generation.wrapping_add(1);
+            let next_gen = state.next_invalidation_generation;
+            if let Some(worker) = state.workers.get_mut(&worker_id) {
+                worker.invalidation_generation = next_gen;
+            }
+        }
+        if !block_invalidations.is_empty() {
+            if let Some(worker) = state.workers.get_mut(&worker_id) {
+                for hash in block_invalidations {
+                    worker.revoke_seq = worker.revoke_seq.wrapping_add(1);
+                    if worker.recent_revokes.len() == MAX_RECENT_REVOKES {
+                        worker.recent_revokes.pop_front();
+                    }
+                    worker.recent_revokes.push_back(hash);
+                }
+            }
+        }
         for hash in revoked_hashes {
             prune_empty_leaf(&mut state, hash);
         }
@@ -247,10 +303,13 @@ impl InMemoryKvIndexerBackend {
         Ok(ApplyExternalKvBatchResponse {})
     }
 
-    fn do_match(&self, req: MatchExternalKvRequest) -> Result<MatchExternalKvResponse, Status> {
+    async fn do_match(
+        &self,
+        req: MatchExternalKvRequest,
+    ) -> Result<MatchExternalKvResponse, Status> {
         let hashes = dedup_preserve_order(&req.hashes);
         let workers = if req.count_as_hit {
-            let mut state = self.write_state()?;
+            let mut state = self.write_state().await;
             let (workers, matched_hashes) = Self::collect_worker_views(&state, &hashes, false);
             for hash in matched_hashes {
                 let count = state.hit_counts.entry(hash).or_default();
@@ -258,7 +317,7 @@ impl InMemoryKvIndexerBackend {
             }
             workers
         } else {
-            let state = self.read_state()?;
+            let state = self.read_state().await;
             Self::collect_worker_views(&state, &hashes, false).0
         };
         let matches = workers
@@ -358,7 +417,7 @@ impl InMemoryKvIndexerBackend {
             .collect()
     }
 
-    fn do_match_prefix(
+    async fn do_match_prefix(
         &self,
         req: MatchExternalKvPrefixRequest,
     ) -> Result<MatchExternalKvPrefixResponse, Status> {
@@ -369,112 +428,213 @@ impl InMemoryKvIndexerBackend {
         }
 
         // Only workers holding block zero can own a non-empty prefix, so the
-        // candidate set is fixed up front and each candidate reuses one scanner and
-        // one block view. Allocation is O(first-block holders) whatever the request
-        // length, which is why there is no scan cap: length costs time, not memory.
-        let state = self.read_state()?;
-        let Some(first) = state
-            .blocks
-            .get(&hashes[0])
-            .filter(|block| !block.placements.is_empty())
-        else {
-            return Ok(MatchExternalKvPrefixResponse {
-                matches: Vec::new(),
-                best_prefix_blocks: 0,
-                blocks_read: 1,
-            });
-        };
-        let known_prefix_len = known_request_prefix_len(&state, hashes).unwrap_or(0);
-        let fast_worker_ids: HashSet<&str> = if known_prefix_len > 0 {
-            first
-                .prefix_complete_workers
-                .iter()
-                .filter_map(|worker_id| {
-                    state.workers.get(worker_id).and_then(|worker| {
-                        (fast_path_kind(worker).is_some() && !worker.address.is_empty())
-                            .then_some(worker_id.as_str())
+        // candidate set and addresses are captured up front and each candidate
+        // reuses one scanner and one block view. Long component-aware scans
+        // release the read lock between bounded chunks so concurrent writers
+        // are not starved; any candidate invalidated between chunks is frozen
+        // at its already-verified prefix (never stitching a phantom prefix).
+        let mut entries;
+        let mut candidates: Vec<PrefixCandidate>;
+        let candidate_by_id: HashMap<String, usize>;
+        let mut present: Vec<bool>;
+        let mut block_views: Vec<BlockComponents>;
+        let mut next_idx = 0usize;
+
+        {
+            let state = self.read_state().await;
+            let Some(first) = state
+                .blocks
+                .get(&hashes[0])
+                .filter(|block| !block.placements.is_empty())
+            else {
+                return Ok(MatchExternalKvPrefixResponse {
+                    matches: Vec::new(),
+                    best_prefix_blocks: 0,
+                    blocks_read: 1,
+                });
+            };
+            let known_prefix_len = known_request_prefix_len(&state, hashes).unwrap_or(0);
+            let fast_worker_ids: HashSet<&str> = if known_prefix_len > 0 {
+                first
+                    .prefix_complete_workers
+                    .iter()
+                    .filter_map(|worker_id| {
+                        state.workers.get(worker_id).and_then(|worker| {
+                            (fast_path_kind(worker).is_some() && !worker.address.is_empty())
+                                .then_some(worker_id.as_str())
+                        })
                     })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let mut seen = HashSet::new();
+            candidates = first
+                .placements
+                .keys()
+                .filter(|(worker, _)| {
+                    !fast_worker_ids.contains(worker.as_str()) && seen.insert(worker.as_str())
                 })
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        let mut seen = HashSet::new();
-        let mut candidates: Vec<PrefixCandidate> = first
-            .placements
-            .keys()
-            .filter(|(worker, _)| {
-                !fast_worker_ids.contains(worker.as_str()) && seen.insert(worker.as_str())
-            })
-            .map(|(worker, _)| {
-                let metadata = state.workers.get(worker);
-                PrefixCandidate {
-                    address: metadata
-                        .map(|worker| worker.address.clone())
-                        .unwrap_or_default(),
-                    scanner: WorkerPrefixScanner::new(
-                        metadata.and_then(|worker| worker.spec.as_ref()),
-                    ),
-                    worker_id: worker.clone(),
+                .map(|(worker, _)| {
+                    let metadata = state.workers.get(worker);
+                    PrefixCandidate {
+                        address: metadata
+                            .map(|worker| worker.address.clone())
+                            .unwrap_or_default(),
+                        scanner: WorkerPrefixScanner::new(
+                            metadata.and_then(|worker| worker.spec.as_ref()),
+                        ),
+                        expected_generation: metadata
+                            .map(|worker| worker.invalidation_generation)
+                            .unwrap_or(0),
+                        expected_revoke_seq: metadata.map(|worker| worker.revoke_seq).unwrap_or(0),
+                        frozen: false,
+                        worker_id: worker.clone(),
+                    }
+                })
+                .collect();
+            entries = Vec::with_capacity(fast_worker_ids.len() + candidates.len());
+            let mut unresolved = fast_worker_ids;
+            for (index, hash) in hashes[..known_prefix_len].iter().enumerate().rev() {
+                if unresolved.is_empty() {
+                    break;
                 }
-            })
-            .collect();
-        let candidate_by_id: HashMap<String, usize> = candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| (candidate.worker_id.clone(), index))
-            .collect();
-        let mut present = vec![false; candidates.len()];
-        let mut block_views: Vec<BlockComponents> = (0..candidates.len())
-            .map(|_| BlockComponents {
-                token_count: 0,
-                tier_masks: Vec::new(),
-            })
-            .collect();
-        let mut entries = Vec::with_capacity(fast_worker_ids.len() + candidates.len());
-        let mut unresolved = fast_worker_ids;
-        for (index, hash) in hashes[..known_prefix_len].iter().enumerate().rev() {
-            if unresolved.is_empty() {
-                break;
+                if let Some(block) = state.blocks.get(hash) {
+                    for worker_id in &block.prefix_complete_workers {
+                        if unresolved.remove(worker_id.as_str()) {
+                            if let Some(worker) = state.workers.get(worker_id) {
+                                entries.push((
+                                    worker_id.clone(),
+                                    worker.address.clone(),
+                                    (index + 1) as u32,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(block) = state.blocks.get(hash) {
-                for worker_id in &block.prefix_complete_workers {
-                    if !unresolved.remove(worker_id.as_str()) {
-                        continue;
-                    }
-                    if let Some(worker) = state.workers.get(worker_id) {
-                        entries.push((
-                            worker_id.clone(),
-                            worker.address.clone(),
-                            (index + 1) as u32,
-                        ));
-                    }
+
+            if candidates.is_empty() {
+                return Ok(assemble_prefix_response(entries, limit as u32));
+            }
+
+            candidate_by_id = candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| (candidate.worker_id.clone(), index))
+                .collect();
+            present = vec![false; candidates.len()];
+            block_views = (0..candidates.len())
+                .map(|_| BlockComponents {
+                    token_count: 0,
+                    tier_masks: Vec::new(),
+                })
+                .collect();
+
+            // Reuse the setup read guard for chunk 0 so short queries acquire
+            // the read lock only once.
+            let mut blocks_in_chunk = 0usize;
+            let mut work_in_chunk = 0usize;
+            while next_idx < hashes.len() {
+                if blocks_in_chunk > 0
+                    && (blocks_in_chunk >= PREFIX_SCAN_MAX_CHUNK_BLOCKS
+                        || work_in_chunk >= PREFIX_SCAN_WORK_BUDGET)
+                {
+                    break;
                 }
+                work_in_chunk += Self::scan_prefix_block(
+                    &state,
+                    hashes[next_idx],
+                    &candidate_by_id,
+                    &mut candidates,
+                    &mut present,
+                    &mut block_views,
+                );
+                blocks_in_chunk += 1;
+                next_idx += 1;
             }
         }
 
-        if !candidates.is_empty() {
-            for hash in hashes {
-                present.fill(false);
-                for block in &mut block_views {
-                    block.token_count = 0;
-                    block.tier_masks.clear();
-                }
-                if let Some(block) = state.blocks.get(hash) {
-                    for ((worker, tier), mask) in &block.placements {
-                        let Some(&index) = candidate_by_id.get(worker) else {
-                            continue;
-                        };
-                        present[index] = true;
-                        block_views[index].token_count = block.token_count;
-                        block_views[index].tier_masks.push((*tier, *mask));
+        let mut scanned_hashes: HashSet<i64> = HashSet::new();
+        let mut scanned_overflowed = false;
+        let mut chunk_start = 0usize;
+
+        while next_idx < hashes.len() {
+            // Update the bounded scanned-prefix membership index outside the
+            // read lock so subsequent revoke checks are O(missed) per candidate.
+            if !scanned_overflowed {
+                for &h in &hashes[chunk_start..next_idx] {
+                    if scanned_hashes.len() >= MAX_TRACKED_SCANNED_HASHES
+                        && !scanned_hashes.contains(&h)
+                    {
+                        scanned_overflowed = true;
+                        scanned_hashes.clear();
+                        break;
                     }
+                    scanned_hashes.insert(h);
                 }
-                for (index, candidate) in candidates.iter_mut().enumerate() {
-                    candidate
-                        .scanner
-                        .push(present[index].then_some(&block_views[index]));
+            }
+            tokio::task::yield_now().await;
+            let state = self.read_state().await;
+            let mut work_in_chunk = 0usize;
+            for candidate in &mut candidates {
+                if candidate.frozen {
+                    continue;
                 }
+                let Some(worker) = state.workers.get(&candidate.worker_id) else {
+                    candidate.frozen = true;
+                    continue;
+                };
+                if worker.invalidation_generation != candidate.expected_generation {
+                    candidate.frozen = true;
+                    continue;
+                }
+                if worker.revoke_seq != candidate.expected_revoke_seq {
+                    let missed = worker
+                        .revoke_seq
+                        .wrapping_sub(candidate.expected_revoke_seq);
+                    if scanned_overflowed || missed > worker.recent_revokes.len() as u64 {
+                        // Either the scanned-hash set or the revoke ring
+                        // overflowed between chunks; freeze conservatively.
+                        candidate.frozen = true;
+                        continue;
+                    }
+                    let missed_usize = missed as usize;
+                    work_in_chunk += missed_usize;
+                    let start_idx = worker.recent_revokes.len() - missed_usize;
+                    if worker
+                        .recent_revokes
+                        .range(start_idx..)
+                        .any(|h| scanned_hashes.contains(h))
+                    {
+                        candidate.frozen = true;
+                        continue;
+                    }
+                    candidate.expected_revoke_seq = worker.revoke_seq;
+                }
+            }
+            if candidates.iter().all(|c| c.frozen) {
+                break;
+            }
+            chunk_start = next_idx;
+            let mut blocks_in_chunk = 0usize;
+            while next_idx < hashes.len() {
+                if blocks_in_chunk > 0
+                    && (blocks_in_chunk >= PREFIX_SCAN_MAX_CHUNK_BLOCKS
+                        || work_in_chunk >= PREFIX_SCAN_WORK_BUDGET)
+                {
+                    break;
+                }
+                work_in_chunk += Self::scan_prefix_block(
+                    &state,
+                    hashes[next_idx],
+                    &candidate_by_id,
+                    &mut candidates,
+                    &mut present,
+                    &mut block_views,
+                );
+                blocks_in_chunk += 1;
+                next_idx += 1;
             }
         }
 
@@ -489,11 +649,50 @@ impl InMemoryKvIndexerBackend {
         Ok(assemble_prefix_response(entries, limit as u32))
     }
 
-    fn do_hit_counts(
+    fn scan_prefix_block(
+        state: &State,
+        hash: i64,
+        candidate_by_id: &HashMap<String, usize>,
+        candidates: &mut [PrefixCandidate],
+        present: &mut [bool],
+        block_views: &mut [BlockComponents],
+    ) -> usize {
+        present.fill(false);
+        for block in block_views.iter_mut() {
+            block.token_count = 0;
+            block.tier_masks.clear();
+        }
+        let mut work = candidates.len();
+        if let Some(block) = state.blocks.get(&hash) {
+            work += block.placements.len();
+            for ((worker, tier), mask) in &block.placements {
+                let Some(&index) = candidate_by_id.get(worker) else {
+                    continue;
+                };
+                if candidates[index].frozen {
+                    continue;
+                }
+                present[index] = true;
+                block_views[index].token_count = block.token_count;
+                block_views[index].tier_masks.push((*tier, *mask));
+            }
+        }
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            if candidate.frozen {
+                continue;
+            }
+            candidate
+                .scanner
+                .push(present[index].then_some(&block_views[index]));
+        }
+        work
+    }
+
+    async fn do_hit_counts(
         &self,
         req: GetExternalKvHitCountsRequest,
     ) -> Result<GetExternalKvHitCountsResponse, Status> {
-        let state = self.read_state()?;
+        let state = self.read_state().await;
         let entries = dedup_preserve_order(&req.hashes)
             .into_iter()
             .filter_map(|hash| {
@@ -822,7 +1021,7 @@ fn known_request_prefix_len(state: &State, hashes: &[i64]) -> Option<usize> {
     Some(known)
 }
 
-fn revoke_one(state: &mut State, worker_id: &str, hash: &i64, tier: i32) {
+fn revoke_one(state: &mut State, worker_id: &str, hash: &i64, tier: i32) -> bool {
     let mut removed_mask = None;
     if let Some(block) = state.blocks.get_mut(hash) {
         removed_mask = block.placements.remove(&(worker_id.to_string(), tier));
@@ -845,6 +1044,7 @@ fn revoke_one(state: &mut State, worker_id: &str, hash: &i64, tier: i32) {
     {
         state.hit_counts.remove(hash);
     }
+    removed_mask.is_some()
 }
 
 fn prune_empty_leaf(state: &mut State, mut hash: i64) {
@@ -885,21 +1085,21 @@ impl KvIndexerBackend for InMemoryKvIndexerBackend {
         &self,
         request: ApplyExternalKvBatchRequest,
     ) -> Result<ApplyExternalKvBatchResponse, Status> {
-        self.apply(request)
+        self.apply(request).await
     }
 
     async fn match_external_kv(
         &self,
         request: MatchExternalKvRequest,
     ) -> Result<MatchExternalKvResponse, Status> {
-        self.do_match(request)
+        self.do_match(request).await
     }
 
     async fn collect_worker_prefix_inputs(
         &self,
         hashes: &[i64],
     ) -> Result<Vec<WorkerPrefixInput>, Status> {
-        let state = self.read_state()?;
+        let state = self.read_state().await;
         Ok(Self::collect_prefix_inputs_locked(&state, hashes))
     }
 
@@ -907,21 +1107,21 @@ impl KvIndexerBackend for InMemoryKvIndexerBackend {
         &self,
         request: MatchExternalKvPrefixRequest,
     ) -> Result<MatchExternalKvPrefixResponse, Status> {
-        self.do_match_prefix(request)
+        self.do_match_prefix(request).await
     }
 
     async fn get_external_kv_hit_counts(
         &self,
         request: GetExternalKvHitCountsRequest,
     ) -> Result<GetExternalKvHitCountsResponse, Status> {
-        self.do_hit_counts(request)
+        self.do_hit_counts(request).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{mpsc, Arc};
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -930,28 +1130,573 @@ mod tests {
         assert_eq!(dedup_preserve_order(&hashes), vec![1, -2, 3]);
     }
 
-    #[test]
-    fn match_without_hit_count_uses_shared_lock() {
+    #[tokio::test]
+    async fn match_without_hit_count_uses_shared_lock() {
         let backend = Arc::new(InMemoryKvIndexerBackend::new());
-        let read_guard = backend.read_state().unwrap();
+        let read_guard = backend.read_state().await;
         let query_backend = Arc::clone(&backend);
-        let (result_tx, result_rx) = mpsc::channel();
 
-        let query = std::thread::spawn(move || {
-            result_tx
-                .send(query_backend.do_match(MatchExternalKvRequest {
-                    hashes: vec![-1],
-                    count_as_hit: false,
-                }))
-                .unwrap();
-        });
-
-        result_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("read-only match should not wait for another reader")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            query_backend.do_match(MatchExternalKvRequest {
+                hashes: vec![-1],
+                count_as_hit: false,
+            }),
+        )
+        .await
+        .expect("read-only match should not wait for another reader")
+        .unwrap();
         drop(read_guard);
-        query.join().unwrap();
+    }
+
+    fn noop_waker() -> std::task::Waker {
+        struct NoopWake;
+        impl std::task::Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        std::task::Waker::from(Arc::new(NoopWake))
+    }
+
+    #[tokio::test]
+    async fn chunked_prefix_scan_yields_lock_mid_scan_and_freezes_invalidated_worker() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let backend = Arc::new(InMemoryKvIndexerBackend::new());
+        let chain_len = (PREFIX_SCAN_MAX_CHUNK_BLOCKS * 2 + 1) as i64;
+        let hashes: Vec<i64> = (1..=chain_len).collect();
+        let masks = vec![COMPONENT_FULL | 2; hashes.len()];
+        let sizes = vec![256u32; hashes.len()];
+        let spec = WorkerCacheSpec {
+            version: 1,
+            components: COMPONENT_FULL | 2,
+            swa_window_tokens: 4096,
+            full_tier_mask: 1 << (TierType::TierHbm as i32),
+            swa_tier_mask: 1 << (TierType::TierHbm as i32),
+            mamba_tier_mask: 0,
+        };
+        // Seed w0 with chunk 0 only, w1 with the full chain + an actually
+        // seeded unrelated block (999_999), and w2 with the full chain +
+        // MAX_RECENT_REVOKES + 1 seeded unrelated blocks for overflow testing.
+        let chunk0 = PREFIX_SCAN_MAX_CHUNK_BLOCKS;
+        let overflow_hashes: Vec<i64> =
+            (500_000..500_000 + MAX_RECENT_REVOKES as i64 + 1).collect();
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w0".to_string(),
+                worker_address: "10.0.0.1:8000".to_string(),
+                seq: 1,
+                cache_spec: Some(spec),
+                actions: vec![ExternalKvAction {
+                    r#type: ExternalKvActionType::ActionReport as i32,
+                    tier: TierType::TierHbm as i32,
+                    hashes: hashes[..chunk0].to_vec(),
+                    component_masks: masks[..chunk0].to_vec(),
+                    block_sizes: sizes[..chunk0].to_vec(),
+                    parent_block_hash: None,
+                }],
+            })
+            .await
+            .unwrap();
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w1".to_string(),
+                worker_address: "10.0.0.2:8000".to_string(),
+                seq: 1,
+                cache_spec: Some(spec),
+                actions: vec![
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: hashes.clone(),
+                        component_masks: masks.clone(),
+                        block_sizes: sizes.clone(),
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: vec![999_999],
+                        component_masks: vec![COMPONENT_FULL | 2],
+                        block_sizes: vec![256],
+                        parent_block_hash: None,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w2".to_string(),
+                worker_address: "10.0.0.3:8000".to_string(),
+                seq: 1,
+                cache_spec: Some(spec),
+                actions: vec![
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: hashes.clone(),
+                        component_masks: masks.clone(),
+                        block_sizes: sizes.clone(),
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: overflow_hashes.clone(),
+                        component_masks: vec![COMPONENT_FULL | 2; overflow_hashes.len()],
+                        block_sizes: vec![256; overflow_hashes.len()],
+                        parent_block_hash: None,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        // Poll the prefix scan future ONCE: it completes chunk 0 and suspends
+        // at yield_now() with the read lock released (fails on main where the
+        // scan runs synchronously under one read guard).
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut scan_fut = Box::pin(backend.match_external_kv_prefix(
+            MatchExternalKvPrefixRequest {
+                hashes: hashes.clone(),
+                max_blocks: 0,
+            },
+        ));
+        assert!(
+            matches!(scan_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "multi-chunk prefix scan must yield between chunks"
+        );
+
+        // While the scan is suspended mid-flight, an apply MUST immediately
+        // acquire the write lock on a single poll (fails immediately instead of
+        // hanging if a regression keeps the read lock held).
+        // 1) w0 revokes its already-scanned chunk 0 and reports chunk 1..end ->
+        //    must freeze at chunk 0 (no phantom prefix).
+        let mut apply_w0 = Box::pin(
+            backend.apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w0".to_string(),
+                worker_address: "10.0.0.1:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: vec![
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionRevoke as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: hashes[..chunk0].to_vec(),
+                        component_masks: Vec::new(),
+                        block_sizes: Vec::new(),
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: hashes[chunk0..].to_vec(),
+                        component_masks: masks[chunk0..].to_vec(),
+                        block_sizes: sizes[chunk0..].to_vec(),
+                        parent_block_hash: Some(hashes[chunk0 - 1]),
+                    },
+                ],
+            }),
+        );
+        assert!(
+            matches!(apply_w0.as_mut().poll(&mut cx), Poll::Ready(Ok(_))),
+            "apply must acquire the write lock immediately while scan is yielded"
+        );
+
+        // 2) w1 revokes a seeded unrelated hash, grows the mask on already-
+        //    scanned hashes[0], and receives an additive report -> must NOT freeze.
+        let mut apply_w1 = Box::pin(
+            backend.apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w1".to_string(),
+                worker_address: "10.0.0.2:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: vec![
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionRevoke as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: vec![999_999],
+                        component_masks: Vec::new(),
+                        block_sizes: Vec::new(),
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: vec![hashes[0]],
+                        component_masks: vec![COMPONENT_FULL | 2 | 4],
+                        block_sizes: vec![256],
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: vec![999_998],
+                        component_masks: vec![COMPONENT_FULL | 2],
+                        block_sizes: vec![256],
+                        parent_block_hash: None,
+                    },
+                ],
+            }),
+        );
+        assert!(matches!(
+            apply_w1.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+
+        // 3) w2 experiences MAX_RECENT_REVOKES + 1 real unrelated revokes ->
+        //    ring overflows and conservatively freezes at chunk 0.
+        let mut apply_w2 = Box::pin(
+            backend.apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w2".to_string(),
+                worker_address: "10.0.0.3:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: vec![ExternalKvAction {
+                    r#type: ExternalKvActionType::ActionRevoke as i32,
+                    tier: TierType::TierHbm as i32,
+                    hashes: overflow_hashes,
+                    component_masks: Vec::new(),
+                    block_sizes: Vec::new(),
+                    parent_block_hash: None,
+                }],
+            }),
+        );
+        assert!(matches!(
+            apply_w2.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(_))
+        ));
+
+        // Finish scanning: w1 matches the full chain, while w0 (scanned revoke)
+        // and w2 (ring overflow) are frozen at chunk0.
+        let resp = scan_fut.await.unwrap();
+        let prefix_of = |wid: &str| {
+            resp.matches
+                .iter()
+                .find(|m| m.worker_id == wid)
+                .map(|m| m.matched_prefix_blocks)
+                .unwrap_or(0)
+        };
+        assert_eq!(prefix_of("w0"), chunk0 as u32);
+        assert_eq!(prefix_of("w1"), chain_len as u32);
+        assert_eq!(prefix_of("w2"), chunk0 as u32);
+    }
+
+    #[tokio::test]
+    async fn chunked_prefix_scan_freezes_on_clear_mask_shrink_and_metadata_change() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let backend = InMemoryKvIndexerBackend::new();
+        let chain_len = PREFIX_SCAN_MAX_CHUNK_BLOCKS * 2;
+        let hashes: Vec<i64> = (1..=chain_len as i64).collect();
+        let masks = vec![COMPONENT_FULL | 2; chain_len];
+        let sizes = vec![16u32; chain_len];
+        let spec = WorkerCacheSpec {
+            version: 1,
+            components: COMPONENT_FULL | 2,
+            swa_window_tokens: 4096,
+            full_tier_mask: 1 << (TierType::TierHbm as i32),
+            swa_tier_mask: 1 << (TierType::TierHbm as i32),
+            mamba_tier_mask: 0,
+        };
+        let chunk0 = PREFIX_SCAN_MAX_CHUNK_BLOCKS;
+
+        for (wid, addr) in [
+            ("w_clear", "10.0.0.1:8000"),
+            ("w_shrink", "10.0.0.2:8000"),
+            ("w_addr", "10.0.0.3:8000"),
+            ("w_unrelated_shrink", "10.0.0.4:8000"),
+        ] {
+            backend
+                .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                    worker_id: wid.to_string(),
+                    worker_address: addr.to_string(),
+                    seq: 1,
+                    cache_spec: Some(spec),
+                    actions: vec![
+                        ExternalKvAction {
+                            r#type: ExternalKvActionType::ActionReport as i32,
+                            tier: TierType::TierHbm as i32,
+                            hashes: hashes.clone(),
+                            component_masks: masks.clone(),
+                            block_sizes: sizes.clone(),
+                            parent_block_hash: None,
+                        },
+                        ExternalKvAction {
+                            r#type: ExternalKvActionType::ActionReport as i32,
+                            tier: TierType::TierHbm as i32,
+                            hashes: vec![888_888],
+                            component_masks: vec![COMPONENT_FULL | 2],
+                            block_sizes: vec![16],
+                            parent_block_hash: None,
+                        },
+                    ],
+                })
+                .await
+                .unwrap();
+        }
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut scan_fut = Box::pin(backend.match_external_kv_prefix(
+            MatchExternalKvPrefixRequest {
+                hashes: hashes.clone(),
+                max_blocks: 0,
+            },
+        ));
+        assert!(matches!(scan_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        // 1) CLEAR_ALL_AT_TIER + re-report suffix on w_clear: without generation
+        //    bump, w_clear would stitch a phantom full-chain prefix.
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w_clear".to_string(),
+                worker_address: "10.0.0.1:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: vec![
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionClearAllAtTier as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: Vec::new(),
+                        component_masks: Vec::new(),
+                        block_sizes: Vec::new(),
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: hashes[chunk0..].to_vec(),
+                        component_masks: masks[chunk0..].to_vec(),
+                        block_sizes: sizes[chunk0..].to_vec(),
+                        parent_block_hash: Some(hashes[chunk0 - 1]),
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        // 2) Component-mask shrink on scanned block 0 -> must freeze w_shrink
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w_shrink".to_string(),
+                worker_address: "10.0.0.2:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: vec![ExternalKvAction {
+                    r#type: ExternalKvActionType::ActionReport as i32,
+                    tier: TierType::TierHbm as i32,
+                    hashes: vec![hashes[0]],
+                    component_masks: vec![COMPONENT_FULL],
+                    block_sizes: vec![16],
+                    parent_block_hash: None,
+                }],
+            })
+            .await
+            .unwrap();
+        // 3) Address change on w_addr -> must freeze w_addr
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w_addr".to_string(),
+                worker_address: "10.0.0.99:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: Vec::new(),
+            })
+            .await
+            .unwrap();
+        // 4) Component-mask shrink on an UNRELATED block (e.g. SWA window slide)
+        //    must NOT freeze w_unrelated_shrink.
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w_unrelated_shrink".to_string(),
+                worker_address: "10.0.0.4:8000".to_string(),
+                seq: 2,
+                cache_spec: Some(spec),
+                actions: vec![ExternalKvAction {
+                    r#type: ExternalKvActionType::ActionReport as i32,
+                    tier: TierType::TierHbm as i32,
+                    hashes: vec![888_888],
+                    component_masks: vec![COMPONENT_FULL],
+                    block_sizes: vec![16],
+                    parent_block_hash: None,
+                }],
+            })
+            .await
+            .unwrap();
+
+        let resp = scan_fut.await.unwrap();
+        let prefix_of = |wid: &str| {
+            resp.matches
+                .iter()
+                .find(|m| m.worker_id == wid)
+                .map(|m| m.matched_prefix_blocks)
+                .unwrap_or(0)
+        };
+        for wid in ["w_clear", "w_shrink", "w_addr"] {
+            assert_eq!(prefix_of(wid), chunk0 as u32, "{wid} must freeze at chunk0");
+        }
+        assert_eq!(
+            prefix_of("w_unrelated_shrink"),
+            chain_len as u32,
+            "unrelated mask shrink must not truncate prefix scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_prefix_scan_respects_dynamic_placement_work_budget() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let backend = InMemoryKvIndexerBackend::new();
+        // Chain is shorter than PREFIX_SCAN_MAX_CHUNK_BLOCKS, but block 1 has
+        // enough placements to exhaust PREFIX_SCAN_WORK_BUDGET on its own.
+        let hashes: Vec<i64> = vec![10, 11, 12];
+        let spec = WorkerCacheSpec {
+            version: 1,
+            components: COMPONENT_FULL | 2,
+            swa_window_tokens: 4096,
+            full_tier_mask: 1 << (TierType::TierHbm as i32),
+            swa_tier_mask: 1 << (TierType::TierHbm as i32),
+            mamba_tier_mask: 0,
+        };
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "slow".to_string(),
+                worker_address: "10.0.0.1:8000".to_string(),
+                seq: 1,
+                cache_spec: Some(spec),
+                actions: vec![ExternalKvAction {
+                    r#type: ExternalKvActionType::ActionReport as i32,
+                    tier: TierType::TierHbm as i32,
+                    hashes: hashes.clone(),
+                    component_masks: vec![COMPONENT_FULL | 2; hashes.len()],
+                    block_sizes: vec![16; hashes.len()],
+                    parent_block_hash: None,
+                }],
+            })
+            .await
+            .unwrap();
+        {
+            let mut state = backend.write_state().await;
+            let block1 = state.blocks.get_mut(&11).unwrap();
+            for i in 0..PREFIX_SCAN_WORK_BUDGET {
+                block1
+                    .placements
+                    .insert((format!("other-{i}"), TierType::TierHbm as i32), 0);
+            }
+        }
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut scan_fut = Box::pin(backend.match_external_kv_prefix(
+            MatchExternalKvPrefixRequest {
+                hashes: hashes.clone(),
+                max_blocks: 0,
+            },
+        ));
+        // Must yield after block 1 exhausts the placement budget, even though
+        // block 0 only had 1 placement and hashes.len() < 128.
+        assert!(
+            matches!(scan_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "oversized later block must trigger early yield"
+        );
+        let resp = scan_fut.await.unwrap();
+        assert_eq!(resp.best_prefix_blocks, 3);
+    }
+
+    #[tokio::test]
+    async fn long_prefix_scan_under_sustained_unrelated_revokes_stays_linear() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let backend = InMemoryKvIndexerBackend::new();
+        // Longer than PREFIX_SCAN_WORK_BUDGET (8192) to guard against O(N^2)
+        // rescanning or 1-block-per-chunk collapse under steady eviction churn.
+        let chain_len = PREFIX_SCAN_WORK_BUDGET + PREFIX_SCAN_MAX_CHUNK_BLOCKS * 10;
+        let hashes: Vec<i64> = (1..=chain_len as i64).collect();
+        let spec = WorkerCacheSpec {
+            version: 1,
+            components: COMPONENT_FULL | 2,
+            swa_window_tokens: 4096,
+            full_tier_mask: 1 << (TierType::TierHbm as i32),
+            swa_tier_mask: 1 << (TierType::TierHbm as i32),
+            mamba_tier_mask: 0,
+        };
+        let unrelated_count = chain_len / PREFIX_SCAN_MAX_CHUNK_BLOCKS + 8;
+        let unrelated: Vec<i64> = (1_000_000..1_000_000 + unrelated_count as i64).collect();
+        backend
+            .apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                worker_id: "w0".to_string(),
+                worker_address: "10.0.0.1:8000".to_string(),
+                seq: 1,
+                cache_spec: Some(spec),
+                actions: vec![
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: hashes.clone(),
+                        component_masks: vec![COMPONENT_FULL | 2; chain_len],
+                        block_sizes: vec![16; chain_len],
+                        parent_block_hash: None,
+                    },
+                    ExternalKvAction {
+                        r#type: ExternalKvActionType::ActionReport as i32,
+                        tier: TierType::TierHbm as i32,
+                        hashes: unrelated.clone(),
+                        component_masks: vec![COMPONENT_FULL | 2; unrelated.len()],
+                        block_sizes: vec![16; unrelated.len()],
+                        parent_block_hash: None,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut scan_fut = Box::pin(backend.match_external_kv_prefix(
+            MatchExternalKvPrefixRequest {
+                hashes: hashes.clone(),
+                max_blocks: 0,
+            },
+        ));
+        let mut polls = 0usize;
+        let max_expected_polls = chain_len.div_ceil(PREFIX_SCAN_MAX_CHUNK_BLOCKS) + 2;
+        let resp = loop {
+            polls += 1;
+            assert!(
+                polls <= max_expected_polls,
+                "scan collapsed to too many chunks ({polls} > {max_expected_polls})"
+            );
+            match scan_fut.as_mut().poll(&mut cx) {
+                Poll::Ready(res) => break res.unwrap(),
+                Poll::Pending => {
+                    // Inject a real unrelated revoke on every single yield.
+                    let revoke_hash = unrelated[polls - 1];
+                    let mut apply = Box::pin(tokio::task::unconstrained(
+                        backend.apply_external_kv_batch(ApplyExternalKvBatchRequest {
+                            worker_id: "w0".to_string(),
+                            worker_address: "10.0.0.1:8000".to_string(),
+                            seq: (polls + 1) as u64,
+                            cache_spec: Some(spec),
+                            actions: vec![ExternalKvAction {
+                                r#type: ExternalKvActionType::ActionRevoke as i32,
+                                tier: TierType::TierHbm as i32,
+                                hashes: vec![revoke_hash],
+                                component_masks: Vec::new(),
+                                block_sizes: Vec::new(),
+                                parent_block_hash: None,
+                            }],
+                        }),
+                    ));
+                    assert!(matches!(apply.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+                }
+            }
+        };
+        assert_eq!(resp.best_prefix_blocks, chain_len as u32);
     }
 
     #[test]
