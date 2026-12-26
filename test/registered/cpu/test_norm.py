@@ -752,6 +752,39 @@ class TestFusedQKGemmaRMSNorm:
             gate_out, gate.reshape(-1, head_dim), atol=atol, rtol=rtol
         )
 
+    @pytest.mark.parametrize("head_dim", [0, -4])
+    def test_fused_qk_gemma_rmsnorm_rejects_non_positive_head_dim(self, head_dim: int):
+        q = torch.randn([2, 8], dtype=torch.bfloat16)
+        q_gate = torch.randn([2, 16], dtype=torch.bfloat16)
+        k = torch.randn([2, 4], dtype=torch.bfloat16)
+        w = torch.randn([max(head_dim, 0)], dtype=torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="head_dim"):
+            torch.ops.sgl_kernel.fused_qk_gemma_rmsnorm_cpu(q, k, w, w, eps, head_dim)
+        with pytest.raises(RuntimeError, match="head_dim"):
+            torch.ops.sgl_kernel.fused_qk_gemma_rmsnorm_with_gate_cpu(
+                q_gate, k, w, w, eps, head_dim, 2
+            )
+
+    def test_fused_qk_gemma_rmsnorm_rejects_non_divisible_width(self):
+        q = torch.randn([2, 6], dtype=torch.bfloat16)
+        q_gate = torch.randn([2, 16], dtype=torch.bfloat16)
+        k = torch.randn([2, 6], dtype=torch.bfloat16)
+        w = torch.randn([4], dtype=torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="CHECK_EQ"):
+            torch.ops.sgl_kernel.fused_qk_gemma_rmsnorm_cpu(
+                q, torch.randn([2, 4], dtype=torch.bfloat16), w, w, eps, 4
+            )
+        with pytest.raises(RuntimeError, match="CHECK_EQ"):
+            torch.ops.sgl_kernel.fused_qk_gemma_rmsnorm_cpu(
+                torch.randn([2, 8], dtype=torch.bfloat16), k, w, w, eps, 4
+            )
+        with pytest.raises(RuntimeError, match="CHECK_EQ"):
+            torch.ops.sgl_kernel.fused_qk_gemma_rmsnorm_with_gate_cpu(
+                q_gate, k, w, w, eps, 4, 2
+            )
+
 
 class TestFusedQKNorm:
     def _norm_per_head_native(

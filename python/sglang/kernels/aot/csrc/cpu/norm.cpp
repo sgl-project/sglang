@@ -1207,6 +1207,9 @@ std::tuple<at::Tensor, at::Tensor> fused_qk_gemma_rmsnorm_cpu(
   const auto st = q.scalar_type();
   CHECK_INPUT_ND<2>(q);
   CHECK_INPUT_ND<2>(k);
+  CHECK_GT(head_dim, 0);
+  CHECK_EQ(q.size(1) % head_dim, 0);
+  CHECK_EQ(k.size(1) % head_dim, 0);
 
   int64_t batch_size = q.size(0);
   int64_t num_head = q.size(1) / head_dim;
@@ -1258,6 +1261,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qk_gemma_rmsnorm_with_gate_
   const auto st = q_gate.scalar_type();
   CHECK_INPUT_ND<2>(q_gate);
   CHECK_INPUT_ND<2>(k);
+  CHECK_GT(head_dim, 0);
+  CHECK_EQ(k.size(1) % head_dim, 0);
 
   int64_t batch_size = q_gate.size(0);
   int64_t num_head_kv = k.size(1) / head_dim;
