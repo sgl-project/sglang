@@ -10,6 +10,7 @@ from sglang.kernels.ops.attention import qwen38_qsa_sm121_varlen
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
+from sglang.srt.layers.attention.qsa import sparse_attn as sparse_attn_module
 from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -40,10 +41,11 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseMultiStepDraftBackend,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.mem_cache_utils import routed
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 COMPRESS_RATIO = 4
 TOKEN_TOPK = 2048
@@ -2305,6 +2307,34 @@ def test_qsa_prefill_kv_packing(
     expected = reference(replay_ids)
     graph.replay()
     torch.testing.assert_close(attend(*captured), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("gfx95", "total_q", "expected"),
+    [
+        (True, 64, (64, 4, 2)),
+        (True, 256, (64, 2, 3)),
+        (True, 16384, (32, 1, 3)),
+        (False, 64, (64, 8, 2)),
+        (False, 16384, (16, 1, 2)),
+    ],
+)
+def test_qsa_chunk_prefill_tile_config_is_gfx95_only(
+    monkeypatch, gfx95, total_q, expected
+):
+    monkeypatch.setattr(sparse_attn_module, "is_gfx95_supported", lambda: gfx95)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_: "NVIDIA L20")
+    assert sparse_attn_module._get_chunk_config(total_q) == expected
+
+
+@pytest.mark.parametrize("total_q", [64, 16384])
+def test_qsa_chunk_prefill_tile_config_batch_invariant_on_gfx95(monkeypatch, total_q):
+    # Batch-invariant mode keeps its fixed tile on gfx950 too.
+    monkeypatch.setattr(sparse_attn_module, "is_gfx95_supported", lambda: True)
+    monkeypatch.setattr(
+        sparse_attn_module, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert sparse_attn_module._get_chunk_config(total_q) == (32, 4, 2)
 
 
 @pytest.mark.parametrize("two_entries_per_request", [False, True])
