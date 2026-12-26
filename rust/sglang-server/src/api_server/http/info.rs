@@ -486,6 +486,7 @@ async fn forward_control_req(
 /// out; a relayed message is held to their levels in `auth_levels.json`.
 const RELAYED_BY: &[(&str, &[&str])] = &[
     ("AbortReq", &["/abort_request"]),
+    ("HealthCheckReq", &["/health_generate"]),
     ("GetInternalStateReq", &["/server_info"]),
     ("FlushCacheReqInput", &["/flush_cache"]),
     ("CheckWeightsReqInput", &["/weights_checker"]),
