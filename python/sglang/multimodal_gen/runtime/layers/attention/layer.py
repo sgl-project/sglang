@@ -3101,10 +3101,19 @@ def _safe_sequence_parallel_world_size() -> int:
 
 
 def _captures_cudnn_attention(
-    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+    layer,
+    q,
+    k,
+    v,
+    attn_mask=None,
+    num_replicated_prefix=0,
+    *other_args,
+    num_replicated_suffix=0,
+    skip_sequence_parallel_override=False,
+    **options,
 ):
-    # FLUX.2 passes the text prefix length even on one rank. Additional USP
-    # layouts (including positional mask metadata) retain their eager break.
+    # FLUX.2 passes its text prefix and Z-Image its caption suffix even on
+    # one rank. Neither replication nor the SP override affects local SDPA.
     if (
         attn_mask is not None
         or other_args
