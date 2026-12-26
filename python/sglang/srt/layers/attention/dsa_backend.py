@@ -883,6 +883,7 @@ class DeepseekSparseAttnBackend(
     # init_cuda_graph_state sizes this for every backend, but only the TRT-LLM
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
+    _flashmla_verify_metadata: Optional[DSAFlashMLAMetadata] = None
     draft_decode_len: int = 0
     _uses_paged_mqa_indexer: bool = True
 
@@ -1241,6 +1242,7 @@ class DeepseekSparseAttnBackend(
         else:
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
+        self._flashmla_verify_metadata = self._build_flashmla_verify_metadata()
         self.flashmla_sparse_head_padding = self._flashmla_sparse_head_padding(
             device_sm_major=self.device_sm_major,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
@@ -4213,6 +4215,44 @@ class DeepseekSparseAttnBackend(
             skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
         )
 
+    def _build_flashmla_verify_metadata(self) -> Optional[DSAFlashMLAMetadata]:
+        seq_len_q = self.speculative_num_draft_tokens
+        if not (
+            _is_cuda
+            and self.device_capability == (10, 3)
+            and self.dsa_decode_impl == "flashmla_kv"
+            and seq_len_q in (3, 4)
+            and self.num_q_heads in (16, 32, 64)
+            and self.dsa_index_topk == 2048
+            and self.dsa_kv_cache_store_fp8
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and self.attn_dcp_size == 1
+            and not is_batch_invariant_mode_enabled()
+        ):
+            return None
+        from sglang.kernels.ops.attention import flash_mla_interface
+
+        if not flash_mla_interface.supports_native_heads():
+            return None
+        # Both layouts must split at every 64-key tile. FlashMLA charges
+        # five extra blocks per request when budgeting its partitions.
+        parts = flash_mla_interface.sparse_decode_num_sm_parts
+        blocks = self.dsa_index_topk // 64 + 5
+        if (
+            parts(1, seq_len_q, self.num_q_heads) < blocks
+            or parts(seq_len_q, 1, self.num_q_heads) < seq_len_q * blocks
+        ):
+            return None
+        # Fixed top-k uses a static schedule. Keep it separate from the
+        # per-token split buffers used by fused metadata replay.
+        return self._compute_flashmla_metadata(
+            cache_seqlens=torch.full(
+                (1,), self.dsa_index_topk, dtype=torch.int32, device=self.device
+            ),
+            seq_len_q=seq_len_q,
+        )
+
     def _flashmla_kv_q(
         self, q_nope: torch.Tensor, q_rope: torch.Tensor
     ) -> torch.Tensor:
@@ -4276,7 +4316,6 @@ class DeepseekSparseAttnBackend(
         cache_seqlens = metadata.dsa_cache_seqlens_int32
         assert metadata.flashmla_metadata is not None
 
-        # TODO the 2nd dim is seq_len_q, need to be >1 when MTP
         num_q_heads = layer.tp_q_head_num
         target_q_heads = _flashmla_kv_padded_heads(num_q_heads)
         # q from _flashmla_kv_q may already carry the padded heads
@@ -4330,6 +4369,23 @@ class DeepseekSparseAttnBackend(
                 q_input.shape[0], cache_seqlens.shape[0], forward_batch
             )
             q_input, indices = _apply_q_row_plan(plan, q_input, indices)
+            verify = self._flashmla_verify_metadata
+            native_verify = (
+                verify is not None
+                and num_q_heads == self.num_q_heads
+                and cache_seqlens.shape[0] == self.speculative_num_draft_tokens
+                and forward_batch.batch_size == 1
+                and (
+                    forward_batch.forward_mode.is_target_verify()
+                    or forward_batch.forward_mode.is_draft_extend_v2()
+                )
+            )
+            if native_verify:
+                q_input = q_input.transpose(0, 1)
+                indices = indices.transpose(0, 1)
+                cache_seqlens = metadata.cache_seqlens_int32
+                tile_scheduler_metadata = verify.flashmla_metadata
+                num_splits = verify.num_splits
 
         o, lse = self._call_flash_mla_with_kvcache(
             q=q_input,
@@ -4351,6 +4407,8 @@ class DeepseekSparseAttnBackend(
         if target_q_heads != num_q_heads:
             o = o[:, :, :num_q_heads, :]
         if not dcp_partial:
+            if native_verify:
+                o = o.view(-1, 1, num_q_heads, v_head_dim)
             return _restore_live_rows(o, plan)
 
         # Partial result for the DCP merge: [T, H, D] and its natural-log LSE
@@ -5853,9 +5911,7 @@ class DeepseekSparseAttnBackend(
 
         flashmla_metadata, num_splits = self._call_get_mla_metadata(
             cache_seqlens=cache_seqlens,
-            # TODO doc says `num_q_tokens_per_q_seq * num_heads_q // num_heads_k`
-            #      but the name looks like need seq_len_q?
-            num_q_tokens_per_head_k=seq_len_q * num_heads_q // 1,
+            num_q_tokens_per_head_k=seq_len_q * num_heads_q,
             num_heads_k=1,
             num_heads_q=num_heads_q,
             is_fp8_kvcache=True,
