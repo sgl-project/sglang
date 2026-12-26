@@ -1550,7 +1550,26 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
                     track_states=track_states,
                 )
 
-            if self.forward_metadata.num_decodes > 0:
+            if (
+                forward_batch.forward_mode.is_decode()
+                and not metadata.is_target_verify
+                and metadata.num_prefills == 0
+                and layer_cache.temporal.is_cuda
+                and metadata.num_decodes == forward_batch.batch_size > 0
+                and (pools := self._track_pools()) is not None
+                and pools[0].shape[:2] == pools[1].shape[:2]
+                and pools[0].shape[0] == len(self.state_layer_indices)
+                and pools[0].is_contiguous()
+                and pools[1].is_contiguous()
+            ):
+                self.track_mamba_state_decode(
+                    forward_batch,
+                    layer_cache.conv[0],
+                    layer_cache.temporal,
+                    metadata.mamba_cache_indices,
+                    layer_id=layer_id,
+                )
+            elif self.forward_metadata.num_decodes > 0:
                 num_decodes = self.forward_metadata.num_decodes
                 track_mamba_states_if_needed(
                     layer_cache.conv[0],

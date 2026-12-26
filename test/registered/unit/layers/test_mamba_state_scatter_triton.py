@@ -173,6 +173,62 @@ def _fused_update_like(
         )
 
 
+class TestMambaDecodeTracking(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_decode_tracks_full_pool(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.layers.attention import hybrid_linear_attn_backend as backend
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        cls = backend.Mamba2AttnBackend
+
+        class TrackingBackend:
+            forward = cls.forward
+            _track_pools = cls._track_pools
+            track_mamba_state_decode = cls.track_mamba_state_decode
+
+        obj = TrackingBackend()
+        conv, ssm = (torch.randn(3, 6, d, device="cuda") for d in (32, 128))
+        pool = SimpleNamespace(conv=[conv], temporal=ssm)
+        obj.state_pool = SimpleNamespace(mamba_cache=pool)
+        obj.state_layer_indices = {0: 0, 2: 1, 4: 2}
+        obj.enable_unified_memory = False
+        obj.state_layer_cache = lambda i: SimpleNamespace(
+            conv=[conv[i // 2]], temporal=ssm[i // 2]
+        )
+        obj.forward_metadata = backend.Mamba2Metadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=3,
+            query_start_loc=torch.arange(4, device="cuda"),
+            mamba_cache_indices=torch.tensor([0, 1, -1], device="cuda"),
+            mamba_track_indices=torch.tensor([3, 4, -1], device="cuda"),
+        )
+        batch = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DECODE,
+            mamba_track_mask=torch.tensor([True, False, False], device="cuda"),
+        )
+        mixer = Mock()
+        mixer.forward.return_value = (None, None, None)
+        initial = [t.clone() for t in (conv, ssm)]
+        with patch.object(
+            backend,
+            "track_mamba_states_all_layers",
+            wraps=backend.track_mamba_states_all_layers,
+        ) as launch:
+            for layer in obj.state_layer_indices:
+                obj.forward(
+                    mixer, None, None, layer, batch, use_triton_causal_conv=True
+                )
+                self.assertEqual(launch.call_count, int(layer == 4))
+        for tensor, expected in zip((conv, ssm), initial):
+            expected[:, 3] = expected[:, 0]
+            torch.testing.assert_close(tensor, expected)
+
+
 class TestMambaStateScatterCorrectness(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
     def test_fused_matches_reference(self):
