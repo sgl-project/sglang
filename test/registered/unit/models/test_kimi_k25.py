@@ -411,6 +411,7 @@ def test_kimi_k3_cpu_redo_after_a_gpu_oom_runs_off_the_event_loop():
             server_args=server_args,
             _processor=hf,
             transport_mode=None,
+            skip_mm_pool=True,
         )
         encoded = io.BytesIO()
         Image.new("RGB", (56, 28)).save(encoded, format="PNG")
@@ -456,7 +457,7 @@ def _png_image_data(width, height, color=(0, 0, 0)):
 
 
 @contextmanager
-def _k3_processor(hf, **server_overrides):
+def _k3_processor(hf, *, skip_mm_pool: bool = True, **server_overrides):
     server_args = _kimi_server_args(**server_overrides)
     publish(server_args, role="tokenizer")
     try:
@@ -465,6 +466,7 @@ def _k3_processor(hf, **server_overrides):
             server_args=server_args,
             _processor=hf,
             transport_mode=None,
+            skip_mm_pool=skip_mm_pool,
         )
         try:
             yield processor
