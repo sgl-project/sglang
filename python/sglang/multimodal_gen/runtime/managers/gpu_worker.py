@@ -35,6 +35,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     maybe_init_distributed_environment_and_model_parallel,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
+    ASYNC_TP,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     IPC_A2A,
 )
@@ -52,6 +55,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tp_group,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
+    get_world_group,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     map_request_outputs,
@@ -161,6 +165,59 @@ def _device_initialized() -> bool:
     if not _device_has_allocator_cache():
         return False
     return _device_module().is_initialized()
+
+
+def _init_async_tp(mode: str | None) -> None:
+    # All CFG/TP groups must agree on the loaded model and its dependencies
+    # before any group starts exchanging IPC handles.
+    world = get_world_group()
+    is_cuda = current_platform.is_cuda()
+    has_fp8_out = False
+    if is_cuda and mode == "fp8":
+        # A worker with an older wheel must still join the startup vote.
+        with suppress(ImportError, OSError):
+            import sgl_kernel
+
+            has_fp8_out = hasattr(sgl_kernel, "fp8_scaled_mm_out") and hasattr(
+                torch.ops.sgl_kernel, "fp8_scaled_mm_out"
+            )
+    devices: list = [None] * world.world_size
+    torch.distributed.all_gather_object(
+        devices,
+        (is_cuda, envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS, mode, has_fp8_out),
+        group=world.cpu_group,
+    )
+    for rank, (is_cuda, enabled, rank_mode, has_fp8_out) in enumerate(devices):
+        if not is_cuda:
+            raise ValueError(
+                f"--enable-async-tp requires CUDA on every rank. Rank {rank} is not using CUDA."
+            )
+        if not enabled:
+            raise ValueError(
+                "--enable-async-tp requires SGLANG_DIFFUSION_TP_PEER_PARTIALS=1 "
+                f"on every rank. It is disabled on rank {rank}."
+            )
+        if rank_mode not in ("bf16", "fp8"):
+            raise ValueError(
+                f"--enable-async-tp is unsupported on rank {rank}. Use Cosmos3 "
+                "in eager mode with BF16 or ModelOpt FP8 with step mixed precision."
+            )
+        if rank_mode == "fp8" and not has_fp8_out:
+            raise ValueError(
+                "--enable-async-tp with ModelOpt FP8 requires a compatible "
+                f"sgl_kernel build. Upgrade or rebuild sgl_kernel on rank {rank}."
+            )
+    if any(rank_mode != mode for _, _, rank_mode, _ in devices):
+        raise ValueError("--enable-async-tp requires the same precision on every rank.")
+
+    ready = torch.tensor([int(ASYNC_TP.ready(get_tp_group()))], device="cpu")
+    torch.distributed.all_reduce(
+        ready, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group
+    )
+    if not ready.item():
+        raise RuntimeError(
+            "--enable-async-tp requires working CUDA P2P and IPC within every TP group."
+        )
 
 
 @dataclass
@@ -532,6 +589,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             setproctitle(f"sgl_diffusion::scheduler_{self.local_rank}")
 
         self.pipeline = build_pipeline(self.server_args)
+        if self.server_args.enable_async_tp:
+            transformer = self.pipeline.get_module("transformer")
+            _init_async_tp(getattr(transformer, "async_tp_mode", None))
 
         # apply layerwise offload after lora is applied while building LoRAPipeline
         # otherwise empty offloaded weights could fail lora converting
@@ -787,9 +847,15 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if output_count == 1:
             return next(results)
 
-        output_batches = [
-            self._to_output_batch(next(results)) for _ in range(output_count)
-        ]
+        output_batches = []
+        for _ in range(output_count):
+            output = next(results)
+            if ASYNC_TP.pending is not None:
+                # Let _execute_forward_common abort before advancing the iterator
+                # into another distributed forward on this rank.
+                return output
+            output_batches.append(self._to_output_batch(output))
+            del output  # Release the request's latents before advancing the iterator.
         return self._merge_expanded_output_batches(output_batches)
 
     def _execute_forward_batch(self, batch: list[Req]) -> OutputBatch | Req:
@@ -907,6 +973,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 except Exception:
                     forward_failed = True
                     raise
+                finally:
+                    # A grouped forward can also return an error as an OutputBatch.
+                    # A peer may still be waiting for this rank's next signal.
+                    if ASYNC_TP.pending is not None:
+                        measure_server_warmup = False
+                        raise _FatalDistributedForward(
+                            "Incomplete Async TP during forward, restart the server."
+                        )
 
             # every rank is here: an expired Ulysses peer wait that no denoising
             # stage reported (a stage outside the denoiser role) still fails

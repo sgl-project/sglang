@@ -313,6 +313,7 @@ class ServerArgs(DisaggServerArgsMixin):
     performance_mode: str = "auto"
     base_gpu_id: int = 0
     gpu_ids: list[int] | None = None
+    enable_topology_aware_placement: bool = field(default=False, kw_only=True)
     # i-th entry: NUMA node of the worker on local GPU i; None auto-detects
     numa_node: list[int] | None = None
     # cross-node: num_gpus is the total world size across all nodes; each
@@ -322,6 +323,7 @@ class ServerArgs(DisaggServerArgsMixin):
     node_rank: int = 0
     dist_init_addr: str | None = None
     tp_size: Optional[int] = None
+    enable_async_tp: bool = field(default=False, kw_only=True)
     # DiT blocks split across stages; each stage keeps its own tp/sp/cfg layout
     pp_size: int = 1
     sp_degree: Optional[int] = None
@@ -2725,10 +2727,34 @@ class ServerArgs(DisaggServerArgsMixin):
             ),
         )
         parser.add_argument(
+            "--enable-topology-aware-placement",
+            action=StoreBoolean,
+            default=ServerArgs.enable_topology_aware_placement,
+            help=(
+                "Map ranks to visible GPUs by NVLink/PCIe locality, prioritizing "
+                "TP, SP, PP, then CFG. Requires a single NVIDIA node without "
+                "disaggregation or explicit GPU assignments. Topology discovery "
+                "requires NVML. Only the search for non-uniform link priorities "
+                "is limited to 8 GPUs."
+            ),
+        )
+        parser.add_argument(
             "--tp-size",
             type=int,
             default=None,
             help="The tensor parallelism size. Defaults to 1 if not specified.",
+        )
+        parser.add_argument(
+            "--enable-async-tp",
+            action=StoreBoolean,
+            default=ServerArgs.enable_async_tp,
+            help=(
+                "Enable asynchronous tensor parallelism for Cosmos3 BF16 and "
+                "ModelOpt FP8 at TP size 2 or 4. Both sizes support chunking "
+                "at high quality. At lossless quality, TP4 uses standard TP "
+                "and TP2 chunks BF16 GEMMs (including W8A16 steps) only with "
+                "--allow-bf16-reduced-precision-reduction false."
+            ),
         )
         parser.add_argument(
             "--pp-size",
@@ -4553,6 +4579,24 @@ class ServerArgs(DisaggServerArgsMixin):
         return self.component_direct_gpu_weight_loading.get(component_name, False)
 
     def _validate_parallelism(self):
+        if self.enable_async_tp and self.tp_size not in (2, 4):
+            raise ValueError("--enable-async-tp requires --tp-size 2 or 4")
+
+        if self.enable_topology_aware_placement and (
+            not current_platform.is_cuda()
+            or self.nnodes != 1
+            or self.num_gpus < 1
+            or self.disagg_role != RoleType.MONOLITHIC
+            or self.disagg_mode
+            or self.stage_deployment is not None
+            or self.gpu_ids is not None
+            or self.base_gpu_id
+        ):
+            raise ValueError(
+                "--enable-topology-aware-placement requires a single node with "
+                "at least one NVIDIA GPU, without disaggregation or explicit GPU assignments"
+            )
+
         if self.kv_gather_degree < 1:
             raise ValueError("kv_gather_degree must be >= 1")
         if self.kv_gather_degree > 1 and self.sp_degree != self.kv_gather_degree:
@@ -4637,6 +4681,15 @@ class ServerArgs(DisaggServerArgsMixin):
         num_gpus_per_group = self.dp_size * self.tp_size * self.pp_size
         if self.enable_cfg_parallel:
             num_gpus_per_group *= self.cfg_parallel_degree
+
+        if self.enable_topology_aware_placement:
+            dit_parallel_size = num_gpus_per_group * self.sp_degree
+            if self.num_gpus < dit_parallel_size:
+                raise ValueError(
+                    "--enable-topology-aware-placement requires at least "
+                    f"{dit_parallel_size} GPUs for TP x SP x PP x CFG x DP, "
+                    f"got {self.num_gpus}"
+                )
 
         if self.num_gpus % num_gpus_per_group != 0:
             raise ValueError(

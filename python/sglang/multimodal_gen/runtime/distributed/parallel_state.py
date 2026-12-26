@@ -497,7 +497,6 @@ def initialize_model_parallel(
         pipeline_parallel_degree,
         classifier_free_guidance_degree,
         data_parallel_size,
-        "tp-sp-pp-cfg-dp",
     )
     global _DP
     assert _DP is None, "data parallel group is already initialized"
@@ -960,8 +959,8 @@ def destroy_model_parallel() -> None:
     global _CFG_SP
 
     _clear_srt_tp_group()
-    # The IPC transport keeps CUDA mappings associated with the current
-    # Ulysses group. Drop them before tearing down the process groups.
+    # Drop Ulysses and async TP mappings before tearing down their groups.
+    from .device_communicators.async_tp import ASYNC_TP
     from .device_communicators.flashinfer_ulysses import close_all
     from .device_communicators.ipc_a2a import IPC_A2A
     from .device_communicators.ipc_a2a_multi import IPC_A2A_MULTI
@@ -970,6 +969,7 @@ def destroy_model_parallel() -> None:
     close_all()
     IPC_A2A.reset()
     IPC_A2A_MULTI.reset()
+    ASYNC_TP.reset()
     import sys
 
     prepared_sage = sys.modules.get(
