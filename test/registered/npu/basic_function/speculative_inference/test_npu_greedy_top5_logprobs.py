@@ -103,9 +103,7 @@ def test_spec_top_logprobs(vocab_size, greedy, k, expect_deepselect):
     output = LogitsProcessorOutput(next_token_logits=logits)
 
     with patch.object(deep_select, "topk", wraps=deep_select.topk) as select:
-        compute_spec_logprobs(
-            batch, output, logits, predict.to("npu"), width=width
-        )
+        compute_spec_logprobs(batch, output, logits, predict.to("npu"), width=width)
     if expect_deepselect:
         select.assert_called_once()
         assert select.call_args.args[1] == k
