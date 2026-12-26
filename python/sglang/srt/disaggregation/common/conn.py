@@ -51,7 +51,7 @@ from sglang.srt.disaggregation.common.header import (
     has_wire_header,
     peek_msg_type,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
+from sglang.srt.disaggregation.common.legacy import BOOTSTRAP_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
@@ -870,6 +870,15 @@ class CommonKVManager(BaseKVManager):
         required_dst_info_num: int,
     ) -> Optional[int]:
         with self._status_lock:
+            # A different prefill rank may have admitted this rejected receiver.
+            # Check ownership before recording its destinations or releasing held sends.
+            if (
+                self.deferred_bootstrap is not None
+                and not self.deferred_bootstrap.accepts_transfer(
+                    room, (info.endpoint, info.dst_port)
+                )
+            ):
+                return None
             return self._record_transfer_info_locked(
                 room, peer_key, info, required_dst_info_num
             )
@@ -1212,8 +1221,8 @@ class CommonKVManager(BaseKVManager):
                 logger.error("Dropping a PD control message: %s", e)
 
     def drop_from_unregistered(self, body) -> None:
-        """Drops an hv1 message from a decode rank this prefill has no REGISTER
-        from; a TRANSFER also fails its room, which no transfer can serve."""
+        """Drop an hv1 message with no prior REGISTER. Only an accepted
+        receiver's TRANSFER can fail the room."""
         if not isinstance(body, WireTransfer):
             logger.warning(
                 "Dropping %s from unregistered decode rank %s:%s",
@@ -1225,10 +1234,15 @@ class CommonKVManager(BaseKVManager):
         self.fail_unregistered_transfer(body.room, body.host, body.port)
 
     def fail_unregistered_transfer(self, room: int, host: str, port: int) -> None:
-        """Fail the room and notify both the sender and any known decode ranks."""
+        """Only an accepted receiver's missing registration can fail the room."""
+        target = (host, port)
+        if (
+            self.deferred_bootstrap is not None
+            and not self.deferred_bootstrap.accepts_transfer(room, target)
+        ):
+            return
         reason = f"Prefill has no registration from decode rank {host}:{port}"
         logger.error("Failing room %s: %s", room, reason)
-        target = (host, port)
         targets = self._room_notify_targets(room)
         if target not in targets:
             targets.append(target)
@@ -1437,26 +1451,23 @@ class CommonKVManager(BaseKVManager):
             return False
         if has_wire_header(msg[0]):
             return self._handle_versioned_bootstrap_message(msg)
-        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
+        if msg[0] != BOOTSTRAP_TAG:
             return False
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
-            fan_in = int(msg[4]) if msg[0] == BOOTSTRAP_TAG and len(msg) > 4 else 1
+            fan_in = int(msg[4]) if len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
-        if msg[0] == BOOTSTRAP_TAG:
-            self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
-            self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
-            )
-            return True
-        self._fail_bootstrap_room(room)
-        return False
+        self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
+        self._notify_bootstrap(
+            room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
+        )
+        return True
 
     def _handle_versioned_bootstrap_message(self, msg: List[bytes]) -> bool:
-        if peek_msg_type(msg[0]) not in (MsgType.BOOTSTRAP, MsgType.ABORT):
+        if peek_msg_type(msg[0]) != MsgType.BOOTSTRAP:
             return False
         inbound = self.decode_versioned(msg)
         if inbound is None:
@@ -1473,19 +1484,30 @@ class CommonKVManager(BaseKVManager):
                 ),
             )
             return True
-        if isinstance(body, AbortNotification):
-            self._fail_bootstrap_room(body.room)
         return False
 
-    def _fail_bootstrap_room(self, room: int) -> None:
-        # Retain cancellation even if it beats source creation. Let the backend
-        # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.cancel(room)
-        if room in self.request_status and self.request_status[room] != KVPoll.Success:
-            self.update_status(room, KVPoll.Failed)
+    def _cancel_bootstrap_for_abort(self, abort: AbortNotification) -> bool:
+        """Return whether the backend should fail the room. ACKs still drain either way."""
+        if self.deferred_bootstrap is not None:
+            if abort.decode_ip is None or abort.decode_port is None:
+                return False
+            # Cancel before checking status: a worker may have cached Success
+            # without committing it, or the sender may not have opened yet.
+            if not self.deferred_bootstrap.cancel(
+                abort.room, (abort.decode_ip, abort.decode_port)
+            ):
+                return False
+        status = self.request_status.get(abort.room)
+        return status is not None and status != KVPoll.Success
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
+            # clear() removes the room before dropping its failure under this lock.
+            if (
+                failure_reason == ABORT_REASON_DECODE
+                and bootstrap_room not in self.request_status
+            ):
+                return
             # An abort that lands after a real error (decode reacts to prefill's
             # own failure with an ABORT) must not replace the root cause.
             if is_abort_failure_reason(failure_reason):
@@ -1705,6 +1727,8 @@ class CommonKVManager(BaseKVManager):
         ):
             # cancel() marks only the room table; fail the request too, before
             # this worker's cleanup lets the scheduler latch Success.
+            if self.deferred_bootstrap.cancelled_by_decode(bootstrap_room):
+                self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
             self.update_status(bootstrap_room, KVPoll.Failed)
             return KVPoll.Failed
         self.send_kv_status_message(

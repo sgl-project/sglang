@@ -21,6 +21,7 @@ from sglang.srt.constrained.outlines_backend import OutlinesGrammar
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
@@ -28,6 +29,9 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
     check_deferred_allocation_state_types,
 )
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
+from sglang.srt.disaggregation.common.messages import AbortNotification, WireTransfer
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
@@ -37,6 +41,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
@@ -126,8 +131,8 @@ class TestAllocationIntegration(CustomTestCase):
         self.decode = self.manager("decode", 2)
         self.endpoints = {("prefill", 1): self.prefill, ("decode", 2): self.decode}
 
-    def manager(self, ip, port):
-        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+    def manager(self, ip, port, backend=MooncakeKVManager):
+        mgr = backend.__new__(backend)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
@@ -165,7 +170,8 @@ class TestAllocationIntegration(CustomTestCase):
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
             if mgr.deferred_bootstrap is not None:
-                mgr._handle_bootstrap_message(msg)
+                if not mgr._handle_bootstrap_message(msg):
+                    mgr._handle_abort_notification(msg)
                 continue
             mgr.apply_kv_status(mgr.parse_legacy_kv_status(msg))
 
@@ -263,6 +269,7 @@ class TestAllocationIntegration(CustomTestCase):
         recv = self.prefill._make_worker_recv(sock)
         self.assertIsNone(recv())
         self.assertEqual(recv(), abort)
+        self.assertTrue(self.prefill._handle_abort_notification(abort))
         self.assertEqual(sender.poll(), KVPoll.Failed)
         self.assertEqual(recv(), metadata)
 
@@ -1500,9 +1507,38 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(status, KVPoll.Failed)
         self.assertEqual(list(self.wire), [])
         self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertTrue(sender.failed_by_requested_abort())
         with self.assertRaises(KVTransferError):
             sender.failure_exception()
         self.assertTrue(table.rooms[1].failed)
+
+    def test_decode_abort_does_not_restore_failure_after_sender_clear(self):
+        sender = self.sender()
+        self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        mgr = self.prefill
+        table = mgr.deferred_bootstrap
+        abort = AbortNotification(room=1, decode_ip=DECODE[0], decode_port=DECODE[1])
+        self.assertTrue(mgr._cancel_bootstrap_for_abort(abort))
+        cancelled = table.cancelled_by_decode
+
+        def clear_before_worker_records_abort(room):
+            # The abort handler and scheduler finish while the worker is
+            # about to record the same cancellation.
+            result = cancelled(room)
+            mgr._mark_aborted_by_decode(room)
+            self.assertEqual(sender.poll(), KVPoll.Failed)
+            with self.assertRaises(KVTransferError):
+                sender.failure_exception()
+            return result
+
+        table.cancelled_by_decode = clear_before_worker_records_abort
+        status = mgr.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.assertEqual(status, KVPoll.Failed)
+        self.assertNotIn(1, mgr.request_status)
+        self.assertNotIn(1, mgr.failure_records)
 
     def test_recompute_http_error_after_success_before_retirement_is_ignored(self):
         sender, receiver = self.sender(), self.receiver()
@@ -1810,6 +1846,154 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertNotIn(1, mgr.request_status)
 
+    def test_unidentified_and_unarmed_aborts_preserve_registered_receiver(self):
+        mgr = self.prefill
+        mgr.enable_deferred_decode_kv_release = True
+        owner = object()
+        mgr.deferred_bootstrap.open(1, owner)
+        mgr.deferred_bootstrap.register(1, DECODE)
+        mgr.update_status(1, KVPoll.Bootstrapping)
+        for frames in ([b"ABORT", b"1"], [b"ABORT", b"1", b"other", b"3"]):
+            with self.subTest(frames=frames):
+                self.assertFalse(mgr._handle_bootstrap_message(frames))
+                self.assertTrue(mgr._handle_abort_notification(frames))
+                self.assertEqual(mgr.request_status[1], KVPoll.Bootstrapping)
+                self.assertFalse(mgr.deferred_bootstrap.rooms[1].failed)
+                self.assertFalse(mgr._deferred_ack_targets)
+                self.assertFalse(self.wire)
+
+    def test_missing_transport_registration_only_fails_accepted_receiver(self):
+        mgr = self.prefill
+        mgr.deferred_bootstrap.register(1, DECODE)
+        mgr.update_status(1, KVPoll.Bootstrapping)
+        mgr.send_kv_status_message = Mock()
+        mgr.drop_from_unregistered(
+            WireTransfer(room=1, host="other", port=3, required_dst_info_num=1)
+        )
+        mgr.send_kv_status_message.assert_not_called()
+        self.assertEqual(mgr.request_status[1], KVPoll.Bootstrapping)
+
+        host, port = DECODE
+        mgr.drop_from_unregistered(
+            WireTransfer(room=1, host=host, port=port, required_dst_info_num=1)
+        )
+        self.assertEqual(mgr.request_status[1], KVPoll.Failed)
+        mgr.send_kv_status_message.assert_called()
+        for sent in mgr.send_kv_status_message.call_args_list:
+            self.assertEqual(sent.kwargs["targets"], [DECODE])
+            self.assertEqual(sent.kwargs["status"], KVPoll.Failed)
+
+    def test_split_accept_reject_isolates_metadata_and_acks_rejected_receiver(self):
+        hv1 = WireVersion(header_ver=1, transport_ver=1)
+        for backend in (MooncakeKVManager, NixlKVManager):
+            for wire_version in (LEGACY_WIRE, hv1):
+                with self.subTest(backend=backend.__name__, wire=wire_version):
+                    self._check_split_registration(backend, wire_version)
+
+    def _check_split_registration(self, backend, wire_version):
+        room = 42
+        a, b = ("decode-a", 10), ("decode-b", 20)
+        transport = (
+            TransportId.MOONCAKE if backend is MooncakeKVManager else TransportId.NIXL
+        )
+        rank0 = self.manager("prefill", 100, backend)
+        rank1 = self.manager("prefill", 101, backend)
+        for rank, mgr in enumerate((rank0, rank1)):
+            mgr.wire_codec = WireCodec(
+                transport=transport,
+                versions=backend.supported_versions,
+                bodies=backend.wire_bodies,
+            )
+            mgr._prefill_unique_rank.return_value = rank
+            mgr.enable_deferred_decode_kv_release = True
+            mgr.update_status(room, KVPoll.Bootstrapping)
+
+        # Rank 0 accepts B. Rank 1 already holds A and rejects B.
+        owner_a, owner_b = object(), object()
+        rank0.deferred_bootstrap.open(room, owner_b)
+        rank0.deferred_bootstrap.register(room, b)
+        self.assertEqual(rank0.deferred_bootstrap.complete(room, owner_b), ([b], False))
+        rank1.deferred_bootstrap.open(room, owner_a)
+        rank1.deferred_bootstrap.register(room, a)
+        self.assertEqual(rank1.deferred_bootstrap.register(room, b), ([b], True))
+
+        # B can publish metadata before learning of the rejection.
+        rank1.kv_shard_state_peer_only = False
+        rank1.is_mla_backend = False
+        owner_key = a[0]
+        if backend is MooncakeKVManager:
+            peers = attach_mooncake_transport(rank1, None, sessions=(a[0], b[0]))
+            owner_key = peers[a[0]]
+        for host, port in (b, a):
+            rank1._on_transfer(
+                SimpleNamespace(
+                    room=room,
+                    endpoint=host,
+                    dst_port=port,
+                    mooncake_session_id=host,
+                    agent_name=host,
+                    required_dst_info_num=1,
+                    decode_prefix_len=0,
+                )
+            )
+            if (host, port) == b:
+                self.assertNotIn(room, rank1.transfer_infos)
+                self.assertEqual(rank1.request_status[room], KVPoll.Bootstrapping)
+        self.assertEqual(list(rank1.transfer_infos[room]), [owner_key])
+        self.assertEqual(rank1.request_status[room], KVPoll.WaitingForInput)
+
+        decode_b = self.manager(*b)
+        decode_b.wire_codec = WireCodec(
+            transport=transport,
+            versions=backend.supported_versions,
+            bodies=backend.wire_bodies,
+        )
+        decode_b.enable_deferred_decode_kv_release = True
+        decode_b._deferred_abort_generation = 0
+        decode_b._deferred_abort_ack_tracker = {}
+        generation = decode_b.register_deferred_abort_room(room)
+        abort = decode_b.encode_shared(
+            AbortNotification(
+                room=room, decode_ip=b[0], decode_port=b[1], generation=generation
+            ),
+            version=wire_version,
+        )
+
+        # Rank 1 must drain outstanding writes before ACKing B, without failing A.
+        def deliver_abort(mgr, frames):
+            self.assertFalse(mgr._handle_bootstrap_message(frames))
+            body = mgr._parse_prefill_inbound(frames)
+            self.assertIsInstance(body, AbortNotification)
+            mgr._on_prefill_inbound(body)
+
+        rank1._add_staging_outstanding(room, 1)
+        deliver_abort(rank1, abort)
+        self.assertFalse(self.wire)
+        self.assertEqual(rank1.request_status[room], KVPoll.WaitingForInput)
+        self.assertEqual(rank1.deferred_bootstrap.complete(room, owner_a), ([a], False))
+
+        def parse_ack(frames):
+            if wire_version == LEGACY_WIRE:
+                return legacy.parse_abort_ack(frames)
+            inbound = decode_b.decode_versioned(frames)
+            self.assertIsNotNone(inbound)
+            self.assertEqual(inbound.version, wire_version)
+            return inbound.body
+
+        deliver_abort(rank0, abort)
+        self.assertEqual(rank0.request_status[room], KVPoll.Failed)
+        _, ack = self.wire.popleft()
+        decode_b.on_abort_ack(parse_ack(ack))
+        self.assertFalse(decode_b.is_abort_release_safe(room, required_acks=2))
+
+        rank1._add_staging_outstanding(room, -1, if_counted=True)
+        rank1._maybe_ack_drained_abort(room)
+        endpoint, ack = self.wire.popleft()
+        self.assertEqual(endpoint, "tcp://decode-b:20")
+        decode_b.on_abort_ack(parse_ack(ack))
+        self.assertTrue(decode_b.is_abort_release_safe(room, required_acks=2))
+        self.assertFalse(self.wire)
+
     def test_prefill_start_admits_on_first_readiness_and_is_idempotent(self):
         with get_context().override_server_args(
             disaggregation_decode_allocation_policy="prefill_start"
@@ -1827,6 +2011,14 @@ class TestAllocationIntegration(CustomTestCase):
 
             sender.signal_decode_readiness()
             self.assertEqual(len(self.wire), 0)
+
+            # Only the admitted receiver can publish destinations before completion.
+            attach_mooncake_transport(self.prefill, Mock(), sessions=("decode:5",))
+            rejected = [b"1", b"other", b"3", b"other:5", *TRANSFER_INFO[4:]]
+            self.receive_on_bootstrap_thread(self.prefill, rejected)
+            self.assertNotIn(1, self.prefill.transfer_infos)
+            self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
+            self.assertEqual(self.prefill.request_status[1], KVPoll.WaitingForInput)
 
     def test_speculative_zero_prefix_rebuilds_only_on_nonzero_decode_prefix(self):
         attach_mooncake_transport(self.prefill, Mock(), sessions=("decode:5",))
