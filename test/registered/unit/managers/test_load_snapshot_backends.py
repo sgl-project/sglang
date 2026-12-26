@@ -9,6 +9,8 @@ from unittest import mock
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
+    SLOT_LEN_STRUCT,
+    SLOT_SIZE,
     DisaggregationMetrics,
     LoadSnapshot,
     LoRAMetrics,
@@ -19,6 +21,7 @@ from sglang.srt.managers.load_snapshot import (
     SpeculativeMetrics,
     ZmqLoadSnapshotWriter,
     ZmqShmLoadSnapshotReader,
+    slot_offset,
     snapshot_encoder,
     zmq_reader_owner,
 )
@@ -82,6 +85,33 @@ def _read_until(read_fn, predicate, attempts=100, interval=0.05):
 
 
 class TestShmRoundTrip(CustomTestCase):
+    def test_shorter_snapshot_ignores_old_tail(self):
+        path = _temp_path()
+        writer = ShmLoadSnapshotWriter(path, dp_size=1, dp_rank=0)
+        self.addCleanup(os.unlink, path)
+        self.addCleanup(writer.close)
+        reader = ShmLoadSnapshotReader(path, dp_size=1)
+        self.addCleanup(reader.close)
+
+        large = LoadSnapshot(num_running_reqs=123, num_waiting_reqs=456)
+        small = LoadSnapshot()
+        writer.write(large)
+        self.assertEqual(reader.read(0), large)
+        writer.write(small)
+        self.assertEqual(reader.read(0), small)
+        self.assertEqual(reader.read_all(), [small])
+
+        offset = slot_offset(0)
+        start = offset + SLOT_LEN_STRUCT.size
+        old = snapshot_encoder.encode(large)
+        size = len(snapshot_encoder.encode(small))
+        self.assertGreater(len(old), size)
+        self.assertEqual(writer.mmap[start + size : start + len(old)], old[size:])
+        for length in (0, SLOT_SIZE - SLOT_LEN_STRUCT.size + 1):
+            SLOT_LEN_STRUCT.pack_into(writer.mmap, offset, length)
+            self.assertIsNone(reader.read(0))
+            self.assertEqual(reader.read_all(), [])
+
     def test_multi_rank_write_read_all(self):
         path = _temp_path()
         writers = []
