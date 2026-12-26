@@ -94,8 +94,8 @@ struct HopperBf16TinyGemvKernel {
     auto M = SymbolicSize{"M"};
     auto N = SymbolicSize{"N"};
     auto K = SymbolicSize{"K"};
-    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({N, K}).with_dtype<bf16_t>().with_device(device).verify(w);
+    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
+    TensorMatcher({N, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(w);
     TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
 
     const auto m = static_cast<uint32_t>(M.unwrap());
