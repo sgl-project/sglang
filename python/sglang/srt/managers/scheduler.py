@@ -4051,6 +4051,7 @@ class Scheduler(
                 token_type_ids=recv_req.token_type_ids,
                 custom_logit_processor=recv_req.custom_logit_processor,
                 bidir_prefix_len=recv_req.bidir_prefix_len,
+                prefix_checkpoint_len=recv_req.prefix_checkpoint_len,
                 require_reasoning=recv_req.require_reasoning,
                 initial_reasoning_state=recv_req.initial_reasoning_state,
                 return_hidden_states=recv_req.return_hidden_states,

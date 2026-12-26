@@ -491,6 +491,11 @@ class GenerateReqInput:
     bidir_prefix_len: Optional[Union[List[StrictInt], StrictInt]] = field(
         default=None, kw_only=True
     )
+    # Optional token offset(s) of a reusable prefix boundary for hybrid-cache
+    # recurrent-state checkpointing (e.g., Mamba / GDN / KDA).
+    prefix_checkpoint_len: Optional[Union[List[Optional[StrictInt]], StrictInt]] = (
+        field(default=None, kw_only=True)
+    )
 
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
@@ -749,6 +754,19 @@ class GenerateReqInput:
         self.kv_hints = (
             decode_kv_hints_envelope(self.kv_hints) if self.kv_hints else None
         )
+        if self.prefix_checkpoint_len is not None:
+            if isinstance(self.prefix_checkpoint_len, list):
+                raise ValueError(
+                    "prefix_checkpoint_len should be a single integer for one request."
+                )
+            if (
+                isinstance(self.prefix_checkpoint_len, bool)
+                or not isinstance(self.prefix_checkpoint_len, int)
+                or self.prefix_checkpoint_len < 0
+            ):
+                raise ValueError(
+                    "prefix_checkpoint_len must be a non-negative integer."
+                )
 
     def _normalize_batch_inputs(self):
         """Normalize inputs for a batch of examples, including parallel sampling expansion."""
@@ -778,6 +796,7 @@ class GenerateReqInput:
         self._normalize_return_hidden_states(num)
         self._normalize_custom_logit_processor(num)
         self._normalize_bidir_prefix_len(num)
+        self._normalize_prefix_checkpoint_len(num)
         self._normalize_extra_key(num)
         self._normalize_cache_salt(num)
         self._normalize_kv_hints(num)
@@ -1061,6 +1080,37 @@ class GenerateReqInput:
                 f"for a batch of {num} prompts"
             )
 
+    def _normalize_prefix_checkpoint_len(self, num):
+        if self.prefix_checkpoint_len is None:
+            return
+        if isinstance(self.prefix_checkpoint_len, bool):
+            raise ValueError("prefix_checkpoint_len must be a non-negative integer.")
+        if isinstance(self.prefix_checkpoint_len, int):
+            if self.prefix_checkpoint_len < 0:
+                raise ValueError(
+                    "prefix_checkpoint_len must be a non-negative integer."
+                )
+            self.prefix_checkpoint_len = [self.prefix_checkpoint_len] * num
+        elif isinstance(self.prefix_checkpoint_len, list):
+            if len(self.prefix_checkpoint_len) != self.batch_size:
+                raise ValueError(
+                    "The length of prefix_checkpoint_len should be equal to the batch size."
+                )
+            for value in self.prefix_checkpoint_len:
+                if value is None:
+                    continue
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(
+                        "Every prefix_checkpoint_len entry must be a non-negative integer or None."
+                    )
+            self.prefix_checkpoint_len = (
+                self.prefix_checkpoint_len * self.parallel_sample_num
+            )
+        else:
+            raise ValueError(
+                "prefix_checkpoint_len should be a non-negative integer or a list of non-negative integers."
+            )
+
     def _normalize_custom_logit_processor(self, num):
         """Normalize custom logit processor for batch processing."""
         if self.custom_logit_processor is None:
@@ -1245,6 +1295,11 @@ class GenerateReqInput:
             mm_processor_kwargs=self.mm_processor_kwargs,
             bidir_prefix_len=(
                 self.bidir_prefix_len[i] if self.bidir_prefix_len is not None else None
+            ),
+            prefix_checkpoint_len=(
+                self.prefix_checkpoint_len[i]
+                if self.prefix_checkpoint_len is not None
+                else None
             ),
             positional_embed_overrides=self._get_positional_embed_overrides_item(i),
             decision_layout=(
@@ -1436,6 +1491,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    prefix_checkpoint_len: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)

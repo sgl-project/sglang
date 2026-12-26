@@ -14,9 +14,11 @@ from sglang.srt.mem_cache.kv.track_slots import (
     StateTrackMetadata,
     resolve_request_track_slots,
 )
+from sglang.srt.mem_cache.prefill_checkpoint import should_skip_tail_checkpoint
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_exec,
+    mamba_checkpoint_grid,
     mamba_track_grid,
 )
 from sglang.srt.speculative.verify_progress import max_decode_span
@@ -99,6 +101,17 @@ def _claim_eager_write(batch: ScheduleBatch, req: Req) -> bool:
     return True
 
 
+def _skips_targeted_tail(batch: ScheduleBatch, req: Req) -> bool:
+    if getattr(req, "prefix_checkpoint_len", None) is None:
+        return False
+    return should_skip_tail_checkpoint(
+        req,
+        checkpoint_grid=mamba_checkpoint_grid(batch.tree_cache.page_size),
+        allow_tail_skip=not getattr(batch.tree_cache, "is_swa_enabled", False),
+        prefix_len=req.kv.cache_protected_len,
+    )
+
+
 def prepare_decode_tracking(
     batch: ScheduleBatch,
 ) -> tuple[DecodeTracking | None, StateTrackMetadata]:
@@ -111,11 +124,13 @@ def prepare_decode_tracking(
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
     lazy = config.enable_mamba_extra_buffer_lazy
-    if (batch.has_bidir_reqs or not lazy) and mask.any():
+    if mask.any():
         for i, (req, at_boundary) in enumerate(zip(batch.reqs, mask.tolist())):
             if not at_boundary:
                 continue
-            if batch.has_bidir_reqs and req.bidir_prefix_len >= 0:
+            if (
+                batch.has_bidir_reqs and req.bidir_prefix_len >= 0
+            ) or _skips_targeted_tail(batch, req):
                 mask[i] = False
             elif not lazy and not _claim_eager_write(batch, req):
                 mask[i] = False
@@ -232,7 +247,11 @@ def prepare_verify_tracking(
     positions = []
     for req in batch.reqs:
         position = req.kv.mamba_next_track_idx
-        if position is None or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0):
+        if (
+            position is None
+            or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0)
+            or _skips_targeted_tail(batch, req)
+        ):
             position = -1
         elif verify_can_cross_boundary(
             req, interval, max_span
@@ -251,7 +270,7 @@ def plan_verify_tracking(
     rows = []
     for i, req in enumerate(batch.reqs):
         assert req.kv.mamba_ping_pong_track_buffer is not None
-        if req.bidir_prefix_len >= 0:
+        if req.bidir_prefix_len >= 0 or _skips_targeted_tail(batch, req):
             # No slot (-1): a verify must not overwrite the state-block checkpoint.
             track_positions.append(-1)
             continue

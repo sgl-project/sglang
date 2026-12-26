@@ -782,5 +782,183 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         self.assertEqual(states, [(8, 8)])
 
 
+class TestTargetedPrefixCheckpoints(CustomTestCase):
+    def _run_prefill_and_finish(
+        self,
+        cache,
+        allocator,
+        pool,
+        tokens,
+        *,
+        rid,
+        level,
+        lazy,
+        chunk_limit,
+        prefix_checkpoint_len,
+    ):
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        req = _running_req(cache, allocator, pool, up_to=0, prompt=tokens, rid=rid)
+        req.prefix_checkpoint_len = prefix_checkpoint_len
+        req.kv.mamba_last_track_seqlen = None
+        req.prefix_len = match.device_prefix_len
+        req.kv.cache_protected_len = match.device_prefix_len
+        req.last_node = match.last_device_node
+        req.lock = cache.lock(match.last_device_node)
+        req.mamba_branching_seqlen = match.mamba_branching_seqlen
+
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy=(
+                "extra_buffer_lazy" if lazy else "extra_buffer"
+            ),
+            _mamba_cache_chunk_size=4,
+            mamba_track_interval=32,
+            hybrid_cache_checkpoints_level=level,
+        ):
+            continued = False
+            for _ in range(8):
+                adder = PrefillAdder(
+                    page_size=cache.page_size,
+                    tree_cache=cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=None,
+                    new_token_ratio=1.0,
+                    rem_input_tokens=64,
+                    rem_chunk_tokens=chunk_limit,
+                )
+                if continued:
+                    adder.add_chunked_req(req, adder.chunk_budget(req))
+                else:
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertIn(req, adder.can_run_list)
+                prepare_checkpoint(
+                    req,
+                    tree_page=cache.page_size,
+                    snapshots=SnapshotGrid(4),
+                    pool=pool,
+                    allocator=allocator,
+                    allow_tail_skip=not cache.is_swa_enabled,
+                )
+                req.kv.kv_committed_len = req.extend_end
+                cache.checkpoint(req, up_to=req.extend_end)
+                req.prefix_len = req.extend_end
+                if req.extend_end == len(tokens):
+                    break
+                continued = True
+            self.assertEqual(req.extend_end, len(tokens))
+            req.output_ids.append(999)
+            req.refresh_fill_ids()
+            req.finished_reason = FINISH_LENGTH(length=1)
+            cache.checkpoint(req, up_to=len(tokens))
+            cache.unlock(req.lock)
+        return req
+
+    def test_level2_targeted_checkpoint_publishes_and_reuses_on_changed_tail(self):
+        shared = list(range(1, 9))
+        prompt_a = shared + list(range(101, 109))
+        prompt_b = shared + list(range(201, 209))
+        prompt_c = shared + list(range(301, 309))
+
+        for lazy, chunk_limit in itertools.product((False, True), (64, 12, 8)):
+            with self.subTest(lazy=lazy, chunk_limit=chunk_limit):
+                cache, allocator, pool = _build(2, enable_mamba_extra_buffer_lazy=lazy)
+                req_a = self._run_prefill_and_finish(
+                    cache,
+                    allocator,
+                    pool,
+                    prompt_a,
+                    rid="req_a",
+                    level=2,
+                    lazy=lazy,
+                    chunk_limit=chunk_limit,
+                    prefix_checkpoint_len=10,  # floors to grid 8
+                )
+                self.assertTrue(req_a.prefix_checkpoint_published)
+                # Targeted prefix at 8 is published immediately; volatile tail at 16 is skipped.
+                self.assertEqual(_cached_len(cache, prompt_a), 8)
+                self.assertEqual(_cached_len(cache, prompt_b), 8)
+
+                # Follow-up request with changed tail hits depth 8 on entry and skips its own tail.
+                self._run_prefill_and_finish(
+                    cache,
+                    allocator,
+                    pool,
+                    prompt_b,
+                    rid="req_b",
+                    level=2,
+                    lazy=lazy,
+                    chunk_limit=chunk_limit,
+                    prefix_checkpoint_len=10,
+                )
+                self.assertEqual(_cached_len(cache, prompt_b), 8)
+                self.assertEqual(_cached_len(cache, prompt_c), 8)
+                cache.sanity_check()
+
+    def test_level3_and_swa_preserve_tail_with_targeted_hint(self):
+        shared = list(range(1, 9))
+        prompt_a = shared + list(range(101, 109))
+        prompt_b = shared + list(range(201, 209))
+
+        # Level 3 keeps both the targeted prefix at 8 and the prompt tail at 16.
+        for lazy in (False, True):
+            with self.subTest(mode="level3", lazy=lazy):
+                cache, allocator, pool = _build(3, enable_mamba_extra_buffer_lazy=lazy)
+                self._run_prefill_and_finish(
+                    cache,
+                    allocator,
+                    pool,
+                    prompt_a,
+                    rid="req_l3",
+                    level=3,
+                    lazy=lazy,
+                    chunk_limit=12,
+                    prefix_checkpoint_len=8,
+                )
+                self.assertEqual(_cached_len(cache, prompt_a), 16)
+                self.assertEqual(_cached_len(cache, prompt_b), 8)
+                cache.sanity_check()
+
+        # Under SWA, allow_tail_skip is False so the tail is preserved even at level 2.
+        cache, allocator, pool = _build(
+            2,
+            components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+            page_size=1,
+            sliding_window_size=4,
+        )
+        self._run_prefill_and_finish(
+            cache,
+            allocator,
+            pool,
+            prompt_a,
+            rid="req_swa",
+            level=2,
+            lazy=False,
+            chunk_limit=12,
+            prefix_checkpoint_len=8,
+        )
+        self.assertEqual(_cached_len(cache, prompt_a), 16)
+        cache.sanity_check()
+
+    def test_level2_targeted_checkpoint_skips_decode_tail_tracking(self):
+        for level, expected_states in ((2, [(8, 8)]), (3, [(16, 16), (8, 8)])):
+            for strategy in ("extra_buffer", "extra_buffer_lazy"):
+                with self.subTest(level=level, strategy=strategy):
+                    case = _SpecRequest(level, strategy, True, 11)
+                    case.req.prefix_checkpoint_len = 8
+                    with get_context().override_server_args(
+                        mamba_radix_cache_strategy=strategy,
+                        mamba_track_interval=SPEC_GRID,
+                        _mamba_cache_chunk_size=SPEC_PAGE,
+                        speculative_algorithm="DFLASH",
+                        speculative_num_draft_tokens=SPEC_DRAFT,
+                        disable_overlap_schedule=False,
+                        hybrid_cache_checkpoints_level=level,
+                    ):
+                        case.run((4, 4, 1), 0)
+                    self.assertEqual(case.tree_states(), expected_states)
+                    case.cache.sanity_check()
+
+
 if __name__ == "__main__":
     unittest.main()

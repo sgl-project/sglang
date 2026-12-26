@@ -2609,6 +2609,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Process messages and apply chat template
         processed_messages = self._process_messages(request, is_multimodal)
+        prefix_checkpoint_len = self._resolve_prefix_checkpoint_len(
+            request, processed_messages, is_multimodal
+        )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
@@ -2698,6 +2701,7 @@ class OpenAIServingChat(OpenAIServingBase):
             session_id=request.session_id,
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
+            prefix_checkpoint_len=prefix_checkpoint_len,
             require_reasoning=processed_messages.require_reasoning,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
@@ -3232,6 +3236,82 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             strip_structural_tag_excludes(constraint[1], stripped_excludes)
         return constraint
+
+    def _resolve_prefix_checkpoint_len(
+        self,
+        request: ChatCompletionRequest,
+        processed_messages: MessageProcessingResult,
+        is_multimodal: bool,
+    ) -> Optional[int]:
+        if request.prefix_checkpoint_len is not None:
+            return request.prefix_checkpoint_len
+        if request.cache_checkpoint_message_index is None:
+            return None
+
+        messages = request.messages
+        num_messages = len(messages)
+        idx = request.cache_checkpoint_message_index
+        if idx < 0:
+            idx += num_messages
+        if idx <= 0 or idx >= num_messages:
+            return None
+
+        full_ids = processed_messages.prompt_ids
+        if not isinstance(full_ids, list) or not full_ids:
+            if (
+                not isinstance(processed_messages.prompt, str)
+                or not processed_messages.prompt
+            ):
+                return None
+            tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
+            if tokenizer is None:
+                return None
+            full_ids = tokenizer.encode(processed_messages.prompt)
+            if not full_ids:
+                return None
+
+        prefix_request = request.model_copy(
+            update={
+                "messages": messages[:idx],
+                "input_ids": None,
+                "continue_final_message": False,
+                "prefix_checkpoint_len": None,
+                "cache_checkpoint_message_index": None,
+            }
+        )
+        prefix_request._format_add_generation_prompt = False
+        prefix_request._continuation_prefix = None
+        prefix_request._inline_reasoning_open = None
+        try:
+            prefix_processed = self._process_messages(prefix_request, is_multimodal)
+        except Exception as exc:
+            logger.debug(
+                "Skipping cache_checkpoint_message_index=%s: prefix render failed (%s)",
+                request.cache_checkpoint_message_index,
+                exc,
+            )
+            return None
+
+        prefix_ids = prefix_processed.prompt_ids
+        if not isinstance(prefix_ids, list) or not prefix_ids:
+            if (
+                not isinstance(prefix_processed.prompt, str)
+                or not prefix_processed.prompt
+            ):
+                return None
+            tokenizer = getattr(self.tokenizer_manager, "tokenizer", None)
+            if tokenizer is None:
+                return None
+            prefix_ids = tokenizer.encode(prefix_processed.prompt)
+            if not prefix_ids:
+                return None
+
+        common_len = 0
+        for full_tok, prefix_tok in zip(full_ids, prefix_ids):
+            if full_tok != prefix_tok:
+                break
+            common_len += 1
+        return common_len if common_len > 0 else None
 
     def _process_messages(
         self,
@@ -3997,8 +4077,13 @@ class OpenAIServingChat(OpenAIServingBase):
             inline_image_placeholders=self._doc_splitter is not None,
         )
 
-        # If we should continue the final assistant message, adjust the conversation.
-        if (
+        # If rendering a prefix slice without a generation prompt, drop the
+        # auto-added blank assistant turn and skip reasoning suffixes.
+        if request._format_add_generation_prompt is False:
+            if conv.messages and conv.messages[-1][1] is None:
+                conv.messages.pop()
+            prompt = conv.get_prompt()
+        elif (
             request.continue_final_message
             and request.messages
             and request.messages[-1].role == "assistant"

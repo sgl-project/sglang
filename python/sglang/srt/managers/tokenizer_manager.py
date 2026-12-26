@@ -2827,6 +2827,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 bidir_prefix_len=(
                     obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
                 ),
+                prefix_checkpoint_len=obj.prefix_checkpoint_len,
                 require_reasoning=obj.require_reasoning,
                 initial_reasoning_state=obj.initial_reasoning_state,
                 return_hidden_states=obj.return_hidden_states,

@@ -66,9 +66,18 @@ def _prepare_extend(
     remaining: int = 0,
     state_chunk_size: int = CHUNK,
     cache_chunk_size: int = CHUNK,
+    prefix_checkpoint_len: int | None = None,
+    prefix_checkpoint_published: bool = False,
+    hybrid_cache_checkpoints_level: int = 2,
+    allow_tail_skip: bool = True,
+    bidir_prefix_len: int = -1,
 ) -> tuple[PrefillCheckpoint, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
-    server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
+    server_args = ServerArgs(
+        model_path="dummy",
+        page_size=CHUNK,
+        hybrid_cache_checkpoints_level=hybrid_cache_checkpoints_level,
+    )
     # The property would otherwise load the HF config for the dummy model.
     server_args._mamba_cache_chunk_size = cache_chunk_size
     set_global_server_args_for_scheduler(server_args)
@@ -81,6 +90,8 @@ def _prepare_extend(
         origin_input_ids=array("q", [1] * (prefix_len + extend_len + remaining)),
         sampling_params=sampling_params,
         vocab_size=128,
+        bidir_prefix_len=bidir_prefix_len,
+        prefix_checkpoint_len=prefix_checkpoint_len,
     )
     req.prefix_len = prefix_len
     req.extend_end = prefix_len + extend_len
@@ -88,6 +99,7 @@ def _prepare_extend(
     req.refresh_fill_ids()
     req.mamba_branching_seqlen = branch
     req.shares_history = share_history
+    req.prefix_checkpoint_published = prefix_checkpoint_published
 
     pool = MagicMock()
     pool.get_mamba_ping_pong_other_idx.return_value = 1 - next_idx
@@ -101,6 +113,7 @@ def _prepare_extend(
             snapshots=SnapshotGrid(state_chunk_size),
             pool=pool,
             allocator=SimpleNamespace(storage=None),
+            allow_tail_skip=allow_tail_skip,
         )
     return entry, req
 
@@ -524,6 +537,378 @@ class TestMambaTrackPosition(unittest.TestCase):
                 self.assertIsNotNone(entry.depth)
                 self.assertEqual(entry.position, next_idx)
                 self.assertEqual(req.kv.mamba_next_track_idx, 1 - next_idx)
+
+
+class TestTargetedPrefixCheckpointDepth(unittest.TestCase):
+    def test_targeted_hint_aligns_to_grid_and_uses_branch_origin(self):
+        for tree_page, dcp_enabled, hint, extend_len, expected in (
+            (64, False, 190, 256, 128),
+            (64, False, 128, 256, 128),
+            (256, True, 300, 640, 256),
+        ):
+            with self.subTest(tree_page=tree_page, dcp_enabled=dcp_enabled, hint=hint):
+                row, req = _prepare_extend(
+                    tree_page=tree_page,
+                    prefix_len=0,
+                    extend_len=extend_len,
+                    dcp_enabled=dcp_enabled,
+                    prefix_checkpoint_len=hint,
+                )
+                self.assertEqual(row.depth, expected)
+                self.assertEqual(row.origin, "branch")
+                self.assertEqual(req.kv.mamba_last_track_seqlen, expected)
+                self.assertEqual(
+                    encode_track_seqlen(row, req, snapshots=SnapshotGrid(CHUNK)),
+                    expected + 1,
+                )
+
+    def test_real_tree_branch_takes_precedence_over_caller_hint(self):
+        row, req = _prepare_extend(
+            tree_page=128,
+            prefix_len=0,
+            extend_len=320,
+            branch=128,
+            remaining=128,
+            prefix_checkpoint_len=256,
+        )
+        self.assertEqual(row.depth, 128)
+        self.assertEqual(row.origin, "branch")
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 128)
+
+        # Even when the real branch cannot displace the tail (remaining=0),
+        # the caller hint must not override a request with a detected fork.
+        row_tail, req_tail = _prepare_extend(
+            tree_page=128,
+            prefix_len=0,
+            extend_len=256,
+            branch=128,
+            remaining=0,
+            prefix_checkpoint_len=128,
+        )
+        self.assertEqual(row_tail.depth, 256)
+        self.assertEqual(row_tail.origin, "extend")
+        self.assertEqual(req_tail.kv.mamba_last_track_seqlen, 256)
+
+    def test_volatile_tail_skip_under_level2_vs_level3_and_swa(self):
+        # Level 2 skips volatile tail after mid-prefill publish or prefix hit >= target.
+        for kwargs in (
+            dict(prefix_len=128, extend_len=128, prefix_checkpoint_published=True),
+            dict(prefix_len=128, extend_len=128, prefix_checkpoint_published=False),
+            dict(prefix_len=192, extend_len=128, prefix_checkpoint_published=False),
+        ):
+            with self.subTest(case="skip_level2", **kwargs):
+                row, req = _prepare_extend(
+                    tree_page=64,
+                    prefix_checkpoint_len=150,
+                    hybrid_cache_checkpoints_level=2,
+                    **kwargs,
+                )
+                self.assertIsNone(row.depth)
+                self.assertIsNone(req.kv.mamba_last_track_seqlen)
+
+        # Level 3, SWA (allow_tail_skip=False), and streaming shares_history keep tail.
+        for label, extra in (
+            ("level3", dict(hybrid_cache_checkpoints_level=3)),
+            ("swa", dict(hybrid_cache_checkpoints_level=2, allow_tail_skip=False)),
+            (
+                "shares_history",
+                dict(hybrid_cache_checkpoints_level=2, share_history=True),
+            ),
+        ):
+            with self.subTest(case=label):
+                row, req = _prepare_extend(
+                    tree_page=64,
+                    prefix_len=128,
+                    extend_len=128,
+                    prefix_checkpoint_len=150,
+                    prefix_checkpoint_published=True,
+                    **extra,
+                )
+                self.assertEqual(row.depth, 256)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, 256)
+
+        # prepare_prefill_checkpoints derives allow_tail_skip from tree_cache.is_swa_enabled.
+        for is_swa, expected_depth in ((False, None), (True, 256)):
+            with (
+                self.subTest(is_swa=is_swa),
+                get_context().override_server_args(
+                    disable_radix_cache=False,
+                    mamba_radix_cache_strategy="extra_buffer",
+                    hybrid_cache_checkpoints_level=2,
+                    _mamba_cache_chunk_size=CHUNK,
+                ),
+            ):
+                req = Req(
+                    "r",
+                    None,
+                    array("q", [1] * 256),
+                    SamplingParams(),
+                    prefix_checkpoint_len=128,
+                )
+                req.prefix_len = 128
+                req.extend_end = 256
+                req.kv.mamba_next_track_idx = 0
+                batch = prepare_prefill_checkpoints(
+                    [req],
+                    tree_cache=SimpleNamespace(page_size=64, is_swa_enabled=is_swa),
+                    model_config=SimpleNamespace(
+                        hf_text_config=SimpleNamespace(mamba_chunk_size=CHUNK)
+                    ),
+                    pool=SimpleNamespace(get_mamba_ping_pong_other_idx=lambda i: 1 - i),
+                    allocator=SimpleNamespace(storage=None),
+                )
+                self.assertEqual(batch.rows[0].depth, expected_depth)
+
+    def test_subgrid_hint_falls_back_and_retract_resets_published(self):
+        for hint in (0, 32):
+            with self.subTest(hint=hint):
+                row, req = _prepare_extend(
+                    tree_page=64,
+                    prefix_len=0,
+                    extend_len=256,
+                    prefix_checkpoint_len=hint,
+                )
+                self.assertEqual(row.depth, 256)
+                self.assertEqual(row.origin, "extend")
+
+        req = Req(
+            rid="retract",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 128),
+            sampling_params=SamplingParams(),
+            prefix_checkpoint_len=64,
+        )
+        req.prefix_checkpoint_published = True
+        req.reset_for_retract()
+        self.assertFalse(req.prefix_checkpoint_published)
+        self.assertEqual(req.prefix_checkpoint_len, 64)
+
+    def test_bidir_prefix_cap_limits_targeted_hint(self):
+        row, req = _prepare_extend(
+            tree_page=64,
+            prefix_len=0,
+            extend_len=256,
+            bidir_prefix_len=128,
+            prefix_checkpoint_len=192,
+        )
+        self.assertEqual(row.depth, 128)
+        self.assertEqual(row.origin, "extend")
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 128)
+
+    def test_generate_req_input_and_protocol_validation(self):
+        from pydantic import ValidationError
+
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            CompletionRequest,
+        )
+        from sglang.srt.managers.io_struct import (
+            GenerateReqInput,
+            TokenizedGenerateReqInput,
+        )
+
+        # TokenizedGenerateReqInput must keep prefix_checkpoint_len appended at the end
+        # for positional Rust IPC compatibility.
+        self.assertEqual(
+            TokenizedGenerateReqInput.__struct_fields__[-1],
+            "prefix_checkpoint_len",
+        )
+
+        # Single GenerateReqInput normalization.
+        single = GenerateReqInput(text="hello", prefix_checkpoint_len=128)
+        single.normalize_batch_and_arguments()
+        self.assertEqual(single.prefix_checkpoint_len, 128)
+
+        single_zero = GenerateReqInput(text="hello", prefix_checkpoint_len=0)
+        single_zero.normalize_batch_and_arguments()
+        self.assertEqual(single_zero.prefix_checkpoint_len, 0)
+
+        for bad_single in (-1, True, [64]):
+            with self.subTest(bad_single=bad_single):
+                with self.assertRaises(ValueError):
+                    GenerateReqInput(
+                        text="hello", prefix_checkpoint_len=bad_single
+                    ).normalize_batch_and_arguments()
+
+        # Batch GenerateReqInput normalization & indexing (including parallel sampling).
+        batch_scalar = GenerateReqInput(text=["a", "b"], prefix_checkpoint_len=64)
+        batch_scalar.normalize_batch_and_arguments()
+        self.assertEqual(batch_scalar.prefix_checkpoint_len, [64, 64])
+        self.assertEqual(batch_scalar[0].prefix_checkpoint_len, 64)
+        self.assertEqual(batch_scalar[1].prefix_checkpoint_len, 64)
+
+        batch_list = GenerateReqInput(
+            text=["a", "b"],
+            prefix_checkpoint_len=[64, None],
+            sampling_params={"n": 2},
+        )
+        batch_list.normalize_batch_and_arguments()
+        self.assertEqual(batch_list.prefix_checkpoint_len, [64, None, 64, None])
+        self.assertEqual(batch_list[0].prefix_checkpoint_len, 64)
+        self.assertIsNone(batch_list[1].prefix_checkpoint_len)
+        self.assertEqual(batch_list[2].prefix_checkpoint_len, 64)
+        self.assertIsNone(batch_list[3].prefix_checkpoint_len)
+
+        for bad_batch in ([64], [64, -1], [True, 64], -5, False):
+            with self.subTest(bad_batch=bad_batch):
+                with self.assertRaises(ValueError):
+                    GenerateReqInput(
+                        text=["a", "b"], prefix_checkpoint_len=bad_batch
+                    ).normalize_batch_and_arguments()
+
+        # OpenAI CompletionRequest validation.
+        comp = CompletionRequest(prompt="hi", prefix_checkpoint_len=64)
+        self.assertEqual(comp.prefix_checkpoint_len, 64)
+        comp_batch = CompletionRequest(
+            prompt=["a", "b"], prefix_checkpoint_len=[64, None]
+        )
+        self.assertEqual(comp_batch.prefix_checkpoint_len, [64, None])
+        for bad_comp in (-1, True, [64, -2], [False]):
+            with self.subTest(bad_comp=bad_comp):
+                with self.assertRaises(ValidationError):
+                    CompletionRequest(prompt="hi", prefix_checkpoint_len=bad_comp)
+
+        # OpenAI ChatCompletionRequest validation & mutual exclusivity.
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+        ]
+        chat_len = ChatCompletionRequest(messages=msgs, prefix_checkpoint_len=128)
+        self.assertEqual(chat_len.prefix_checkpoint_len, 128)
+        chat_idx = ChatCompletionRequest(
+            messages=msgs, cache_checkpoint_message_index=-1
+        )
+        self.assertEqual(chat_idx.cache_checkpoint_message_index, -1)
+
+        with self.assertRaises(ValidationError):
+            ChatCompletionRequest(
+                messages=msgs,
+                prefix_checkpoint_len=128,
+                cache_checkpoint_message_index=-1,
+            )
+        for bad_kwargs in (
+            dict(prefix_checkpoint_len=-1),
+            dict(prefix_checkpoint_len=True),
+            dict(cache_checkpoint_message_index=True),
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValidationError):
+                    ChatCompletionRequest(messages=msgs, **bad_kwargs)
+
+    def test_chat_resolve_prefix_checkpoint_len(self):
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            MessageProcessingResult,
+        )
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+
+        tokenizer_manager = SimpleNamespace(
+            server_args=None,
+            tokenizer=None,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM"],
+                    model_type="llama",
+                    to_dict=lambda: {},
+                ),
+                get_default_sampling_params=lambda: {},
+            ),
+            config_value=lambda name: None,
+        )
+        template_manager = SimpleNamespace(
+            chat_template_name="llama-3",
+            python_chat_template=None,
+        )
+        with get_context().override_server_args(default_chat_template_kwargs=None):
+            serving = OpenAIServingChat(tokenizer_manager, template_manager)
+        rendered_calls = []
+
+        def fake_process_messages(req, is_multimodal):
+            rendered_calls.append(
+                (len(req.messages), req._format_add_generation_prompt)
+            )
+            # Simulate a BPE boundary difference at token index 5:
+            # prefix renders [10, 20, 30, 40, 50, 999], while full prompt
+            # merges the boundary into [10, 20, 30, 40, 50, 60, 70, 80].
+            if len(req.messages) == 2:
+                return MessageProcessingResult(
+                    prompt="",
+                    prompt_ids=[10, 20, 30, 40, 50, 999],
+                    image_data=None,
+                    audio_data=None,
+                    video_data=None,
+                    modalities=[],
+                    stop=[],
+                )
+            if len(req.messages) == 1:
+                raise ValueError("template requires a user message")
+            return MessageProcessingResult(
+                prompt="",
+                prompt_ids=[10, 20, 30, 40, 50, 60, 70, 80],
+                image_data=None,
+                audio_data=None,
+                video_data=None,
+                modalities=[],
+                stop=[],
+            )
+
+        serving._process_messages = fake_process_messages
+
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u1"},
+            {"role": "user", "content": "u2"},
+        ]
+        full_processed = MessageProcessingResult(
+            prompt="",
+            prompt_ids=[10, 20, 30, 40, 50, 60, 70, 80],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+        # Direct prefix_checkpoint_len passthrough.
+        req_direct = ChatCompletionRequest(messages=msgs, prefix_checkpoint_len=42)
+        self.assertEqual(
+            serving._resolve_prefix_checkpoint_len(req_direct, full_processed, False),
+            42,
+        )
+
+        # Negative and positive message index resolve via longest common token prefix,
+        # never overestimating past the BPE divergence at index 5.
+        for msg_idx in (-1, 2):
+            rendered_calls.clear()
+            req = ChatCompletionRequest(
+                messages=msgs, cache_checkpoint_message_index=msg_idx
+            )
+            self.assertEqual(
+                serving._resolve_prefix_checkpoint_len(req, full_processed, False),
+                5,
+            )
+            self.assertEqual(rendered_calls, [(2, False)])
+
+        # Out-of-range indices gracefully return None without invoking _process_messages.
+        for out_of_range in (0, 3, 10, -3, -10):
+            rendered_calls.clear()
+            req = ChatCompletionRequest(
+                messages=msgs, cache_checkpoint_message_index=out_of_range
+            )
+            self.assertIsNone(
+                serving._resolve_prefix_checkpoint_len(req, full_processed, False)
+            )
+            self.assertEqual(rendered_calls, [])
+
+        # Template failure on a strict prefix slice returns None gracefully.
+        rendered_calls.clear()
+        req_strict = ChatCompletionRequest(
+            messages=msgs, cache_checkpoint_message_index=1
+        )
+        self.assertIsNone(
+            serving._resolve_prefix_checkpoint_len(req_strict, full_processed, False)
+        )
+        self.assertEqual(rendered_calls, [(1, False)])
 
 
 if __name__ == "__main__":

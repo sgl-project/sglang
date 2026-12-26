@@ -423,6 +423,7 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
+        prefix_checkpoint_len: Optional[int] = None,
     ):
         # Input and output info
         self.rid = rid
@@ -457,6 +458,8 @@ class Req(ReqDllmMixin):
         self.multi_item_delimiter_indices = multi_item_delimiter_indices
         self.token_indices_to_pool = token_indices_to_pool
         self.bidir_prefix_len = bidir_prefix_len
+        self.prefix_checkpoint_len: Optional[int] = prefix_checkpoint_len
+        self.prefix_checkpoint_published: bool = False
         self.decision_layout = decision_layout
 
         # For req-level memory management
@@ -1816,6 +1819,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
+        self.prefix_checkpoint_published = False
         self.load_back_refusals = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
