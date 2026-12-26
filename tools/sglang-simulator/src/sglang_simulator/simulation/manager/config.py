@@ -7,6 +7,7 @@ from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.types import PlatformConfig, SchedulerConfig
 from sglang_simulator.spec import AcceleratorInfo, DataType, ModelInfo
 from sglang_simulator.time_predictor import InferTimePredictor
+from sglang_simulator.time_predictor.energy import EnergyCalibration, EnergyPredictor
 from sglang_simulator.utils import get_logger
 
 logger = get_logger()
@@ -227,6 +228,51 @@ class ConfigManager:
     ) -> InferTimePredictor:
         # Reject unsupported clock accounting before constructing a predictor.
         cls.ignore_cpu_overhead()
+        # Check the energy block before the latency predictor loads its database.
+        calibration = cls._load_energy_calibration(sched_config)
+        predictor = cls._get_time_predictor(
+            model=model,
+            hw=hw,
+            sched_config=sched_config,
+            disaggregation_mode=disaggregation_mode,
+        )
+        if calibration is None:
+            return predictor
+        return EnergyPredictor(inner=predictor, calibration=calibration)
+
+    @classmethod
+    def _load_energy_calibration(
+        cls, sched_config: SchedulerConfig
+    ) -> Optional[EnergyCalibration]:
+        energy_config = cls._get_raw_config().get("predictor", {}).get("energy")
+        if energy_config is None:
+            return None
+        if (
+            not isinstance(energy_config, dict)
+            or set(energy_config) != {"calibration_path"}
+            or not isinstance(energy_config["calibration_path"], str)
+        ):
+            raise ValueError('predictor.energy must be {"calibration_path": "<path>"}')
+        # Only OFFLINE runs write metrics.json, where the estimate is reported.
+        if Envs.simulation_mode() != "OFFLINE":
+            raise ValueError("predictor.energy requires OFFLINE simulation mode")
+        # A calibration covers a whole instance, but each stage runs its own predictor.
+        if sched_config.pp_size > 1:
+            raise ValueError(
+                f"predictor.energy requires pp_size=1, got {sched_config.pp_size}"
+            )
+        return EnergyCalibration.from_file(
+            cls.resolve_config_relative_path(energy_config["calibration_path"])
+        )
+
+    @classmethod
+    def _get_time_predictor(
+        cls,
+        model: ModelInfo,
+        hw: AcceleratorInfo,
+        sched_config: SchedulerConfig,
+        disaggregation_mode: Optional[str],
+    ) -> InferTimePredictor:
         config = cls._get_raw_config()
         predictor_config = config.get("predictor", {})
         pp_kwargs = {}

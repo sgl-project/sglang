@@ -36,7 +36,7 @@ def make_fixed_dataset(
     )
 
 
-def _write_sim_config(tmp_path: Path, **generation) -> Path:
+def _write_sim_config(tmp_path: Path, energy: dict | None = None, **generation) -> Path:
     table_path = tmp_path / "replay.json"
     table_path.write_text(
         json.dumps({"[[1, 1024]]": 0.001, "[[1025, 0]]": 0.01}),
@@ -59,6 +59,8 @@ def _write_sim_config(tmp_path: Path, **generation) -> Path:
             "miss_knn_k": 1,
         },
     }
+    if energy is not None:
+        config["predictor"]["energy"] = energy
     config_path = tmp_path / "sim_config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     return config_path
@@ -69,10 +71,11 @@ def make_sglang_runner(
     attention_dp_size: int = 1,
     *,
     server_options=None,
+    energy: dict | None = None,
     **generation,
 ):
     os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = str(
-        _write_sim_config(tmp_path, **generation)
+        _write_sim_config(tmp_path, energy=energy, **generation)
     )
 
     from benchmark.simulator.bench_runner import SGLangBenchmarkRunner
@@ -149,9 +152,24 @@ def test_benchmark_sglang_runs_paged_decode(
         monkeypatch.setenv("SGLANG_CPU_OMP_THREADS_BIND", f"{cpus[0]}|{cpus[-1]}")
 
     speculative_offline = speculative and attention_dp_size == 1
+    # Energy needs OFFLINE mode.
+    with_energy = attention_dp_size == 1
+    calibration = tmp_path / "calibration.json"
+    calibration.write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "idle_power_w": 50.0,
+                "prefill": {"intercept_w": 300.0},
+                "decode": {"intercept_w": 300.0},
+            }
+        ),
+        encoding="utf-8",
+    )
     runner = make_sglang_runner(
         tmp_path,
         attention_dp_size,
+        energy={"calibration_path": str(calibration)} if with_energy else None,
         # This seed puts the first two draws in the single two-draft slot.
         server_options={
             "speculative_algorithm": "NEXTN",
@@ -211,6 +229,7 @@ def test_benchmark_sglang_runs_paged_decode(
 
         metrics = runner.benchmark(benchmark_config, dataset=dataset)
         request_stats = runner.get_request_stats()
+        forward_s = sum(it["forward_latency"] for it in runner.get_iteration_stats())
         if speculative_offline:
             assert response_histograms == [[0, 1, 1]] * len(dataset)
             assert all(len(row["gen_token_latencies"]) == 6 for row in request_stats)
@@ -247,3 +266,24 @@ def test_benchmark_sglang_runs_paged_decode(
     assert speculative_offline or all(
         idx == 0 or req["created_time"] > 0 for idx, req in enumerate(request_stats)
     )
+
+    if with_energy:
+        assert forward_s > 0
+        extra_s = metrics["energy_busy_s"] - forward_s
+        if speculative:
+            # The profile can end before the overlap loop processes its last 0.001 s
+            # verify step, which energy has already charged.
+            assert round(extra_s, 6) in (0.0, 0.001)
+        else:
+            assert extra_s == pytest.approx(0.0, abs=1e-9)
+        assert metrics["energy_busy_j"] == pytest.approx(
+            300.0 * metrics["energy_busy_s"]
+        )
+        assert metrics["energy_prefill_j"] > 0
+        assert metrics["energy_decode_j"] > 0
+        assert metrics["energy_j_per_output_token"] == pytest.approx(
+            metrics["energy_total_j"] / metrics["total_output"]
+        )
+        if not speculative:
+            # The second request arrives 0.1 s after the first, which finishes sooner.
+            assert metrics["energy_idle_s"] > 0

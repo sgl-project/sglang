@@ -246,6 +246,12 @@ class InferTimePredictor(ABC):
             return self._decode_pp_comm_s
         return self._pp_comm_s if self._pp_comm_s is not None else 0.0
 
+    def record_step(
+        self, batches: tuple[ScheduleBatch, ...], *, start: float, end: float
+    ) -> None:
+        """Observe where a predicted step runs on the simulator clock."""
+        return None
+
     def get_metrics(self) -> dict:
         """Return predictor-specific metrics for the current profile interval."""
         return {}

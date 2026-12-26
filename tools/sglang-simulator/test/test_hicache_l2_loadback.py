@@ -761,7 +761,11 @@ def test_model_runner_l2_load_pipelining_by_io_backend(
     runner = _FakeRunner()
     runner.device = "cpu"
     runner.server_args = SimpleNamespace(hicache_io_backend=io_backend)
-    runner.simulation_predictor = SimpleNamespace(predict_step=lambda batches: 0.040)
+    recorded_steps = []
+    runner.simulation_predictor = SimpleNamespace(
+        predict_step=lambda batches: 0.040,
+        record_step=lambda batches, *, start, end: recorded_steps.append((start, end)),
+    )
     runner.simulation_coordinator = ForwardTimingCoordinator()
     runner.simulation_ready_at = 10.050
     runner.simulation_mode = SimulationMode.OFFLINE
@@ -789,3 +793,7 @@ def test_model_runner_l2_load_pipelining_by_io_backend(
     assert timing.load_duration == pytest.approx(0.014)
     assert timing.visible_load == pytest.approx(expected_visible_load)
     assert timing.ready_at == pytest.approx(10.050 + 0.040 + expected_visible_load)
+    # The predictor sees the step's compute as the 0.040 s that end at ready_at.
+    assert recorded_steps == [
+        (pytest.approx(timing.ready_at - 0.040), pytest.approx(timing.ready_at))
+    ]

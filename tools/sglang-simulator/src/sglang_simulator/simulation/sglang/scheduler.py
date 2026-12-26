@@ -30,7 +30,11 @@ from sglang_simulator.simulation.types import (
     RequestStats,
     SimulationMode,
 )
-from sglang_simulator.simulation.utils import calc_iteration_metrics, calc_metrics
+from sglang_simulator.simulation.utils import (
+    calc_energy_per_token_metrics,
+    calc_iteration_metrics,
+    calc_metrics,
+)
 from sglang_simulator.utils import get_logger
 from sglang_simulator.utils.json import CustomJsonEncoder
 
@@ -1032,6 +1036,7 @@ class C_SchedulerHook(BaseHook):
                     metrics["predictor_time_cost"] = cost
                     metrics.update(calc_iteration_metrics(iterations, metrics))
                     metrics.update(counters)
+                    metrics.update(calc_energy_per_token_metrics(metrics))
                     if C_SchedulerHook.KV_LAYOUT is not None:
                         metrics["kv_layout"] = C_SchedulerHook.KV_LAYOUT
 
