@@ -65,6 +65,56 @@ The Qwen3-Next series comes in only one size but offers different thinking modes
 
 - For the **A3** option, use the pinned image `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3`. Follow the [Ascend NPU installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to start the container, using this pinned image in place of the guide's daily image. Download the main checkpoint from ModelScope, along with the draft checkpoint if you enable speculative decoding. Use the [W8A8 main model](https://www.modelscope.cn/models/vllm-ascend/Qwen3-Next-80B-A3B-Instruct-W8A8) and the [BF16 Qwen3-Next checkpoint](https://www.modelscope.cn/models/Qwen/Qwen3-Next-80B-A3B-Instruct) as the NEXTN draft model.
 
+### 3.3 Ascend NPU Deployment
+
+For Atlas 800I A3, use the pinned Ascend image `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3` and follow the [Ascend NPU installation guide](../../../docs/hardware-platforms/ascend-npus/getting-started/installation) to start the container, using this pinned image in place of the guide's daily image. The [Qwen3-Next-80B-A3B-Instruct Ascend NPU tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct) and [best practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct) cover the validated setup and tuning; the commands below show the minimal single-node W8A8 recipe.
+
+Pull the image and start the container (mount the weights directory if the checkpoint is already downloaded):
+
+```bash
+docker pull quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3
+
+docker run -itd --shm-size=16g --name sglang-qwen3-next-80b-a3b-instruct \
+  --privileged=true --net=host \
+  -e ASCEND_VISIBLE_DEVICES=0-15 \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v /usr/local/sbin:/usr/local/sbin \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+  -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+  --entrypoint=bash quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3
+
+docker exec -it sglang-qwen3-next-80b-a3b-instruct bash
+```
+
+Inside the container, source the CANN and ATB environments and launch the server:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+export ASCEND_USE_FIA=1
+
+MODEL_PATH=/path/to/Qwen3-Next-80B-A3B-Instruct-W8A8
+
+python3 -m sglang.launch_server \
+  --model-path $MODEL_PATH \
+  --host 0.0.0.0 --port 30000 \
+  --trust-remote-code \
+  --attention-backend ascend \
+  --device npu \
+  --quantization modelslim \
+  --tp-size 2 \
+  --dtype bfloat16 \
+  --mamba-ssm-dtype bfloat16
+```
+
+The W8A8 checkpoint (84.90GB) fits on 2 x 64GB dies (`--tp-size 2`), which corresponds to one card on Atlas 800I A3. Use the [W8A8 main model](https://www.modelscope.cn/models/vllm-ascend/Qwen3-Next-80B-A3B-Instruct-W8A8) and the [BF16 Qwen3-Next checkpoint](https://www.modelscope.cn/models/Qwen/Qwen3-Next-80B-A3B-Instruct) as the NEXTN draft model when speculative decoding is enabled. For BF16 weights, NEXTN speculative decoding, DP/EP, and NPU graph tuning, follow the tutorial and best-practices pages linked above.
+
+Verify the service after startup:
+
+```bash
+curl http://127.0.0.1:30000/v1/models
+```
+
 ## 4. Model Invocation
 
 ### 4.1 Basic Usage
