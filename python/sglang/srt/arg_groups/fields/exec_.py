@@ -239,7 +239,7 @@ class ExecFeatures(msgspec.Struct):
         "are aborted if their realized sampling support exceeds this limit. "
         "Use the same value on disaggregated prefill and decode nodes; clients "
         "should set top_k below the limit to leave headroom for cutoff ties, or "
-        "lower top_p for top-p-only requests.",
+        "lower top_p or raise min_p when top_k is disabled.",
     ] = 4096
     enable_mis: A[
         bool,
