@@ -1484,7 +1484,6 @@ def _draft_kv_ring_unsupported_reason(
         dcp_size=cfg.dcp_size,
         attn_cp_size=cfg.attn_cp_size,
         enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
-        enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
     )

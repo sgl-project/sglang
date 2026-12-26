@@ -166,6 +166,18 @@ class TestResolveMHADraftKVRing(CustomTestCase):
                 disaggregation_mode="decode",
                 disaggregation_transfer_backend="mooncake",
             ),
+            "dp attention": _mha_args(attn_dp_size=4, tp_size=4),
+            "fa4 dp attention": _mha_args(
+                speculative_draft_attention_backend="fa4",
+                attn_dp_size=4,
+                tp_size=4,
+            ),
+            "pd decode dp attention over mooncake": _mha_args(
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="mooncake",
+                attn_dp_size=16,
+                tp_size=16,
+            ),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
@@ -190,7 +202,6 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         cases = {
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
-            "dp attention": _mha_args(attn_dp_size=2),
             "draft window": _mha_args(speculative_draft_window_size=512),
             "split pages": _mha_args(page_size=256),
         }
@@ -268,9 +279,10 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
         ml4 = _ml4_config()
         for switch, overrides in (
             (None, {}),
+            (None, {"attn_dp_size": 2}),
             (True, {"disaggregation_mode": "decode"}),
         ):
-            with self.subTest(switch=switch), _switch(switch):
+            with self.subTest(switch=switch, **overrides), _switch(switch):
                 self.assertEqual(
                     self._resolve(ml4, load_draft=True, **overrides),
                     (True, "trtllm_mha"),
@@ -284,7 +296,6 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             ({"dcp_size": 2}, "context-parallel"),
             ({"page_size": 256}, "splits 256-token pages"),
             ({"sm100": False}, "SM100"),
-            ({"attn_dp_size": 2}, None),
             ({"speculative_draft_attention_backend": "flashinfer"}, None),
             ({"disaggregation_mode": "prefill"}, None),
         ):
