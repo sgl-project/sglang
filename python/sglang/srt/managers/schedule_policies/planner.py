@@ -33,7 +33,11 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.common import (
+    match_kv_cache,
+    touch_waiting_prefix,
+    waiting_token_ids,
+)
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
@@ -256,7 +260,7 @@ class SchedulePlanner:
             # snapshot sees num_matched_prefix_tokens.
             if self._matches_unranked_waiting():
                 for r in waiting_queue:
-                    match_kv_cache(r, self.tree_cache)
+                    match_kv_cache(r, self.tree_cache, waiting_token_ids(r))
             ranker.sort(
                 waiting_queue,
                 set(),
@@ -416,7 +420,7 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = waiting_token_ids(r)
             self._match_for_ranking(r, prefix_ids)
             if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
@@ -481,7 +485,7 @@ class SchedulePlanner:
             # (new or retracted: last_node is None); its count may go stale.
             for r in waiting_queue:
                 if r.last_node is None:
-                    self._match_for_ranking(r)
+                    self._match_for_ranking(r, waiting_token_ids(r))
             rank(waiting_queue, set())
         window = waiting_queue[: plan.window]
         temporary_deprioritized = self._compute_prefix_matches(window, plan.leader_key)
