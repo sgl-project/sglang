@@ -75,12 +75,12 @@ def _c2_decode_pool_kernel(
         tl.store(
             state_kv_ptr + r * STATE_KV_STRIDE + offs,
             tl.where(odd, p_kv, kv),
-            mask=mask,
+            mask=mask & (raw_loc != 0),
         )
         tl.store(
             state_score_ptr + r * STATE_SCORE_STRIDE + offs,
             tl.where(odd, p_score, score),
-            mask=mask,
+            mask=mask & (raw_loc != 0),
         )
 
     # libdevice.exp, not tl.exp: the approximate exponential changes the latent.
