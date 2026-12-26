@@ -14,9 +14,11 @@ from sglang.srt.disaggregation.encoder.receiver import (  # noqa: E402
     WaitingMMRequestBase,
     WaitingMMRequestStatus,
 )
+from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.req_types import MultimodalProcessorOutput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
+from sglang.srt.runtime_context import get_context, get_parallel  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -188,6 +190,7 @@ class TestTokenizerManagerEpdTokenization(CustomTestCase):
 
     def test_deferred_epd_defers_token_indices_to_pool_upper_bound(self):
         tm = _TokenizerManagerStub()
+        tm.is_generation = False
         req = GenerateReqInput(
             text="describe <image>",
             image_data=["http://example.com/img.png"],
@@ -229,6 +232,48 @@ class TestTokenizerManagerEpdTokenization(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
                 tm._validate_token_indices_to_pool(req, [1, 2, 3, 4])
+
+    def test_deferred_epd_still_validates_generation_readouts(self):
+        tm = _TokenizerManagerStub()
+        tm.is_generation = True
+        tm.disaggregation_mode = DisaggregationMode.NULL
+
+        def validate(**overrides):
+            params = dict(
+                text="describe <image>",
+                image_data=["http://example.com/img.png"],
+                need_wait_for_mm_inputs=True,
+                sampling_params={"max_new_tokens": 0},
+                token_indices_to_pool=[4, 10],
+                return_logprob=True,
+                logprob_start_len=0,
+            )
+            req = GenerateReqInput(**(params | overrides))
+            tm._validate_token_indices_to_pool(req, [1, 2, 3, 4])
+
+        for backend in ("zmq_to_scheduler", "mooncake"):
+            with (
+                self.subTest(backend=backend),
+                get_context().override_server_args(
+                    language_only=True, encoder_transfer_backend=backend
+                ),
+            ):
+                # Both positions are outside the unexpanded prompt.
+                validate()
+                for overrides, error in (
+                    ({"return_logprob": False}, "requires return_logprob"),
+                    ({"logprob_start_len": -1}, "requires logprob_start_len"),
+                    ({"logprob_start_len": 5}, "requires logprob_start_len"),
+                    ({"token_indices_to_pool": [10, 4]}, "ascending order"),
+                ):
+                    with (
+                        self.subTest(**overrides),
+                        self.assertRaisesRegex(ValueError, error),
+                    ):
+                        validate(**overrides)
+                with get_parallel().override(pp_size=2):
+                    with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+                        validate()
 
     def test_finish_assemble_validates_token_indices_to_pool_against_expanded_ids(self):
         expanded = list(range(11))
