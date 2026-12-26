@@ -34,7 +34,6 @@ HEADS, HEAD_DIM, EPS = 32, 64, 1e-5
 
 
 def _eager_qk(qkv, cos, sin, token_rows, rope_rows):
-    L = rope_rows
     q = F.rms_norm(qkv[:, :, 0].float(), (HEAD_DIM,), eps=EPS).to(torch.bfloat16)
     k = F.rms_norm(qkv[:, :, 1].float(), (HEAD_DIM,), eps=EPS).to(torch.bfloat16)
     if token_rows:
