@@ -130,6 +130,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
+        scheduler.grammar_manager.has_waiting_grammars.return_value = False
         scheduler.mlx_pending_jobs = deque()
         scheduler.ingest_requests.side_effect = recv_side_effect
         result = MagicMock()
