@@ -93,6 +93,7 @@ def handle_ssl_validation(server_args: Any):
             "--enable-ssl-refresh requires --ssl-certfile and --ssl-keyfile "
             "to be specified."
         )
+    _validate_ssl_port(cfg)
     if cfg.enable_http_worker_reuseport and (
         cfg.tokenizer_worker_num == 1 or cfg.enable_http2
     ):
@@ -123,12 +124,77 @@ def handle_ssl_validation(server_args: Any):
                     'Install it with: pip install "sglang[http2]"'
                 )
 
-        if cfg.enable_ssl_refresh:
+            if cfg.enable_ssl_refresh:
+                raise ValueError(
+                    "--enable-ssl-refresh is not supported with --enable-http2. "
+                    "Granian does not support SSL certificate hot-reloading. "
+                    "Use Uvicorn (the default) or handle certificate rotation externally."
+                )
+
+
+def _validate_ssl_port(cfg: Any) -> None:
+    """``--ssl-port`` and the flags that configure it. On the Rust frontend
+    ``--port`` is always plaintext and every ``--ssl-*`` flag configures the
+    ``--ssl-port`` listener; the Python frontend keeps its legacy TLS on
+    ``--port`` from ``--ssl-certfile`` and ``--ssl-keyfile``."""
+    rust_server = envs.SGLANG_RUST_SERVER.get()
+    required = cfg.ssl_client_auth == "required"
+    if not rust_server and (cfg.ssl_port is not None or required):
+        raise ValueError(
+            "--ssl-port and --ssl-client-auth required are Rust frontend only for "
+            "now (SGLANG_RUST_SERVER=1); the Python frontend serves TLS on --port "
+            "from --ssl-certfile and --ssl-keyfile."
+        )
+    if cfg.ssl_allowed_client_identities and not required:
+        raise ValueError(
+            "--ssl-allowed-client-identities requires --ssl-client-auth required."
+        )
+    if cfg.plaintext_listener_routes != "all" and not (
+        cfg.ssl_port is not None and required
+    ):
+        raise ValueError(
+            "--plaintext-listener-routes probe requires --ssl-port with "
+            "--ssl-client-auth required, so no route is served unauthenticated."
+        )
+    if cfg.ssl_port is None:
+        if required:
+            raise ValueError("--ssl-client-auth required requires --ssl-port.")
+        if rust_server and cfg.ssl_certfile:
             raise ValueError(
-                "--enable-ssl-refresh is not supported with --enable-http2. "
-                "Granian does not support SSL certificate hot-reloading. "
-                "Use Uvicorn (the default) or handle certificate rotation externally."
+                "The Rust frontend serves TLS only on --ssl-port; --port stays "
+                "plaintext. Set --ssl-port, or drop --ssl-certfile and --ssl-keyfile."
             )
+        return
+    if cfg.encoder_only:
+        raise ValueError(
+            "--ssl-port is not supported with --encoder-only: the encoder "
+            "server does not run the Rust frontend's listeners."
+        )
+    if not cfg.ssl_certfile:
+        raise ValueError("--ssl-port requires --ssl-certfile and --ssl-keyfile.")
+    if required:
+        if not cfg.ssl_ca_certs:
+            raise ValueError(
+                "--ssl-client-auth required needs --ssl-ca-certs, the CA every "
+                "client certificate must chain to."
+            )
+        identities = cfg.ssl_allowed_client_identities
+        if not identities:
+            raise ValueError(
+                "--ssl-client-auth required needs --ssl-allowed-client-identities."
+            )
+        if "*" in identities and len(identities) > 1:
+            raise ValueError(
+                "--ssl-allowed-client-identities '*' (any client certificate that "
+                "chains to --ssl-ca-certs) must be its only entry."
+            )
+    elif cfg.ssl_ca_certs:
+        raise ValueError(
+            "--ssl-ca-certs is the client CA of --ssl-client-auth required; with "
+            "--ssl-client-auth none the Rust frontend would ignore it."
+        )
+    if cfg.ssl_port == cfg.port:
+        raise ValueError(f"--ssl-port must differ from --port ({cfg.port}).")
 
 
 def handle_asr_validation(server_args: Any):
@@ -336,6 +402,14 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port is incompatible with --api-key/--admin-api-key "
                 "(or SGLANG_ADMIN_API_KEY): "
                 "the native gRPC listener bypasses HTTP auth middleware."
+            )
+        # Here rather than in `_validate_ssl_port`, which runs before
+        # SGLANG_GRPC_PORT resolves into grpc_port above.
+        if cfg.plaintext_listener_routes == "probe":
+            raise ValueError(
+                "--grpc-port / SGLANG_GRPC_PORT is incompatible with "
+                "--plaintext-listener-routes probe: the native gRPC listener "
+                "serves every request without a client certificate."
             )
         # Only the Rust server serves native gRPC (sglang.api.v1); the Python
         # server's sglang.runtime.v1 bridge was removed.

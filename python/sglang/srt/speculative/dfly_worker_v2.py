@@ -142,6 +142,9 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
     def _init_draft(self, gpu_id: int, nccl_port: int) -> None:
         raise NotImplementedError
 
+    def draft_model_runners(self) -> tuple:
+        return ()
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,

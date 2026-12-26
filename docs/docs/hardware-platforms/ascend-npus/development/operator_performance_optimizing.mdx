@@ -1,175 +1,293 @@
 ---
 title: "Operator Performance Optimization"
-metatags:
-    description: "Operator Performance Optimizing Guidance for NPU"
+description: "Profile a Triton kernel on Ascend NPUs, read msProf counters, and tune tiling, memory access, and host dispatch."
 ---
 
-## Performance_benchmark
+Use `msprof op` to measure a kernel on an Ascend NPU. This guide uses vector
+addition so you can check the result and predict how many bytes the kernel
+should transfer before interpreting the counters.
 
-### Obtaining Performance Data
+## Prerequisites
 
-Before optimizing the performance, you need to obtain accurate performance data, understand the current performance status, and analyze the next optimization direction based on the performance status. MindStudio provides realistic methods for testing the performance of Triton operators.
+- Use a Linux host or container with access to an idle Ascend NPU and a
+  compatible driver, CANN Toolkit, PyTorch, `torch_npu`, and Triton-Ascend.
+  See the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+  for matched versions.
+- Use a CANN installation that provides the [msProf operator profiler](https://www.hiascend.com/doc_center/source/en/mindstudio/830/optools/Operatordevelopmenttools/atlasopdev_16_00851.html).
+  You can read the CSV files directly. To inspect traces graphically, follow the
+  [MindStudio Insight installation guide](https://www.hiascend.com/en-sg/document/detail/en/mindstudio/2620/visualization_tool/MindStudioInsight/docs/en/install_guide/mindstudio_insight_install_guide.md).
 
-#### Device-end
-
-The msProf tool is used to collect and analyze key performance indicators of operators running on the Ascend AI Processor. You can use the output performance data to quickly locate the software and hardware performance bottlenecks of operators and improve the efficiency of operator performance analysis.
+Replace each `/path/to/` prefix with the appropriate local directory.
+Activate your Python environment and source the toolkit's `set_env.sh` in
+the same shell you will use for profiling. The example uses the first
+visible NPU by default. Set `NPU_DEVICE` to select another logical device.
 
 ```bash
-# Profile the operator run by your test script (replace test_xxxxx.py);
-# the table below shows example output.
-msprof op python3 test_xxxxx.py
+source /path/to/ascend-toolkit/set_env.sh
+npu-smi info
+command -v msprof
+msprof op --help
+python3 -c 'import torch, torch_npu, triton; assert torch.npu.is_available()'
 ```
 
-The following is a case of using msProf for data collection.
+## Profile a vector add
 
-| Attribute | Value |
-|------|------|
-| Name | DequantSwigluQuant_int32_high_performance_100000000 |
-| Type | DequantSwigluQuant |
-| OP State | static |
-| Accelerator Core | AI_VECTOR_CORE |
-| Start Time(us) | 1774489226717521.715 |
-| Duration(us) | 102.824 |
-| Wait Time(us) | 0 |
-| Block Dim | 36 |
-| Mix Block Dim | 0 |
-| HF32 Eligible | NO |
-| Input Shapes | 163840,1024;128,1024;163840;;;;128 |
-| Input Data Types | INT32;FLOAT;FLOAT;DT_UNDEFINED;DT_UNDEFINED;DT_UNDEFINED;INT64 |
-| Input Formats | ND;ND;ND;NULL;NULL;NULL;ND |
-| Output Shapes | 163840,512;163840 |
-| Output Data Types | INT8;FLOAT |
-| Output Formats | ND;ND |
-| Context ID | N/A |
-| aicore_time(us) | 0 |
-| aic_total_cycles | 0 |
-| aic_mac_time(us) | 0 |
-| aic_mac_ratio | 0 |
-| aic_scalar_time(us) | 0 |
-| aic_scalar_ratio | 0 |
-| aic_mte1_time(us) | 0 |
-| aic_mte1_ratio | 0 |
-| aic_mte2_time(us) | 0 |
-| aic_mte2_ratio | 0 |
-| aic_fixpipe_time(us) | 0 |
-| aic_fixpipe_ratio | 0 |
-| aic_icache_miss_rate | 0 |
-| aiv_time(us) | 59.128 |
-| aiv_total_cycles | 3512188 |
-| aiv_vec_time(us) | 36.708 |
-| aiv_vec_ratio | 0.621 |
-| aiv_scalar_time(us) | 41.403 |
-| aiv_scalar_ratio | 0.7 |
-| aiv_mte2_time(us) | 11.975 |
-| aiv_mte2_ratio | 0.203 |
-| aiv_mte3_time(us) | 9.738 |
-| aiv_mte3_ratio | 0.165 |
-| aiv_icache_miss_rate | 0.005 |
-| cube_utilization(%) | 0 |
+Save the following script as `/path/to/test_add.py` in a writable directory.
+It runs one Triton kernel and checks every output element against a CPU
+reference. You do not need a model or a running SGLang server.
 
-Below is the field-by-field breakdown of the operator performance record, aligned with the official specification.
+```python
+import argparse
+import os
 
-### 1. Basic Identification Fields
+import torch
+import torch_npu
+import triton
+import triton.language as tl
 
-| Field | Value | Definition (per official docs) |
-|-------|-------|--------------------------------|
-| Name | DequantSwigluQuant_int32_high_performance_100000000 | **Op Name**: Name of the fused operator (dequantization + SwiGLU activation + quantization), with an int32 high-performance implementation suffix. |
-| Type | DequantSwigluQuant | **OP Type**: Functional category of the operator. |
-| OP State | static | **OP State**: Indicates a static operator whose shape and scheduling logic are determined at compile time. |
-| Accelerator Core | AI_VECTOR_CORE | **Task Type**: The operator runs on the AI Vector Core; other common types include AI_CORE (matrix computation core) and AI_CPU. |
 
-### 2. Timing & Scheduling Fields
+@triton.jit
+def triton_add_demo_kernel(X, Y, Z, N: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + offsets, offsets < N, other=0)
+    y = tl.load(Y + offsets, offsets < N, other=0)
+    z = x + y
+    tl.store(Z + offsets, z, offsets < N)
 
-| Field | Value | Definition (per official docs) |
-|-------|-------|--------------------------------|
-| Start Time(us) | 1774489226717521.715 | **Task Start Time**: Absolute start timestamp of the operator task on the device side, in microseconds. |
-| Duration(us) | 102.824 | **Task Duration**: End-to-end total latency of the operator, including dispatch time, accelerator execution time, and completion response time, in microseconds. |
-| Wait Time(us) | 0 | **Task Wait Time**: Time interval between the end of the previous task and the start of the current task. A value of 0 means no idle wait between task dispatches. |
 
-### 3. Core Configuration & Precision Fields
+parser = argparse.ArgumentParser()
+parser.add_argument("--n", type=int, default=16384)
+parser.add_argument("--block", type=int, default=2048)
+args = parser.parse_args()
 
-| Field | Value | Definition (per official docs) |
-|-------|-------|--------------------------------|
-| Block Dim | 36 | **Block Num**: Number of parallel thread blocks for the operator task, corresponding to Block Dim in the SIMT programming model. One AI Vector Core executes only one thread block at a time, so this value reflects the scale of occupied parallel compute resources. |
-| Mix Block Dim | 0 | **Mix Block Num**: Number of blocks on the secondary accelerator if the operator runs on both AI Core and Vector Core. A value of 0 means the operator runs exclusively on AI_VECTOR_CORE with no hybrid core scheduling. |
-| HF32 Eligible | NO | **HF32 Eligible**: Indicates whether the HF32 high-precision floating-point format is enabled; `NO` means it is not used. This field is reported only at the `--task-time=l1` collection level. |
+torch.npu.set_device(int(os.environ.get("NPU_DEVICE", "0")))
+cpu_x = (torch.arange(args.n) % 127).float() / 16
+cpu_y = (torch.arange(args.n) % 31).float() / 8
+x, y = cpu_x.npu(), cpu_y.npu()
+z = torch.empty_like(x)
+grid = (triton.cdiv(args.n, args.block),)
+triton_add_demo_kernel[grid](x, y, z, args.n, args.block)
+torch.npu.synchronize()
+torch.testing.assert_close(z.cpu(), cpu_x + cpu_y, rtol=0, atol=0)
+print(f"PASS n={args.n} block={args.block}")
+```
 
-### 4. Input & Output Information
+Run the script first. Expect `PASS n=16384 block=2048`. Then collect one
+matching launch. The kernel name filter keeps setup operations out of the
+report.
 
-| Field | Value | Definition (per official docs) |
-|-------|-------|--------------------------------|
-| Input Shapes | 163840,1024;128,1024;163840;;;;128 | **Input Shapes**: Dimensions of each input tensor, separated by semicolons; empty values represent scalar inputs. Breakdown: 7 inputs with shapes `[163840,1024]`, `[128,1024]`, `[163840]`, 3 scalars, and `[128]`. |
-| Input Data Types | INT32;FLOAT;FLOAT;DT_UNDEFINED;DT_UNDEFINED;DT_UNDEFINED;INT64 | **Input Data Types**: Data types of inputs, in the same order as input shapes. |
-| Input Formats | ND;ND;ND;NULL;NULL;NULL;ND | **Input Formats**: Memory layout of inputs; `ND` stands for N-dimensional tensor format, `NULL` corresponds to scalar/undefined inputs. |
-| Output Shapes | 163840,512;163840 | **Output Shapes**: Dimensions of two output tensors, separated by semicolons: `[163840,512]` and `[163840]`. |
-| Output Data Types | INT8;FLOAT | **Output Data Types**: Output 1 is INT8 (quantized result), output 2 is FLOAT. |
-| Output Formats | ND;ND | **Output Formats**: Both outputs use standard ND layout. |
-| Context ID | N/A | **Context ID**: Identifier for sub-tasks at Sub Task granularity; N/A means no sub-task splitting for this operator. |
+```bash
+python3 /path/to/test_add.py
+msprof op --kernel-name=triton_add_demo_kernel --launch-count=1 \
+  --aic-metrics=PipeUtilization,Memory --output=/path/to/add_profile \
+  python3 /path/to/test_add.py
+```
 
-### 5. AI Core Performance Metrics (aic_* series)
+Open the `OPPROF_*` directory that msProf prints under `/path/to/add_profile`. Verify
+the kernel name in `OpBasicInfo.csv`. If the filter matches nothing, remove
+`--kernel-name`, increase `--launch-count` to include setup kernels, and check
+the names in the report.
 
-| Field | Value | Definition (per official docs) |
-|-------|-------|--------------------------------|
-| aicore_time(us) | 0 | Theoretical execution time on AI Core, in microseconds. |
-| aic_total_cycles | 0 | Total execution cycles on AI Core. |
-| aic_mac_time(us) / aic_mac_ratio | 0 / 0 | Latency and cycle ratio of cube (matrix multiplication) instructions. |
-| aic_scalar_time(us) / aic_scalar_ratio | 0 / 0 | Latency and cycle ratio of scalar instructions. |
-| aic_mte1_time(us) / aic_mte1_ratio | 0 / 0 | Latency and cycle ratio of L1→L0A/L0B data move instructions. |
-| aic_mte2_time(us) / aic_mte2_ratio | 0 / 0 | Latency and cycle ratio of DDR→AI Core read move instructions. |
-| aic_fixpipe_time(us) / aic_fixpipe_ratio | 0 / 0 | Latency and cycle ratio of L0C→OUT/L1 move instructions. |
-| aic_icache_miss_rate | 0 | Instruction cache miss rate of AI Core. |
+To profile an SGLang operator, start from its test in
+`/path/to/sgl-kernel-npu/tests/python/sgl_kernel_npu/`. Keep one representative shape
+and its correctness check, then replace the script and kernel filter above.
+See [Operator Development](/docs/hardware-platforms/ascend-npus/development/operator_development)
+for the build and test instructions.
 
-### 6. AI Vector Core Performance Metrics (aiv_* series)
+## Read the device measurements
 
-| Field | Value | Definition & Interpretation |
-|-------|-------|------------------------------|
-| aiv_time(us) | 59.128 | **aiv_time**: Theoretical execution time on Vector Core under ideal conditions (all blocks scheduled simultaneously with equal duration). In practice, this value is slightly smaller than real execution time due to staggered block startup. |
-| aiv_total_cycles | 3512188 | **aiv_total_cycles**: Total cycles executed on Vector Core, summed across all blocks. |
-| aiv_vec_time(us) / aiv_vec_ratio | 36.708 / 0.621 | Latency (us) and cycle ratio (62.1%) of vector computation instructions. Vector operations are the core compute workload of this operator. |
-| aiv_scalar_time(us) / aiv_scalar_ratio | 41.403 / 0.7 | Latency (us) and cycle ratio (70%) of scalar instructions. The sum exceeds 100% because scalar and vector pipelines run in parallel with independent cycle counters. |
-| aiv_mte2_time(us) / aiv_mte2_ratio | 11.975 / 0.203 | Latency and cycle ratio (20.3%) of read memory move instructions (DDR/on-chip memory → Vector Core). |
-| aiv_mte3_time(us) / aiv_mte3_ratio | 9.738 / 0.165 | Latency and cycle ratio (16.5%) of write memory move instructions (Vector Core → DDR/on-chip memory). |
-| aiv_icache_miss_rate | 0.005 | Vector Core instruction cache miss rate of 0.5%, extremely low and indicates efficient instruction fetch. |
+The following measurements come from one on-device run of the same kernel.
+The inputs were two contiguous FP32 vectors of 16,384 elements each, with
+2,048 elements per program. File names and available counters can vary by toolkit version.
 
-### 7. Utilization Metrics
+| File | What to check | Measured value |
+| --- | --- | --- |
+| `OpBasicInfo.csv` | Device task duration and number of blocks | `Task Duration(us)` = 1.739965, `Block Dim` = 8 |
+| `PipeUtilization.csv` | Vector core time per block | `aiv_time(us)` ranges from 0.764 to 1.074 |
+| `Memory.csv` | Transfers per block | `GM_to_UB_datas(KB)` = 16, `UB_to_GM_datas(KB)` = 8 |
 
-| Field | Value | Definition (per official docs) |
-|-------|-------|--------------------------------|
-| cube_utilization(%) | 0 | **cube_utilization**: Utilization rate of the matrix multiplication unit. The value is 0 because the operator is purely vector-based. |
+In `PipeUtilization.csv`, the vector time
+is 0.061 µs on every block, while read time varies from 0.307 to 0.450 µs.
+Check the transfer volume before changing the code. Each block reads
+`2 × 2048 × 4 = 16384` bytes and writes `2048 × 4 = 8192` bytes.
+The measured volumes match those counts. A longer read time alone does
+not establish that the kernel reloads data.
 
-## Optimization
+Blocks can run concurrently, and the scalar, vector, and transfer pipelines
+can overlap. Do not sum block times or pipeline times to reconstruct task
+duration. Measure host dispatch separately in an application trace.
 
-### Specification
+### Compare with a fused operator
 
-#### 1. Ascend core compute units
+The following excerpt comes from a separate `DequantSwigluQuant` profile.
+Use the accelerator type to choose which counters to inspect.
 
-- AI Core: the core that actually performs matrix/vector computation
-- Vector Unit: responsible for SIMD computation (similar to CUDA Core)
-- Scalar Unit: responsible for control/loop
-- L0/L1/L2 cache: The smaller the size, the faster the speed. L0 is only 64KB, L1 is 256KB, and L2 is shared.
+| Field | Recorded value | Interpretation |
+| --- | --- | --- |
+| `Accelerator Core`, `Block Dim` | `AI_VECTOR_CORE`, 36 | Inspect the vector core (`aiv_*`) counters. Zero Cube utilization is expected. |
+| `Input Shapes`, `Output Shapes` | Main input `[163840, 1024]` (INT32), outputs `[163840, 512]` (INT8) and `[163840]` (FP32) | Match shapes and data types when comparing implementations. |
+| `Duration(us)`, `aiv_time(us)` | 102.824, 59.128 | The task and vector core counters have different scopes. Their difference does not measure host overhead. |
+| `aiv_scalar_ratio`, `aiv_vec_ratio` | 0.700, 0.621 | Scalar control and vector arithmetic can run in parallel, so these ratios can sum to more than one. |
+| `aiv_mte2_ratio`, `aiv_mte3_ratio` | 0.203, 0.165 | Compare reads and writes with the expected tensor traffic. |
 
-#### 2. Ascend memory hierarchy (from fastest to slowest)
+## Follow the data path
 
-- Register → Fastest
-- L0/L1 cache → Very fast
-- On-chip cache (L2) → Fast
-- Off-chip device memory (DDR/HBM, i.e., Global Memory) → Slowest
+Global memory (GM) holds device tensors. A shared L2 cache can serve GM
+accesses. The Unified Buffer (UB), L1 and L0 buffers are explicitly managed
+on-chip storage. The kernel or compiler schedules copies using memory
+transfer engines (MTEs).
 
-#### 3. Characteristics of Ascend instructions
+- **Vector path** (`AI_VECTOR_CORE`): MTE2 loads a tile from GM into UB.
+  Vector instructions process the tile and MTE3 writes the result from UB
+  to GM. Both examples above use this path.
+- **Cube path**: For a typical matrix multiplication, MTE2 loads inputs into
+  L1 and MTE1 moves tiles from L1 to L0A and L0B. The Cube unit accumulates
+  results in L0C. Inspect `aic_*` counters for this work.
 
-Good at accessing large contiguous memory blocks.
+The following per-core sizes are in KiB. UB belongs to the vector core and
+the matrix buffers belong to the Cube core. See the
+[CATLASS architecture definitions](https://gitcode.com/cann/catlass/blob/v1.6.1/include/catlass/arch/arch.hpp)
+and the [Triton-Ascend tuning guide](https://triton-ascend.readthedocs.io/en/latest/programming_guide/performance.html).
 
-Dislikes discrete access, stride access, and random access.
+| Product | UB (physical) | L1 | L0A | L0B | L0C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A2 / A3 | 192 | 512 | 64 | 64 | 128 |
+| A5 (Ascend 950) | 256 | 512 | 64 | 64 | 256 |
 
-Must be 128-bit/256-bit aligned.
+On A5, the available UB budget is 248 KiB without mixed SIMD/SIMT execution
+and 216 KiB with mixed execution. Account for runtime reservations, padding,
+temporaries and all live buffer copies before choosing a tile. In Ascend C
+host tiling code, query the target with
+[`GetCoreMemSize`](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/850/API/ascendcopapi/atlasascendc_api_07_1034.html)
+instead of hard-coding the table.
 
-Must be vectorized.
+```cpp
+auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+uint64_t ubBytes = 0;
+platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubBytes);
+```
 
-### Tips
+## Tune one change at a time
 
-1. A2/A3 Series products usually have only 40 or 48 vector cores. If the number of grids exceeds 40 or 48 vector cores, the grids will be delivered in a queue, resulting in a long waiting time. Therefore, the number of cores for high-performance implementation does not exceed the number of vector cores.
-2. Try to use up all the UB as much as possible. Move a large block size at a time to ensure that the bound is in the MTE. No Redundant Copy.
-3. If the offset is a negative number, the current Triton-Ascend considers it as a discrete memory access scenario. As a result, the performance severely deteriorates, and the data is read from the entire DMA block instead of being read in scalar mode.
-4. The UB of the Ascend hardware requires that the size of the tail axis of the tensor can be exactly divided by 32bytes. If the length of the tail axis is insufficient, the length of the tail axis is automatically supplemented. For example, the performance deteriorates exponentially due to automatic supplementation for the Tensor whose shape is (2048, 3). In this situation, you can perform the transposition operation to change the alignment axis to a lower dimension. In addition, the transposition operation is affected by the automatic supplement rule. Therefore, special skills are also required to avoid supplementation.
-5. Use Double Buffer, parallelizes computation and data transfer. While computing one block of data, another block of data is being transferred to L1.
-6. If hostbound behavior is severe, core binding can be used to address it.
+Keep the device, software versions, shape, dtype and layout fixed. Check
+correctness after each change. For latency comparisons, warm up each variant,
+repeat the measurement and compare median task durations. One capture can suggest
+what to investigate. It cannot establish a speedup.
+
+### 1. Check the grid size
+
+If only a few blocks run, a large tile may leave vector cores idle. Smaller
+tiles expose more parallelism but can add scheduling overhead. Compare
+different block sizes on the same input. This sweep launches 16, 8 and 4
+programs respectively.
+
+```bash
+for block in 1024 2048 4096; do
+  msprof op --kernel-name=triton_add_demo_kernel --launch-count=1 \
+    --aic-metrics=PipeUtilization,Memory --output="/path/to/add_${block}" \
+    python3 /path/to/test_add.py --block "$block"
+done
+```
+
+Check `Block Dim`, the spread of `aiv_time(us)`, and task duration together.
+A grid larger than the physical core count can run in multiple waves.
+
+### 2. Check for redundant transfers
+
+If GM-to-UB bytes exceed the expected input volume, look for repeated
+loads of the same addresses. For example, when computing both a sum and
+a difference, reuse the input tiles while they are live.
+
+```python
+# Inside a Triton kernel with two output pointers.
+mask = offsets < N
+x = tl.load(X + offsets, mask, other=0)
+y = tl.load(Y + offsets, mask, other=0)
+tl.store(Sum + offsets, x + y, mask)
+tl.store(Diff + offsets, x - y, mask)
+```
+
+Check `Memory.csv` again. For FP32, expect two reads and two writes per
+element in this variant. If bytes already match, try larger contiguous
+tiles and check whether the transfer time falls.
+
+### 3. Check pointer offsets at boundaries
+
+If the boundary tile is slow or produces wrong values, inspect the
+**element offset** added to the base pointer in `tl.load`. For example,
+`X + offsets - 1` reads the left neighbor. Lane zero of the first tile
+would read before `X` without a mask.
+
+```python
+# Load the left neighbor, with zero padding at the left boundary.
+idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+prev = idx - 1
+left = tl.load(X + prev, mask=(idx > 0) & (idx < N), other=0)
+```
+
+Keep the interior accesses contiguous. Test the first element and a partial
+last tile. If performance drops, inspect the generated loads for gathers or
+extra copies before attributing the slowdown to the sign of an offset.
+
+### 4. Avoid padding every short row
+
+If a short last dimension inflates UB usage, check the alignment required by
+the copy instruction and layout. For a `[2048, 3]` FP16 tensor, each row
+contains 6 bytes. A layout that pads each row to 32 bytes uses 64 KiB for
+12 KiB of values.
+
+For contiguous elementwise work, flatten the tensor and tile across row
+boundaries. Use `flat = tensor.view(-1)` and launch the kernel with
+`N = flat.numel()`. Sixteen rows contain 48 FP16 values (96 bytes),
+which fit three 32-byte transfers without row padding.
+Mask the last tile as in `test_add.py`. Preserve row boundaries for reductions
+and include any layout conversion in the timing.
+
+### 5. Overlap copies with computation
+
+If a trace shows a load followed by idle vector cycles on every iteration,
+a single UB slot may force the next load to wait. In a multi-tile Ascend C
+loop, compare one and two input buffers. For an existing `TPipe` named
+`pipe` and an FP32 input, initialize the queue as follows.
+
+```cpp
+constexpr int slots = 2;
+AscendC::TQue<AscendC::QuePosition::VECIN, slots> inQueue;
+pipe.InitBuffer(inQueue, slots, tileElements * sizeof(float));
+```
+
+Use the queue's enqueue and dequeue operations to synchronize the stages.
+MTE2 can then load tile `i + 1` into the second UB slot while the vector
+unit computes tile `i`. Check the timeline for overlap and recheck the UB
+budget. The single-tile programs in `test_add.py` have no next tile to prefetch.
+
+### 6. Diagnose host-bound execution
+
+If device tasks are short but gaps between them are long, inspect the CPU
+and NPU lanes in an [application trace](/docs/hardware-platforms/ascend-npus/optimization/profiling).
+Execution is host-bound when the NPU waits for the CPU to submit the next
+task. Rule out device dependencies and explicit synchronizations first.
+
+For two consecutive tasks on the same stream, compare the end of the first
+task with the start of the next. Check when the CPU submitted the second
+task. If it was already queued, investigate stream dependencies. If the CPU
+submitted it late, look for blocking calls or CPU contention on the host.
+
+If the submitting thread is frequently descheduled, test CPU affinity on
+Linux. Choose idle CPUs allowed by your process and local to the NPU's NUMA
+node. For a repeatable test, run the same benchmark with and without
+`taskset`. Replace `8-11` with that CPU list and `python3 /path/to/bench.py` with
+your application benchmark command.
+
+```bash
+lscpu -e=CPU,NODE
+taskset -pc $$
+python3 /path/to/bench.py
+taskset -c 8-11 python3 /path/to/bench.py
+```
+
+Compare dispatch gaps and end-to-end latency. Binding all threads to too
+few CPUs can increase contention. CPU affinity only applies to the process
+launched by `taskset` and its descendants. For serving, apply the CPU mask
+to the worker launch command. Pinning a separate client leaves the worker
+affinity unchanged.

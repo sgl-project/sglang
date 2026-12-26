@@ -193,6 +193,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -203,6 +204,11 @@ from sglang.srt.multimodal.transport.feature_transport import (
     move_cuda_ipc_features_to_host,
 )
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
+from sglang.srt.multimodal.transport.paired_shm_cache import (
+    ShmCacheLease,
+    ShmFeatureSenderCache,
+    create_mm_shm_sender_cache,
+)
 from sglang.srt.multimodal.transport.shm_writer import (
     ShmBudgetLease,
     ShmBudgetRejectedError,
@@ -391,8 +397,22 @@ class ReqState:
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
-    # The /dev/shm bytes of this request's features, held until it ends.
+    # The /dev/shm bytes of this request's one-shot features, held until it ends.
     shm_feature_lease: Optional[ShmBudgetLease] = None
+    # Sender-side pins keeping cached /dev/shm feature files named until the
+    # scheduler emits the first output (or aborts/fails dispatch).
+    mm_shm_leases: Optional[List[ShmCacheLease]] = None
+    # Sender cache generation observed before async multimodal preprocessing, so
+    # work that predates /flush_cache cannot repopulate the new SHM generation.
+    mm_shm_cache_gen: Optional[int] = None
+
+    def release_mm_shm_leases(self) -> None:
+        leases = self.mm_shm_leases
+        if not leases:
+            return
+        self.mm_shm_leases = None
+        for lease in leases:
+            lease.release()
 
     # For streaming output
     last_output_offset: int = 0
@@ -788,6 +808,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
+    _mm_shm_sender_cache: Optional[ShmFeatureSenderCache] = None
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -990,6 +1011,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 transport_mode,
                 model_config=self.model_config,
             )
+            if isinstance(self.mm_processor, BaseMultimodalProcessor):
+                self._mm_shm_sender_cache = create_mm_shm_sender_cache(
+                    preprocess_cache=self.mm_processor.mm_preprocess_cache
+                )
 
             if get_serving().skip_tokenizer_init:
                 self.tokenizer = self.processor = None
@@ -1523,6 +1548,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._health_check_rids.finish(rid)
         state = self.rid_to_state.pop(rid, None)
         if state is not None:
+            state.release_mm_shm_leases()
             state.release_shm_feature_lease()
         self._notify_dispatch_waiters(rid)
 
@@ -1857,6 +1883,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         published_mm_inputs = None
         try:
             if should_run_mm_processor:
+                if self._mm_shm_sender_cache is not None:
+                    req_state = self.rid_to_state.get(obj.rid)
+                    if isinstance(req_state, ReqState):
+                        req_state.mm_shm_cache_gen = (
+                            self._mm_shm_sender_cache.generation
+                        )
                 if obj.image_data is not None and not isinstance(obj.image_data, list):
                     obj.image_data = [obj.image_data]
                 if obj.video_data is not None and not isinstance(obj.video_data, list):
@@ -3292,6 +3324,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_mm_items = []
         prepared_embeds = []
         pending_handles = []
+        shm_cache_leases: list[ShmCacheLease] = []
         shm_lease = preacquired_shm_lease
         lease_attached = False
         dispatched = False
@@ -3307,6 +3340,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         def mark_dispatched():
             nonlocal dispatched
             dispatched = True
+            if shm_cache_leases and isinstance(state, ReqState):
+                if state.mm_shm_leases is None:
+                    state.mm_shm_leases = list(shm_cache_leases)
+                else:
+                    state.mm_shm_leases.extend(shm_cache_leases)
             self._mark_request_dispatched(tokenized_obj.rid, state, dispatch_ready)
 
         try:
@@ -3332,17 +3370,29 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     return
             time_stats.set_api_server_dispatch_time()
             dispatch_span_started = True
+            use_paired_shm = self._mm_shm_sender_cache is not None and isinstance(
+                state, ReqState
+            )
+            cache_sender = self._mm_shm_sender_cache if use_paired_shm else None
+            cache_leases = shm_cache_leases if use_paired_shm else None
+            cache_gen = state.mm_shm_cache_gen if use_paired_shm else None
             if self.shm_feature_writer is None:
                 wrap_shm_features(
                     tokenized_obj,
                     pending_handles=pending_handles,
                     force_inline=force_inline_shm,
+                    shm_cache_sender=cache_sender,
+                    shm_cache_leases=cache_leases,
+                    shm_cache_generation=cache_gen,
                 )
             else:
                 try:
                     shm_lease = await self.shm_feature_writer.write(
                         tokenized_obj,
                         pending_handles=pending_handles,
+                        shm_cache_sender=cache_sender,
+                        shm_cache_leases=cache_leases,
+                        shm_cache_generation=cache_gen,
                         rid=tokenized_obj.rid,
                         is_aborted=lambda: state is not None and state.abort_sent,
                         preacquired_lease=preacquired_shm_lease,
@@ -3403,6 +3453,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 clear_tracked_waiter()
                 for pointer in pending_handles:
                     pointer.close_and_unlink()
+                for lease in shm_cache_leases:
+                    lease.release()
                 if shm_lease is not None:
                     shm_lease.release()
                     if lease_attached:
@@ -3762,6 +3814,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A newer request may already be using the same rid.
         if self.rid_to_state.get(state.obj.rid) is state:
             del self.rid_to_state[state.obj.rid]
+        state.release_mm_shm_leases()
 
         release_task = self._release_lora_once(state)
         state.release_shm_feature_lease()
@@ -4025,6 +4078,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 batch_leases: Optional[list[Optional[ShmBudgetLease]]] = None
                 force_inline = False
                 rejected = False
+                batch_cache_sender = self._mm_shm_sender_cache
+                batch_cache_gens = (
+                    [
+                        state.mm_shm_cache_gen if isinstance(state, ReqState) else None
+                        for _, _, state in batch_items
+                    ]
+                    if batch_cache_sender is not None
+                    else None
+                )
                 try:
                     (
                         batch_leases,
@@ -4033,6 +4095,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         self.shm_feature_writer.acquire_batch(
                             [tok for _, tok, _ in batch_items],
                             rids=batch_rids,
+                            shm_cache_sender=batch_cache_sender,
+                            shm_cache_generations=batch_cache_gens,
                             on_wait_start=on_wait_start,
                             on_wait_end=on_wait_end,
                             **self._shm_queue_admission_kwargs(first_state),
@@ -4206,6 +4270,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # request's unsent count moves to the warmup and ends when the
                 # warmup is sent.
                 initial_state = request_states[objs[i].rid]
+                state.mm_shm_cache_gen = initial_state.mm_shm_cache_gen
                 state.unsent_dp_rank = initial_state.unsent_dp_rank
                 state.unsent_tokens = initial_state.unsent_tokens
                 initial_state.unsent_dp_rank = None
@@ -4242,6 +4307,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
+                    state.mm_shm_cache_gen = request_states[
+                        objs[i].rid
+                    ].mm_shm_cache_gen
                     # Initial states own the references until every sample exists.
                     state.lora_released = True
                     request_states[tmp_obj.rid] = state
@@ -4988,6 +5056,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     or first_output_time
                 )
                 state.time_stats.set_last_time(ts=first_output_time)
+                # Once the first output arrives from the scheduler, every rank has
+                # already materialized this request's cached SHM feature references.
+                state.release_mm_shm_leases()
 
             if state.finished:
                 span_attrs = (
@@ -5023,6 +5094,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 del self.rid_to_state[rid]
 
                 self._release_lora_once(state)
+                state.release_mm_shm_leases()
                 state.release_shm_feature_lease()
                 self._notify_dispatch_waiters(rid)
 
@@ -5959,6 +6031,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if state.prompt_token_ids is not None:
             out["prompt_token_ids"] = state.prompt_token_ids
         del self.rid_to_state[recv_obj.rid]
+        state.release_mm_shm_leases()
 
         self._release_lora_once(state)
         state.release_shm_feature_lease()
@@ -6426,6 +6499,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                 else:
                     del self.rid_to_state[rid]
+                    if isinstance(state, ReqState):
+                        state.release_mm_shm_leases()
                     self._release_lora_once(state)
                     state.release_shm_feature_lease()
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)

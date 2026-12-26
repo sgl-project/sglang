@@ -433,10 +433,10 @@ not a particular kernel. You do not need to enable CUDA IPC to use GPU preproces
 `--mm-feature-transport` controls how preprocessed features reach the scheduler.
 Use `--mm-feature-transport=cuda_ipc` to reduce transfer latency at the cost of increased GPU memory usage:
 
-- **Default behavior**: Multimodal feature tensors are moved to CPU after processing to save GPU memory
+- **Default behavior (`cpu`)**: Multimodal feature tensors are moved to CPU after processing and passed to the scheduler over POSIX shared memory (`/dev/shm`) to save GPU memory. When `--mm-preprocess-cache-size-mb` is enabled on a single-node single-tokenizer-worker colocated Linux deployment, admitted CPU features are promoted once into read-only `/dev/shm` segments (bounded to at most 25% of `/dev/shm` and mapped 1x across all TP scheduler ranks) so repeated history images in multi-turn conversations send only a small reference with zero per-request copy.
 - **With `--mm-feature-transport=cuda_ipc`**: Feature tensors stay in a bounded GPU pool shared over CUDA IPC, reducing device-to-host copy overhead and improving latency, but consuming more GPU memory
 
-Use this option when you have sufficient GPU memory and want to minimize latency for multimodal inference.
+Use `--mm-feature-transport=cuda_ipc` when you have sufficient GPU memory and want to minimize latency for single-turn multimodal inference.
 
 ### Multimodal Inputs Limitation
 
