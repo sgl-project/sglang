@@ -45,3 +45,60 @@ fn fixtures_match_sglang() {
         }
     }
 }
+
+/// Replay both always-on (GLM-5.3) and toggleable (GLM-4.5) templates and
+/// previous assistant content, as the Rust HTTP serving layer initializes each
+/// response parser.
+#[cfg(all(feature = "openai", feature = "render"))]
+#[test]
+fn glm_starts_in_the_serving_templates_reasoning_state() {
+    let checkpoint: Value =
+        serde_json::from_str(include_str!("fixtures/parity/glm-5.3-flash.json")).unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/reasoning_parity/glm45.json")).unwrap();
+    for case in fixture["serving"].as_array().unwrap() {
+        let template = case["chat_template"]
+            .as_str()
+            .unwrap_or_else(|| checkpoint["chat_template"].as_str().unwrap());
+        let formatter = sglang_processor::ChatFormatter::from_tokenizer_config(
+            &json!({"chat_template": template}),
+        )
+        .unwrap();
+        let model = sglang_processor::openai::ChatModel::for_formatter(&formatter);
+        let request = &case["request"];
+        let force = model.request_thinking(Some("glm45"), request, &Default::default());
+        assert_eq!(force, case["force"].as_bool(), "{case}");
+        let options = ReasoningOptions {
+            force_reasoning: force,
+            previous_content: (request["continue_final_message"] == true).then(|| {
+                request["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            }),
+            ..Default::default()
+        };
+        let mut splitter = ReasoningStreamSplitter::new(Some("glm45"), options.clone());
+        let chunks: Vec<_> = case["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        let mut steps: Vec<_> = chunks
+            .iter()
+            .map(|chunk| splitter.split::<u32>(chunk, &[]))
+            .collect();
+        steps.push(splitter.finish());
+        assert_eq!(json!(steps), case["steps"], "{request}");
+        let unary = split_reasoning::<u32>(Some("glm45"), &options, &chunks.concat(), &[]);
+        assert_eq!(json!(unary), case["unary"], "{request}");
+        let streamed_reasoning: String = steps.iter().map(|(r, _)| r.as_str()).collect();
+        let streamed_content: String = steps.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(
+            (streamed_reasoning.as_str(), streamed_content.as_str()),
+            (unary.0.as_str(), unary.1.as_str()),
+            "GLM serving streaming aggregation diverged from unary: {case}"
+        );
+    }
+}
