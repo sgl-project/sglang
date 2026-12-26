@@ -90,6 +90,7 @@ class TreeAccept(VerifyAccept):
             logits_output.next_token_logits[flat_accept_idx],
             self.tokens[flat_accept_idx],
             self.width,
+            inplace=True,
         )
 
 

@@ -69,6 +69,7 @@ class SamplingRows(NamedTuple):
             facts=SamplingFacts(
                 all_greedy=True,
                 any_greedy=False,
+                all_unit_temperature=True,
                 need_top_p=False,
                 need_top_k=False,
                 need_min_p=False,
@@ -154,6 +155,7 @@ class SamplingParamsPool:
         # The pool the table's penalty indices point into.
         self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
+        self.uses_temperature_host = np.zeros(num_rows, dtype=bool)
         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
         self.has_seed_host = np.zeros(num_rows, dtype=bool)
@@ -180,6 +182,7 @@ class SamplingParamsPool:
             -1 if r.penalty_index is None else r.penalty_index for r in reqs
         ]
         self.top_ks_host[slots] = top_ks
+        self.uses_temperature_host[slots] = [p.temperature != 1.0 for p in params]
         self.uses_top_p_host[slots] = [p.top_p != 1.0 for p in params]
         self.uses_min_p_host[slots] = [p.min_p > 0 for p in params]
         self.has_seed_host[slots] = [p.sampling_seed is not None for p in params]
@@ -249,6 +252,7 @@ class SamplingParamsPool:
                 hi,
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
+                all_unit_temperature=not bool(self.uses_temperature_host[slots].any()),
             ),
             sampling_seeds=seeds,
             penalties=PenaltyRows.build(
