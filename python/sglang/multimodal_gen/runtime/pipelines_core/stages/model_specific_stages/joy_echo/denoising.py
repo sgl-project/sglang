@@ -6,16 +6,21 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.joy_echo import (
     JoyEchoPipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_sp_world_size
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStepState,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.joy_echo.memory import (
+    BlockDiagonalVarlenSpec,
     build_memory_audio_rope_coords,
     build_memory_self_attention_block_mask,
+    build_memory_self_attention_varlen_spec,
     build_memory_video_rope_coords,
     build_paired_memory_cross_mask,
+    build_paired_memory_cross_varlen_spec,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising import (
     LTX2DenoisingContext,
@@ -254,6 +259,70 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
         return self._randn_like_with_batch_generators(local_reference, batch)
 
     @staticmethod
+    def _extract_uniform_scalar_timestep(
+        ts: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        if ts is None:
+            return None
+        if ts.ndim == 1:
+            return ts
+        if ts.ndim == 2 and (ts.shape[1] == 1 or ts.stride(1) == 0):
+            return ts[:, 0]
+        if (
+            ts.ndim == 3
+            and ts.shape[2] == 1
+            and (ts.shape[1] == 1 or ts.stride(1) == 0)
+        ):
+            return ts[:, 0, 0]
+        return None
+
+    @staticmethod
+    def _collapse_uniform_token_timesteps(
+        model_inputs: LTX2ModelInputs,
+    ) -> LTX2ModelInputs:
+        """Collapse stride-0 expanded ``[B, T, 1]`` uniform timesteps to ``[B]``.
+
+        Without a memory prefix or per-token denoise mask, every token shares
+        the exact same scalar sigma (created via ``expand`` with ``stride(1) == 0``).
+        Passing ``[B]`` lets the DiT compute one AdaLN row per sample and use its
+        broadcast fused resnorm/modulate kernels with bit-identical outputs.
+        """
+
+        def _maybe_collapse(ts: torch.Tensor | None) -> torch.Tensor | None:
+            if (
+                ts is not None
+                and ts.ndim == 3
+                and ts.shape[1] > 1
+                and ts.shape[2] == 1
+                and ts.stride(1) == 0
+            ):
+                return ts[:, 0, 0]
+            return ts
+
+        new_v = _maybe_collapse(model_inputs.timestep_video)
+        new_a = _maybe_collapse(model_inputs.timestep_audio)
+        if (
+            new_v is model_inputs.timestep_video
+            and new_a is model_inputs.timestep_audio
+        ):
+            return model_inputs
+        return LTX2ModelInputs(
+            latent_model_input=model_inputs.latent_model_input,
+            audio_latent_model_input=model_inputs.audio_latent_model_input,
+            audio_num_frames_latent=model_inputs.audio_num_frames_latent,
+            video_coords=model_inputs.video_coords,
+            audio_coords=model_inputs.audio_coords,
+            timestep_video=new_v,
+            timestep_audio=new_a,
+            prompt_timestep_video=model_inputs.prompt_timestep_video,
+            prompt_timestep_audio=model_inputs.prompt_timestep_audio,
+            video_self_attention_mask=model_inputs.video_self_attention_mask,
+            audio_self_attention_mask=model_inputs.audio_self_attention_mask,
+            a2v_cross_attention_mask=model_inputs.a2v_cross_attention_mask,
+            v2a_cross_attention_mask=model_inputs.v2a_cross_attention_mask,
+        )
+
+    @staticmethod
     def _apply_memory_prefix_to_timestep(
         timestep: torch.Tensor,
         *,
@@ -321,6 +390,56 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
             )
             ctx.extra["joy_echo_memory_prefix"] = cached
         memory_video, memory_audio, memory_inputs, memory_meta = cached[1]
+        allow_piecewise = (
+            quality_allows(batch.quality, "lossless")
+            and ctx.denoise_mask is None
+            and not getattr(batch, "perturbation_configs", None)
+        )
+        video_ts = model_inputs.timestep_video
+        audio_ts = model_inputs.timestep_audio
+        video_split: int | None = None
+        audio_split: int | None = None
+        target_v_ts = (
+            self._extract_uniform_scalar_timestep(video_ts)
+            if (allow_piecewise and memory_meta["memory_video_len"] > 0)
+            else None
+        )
+        if target_v_ts is not None:
+            timestep_video = torch.stack(
+                [torch.zeros_like(target_v_ts), target_v_ts], dim=1
+            ).unsqueeze(-1)
+            video_split = int(memory_meta["memory_video_len"])
+        else:
+            timestep_video = self._apply_memory_prefix_to_timestep(
+                video_ts,
+                memory_seq_len=memory_meta["memory_video_len"],
+                target_seq_len=key[0],
+            )
+        target_a_ts = (
+            self._extract_uniform_scalar_timestep(audio_ts)
+            if (allow_piecewise and memory_meta["memory_audio_len"] > 0)
+            else None
+        )
+        if target_a_ts is not None:
+            timestep_audio = torch.stack(
+                [torch.zeros_like(target_a_ts), target_a_ts], dim=1
+            ).unsqueeze(-1)
+            audio_split = int(memory_meta["memory_audio_len"])
+        else:
+            timestep_audio = self._apply_memory_prefix_to_timestep(
+                audio_ts,
+                memory_seq_len=memory_meta["memory_audio_len"],
+                target_seq_len=key[1],
+            )
+        step_memory_meta = (
+            {
+                **memory_meta,
+                "video_timestep_split": video_split,
+                "audio_timestep_split": audio_split,
+            }
+            if (video_split is not None or audio_split is not None)
+            else memory_meta
+        )
         return (
             LTX2ModelInputs(
                 latent_model_input=torch.cat(
@@ -329,21 +448,13 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
                 audio_latent_model_input=torch.cat(
                     [memory_audio, model_inputs.audio_latent_model_input], dim=1
                 ),
-                timestep_video=self._apply_memory_prefix_to_timestep(
-                    model_inputs.timestep_video,
-                    memory_seq_len=memory_meta["memory_video_len"],
-                    target_seq_len=key[0],
-                ),
-                timestep_audio=self._apply_memory_prefix_to_timestep(
-                    model_inputs.timestep_audio,
-                    memory_seq_len=memory_meta["memory_audio_len"],
-                    target_seq_len=key[1],
-                ),
+                timestep_video=timestep_video,
+                timestep_audio=timestep_audio,
                 prompt_timestep_video=model_inputs.prompt_timestep_video,
                 prompt_timestep_audio=model_inputs.prompt_timestep_audio,
                 **memory_inputs,
             ),
-            memory_meta,
+            step_memory_meta,
         )
 
     def _build_memory_prefix(
@@ -471,6 +582,64 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
             ),
         )
 
+        varlen_specs: dict[tuple[bool, int, int, int], BlockDiagonalVarlenSpec] = {}
+        a2v_spec = build_paired_memory_cross_varlen_spec(
+            batch_size=batch_size,
+            query_memory_seq_len=memory_video_len,
+            query_target_seq_len=target_video_len,
+            kv_memory_seq_len=memory_audio_len,
+            kv_target_seq_len=target_audio_len,
+            num_memory_slots=num_memory_slots,
+            device=device,
+            kv_segment_lengths=memory_info.get("memory_audio_segment_lengths"),
+        )
+        if a2v_spec is not None:
+            varlen_specs[
+                (
+                    True,
+                    batch_size,
+                    memory_video_len + target_video_len,
+                    memory_audio_len + target_audio_len,
+                )
+            ] = a2v_spec
+
+        if not (sp_on and target_video_full_len > target_video_valid_len):
+            v2a_spec = build_paired_memory_cross_varlen_spec(
+                batch_size=batch_size,
+                query_memory_seq_len=memory_audio_len,
+                query_target_seq_len=target_audio_len,
+                kv_memory_seq_len=memory_video_len,
+                kv_target_seq_len=target_video_full_len,
+                num_memory_slots=num_memory_slots,
+                device=device,
+                query_segment_lengths=memory_info.get("memory_audio_segment_lengths"),
+            )
+            if v2a_spec is not None:
+                varlen_specs[
+                    (
+                        True,
+                        batch_size,
+                        memory_audio_len + target_audio_len,
+                        memory_video_len + target_video_full_len,
+                    )
+                ] = v2a_spec
+
+        audio_self_spec = build_memory_self_attention_varlen_spec(
+            batch_size=batch_size,
+            memory_seq_len=memory_audio_len,
+            target_seq_len=target_audio_len,
+            device=device,
+        )
+        if audio_self_spec is not None:
+            varlen_specs[
+                (
+                    False,
+                    batch_size,
+                    memory_audio_len + target_audio_len,
+                    memory_audio_len + target_audio_len,
+                )
+            ] = audio_self_spec
+
         return (
             memory_video,
             memory_audio,
@@ -489,6 +658,7 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
                 "late_layer_ratio": late_layer_ratio,
                 "audio_replicated_for_sp": sp_on,
                 "video_memory_prefix_len": memory_video_len if sp_on else 0,
+                "varlen_specs": varlen_specs,
             },
         )
 
@@ -516,6 +686,8 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
         model_inputs, memory_meta = self._build_memory_model_inputs(
             model_inputs, batch, ctx, server_args, step.current_model
         )
+        if not memory_meta and quality_allows(batch.quality, "lossless"):
+            model_inputs = self._collapse_uniform_token_timesteps(model_inputs)
 
         prompt_attention_mask = self._get_ltx_prompt_attention_mask(
             batch,
@@ -552,11 +724,39 @@ class JoyEchoDMDDenoisingStage(LTX2AVDenoisingStage):
             model_kwargs["video_memory_prefix_len"] = memory_meta[
                 "video_memory_prefix_len"
             ]
+            if memory_meta.get("video_timestep_split") is not None:
+                model_kwargs["video_timestep_split"] = memory_meta[
+                    "video_timestep_split"
+                ]
+            if memory_meta.get("audio_timestep_split") is not None:
+                model_kwargs["audio_timestep_split"] = memory_meta[
+                    "audio_timestep_split"
+                ]
 
-        with self._ltx2_model_forward_context(ctx, step):
-            model_video, model_audio = self._ltx2_call_current_model(
-                ctx, step, model_kwargs
-            )
+        prev_varlen_specs = batch.extra.get("block_diag_varlen_masks")
+        varlen_specs = memory_meta.get("varlen_specs") if memory_meta else None
+        if varlen_specs:
+            batch.extra["block_diag_varlen_masks"] = varlen_specs
+        else:
+            batch.extra.pop("block_diag_varlen_masks", None)
+        try:
+            with self._temporary_ltx23_hq_timestep_semantics(
+                step.current_model, ctx.use_ltx23_hq_timestep_semantics
+            ):
+                with set_forward_context(
+                    current_timestep=step.step_index,
+                    attn_metadata=step.attn_metadata,
+                    forward_batch=batch,
+                    quality=self._mounted_quality or "exact",
+                ):
+                    model_video, model_audio = self._ltx2_call_current_model(
+                        ctx, step, model_kwargs
+                    )
+        finally:
+            if prev_varlen_specs is None:
+                batch.extra.pop("block_diag_varlen_masks", None)
+            else:
+                batch.extra["block_diag_varlen_masks"] = prev_varlen_specs
 
         if memory_meta:
             memory_video_len = memory_meta["memory_video_len"]

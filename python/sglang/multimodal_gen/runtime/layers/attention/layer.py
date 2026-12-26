@@ -85,6 +85,7 @@ from sglang.multimodal_gen.runtime.layers.attention.turbo_layer import (
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     ForwardContext,
     get_forward_context,
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -324,6 +325,66 @@ def _count_active_replicated_modes(
             num_replicated_kv_prefix,
         )
     )
+
+
+def _maybe_forward_block_diag_varlen(
+    attn_impl: Any,
+    *,
+    is_cross_attention: bool,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    forward_context: ForwardContext,
+) -> torch.Tensor | None:
+    """Dispatch exact block-diagonal 3D bool masks via unmasked ``forward_varlen``."""
+    if (
+        attn_mask is None
+        or attn_mask.dim() != 3
+        or attn_mask.dtype != torch.bool
+        or q.device.type != "cuda"
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+        or k.shape[:2] != v.shape[:2]
+        or torch.compiler.is_compiling()
+        or not request_allows_lossless()
+        or not getattr(attn_impl, "supports_asymmetric_varlen", False)
+    ):
+        return None
+    batch = forward_context.forward_batch
+    if batch is None:
+        return None
+    specs = batch.extra.get("block_diag_varlen_masks")
+    if not specs:
+        return None
+    spec = specs.get((is_cross_attention, q.shape[0], q.shape[1], k.shape[1]))
+    if spec is None:
+        return None
+    total_q = q.shape[0] * q.shape[1]
+    total_k = k.shape[0] * k.shape[1]
+    if (
+        spec.cu_seqlens_q_host[-1] != total_q
+        or spec.cu_seqlens_k_host[-1] != total_k
+        or spec.cu_seqlens_q.device != q.device
+        or spec.cu_seqlens_k.device != q.device
+    ):
+        return None
+    q_3d = q.reshape(total_q, q.shape[2], q.shape[3])
+    k_3d = k.reshape(total_k, k.shape[2], k.shape[3])
+    v_3d = v.reshape(total_k, v.shape[2], v.shape[3])
+    out = attn_impl.forward_varlen(
+        q_3d,
+        k_3d,
+        v_3d,
+        cu_seqlens=spec.cu_seqlens_q,
+        max_seqlen=spec.max_seqlen_q,
+        cu_seqlens_host=spec.cu_seqlens_q_host,
+        cu_seqlens_k=spec.cu_seqlens_k,
+        max_seqlen_k=spec.max_seqlen_k,
+        cu_seqlens_k_host=spec.cu_seqlens_k_host,
+    )
+    return out.view(q.shape[0], q.shape[1], q.shape[2], v.shape[3])
 
 
 def prepare_sdpa_mask(
@@ -941,6 +1002,17 @@ class LocalAttention(nn.Module):
                 raise NotImplementedError(
                     "Skip Softmax does not support LocalAttention masks."
                 )
+            block_diag_out = _maybe_forward_block_diag_varlen(
+                self.attn_impl,
+                is_cross_attention=self.is_cross_attention,
+                q=q,
+                k=k,
+                v=v,
+                attn_mask=attn_mask,
+                forward_context=forward_context,
+            )
+            if block_diag_out is not None:
+                return block_diag_out
             q_ = q.transpose(1, 2)
             k_ = k.transpose(1, 2)
             v_ = v.transpose(1, 2)
@@ -1539,6 +1611,18 @@ class USPAttention(nn.Module):
                     and attn_mask_meta["indices"].shape[0] == attn_mask.numel()
                 ):
                     return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+
+                block_diag_out = _maybe_forward_block_diag_varlen(
+                    self.attn_impl,
+                    is_cross_attention=self.is_cross_attention,
+                    q=q,
+                    k=k,
+                    v=v,
+                    attn_mask=attn_mask,
+                    forward_context=forward_context,
+                )
+                if block_diag_out is not None:
+                    return block_diag_out
 
                 q_ = q.transpose(1, 2)
                 k_ = k.transpose(1, 2)
