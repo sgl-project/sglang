@@ -142,6 +142,36 @@ configure_environment() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+# A host whose GPU driver has wedged makes nvidia-smi block forever, sometimes
+# unkillably, and the job then dies at the step timeout with no clue why
+# (#58029, #60109). Poll it against a deadline instead of waiting on it, and
+# fail fast with a message that names the runner. Prints nothing when
+# nvidia-smi is absent, and ignores its exit status, as the callers expect.
+# Call it inside $(...): it turns off xtrace for the shell it runs in.
+query_nvidia_smi() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local limit=${NVIDIA_SMI_TIMEOUT_S:-60} out pid waited=0
+    out=$(mktemp)
+    # Redirect to a file, not a pipe: a caller's $(...) would otherwise wait
+    # for a hung nvidia-smi to close its stdout.
+    nvidia-smi "$@" >"$out" 2>/dev/null &
+    pid=$!
+    { set +x; } 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$((limit * 10))" ]; then
+            kill -9 "$pid" 2>/dev/null || true
+            rm -f "$out"
+            echo "::error::Unhealthy runner ${RUNNER_NAME:-$(hostname)}: 'nvidia-smi $*' did not respond within ${limit}s. The GPU driver on this host is likely wedged; ask the CI admins to drain it." >&2
+            return 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" || true
+    cat "$out"
+    rm -f "$out"
+}
+
 detect_host() {
     ARCH=$(uname -m)
     echo "Detected architecture: ${ARCH}"
@@ -151,15 +181,15 @@ detect_host() {
         echo "IS_BLACKWELL=${IS_BLACKWELL} (manually set via environment)"
     else
         IS_BLACKWELL=0
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            while IFS= read -r cap; do
-                major="${cap%%.*}"
-                if [ "${major:-0}" -ge 10 ] 2>/dev/null; then
-                    IS_BLACKWELL=1
-                    break
-                fi
-            done <<< "$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null || true)"
-        fi
+        local caps
+        caps=$(query_nvidia_smi --query-gpu=compute_cap --format=csv,noheader)
+        while IFS= read -r cap; do
+            major="${cap%%.*}"
+            if [ "${major:-0}" -ge 10 ] 2>/dev/null; then
+                IS_BLACKWELL=1
+                break
+            fi
+        done <<< "$caps"
         echo "IS_BLACKWELL=${IS_BLACKWELL} (auto-detected via nvidia-smi)"
     fi
 
@@ -283,13 +313,9 @@ install_gdrcopy() {
         case "$INSTALL_GDRCOPY" in 1 | true | yes) install=1 ;; esac
         echo "INSTALL_GDRCOPY=${INSTALL_GDRCOPY} (manually set via environment)"
     else
-        local gpu_count=0
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            gpu_count=$(
-                (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true) |
-                    awk 'NF {count++} END {print count + 0}'
-            )
-        fi
+        local gpus gpu_count
+        gpus=$(query_nvidia_smi --query-gpu=name --format=csv,noheader)
+        gpu_count=$(awk 'NF {count++} END {print count + 0}' <<< "$gpus")
         echo "${gpu_count}-GPU runner"
         if [ "${gpu_count}" -ge 4 ]; then
             install=1
