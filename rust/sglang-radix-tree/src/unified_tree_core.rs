@@ -1760,9 +1760,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 break;
             }
             running_len += node.device_value_len(FULL);
+            // Every validator observes every node (stateful validators need the full walk).
             let ok = validators
                 .iter_mut()
-                .fold(true, |acc, validator| validator(self, id) && acc);
+                .fold(true, |acc, validator| validator(self, id) & acc);
             if ok {
                 device_node = id;
                 device_len = running_len;
