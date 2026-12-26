@@ -313,13 +313,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = eagle_worker.draft_runtime
-        self.specialized_batches = self.draft_runtime.bind_draft_graphs(self)
-        self.attention_graph_variants = self.draft_runtime.graph_variants(
-            model_runner.model,
-            "draft_loop",
-            batch_sizes=self.specialized_batches,
+        self.attention_graph_variants, self.attention_variant_sizes = (
+            self.draft_runtime.graph_variants(
+                model_runner.model,
+                "draft_loop",
+                batch_sizes=self.draft_runtime.bind_draft_graphs(self),
+                attn_backend=self.attn_backend,
+            )
         )
-        self.attention_variant_sizes = self.specialized_batches
         self.make_draft_step_fold = megakernel_entry(
             model_runner.model, "draft_step_fold"
         )
