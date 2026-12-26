@@ -18,11 +18,7 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
-from sglang.kernels.ops.mamba.gdn_prefill_track import (
-    gdn_track_conv_window,
-    gdn_track_ssm_state,
-)
-from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+from sglang.kernels.ops.mamba.gdn_prefill_track import gdn_track_conv_window
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -39,6 +35,7 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     build_track_rows,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
+    FlyDSLFusedGDNKernel,
     FlyDSLGDNKernel,
     create_flydsl_gdn_kernel,
 )
@@ -81,7 +78,9 @@ from sglang.srt.utils.device import (
     is_pin_memory_available,
     is_sm100_supported,
 )
-from sglang.srt.utils.log_utils import rank0_log
+from sglang.srt.utils.log_utils import print_warning_once, rank0_log
+
+_FLYDSL_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.DLLM_EXTEND)
 
 _is_hip = is_hip()
 # Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
@@ -368,11 +367,28 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
         )
 
 
-def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
-    """Take prefix-cache checkpoints from the kernel's fp32 snapshot. It costs an fp32
-    buffer per tracked request in every GDN layer, so only batch-invariant mode uses it:
-    checkpoints rounded to bf16 change the results after a prefix-cache hit."""
-    return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
+def use_track_state_snapshot(
+    kernel: LinearAttnKernelBase,
+    state_dtype: torch.dtype,
+    activation_dtype: torch.dtype,
+) -> bool:
+    """Preserve FP32 boundaries for batch invariance or explicit mixed-precision tracking."""
+    requested = get_exec().mamba.enable_gdn_fp32_snapshots
+    enabled = kernel.supports_track_state_snapshot and (
+        is_batch_invariant_mode_enabled()
+        or (
+            state_dtype == torch.float32
+            and activation_dtype in (torch.float16, torch.bfloat16)
+            and requested
+        )
+    )
+    if requested and not enabled:
+        print_warning_once(
+            f"--enable-gdn-fp32-snapshots has no effect with {type(kernel).__name__} "
+            f"(snapshot support={kernel.supports_track_state_snapshot}, "
+            f"state dtype={state_dtype}, activation dtype={activation_dtype})."
+        )
+    return enabled
 
 
 class GDNKernelDispatcher:
@@ -735,6 +751,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     _kernel_dispatcher_cls = GDNKernelDispatcher
     replayssm_dispatcher = GDNReplaySSMDispatcher
     _replayssm_verify_cuda: bool = False
+    _build_flydsl_prefill_metadata = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -780,6 +797,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        self.configure_fp32_snapshots(
+            self.state_pool.mamba_cache.temporal.dtype, model_runner.dtype
+        )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -827,6 +847,31 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 f"kernel, but the dispatcher selected {type(kernel).__name__}."
             )
         self._lossless_kernel_checked = True
+
+    def configure_fp32_snapshots(
+        self, state_dtype: torch.dtype, activation_dtype: torch.dtype
+    ) -> None:
+        kernel = self.kernel_dispatcher.extend_kernel
+        self.use_fp32_snapshots = use_track_state_snapshot(
+            kernel, state_dtype, activation_dtype
+        )
+        if isinstance(kernel, FlyDSLGDNKernel):
+            self._build_flydsl_prefill_metadata = kernel.build_prefill_metadata
+            if self.use_fp32_snapshots and not isinstance(kernel, FlyDSLFusedGDNKernel):
+                self._build_flydsl_prefill_metadata = (
+                    self._build_flydsl_metadata_unless_snapshot_needed
+                )
+
+    def _build_flydsl_metadata_unless_snapshot_needed(
+        self, seq_lens_cpu, *, cu_seqlens
+    ):
+        metadata = self.forward_metadata
+        if metadata.has_mamba_track_mask and metadata.track_ssm_h_src.numel() > 0:
+            # note (wirybeaver): staged FlyDSL rounds chunk states to BF16.
+            return None
+        return self.kernel_dispatcher.extend_kernel.build_prefill_metadata(
+            seq_lens_cpu, cu_seqlens=cu_seqlens
+        )
 
     def prewarm_flashinfer_extend(self, model: torch.nn.Module) -> None:
         """Compile every FlashInfer prefill variant serving can reach, for the
@@ -924,6 +969,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # Any replay of this bucket may carry prefix-cache snapshots (the
             # extra buffer is only on with the radix cache).
             track=get_exec().mamba.enable_mamba_extra_buffer,
+            fp32_snapshots=self.use_fp32_snapshots,
             cache_index_dtype=cache_indices.dtype,
             device=self.device,
         )
@@ -1038,18 +1084,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
-        extend_kernel = self.kernel_dispatcher.extend_kernel
-        # DP-attention padding can label a decode batch as extend; the linear
-        # layers dispatch on the logical mode, so build no schedule for it.
         if (
-            isinstance(extend_kernel, FlyDSLGDNKernel)
-            and forward_batch.logical_forward_mode.is_extend()
-            and not forward_batch.forward_mode.is_target_verify()
-            and not forward_batch.forward_mode.is_mixed()
+            self._build_flydsl_prefill_metadata is not None
+            and forward_batch.logical_forward_mode in _FLYDSL_PREFILL_MODES
             and not forward_batch.eager_mixed_as_extend
             and forward_batch.extend_seq_lens_cpu is not None
         ):
-            self.kernel_prefill_metadata = extend_kernel.build_prefill_metadata(
+            self.kernel_prefill_metadata = self._build_flydsl_prefill_metadata(
                 forward_batch.extend_seq_lens_cpu,
                 cu_seqlens=self.forward_metadata.query_start_loc,
             )
@@ -1613,17 +1654,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
-        # As in eager forward_extend: a snapshot-capable kernel writes each tracked
-        # row's FP32 chunk-boundary state, not the per-chunk states h.
-        h_track = None
-        if meta.track and use_track_state_snapshot(
-            self.kernel_dispatcher.extend_kernel
-        ):
-            h_track = torch.empty(
+        # note (wirybeaver): snapshots must bypass activation-dtype chunk states.
+        snapshot = (
+            torch.empty(
                 (meta.max_seqs, *ssm_states.shape[1:]),
                 dtype=torch.float32,
                 device=ssm_states.device,
             )
+            if meta.track_chunk_idx is not None
+            else None
+        )
         core_attn_out, _, h = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1635,27 +1675,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
-            track_state=h_track,
-            needs_track_state=meta.track and h_track is None,
-            track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
+            track_state=snapshot,
+            needs_track_state=meta.track and snapshot is None,
+            track_chunk_idx=meta.track_chunk_idx,
         )
-        if h_track is not None:
-            kda_track_ssm_state(
-                ssm_pool=ssm_states,
-                h_track=h_track,
-                track_mode=meta.track_mode,
-                track_dst=meta.track_dst,
-                cache_indices=meta.cache_indices,
-            )
-        elif meta.track:
-            gdn_track_ssm_state(
-                ssm_pool=ssm_states,
-                h=h,
-                track_mode=meta.track_mode,
-                track_h_row=meta.track_h_row,
-                track_dst=meta.track_dst,
-                cache_indices=meta.cache_indices,
-            )
+        if meta.track:
+            meta.copy_ssm_state(ssm_states, snapshot if snapshot is not None else h)
         return core_attn_out
 
     def _split_eager_qkv(self, layer, mixed_qkv):
@@ -1691,10 +1716,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and forward_metadata.track_ssm_h_src.numel() > 0
         )
         h_track_buf = None
-        if needs_track_state and use_track_state_snapshot(
-            self.kernel_dispatcher.extend_kernel
+        # note (wirybeaver): gfx950 packed checkpoints already store FP32 boundaries.
+        if (
+            needs_track_state
+            and self.use_fp32_snapshots
+            and not forward_metadata.num_state_checkpoints
         ):
-            assert forward_metadata.track_chunk_idx is not None
             h_track_buf = torch.empty(
                 (len(cache_indices), *ssm_states.shape[1:]),
                 dtype=torch.float32,
