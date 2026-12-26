@@ -800,7 +800,7 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
         return
 
     def visit(node: Any) -> None:
-        if isinstance(node, list):
+        if isinstance(node, (list, tuple)):
             for item in node:
                 visit(item)
             return
@@ -808,7 +808,7 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
             excludes = node.get("excludes")
             if isinstance(excludes, list):
                 node["excludes"] = [s for s in excludes if s not in tokens]
-            for key in ("format", "content", "tags", "elements"):
+            for key in ("format", "content", "tags", "elements", "rules"):
                 if key in node:
                     visit(node[key])
             return
@@ -820,7 +820,7 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
         excludes = fields.get("excludes")
         if isinstance(excludes, list):
             node.excludes = [s for s in excludes if s not in tokens]
-        for key in ("format", "content", "tags", "elements"):
+        for key in ("format", "content", "tags", "elements", "rules"):
             if key in fields:
                 visit(fields[key])
 
