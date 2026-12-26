@@ -110,6 +110,7 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         return types.SimpleNamespace(
             config=types.SimpleNamespace(model_type=model_type),
             in_proj_qkvz=linear(8),
+            _fp8_prefill_checkpoint=False,
             in_proj_ba=linear(4),
             _fused_in_proj_weight=None,
             _finalize_fused_fp8_in_proj=lambda: False,

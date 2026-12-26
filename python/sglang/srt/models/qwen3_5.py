@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 # Configs
 from sglang.srt.configs.model_config import (
@@ -144,10 +145,13 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
     get_forward,
     get_lora,
     get_model,
     get_parallel,
+    get_schedule,
     get_stream,
     linear_attn_parallel_group,
 )
@@ -448,6 +452,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
         self._fused_in_proj_sources = None
         self._derived_weight_cache_error = None
+        self._fp8_prefill_qkvz = None
+        self._fp8_prefill_checkpoint = self._is_flash_fp8_checkpoint(
+            config, quant_config, add_prefix("in_proj_qkvz", prefix)
+        )
         self._fused_input_proj_cpu_enabled = LazyValue(
             lambda: (
                 _is_cpu
@@ -760,10 +768,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return query, key, value, z, b, a
 
     def finalize_fused_in_proj(self) -> None:
-        """Prepare one BF16 or FP8 GEMM for both input projections.
+        """Prepare packed input weights and optional long-prefill QKVZ weights.
 
-        BF16 parameters alias the packed rows. FP8 keeps the original layouts
-        for the separate path and publishes its derived-cache update constraint.
+        The SM90 FP8 path keeps BA and the original BF16 weights for short
+        batches, decode and verify. Derived FP8 weights preclude online updates.
         """
         if not (_is_cuda or _use_aiter) or self._fused_in_proj_weight is not None:
             return
@@ -799,6 +807,97 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
         ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
         self._fused_in_proj_weight = fused
+        if (
+            _is_cuda
+            and self._fp8_prefill_checkpoint
+            # All PP stages must agree on whether online updates are allowed.
+            and get_parallel().pp_size == 1
+            and get_disagg().disaggregation_mode != "decode"
+            # Mixed chunks can replay as EXTEND with live decode rows.
+            and not get_schedule().enable_mixed_chunk
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and torch.cuda.get_device_capability(fused.device) == (9, 0)
+            and all(dim % 16 == 0 for dim in qkvz.weight.shape)
+        ):
+            self._fp8_prefill_qkvz = self._quantize_prefill_qkvz(qkvz.weight)
+            self._derived_weight_cache_error = (
+                "Online weight updates would invalidate the cached FP8 GDN "
+                "QKVZ weights. Restart the server with the updated checkpoint."
+            )
+
+    @staticmethod
+    def _is_flash_fp8_checkpoint(
+        config, quant_config: Optional[QuantizationConfig], prefix: str
+    ) -> bool:
+        # Qwen4Exp is shared by multiple models. Restrict online quantization
+        # to the Flash architecture and an already serialized FP8 checkpoint.
+        if quant_config is None or config.model_type != "qwen4_exp_text":
+            return False
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.utils import (
+            is_layer_skipped,
+            resolve_dynamic_fused_shards,
+        )
+
+        if not (
+            isinstance(quant_config, Fp8Config)
+            and quant_config.is_checkpoint_fp8_serialized
+            and config.hidden_size == 2560
+            and config.num_hidden_layers == 48
+            and config.num_experts == 512
+            and config.linear_num_key_heads == 16
+            and config.linear_num_value_heads == 48
+        ):
+            return False
+
+        # The loader validates shard consistency against the combined exclusions.
+        # A user opt-out on any shard disables online FP8 for the whole projection.
+        ignored = quant_config.user_ignored_layers
+        if not ignored:
+            return True
+        parent, _, projection = prefix.rpartition(".")
+        shards = resolve_dynamic_fused_shards(quant_config, projection) or []
+        return not any(
+            is_layer_skipped(add_prefix(name, parent), ignored)
+            for name in (projection, *shards)
+        )
+
+    @staticmethod
+    @torch.no_grad()
+    def _quantize_prefill_qkvz(
+        weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # One scale per output channel. Keep BF16 weights for decode and verify.
+        w = weight.float()
+        scale = w.abs().amax(dim=1, keepdim=True).clamp_min_(1e-12) / 448.0
+        quantized = (w / scale).clamp_(-448, 448).to(torch.float8_e4m3fn)
+        return quantized.t(), scale.t().contiguous()
+
+    def _use_fp8_prefill_qkvz(self, hidden_states, forward_batch: ForwardBatch) -> bool:
+        return (
+            self._fp8_prefill_qkvz is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] >= 2048
+            and hidden_states.is_contiguous()
+            and forward_batch.logical_forward_mode.is_extend_without_speculative()
+        )
+
+    def _forward_fp8_prefill_qkvz(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.gemm import fp8_scaled_mm
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        weight, weight_scale = self._fp8_prefill_qkvz
+        x, scale = sglang_per_token_quant_fp8(hidden_states)
+        qkvz = fp8_scaled_mm(x, weight, scale, weight_scale, out_dtype=torch.bfloat16)
+        ba, _ = self.in_proj_ba(hidden_states)
+        return qkvz, ba
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
@@ -1027,9 +1126,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
-        projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-            hidden_states
-        )
+        if self._use_fp8_prefill_qkvz(hidden_states, forward_batch):
+            projected_states_qkvz, projected_states_ba = self._forward_fp8_prefill_qkvz(
+                hidden_states
+            )
+        else:
+            projected_states_qkvz, projected_states_ba = self._forward_input_proj(
+                hidden_states
+            )
 
         use_strided_prefill_z = False
         packed_verify = False

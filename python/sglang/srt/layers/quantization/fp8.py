@@ -308,14 +308,14 @@ class Fp8Config(QuantizationConfig):
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
         self.activation_scheme = activation_scheme
         self.ignored_layers = ignored_layers or []
-        if ignored_layers_str := envs.SGLANG_FP8_IGNORED_LAYERS.get():
-            self.ignored_layers.extend(
-                [
-                    layer.strip()
-                    for layer in ignored_layers_str.split(",")
-                    if layer.strip()
-                ]
-            )
+        # Online quantization must distinguish user opt-outs from layers
+        # that are simply stored in BF16 in the checkpoint.
+        self.user_ignored_layers = [
+            layer.strip()
+            for layer in envs.SGLANG_FP8_IGNORED_LAYERS.get().split(",")
+            if layer.strip()
+        ]
+        self.ignored_layers.extend(self.user_ignored_layers)
         self.packed_modules_mapping = packed_modules_mapping or {}
         self.use_mxfp8 = use_mxfp8
         self.kv_cache_quant_algo = kv_cache_quant_algo
