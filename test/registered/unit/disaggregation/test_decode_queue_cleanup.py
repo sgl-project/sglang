@@ -1,3 +1,4 @@
+import threading
 import unittest
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -8,13 +9,15 @@ import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import BaseKVManager, StateType
-from sglang.srt.disaggregation.common.conn import KVTransferError
+from sglang.srt.disaggregation.common.conn import CommonKVReceiver, KVTransferError
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeRequest,
     DecodeTransferQueue,
+    _AsyncMetadataSender,
     _PendingPublish,
     _resolve_defer_publish,
+    _stage_payload_to_host,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodePrefixMatch,
@@ -372,6 +375,7 @@ class _HoldingStorage:
         return self._epoch
 
     def hold_receive_rows(self, req, *, token_start, token_end, signal):
+        assert req.rid not in self.holds, f"double hold_receive_rows for {req.rid}"
         self.holds[req.rid] = (token_start, token_end, signal)
 
     def end_receive_hold(self, req):
@@ -380,6 +384,9 @@ class _HoldingStorage:
 
     def wire_entries(self):
         return ()
+
+    def set_network_waiter(self, waiter):
+        self.network_waiter = waiter
 
     def record_network_transfer(self, req, *, pages, page_size, states, writes, peer):
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
@@ -529,6 +536,29 @@ def _decode_req(receiver):
         time_stats=MagicMock(),
     )
     return DecodeRequest(req=req, kv_receiver=receiver, waiting_for_input=True)
+
+
+def _metadata_transfer_queue(queue):
+    metadata_allocator = queue.req_to_metadata_buffer_idx_allocator
+    with patch(
+        "sglang.srt.disaggregation.decode.get_parallel",
+        return_value=SimpleNamespace(
+            attn_tp_group=SimpleNamespace(cpu_group=queue.gloo_group), tp_rank=0
+        ),
+    ):
+        transfer = DecodeTransferQueue(
+            req_to_metadata_buffer_idx_allocator=metadata_allocator,
+            metadata_buffers=MagicMock(),
+            scheduler=queue.scheduler,
+            request_retirer=leaving_retirer(),
+            tree_cache=queue.tree_cache,
+        )
+    transfer.queue = queue.transfer_queue.queue
+    transfer.gloo_group = queue.gloo_group
+    transfer.scheduler = queue.scheduler
+    transfer.enable_staging = queue.transfer_queue.enable_staging
+    queue.scheduler.disagg_decode_prealloc_queue = queue
+    return transfer
 
 
 class TestDeferredDestinationPublish(CustomTestCase):
@@ -761,9 +791,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
                 receiver.send_metadata.assert_not_called()
                 forward_done.query.return_value = True
                 transfer.publish_pending_metadata()
-                self.assertEqual(
-                    receiver.send_metadata.call_count, int(not (master and staging))
-                )
+                self.assertEqual(receiver.send_metadata.call_count, int(not master))
                 readback_done.query.return_value = True
                 transfer.publish_pending_metadata()
             receiver.send_metadata.assert_called_once()
@@ -806,7 +834,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         moved = queue.token_to_kv_pool_allocator
         moved.translate_kv_indices_for_transfer = lambda indices: indices + 100
-        transfer = _transfer_queue(queue)
+        transfer = _metadata_transfer_queue(queue)
         with _local_flags():
             transfer.publish_pending_metadata()
 
@@ -838,6 +866,55 @@ class TestDeferredDestinationPublish(CustomTestCase):
             queue.publish_pending_destinations()
         self.assertEqual(self.storage.holds, {})
         self.assertEqual(self.storage.ended, ["deferred"])
+
+    def test_deferred_publish_holds_rows_through_nonblocking_readback(self):
+        receiver = _PollingReceiver()
+        entry = _decode_req(receiver)
+        entry.req.bootstrap_room, entry.req.bootstrap_host = 17, "127.0.0.1"
+        queue = _deferring_queue([entry])
+        transfer = _metadata_transfer_queue(queue)
+        queue.move_preallocated(transfer.queue)
+
+        readback_done = MagicMock()
+        readback_done.query.return_value = False
+        empty = torch.empty
+        with (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(
+                queue.scheduler.device_module, "Event", return_value=readback_done
+            ),
+            patch.object(
+                torch,
+                "empty",
+                side_effect=lambda shape, *, dtype, pin_memory: empty(
+                    shape, dtype=dtype
+                ),
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode.all_reduce_flags",
+                side_effect=_local_reduce,
+            ),
+        ):
+            queue.publish_pending_destinations()
+            self.assertEqual(self.storage.holds[entry.req.rid], (0, 5, readback_done))
+            transfer.publish_pending_metadata()
+            receiver.send_metadata.assert_not_called()
+            self.assertIn(entry.req.rid, self.storage.holds)
+            self.assertEqual(self.storage.recorded, [])
+
+            readback_done.query.return_value = True
+            transfer.publish_pending_metadata()
+            transfer.publish_pending_metadata()
+
+        self.assertEqual(self.storage.holds, {})
+        self.assertEqual(
+            self.storage.recorded, [(entry.req.rid, "full", [8, 9, 10, 11, 12])]
+        )
+        receiver.send_metadata.assert_called_once()
+        self.assertEqual(
+            receiver.send_metadata.call_args.args[0].tolist(), [8, 9, 10, 11, 12]
+        )
 
     def test_released_receiver_keeps_the_publish_reduction_aligned(self):
         """A pending request the transfer queue released keeps its slot in the
@@ -1139,6 +1216,81 @@ class TestPreallocRequired(CustomTestCase):
                     override.restore()
                 self.assertEqual(full, 12 + 8)
                 self.assertEqual(windows, {"window_16": 12 + window_reserved})
+
+
+class TestAsyncMetadataSenderAndStaging(CustomTestCase):
+    def test_stage_payload_to_host_and_async_sender(self):
+        t = torch.arange(12, dtype=torch.int32).reshape(3, 4)[:, ::2]
+        empty = torch.empty((0,), dtype=torch.int32)
+
+        def _mk(s, *, dtype, pin_memory=False):
+            return torch.zeros(s, dtype=dtype)
+
+        with patch("torch.empty", side_effect=_mk):
+            staged = _stage_payload_to_host([t, (empty, None, "raw")])
+        self.assertEqual(staged[0].tolist(), t.tolist())
+        self.assertEqual((staged[1][0].shape, staged[1][1:]), ((0,), (None, "raw")))
+
+        class _Rx(CommonKVReceiver):
+            def __init__(self, room, side_effect=None):
+                self.bootstrap_room = room
+                self.init_time = self.conclude_state = None
+                self._lifecycle_lock = threading.RLock()
+                self._owns_bootstrap_room = True
+                self._send_cancelled = False
+                self.kv_mgr = SimpleNamespace(
+                    record_failure=MagicMock(), update_status=MagicMock()
+                )
+                self.send_metadata = MagicMock(side_effect=side_effect)
+
+        sender = _AsyncMetadataSender()
+        ok, cancelled, boom = _Rx(1), _Rx(2), _Rx(3, RuntimeError("boom"))
+        ok.init_time = 1.0  # Earlier prefill readiness.
+        cancelled._send_cancelled = True
+        for rx, arg in ((ok, "a"), (cancelled, "b"), (boom, "c")):
+            sender.submit(rx, (arg,), {})
+        sender.close()
+        ok.send_metadata.assert_called_once_with("a", timeout_started=True)
+        self.assertGreater(ok.init_time, 1.0)
+        cancelled.send_metadata.assert_not_called()
+        self.assertEqual(boom.conclude_state, KVPoll.Failed)
+        boom.kv_mgr.record_failure.assert_called_once()
+        after = _Rx(4)
+        sender.submit(after, ("d",), {})
+        after.send_metadata.assert_called_once_with("d")
+
+    def test_saturated_sender_falls_back_inline(self):
+        """A full worker queue delivers the next payload before the worker drains."""
+        started = threading.Event()
+        release = threading.Event()
+        deliveries = []
+        sender = _AsyncMetadataSender(max_pending=1)
+
+        def send_stalled(payload, *, timeout_started):
+            started.set()
+            if release.wait(5):
+                deliveries.append((payload, threading.get_ident()))
+
+        def send_healthy(payload, **kwargs):
+            deliveries.append((payload, threading.get_ident()))
+
+        stalled = SimpleNamespace(
+            _is_send_cancelled=lambda: False, send_metadata=send_stalled
+        )
+        healthy = SimpleNamespace(
+            _is_send_cancelled=lambda: False, send_metadata=send_healthy
+        )
+        caller = threading.get_ident()
+
+        try:
+            sender.submit(stalled, ("stalled",), {})
+            self.assertTrue(started.wait(5))
+            sender.submit(healthy, ("healthy",), {})
+            self.assertEqual(deliveries, [("healthy", caller)])
+        finally:
+            release.set()
+            sender.close()
+        self.assertEqual([payload for payload, _ in deliveries], ["healthy", "stalled"])
 
 
 if __name__ == "__main__":
