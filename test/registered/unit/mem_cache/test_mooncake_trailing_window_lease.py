@@ -69,6 +69,17 @@ def _mamba(*pages):
 
 
 class TestMooncakeTrailingWindowLease(CustomTestCase):
+    def test_trailing_window_can_recover_after_a_gap(self):
+        binding = _ProbeBinding(missing={"p1_swa", "p4_swa"})
+        store = _make_store(binding, kv_pages=7)
+        swa = _transfers()[0]  # Two pages, clamped at the start of the prefix.
+
+        result = store.batch_exists_v2([f"p{i}" for i in range(7)], [swa])
+
+        self.assertEqual(result.restorable_prefix_pages, [1, 4, 7])
+        self.assertEqual(result.extra_pool_hit_pages[PoolName.SWA], 7)
+        self.assertEqual(binding.calls[-1], ("batch_is_exist", ["p5_swa", "p6_swa"]))
+
     def test_only_the_restore_windows_are_leased(self):
         binding = _ProbeBinding(missing={"p3_conv_0"})
         store = _make_store(binding, kv_pages=4)
