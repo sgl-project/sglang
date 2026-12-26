@@ -23,6 +23,12 @@ logger = logging.getLogger(__name__)
 # Smallest scratch a thread allocates, so the usual state sends need one
 # allocation per thread. Measured on GB300 (Muse Spark PD); retune freely.
 STATE_SCRATCH_MIN_BYTES = 64 << 20
+# Scratch one direct KV gather fills before it sends, so a long prompt needs a
+# bounded scratch. Measured on GB300 (Muse Spark PD); retune freely.
+DIRECT_KV_BATCH_BYTES = 128 << 20
+# Pinned scratch at which TP-up KV takes the per-token path;
+# each failed direct write pins a batch scratch. Arbitrary; retune freely.
+DIRECT_KV_MAX_PINNED_BYTES = 8 * DIRECT_KV_BATCH_BYTES
 # Fresh RDMA scratch allocations tried before giving up on stale overlaps.
 _MAX_SCRATCH_ALLOCATIONS = 4
 
@@ -65,6 +71,17 @@ def _pin(scratch, reason: str) -> None:
         count,
         total / 2**20,
     )
+    if total - scratch.get_size() < DIRECT_KV_MAX_PINNED_BYTES <= total:
+        logger.warning(
+            "TP-up gather pinned %.0f MB; TP-up KV now takes the per-token path",
+            total / 2**20,
+        )
+
+
+def direct_kv_pin_cap_reached() -> bool:
+    with _PINNED_SCRATCH_LOCK:
+        total = sum(s.get_size() for s in _PINNED_SCRATCH)
+    return total >= DIRECT_KV_MAX_PINNED_BYTES
 
 
 class StateSendFailure(enum.IntEnum):
@@ -116,9 +133,10 @@ class GatherScratchPool:
     scratch is deregistered before it is freed, and each registration is checked.
     """
 
-    def __init__(self, *, engine, gpu_id: int):
+    def __init__(self, *, engine, gpu_id: int, min_bytes: int = 0):
         self._engine = engine
         self._gpu_id = gpu_id
+        self._min_bytes = min_bytes
         self._lock = threading.Lock()
         self._by_thread: Dict[int, object] = {}
         self._abandoned = False
@@ -132,7 +150,7 @@ class GatherScratchPool:
         scratch = self._by_thread.get(tid)
         if scratch is not None and scratch.get_size() >= nbytes:
             return scratch
-        size = max(nbytes, STATE_SCRATCH_MIN_BYTES)
+        size = max(nbytes, STATE_SCRATCH_MIN_BYTES, self._min_bytes)
         device = f"cuda:{self._gpu_id}"
         mem_pool, _ = _get_custom_mem_pool(device)
         with self._lock:
@@ -263,12 +281,14 @@ def _gather(
     src_token_bytes: int,
     head_offset_bytes: int,
     token_bytes: int,
+    lane_bytes: int,
 ) -> int:
     # scratch: [entry][item][token][head slice]; returns the bytes per entry.
     from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 
     num_tokens = len(src_items) * tokens_per_item
     per_entry = num_tokens * token_bytes
+    lane = {1: torch.int8, 8: torch.int64}[lane_bytes]
     device_module = scratch.device_module
     with device_module.device(scratch.device):
         stream = scratch.get_gather_stream()
@@ -276,16 +296,16 @@ def _gather(
         with device_module.stream(stream):
             entry_ptrs = make_ptr_table(list(src_ptrs), device=scratch.device)
             items = torch.from_numpy(src_items).to(scratch.device, non_blocking=True)
-            out = scratch.buffer[: per_entry * len(src_ptrs)].view(torch.int8)
+            out = scratch.buffer[: per_entry * len(src_ptrs)].view(lane)
             _launch_gather(
                 entry_ptrs,
                 items,
                 out,
                 num_tokens=num_tokens,
-                stride_pool_token=src_token_bytes,
-                head_offset=head_offset_bytes,
-                per_entry_elems=per_entry,
-                elems_per_token=token_bytes,
+                stride_pool_token=src_token_bytes // lane_bytes,
+                head_offset=head_offset_bytes // lane_bytes,
+                per_entry_elems=per_entry // lane_bytes,
+                elems_per_token=token_bytes // lane_bytes,
                 page_size=tokens_per_item,
             )
         stream.synchronize()
@@ -328,27 +348,43 @@ def send_head_slices(
     src_head_start: int,
     num_heads: int,
     dst_item: int,
+    lane_bytes: int = 1,
+    batch_bytes: int = 0,
 ) -> int:
-    """Write heads [src_head_start, +num_heads) of `src_items` to `dst_items`."""
+    """Write heads [src_head_start, +num_heads) of `src_items` to `dst_items`.
+
+    `batch_bytes` > 0 bounds the scratch one gather fills; 0 gathers at once.
+    """
     token_bytes = num_heads * head_bytes
     if tokens_per_item * token_bytes != dst_item:
         raise RuntimeError(
             f"TP-up gather: {num_heads} heads x {head_bytes} B x {tokens_per_item} "
             f"tokens do not fill a {dst_item} B decode item"
         )
-    if len(src_items) == 0:
+    num_items = len(src_items)
+    if num_items == 0:
         return 0
-    scratch = pool.get(len(src_items) * dst_item * len(src_ptrs))
-    per_entry = _gather(
-        scratch,
-        src_ptrs=src_ptrs,
-        src_items=src_items,
-        tokens_per_item=tokens_per_item,
-        src_token_bytes=src_heads * head_bytes,
-        head_offset_bytes=src_head_start * head_bytes,
-        token_bytes=token_bytes,
+    item_bytes_all_entries = dst_item * len(src_ptrs)
+    items_per_batch = (
+        max(1, batch_bytes // item_bytes_all_entries) if batch_bytes else num_items
     )
-    blocks = _scratch_blocks(
-        scratch.get_ptr(), per_entry, dst_ptrs, dst_items, dst_item
-    )
-    return pool.send(session_id, scratch, blocks, write)
+    scratch = pool.get(min(num_items, items_per_batch) * item_bytes_all_entries)
+    for a in range(0, num_items, items_per_batch):
+        b = min(num_items, a + items_per_batch)
+        per_entry = _gather(
+            scratch,
+            src_ptrs=src_ptrs,
+            src_items=src_items[a:b],
+            tokens_per_item=tokens_per_item,
+            src_token_bytes=src_heads * head_bytes,
+            head_offset_bytes=src_head_start * head_bytes,
+            token_bytes=token_bytes,
+            lane_bytes=lane_bytes,
+        )
+        blocks = _scratch_blocks(
+            scratch.get_ptr(), per_entry, dst_ptrs, dst_items[a:b], dst_item
+        )
+        ret = pool.send(session_id, scratch, blocks, write)
+        if ret != 0:
+            return ret
+    return 0

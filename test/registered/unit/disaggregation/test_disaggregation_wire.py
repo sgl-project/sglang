@@ -2367,6 +2367,32 @@ class _MemcpyNixlAgent:
         return "DONE"
 
 
+class _DirectKvPrefill:
+    """Carries MooncakeKVManager's real direct TP-up KV write and its routing
+    check, over only the prefill state they read."""
+
+    _send_kv_head_slices_direct = MooncakeKVManager._send_kv_head_slices_direct
+    _writes_kv_direct_to = MooncakeKVManager._writes_kv_direct_to
+    _gathers_state_to = MooncakeKVManager._gathers_state_to
+    _send_raw_blocks = MooncakeKVManager._send_raw_blocks
+    get_mha_kv_ptrs_with_pp = MooncakeKVManager.get_mha_kv_ptrs_with_pp
+
+    def __init__(
+        self, *, src_rank, prefill_tp, total_heads, page_size, src_ptrs, src_item
+    ):
+        self.attn_tp_size = prefill_tp
+        self.pp_size = 1
+        self.kv_args = SimpleNamespace(
+            engine_rank=src_rank,
+            page_size=page_size,
+            total_kv_head_num=total_heads,
+            prefill_start_layer=0,
+            kv_layer_ids=[],
+            kv_data_ptrs=src_ptrs,
+            kv_item_lens=[src_item] * len(src_ptrs),
+        )
+
+
 class TestHeteroTpSwaStateTransfer(CustomTestCase):
     PAGE_SIZE = 2
     HEAD_BYTES = 4
@@ -2526,6 +2552,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             prefill.kv_args.draft_kv_ring_paged = True
             prefill.kv_args.draft_kv_ring_head_num = total_heads // prefill_tp
         prefill._gathers_tp_up_state = True
+        prefill._tp_up_direct_write = False
         prefill._tp_up_scratch = None
         return prefill
 
@@ -2706,13 +2733,20 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         return pool
 
     def _run_two_rooms_through_worker(
-        self, first_gather_outcome=None, *, send_raw_blocks=None, scratch=None
+        self,
+        first_gather_outcome=None,
+        *,
+        send_raw_blocks=None,
+        scratch=None,
+        direct_kv_outcomes=None,
     ):
         """Rooms 41 then 42, one last chunk each with SWA state, to the same TP-up
         decode session through ``transfer_worker``. Without ``send_raw_blocks`` the
         gather is replaced: the first has ``first_gather_outcome`` (an exception
         or an rc), the second succeeds. With it the gather runs on CPU into
-        ``scratch``, with no kernel, and writes through ``send_raw_blocks``."""
+        ``scratch``, with no kernel, and writes through ``send_raw_blocks``.
+        With ``direct_kv_outcomes`` each room also has one KV page, sent by a
+        replaced direct write returning those outcomes in turn."""
         prefill_tp, decode_tp, total_heads = 2, 4, 8
         src_shape = self._pool_shape(tp_size=prefill_tp, total_heads=total_heads)
         dst_shape = self._pool_shape(tp_size=decode_tp, total_heads=total_heads)
@@ -2738,7 +2772,10 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         prefill.customized_info_enabled = False
         prefill.exchange_aux_item_lens = False
         prefill._deferred_ack_poisoned_rooms = set()
-        prefill.kv_args.kv_data_ptrs = []
+        direct_kv = direct_kv_outcomes is not None
+        prefill.kv_args.kv_data_ptrs = [0x8000] if direct_kv else []
+        prefill.kv_args.main_kv_page_row = False
+        prefill._tp_up_direct_write = direct_kv
         prefill.enable_deferred_decode_kv_release = False
         prefill.enable_trace = prefill.enable_staging = False
         prefill.bootstrap_port = 1234
@@ -2755,12 +2792,14 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             prefill,
             engine_writes(Mock(return_value=0)),
             state=prefill.kv_args.state_data_ptrs,
+            peer_kv=[0x9000],
             peer_aux=[0x6000],
             peer_state=[dst_ptrs],
             sessions=("decode",),
             layout=peer_layout(
                 tp_rank=0,
                 attn_tp_size=decode_tp,
+                kv_item_len=0x100,
                 state_item_lens=[[dst_item_len] * len(dst_ptrs)],
                 state_dim_per_tensor=[[]],
                 state_layer_ids=[[]],
@@ -2776,7 +2815,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     endpoint="127.0.0.1",
                     dst_port=1000,
                     mooncake_session_id="decode",
-                    dst_kv_indices=np.array([], dtype=np.int32),
+                    dst_kv_indices=np.array([7] if direct_kv else [], dtype=np.int32),
                     dst_aux_index=5,
                     dst_state_indices=[self.DST_PAGES],
                     required_dst_info_num=1,
@@ -2790,8 +2829,10 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             queue.put(
                 TransferKVChunk(
                     room=room,
-                    prefill_kv_indices=np.array([], dtype=np.int32),
-                    index_slice=slice(0, 0),
+                    prefill_kv_indices=np.array(
+                        [3] if direct_kv else [], dtype=np.int32
+                    ),
+                    index_slice=slice(0, 1 if direct_kv else 0),
                     is_last_chunk=True,
                     prefill_aux_index=2,
                     state_indices=[np.array(self.SRC_PAGES, dtype=np.int32)],
@@ -2802,7 +2843,20 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         prefill.send_kv_status_message = Mock(wraps=prefill.send_kv_status_message)
         with contextlib.ExitStack() as stack:
             gather = None
-            if send_raw_blocks is None:
+            if direct_kv:
+                gather = stack.enter_context(
+                    patch.object(
+                        MooncakeKVManager,
+                        "_send_kv_head_slices_direct",
+                        side_effect=direct_kv_outcomes,
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        MooncakeKVManager, "_send_state_head_slices", return_value=0
+                    )
+                )
+            elif send_raw_blocks is None:
                 gather = stack.enter_context(
                     patch.object(
                         MooncakeKVManager,
@@ -2878,6 +2932,49 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         self.assertEqual(prefill.request_status[41], KVPoll.Failed)
         self.assertEqual(prefill.request_status[42], KVPoll.Failed)
         self.assertIn("not alive", prefill.failure_records[42])
+
+    def test_a_local_direct_kv_write_error_fails_its_room_not_the_session(self):
+        for outcome, blacklisted in (
+            (tp_up_gather.StateSendFailure.REQUEST_LOCAL, False),
+            (-1, True),
+        ):
+            with self.subTest(outcome=outcome):
+                prefill, direct = self._run_two_rooms_through_worker(
+                    direct_kv_outcomes=[outcome, 0]
+                )
+                self.assertEqual(prefill.request_status[41], KVPoll.Failed)
+                self.assertIn(
+                    "Failed to send kv chunk of 41", prefill.failure_records[41]
+                )
+                peer = prefill._peers["decode"]
+                if blacklisted:
+                    direct.assert_called_once()
+                    self.assertEqual(prefill.failed_peers, {peer})
+                    self.assertEqual(prefill.request_status[42], KVPoll.Failed)
+                else:
+                    self.assertEqual(direct.call_count, 2)
+                    self.assertEqual(prefill.failed_peers, set())
+                    self.assertNotIn(peer, prefill.peer_failures)
+                    self._assert_status_messages(
+                        prefill, [(41, KVPoll.Failed), (42, KVPoll.Success)]
+                    )
+
+    def test_an_unsupported_direct_kv_layout_falls_back_to_the_per_token_path(self):
+        with patch.object(
+            MooncakeKVManager, "send_kvcache_slice", return_value=0
+        ) as per_token:
+            prefill, direct = self._run_two_rooms_through_worker(
+                direct_kv_outcomes=[None, None]
+            )
+        self.assertEqual(
+            [prefill.request_status[room] for room in (41, 42)],
+            [KVPoll.Success, KVPoll.Success],
+        )
+        self.assertEqual(direct.call_count, 2)
+        self.assertEqual(per_token.call_count, 2)
+        self._assert_status_messages(
+            prefill, [(41, KVPoll.Success), (42, KVPoll.Success)]
+        )
 
     def test_a_cuda_fault_in_tp_up_gather_reaches_the_worker_handler(self):
         with self.assertRaisesRegex(RuntimeError, "Transfer thread failed"):
@@ -3036,6 +3133,219 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                 self.assertEqual(
                     [s.get_ptr() for s in pinned], [0x2000, 0x3000, 0x4000]
                 )
+
+    DIRECT_PAGE = 2
+
+    def _direct_kv_prefill(
+        self, *, src_rank, prefill_tp, total_heads, src_ptrs, src_item
+    ):
+        return _DirectKvPrefill(
+            src_rank=src_rank,
+            prefill_tp=prefill_tp,
+            total_heads=total_heads,
+            page_size=self.DIRECT_PAGE,
+            src_ptrs=src_ptrs,
+            src_item=src_item,
+        )
+
+    def test_direct_tp_up_kv_write_lands_each_decode_ranks_heads(self):
+        page, head_bytes, layers, num_pages = self.DIRECT_PAGE, 8, 2, 6
+        src_pages, dst_pages = [4, 1, 5], [2, 3, 0]
+        # The last case has fewer KV heads than prefill ranks, and the one before
+        # it a decode pool that appends draft K/V entries prefill does not have.
+        for prefill_tp, decode_tp, total_heads, dst_draft_layers in (
+            (1, 2, 4, 0),
+            (2, 4, 8, 0),
+            (1, 4, 2, 0),
+            (1, 2, 4, 1),
+            (4, 8, 2, 0),
+        ):
+            with self.subTest(
+                prefill_tp=prefill_tp,
+                decode_tp=decode_tp,
+                total_heads=total_heads,
+                dst_draft_layers=dst_draft_layers,
+            ):
+                src_heads = len(self._rank_heads(0, prefill_tp, total_heads))
+                dst_heads = len(self._rank_heads(0, decode_tp, total_heads))
+                src_item = page * src_heads * head_bytes
+                dst_item = page * dst_heads * head_bytes
+                entries = 2 * layers
+                dst_entries = entries + 2 * dst_draft_layers
+                src_bytes = prefill_tp * entries * num_pages * src_item
+                dst_bytes = decode_tp * dst_entries * num_pages * dst_item
+                rng = np.random.default_rng(1)
+                memory = np.concatenate(
+                    [
+                        rng.integers(0, 256, src_bytes, dtype=np.uint8),
+                        np.zeros(dst_bytes + self.SCRATCH_BYTES, dtype=np.uint8),
+                    ]
+                )
+                window = rng.integers(
+                    0,
+                    256,
+                    (entries, len(src_pages), page, total_heads, head_bytes),
+                    dtype=np.uint8,
+                )
+                src_pools = memory[:src_bytes].reshape(
+                    prefill_tp, entries, num_pages, page, src_heads, head_bytes
+                )
+                dst_pools = memory[src_bytes : src_bytes + dst_bytes].reshape(
+                    decode_tp, dst_entries, num_pages, page, dst_heads, head_bytes
+                )
+                for rank in range(prefill_tp):
+                    heads = self._rank_heads(rank, prefill_tp, total_heads)
+                    src_pools[rank][:, src_pages] = window[..., heads, :]
+                # Decode lists [K main, V main, K draft, V draft]; drafts stay empty.
+                expected = np.zeros_like(dst_pools)
+                for rank in range(decode_tp):
+                    heads = self._rank_heads(rank, decode_tp, total_heads)
+                    expected[rank][:entries, dst_pages] = window[..., heads, :]
+                scratch = self._MemoryScratch(
+                    memory, src_bytes + dst_bytes, self.SCRATCH_BYTES
+                )
+
+                def copy_blocks(session_id, blocks):
+                    for src, dst, length in blocks:
+                        memory[dst : dst + length] = memory[src : src + length]
+                    return 0
+
+                for dst_rank in range(decode_tp):
+                    (src_rank,) = self._source_ranks(prefill_tp, decode_tp, dst_rank)
+                    prefill = self._direct_kv_prefill(
+                        src_rank=src_rank,
+                        prefill_tp=prefill_tp,
+                        total_heads=total_heads,
+                        src_ptrs=[
+                            (src_rank * entries + e) * num_pages * src_item
+                            for e in range(entries)
+                        ],
+                        src_item=src_item,
+                    )
+                    prefill.engine = engine_writes(copy_blocks)
+                    prefill._tp_up_scratch = self._scratch_pool(scratch)
+                    peer = _mooncake_peer(
+                        kv=[
+                            src_bytes
+                            + (dst_rank * dst_entries + e) * num_pages * dst_item
+                            for e in range(dst_entries)
+                        ],
+                        kv_item_lens=[dst_item] * dst_entries,
+                        kv_item_len=dst_item,
+                        attn_tp_size=decode_tp,
+                        tp_rank=dst_rank,
+                    )
+                    with patch(
+                        "sglang.srt.disaggregation.mooncake.tp_up_gather._launch_gather",
+                        self._memory_gather(memory),
+                    ):
+                        rc = prefill._send_kv_head_slices_direct(
+                            peer, np.array(src_pages), np.array(dst_pages)
+                        )
+                    self.assertEqual(rc, 0)
+                np.testing.assert_array_equal(dst_pools, expected)
+
+    def test_direct_kv_write_skips_a_decode_peer_with_a_staging_buffer(self):
+        """Such a decode expects every TP-up room to arrive through staging."""
+        prefill = self._direct_kv_prefill(
+            src_rank=0, prefill_tp=1, total_heads=4, src_ptrs=[0], src_item=64
+        )
+        prefill._tp_up_direct_write = True
+        prefill._gathers_tp_up_state = True
+        prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+        with get_context().override_server_args(enable_unified_memory=False):
+            for size, direct in ((0, True), (1 << 20, False)):
+                with self.subTest(staging_total_size=size):
+                    peer = _mooncake_peer(attn_tp_size=2, staging_total_size=size)
+                    self.assertEqual(prefill._writes_kv_direct_to(peer), direct)
+
+    def test_failed_direct_kv_writes_stop_at_the_pinned_scratch_cap(self):
+        """A failed write pins its scratch for the process lifetime;
+        once failures pin the cap, later TP-up KV takes the per-token path."""
+        prefill = self._direct_kv_prefill(
+            src_rank=0, prefill_tp=1, total_heads=4, src_ptrs=[0], src_item=64
+        )
+        prefill._tp_up_direct_write = True
+        prefill._gathers_tp_up_state = True
+        prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+        peer = _mooncake_peer(attn_tp_size=2)
+        pool = tp_up_gather.GatherScratchPool(engine=Mock(), gpu_id=0)
+        batch = tp_up_gather.DIRECT_KV_BATCH_BYTES
+        with (
+            get_context().override_server_args(enable_unified_memory=False),
+            patch.object(tp_up_gather, "_PINNED_SCRATCH", []),
+        ):
+            pinned = 0
+            while pinned < tp_up_gather.DIRECT_KV_MAX_PINNED_BYTES:
+                self.assertTrue(prefill._writes_kv_direct_to(peer))
+                scratch = SimpleNamespace(
+                    get_ptr=lambda p=pinned: p, get_size=lambda: batch
+                )
+                self.assertEqual(
+                    pool.send("decode", scratch, [(0, 0, 1)], Mock(return_value=-1)),
+                    -1,
+                )
+                pinned += batch
+            self.assertFalse(prefill._writes_kv_direct_to(peer))
+
+    def test_direct_tp_up_kv_write_failure_modes(self):
+        """An unsupported layout takes the per-token path, a local gather error
+        or a page-count mismatch fails only the request, and a sticky CUDA fault
+        still propagates."""
+        page, entries = self.DIRECT_PAGE, 4
+        for name, head_bytes, gather, expected in (
+            ("lane-unaligned head", 6, None, None),
+            (
+                "fewer prefill than decode pages",
+                8,
+                None,
+                tp_up_gather.StateSendFailure.REQUEST_LOCAL,
+            ),
+            (
+                "local error",
+                8,
+                RuntimeError("TP-up gather: scratch allocation failed"),
+                tp_up_gather.StateSendFailure.REQUEST_LOCAL,
+            ),
+            (
+                "sticky CUDA fault",
+                8,
+                RuntimeError("CUDA error: an illegal memory access was encountered"),
+                RuntimeError,
+            ),
+        ):
+            with self.subTest(name):
+                prefill = self._direct_kv_prefill(
+                    src_rank=0,
+                    prefill_tp=1,
+                    total_heads=4,
+                    src_ptrs=[e * 0x1000 for e in range(entries)],
+                    src_item=page * 4 * head_bytes,
+                )
+                peer = _mooncake_peer(
+                    kv=[0x100000 + e * 0x1000 for e in range(entries)],
+                    kv_item_lens=[page * 2 * head_bytes] * entries,
+                    kv_item_len=page * 2 * head_bytes,
+                    attn_tp_size=2,
+                    tp_rank=1,
+                )
+                prefill.engine = engine_writes(Mock(return_value=0))
+                prefill._tp_up_scratch = Mock()
+                dst_pages = np.array([2, 3] if name.startswith("fewer") else [2])
+                with patch.object(
+                    tp_up_gather, "send_head_slices", side_effect=gather
+                ) as send:
+                    if expected is RuntimeError:
+                        with self.assertRaisesRegex(RuntimeError, "illegal memory"):
+                            prefill._send_kv_head_slices_direct(
+                                peer, np.array([1]), dst_pages
+                            )
+                        continue
+                    rc = prefill._send_kv_head_slices_direct(
+                        peer, np.array([1]), dst_pages
+                    )
+                self.assertIs(rc, expected)
+                self.assertEqual(send.call_count, 0 if gather is None else 1)
 
     def test_decode_ranks_receive_their_heads_of_the_window(self):
         for backend, send, topologies in (
