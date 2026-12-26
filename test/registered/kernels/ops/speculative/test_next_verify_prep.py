@@ -245,6 +245,67 @@ def test_chain_tree_prepared_outputs_graph(bs, depth, mrope):
             assert out[7] is None
 
 
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("planned", [False, True])
+def test_chain_tree_draft_slots(multi, planned, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from sglang.srt.speculative import eagle_worker_common as common
+    from sglang.srt.speculative import eagle_worker_v2 as single
+    from sglang.srt.speculative import multi_layer_eagle_worker_v2 as layered
+
+    table = torch.arange(64, device="cuda").view(2, 32)
+    req = torch.tensor([1, 0], device="cuda")
+    seq = torch.tensor([3, 7], device="cuda")
+    bonus = torch.tensor([9, 8], device="cuda")
+    draft = torch.arange(6, device="cuda").view(2, 3)
+    batch = SimpleNamespace(
+        spec_info=SimpleNamespace(bonus_tokens=bonus, draft_probs=None),
+        forward_mode=common.ForwardMode.DECODE,
+        seq_lens=seq,
+        seq_lens_sum=None,
+        req_pool_indices=req,
+        req_to_token_pool=SimpleNamespace(req_to_token=table),
+        multimodal_inputs=[None, None],
+    )
+    worker = Mock(topk=1, speculative_num_steps=3, speculative_num_draft_tokens=4)
+    worker.device = "cuda"
+    worker.tree_mask_mode = common.TreeMaskMode.QLEN_ONLY
+    worker.draft_runner_list = [worker.draft_runner]
+    worker.draft_runner.canary_manager = None
+    worker.seed_dsa_topk_from_draft_extend = False
+    runner = worker.target_worker.model_runner
+    runner.attn_backend.verify_mask = None
+    runner.model_config.model_is_mrope = True
+    worker.cuda_graph_runner.execute.return_value = (None, None, draft, None)
+    worker.draft_forward.return_value = (None, None, draft)
+    slots = torch.arange(8, device="cuda") + 100
+    plan = SimpleNamespace(write_virtual=slots) if planned else None
+    module = layered if multi else single
+    cls = layered.MultiLayerEagleDraftWorker if multi else single.EagleDraftWorker
+    prepare = Mock(return_value=(batch, True, plan))
+    monkeypatch.setattr(module, "prepare_for_draft", prepare)
+    build = Mock(wraps=common.build_chain_tree)
+    monkeypatch.setattr(common, "build_chain_tree", build)
+    out = cls.draft(worker, batch)
+
+    positions = seq[:, None] + torch.arange(4, device="cuda")
+    expected = slots if planned else table[req[:, None], positions].flatten()
+    assert out.iteration_ids is plan
+    assert torch.equal(out.prepared_out_cache_loc, expected)
+    assert torch.equal(out.draft_token, torch.cat((bonus[:, None], draft), 1).flatten())
+    assert torch.equal(out.positions, positions.flatten())
+    assert torch.equal(out.prepared_mrope_positions, out.positions.expand(3, -1))
+    assert torch.equal(out.retrieve_index, torch.arange(8, device="cuda").view(2, 4))
+    chain = torch.tensor([1, 2, 3, -1], device="cuda")
+    assert torch.equal(out.retrieve_next_token, chain.expand(2, -1))
+    assert (out.retrieve_next_sibling == -1).all()
+    mask = torch.ones(4, 4, dtype=torch.bool, device="cuda").tril()
+    assert torch.equal(out.custom_mask.view(2, 4, 4), mask.expand(2, -1, -1))
+    assert build.call_args.kwargs["req_to_token"] is (None if planned else table)
+
+
 @pytest.mark.parametrize("bs", [1, 128])
 @pytest.mark.parametrize("steps", [1, 7])
 @pytest.mark.parametrize("mrope", [False, True])
