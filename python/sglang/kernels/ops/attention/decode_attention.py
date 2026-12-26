@@ -936,11 +936,20 @@ def _decode_grouped_att_m_fwd(
     extra_kargs = {}
     num_stages = 2
     num_warps = 4
+    use_blackwell_gqa = False
     if _is_hip:
         # https://rocm.docs.amd.com/en/docs-6.2.0/how-to/llm-fine-tuning-optimization/optimizing-triton-kernel.html
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
         num_stages = 1
+    elif not has_mla and kv_group_num >= 4 and batch <= 32 and BLOCK_DV <= 256:
+        arch = current_arch()
+        if arch.is_sm(10, 0) or arch.is_sm(10, 3):
+            # Wider KV tiles with 3-stage pipelining saturate Blackwell HBM bandwidth
+            # on grouped GQA decode without the register spill of transposed V loads.
+            BLOCK = 128 if (batch == 1 and kv_group_num >= 16) else 64
+            num_stages = 3
+            use_blackwell_gqa = True
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
@@ -1028,6 +1037,7 @@ def _decode_grouped_att_m_fwd(
         SPLIT_STRIDE=split_stride,
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
         V_TOKENS_LAST=not has_mla
+        and not use_blackwell_gqa
         and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
         **extra_kargs,
     )
@@ -1242,9 +1252,18 @@ def _decode_softmax_reducev_fwd(
         GateSink=gate_sinks,
         stride_gate_b=gate.stride(0) if gate is not None else 0,
         stride_sink_b=gate_sinks.stride(0) if gate_sinks is not None else 0,
-        TREE_MERGE=_is_hip
-        and (lse_out is not None or gate is not None)
-        and splits_p2 * BLOCK_DV <= STAGE2_TREE_MAX_ELEMENTS,
+        TREE_MERGE=(
+            (
+                (_is_hip and (lse_out is not None or gate is not None))
+                or (
+                    not _is_hip
+                    and not stop_at_request_splits
+                    and not _keep_scheduler_splits()
+                    and splits_p2 >= 16
+                )
+            )
+            and splits_p2 * BLOCK_DV <= STAGE2_TREE_MAX_ELEMENTS
+        ),
         SPLITS_P2=splits_p2,
         num_warps=4,
         num_stages=2,
