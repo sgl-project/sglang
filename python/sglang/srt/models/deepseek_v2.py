@@ -90,6 +90,7 @@ from sglang.srt.layers.cp.cp_decode_attn_tp import (
     get_cp_decode_attn_tp_ctx,
 )
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
+from sglang.srt.layers.cp.zigzag import get_zigzag_extend_metadata
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
 )
@@ -1316,6 +1317,15 @@ class DeepseekV2MoE(nn.Module):
                     leave_output_sum=leave_output_sum,
                 )
         else:
+            if _is_npu:
+                meta = get_zigzag_extend_metadata(forward_batch)
+                if (rows := getattr(meta, "npu_moe_rows", None)) is not None:
+                    return rows.run(
+                        self.forward_deepep,
+                        hidden_states,
+                        forward_batch,
+                        input_ids_global,
+                    )
             return self.forward_deepep(
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )

@@ -30,8 +30,10 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
 from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp import zigzag
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -43,6 +45,126 @@ with (
     from sglang.srt.hardware_backend.npu.modules import (
         deepseek_v2_attention_mla_npu as mla_npu,
     )
+
+
+class TestAscendGLMZigzagPrefillCP(CustomTestCase):
+    def setUp(self):
+        self.strategy = zigzag.ZigzagCPStrategy(cp_size=16)
+        self.strategy._prefill_backend_supported = True
+        self.enterContext(patch.object(cp_base, "_STRATEGY", self.strategy))
+        self.enterContext(
+            get_parallel().override(
+                tp_size=16,
+                moe_ep_size=16,
+                attn_tp_size=1,
+                attn_cp_size=16,
+                attn_cp_rank=0,
+                dcp_enabled=False,
+            )
+        )
+        self.enterContext(
+            rc.get_flags().moe.override(a2a_backend=MoeA2ABackend.NONE)
+        )
+        self.enterContext(
+            patch.object(
+                zigzag, "get_device", return_value=SimpleNamespace(device="cpu")
+            )
+        )
+        self.backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        self.backend.use_dsa = True
+        self.backend.attn_cp_size = 16
+        self.backend.dcp_size = 1
+        self.backend.is_draft_worker = False
+        self.backend.kv_cache_dtype = torch.int8
+        self.backend.qk_rope_head_dim = 64
+        self.pool = SimpleNamespace(index_k_store_dtype=torch.int8)
+        self.backend.token_to_kv_pool = self.pool
+        self.config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        self.backend.glm_zigzag_cp = self.backend._init_glm_zigzag_cp(self.config)
+
+    def _batch(self, lengths, prefixes):
+        totals = [p + n for p, n in zip(prefixes, lengths, strict=True)]
+        meta = self.strategy.build_metadata(sum(lengths), totals, lengths)
+        pad_logical_token_to_physical(meta)
+        self.backend.forward_metadata = ForwardMetadata(
+            block_tables=torch.arange(len(lengths), dtype=torch.int32).view(-1, 1),
+            seq_lens_cpu_int=torch.tensor(totals, dtype=torch.int32),
+        )
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=lengths,
+            attn_cp_metadata=meta,
+            positions=torch.cat(
+                [torch.arange(p, end) for p, end in zip(prefixes, totals)]
+            ),
+            out_cache_loc=torch.arange(sum(lengths)) + 100,
+            num_token_non_padded=torch.tensor(sum(lengths), dtype=torch.int32),
+        )
+
+    def test_nextn_segments_and_replanning(self):
+        self.backend.is_draft_worker = True
+        self.assertIsNone(self.backend._init_glm_zigzag_cp(self.config))
+        self.config.architectures = ["GlmMoeDsaForCausalLMNextN"]
+        with get_parallel().override(dcp_enabled=True):
+            self.assertIsNone(self.backend._init_glm_zigzag_cp(self.config))
+        self.backend.glm_zigzag_cp = self.backend._init_glm_zigzag_cp(self.config)
+        self.assertIs(self.backend.glm_zigzag_cp, self.strategy)
+        batch = self._batch([32, 1], [12, 4])
+        for page in (0, 10):
+            self.backend.forward_metadata = fm = ForwardMetadata(
+                block_tables=torch.tensor([[page], [page + 1]], dtype=torch.int32)
+            )
+            self.backend.prepare_dsa_cp_metadata(batch)
+            self.backend.prepare_dsa_cp_metadata(batch)
+            self.assertEqual(fm.block_tables.flatten().tolist(), [page, page + 1, page])
+            self.assertEqual(fm.actual_seq_lengths_q.tolist(), [1, 2, 3])
+            self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [13, 5, 44])
+        for mode in (ForwardMode.MIXED, ForwardMode.DRAFT_EXTEND_V2, ForwardMode.DECODE):
+            batch.forward_mode = mode
+            self.assertIsNone(zigzag.get_zigzag_extend_metadata(batch))
+
+    def test_short_request_opt_in(self):
+        self.assertIs(self.backend.glm_zigzag_cp, self.strategy)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, extend_seq_lens_cpu=[32, 1]
+        )
+        self.assertTrue(self.strategy.can_apply(33, batch))
+        batch.forward_mode = ForwardMode.MIXED
+        self.assertFalse(self.strategy.can_apply(33, batch))
+        batch.forward_mode = ForwardMode.EXTEND
+        batch.extend_seq_lens_cpu = [31, 31]
+        self.assertFalse(self.strategy.can_apply(62, batch))
+
+    def test_causal_boundary_for_each_local_query(self):
+        for lengths in (
+            [8192],
+            [8192, 8192],
+            [8198, 8198],
+            [16000, 1],
+            [8193] + [1] * 63,
+            [256] * 64,
+        ):
+            for rank in (0, 1, 7, 15):
+                with self.subTest(rank=rank, lengths=lengths), get_parallel().override(
+                    attn_cp_rank=rank
+                ):
+                    batch = self._batch(lengths, list(range(len(lengths))))
+                    self.backend.prepare_dsa_cp_metadata(batch)
+                    fm = self.backend.forward_metadata
+                    indices = self.strategy.local_q_indices(sum(lengths), batch)
+                    expected = batch.positions[indices] + 1
+                    self.assertLessEqual(fm.block_tables.size(0), 2 * len(lengths))
+                    begin = 0
+                    for end, kv in zip(
+                        fm.actual_seq_lengths_q.tolist(),
+                        fm.actual_seq_lengths_kv.tolist(),
+                        strict=True,
+                    ):
+                        self.assertGreater(end, begin)
+                        visible = torch.arange(kv - (end - begin) + 1, kv + 1)
+                        torch.testing.assert_close(visible, expected[begin:end])
+                        begin = end
+                    self.assertEqual(begin, indices.numel())
 
 
 class TestSparseKVGraphCapacity(CustomTestCase):
