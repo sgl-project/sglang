@@ -1,6 +1,7 @@
 import json
+import math
 from types import SimpleNamespace
-from typing import Dict, List, Tuple, TypedDict
+from typing import Dict, List, Optional, Tuple, TypedDict
 
 import torch
 
@@ -39,16 +40,69 @@ def get_moe_activation(architecture: str, config) -> Tuple[str, bool]:
     return "silu", True
 
 
+def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
+    """`swiglu_limit` of the routed experts, as the model builds its MoE layer."""
+    if architecture == "DeepseekV4ForCausalLM":
+        return 10.0
+    if architecture == "HYV4FlashForConditionalGeneration":
+        return config.swiglu_limit
+    return None
+
+
+_SPLIT_BLOCK_FP8_ARCHITECTURES = frozenset({"HYV4FlashForConditionalGeneration"})
+
+
+def _tp_refined_triton_moe_block_sizes(
+    block_shape: Optional[List[int]],
+    quant_method: Optional[str],
+    intermediate_size: int,
+    tp_size: int,
+    hidden_size: int,
+) -> Optional[Tuple[List[int], List[int]]]:
+    """Refine `(w13, w2)` FP8 scale blocks when a TP shard splits a block."""
+    if (
+        quant_method != "fp8"
+        or block_shape is None
+        or block_shape == [1, 32]
+        or block_shape[0] <= 0
+        or block_shape[1] <= 0
+    ):
+        return None
+    block_n, block_k = block_shape
+    shard = intermediate_size // tp_size
+    if shard % block_n == 0 and (tp_size == 1 or shard % block_k == 0):
+        return None
+    if any(
+        size % block
+        for size in (intermediate_size, hidden_size)
+        for block in (block_n, block_k)
+    ):
+        return None
+    w13_block_n = math.gcd(block_n, shard)
+    w2_block_k = math.gcd(block_k, shard)
+    if w2_block_k < 32:
+        return None
+    return [w13_block_n, block_k], [block_n, w2_block_k]
+
+
 def get_model_config(
     model_name: str,
     tp_size: int,
     ep_size: int = 1,
     disable_shared_experts_fusion: bool = False,
     topk_ids_dir: str = None,
+    *,
+    allow_split_block_shape: bool = False,
 ) -> Dict:
     config = get_config(model_name, trust_remote_code=True)
     architecture = config.architectures[0]
     block_shape = None
+    quant_cfg = getattr(config, "quantization_config", None)
+    quant_method = (
+        quant_cfg.get("quant_method")
+        if isinstance(quant_cfg, dict)
+        else getattr(quant_cfg, "quant_method", None)
+    )
     if (
         hasattr(config, "quantization_config")
         and "weight_block_size" in config.quantization_config
@@ -168,6 +222,11 @@ def get_model_config(
         E = config.num_experts // ep_size
         topk = config.num_experts_per_tok
         intermediate_size = config.expert_hidden_dim
+    elif architecture == "HYV4FlashForConditionalGeneration":
+        E = config.n_routed_experts // ep_size
+        topk = config.num_experts_per_tok
+        intermediate_size = config.moe_intermediate_size
+        hidden_size = config.routed_expert_hidden_size or hidden_size
     elif architecture == "NemotronHForCausalLM":
         E = config.n_routed_experts // ep_size
         topk = config.num_experts_per_tok
@@ -203,6 +262,7 @@ def get_model_config(
         intermediate_size = config.intermediate_size
 
     activation, is_gated = get_moe_activation(architecture, config)
+    swiglu_limit = get_moe_swiglu_limit(architecture, config)
     shard_intermediate_size = calculate_shard_intermediate_size(
         intermediate_size, tp_size, ep_size, is_gated
     )
@@ -217,6 +277,19 @@ def get_model_config(
     ):
         block_shape = [128, 128]
 
+    w2_block_shape = None
+    # Callers that only consume a single `block_shape` keep the checkpoint grid.
+    if (
+        allow_split_block_shape
+        and architecture in _SPLIT_BLOCK_FP8_ARCHITECTURES
+        and ep_size == 1
+    ):
+        refined_blocks = _tp_refined_triton_moe_block_sizes(
+            block_shape, quant_method, intermediate_size, tp_size, hidden_size
+        )
+        if refined_blocks is not None:
+            block_shape, w2_block_shape = refined_blocks
+
     # text_config may not carry torch_dtype; fall back to bf16.
     torch_dtype = getattr(config, "torch_dtype", None) or torch.bfloat16
     num_layers = getattr(config, "num_hidden_layers", 0)
@@ -230,8 +303,10 @@ def get_model_config(
         "shard_intermediate_size": shard_intermediate_size,
         "activation": activation,
         "is_gated": is_gated,
+        "swiglu_limit": swiglu_limit,
         "dtype": torch_dtype,
         "block_shape": block_shape,
+        "w2_block_shape": w2_block_shape,
         "architecture": architecture,
         "num_layers": num_layers,
         "dense_layers": dense_layers,
