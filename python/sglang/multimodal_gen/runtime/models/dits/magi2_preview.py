@@ -117,6 +117,11 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         for module in self.modules():
             if isinstance(module, Magi2SinkAttention):
                 module.clear_cached_impls()
+        from sglang.multimodal_gen.runtime.models.dits.magi2_fused_ops import (
+            clear_magi2_fused_caches,
+        )
+
+        clear_magi2_fused_caches()
 
     def forward(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
         unexpected = set(kwargs) - MAGI2_PREVIEW_FORWARD_KWARGS
@@ -212,6 +217,61 @@ class Magi2PreviewBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
+        from sglang.multimodal_gen.runtime.models.dits.magi2_fused_ops import (
+            fused_mhc_mix_input,
+            fused_mhc_mix_input_and_norm,
+            fused_mhc_mix_output_and_prep,
+            fused_mhc_mix_output_inplace,
+            fused_mhc_prep,
+            is_magi2_fused_dit_enabled,
+        )
+
+        if (
+            is_magi2_fused_dit_enabled()
+            and not torch.is_grad_enabled()
+            and streams.is_cuda
+            and streams.dtype == torch.bfloat16
+            and self.num_stream == 4
+            and streams.shape[0] > 0
+            and streams.shape[-1] % 128 == 0
+        ):
+            # Clone once so in-place stream updates never alias caller-owned buffers
+            streams = streams.clone().contiguous()
+            pre_gate, post_gate, res_mat = fused_mhc_prep(
+                streams, self.mhc_norm, self.mhc_attn, modality_ids
+            )
+            attn_in = fused_mhc_mix_input_and_norm(
+                streams, pre_gate, self.attention.pre_norm, modality_ids
+            )
+            attn_out = self.attention(
+                attn_in,
+                rope=rope,
+                modality_ids=modality_ids,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                pre_normed=True,
+            )
+            streams, pre_gate, post_gate, res_mat = fused_mhc_mix_output_and_prep(
+                streams,
+                attn_out,
+                post_gate,
+                res_mat,
+                self.mhc_norm,
+                self.mhc_mlp,
+                modality_ids,
+            )
+            if isinstance(self.mlp, Magi2DenseMLP):
+                mlp_in = fused_mhc_mix_input_and_norm(
+                    streams, pre_gate, self.mlp.pre_norm, modality_ids
+                )
+                mlp_out = self.mlp._forward_pre_normed(
+                    mlp_in, modality_ids=modality_ids
+                )
+            else:
+                mlp_in = fused_mhc_mix_input(streams, pre_gate)
+                mlp_out = self.mlp(mlp_in, modality_ids=modality_ids)
+            return fused_mhc_mix_output_inplace(streams, mlp_out, post_gate, res_mat)
+
         flat = streams.reshape(streams.shape[0], -1)
         # fp32 out: project() upcasts anyway, so bf16 here would round twice.
         normed = self.mhc_norm(flat, modality_ids, out_dtype=torch.float32)
@@ -249,6 +309,16 @@ class Magi2DenseMLP(nn.Module):
             hidden, 2 * inter, num_modality=modality
         )
         self.down_proj = Magi2ModalityLinear(inter, hidden, num_modality=modality)
+
+    def _forward_pre_normed(
+        self, h: torch.Tensor, *, modality_ids: torch.Tensor
+    ) -> torch.Tensor:
+        from sglang.multimodal_gen.runtime.models.dits.magi2_fused_ops import (
+            fused_swiglu7_interleaved,
+        )
+
+        h = fused_swiglu7_interleaved(self.up_gate_proj(h, modality_ids))
+        return self.down_proj(h, modality_ids)
 
     def forward(self, x: torch.Tensor, *, modality_ids: torch.Tensor) -> torch.Tensor:
         h = self.pre_norm(x, modality_ids)
@@ -344,28 +414,58 @@ class Magi2PreviewAttention(nn.Module):
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        pre_normed: bool = False,
     ) -> torch.Tensor:
-        normed = self.pre_norm(x, modality_ids)
-        qkv = self.linear_qkv(normed, modality_ids)
-        gate = self.linear_g(normed, modality_ids)
+        from sglang.multimodal_gen.runtime.models.dits.magi2_fused_ops import (
+            fused_attn_sigmoid_gate_inplace,
+            fused_qk_norm_partial_rope,
+            fused_qkvg_linear,
+            is_magi2_fused_dit_enabled,
+        )
+
+        use_fused = (
+            is_magi2_fused_dit_enabled()
+            and not torch.is_grad_enabled()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.shape[0] > 0
+            and self.head_dim == 128
+        )
+        normed = x if pre_normed else self.pre_norm(x, modality_ids)
+        if (
+            use_fused
+            and self.linear_qkv.num_modality == 1
+            and self.linear_g.num_modality == 1
+        ):
+            qkv, gate = fused_qkvg_linear(normed, self.linear_qkv, self.linear_g)
+        else:
+            qkv = self.linear_qkv(normed, modality_ids)
+            gate = self.linear_g(normed, modality_ids)
 
         tokens = qkv.shape[0]
         qkv = qkv.view(tokens, 3, self.num_heads, self.head_dim)
         q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
 
-        # fp32 through the rope; the reference converts only at the attention boundary.
-        q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
-        k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
+        if use_fused and rope.shape[-1] == 96:
+            q = fused_qk_norm_partial_rope(q, self.q_norm, rope, modality_ids)
+            k = fused_qk_norm_partial_rope(k, self.k_norm, rope, modality_ids)
+        else:
+            # fp32 through the rope; the reference converts only at the attention boundary.
+            q = self.q_norm(q, modality_ids, out_dtype=torch.float32)
+            k = self.k_norm(k, modality_ids, out_dtype=torch.float32)
 
-        sin, cos = rope.tensor_split(2, -1)
-        q = apply_partial_rope(q, cos, sin)
-        k = apply_partial_rope(k, cos, sin)
+            sin, cos = rope.tensor_split(2, -1)
+            q = apply_partial_rope(q, cos, sin)
+            k = apply_partial_rope(k, cos, sin)
 
-        # FlashAttention requires q, k and v to share a dtype.
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+            # FlashAttention requires q, k and v to share a dtype.
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
         out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
-        out = out * torch.sigmoid(gate).unsqueeze(-1)
+        if use_fused:
+            out = fused_attn_sigmoid_gate_inplace(out, gate)
+        else:
+            out = out * torch.sigmoid(gate).unsqueeze(-1)
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
 
