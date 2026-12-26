@@ -20,7 +20,6 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     patchify_image,
     patchify_image_rust,
     prepare_image_gpu,
-    unpack_patches,
 )
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
@@ -36,17 +35,6 @@ from sglang.srt.runtime_context import get_mm
 from sglang.srt.rust_extensions import load_rust_extension
 
 logger = logging.getLogger(__name__)
-
-
-def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
-    """Patches normalized from uint8 take one of 256 bf16 values, so the uint8
-    is a lossless copy at half the bytes; None if any value is not one of them."""
-    if patches.dtype != torch.bfloat16:
-        return None
-    packed = patches.float().add_(1).mul_(127.5).round_().to(torch.uint8)
-    if not torch.equal(unpack_patches(packed, patches.dtype), patches):
-        return None
-    return packed
 
 
 class DeepseekV41ImageArtifact(msgspec.Struct, frozen=True):
@@ -119,6 +107,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                     "sglang.srt.rust_extensions._multimodal"
                 )
                 resize_patchify = extension.dsv41.resize_patchify
+                resize_rgb = extension.common.resize_rgb
             except (ImportError, OSError, RuntimeError, AttributeError) as error:
                 logger.warning(
                     "V4.1 Rust image processor unavailable; using PIL: %s", error
@@ -126,7 +115,9 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             else:
                 self.preprocess_backend = "rust"
                 self.cpu_patchify = partial(
-                    patchify_image_rust, resize_patchify=resize_patchify
+                    patchify_image_rust,
+                    resize_patchify=resize_patchify,
+                    resize_rgb=resize_rgb,
                 )
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
@@ -153,13 +144,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return [self._patchify_image(image) for image in images]
 
     def _patchify_image(self, image):
-        plan = None
-        if self.preprocess_backend == "gpu":
-            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
-            h = plan["height"] // plan["patch_size"]
-            w = plan["width"] // plan["patch_size"]
-        else:
-            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        patches, plan, h, w, lh, lw = self._patchify(image)
         if self.keep_mm_features_on_device:
             # Before the next image is prepared, so one host copy is live at a time.
             patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
@@ -227,13 +212,15 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             im_token_id=self.image_token_id,
         )
 
-    def _patchify(self, image):
+    def _patchify(self, image, *, defer_normalization: bool = False):
         """Return ``(feature, plan, n_vit_h, n_vit_w, n_llm_h, n_llm_w)``."""
         if self.preprocess_backend == "gpu":
             pixels, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
             p = plan["patch_size"]
             return pixels, plan, plan["height"] // p, plan["width"] // p, lh, lw
-        patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        patches, h, w, lh, lw = self.cpu_patchify(
+            image, self.hf_config, defer_normalization=defer_normalization
+        )
         return patches, None, h, w, lh, lw
 
     def prepare_artifact_batch(
@@ -246,14 +233,10 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         )
         artifacts = []
         for entry in entries:
-            feature, plan, h, w, lh, lw = self._patchify(entry.media)
+            feature, plan, h, w, lh, lw = self._patchify(
+                entry.media, defer_normalization=entry.retain
+            )
             cache_feature = None
-            if entry.retain and plan is None:
-                packed = _pack_patches(feature)
-                if packed is not None:
-                    # packed uint8 travels directly to the model and is unpacked
-                    # on the GPU, avoiding per-hit host allocations and halving SHM
-                    feature = packed
             if device is not None:
                 if entry.retain:
                     cache_feature = feature
