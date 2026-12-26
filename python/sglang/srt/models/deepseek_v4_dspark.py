@@ -843,6 +843,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
+        self.refresh_commit_kv_weights()
+
+    def refresh_commit_kv_weights(self) -> None:
+        if _model_ops is not None:
+            _model_ops.prepare_dspark_commit_kv(self)
 
     def write_target_hidden_kv(
         self,
@@ -852,6 +857,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         positions: torch.Tensor,
         pool: DeepSeekV4TokenToKVPool,
     ) -> None:
+        if _model_ops is not None and _model_ops.dspark_commit_kv(
+            self, main_hidden, swa_loc, positions, pool
+        ):
+            return
         kvs = self.project_commit_kv(main_hidden=main_hidden, pool=pool)
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
