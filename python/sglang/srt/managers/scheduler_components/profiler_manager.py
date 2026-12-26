@@ -37,7 +37,7 @@ from sglang.srt.observability.roctx_profiler import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils import is_hip, is_mps, is_npu
+from sglang.srt.utils import is_hip, is_mps, is_npu, is_xpu
 from sglang.srt.utils.common import is_mlu
 from sglang.srt.utils.profile_merger import ProfileMerger
 
@@ -212,7 +212,13 @@ class SchedulerProfilerManager:
 
         activity_map = {
             "CPU": torch.profiler.ProfilerActivity.CPU,
-            "GPU": torch.profiler.ProfilerActivity.CUDA,
+            # "GPU" names the local accelerator; ProfilerActivity.CUDA records
+            # nothing on XPU.
+            "GPU": (
+                torch.profiler.ProfilerActivity.XPU
+                if is_xpu()
+                else torch.profiler.ProfilerActivity.CUDA
+            ),
         }
 
         if current_platform.is_out_of_tree():

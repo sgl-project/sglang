@@ -57,20 +57,25 @@ class TestBlockVerificationArgs(unittest.TestCase):
         """DFLASH/DSPARK sampled drafts publish their own proposal distribution,
         so block verification must not switch on EAGLE's rejection sampling."""
         for algorithm in ("DFLASH", "DSPARK"):
-            with self.subTest(algorithm=algorithm):
-                args = self._args(speculative_algorithm=algorithm)
-                # The per-algorithm handlers need a real draft checkpoint.
-                with (
-                    mock.patch("sglang.srt.arg_groups.speculative_hook._handle_dflash"),
-                    mock.patch("sglang.srt.arg_groups.speculative_hook._handle_dspark"),
-                ):
-                    handle_speculative_decoding(args)
-                self.assertTrue(
-                    resolution_result(args, "speculative_use_block_verification")
-                )
-                self.assertFalse(
-                    resolution_result(args, "speculative_use_rejection_sampling")
-                )
+            for device in ("cuda", "xpu"):
+                with self.subTest(algorithm=algorithm, device=device):
+                    args = self._args(speculative_algorithm=algorithm, device=device)
+                    # The per-algorithm handlers need a real draft checkpoint.
+                    with (
+                        mock.patch(
+                            "sglang.srt.arg_groups.speculative_hook._handle_dflash"
+                        ),
+                        mock.patch(
+                            "sglang.srt.arg_groups.speculative_hook._handle_dspark"
+                        ),
+                    ):
+                        handle_speculative_decoding(args)
+                    self.assertTrue(
+                        resolution_result(args, "speculative_use_block_verification")
+                    )
+                    self.assertFalse(
+                        resolution_result(args, "speculative_use_rejection_sampling")
+                    )
 
     def test_other_verification_modes_unchanged(self):
         for use_rejection_sampling in (False, True):
@@ -96,6 +101,12 @@ class TestBlockVerificationArgs(unittest.TestCase):
             ({"speculative_algorithm": "NGRAM"}, "only supports EAGLE"),
             ({"device": "cpu"}, "only supports CUDA or ROCm"),
             ({"device": "npu"}, "only supports CUDA or ROCm"),
+            # EAGLE verify on XPU commits argmax, so block verification would be ignored.
+            ({"device": "xpu"}, "only supports CUDA or ROCm"),
+            (
+                {"speculative_algorithm": "EAGLE3", "device": "xpu"},
+                "only supports CUDA or ROCm",
+            ),
             # DFLASH/DSPARK serve on NPU, whose chain sampler has no block mode.
             (
                 {"speculative_algorithm": "DFLASH", "device": "npu"},

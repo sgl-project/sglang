@@ -1,10 +1,13 @@
 """DSPARK speculative decoding on Intel XPU."""
 
+import importlib.metadata
 import os
 import sys
 import unittest
 
-from sglang.srt.utils import is_xpu, kill_process_tree
+from packaging.version import Version
+
+from sglang.srt.utils import is_xpu
 
 # Put the `test/` root on sys.path so `registered.<...>` resolves regardless of
 # cwd: CI runs each file as `python3 <full_path>` (only the file's own dir is on
@@ -22,21 +25,39 @@ from registered.core import test_basic_sanity_dspark as _dspark_base
 
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.kits.spec_server_kits import SpecLogprobKit
-from sglang.test.test_utils import (
-    DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-    DEFAULT_URL_FOR_TEST,
-    CustomTestCase,
-    popen_launch_server,
-)
+from sglang.test.test_utils import CustomTestCase
 
 register_xpu_ci(
     est_time=3000,
     suite="nightly-kernel-main-test-2-gpu-xpu",
     nightly=True,
-    disabled="XPU full decode graph with --tp 2: TP ranks diverge on draft graph "
-    "replay, so DecodeGraph drafts are all rejected (accept_length ~1.0); "
-    "https://github.com/sgl-project/sglang/issues/45034",
 )
+
+
+def _oneccl_at_least(version: str) -> bool:
+    try:
+        return Version(importlib.metadata.version("oneccl")) >= Version(version)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+def _skip_decode_match_prefill_on_production_numerics(self):
+    # Decode (verify rows) and prefill-rescore run the GEMMs and attention at different
+    # shapes, so the deep logit tail drifts while sampled and top-k tokens match; the
+    # *LogprobDeterministic classes assert the exact match instead.
+    self.skipTest("decode-vs-prefill deep-tail drift is batch variance")
+
+
+_LOGPROB_KIT_TESTS = frozenset(n for n in dir(SpecLogprobKit) if n.startswith("test_"))
+
+
+def _only_logprob_kit_tests(cls):
+    """Drop every inherited test outside SpecLogprobKit, so a deterministic class
+    reuses its production class's launch config without rerunning the full suite."""
+    for name in dir(cls):
+        if name.startswith("test_") and name not in _LOGPROB_KIT_TESTS:
+            setattr(cls, name, None)
+    return cls
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU required")
@@ -46,7 +67,11 @@ class TestBasicSanityDSparkXpuTriton(_dspark_base._DSparkSanityMixin, CustomTest
     max_running_requests = "2"
     mem_fraction_static = "0.75"
     chunked_prefill_size = "1024"
-    extra_launch_args = ["--tp", "2", "--dtype", "bfloat16", "--base-gpu-id", "1"]
+    extra_launch_args = ["--tp", "2", "--dtype", "bfloat16"]
+
+    test_logprob_decode_match_prefill = (
+        _skip_decode_match_prefill_on_production_numerics
+    )
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU required")
@@ -57,17 +82,17 @@ class TestBasicSanityDSparkXpuIntelXpu(_dspark_base._DSparkSanityMixin, CustomTe
     mem_fraction_static = "0.85"
     max_running_requests = "2"
     chunked_prefill_size = "512"
-    extra_launch_args = ["--tp", "2", "--dtype", "bfloat16", "--base-gpu-id", "1"]
+    extra_launch_args = ["--tp", "2", "--dtype", "bfloat16"]
 
-    def test_logprob_decode_match_prefill(self):
-        # intel_xpu bf16 matmul is not batch-invariant, so the decode (verify,
-        # M-rows) and prefill-rescore (full-length) paths drift in the deep logit
-        # tail here (sampled / top-k tokens still match). Skipped on production
-        # numerics; run under --enable-deterministic-inference to assert equality.
-        self.skipTest("intel_xpu decode-vs-prefill deep-tail drift is batch-variance")
+    test_logprob_decode_match_prefill = (
+        _skip_decode_match_prefill_on_production_numerics
+    )
 
 
-@unittest.skipUnless(is_xpu(), "Intel XPU required")
+@unittest.skipUnless(
+    is_xpu() and _oneccl_at_least("2022.1.2"),
+    "XPU decode graph with --tp 2 needs oneccl>=2022.1.2",
+)
 class TestBasicSanityDSparkXpuIntelXpuDecodeGraph(TestBasicSanityDSparkXpuIntelXpu):
     extra_launch_args = TestBasicSanityDSparkXpuIntelXpu.extra_launch_args + [
         "--cuda-graph-backend-decode",
@@ -75,66 +100,33 @@ class TestBasicSanityDSparkXpuIntelXpuDecodeGraph(TestBasicSanityDSparkXpuIntelX
     ]
 
 
+class _DeterministicLogprobChecks:
+    """With --enable-deterministic-inference the GEMMs are batch-invariant and verify
+    runs the same unified attention as prefill, so decode and prefill agree exactly."""
+
+    # Bit-identical paths; the floor only absorbs a stray ulp.
+    logprob_match_delta = 1e-4
+    test_logprob_decode_match_prefill = SpecLogprobKit.test_logprob_decode_match_prefill
+
+
 @unittest.skipUnless(is_xpu(), "Intel XPU required")
-class TestDSparkXpuIntelXpuLogprobDeterministic(SpecLogprobKit, CustomTestCase):
-    """Run only the shared logprob checks (SpecLogprobKit) on an intel_xpu DSPARK
-    server launched with --enable-deterministic-inference.
+@_only_logprob_kit_tests
+class TestDSparkXpuTritonLogprobDeterministic(
+    _DeterministicLogprobChecks, TestBasicSanityDSparkXpuTriton
+):
+    extra_launch_args = TestBasicSanityDSparkXpuTriton.extra_launch_args + [
+        "--enable-deterministic-inference"
+    ]
 
-    intel_xpu bf16 matmul is not batch-invariant, so decode (verify) vs
-    prefill-rescore drift in the deep logit tail on production numerics -- which
-    is why test_logprob_decode_match_prefill is skipped on the production classes.
-    Deterministic inference pins the reductions so the two paths agree, letting the
-    logprob suite (including the decode-vs-prefill check) run here.
-    """
 
-    model = _dspark_base.TARGET_MODEL
-    process = None
-
-    @classmethod
-    def setUpClass(cls):
-        cls.base_url = DEFAULT_URL_FOR_TEST
-        # Reuse the production intel_xpu launch config; add only the deterministic
-        # flag here so it stays scoped to this logprob-consistency class.
-        src = TestBasicSanityDSparkXpuIntelXpu
-        cls.process = popen_launch_server(
-            _dspark_base.TARGET_MODEL,
-            cls.base_url,
-            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=[
-                "--trust-remote-code",
-                "--attention-backend",
-                src.attention_backend,
-                "--speculative-draft-attention-backend",
-                src.draft_attention_backend,
-                "--speculative-algorithm",
-                "DSPARK",
-                "--speculative-draft-model-path",
-                _dspark_base.DRAFT_MODEL,
-                "--cuda-graph-max-bs-decode",
-                "4",
-                "--mem-fraction-static",
-                src.mem_fraction_static,
-                "--page-size",
-                src.page_size,
-                "--enable-metrics",
-                "--cuda-graph-backend-prefill=disabled",
-                "--max-running-requests",
-                src.max_running_requests,
-                "--chunked-prefill-size",
-                src.chunked_prefill_size,
-                "--enable-deterministic-inference",
-                *src.extra_launch_args,
-            ],
-            env={
-                "SGLANG_ENABLE_METRICS_DEVICE_TIMER": "1",
-                "SGLANG_RAGGED_VERIFY_MODE": "compact",
-            },
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        if cls.process is not None:
-            kill_process_tree(cls.process.pid)
+@unittest.skipUnless(is_xpu(), "Intel XPU required")
+@_only_logprob_kit_tests
+class TestDSparkXpuIntelXpuLogprobDeterministic(
+    _DeterministicLogprobChecks, TestBasicSanityDSparkXpuIntelXpu
+):
+    extra_launch_args = TestBasicSanityDSparkXpuIntelXpu.extra_launch_args + [
+        "--enable-deterministic-inference"
+    ]
 
 
 if __name__ == "__main__":

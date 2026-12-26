@@ -150,12 +150,28 @@ class TestEnvField(unittest.TestCase):
                     )
 
     def test_remaining_nv_mega_children_follow_master(self):
-        with patch.dict(os.environ, {name: "" for name in NV_MEGA_RUNTIME_CHILDREN}):
+        with (
+            patch.dict(os.environ, {name: "" for name in NV_MEGA_RUNTIME_CHILDREN}),
+            patch.object(environ_module, "_default_xpu", return_value=False),
+        ):
             for enabled in (False, True):
                 with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(enabled):
                     for name in NV_MEGA_RUNTIME_CHILDREN:
                         with self.subTest(master=enabled, child=name):
                             self.assertIs(self.env_fields[name].get(), enabled)
+
+    def test_blockwise_rejection_defaults_on_for_xpu(self):
+        """On XPU the sampled DSpark accept uses block-wise rejection without the NV
+        mega-runtime switch; an explicit 0 still turns it off."""
+        field = envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION
+        with (
+            patch.object(environ_module, "_default_xpu", return_value=True),
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
+        ):
+            with patch.dict(os.environ, {field.name: ""}):
+                self.assertIs(field.get(), True)
+            with field.override(False):
+                self.assertIs(field.get(), False)
 
     def test_implicit_bool_raises(self):
         message = re.escape(

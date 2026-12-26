@@ -301,6 +301,7 @@ def _set_kv_buffer_impl(
     # take the indexed-copy path below.
     if (
         _is_xpu
+        and k_cache.is_xpu
         and v_row_dim == row_dim
         and k_cache.is_contiguous()
         and v_cache.is_contiguous()
@@ -477,7 +478,7 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
 @lru_cache(maxsize=1)
 def _fp8_no_scale_fused() -> bool:
     # The fused writer's Triton FP8 store needs SM89+ on CUDA.
-    return _is_hip or torch.cuda.get_device_capability() >= (8, 9)
+    return _is_hip or (_is_cuda and torch.cuda.get_device_capability() >= (8, 9))
 
 
 def _resolve_fused_scale(
@@ -2560,7 +2561,8 @@ def _set_mha_kv_buffer_prefix_valid(
     if commit_lens.dtype != torch.int32:
         commit_lens = commit_lens.to(torch.int32)
 
-    if not (_is_cuda or _is_hip):
+    # XPU pools keep the torch path for asymmetric K/V rows, which the tiled kernel rejects.
+    if not (_is_cuda or _is_hip or (loc_2d.is_xpu and pool.v_row_dim == pool.row_dim)):
         row_offsets = torch.arange(loc_2d.shape[1], device=loc_2d.device)
         valid_mask = row_offsets[None, :] < commit_lens.to(torch.int64)[:, None]
         valid_idx = torch.nonzero(valid_mask.reshape(-1), as_tuple=False).flatten()
@@ -2579,7 +2581,7 @@ def _set_mha_kv_buffer_prefix_valid(
 
     # The tiled kernel takes one ROW_BYTES for both tensors, so an asymmetric V
     # row would be written at K's width and bleed into the next slot. Only this
-    # path needs the gate; the non-CUDA branch above handles both widths.
+    # path needs the gate; the torch branch above handles both widths.
     if pool.v_row_dim != pool.row_dim:
         raise NotImplementedError(
             "prefix-valid commit requires equal-width K/V rows, got "

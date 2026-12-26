@@ -5,6 +5,7 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -954,7 +955,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         draft_tokens_topk1 = None
         if (
             topk1_chain_fits
-            and (_is_cuda or _is_hip)
+            and (_is_cuda or _is_hip or _is_xpu)
             and self.hot_token_id is None
             and not needs_draft_probs
         ):
@@ -1055,7 +1056,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             i + 1,
                             mrope,
                         )
-                    elif _is_cuda or _is_hip:
+                    elif _is_cuda or _is_hip or _is_xpu:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
                             forward_batch.positions,
@@ -1469,7 +1470,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_correct_drafts, select_index, next_token_ids = (
                 batch_result.prepared_draft_extend_inputs
             )
-        elif batch_result.accept_lens.is_cuda:
+        elif inputs_on_triton_device(batch_result.accept_lens):
             from sglang.kernels.ops.speculative.eagle import prepare_draft_extend_inputs
 
             num_correct_drafts, select_index, next_token_ids = (

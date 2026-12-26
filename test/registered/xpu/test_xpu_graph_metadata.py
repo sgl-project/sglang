@@ -10,6 +10,8 @@ from unittest.mock import patch
 import torch
 from sgl_kernel import merge_state_v2
 
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
     FullXPUGraphBackend,
     _allocate_output_buffer,
@@ -29,6 +31,7 @@ from sglang.srt.layers.attention.xpu_backend import (
     XPUAttentionBackend,
     _check_tree_spec_compat,
     _decode_layer_shapes,
+    _needs_host_seq_lens,
     _tree_expand_entry_shapes,
     _tree_expand_scratch_layout,
 )
@@ -56,7 +59,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -101,7 +106,9 @@ def _make_xpu_attention_backend(**backend_kwargs):
         kernel=SimpleNamespace(enable_xpu_monokernel=False),
     )
     spec_state = SimpleNamespace(
-        speculative_eagle_topk=0, speculative_num_draft_tokens=0
+        speculative_algorithm=None,
+        speculative_eagle_topk=0,
+        speculative_num_draft_tokens=0,
     )
     with (
         patch(
@@ -118,6 +125,55 @@ def _make_xpu_attention_backend(**backend_kwargs):
         ),
     ):
         return XPUAttentionBackend(model_runner, **backend_kwargs)
+
+
+def _constructed_backend(
+    test,
+    *,
+    device,
+    page_size=1,
+    speculative_algorithm=None,
+    speculative_eagle_topk=None,
+    speculative_num_draft_tokens=None,
+):
+    """XPUAttentionBackend built through its constructor from a minimal runner:
+    two request slots of 64 tokens, MHA, no SWA, graphs disabled."""
+    override = get_context().override_server_args(
+        speculative_algorithm=speculative_algorithm,
+        speculative_eagle_topk=speculative_eagle_topk,
+        speculative_num_draft_tokens=speculative_num_draft_tokens,
+        cuda_graph_config=CudaGraphConfig(decode=PhaseConfig(), prefill=PhaseConfig()),
+    )
+    override.install()
+    test.addCleanup(override.restore)
+    test.enterContext(
+        get_parallel().override(tp_size=1, attn_dcp_size=1, attn_dcp_rank=0)
+    )
+    req_to_token = torch.arange(2 * 64, dtype=torch.int32, device=device).view(2, 64)
+    model_runner = SimpleNamespace(
+        sliding_window_size=None,
+        model_config=SimpleNamespace(
+            is_encoder_decoder=False,
+            attention_arch=AttentionArch.MHA,
+            hf_text_config=SimpleNamespace(num_attention_heads=4),
+            head_dim=64,
+            has_attention_sinks=False,
+        ),
+        model=None,
+        device=device,
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=64),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=SimpleNamespace(routes_to=lambda kind: False)
+        ),
+        runner_ids=None,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_dtype_str="auto",
+        page_size=page_size,
+        is_hybrid_swa=False,
+        attention_chunk_size=None,
+        is_draft_worker=False,
+    )
+    return XPUAttentionBackend(model_runner)
 
 
 class TestXPUGraphMetadata(CustomTestCase):
@@ -483,6 +539,9 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.is_encoder_decoder = False
         backend.device = "cpu"
         backend.topk = 1
+        backend.is_draft_runner = False
+        backend.skip_prefill = False
+        backend.speculative_num_draft_tokens = None
         backend.num_local_heads = num_heads
         backend.req_to_token = torch.zeros((req_slots, 8), dtype=torch.int32)
         backend.workspace_decode = torch.empty(0, dtype=torch.uint8)
@@ -533,6 +592,9 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.topk = 1
         # __init__ always sets use_mla; this fixture bypasses __init__.
         backend.use_mla = False
+        backend.is_draft_runner = False
+        backend.skip_prefill = False
+        backend.speculative_num_draft_tokens = None
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
@@ -2028,6 +2090,230 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(mla_out.shape, (2, 16, 512))
             self.assertEqual(mla_out.stride(), (8192, 512, 1))
             self.assertEqual(mla_out.dtype, torch.bfloat16)
+
+    def _graph_verify_backend(self):
+        backend = _constructed_backend(
+            self,
+            device="xpu",
+            speculative_algorithm="DSPARK",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=8,
+        )
+        backend.init_cuda_graph_state(max_bs=2, max_num_tokens=16)
+
+        def run(seq_lens, *, in_capture, ragged_verify_layout=None):
+            backend._init_full_cg_decode_metadata(
+                SimpleNamespace(
+                    batch_size=2,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=SimpleNamespace(num_tokens_per_req=8),
+                    seq_lens=torch.tensor(seq_lens, dtype=torch.int64, device="xpu"),
+                    seq_lens_cpu=None,
+                    req_pool_indices=torch.tensor([0, 1], device="xpu"),
+                    encoder_lens=None,
+                    out_cache_loc=None,
+                    ragged_verify_layout=ragged_verify_layout,
+                ),
+                in_capture=in_capture,
+            )
+            return backend.decode_cuda_graph_metadata[2]
+
+        return run
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_verify_mask_layout_follows_topk(self):
+        """topk > 1 cascade verify extracts the tree mask in FULL_MASK layout, so only a
+        chain (topk 1) may declare the compact unread mask."""
+        for topk, expect_mask in ((1, True), (2, False)):
+            with self.subTest(topk=topk):
+                backend = _constructed_backend(
+                    self,
+                    device="xpu",
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=topk,
+                    speculative_num_draft_tokens=4,
+                )
+                backend.init_cuda_graph_state(max_bs=2, max_num_tokens=8)
+                mask = backend.verify_mask
+                if expect_mask:
+                    self.assertEqual(mask.mode, TreeMaskMode.QLEN_ONLY)
+                    self.assertFalse(mask.is_read)
+                else:
+                    self.assertIsNone(mask)
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_graph_replay_without_host_lens_bounds_the_key_span(self):
+        """DSpark replays its graphs without a host copy of seq_lens; the page-table
+        fill sized by the key bound runs at replay, so a capture-time bound left
+        stale there hides most of the KV cache."""
+        run = self._graph_verify_backend()
+        run([1, 1], in_capture=True)
+        metadata = run([40, 50], in_capture=False)
+        self.assertGreaterEqual(metadata.max_seq_len_k, 50 + 8)
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_seqlens_int32.cpu(),
+                torch.tensor([48, 58], dtype=torch.int32),
+            )
+        )
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_graph_replay_follows_the_ragged_verify_layout(self):
+        """A compact (ragged) verify graph packs only each request's verify_len
+        queries; replaying the uniform ramp would misalign every request after the
+        first and give each a full window of keys."""
+        run = self._graph_verify_backend()
+        capture = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=[8, 8], device=torch.device("xpu"), grid=[16]
+        )
+        run([1, 1], in_capture=True, ragged_verify_layout=capture)
+        # A tier that fits exactly, so no padding tokens join the last row.
+        live = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=[3, 7], device=torch.device("xpu"), grid=[10, 16]
+        )
+        metadata = run([40, 50], in_capture=False, ragged_verify_layout=live)
+        self.assertEqual(metadata.max_seq_len_q, 8)
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_q.cpu(), torch.tensor([0, 3, 10], dtype=torch.int32)
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_seqlens_int32.cpu(),
+                torch.tensor([43, 57], dtype=torch.int32),
+            )
+        )
+
+    def test_eager_target_verify_follows_ragged_layout(self):
+        """A compact (ragged) DSpark verify packs only each request's verify_len
+        queries; uniform-width metadata would misalign every request after the
+        first and read past the packed query buffer. DSpark runs without a host
+        copy of seq_lens, so the metadata must also build from device lens alone."""
+        for host_lens in (True, False):
+            with self.subTest(host_lens=host_lens):
+                self._check_eager_ragged_target_verify(host_lens=host_lens)
+
+    def _check_eager_ragged_target_verify(self, *, host_lens):
+        backend = _constructed_backend(
+            self,
+            device="cpu",
+            speculative_algorithm="DSPARK",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=8,
+        )
+        verify_lens = [3, 7]
+        seq_lens = torch.tensor([32, 33], dtype=torch.int64)
+        layout = RaggedVerifyLayout(
+            verify_lens=torch.tensor(verify_lens, dtype=torch.int32),
+            graph_num_tokens=sum(verify_lens),
+            extend_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+            qo_indptr_device=torch.tensor([0, 3, 10], dtype=torch.int32),
+            verify_lens_cpu=verify_lens,
+            total_verify_tokens=sum(verify_lens),
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens if host_lens else None,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(num_tokens_per_req=8),
+            ragged_verify_layout=layout,
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(forward_batch)
+
+        metadata = backend.forward_metadata
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_q, torch.tensor([0, 3, 10], dtype=torch.int32)
+            )
+        )
+        self.assertEqual(metadata.max_seq_len_q, 7)
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_seqlens_int32, torch.tensor([35, 40], dtype=torch.int32)
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_k, torch.tensor([0, 35, 75], dtype=torch.int32)
+            )
+        )
+        expected_max_k = (33 if host_lens else backend.max_kv_len) + 8
+        self.assertEqual(metadata.max_seq_len_k, expected_max_k)
+
+    def test_eager_draft_extend_builds_from_device_lens(self):
+        """EAGLE and DFLASH overlapped draft extends arrive without host copies of
+        seq_lens and extend_seq_lens; the metadata must still bound every row's
+        queries and keys, or the extend reads a truncated window."""
+        for host_lens in (True, False):
+            with self.subTest(host_lens=host_lens):
+                self._check_eager_draft_extend(host_lens=host_lens)
+
+    def test_host_lens_dropped_only_on_paged_kv(self):
+        """Page size 1 gathers keys per layer across the page-table width, which a
+        device-only key bound widens to the whole KV table; DFLASH and EAGLE must
+        keep the host lens there, and an unlisted algorithm keeps them everywhere."""
+        algo = SpeculativeAlgorithm
+        for spec_algorithm in (algo.DFLASH, algo.EAGLE, algo.EAGLE3):
+            with self.subTest(spec_algorithm=spec_algorithm):
+                self.assertTrue(
+                    _needs_host_seq_lens(spec_algorithm=spec_algorithm, page_size=1)
+                )
+                self.assertFalse(
+                    _needs_host_seq_lens(spec_algorithm=spec_algorithm, page_size=64)
+                )
+        self.assertFalse(_needs_host_seq_lens(spec_algorithm=algo.DSPARK, page_size=1))
+        self.assertTrue(
+            _needs_host_seq_lens(spec_algorithm=algo.STANDALONE, page_size=64)
+        )
+
+    def _check_eager_draft_extend(self, *, host_lens):
+        backend = _constructed_backend(
+            self,
+            device="cpu",
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        extend_lens = [2, 4]
+        seq_lens = torch.tensor([30, 41], dtype=torch.int64)
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens if host_lens else None,
+            extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+            extend_seq_lens_cpu=extend_lens if host_lens else None,
+            extend_prefix_lens_cpu=None,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            spec_info=None,
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(forward_batch)
+
+        metadata = backend.forward_metadata
+        self.assertEqual(metadata.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_q, torch.tensor([0, 2, 6], dtype=torch.int32)
+            )
+        )
+        # Page size 1 keeps the host lens, so a batch without them reads them back.
+        self.assertEqual(metadata.max_seq_len_k, 41)
+        for row, seq_len in enumerate(seq_lens.tolist()):
+            self.assertTrue(
+                torch.equal(
+                    metadata.page_table[row, :seq_len],
+                    backend.req_to_token_pool.req_to_token[row, :seq_len],
+                )
+            )
 
 
 _TREE_HQ, _TREE_HK, _TREE_D = 32, 8, 128

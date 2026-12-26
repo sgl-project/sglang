@@ -1062,7 +1062,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         k31_runtime = k31_dflash_runtime_enabled()
         self._use_commit_metadata = k31_runtime and (is_cuda() or is_hip())
         self._use_aux_graph = (
-            is_cuda()
+            (is_cuda() or is_xpu())
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
         )
@@ -1395,7 +1395,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "device graph capture.",
                     type(current_platform).__name__,
                 )
-            if (is_cuda() or is_gfx95_supported()) and capture_decode_cuda_graph:
+            if (
+                is_cuda() or is_gfx95_supported() or is_xpu()
+            ) and capture_decode_cuda_graph:
                 available_mem = self._tp_sync.available_memory_gb(
                     SpecTpSyncSite.DFLASH_MEM,
                     self.device,
@@ -3201,19 +3203,22 @@ class DFlashWorkerV2(BaseSpecWorker):
             graph.replay()
 
     def _replay_aux_overlapped(self, graph: torch.cuda.CUDAGraph) -> None:
-        current = torch.cuda.current_stream(self.device)
+        device_module = torch.get_device_module(self.device)
+        current = device_module.current_stream(self.device)
         if self._aux_stream is None:
-            self._aux_stream = torch.cuda.Stream(device=self.device)
-            self._aux_done = torch.cuda.Event()
+            self._aux_stream = device_module.Stream(device=self.device)
+            self._aux_done = device_module.Event()
         self._aux_stream.wait_stream(current)
-        with torch.cuda.stream(self._aux_stream):
+        with device_module.stream(self._aux_stream):
             graph.replay()
         self._aux_done.record(self._aux_stream)
         self._aux_pending = True
 
     def _join_aux(self) -> None:
         if self._aux_pending:
-            torch.cuda.current_stream(self.device).wait_event(self._aux_done)
+            torch.get_device_module(self.device).current_stream(self.device).wait_event(
+                self._aux_done
+            )
             self._aux_pending = False
 
     def _should_skip_draft_forward(self, batch: ScheduleBatch) -> bool:

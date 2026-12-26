@@ -26,7 +26,7 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     rowmajor_gemm,
     rowmajor_gemm_applies,
 )
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_device_stream_capturing, is_hip
 
 _is_hip = is_hip()
 
@@ -434,9 +434,7 @@ class FusedKVMaterializeHelper:
 
         # A captured graph keeps writing to the buffers it saw at capture, and a later,
         # larger eager call reallocates the workspace, so capture uses the graph's pool.
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
+        capturing = is_device_stream_capturing(ctx_hidden.device)
         if capturing:
             proj_out_2d = tmp_k = tmp_v = None
         else:

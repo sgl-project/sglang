@@ -118,6 +118,7 @@ from sglang.srt.utils import (
     is_cuda_alike,
     is_hip,
     is_npu,
+    is_xpu,
 )
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -515,7 +516,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         # so no accept broadcast is needed.
         self._rejection_noise = (
             make_rejection_noise(self.target_worker.random_seed, self.device)
-            if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
+            if (is_cuda() or is_xpu())
+            and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
@@ -563,7 +565,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             (self._verify_planner.is_compact_mode or static_epilogue_supported)
             and self._decode_graph_allowed
-            and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
+            and (
+                is_cuda()
+                or is_xpu()
+                or _is_npu
+                or (is_cuda_alike() and target_is_dsv41)
+            )
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
             self._verify_epilogue = DsparkVerifyEpilogue(
@@ -865,7 +872,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.gpu_id,
             group=self._draft_graph_group,
         )
-        if is_cuda_alike() and capture_decode_cuda_graph:
+        if (is_cuda_alike() or is_xpu()) and capture_decode_cuda_graph:
             if available_mem < 1.0:
                 capture_decode_cuda_graph = False
                 logger.warning(

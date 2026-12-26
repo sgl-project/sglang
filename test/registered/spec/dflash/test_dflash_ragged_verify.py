@@ -10,12 +10,25 @@ import torch
 from sglang.srt.managers import overlap_utils
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_worker_v2 as worker_mod
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import get_device
+from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
-DEVICE = torch.device("cuda")
+DEVICE = torch.device(get_device())
+
+
+def _hold_stream_busy(stream) -> None:
+    device_module = torch.get_device_module(DEVICE)
+    with device_module.stream(stream):
+        if DEVICE.type == "cuda":
+            torch.cuda._sleep(100_000_000)
+        else:
+            x = torch.randn(4096, 4096, device=DEVICE)
+            for _ in range(20):
+                x = x @ x
 
 
 def _selector_accept(candidates, target_tokens, cutoff_verify_lens):
@@ -95,16 +108,16 @@ class TestDFlashRaggedVerify(CustomTestCase):
                 req_generation=torch.zeros(4, dtype=torch.int64)
             ),
         )
-        side = torch.cuda.Stream()
+        device_module = torch.get_device_module(DEVICE)
+        side = device_module.Stream()
         indices = torch.tensor([1, 2], device=DEVICE)
         ready = None
         for step in range(lag):
             relay.scatter(indices, torch.full((2, 3), step + 1.0, device=DEVICE))
-            ready = torch.cuda.Event()
+            ready = device_module.Event()
             ready.record()
             # Hold the ring copy in flight behind a busy side stream.
-            with torch.cuda.stream(side):
-                torch.cuda._sleep(100_000_000)
+            _hold_stream_busy(side)
             relay.issue_ring_copy(stream=side, publish_ready=ready)
 
         batch = types.SimpleNamespace(
@@ -117,7 +130,7 @@ class TestDFlashRaggedVerify(CustomTestCase):
         resolved = relay.resolve(batch, stream=side, publish_ready=ready)
         self.assertIsNotNone(resolved)
         torch.testing.assert_close(resolved.confidence, torch.full((2, 3), 1.0))
-        torch.cuda.synchronize()
+        device_module.synchronize()
 
 
 if __name__ == "__main__":

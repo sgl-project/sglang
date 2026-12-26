@@ -30,6 +30,17 @@ def _default_hip() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _default_xpu() -> bool:
+    """Lazy Intel XPU detection for platform-conditional env defaults; see _default_hip."""
+    try:
+        import torch
+
+        return torch.xpu.is_available()
+    except Exception:
+        return False
+
+
 _NON_UTF8_PREFIX = "base64:"
 
 
@@ -45,6 +56,11 @@ def _default_cache_subdir(name: str) -> str:
 def _default_on_in_ci() -> bool:
     """Enable an expensive self-check by default in CI."""
     return envs.SGLANG_IS_IN_CI.get()
+
+
+def _default_blockwise_rejection() -> bool:
+    """Follows the NV mega-runtime switch, and is on by default on XPU."""
+    return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get() or _default_xpu()
 
 
 # Parsed values by name once `freeze_env_reads` ran; None reads os.environ every time.
@@ -715,7 +731,7 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(_nv_mega_default)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
-    SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_nv_mega_default)
+    SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_default_blockwise_rejection)
 
     # ===================================================================
     # Memory pools and KV-cache sizing

@@ -1,14 +1,22 @@
 import unittest
+from types import SimpleNamespace
 
 import torch
 import triton
 
 from sglang.kernels.ops.kvcache.cache_move import set_kv_buffer_prefix_valid_tiled
+from sglang.kernels.ops.speculative.fused_kv_materialize import (
+    FusedKVMaterializeHelper,
+)
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import get_device
+from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
+
+DEVICE = torch.device(get_device())
 
 _BLOCK = 4
 _WIDTH = 64
@@ -78,10 +86,10 @@ def _batch(bs, *, gen, device, with_corrector):
     )
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+@unittest.skipUnless(DEVICE.type in ("cuda", "xpu"), "needs CUDA or XPU")
 class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
     def _check(self, *, with_corrector, batch_sizes):
-        device = torch.device("cuda")
+        device = DEVICE
         graph_state, eager_state = _DraftState(device), _DraftState(device)
         runner = DFlashAuxGraphRunner(
             graph_state.append,
@@ -113,7 +121,7 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
                     batch["commit_lens"],
                     batch["corrector_locs"],
                 )
-                torch.cuda.synchronize()
+                torch.get_device_module(device).synchronize()
                 self.assertEqual(batch["target_hidden"].shape[0], rows)
                 graph_state.assert_equal(self, eager_state)
         self.assertFalse(graph_state.k[0].any())
@@ -126,6 +134,9 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
             with self.subTest(with_corrector=with_corrector):
                 self._check(with_corrector=with_corrector, batch_sizes=sizes)
 
+    @unittest.skipUnless(
+        DEVICE.type == "cuda", "only CUDA captures on the global capture stream"
+    )
     def test_capture_reuses_global_capture_stream(self):
         from sglang.srt.model_executor.runner_utils.pool import (
             get_or_create_global_graph_capture_stream,
@@ -152,6 +163,107 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
         runner.capture()
         self.assertTrue(observed_streams)
         self.assertTrue(all(sid == cap_stream.cuda_stream for sid in observed_streams))
+
+
+_FUSED_HIDDEN = 128
+_FUSED_KV_HEADS = 2
+_FUSED_HEAD_DIM = 64
+_FUSED_MAX_POS = 8192
+
+
+def _fused_kv_helper(device):
+    kv_size = _FUSED_KV_HEADS * _FUSED_HEAD_DIM
+    rope = SimpleNamespace(
+        rotary_dim=_FUSED_HEAD_DIM,
+        is_neox_style=True,
+        cos_sin_cache=torch.randn((_FUSED_MAX_POS, _FUSED_HEAD_DIM), device=device),
+    )
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                num_kv_heads=_FUSED_KV_HEADS,
+                head_dim=_FUSED_HEAD_DIM,
+                rotary_emb=rope,
+                q_size=kv_size,
+                kv_size=kv_size,
+                qkv_proj=SimpleNamespace(
+                    weight=torch.randn(
+                        (3 * kv_size, _FUSED_HIDDEN),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                ),
+                k_norm=SimpleNamespace(
+                    weight=torch.ones(
+                        _FUSED_HEAD_DIM, dtype=torch.bfloat16, device=device
+                    ),
+                    variance_epsilon=1e-6,
+                ),
+            )
+        )
+        for _ in range(2)
+    ]
+    return FusedKVMaterializeHelper(
+        layers=layers,
+        rotary_emb=rope,
+        num_kv_heads=_FUSED_KV_HEADS,
+        head_dim=_FUSED_HEAD_DIM,
+        device=device,
+        max_position_hint=_FUSED_MAX_POS,
+    )
+
+
+@unittest.skipUnless(DEVICE.type in ("cuda", "xpu"), "needs CUDA or XPU")
+class TestDFlashAuxGraphFusedMaterialize(CustomTestCase):
+    def test_replay_leaves_the_eager_workspace_alone(self):
+        """An aux graph over the fused KV materialize must not write the helper's eager
+        workspace: a larger eager append frees and regrows it, so such replays write
+        freed memory (seen on XPU as an engine reset / DEVICE_LOST)."""
+        device = DEVICE
+        helper = _fused_kv_helper(device)
+        bf16 = dict(dtype=torch.bfloat16, device=device)
+
+        def append(hidden, cache_loc, positions, cache_loc_2d, commit_lens, corr):
+            helper.materialize(
+                ctx_hidden=hidden,
+                positions=positions,
+                write_layer_kv=lambda layer, k, v: None,
+            )
+
+        bs = 4
+        runner = DFlashAuxGraphRunner(
+            append,
+            capture_bs=[1, bs],
+            block_size=_BLOCK,
+            hidden_width=_FUSED_HIDDEN,
+            hidden_dtype=torch.bfloat16,
+            with_corrector=False,
+            device=device,
+            batched_small_copy=False,
+        )
+        # The capture warm-up sizes the eager workspace for the largest bucket.
+        runner.capture()
+        rows = bs * _BLOCK
+        positions = torch.arange(rows, device=device)
+        append(
+            torch.randn((rows, _FUSED_HIDDEN), **bf16),
+            None,
+            positions,
+            None,
+            None,
+            None,
+        )
+        workspace = [helper._proj_workspace, helper._k_workspace, helper._v_workspace]
+        before = [w.clone() for w in workspace]
+        runner.load_batch(
+            target_hidden=torch.randn((rows, _FUSED_HIDDEN), **bf16),
+            cache_loc=torch.arange(1, rows + 1, device=device),
+            positions=positions,
+            commit_lens=torch.full((bs,), _BLOCK, dtype=torch.int32, device=device),
+        ).replay()
+        torch.get_device_module(device).synchronize()
+        for after, snapshot in zip(workspace, before):
+            self.assertTrue(torch.equal(after, snapshot))
 
 
 if __name__ == "__main__":
