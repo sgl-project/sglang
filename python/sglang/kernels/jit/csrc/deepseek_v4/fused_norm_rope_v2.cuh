@@ -91,6 +91,7 @@ INDEXER_KERNEL void fused_norm_rope_indexer(const __grid_constant__ FusedNormRop
 
   if (work_id >= params.num_tokens) return;
 
+  PDLWaitPrimary<kUsePDL>();
   const auto input = static_cast<DType*>(params.input) + work_id * kHeadDim;
   int32_t position;
   int64_t out_loc;
@@ -109,7 +110,6 @@ INDEXER_KERNEL void fused_norm_rope_indexer(const __grid_constant__ FusedNormRop
   }
   const auto freqs_cis = params.freqs_cis + position * kRopeDim;
 
-  PDLWaitPrimary<kUsePDL>();
   Float4 data, freq;
 
   // part 1: norm
@@ -257,6 +257,7 @@ INDEXER_KERNEL void fused_norm_rope_indexer_fp4(const __grid_constant__ FusedNor
 
   if (work_id >= params.num_tokens) return;
 
+  PDLWaitPrimary<kUsePDL>();
   const auto input = static_cast<DType*>(params.input) + work_id * kHeadDim;
   int32_t position;
   int64_t out_loc;
@@ -275,7 +276,6 @@ INDEXER_KERNEL void fused_norm_rope_indexer_fp4(const __grid_constant__ FusedNor
   }
   const auto freqs_cis = params.freqs_cis + position * kRopeDim;
 
-  PDLWaitPrimary<kUsePDL>();
   Float4 data, freq;
 
   {
@@ -432,6 +432,7 @@ FLASHMLA_KERNEL void fused_norm_rope_flashmla(const __grid_constant__ FusedNormR
 
   if (work_id >= params.num_tokens) return;
 
+  PDLWaitPrimary<kUsePDL>();
   const auto input = static_cast<DType*>(params.input) + work_id * kHeadDim;
   int32_t position;
   int64_t out_loc;
@@ -450,7 +451,6 @@ FLASHMLA_KERNEL void fused_norm_rope_flashmla(const __grid_constant__ FusedNormR
   }
   const auto freqs_cis = params.freqs_cis + position * kRopeDim;
 
-  PDLWaitPrimary<kUsePDL>();
   Float2 data, freq;
 
   // part 1: norm. Each thread owns one 2-elem pack (`tx`-th pack of input).
