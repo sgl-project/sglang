@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-from transformers import AutoConfig, PretrainedConfig, WhisperConfig
+from transformers import AutoConfig, PretrainedConfig
 
 from sglang.srt.configs.mistral_large_5 import (
     is_mistral_large_5_params,
@@ -26,6 +26,7 @@ from .common import (
     _ensure_sub_configs,
     _remote_file_exists,
     download_from_hf,
+    ensure_config_registered,
 )
 
 
@@ -285,6 +286,8 @@ def _remap_mistral_audio_args(config: dict) -> dict:
     whisper_args = config["multimodal"].pop("whisper_model_args")
     encoder_args = whisper_args["encoder_args"]
     downsample_args = whisper_args["downsample_args"]
+
+    from transformers import WhisperConfig
 
     quant_config = config.get("quantization_config")
     config = {
@@ -800,6 +803,7 @@ def load_mistral_config(
     parser = MistralConfigParser()
     config_dict, _ = parser.parse(local_path)
 
+    ensure_config_registered(config_dict)
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as f:
         json.dump(config_dict, f)
         f.flush()

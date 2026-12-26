@@ -39,6 +39,7 @@ from datetime import datetime
 from enum import Enum
 from http import HTTPStatus
 from typing import (
+    TYPE_CHECKING,
     Any,
     Awaitable,
     Callable,
@@ -54,7 +55,6 @@ from typing import (
     Union,
 )
 
-import fastapi
 import msgspec
 import numpy as np
 import pybase64
@@ -62,8 +62,10 @@ import torch
 import uvloop
 import zmq
 import zmq.asyncio
-from fastapi import BackgroundTasks
 from transformers import PreTrainedTokenizerFast
+
+if TYPE_CHECKING:
+    import fastapi
 
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
@@ -80,7 +82,6 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
@@ -167,8 +168,6 @@ from sglang.srt.managers.load_snapshot import (
     pushed_counts_path,
     unsent_counts_path,
 )
-from sglang.srt.managers.mm_utils import wrap_shm_features
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
@@ -188,14 +187,8 @@ from sglang.srt.managers.utils import (
     truncate_input_ids,
 )
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
-from sglang.srt.model_executor.forward_batch_info import (
-    get_server_return_hidden_states_mode,
-)
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    register_token_space_models,
-)
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
@@ -294,6 +287,21 @@ from sglang.srt.utils.weight_versions import (
     weight_version_spans_to_json,
 )
 
+
+def get_server_return_hidden_states_mode(*args, **kwargs):
+    from sglang.srt.model_executor.forward_batch_info import (
+        get_server_return_hidden_states_mode as _get_mode,
+    )
+
+    return _get_mode(*args, **kwargs)
+
+
+def wrap_shm_features(*args, **kwargs):
+    from sglang.srt.managers.mm_utils import wrap_shm_features as _wrap_shm_features
+
+    return _wrap_shm_features(*args, **kwargs)
+
+
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
@@ -330,7 +338,9 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
         and disagg.encoder_transfer_backend == "zmq_to_tokenizer"
         and request_obj.need_wait_for_mm_inputs
     ):
-        raise fastapi.HTTPException(
+        from fastapi import HTTPException
+
+        raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail=(
                 "The encoder did not return multimodal embeddings. "
@@ -342,7 +352,9 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
 def _reject_local_mm_without_encoder(*, mm_needs_remote_encoder: bool):
     """Refuse local multimodal work on a language-only server that built no encoder."""
     if mm_needs_remote_encoder:
-        raise fastapi.HTTPException(
+        from fastapi import HTTPException
+
+        raise HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail=(
                 "No encoder is registered with this language-only server, "
@@ -973,6 +985,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and processor
         if self.model_config.is_multimodal and not get_disagg().language_model_only:
+            from sglang.srt.managers.multimodal_processor import (
+                get_mm_processor,
+                import_processors,
+            )
+            from sglang.srt.multimodal.token_space_mm_process.registry import (
+                register_token_space_models,
+            )
+
             import_processors("sglang.srt.multimodal.processors")
             register_token_space_models()
             if mm_process_pkg := envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get():
@@ -1312,6 +1332,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 port=get_disagg().encoder_bootstrap_port,
                 urls=self.encoder_urls,
             )
+            from sglang.srt.disaggregation.encoder.receiver import (
+                create_mm_receiver,
+            )
+
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -3770,7 +3794,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not is_stream:
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
-            raise fastapi.HTTPException(
+            from fastapi import HTTPException
+
+            raise HTTPException(
                 status_code=status_code, detail=finish_reason["message"]
             )
         return out
@@ -4657,6 +4683,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for rid in rids:
                 if rid in self.rid_to_state:
                     self.abort_request(rid, exact_match=True)
+
+        from fastapi import BackgroundTasks
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)

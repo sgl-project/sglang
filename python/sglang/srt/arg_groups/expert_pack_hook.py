@@ -16,11 +16,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     Phase,
 )
-from sglang.srt.model_loader.expert_pack_config import (
-    DEEPSEEK_V4_MODEL_TYPE,
-    KIMI_K3_MODEL_TYPE,
-    validate_expert_pack_model_config,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +26,12 @@ def handle_expert_pack(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.load_format != "expert_pack":
         return
+
+    from sglang.srt.model_loader.expert_pack_config import (
+        DEEPSEEK_V4_MODEL_TYPE,
+        KIMI_K3_MODEL_TYPE,
+        validate_expert_pack_model_config,
+    )
 
     errors = []
     parallelism = (

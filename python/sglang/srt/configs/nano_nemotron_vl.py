@@ -17,9 +17,9 @@ from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.model_constants import IMAGENET_MEAN, IMAGENET_STD
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.radio import RadioConfig
-from sglang.srt.multimodal.internvl_utils import IMAGENET_MEAN, IMAGENET_STD
 
 
 def float_triplet(seq: Any):

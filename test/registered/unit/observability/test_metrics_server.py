@@ -650,7 +650,7 @@ class TestMetricsPortReservation(unittest.TestCase):
             patch.object(engine_mod, "_set_envs_and_config"),
             patch.object(engine_mod, "load_plugins"),
             patch.object(server_args, "check_server_args"),
-            patch.object(engine_mod, "resolve_auto_parsers"),
+            patch("sglang.srt.parser.template_detection.resolve_auto_parsers"),
             patch.object(engine_mod, "_check_rust_server_warmups"),
             patch.object(engine_mod.PortArgs, "init_new", side_effect=_port_args_init),
             patch.object(
@@ -1111,7 +1111,9 @@ class TestMetricsPortReservation(unittest.TestCase):
         )
         with (
             patch.object(engine_mod.envs.SGLANG_RUST_SERVER, "get", return_value=True),
-            patch.object(engine_mod, "start_disagg_service_for_rust_server"),
+            patch(
+                "sglang.srt.managers.disagg_service.start_disagg_service_for_rust_server"
+            ),
             patch.object(engine_mod, "_rust_server_startup_time_sink"),
             patch.object(engine_mod.Engine, "_wait_for_rust_crash_dumps_on_sigquit"),
             patch.object(engine_mod, "reserve_metrics_socket") as mock_res,

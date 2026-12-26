@@ -16,10 +16,11 @@
 from __future__ import annotations
 
 import functools
+import importlib.abc
+import importlib.util
 import inspect
 import logging
-
-import triton
+import sys
 
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
@@ -46,10 +47,40 @@ def next_power_of_2(n: int):
     return 1 << (n - 1).bit_length() if n > 0 else 1
 
 
-if hasattr(triton, "constexpr_function"):
-    setattr(triton, "next_power_of_2", triton.constexpr_function(next_power_of_2))
+def _patch_triton_next_power_of_2(triton_mod) -> None:
+    triton_mod.next_power_of_2 = triton_mod.constexpr_function(next_power_of_2)
+
+
+class _TritonPostImportFinder(importlib.abc.MetaPathFinder):
+    def __init__(self) -> None:
+        self._active = False
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != "triton" or self._active:
+            return None
+        self._active = True
+        try:
+            spec = importlib.util.find_spec(fullname)
+        finally:
+            self._active = False
+        if spec is None or spec.loader is None:
+            return None
+        orig_exec = spec.loader.exec_module
+
+        def _wrapped_exec(mod, _orig=orig_exec, _self=self):
+            _orig(mod)
+            _patch_triton_next_power_of_2(mod)
+            if _self in sys.meta_path:
+                sys.meta_path.remove(_self)
+
+        spec.loader.exec_module = _wrapped_exec
+        return spec
+
+
+if "triton" in sys.modules:
+    _patch_triton_next_power_of_2(sys.modules["triton"])
 else:
-    setattr(triton, "next_power_of_2", next_power_of_2)
+    sys.meta_path.insert(0, _TritonPostImportFinder())
 
 
 class CachedKernel:
@@ -62,6 +93,8 @@ class CachedKernel:
 
     def __init__(self, fn, key_fn=None):
         self.fn = fn
+        import triton
+
         assert isinstance(fn, triton.runtime.jit.JITFunction)
 
         original_fn = fn.fn

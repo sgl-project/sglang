@@ -26,15 +26,34 @@ from sglang.srt.layers.cp.base import (
     is_interleave,
     is_zigzag,
 )
-from sglang.srt.layers.cp.interleave import (
-    InterleaveContextParallelMetadata,
-    InterleaveCPStrategy,
-)
-from sglang.srt.layers.cp.zigzag import (
-    ContextParallelMetadata,
-    ZigzagContextParallelMetadata,
-    ZigzagCPStrategy,
-)
+
+_LAZY_EXPORTS = {
+    "InterleaveContextParallelMetadata": (
+        "sglang.srt.layers.cp.interleave",
+        "InterleaveContextParallelMetadata",
+    ),
+    "InterleaveCPStrategy": (
+        "sglang.srt.layers.cp.interleave",
+        "InterleaveCPStrategy",
+    ),
+    "ContextParallelMetadata": (
+        "sglang.srt.layers.cp.zigzag",
+        "ContextParallelMetadata",
+    ),
+    "ZigzagContextParallelMetadata": (
+        "sglang.srt.layers.cp.zigzag",
+        "ZigzagContextParallelMetadata",
+    ),
+    "ZigzagCPStrategy": (
+        "sglang.srt.layers.cp.zigzag",
+        "ZigzagCPStrategy",
+    ),
+}
+
+
+from sglang._lazy_import import lazy_exports
+
+__getattr__ = lazy_exports(__name__, _LAZY_EXPORTS, globals())
 
 __all__ = [
     "BaseContextParallelMetadata",

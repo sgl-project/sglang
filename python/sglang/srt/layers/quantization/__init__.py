@@ -3,51 +3,11 @@
 # Adapted from https://raw.githubusercontent.com/vllm-project/vllm/v0.5.5/vllm/model_executor/layers/quantization/__init__.py
 from __future__ import annotations
 
-from typing import Dict, Type
+from collections.abc import MutableMapping
+import importlib
+from typing import Dict, Tuple, Type
 
-from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
-from sglang.srt.layers.quantization.awq import (
-    AWQConfig,
-    AWQCPUConfig,
-    AWQMarlinConfig,
-    AWQXPUConfig,
-)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.bitsandbytes import BitsAndBytesConfig
-from sglang.srt.layers.quantization.blockwise_int8 import BlockInt8Config
-from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
-    CompressedTensorsConfig,
-)
-from sglang.srt.layers.quantization.fp8 import Fp8Config
-from sglang.srt.layers.quantization.gguf import GGUFConfig
-from sglang.srt.layers.quantization.gptq import (
-    CPUGPTQConfig,
-    GPTQAscendConfig,
-    GPTQConfig,
-    GPTQMarlinConfig,
-    GPTQXPUConfig,
-)
-from sglang.srt.layers.quantization.humming import HummingConfig
-from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4Config
-from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
-from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
-from sglang.srt.layers.quantization.modelopt_quant import (
-    ModelOptFp4Config,
-    ModelOptFp8Config,
-    ModelOptMixedPrecisionConfig,
-)
-from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
-from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
-from sglang.srt.layers.quantization.npu_mxfp4 import Mxfp4W4A8Config
-from sglang.srt.layers.quantization.npu_mxfp4_w4a4 import Mxfp4W4A4Config
-from sglang.srt.layers.quantization.nvfp4_online import NvFp4OnlineConfig
-from sglang.srt.layers.quantization.petit import PetitNvFp4Config
-from sglang.srt.layers.quantization.quark.quark import QuarkConfig
-from sglang.srt.layers.quantization.quark_int4fp8_moe import QuarkInt4Fp8Config
-from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config
-from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config
-from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -62,116 +22,176 @@ from sglang.srt.utils import (
 
 _is_gfx95_supported = is_gfx95_supported()
 
-from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
-
-# Base quantization methods
-BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
-    "inkling2": Inkling2QuantConfig,
-    "fp8": Fp8Config,
-    "mxfp8": Fp8Config,
-    "minimax_m3_nvfp4": MiniMaxM3Nvfp4Config,
-    "blockwise_int8": BlockInt8Config,
-    "modelopt": ModelOptFp8Config,  # Auto-detect, defaults to FP8
-    "modelopt_fp8": ModelOptFp8Config,
-    "modelopt_fp4": ModelOptFp4Config,
-    "nvfp4_online": NvFp4OnlineConfig,
-    "modelopt_mixed": ModelOptMixedPrecisionConfig,
-    "w8a8_int8": W8A8Int8Config,
-    "w8a8_fp8": W8A8Fp8Config,
-    "awq": AWQConfig,
-    "awq_marlin": AWQMarlinConfig,
-    "bitsandbytes": BitsAndBytesConfig,
-    "gguf": GGUFConfig,
-    "gptq_marlin": GPTQMarlinConfig,
-    "moe_wna16": MoeWNA16Config,
-    "compressed-tensors": CompressedTensorsConfig,
-    "w4afp8": W4AFp8Config,
-    "petit_nvfp4": PetitNvFp4Config,
-    "quark": QuarkConfig,
-    "quark_mxfp4": QuarkConfig,
-    "auto-round": AutoRoundConfig,
-    "auto-round-int8": W8A8Int8Config,
-    "modelslim": ModelSlimConfig,
-    "quark_int4fp8_moe": QuarkInt4Fp8Config,
-    "humming": HummingConfig,
-    "mxfp_w4a8": Mxfp4W4A8Config,
-    "mistral5_mx": Mistral5MxConfig,
+_BASE_QUANTIZATION_SPECS: Dict[str, Tuple[str, str]] = {
+    "inkling2": ("sglang.srt.layers.quantization.inkling2", "Inkling2QuantConfig"),
+    "fp8": ("sglang.srt.layers.quantization.fp8", "Fp8Config"),
+    "mxfp8": ("sglang.srt.layers.quantization.fp8", "Fp8Config"),
+    "minimax_m3_nvfp4": (
+        "sglang.srt.layers.quantization.minimax_m3_nvfp4",
+        "MiniMaxM3Nvfp4Config",
+    ),
+    "blockwise_int8": (
+        "sglang.srt.layers.quantization.blockwise_int8",
+        "BlockInt8Config",
+    ),
+    "modelopt": (
+        "sglang.srt.layers.quantization.modelopt_quant",
+        "ModelOptFp8Config",
+    ),  # Auto-detect, defaults to FP8
+    "modelopt_fp8": (
+        "sglang.srt.layers.quantization.modelopt_quant",
+        "ModelOptFp8Config",
+    ),
+    "modelopt_fp4": (
+        "sglang.srt.layers.quantization.modelopt_quant",
+        "ModelOptFp4Config",
+    ),
+    "nvfp4_online": (
+        "sglang.srt.layers.quantization.nvfp4_online",
+        "NvFp4OnlineConfig",
+    ),
+    "modelopt_mixed": (
+        "sglang.srt.layers.quantization.modelopt_quant",
+        "ModelOptMixedPrecisionConfig",
+    ),
+    "w8a8_int8": ("sglang.srt.layers.quantization.w8a8_int8", "W8A8Int8Config"),
+    "w8a8_fp8": ("sglang.srt.layers.quantization.w8a8_fp8", "W8A8Fp8Config"),
+    "awq": ("sglang.srt.layers.quantization.awq", "AWQConfig"),
+    "awq_marlin": ("sglang.srt.layers.quantization.awq", "AWQMarlinConfig"),
+    "bitsandbytes": (
+        "sglang.srt.layers.quantization.bitsandbytes",
+        "BitsAndBytesConfig",
+    ),
+    "gguf": ("sglang.srt.layers.quantization.gguf", "GGUFConfig"),
+    "gptq_marlin": ("sglang.srt.layers.quantization.gptq", "GPTQMarlinConfig"),
+    "moe_wna16": ("sglang.srt.layers.quantization.moe_wna16", "MoeWNA16Config"),
+    "compressed-tensors": (
+        "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors",
+        "CompressedTensorsConfig",
+    ),
+    "w4afp8": ("sglang.srt.layers.quantization.w4afp8", "W4AFp8Config"),
+    "petit_nvfp4": ("sglang.srt.layers.quantization.petit", "PetitNvFp4Config"),
+    "quark": ("sglang.srt.layers.quantization.quark.quark", "QuarkConfig"),
+    "quark_mxfp4": ("sglang.srt.layers.quantization.quark.quark", "QuarkConfig"),
+    "auto-round": ("sglang.srt.layers.quantization.auto_round", "AutoRoundConfig"),
+    "auto-round-int8": ("sglang.srt.layers.quantization.w8a8_int8", "W8A8Int8Config"),
+    "modelslim": (
+        "sglang.srt.layers.quantization.modelslim.modelslim",
+        "ModelSlimConfig",
+    ),
+    "quark_int4fp8_moe": (
+        "sglang.srt.layers.quantization.quark_int4fp8_moe",
+        "QuarkInt4Fp8Config",
+    ),
+    "humming": ("sglang.srt.layers.quantization.humming", "HummingConfig"),
+    "mxfp_w4a8": ("sglang.srt.layers.quantization.npu_mxfp4", "Mxfp4W4A8Config"),
+    "mistral5_mx": ("sglang.srt.layers.quantization.mistral5_mx", "Mistral5MxConfig"),
 }
-
 
 # On XPU the OCP-MoE `Mxfp4Config` path is served by the sgl-kernel-xpu grouped
 # GEMM, which consumes the packed e2m1 + ue8m0 g32 checkpoint layout directly.
 # Other backends without that kernel keep the existing "unknown quantization
 # method" error rather than falling through to a bf16 upcast.
 if is_cpu() or is_cuda() or _is_gfx95_supported or is_xpu():
-    BASE_QUANTIZATION_METHODS.update(
-        {
-            "mxfp4": Mxfp4Config,
-        }
+    _BASE_QUANTIZATION_SPECS["mxfp4"] = (
+        "sglang.srt.layers.quantization.mxfp4",
+        "Mxfp4Config",
     )
-
 
 if is_npu():
-    BASE_QUANTIZATION_METHODS.update(
+    _BASE_QUANTIZATION_SPECS.update(
         {
-            "gptq": GPTQAscendConfig,
+            "gptq": ("sglang.srt.layers.quantization.gptq", "GPTQAscendConfig"),
             # On NPU, `mxfp4` means single-level W4A4 MXFP4 for dense LLM (the
             # upstream `Mxfp4Config` OCP-MoE path is only registered on
-            # cpu/cuda/hip above, so there is no collision here).
-            "mxfp4": Mxfp4W4A4Config,
+            # cpu/cuda/hip/xpu above, so there is no collision here).
+            "mxfp4": (
+                "sglang.srt.layers.quantization.npu_mxfp4_w4a4",
+                "Mxfp4W4A4Config",
+            ),
         }
     )
-
 
 if is_cpu():
     # Plain GPTQ is CUDA-only in name: the kernel is gone, but the Intel AMX
     # path below is untouched. `get_quantization_config` rejects anything
     # missing from this registry before it can consult CPU_QUANTIZATION_METHODS,
     # so the key has to exist here for the CPU path to stay reachable.
-    BASE_QUANTIZATION_METHODS.update(
-        {
-            "gptq": CPUGPTQConfig,
-        }
+    _BASE_QUANTIZATION_SPECS["gptq"] = (
+        "sglang.srt.layers.quantization.gptq",
+        "CPUGPTQConfig",
     )
-
 
 if is_hip():
-    BASE_QUANTIZATION_METHODS.update(
-        {
-            "gptq": GPTQConfig,
-        }
+    _BASE_QUANTIZATION_SPECS["gptq"] = (
+        "sglang.srt.layers.quantization.gptq",
+        "GPTQConfig",
     )
-
 
 if is_xpu():
-    BASE_QUANTIZATION_METHODS.update(
+    _BASE_QUANTIZATION_SPECS.update(
         {
-            "gptq": GPTQXPUConfig,
-            "awq": AWQXPUConfig,
+            "gptq": ("sglang.srt.layers.quantization.gptq", "GPTQXPUConfig"),
+            "awq": ("sglang.srt.layers.quantization.awq", "AWQXPUConfig"),
         }
     )
-
 
 if is_mps():
-    BASE_QUANTIZATION_METHODS.update(
+    _BASE_QUANTIZATION_SPECS.update(
         {
-            "mlx_q4": MlxQuantizationConfig,
-            "mlx_q8": MlxQuantizationConfig,
+            "mlx_q4": ("sglang.srt.layers.quantization.mlx", "MlxQuantizationConfig"),
+            "mlx_q8": ("sglang.srt.layers.quantization.mlx", "MlxQuantizationConfig"),
         }
     )
 
-# subset of above quant methods, supported on CPU
-CPU_QUANTIZATION_METHODS = {
-    "fp8": Fp8Config,
-    "w8a8_int8": W8A8Int8Config,
-    "compressed-tensors": CompressedTensorsConfig,
-    "awq": AWQCPUConfig,
-    "gptq": CPUGPTQConfig,
-    "mxfp4": Mxfp4Config,
-    "auto-round": AutoRoundConfig,
+_CPU_QUANTIZATION_SPECS: Dict[str, Tuple[str, str]] = {
+    "fp8": ("sglang.srt.layers.quantization.fp8", "Fp8Config"),
+    "w8a8_int8": ("sglang.srt.layers.quantization.w8a8_int8", "W8A8Int8Config"),
+    "compressed-tensors": (
+        "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors",
+        "CompressedTensorsConfig",
+    ),
+    "awq": ("sglang.srt.layers.quantization.awq", "AWQCPUConfig"),
+    "gptq": ("sglang.srt.layers.quantization.gptq", "CPUGPTQConfig"),
+    "mxfp4": ("sglang.srt.layers.quantization.mxfp4", "Mxfp4Config"),
+    "auto-round": ("sglang.srt.layers.quantization.auto_round", "AutoRoundConfig"),
 }
 
-QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
+
+class _LazyQuantizationRegistry(MutableMapping):
+    def __init__(self, specs: Dict[str, Tuple[str, str]]):
+        self._specs = dict(specs)
+        self._loaded: Dict[str, Type[QuantizationConfig]] = {}
+
+    def __getitem__(self, key: str) -> Type[QuantizationConfig]:
+        if key not in self._loaded:
+            mod_name, attr = self._specs[key]
+            self._loaded[key] = getattr(importlib.import_module(mod_name), attr)
+        return self._loaded[key]
+
+    def __setitem__(self, key: str, value: Type[QuantizationConfig]) -> None:
+        self._loaded[key] = value
+        self._specs.setdefault(key, ("", ""))
+
+    def __delitem__(self, key: str) -> None:
+        if key not in self._specs and key not in self._loaded:
+            raise KeyError(key)
+        self._specs.pop(key, None)
+        self._loaded.pop(key, None)
+
+    def __iter__(self):
+        return iter(self._specs)
+
+    def __len__(self) -> int:
+        return len(self._specs)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._specs
+
+
+BASE_QUANTIZATION_METHODS = _LazyQuantizationRegistry(_BASE_QUANTIZATION_SPECS)
+CPU_QUANTIZATION_METHODS = _LazyQuantizationRegistry(_CPU_QUANTIZATION_SPECS)
+QUANTIZATION_METHODS = _LazyQuantizationRegistry(_BASE_QUANTIZATION_SPECS)
 
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:

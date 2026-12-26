@@ -17,14 +17,8 @@ import copy
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from transformers import PretrainedConfig, Qwen3Config
-from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+from transformers import PretrainedConfig
 
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
-from sglang.srt.configs.deepseek_v41 import (
-    DeepseekV41Config,
-    normalize_deepseek_v41_config,
-)
 from sglang.srt.configs.dspine import (
     is_dspine_config,
     normalize_dspine_config,
@@ -36,10 +30,8 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
-from sglang.srt.configs.qwen4_exp import (
-    QWEN4_MODEL_TYPES,
-    Qwen4ExpConfig,
-    normalize_qwen4_config_dict,
+from sglang.srt.configs.model_constants import (
+    QWEN4_MODEL_TYPES as _QWEN4_MODEL_TYPES,
 )
 from sglang.srt.configs.speculators import (
     normalize_speculators_qwen3_dense_dspark_config,
@@ -51,6 +43,7 @@ from sglang.srt.utils.hf_transformers_patches import _ensure_gguf_version
 from .common import (
     _CONFIG_REGISTRY,
     AutoConfig,
+    ensure_config_registered,
     _is_deepseek_ocr2_model,
     _is_deepseek_ocr_model,
     _override_v_head_dim_if_zero,
@@ -59,7 +52,6 @@ from .common import (
     gguf_sidecar_dir,
     resolve_runai_obj_uri,
 )
-from .gguf_native import build_gguf_config, has_native_gguf_support
 from .mistral_utils import is_mistral_model, load_mistral_config
 
 # The base and revision that get_config read for each Kev LoRA checkpoint, which
@@ -183,12 +175,21 @@ def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
 
     # The export's auto_map is not an HF AutoConfig entry. Construct the
     # supported decoder locally while preserving the DSpark architecture.
+    from transformers import Qwen3Config
+
     config = Qwen3Config.from_dict(normalized, **unused_kwargs)
     config._name_or_path = str(model)
     return config
 
 
 def _try_load_qwen4_config(model, config_dict, unused_kwargs):
+    if config_dict.get("model_type") not in _QWEN4_MODEL_TYPES:
+        return None
+    from sglang.srt.configs.qwen4_exp import (
+        Qwen4ExpConfig,
+        normalize_qwen4_config_dict,
+    )
+
     normalized = normalize_qwen4_config_dict(config_dict)
     if normalized is None:
         return None
@@ -265,6 +266,8 @@ class HfModelConfigParser(ModelConfigParserBase):
             model, revision=revision, **kwargs
         )
         if is_dspine_config(config_dict, allow_legacy=allow_legacy_dspine):
+            from transformers import Qwen3Config
+
             config = Qwen3Config.from_dict(
                 normalize_dspine_config(config_dict), **unused_kwargs
             )
@@ -282,6 +285,7 @@ class HfModelConfigParser(ModelConfigParserBase):
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:
+            ensure_config_registered(config_dict)
             config = AutoConfig.from_pretrained(
                 model,
                 trust_remote_code=trust_remote_code,
@@ -344,9 +348,11 @@ class HfModelConfigParser(ModelConfigParserBase):
         is_ocr2 = _is_deepseek_ocr2_model(config)
 
         if is_ocr2:
+            from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
             _apply_deepseek_ocr_overrides(config, model)
-        elif isinstance(config, DeepseekV41Config):
+        elif type(config).__name__ == "DeepseekV41Config":
             config._name_or_path = model
         elif config.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
             from sglang.srt.configs.lfm3 import Lfm3Config
@@ -372,7 +378,7 @@ class HfModelConfigParser(ModelConfigParserBase):
             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
             from sglang.srt.configs.mamba2 import Mamba2Config
 
-            if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
+            if config_dict.get("model_type") in _QWEN4_MODEL_TYPES:
                 config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
             elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
@@ -438,11 +444,14 @@ def get_config(
             )
         _ensure_gguf_version()
         gguf_has_sidecar_config = gguf_sidecar_dir(model, "config.json") is not None
-        if not gguf_has_sidecar_config and has_native_gguf_support(model):
-            config = build_gguf_config(model)
-            if model_override_args:
-                config.update(model_override_args)
-            return config
+        if not gguf_has_sidecar_config:
+            from .gguf_native import build_gguf_config, has_native_gguf_support
+
+            if has_native_gguf_support(model):
+                config = build_gguf_config(model)
+                if model_override_args:
+                    config.update(model_override_args)
+                return config
         if not gguf_has_sidecar_config:
             kwargs["gguf_file"] = model
         model = Path(model).parent
@@ -494,7 +503,9 @@ def get_config(
         POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
 
     if model_override_args:
-        if isinstance(config, DeepseekV41Config):
+        if type(config).__name__ == "DeepseekV41Config":
+            from sglang.srt.configs.deepseek_v41 import normalize_deepseek_v41_config
+
             model_override_args = normalize_deepseek_v41_config(model_override_args)
         # A plain update() setattrs a dict-valued override straight onto the
         # config, so '{"text_config": {...}}' on a VLM would replace the whole
@@ -520,6 +531,10 @@ def get_config(
         config.dflash_config = {**config.dflash_config, "block_size": size}
 
     if is_gguf and not gguf_has_sidecar_config:
+        from transformers.models.auto.modeling_auto import (
+            MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+        )
+
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
             raise RuntimeError(
                 f"Can't get gguf config for {config.model_type}. Place a "

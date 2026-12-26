@@ -31,9 +31,6 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
-from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-    parse_ib_device_config,
-)
 from sglang.srt.environ import REMOVED_ENVS, envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
@@ -997,6 +994,10 @@ def validate_ib_devices(device_str: Optional[str]) -> Optional[str]:
     available_devices = set(os.listdir(ib_sysfs_path))
     if len(available_devices) == 0:
         raise RuntimeError(f"No IB devices found in {ib_sysfs_path}")
+
+    from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+        parse_ib_device_config,
+    )
 
     parsed_config = parse_ib_device_config(normalized_input)
     if isinstance(parsed_config, str):

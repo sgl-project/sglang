@@ -1257,7 +1257,10 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
-@torch.compile(dynamic=True)
+from sglang.srt.utils.device import lazy_torch_compile as _lazy_torch_compile
+
+
+@_lazy_torch_compile(dynamic=True)
 def _adjust_top_p_for_top_k(
     scaled_topk_logits: torch.Tensor,
     full_logits: torch.Tensor,

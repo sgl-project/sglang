@@ -39,7 +39,15 @@ from sglang.srt.configs.ernie55 import (
     to_dspark_draft_config,
     to_nextn_draft_config,
 )
-from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.configs.model_constants import INKLING2_ARCHS
+
+
+def _is_dots3_config(cfg) -> bool:
+    from sglang.srt.configs.dots3 import Dots3Config
+
+    return isinstance(cfg, Dots3Config)
+
+
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.nemotron_decision import (
@@ -1474,9 +1482,7 @@ class ModelConfig:
                     projected.quantization_config = None
                     self.quantization = None
 
-        from sglang.srt.configs.dots3 import Dots3Config
-
-        if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
+        if is_draft_model and _is_dots3_config(self.hf_text_config):
             self.hf_config.architectures[0] = (
                 self.hf_text_config.configure_draft_model()
             )
@@ -1901,8 +1907,6 @@ class ModelConfig:
         self.hf_config.context_len = self.context_len
 
     def _derive_model_shapes(self):
-        from sglang.srt.configs.dots3 import Dots3Config
-
         is_dflash_mla_draft = False
         if getattr(self.hf_config, "dflash_config", None):
             from sglang.srt.speculative.dflash_utils import (
@@ -1994,7 +1998,7 @@ class ModelConfig:
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
             self.v_head_dim = self.hf_text_config.v_head_dim
-            if isinstance(self.hf_text_config, Dots3Config):
+            if _is_dots3_config(self.hf_text_config):
                 self.swa_kv_lora_rank = self.hf_text_config.swa_kv_lora_rank
                 self.swa_qk_rope_head_dim = self.hf_text_config.swa_qk_rope_head_dim
             else:

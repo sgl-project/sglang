@@ -7,10 +7,15 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.runtime_context import get_platform
 
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
+
+
+def get_tokenizer(*args: Any, **kwargs: Any) -> Any:
+    from sglang.srt.hf_transformers.tokenizer import get_tokenizer as _get_tokenizer
+
+    return _get_tokenizer(*args, **kwargs)
 
 
 def _require_bfloat16(cfg: Any, hf_config: Any) -> None:

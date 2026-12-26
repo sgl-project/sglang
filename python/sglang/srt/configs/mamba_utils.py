@@ -21,7 +21,7 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.srt.distributed.utils import divide
+from sglang.srt.configs.model_constants import divide
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:

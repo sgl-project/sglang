@@ -8,6 +8,7 @@ from typing import Tuple
 import torch
 
 from sglang.srt.utils import cpu_has_amx_support, get_compiler_backend, is_cpu, is_npu
+from sglang.srt.utils.device import lazy_torch_compile
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
@@ -122,7 +123,7 @@ def apply_rotary_pos_emb_native_eager(
     return q_embed, k_embed
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@lazy_torch_compile(dynamic=True, backend=get_compiler_backend())
 def apply_rotary_pos_emb_native(
     q: torch.Tensor,
     k: torch.Tensor,

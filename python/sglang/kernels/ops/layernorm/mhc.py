@@ -1986,8 +1986,11 @@ def _mhc_post_torch(
     return out.type_as(x)
 
 
+from sglang.srt.utils.device import lazy_dynamo_disable as _lazy_dynamo_disable
+
+
 # CPU ops register fake implementations for torch.compile; keep dispatch traceable on CPU.
-_dynamo_disable = (lambda fn: fn) if _is_cpu else torch._dynamo.disable
+_dynamo_disable = (lambda fn: fn) if _is_cpu else _lazy_dynamo_disable
 
 
 @_dynamo_disable

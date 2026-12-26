@@ -41,7 +41,7 @@ from typing import Iterable, Optional
 import torch
 from torch import Tensor
 
-from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_MAX
+from sglang.srt.configs.model_constants import E2M1_MAX
 from sglang.srt.runtime_context import get_platform
 
 

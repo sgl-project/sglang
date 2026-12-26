@@ -40,7 +40,6 @@ import zmq
 import zmq.asyncio
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
     AbortBroadcastReq,
     AbortConsumedReq,
@@ -75,7 +74,6 @@ from sglang.srt.managers.load_snapshot import (
     unsent_counts_path,
     zmq_reader_owner,
 )
-from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
@@ -485,6 +483,8 @@ class MultiTokenizerRouter:
             )
             self._loop.call_soon_threadsafe(self._register_load_snapshot_reader)
 
+        from sglang.srt.managers.disagg_service import start_disagg_service
+
         self.disaggregation_bootstrap_server = start_disagg_service()
 
         # Worker IPC names for pause/continue broadcasting
@@ -628,6 +628,10 @@ class MultiTokenizerRouter:
                     )
                 finally:
                     if not forwarded:
+                        from sglang.srt.managers.mm_utils import (
+                            discard_shm_features,
+                        )
+
                         discard_shm_features(recv_obj)
             for rid in replay_rids:
                 # Same socket as the generate, so the scheduler sees it after.

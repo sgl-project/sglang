@@ -12,8 +12,6 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     PermuteMethodPool,
 )
-from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmRunnerCore
-from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore, TritonRunnerInput
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     get_moe_a2a_backend,
@@ -26,6 +24,7 @@ from sglang.srt.utils import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
+    from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerInput
     from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput, DispatchOutput
     from sglang.srt.lora.lora_moe_runners import LoRAHooks
@@ -131,6 +130,8 @@ class MoeRunner:
         if custom_factory := _CUSTOM_RUNNER_CORE_FACTORIES.get(runner_backend.value):
             self.runner_core = custom_factory(config)
         elif runner_backend.is_triton():
+            from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore
+
             self.runner_core = TritonRunnerCore(config)
         elif runner_backend.is_ascend():
             from sglang.srt.layers.moe.moe_runner.ascend import AscendRunnerCore
@@ -159,6 +160,10 @@ class MoeRunner:
                 self.runner_core = SailDeepGemmEpRunnerCore(config)
                 self.permute_platform = SAIL_PERMUTE_PLATFORM
             else:
+                from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+                    DeepGemmRunnerCore,
+                )
+
                 self.runner_core = DeepGemmRunnerCore(config)
         elif runner_backend.is_humming():
             from sglang.srt.layers.moe.moe_runner.humming import HummingRunnerCore
@@ -295,6 +300,8 @@ class MoeRunner:
                     _runner_input.topk_output.topk_ids,
                 )
             else:
+                from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerInput
+
                 assert isinstance(_runner_input, TritonRunnerInput), type(_runner_input)
                 hidden_states = _runner_input.hidden_states
                 topk_ids = _runner_input.topk_ids

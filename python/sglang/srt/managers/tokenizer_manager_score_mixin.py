@@ -1,18 +1,18 @@
+from __future__ import annotations
+
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, TypeAlias, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, TypeAlias, Union
 
 import torch
 
-from sglang.srt.configs.model_config import (
-    is_cross_encoding_pooler_model,
-    is_score_and_pool_model,
-)
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
-from sglang.srt.multimodal.media_io import ImageData
+
+if TYPE_CHECKING:
+    from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.runtime_context import get_exec, get_memory, get_schedule, get_serving
 from sglang.srt.utils.rid_utils import expand_base_rid
 
@@ -727,6 +727,8 @@ class TokenizerManagerScoreMixin:
         """
         if not is_generation:
             architectures = self.model_config.hf_config.architectures or []
+            from sglang.srt.configs.model_config import is_score_and_pool_model
+
             if not is_score_and_pool_model(architectures):
                 raise ValueError(
                     "score_extraction_token_id is only supported for "
@@ -1159,6 +1161,10 @@ class TokenizerManagerScoreMixin:
             model_config = self.model_config
             if model_config is not None:
                 archs = getattr(model_config.hf_config, "architectures", []) or []
+                from sglang.srt.configs.model_config import (
+                    is_cross_encoding_pooler_model,
+                )
+
                 if is_cross_encoding_pooler_model(archs):
                     raise ValueError(
                         f"return_pooled_hidden_states is not supported for "

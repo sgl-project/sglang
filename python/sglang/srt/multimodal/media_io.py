@@ -55,7 +55,8 @@ from sglang.srt.multimodal.media_budget import (
     check_decoded_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
-from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
+from sglang.srt.utils import video_decoder as _video_decoder
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -848,7 +849,7 @@ def load_audio(
             mono=mono,
         )
 
-    if _BACKEND == "torchcodec":
+    if _video_decoder._get_backend() == "torchcodec":
         from torchcodec.decoders import AudioDecoder
 
         try:

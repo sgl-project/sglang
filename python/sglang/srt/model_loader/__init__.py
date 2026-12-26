@@ -8,11 +8,23 @@ from typing import TYPE_CHECKING
 
 from torch import nn
 
-from sglang.srt.model_loader.loader import BaseModelLoader, get_model_loader
-from sglang.srt.model_loader.utils import (
-    get_architecture_class_name,
-    get_model_architecture,
-)
+_LAZY_EXPORTS = {
+    "BaseModelLoader": ("sglang.srt.model_loader.loader", "BaseModelLoader"),
+    "get_model_loader": ("sglang.srt.model_loader.loader", "get_model_loader"),
+    "get_architecture_class_name": (
+        "sglang.srt.model_loader.utils",
+        "get_architecture_class_name",
+    ),
+    "get_model_architecture": (
+        "sglang.srt.model_loader.utils",
+        "get_model_architecture",
+    ),
+}
+
+
+from sglang._lazy_import import lazy_exports
+
+__getattr__ = lazy_exports(__name__, _LAZY_EXPORTS, globals())
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -26,7 +38,10 @@ def get_model(
     load_config: LoadConfig,
     device_config: DeviceConfig,
 ) -> nn.Module:
-    from sglang.srt.model_loader.loader import resolve_model_shared_experts
+    from sglang.srt.model_loader.loader import (
+        get_model_loader,
+        resolve_model_shared_experts,
+    )
     from sglang.srt.runtime_context import get_model as get_model_config
 
     # No runner selects this model's values: bind its layout for the build.

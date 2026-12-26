@@ -9,18 +9,18 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 import msgspec
 import torch
 
+if TYPE_CHECKING:
+    from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+    from sglang.srt.state_capturer.base import TopkCaptureOutput
+
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs
-from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
-from sglang.srt.layers.logits_processor import (
-    LogitsProcessorOutput,
-    SamplingMaskOutput,
-)
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
-from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.runtime_context import (
     get_memory,
     get_serving,
@@ -28,7 +28,6 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.utils.device import async_d2h as _async_d2h
 from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
@@ -688,6 +687,11 @@ def get_logprob_from_pp_outputs(
     next_pp_outputs: PPProxyTensors,
 ) -> tuple[LogitsProcessorOutput, list[int], list[int]]:
     """Reconstruct output processing state received from the last PP stage."""
+    from sglang.srt.layers.logits_processor import (
+        LogitsProcessorOutput,
+        SamplingMaskOutput,
+    )
+
     sampling_mask_output = None
     if next_pp_outputs["sampling_mask_token_ids"] is not None:
         sampling_mask_output = SamplingMaskOutput(

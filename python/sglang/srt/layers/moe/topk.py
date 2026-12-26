@@ -126,21 +126,40 @@ def _compile_unless_batch_invariant(**compile_kwargs):
     Deterministic inference needs the eager kernels, whose order is fixed.
     """
 
-    def decorator(fn):
-        compiled = torch.compile(fn, **compile_kwargs)
-        # Also kept out of an outer trace (--enable-torch-compile compiles the whole
-        # forward), which would otherwise inline the eager function and generate kernels.
-        eager = torch.compiler.disable(fn)
+    class _LazyBatchInvariantCallable:
+        def __init__(self, fn):
+            self._fn = fn
+            self._compiled = None
+            self._eager = None
+            functools.update_wrapper(self, fn)
 
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
+        @property
+        def compiled(self):
+            if self._compiled is None:
+                self._compiled = torch.compile(self._fn, **compile_kwargs)
+            return self._compiled
+
+        @compiled.setter
+        def compiled(self, value):
+            self._compiled = value
+
+        @property
+        def eager(self):
+            if self._eager is None:
+                self._eager = torch.compiler.disable(self._fn)
+            return self._eager
+
+        @eager.setter
+        def eager(self, value):
+            self._eager = value
+
+        def __call__(self, *args, **kwargs):
             if is_batch_invariant_mode_enabled():
-                return wrapper.eager(*args, **kwargs)
-            return wrapper.compiled(*args, **kwargs)
+                return self.eager(*args, **kwargs)
+            return self.compiled(*args, **kwargs)
 
-        wrapper.compiled = compiled
-        wrapper.eager = eager
-        return wrapper
+    def decorator(fn):
+        return _LazyBatchInvariantCallable(fn)
 
     return decorator
 

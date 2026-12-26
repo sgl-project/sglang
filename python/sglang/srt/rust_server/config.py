@@ -18,10 +18,6 @@ from sglang.srt.entrypoints.server_utils import (
     build_model_info_fields,
     build_server_info,
 )
-from sglang.srt.entrypoints.v1_loads import (
-    _accelerator_name,
-    _num_accelerators_per_dp_rank,
-)
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
@@ -86,6 +82,11 @@ def _build_server_args(
     from sglang.srt.rust_extensions import load_rust_extension
 
     ext = extension or load_rust_extension("sglang.srt.rust_extensions._server")
+
+    from sglang.srt.entrypoints.v1_loads import (
+        _accelerator_name,
+        _num_accelerators_per_dp_rank,
+    )
 
     sa = resolving_view(scheduler.server_args)
     mc = scheduler.model_config
