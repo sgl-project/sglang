@@ -142,9 +142,6 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
     def _init_draft(self, gpu_id: int, nccl_port: int) -> None:
         raise NotImplementedError
 
-    def draft_model_runners(self) -> tuple:
-        return ()
-
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -898,8 +895,11 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             raise AttributeError(name)
         return getattr(self.target_worker, name)
 
-    def weight_update_runners(self):
-        return [("draft", self.draft_model_runner)]
+    def draft_model_runners(self) -> tuple:
+        return (self.draft_model_runner,)
+
+    def draft_kv_runners(self) -> tuple:
+        return ()
 
     @property
     def spec_v2_attn_backends(self) -> tuple:

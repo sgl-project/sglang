@@ -34,7 +34,9 @@ class TestEagleAdaptiveContext(CustomTestCase):
             init_attention_backend=Mock(
                 side_effect=lambda: self.record("draft_backend")
             ),
-            _capture_cuda_graphs=Mock(side_effect=lambda: self.record("draft_graph")),
+            _capture_cuda_graphs=Mock(
+                side_effect=lambda: self.record("draft_graph", ({}, {}))
+            ),
             draft_attn_backend=object(),
             cuda_graph_runner=object(),
             draft_extend_attn_backend=object(),
@@ -63,9 +65,9 @@ class TestEagleAdaptiveContext(CustomTestCase):
         finally:
             self.assertEqual(self.active.pop(), name)
 
-    def record(self, phase):
+    def record(self, phase, value=None):
         self.observed.append((phase, tuple(self.active)))
-        return object()
+        return object() if value is None else value
 
     def build_states(self, **kwargs):
         self.record("controller")
