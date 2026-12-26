@@ -2445,13 +2445,19 @@ def _dllm_attention_backend(view: Any) -> dict:
     from sglang.srt.dllm.algorithm import get_algorithm_cls
 
     algorithm_cls = get_algorithm_cls(view.dllm_algorithm)
-    if view.attention_backend in algorithm_cls.supported_attention_backends and all(
-        getattr(view, field, None)
-        in (None, *algorithm_cls.supported_attention_backends)
-        for field in ("prefill_attention_backend", "decode_attention_backend")
+    if (
+        not get_platform().is_musa
+        and view.attention_backend in algorithm_cls.supported_attention_backends
+        and all(
+            getattr(view, field, None)
+            in (None, *algorithm_cls.supported_attention_backends)
+            for field in ("prefill_attention_backend", "decode_attention_backend")
+        )
     ):
         return {}
-    if backend := algorithm_cls.required_attention_backend:
+    if not get_platform().is_musa and (
+        backend := algorithm_cls.required_attention_backend
+    ):
         fields = (
             "attention_backend",
             "prefill_attention_backend",
@@ -2477,6 +2483,21 @@ def _dllm_attention_backend(view: Any) -> dict:
                 "Attention backend is overridden to 'ascend' when running on NPU for diffusion LLM inference."
             )
             return {"attention_backend": "ascend"}
+    elif get_platform().is_musa:
+        fields = (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        )
+        overrides = {
+            field: "fa3" for field in fields if getattr(view, field, None) != "fa3"
+        }
+        if overrides:
+            logger.warning(
+                "Attention backend is overridden to 'fa3' when running on MUSA "
+                "for diffusion LLM inference."
+            )
+        return overrides
     elif view.cuda_graph_config.decode.backend != Backend.DISABLED:
         if view.attention_backend != "flashinfer":
             logger.warning(

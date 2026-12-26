@@ -360,6 +360,63 @@ class TestNemotronLabsDiffusionDefaults(CustomTestCase):
         self.assertEqual(declarations, [])
 
 
+class TestDllmAttentionBackend(CustomTestCase):
+    @staticmethod
+    def _overrides(
+        *, is_musa, attention_backend, graph_backend, required_attention_backend=None
+    ):
+        from sglang.srt.arg_groups.overrides import _dllm_attention_backend
+
+        algorithm_cls = SimpleNamespace(
+            supported_attention_backends=(
+                ("triton", "fa4") if required_attention_backend else ()
+            ),
+            required_attention_backend=required_attention_backend,
+        )
+        view = SimpleNamespace(
+            dllm_algorithm="TestAlgorithm",
+            attention_backend=attention_backend,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(backend=graph_backend)
+            ),
+        )
+        with (
+            override_platform(is_hip=False, is_npu=False, is_musa=is_musa),
+            patch(
+                "sglang.srt.dllm.algorithm.get_algorithm_cls",
+                return_value=algorithm_cls,
+            ),
+        ):
+            return _dllm_attention_backend(view)
+
+    def test_musa_uses_fa3_with_or_without_decode_graph(self):
+        """Disabling decode graphs must not leave MUSA dLLM on Triton."""
+        for graph_backend in (Backend.DISABLED, Backend.FULL):
+            with self.subTest(graph_backend=graph_backend):
+                overrides = self._overrides(
+                    is_musa=True,
+                    attention_backend="triton",
+                    graph_backend=graph_backend,
+                    required_attention_backend="triton",
+                )
+                self.assertEqual(
+                    overrides,
+                    {
+                        "attention_backend": "fa3",
+                        "prefill_attention_backend": "fa3",
+                        "decode_attention_backend": "fa3",
+                    },
+                )
+
+    def test_non_musa_decode_graph_keeps_flashinfer_fallback(self):
+        overrides = self._overrides(
+            is_musa=False, attention_backend="fa3", graph_backend=Backend.FULL
+        )
+        self.assertEqual(overrides, {"attention_backend": "flashinfer"})
+
+
 class TestModelOverrideRegistry(_IsolatedRegistry):
     def test_const_then_callables_in_registration_order(self):
         base_module.MODEL_OVERRIDES["FakeForCausalLM"] = {"a": 1}
