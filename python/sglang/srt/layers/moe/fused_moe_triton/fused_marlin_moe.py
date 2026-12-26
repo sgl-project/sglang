@@ -338,6 +338,7 @@ def _fake_fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
@@ -505,6 +506,8 @@ def fused_marlin_moe(
         and gemm1_alpha is None
         and clamp_limit is None
         and not no_combine
+        and not apply_router_weight_on_input
+        and paged_expert_info is None
         and routed_scaling_factor in (None, 1.0)
     ):
         from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
