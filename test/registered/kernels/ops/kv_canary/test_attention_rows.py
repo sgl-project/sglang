@@ -341,6 +341,16 @@ class TestAttentionRows(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "window write slice"):
                     bind(work, replace(rows, stores=None), writes, 5)
 
+        # Without prepared SWA IDs, FlashAttention must not fall back to FULL.
+        meta.swa_page_table = None
+        self.assertIsNone(
+            FlashAttentionBackend.physical_rows(backend, None, sub_pool="swa")
+        )
+        backend.forward_metadata = None
+        self.assertIsNone(
+            FlashAttentionBackend.physical_rows(backend, None, sub_pool="swa")
+        )
+
     def test_draft_clipping_graph_refills_beyond_the_capture_length(self):
         from types import SimpleNamespace
 

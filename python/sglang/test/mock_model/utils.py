@@ -10,7 +10,7 @@ from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
 from sglang.test.kv_canary.violation_log_utils import (
     assert_no_violation_in_log,
-    protected_tokens_by_runner,
+    token_counts_by_runner,
 )
 from sglang.test.test_utils import (
     DEFAULT_MLA_MODEL_NAME_FOR_TEST,
@@ -95,7 +95,7 @@ class MockModelBenchResult:
     def assert_canary_checked(self, runners: Sequence[str] = ("target",)) -> None:
         """Require counter growth during traffic, excluding startup and warmup."""
         out, err = self.workload_start
-        counts = protected_tokens_by_runner(self.stdout[out:] + self.stderr[err:])
+        counts = token_counts_by_runner(self.stdout[out:] + self.stderr[err:])
         for runner in runners:
             samples = counts.get(runner, [])
             if len(samples) < 2 or samples[-1] <= samples[0]:

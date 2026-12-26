@@ -33,14 +33,16 @@ register_amd_ci(est_time=20, suite="extra-a-test-1-gpu-small-amd")
 
 def _make_endpoint(*, device, kernel_kind=CanaryLaunchTag.HEAD_FULL):
     canary_buf = torch.zeros(4, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device)
-    slot_view = torch.zeros(1, dtype=torch.int64, device=device)
+    verify_slot_view = torch.zeros(1, dtype=torch.int64, device=device)
+    write_slot_view = torch.zeros(1, dtype=torch.int64, device=device)
     kernel_view = torch.zeros(1, dtype=torch.int64, device=device)
     enable_chain_position_assert = torch.ones(1, dtype=torch.int32, device=device)
     return CanaryEndpoint(
         kernel_kind=kernel_kind,
         canary_buf=canary_buf,
         real_kv_sources=(),
-        slot_run_counter_view=slot_view,
+        verify_slot_counter_view=verify_slot_view,
+        write_slot_counter_view=write_slot_view,
         kernel_run_counter_view=kernel_view,
         enable_chain_position_assert=enable_chain_position_assert,
     )
@@ -138,7 +140,12 @@ class TestSelfUnitEndpoint(CustomTestCase):
         group = make_band(device=self.device, has_real_kv=True)
         tags = len(CanaryLaunchTag)
         device_state = SimpleNamespace(
-            slot_run_counters=torch.zeros(tags, dtype=torch.int64, device=self.device),
+            verify_slot_counters=torch.zeros(
+                tags, dtype=torch.int64, device=self.device
+            ),
+            write_slot_counters=torch.zeros(
+                tags, dtype=torch.int64, device=self.device
+            ),
             kernel_run_counters=torch.zeros(
                 tags, dtype=torch.int64, device=self.device
             ),
@@ -152,6 +159,14 @@ class TestSelfUnitEndpoint(CustomTestCase):
             def launch(**kwargs):
                 context = kwargs["context"]
                 self.assertIs(context.canary_buf, group.labels)
+                expected_counter = (
+                    device_state.verify_slot_counters
+                    if kernel == "verify"
+                    else device_state.write_slot_counters
+                )[context.kernel_kind.value : context.kernel_kind.value + 1]
+                self.assertEqual(
+                    context.slot_run_counter.data_ptr(), expected_counter.data_ptr()
+                )
                 if kernel == "write":
                     head = context.kernel_kind.canary_pass is CanaryPass.HEAD
                     self.assertEqual(kwargs["enable_write_input_assert"], head)

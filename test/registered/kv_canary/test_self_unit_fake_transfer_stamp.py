@@ -24,6 +24,7 @@ from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.kv_canary.runner_test_base import slot_counts
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -203,6 +204,8 @@ class _FakeTransferStampCases:
         self._assert_stamped_rows()
         # Window slots 1..N hold the retained tail. Row 0 seeds its chain.
         count = len(self.tokens) - self.kept_from
+        # Only SWA TAIL skips the evicted prefix. The other three passes cover every token.
+        self.assertEqual(slot_counts(manager), (0, 3 * len(self.tokens) + count))
         self.assertFalse(bool(self.window.labels[count + 1 :].any()))
 
     def test_a_row_missing_inside_the_kept_tail_is_still_reported(self):

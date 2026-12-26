@@ -438,6 +438,8 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             (active, (None, None, active), marker, marker),
             (active, (active, active, active), marker, marker),
             (active, (late, active, active), marker, None),
+            (active, (active, late, active), marker, None),
+            (active, (active, active, late), marker, None),
             (active, (active, active, active), None, None),
         ):
             with self.subTest(
@@ -453,6 +455,17 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 self.assertEqual(len(staged), 1)
                 worker._finish_staged_reads()
                 self.assertIs(target.shared_read_done_event, expected)
+
+        # A draft marker cannot replace a missing target event.
+        graph.runners[-1].canary_read_done = marker
+        target.shared_read_done_event = None
+        worker._finish_staged_reads()
+        self.assertIsNone(target.shared_read_done_event)
+
+        graph.runners[-1] = None
+        target.shared_read_done_event = target_event
+        worker._finish_staged_reads()
+        self.assertIsNone(target.shared_read_done_event)
 
     def test_pp_tail_draft_invalidates_prior_draft_extend_read_done_event(self):
         """Under PP+EAGLE, draft_extend publishes shared_read_done_event before

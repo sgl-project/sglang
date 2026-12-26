@@ -424,6 +424,9 @@ class TestKvCanaryReadFence(CustomTestCase):
                 self._read_end(declared, canary=canary), SharedReadEnds.IN_REPLAY
             )
 
+        for declared in (SharedReadEnds.POST_REPLAY, SharedReadEnds.UNKNOWN):
+            self.assertIs(self._read_end(declared, canary=canary), declared)
+
     def test_missing_marker_defers_a_canary_reader_until_replay_ends(self):
         canary = SimpleNamespace(reads_shared_tables_after_forward=False)
         for declared in (SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY):

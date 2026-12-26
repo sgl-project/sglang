@@ -8,7 +8,7 @@ from sglang.srt.kv_canary.config import CanaryMode
 from sglang.test.kv_canary.mode_config import _MODE_CONFIGS, _ModeConfig
 from sglang.test.kv_canary.utils import build_canary_server_args, post_parallel_generate
 from sglang.test.kv_canary.violation_assert_mixin import CanaryViolationAssertMixin
-from sglang.test.kv_canary.violation_log_utils import protected_tokens_by_runner
+from sglang.test.kv_canary.violation_log_utils import token_counts_by_runner
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
@@ -50,7 +50,7 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
             cls.launch_all()
 
     def assert_clean_transfer(self, *, distinct_prompts: bool = False) -> list[dict]:
-        sides = ("prefill", "decode")
+        counters = {"prefill": "write_tokens", "decode": "verify_tokens"}
         runners = (
             ("target", "draft") if self.model_mode == "eagle_mock" else ("target",)
         )
@@ -60,18 +60,20 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
             size = self.prefill_tp_size if side == "prefill" else self.decode_tp_size
             # Single-rank servers omit the TP prefix.
             return [
-                protected_tokens_by_runner(log, tp_rank=rank if size > 1 else None)
+                token_counts_by_runner(
+                    log, counter=counters[side], tp_rank=rank if size > 1 else None
+                )
                 for rank in range(size)
             ]
 
-        before = {side: counts_by_rank(side) for side in sides}
+        before = {side: counts_by_rank(side) for side in counters}
         results = self.send_parallel_short_requests(
             n=4, distinct_prompts=distinct_prompts
         )
         # Stats arrive one forward late. Flush the test batch even when all
         # prompts fit in one prefill, and exclude the pending warmup sample.
         self.send_parallel_short_requests(n=1, max_new_tokens=2, distinct_prompts=True)
-        for side in sides:
+        for side in counters:
             self.assert_no_violation(side=side)
             for rank, counts in enumerate(counts_by_rank(side)):
                 for runner in runners:
@@ -79,7 +81,7 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
                     samples = counts.get(runner, [])[start:]
                     self.assertTrue(
                         len(samples) >= 2 and samples[-1] > samples[0],
-                        f"{side} TP{rank} {runner} protected tokens did not increase: {samples}",
+                        f"{side} TP{rank} {runner} {counters[side]} did not increase: {samples}",
                     )
         return results
 

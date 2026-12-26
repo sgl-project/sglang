@@ -11,7 +11,7 @@ from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.violation_log_utils import (
     assert_no_violation_in_log,
-    protected_tokens_by_runner,
+    token_counts_by_runner,
 )
 from sglang.test.mock_model.utils import (
     MOCK_MLA_MODEL_ARGS,
@@ -124,10 +124,11 @@ class _MockModelPDBase(PDDisaggregationServerBase):
             log = stdout.getvalue() + stderr.getvalue()
             assert_no_violation_in_log(log)
             # Even with warmup skipped, the health probe can protect a token.
-            counts = protected_tokens_by_runner(log).get("target", [])
+            counter = "write_tokens" if side == "prefill" else "verify_tokens"
+            counts = token_counts_by_runner(log, counter=counter).get("target", [])
             self.assertTrue(
                 len(counts) >= 2 and counts[-1] > counts[0],
-                f"{side} target protected tokens did not increase: {counts}",
+                f"{side} target {counter} did not increase: {counts}",
             )
 
 

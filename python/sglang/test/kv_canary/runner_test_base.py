@@ -118,6 +118,15 @@ def make_manager(
     )
 
 
+def slot_counts(manager: CanaryManager) -> tuple[int, int]:
+    """Synchronize and read cumulative verification and write counts for tests."""
+    state = manager._device_state
+    return (
+        state.verify_slot_counters.sum().item(),
+        state.write_slot_counters.sum().item(),
+    )
+
+
 class CanaryManagerTestCase(CustomTestCase):
     def setUp(self) -> None:
         self.device = DEFAULT_DEVICE
