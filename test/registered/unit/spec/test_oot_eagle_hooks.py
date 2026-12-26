@@ -3,8 +3,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.srt.arg_groups.speculative_hook import _check_oot_speculative_algorithm
+from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -41,10 +42,19 @@ def _platform(
 
 
 class TestOOTEagleAlgorithmGate(CustomTestCase):
-    def test_unsupported_out_of_tree_platform_is_rejected(self):
-        with patch(f"{HOOK_MODULE}.current_platform", _platform(supported=False)):
-            with self.assertRaisesRegex(ValueError, "EAGLE speculative decoding"):
-                _check_oot_speculative_algorithm(algorithm="EAGLE", device="custom")
+    def test_unsupported_algorithm_is_rejected_after_alias_resolution(self):
+        for out_of_tree in (True, False):
+            with self.subTest(out_of_tree=out_of_tree):
+                platform = _platform(out_of_tree=out_of_tree, supported=False)
+                args = ServerArgs(
+                    model_path="dummy", device="cuda", speculative_algorithm="NEXTN"
+                )
+                with patch(f"{HOOK_MODULE}.current_platform", platform):
+                    with self.assertRaisesRegex(
+                        ValueError, "EAGLE speculative decoding"
+                    ):
+                        handle_speculative_decoding(args)
+                platform.supports_speculative_algorithm.assert_called_once_with("EAGLE")
 
 
 class TestOOTSpecGraphRunnerSelection(CustomTestCase):

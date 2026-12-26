@@ -1653,9 +1653,18 @@ class SchedulerDisaggregationPrefillMixin:
                             self._apply_war_barrier()
                             war_barrier_pending = False
                         if pump_hicache:
+                            before_prefetch = len(self.tree_cache.ongoing_prefetch)
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
+                            if (
+                                self.enable_continuous_input_polling
+                                and skip_batch_creation
+                                and self.waiting_queue
+                                and len(self.tree_cache.ongoing_prefetch)
+                                < before_prefetch
+                            ):
+                                skip_batch_creation = False
                         self._yield_gil_if_needed()
                         continue
                 # Process the oldest batch result.

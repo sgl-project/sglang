@@ -229,6 +229,18 @@ Please consult the documentation below and [server_args.py](https://github.com/s
 `--host` defaults to `127.0.0.1`. Before binding to `0.0.0.0` or exposing the port beyond a trusted network, set `--api-key`: without it, anyone who can reach the port can send requests. Set `--admin-api-key` only if you need the control endpoints it unlocks (weight updates, LoRA loading, profiling), and keep it separate from `--api-key`.
 </Warning>
 
+On the Rust frontend `--port` is always plaintext, and every `--ssl-*` flag configures the `--ssl-port` listener:
+
+| Flags | `--port` | `--ssl-port` |
+|---|---|---|
+| no `--ssl-*` flag | plaintext | not served |
+| `--ssl-port` with `--ssl-certfile` and `--ssl-keyfile` (`--ssl-client-auth none`, the default) | plaintext | HTTPS, no client certificate requested |
+| plus `--ssl-client-auth required`, `--ssl-ca-certs` and `--ssl-allowed-client-identities` | plaintext | HTTPS; the client certificate must chain to the CA and carry an allowed identity (`*` alone: any certificate from the CA) |
+| plus `--plaintext-listener-routes probe` | to other hosts only probes, `/metrics`, the PD bootstrap registry and the DP relay; this host keeps every route | as above |
+| `--ssl-certfile` without `--ssl-port` | refused at startup | not served |
+
+The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--ssl-keyfile` serve HTTPS on `--port`, and it refuses `--ssl-port` and `--ssl-client-auth required`.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "25%"}} />
@@ -330,6 +342,30 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-port`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Serve every route over TLS on this port, beside `--port`, which stays plaintext. Every `--ssl-*` flag configures this listener: `--ssl-certfile` and `--ssl-keyfile` (which may name one PEM holding both), `--enable-ssl-refresh`, and `--ssl-client-auth` with `--ssl-ca-certs` and `--ssl-allowed-client-identities`. Like `--port`, a DP rank's listener adds its port offset. Rust frontend (SGLANG_RUST_SERVER=1) only for now: the Python frontend keeps its legacy TLS on `--port` from `--ssl-certfile` and `--ssl-keyfile`, and the Rust frontend refuses those without `--ssl-port`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-client-auth`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The client certificate `--ssl-port` asks for. 'none': plain HTTPS, no client certificate requested. 'required': every client must present a certificate that chains to `--ssl-ca-certs` and carries one of `--ssl-allowed-client-identities`. Rust frontend only for now.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>required</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--ssl-allowed-client-identities`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The client identities `--ssl-client-auth` required accepts, compared exactly, and needs. By default a client certificate's identities are its URI SANs without their query; a model package may read them its own way. Engines that call each other's TLS listeners present their own `--ssl-certfile`, so list their identities too. The single value '*' accepts any client certificate that chains to `--ssl-ca-certs`: use it only with a private CA that signs nothing but your serving fleet, since with a company-wide CA it admits any holder of a certificate.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: List[str]</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--plaintext-listener-routes`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>What the plaintext `--port` listener serves to peers on other hosts. 'all': every route. 'probe' (requires `--ssl-port` with `--ssl-client-auth` required, refuses `--grpc-port`): only health probes, /metrics, the PD bootstrap registry and the DP relay; every other route answers 403 and is served on `--ssl-port`. Peers on this host (loopback) get every route either way.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`all`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>all</code>, <code>probe</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-http-worker-reuseport`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Give each Uvicorn HTTP worker its own SO_REUSEPORT listener.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
@@ -387,7 +423,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-dtype`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Data type for kv cache storage. "auto" resolves per model and hardware: the model data type, unless the checkpoint declares an FP8 KV cache or the model sets its own default. On CUDA, DeepSeek sparse-attention (DSA) models resolve to fp8_e4m3 on SM100 and newer when the checkpoint allows FP8 KV and has no attention sinks, and to bfloat16 otherwise. Pin a dtype when comparing precision. "bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and "fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported by the FA4 backend. "nvfp4" selects the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" selects the MX-style block-size-16 FP4 E2M1 KV cache recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "int8" stores the DSA MLA KV as a packed INT8 record and is supported for DSA models on Ascend A2 NPUs only. Out-of-tree platform plugins can register further values for KV cache formats that only their KV pool implements; in-tree platforms reject them.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Data type for kv cache storage. "auto" resolves per model and hardware: the model data type, unless the checkpoint declares an FP8 KV cache or the model sets its own default. On CUDA, DeepSeek sparse-attention (DSA) models resolve to fp8_e4m3 on SM100 and newer when the checkpoint allows FP8 KV and has no attention sinks, and to bfloat16 otherwise. Pin a dtype when comparing precision. "bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and "fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported by the FA4 backend. "nvfp4" selects the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" selects the MX-style block-size-16 FP4 E2M1 KV cache recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. On Ascend NPUs, "int8" stores the DSA MLA KV as a packed INT8 record and is supported only for DSA models on A2. On Cambricon MLUs, "int8" is supported for MHA, GQA, and dense MLA. Out-of-tree platform plugins can register further values for KV cache formats that only their KV pool implements; in-tree platforms reject them.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>fp8_e5m2</code>, <code>fp8_e4m3</code>, <code>mxfp8</code>, <code>bf16</code>, <code>bfloat16</code>, <code>int8</code>, <code>nvfp4</code>, <code>fp4_mx_block16</code>, and values registered by platform plugins</td>
     </tr>
@@ -3006,7 +3042,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dense-dwdp-size`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP group size for the dense weights (attention projections, shared experts): each rank keeps 1/N and gathers a layer over NVLink before it runs. Kimi-K3 PD prefill with attention DP only; must divide the attention-DP size.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP group size for the dense weights (attention projections, shared experts): each rank keeps 1/N and gathers a layer via NVLink (CUDA) or CANN VMM (Ascend NPU) before it runs. Kimi-K3 PD prefill with attention DP only; must divide the attention-DP size.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
@@ -3858,7 +3894,7 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-preprocess-cache-size-mb`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Python frontend only. Host memory budget in MiB for preprocessed media (decoded and patchified images), keyed by the media bytes and every setting that changes the result. Unset selects a model default (256 MiB for Kimi-K3 and Muse Spark, off for others); 0 disables it. Split across tokenizer workers; counts the bytes of the stored tensors. Single-frame Qwen-VL images (4× smaller than BF16, 8× smaller than FP32) and DeepSeek-V4.1 images (2× smaller than BF16) are stored as lossless packed <code>uint8</code> patches and unpacked on the encoder device. Used by the Qwen-VL family, Kimi-K3, Muse Spark and DeepSeek-V4.1. See <a href="/docs/advanced_features/vlm_performance_tuning#sizing-the-preprocess-cache">VLM Serving &amp; Performance Tuning</a> for sizing guidance.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Python frontend only. Host memory budget in MiB for preprocessed media (decoded and patchified images), keyed by the media bytes and every setting that changes the result. Unset selects a model default (256 MiB for Kimi-K3 and Muse Spark, off for others); 0 disables it. Split across tokenizer workers; counts the bytes of the stored tensors. Single-frame Qwen-VL images (4× smaller than BF16, 8× smaller than FP32) and DeepSeek-V4.1 images (2× smaller than BF16) are stored as lossless packed <code>uint8</code> patches and unpacked on the encoder device. On single-node single-tokenizer-worker colocated Linux deployments with CPU shared-memory transport, admitted CPU features are promoted once into read-only `/dev/shm` files (capped at 25% of `/dev/shm`, mapped 1x across all TP scheduler ranks, and cleared on `/flush_cache`) so repeat hits send only a small reference with zero per-request `/dev/shm` copy. Used by the Qwen-VL family, Kimi-K3, Muse Spark and DeepSeek-V4.1. See <a href="/docs/advanced_features/vlm_performance_tuning#sizing-the-preprocess-cache">VLM Serving &amp; Performance Tuning</a> for sizing guidance.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
