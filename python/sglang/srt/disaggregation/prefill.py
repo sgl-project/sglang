@@ -1755,16 +1755,28 @@ class SchedulerDisaggregationPrefillMixin:
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
+        carries_fn = getattr(self.spec_algorithm, "carries_draft_hidden_states", None)
+        if carries_fn is not None:
+            model_config = getattr(self, "model_config", None)
+            carries_draft_hidden_states = carries_fn(
+                getattr(model_config, "hf_config", None)
+            )
+        else:
+            carries_draft_hidden_states = self.spec_algorithm.is_eagle()
         draft_topk_p = None
         draft_topk_index = None
         draft_hidden_states = None
         draft_dsa_topk_indices = None
-        if self.spec_algorithm.is_eagle() and result.next_draft_input is not None:
-            buffers = self.disagg_metadata_buffers
+        if carries_draft_hidden_states and result.next_draft_input is not None:
+            buffers = getattr(self, "disagg_metadata_buffers", None)
             metadata_on_device = (
                 isinstance(buffers, MetadataBuffers) and buffers.on_device
             )
-            draft_host = None if metadata_on_device else result.prefill_draft_host
+            draft_host = (
+                None
+                if metadata_on_device
+                else getattr(result, "prefill_draft_host", None)
+            )
             if draft_host is not None:
                 draft_topk_p = draft_host.topk_p
                 draft_topk_index = draft_host.topk_index
@@ -1772,35 +1784,45 @@ class SchedulerDisaggregationPrefillMixin:
                 draft_dsa_topk_indices = draft_host.dsa_topk_indices
             elif any(req is not batch.chunked_req for req in batch.reqs):
                 draft_input = result.next_draft_input
-                if metadata_on_device:
-                    draft_topk_p = draft_input.topk_p
-                    draft_topk_index = draft_input.topk_index
-                    draft_hidden_states = draft_input.hidden_states
-                    draft_dsa_topk_indices = draft_input.dsa_topk_indices
-                    if draft_hidden_states.device.type not in ("cpu", "meta"):
-                        stream = torch.get_device_module(
-                            draft_hidden_states.device
-                        ).current_stream()
-                        for tensor in (
-                            draft_topk_p,
-                            draft_topk_index,
-                            draft_hidden_states,
-                            draft_dsa_topk_indices,
-                        ):
-                            if tensor is not None:
-                                tensor.record_stream(stream)
-                else:
-                    draft_topk_p = draft_input.topk_p.to("cpu", non_blocking=False)
-                    draft_topk_index = draft_input.topk_index.to(
-                        "cpu", non_blocking=False
-                    )
-                    draft_hidden_states = draft_input.hidden_states.to(
-                        "cpu", non_blocking=False
-                    )
-                    if draft_input.dsa_topk_indices is not None:
-                        draft_dsa_topk_indices = draft_input.dsa_topk_indices.to(
+                if (
+                    draft_input.hidden_states is not None
+                    and draft_input.hidden_states.shape[-1] > 0
+                ):
+                    is_eagle = self.spec_algorithm.is_eagle()
+                    dsa_topk = getattr(draft_input, "dsa_topk_indices", None)
+                    if metadata_on_device:
+                        if is_eagle:
+                            draft_topk_p = draft_input.topk_p
+                            draft_topk_index = draft_input.topk_index
+                        draft_hidden_states = draft_input.hidden_states
+                        draft_dsa_topk_indices = dsa_topk
+                        if draft_hidden_states.device.type not in ("cpu", "meta"):
+                            stream = torch.get_device_module(
+                                draft_hidden_states.device
+                            ).current_stream()
+                            for tensor in (
+                                draft_topk_p,
+                                draft_topk_index,
+                                draft_hidden_states,
+                                draft_dsa_topk_indices,
+                            ):
+                                if tensor is not None:
+                                    tensor.record_stream(stream)
+                    else:
+                        if is_eagle:
+                            draft_topk_p = draft_input.topk_p.to(
+                                "cpu", non_blocking=False
+                            )
+                            draft_topk_index = draft_input.topk_index.to(
+                                "cpu", non_blocking=False
+                            )
+                        draft_hidden_states = draft_input.hidden_states.to(
                             "cpu", non_blocking=False
                         )
+                        if dsa_topk is not None:
+                            draft_dsa_topk_indices = dsa_topk.to(
+                                "cpu", non_blocking=False
+                            )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1898,8 +1920,10 @@ class SchedulerDisaggregationPrefillMixin:
                     self.disagg_prefill_transfer_queue,
                 )
                 if draft_hidden_states is not None:
-                    req.output_topk_p = draft_topk_p[i].clone()
-                    req.output_topk_index = draft_topk_index[i].clone()
+                    if draft_topk_p is not None:
+                        req.output_topk_p = draft_topk_p[i].clone()
+                    if draft_topk_index is not None:
+                        req.output_topk_index = draft_topk_index[i].clone()
                     req.hidden_states_tensor = draft_hidden_states[i].clone()
                     if draft_dsa_topk_indices is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices[i].clone()

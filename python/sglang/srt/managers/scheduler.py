@@ -1993,7 +1993,7 @@ class Scheduler(
             corrector_context = getattr(self.draft_worker, "corrector_context", None)
             corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
 
-        if self.spec_algorithm.carries_draft_hidden_states():
+        if self.spec_algorithm.carries_draft_hidden_states(self.model_config.hf_config):
             # Derive the rank-uniform PD wire schema from config because only the
             # last prefill PP stage owns a draft runner.
             draft_model_config = ModelConfig.from_server_args(
@@ -3582,6 +3582,15 @@ class Scheduler(
         )
 
     def init_request_retirer(self) -> None:
+        spec_algorithm = getattr(self, "spec_algorithm", None)
+        model_config = getattr(self, "model_config", None)
+        has_unbacked_draft_state = bool(
+            spec_algorithm is not None
+            and spec_algorithm.is_dspark()
+            and spec_algorithm.carries_draft_hidden_states(
+                getattr(model_config, "hf_config", None)
+            )
+        )
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
             beam_coordinator=self.beam_coordinator,
@@ -3590,6 +3599,7 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            has_unbacked_draft_state=has_unbacked_draft_state,
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
