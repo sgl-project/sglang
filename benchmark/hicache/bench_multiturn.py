@@ -1,10 +1,12 @@
 import argparse
 import asyncio
 import json
+import math
 import queue
 import random
 import threading
 import time
+from collections import deque
 from datetime import datetime
 
 import numpy as np
@@ -147,6 +149,12 @@ def parse_args():
         help="Length of the sub question input for each request, if set 0 use request_length",
     )
     parser.add_argument(
+        "--think-time",
+        type=float,
+        default=0.0,
+        help="Minimum seconds each client waits after a response before its next turn.",
+    )
+    parser.add_argument(
         "--ready-queue-policy",
         type=str,
         default="random",
@@ -192,6 +200,8 @@ def parse_args():
         "'openai' for OpenAI-compatible /v1/chat/completions endpoint.",
     )
     args = parser.parse_args()
+    if not math.isfinite(args.think_time) or args.think_time < 0:
+        parser.error("--think-time must be finite and non-negative")
     if args.extra_request_body is not None:
         if args.api_format != "openai":
             parser.error("--extra-request-body requires --api-format openai")
@@ -230,17 +240,28 @@ class ReadyQueue:
     Thread-safe queue that can pop requests in different orders based on given policy.
     """
 
-    def __init__(self, init_requests=None, policy="random"):
+    def __init__(self, init_requests=None, policy="random", think_time=0.0):
         self.lock = threading.Lock()
         self.requests = init_requests or []
         self.policy = policy
+        self.think_time = think_time
+        self.waiting = deque()
 
-    def append(self, item):
+    def append(self, item, completed_at):
         with self.lock:
-            self.requests.append(item)
+            if self.think_time:
+                # A fixed delay preserves the response queue's completion order.
+                self.waiting.append((completed_at + self.think_time, item))
+            else:
+                self.requests.append(item)
 
     def pop(self):
         with self.lock:
+            if self.waiting:
+                now = time.perf_counter()
+                while self.waiting and self.waiting[0][0] <= now:
+                    _, item = self.waiting.popleft()
+                    self.requests.append(item)
             if not self.requests:
                 return None
             if self.policy == "random":
@@ -403,7 +424,9 @@ class WorkloadGenerator:
                 for i in range(args.num_clients)
             }
         self.ready_queue = ReadyQueue(
-            init_requests=init_requests, policy=args.ready_queue_policy
+            init_requests=init_requests,
+            policy=args.ready_queue_policy,
+            think_time=args.think_time,
         )
         self.candidate_inputs = self.candidate_inputs[args.num_clients :]
 
@@ -439,8 +462,9 @@ class WorkloadGenerator:
         client_id, payload = item
         try:
             response = await self.request_func(payload, self.url, self.pbar)
+            response.completed_at = time.perf_counter()
             if self.pbar.n == self.pbar.total:
-                self.finished_time = time.perf_counter()
+                self.finished_time = response.completed_at
             self.response_queue.put((client_id, response))
         except Exception as e:
             print(f"Request failed for client {client_id}: {e}")
@@ -565,9 +589,9 @@ class WorkloadGenerator:
                             ),
                         )
                     if self.enable_round_barrier:
-                        next_round_reqs.append(new_req)
+                        next_round_reqs.append((new_req, response.completed_at))
                     else:
-                        self.ready_queue.append(new_req)
+                        self.ready_queue.append(new_req, response.completed_at)
 
                 # Barrier logic: release next round when all clients for
                 # current barrier round have completed
@@ -585,8 +609,8 @@ class WorkloadGenerator:
                         )
                         self._send_heartbeat(input_len=100, output_len=100)
                         time.sleep(10)
-                        for req in next_round_reqs:
-                            self.ready_queue.append(req)
+                        for req, completed_at in next_round_reqs:
+                            self.ready_queue.append(req, completed_at)
                         next_round_reqs = []
                         current_barrier_round += 1
                         barrier_round_completed = 0
