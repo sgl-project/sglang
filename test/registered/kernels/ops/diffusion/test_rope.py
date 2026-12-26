@@ -633,5 +633,23 @@ def test_ltx2_split_rotary_matches_eager(seq_len, layout):
     torch.testing.assert_close(out, _ltx2_split_rope_reference(x, cos, sin))
 
 
+@pytest.mark.parametrize("unsupported", ["x", "cos", "sin"])
+def test_ltx2_split_rotary_rejects_unsupported_layouts(unsupported):
+    """The kernel assumes contiguous x and unit innermost cos/sin strides."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.randn(1, 4, 64, device=device, dtype=torch.bfloat16)
+    cos = torch.randn(1, 2, 4, 16, device=device, dtype=torch.bfloat16)
+    sin = torch.randn(1, 2, 4, 16, device=device, dtype=torch.bfloat16)
+    if unsupported == "x":
+        x = torch.randn(1, 4, 192, device=device, dtype=torch.bfloat16)[:, :, :64]
+    elif unsupported == "cos":
+        cos = torch.randn(1, 2, 4, 32, device=device, dtype=torch.bfloat16)[..., ::2]
+    else:
+        sin = torch.randn(1, 2, 4, 32, device=device, dtype=torch.bfloat16)[..., ::2]
+
+    with pytest.raises(ValueError, match="requires contiguous x"):
+        apply_ltx2_split_rotary_emb(x, cos, sin)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
