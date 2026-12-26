@@ -456,6 +456,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+    run_hook(validate_mega_moe_token_budget_for_model, server_args)
     run_hook(validate_oot_megakernel, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
