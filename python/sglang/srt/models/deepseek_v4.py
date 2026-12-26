@@ -4637,7 +4637,9 @@ class DeepseekV4Model(nn.Module):
                 gate_basis = getattr(self, "engram_gate_basis", None)
                 if hoisted_engram_kv is not None:
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
-                    torch.cuda.current_stream().wait_event(kv_ready)
+                    current_stream = torch.cuda.current_stream()
+                    current_stream.wait_event(kv_ready)
+                    kv.record_stream(current_stream)
                     hidden_states = engram.gate(
                         state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
                     )
