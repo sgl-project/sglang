@@ -3,8 +3,6 @@ import math
 from typing import Any, List, Optional, Tuple, Union
 
 import torch
-from mistral_common.protocol.instruct.messages import ImageChunk
-from mistral_common.tokens.tokenizers.image import ImageEncoder
 from PIL import Image
 from transformers import PreTrainedTokenizerBase
 from transformers.models.pixtral.image_processing_pixtral import (
@@ -82,16 +80,18 @@ class PixtralProcessor(BaseMultimodalProcessor):
             self._img_break_id,
             self._img_end_id,
         } - {None, tokenizer.unk_token_id}
-        self._mistral_common_image_encoder = mistral_common_image_encoder(tokenizer)
+        encoder = mistral_common_image_encoder(tokenizer)
+        self._mistral_common_image_encoder = encoder
         # The tokenizer's encoder only renders placeholders; this one computes pixels.
-        self._mistral_common_pixel_encoder = (
-            None
-            if self._mistral_common_image_encoder is None
-            else ImageEncoder(
-                self._mistral_common_image_encoder.image_config,
-                self._mistral_common_image_encoder.special_ids,
+        if encoder is not None:
+            from mistral_common.tokens.tokenizers.image import ImageEncoder
+
+            self._mistral_common_pixel_encoder = ImageEncoder(
+                encoder.image_config,
+                encoder.special_ids,
             )
-        )
+        else:
+            self._mistral_common_pixel_encoder = None
         tokenizer.add_special_tokens(
             {
                 "pad_token": getattr(hf_config, "pad_token", self.PAD_TOKEN),
@@ -185,7 +185,9 @@ class PixtralProcessor(BaseMultimodalProcessor):
         ret = super().process_mm_data(input_text, images=images, **kwargs)
         if mistral_common_images is not None:
             ret["pixel_values"] = self._mistral_common_pixel_values(
-                mistral_common_images, ret["pixel_values"], ret["image_sizes"]
+                images=mistral_common_images,
+                pixel_values=ret["pixel_values"],
+                image_sizes=ret["image_sizes"],
             )
         return ret
 
@@ -195,19 +197,20 @@ class PixtralProcessor(BaseMultimodalProcessor):
         pixel_values: torch.Tensor,
         image_sizes: Any,
     ) -> torch.Tensor:
-        """mistral-common's resize and normalization, written into the HF processor's
-        padded [num_images, 3, height, width] layout (Mistral's reference preprocessing)."""
+        from mistral_common.protocol.instruct.messages import ImageChunk
+
         pixels = pixel_values.clone()
         for idx, (image, size) in enumerate(zip(images, image_sizes, strict=True)):
             encoded = torch.from_numpy(
                 self._mistral_common_pixel_encoder(ImageChunk(image=image)).image
             )
             height, width = (int(v) for v in size)
-            if tuple(encoded.shape) != (3, height, width):
+            if encoded.shape != (3, height, width):
                 raise ValueError(
                     f"mistral-common pixels {tuple(encoded.shape)} do not match the "
                     f"image grid (3, {height}, {width})"
                 )
+            # Keep HF padding untouched for slots outside the image grid.
             pixels[idx, :, :height, :width] = encoded.to(pixels)
         return pixels
 

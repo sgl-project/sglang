@@ -127,19 +127,25 @@ class TestPixtralProcessor(CustomTestCase):
             torch.from_numpy(encoder(ImageChunk(image=image)).image) for image in images
         ]
         image_sizes = [list(pixels.shape[1:]) for pixels in expected]
-        processor_pixels = torch.full((2, 3, 84, 112), 7.0)
+        max_h = max(h for h, _ in image_sizes)
+        max_w = max(w for _, w in image_sizes)
+        processor_pixels = torch.full((len(images), 3, max_h, max_w), 7.0)
 
         pixels = processor._mistral_common_pixel_values(
-            images, processor_pixels, image_sizes
+            images=images,
+            pixel_values=processor_pixels,
+            image_sizes=image_sizes,
         )
 
-        for idx, ((height, width), want) in enumerate(zip(image_sizes, expected)):
-            torch.testing.assert_close(pixels[idx, :, :height, :width], want)
+        for actual, (height, width), want in zip(pixels, image_sizes, expected):
+            torch.testing.assert_close(actual[:, :height, :width], want)
         self.assertTrue((pixels[1, :, image_sizes[1][0] :] == 7.0).all())
         self.assertTrue((processor_pixels == 7.0).all())
         with self.assertRaisesRegex(ValueError, "do not match the image grid"):
             processor._mistral_common_pixel_values(
-                images[:1], processor_pixels[:1], [[28, 28]]
+                images=images[:1],
+                pixel_values=processor_pixels[:1],
+                image_sizes=[[28, 28]],
             )
 
     def test_multi_image_features_are_split_before_transport(self):
