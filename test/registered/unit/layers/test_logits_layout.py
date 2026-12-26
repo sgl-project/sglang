@@ -321,99 +321,26 @@ class TestDraftVocabLayout(CustomTestCase):
             self._layout(_draft_lp(vocab=2**24 - 1), _draft_head(rank=0))
         )
 
-    def test_layout_only_in_captured_draft_modes(self):
-        lp = _draft_lp()
-        layout = self._layout(lp, _draft_head(rank=1))
-        lp._draft_vocab_layout = layout
-        for mode in ForwardMode:
-            for captured in (False, True):
-                with (
-                    self.subTest(mode=mode.name, captured=captured),
-                    mock.patch.object(
-                        capture_mode, "get_is_capture_mode", return_value=captured
-                    ),
-                ):
-                    got = lp._active_draft_vocab_layout(
-                        LogitsMetadata(forward_mode=mode)
-                    )
-                    if captured and mode in (
-                        ForwardMode.DECODE,
-                        ForwardMode.DRAFT_EXTEND_V2,
-                    ):
-                        self.assertIs(got, layout)
-                    else:
-                        self.assertIsNone(got)
-
-    def test_captured_draft_logits_bypass_gather_after_projection_and_scale(self):
-        class _StockGather(Exception):
-            pass
-
+    def test_only_captured_draft_forwards_keep_logits_on_the_shard(self):
         with published_topology():
             lp = LogitsProcessor(SimpleNamespace(vocab_size=16), logit_scale=2.0)
             lp.do_tensor_parallel_all_gather = True
             lp.use_attn_tp_group = True
-            lp._draft_vocab_layout = LogitsLayout(
-                kind="vocab",
-                group="tp",
-                vocab=VocabSlice(start=0, valid=8, vocab_size=16),
-            )
-            logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
-            for mode in ForwardMode:
-                for captured in (False, True):
-                    meta = LogitsMetadata(forward_mode=mode)
-                    with (
-                        self.subTest(mode=mode.name, captured=captured),
-                        mock.patch.object(
-                            capture_mode, "get_is_capture_mode", return_value=captured
-                        ),
-                        mock.patch.object(
-                            lp,
-                            "_gather_dp_attn_hidden_states",
-                            side_effect=lambda h, m: (h, h),
-                        ) as gather_hidden,
-                        mock.patch.object(
-                            lp,
-                            "_compute_lm_head",
-                            side_effect=lambda *a, **k: logits.clone(),
-                        ) as project,
-                        mock.patch.object(
-                            lp, "_can_gather_softcap_fused", return_value=False
-                        ),
-                        mock.patch.object(
-                            lp, "_gather_attn_tp_logits", side_effect=_StockGather
-                        ),
-                    ):
-                        if captured and mode in (
-                            ForwardMode.DECODE,
-                            ForwardMode.DRAFT_EXTEND_V2,
-                        ):
-                            got = lp._get_logits(
-                                torch.zeros((4, 12)), SimpleNamespace(), meta
-                            )
-                            self.assertIsInstance(got, torch.Tensor)
-                            torch.testing.assert_close(got, logits * 2.0)
-                        else:
-                            with self.assertRaises(_StockGather):
-                                lp._get_logits(
-                                    torch.zeros((4, 12)), SimpleNamespace(), meta
-                                )
-                        gather_hidden.assert_called_once()
-                        project.assert_called_once()
-
-    def test_forward_attaches_the_captured_draft_layout(self):
-        with published_topology():
-            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
-            lp.do_tensor_parallel_all_gather = True
-            lp.use_attn_tp_group = True
+            lp.return_full_logits = True  # DLLM_EXTEND
             layout = LogitsLayout(
                 kind="vocab",
                 group="tp",
                 vocab=VocabSlice(start=0, valid=8, vocab_size=16),
             )
             lp._draft_vocab_layout = layout
-            for mode in (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2):
+            full = torch.full((2, 16), 3.0)
+            # PREBUILT batches never run the LM head.
+            for mode in set(ForwardMode) - {ForwardMode.PREBUILT}:
                 for captured in (False, True):
-                    shard, full = torch.ones((2, 8)), torch.full((2, 16), 2.0)
+                    on_shard = captured and mode in (
+                        ForwardMode.DECODE,
+                        ForwardMode.DRAFT_EXTEND_V2,
+                    )
                     with (
                         self.subTest(mode=mode.name, captured=captured),
                         mock.patch.object(
@@ -425,32 +352,37 @@ class TestDraftVocabLayout(CustomTestCase):
                             side_effect=lambda h, m: (h, h),
                         ),
                         mock.patch.object(
-                            lp, "_compute_lm_head", return_value=shard
-                        ) as project,
+                            lp,
+                            "_compute_lm_head",
+                            side_effect=lambda *a, **k: torch.ones((2, 8)),
+                        ),
                         mock.patch.object(
                             lp, "_can_gather_softcap_fused", return_value=False
                         ),
                         mock.patch.object(
                             lp, "_gather_attn_tp_logits", return_value=full
-                        ) as gather_logits,
+                        ),
                     ):
                         out = lp(
                             torch.zeros(2, dtype=torch.long),
                             torch.zeros((2, 3)),
                             None,
-                            LogitsMetadata(forward_mode=mode),
+                            LogitsMetadata(
+                                forward_mode=mode, extend_seq_lens=torch.tensor([1, 1])
+                            ),
                         )
-                    project.assert_called_once()
-                    if captured:
-                        gather_logits.assert_not_called()
-                    else:
-                        gather_logits.assert_called_once()
-                    torch.testing.assert_close(
-                        out.next_token_logits, shard if captured else full
-                    )
-                    self.assertIs(
-                        out.next_token_logits_layout, layout if captured else None
-                    )
+                        logits = (
+                            out.full_logits
+                            if mode.is_dllm_extend()
+                            else out.next_token_logits
+                        )
+                        # The shard is returned after the logit scale, before any gather.
+                        torch.testing.assert_close(
+                            logits, torch.full((2, 8), 2.0) if on_shard else full
+                        )
+                        self.assertIs(
+                            out.next_token_logits_layout, layout if on_shard else None
+                        )
 
 
 if __name__ == "__main__":

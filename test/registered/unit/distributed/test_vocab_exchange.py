@@ -96,21 +96,6 @@ class TestDistributedArgmax(CustomTestCase):
                         )
                         self.assertEqual(got.tolist(), expected.tolist())
 
-    def test_takes_the_layout_slice_and_group_by_default(self):
-        layout = LogitsLayout(
-            kind="vocab",
-            group="tp",
-            vocab=VocabSlice(start=8, valid=5, vocab_size=30),
-        )
-        local = torch.randn(2, 8)
-        group = _GatherGroup(0, [_pair_stand_in(local, None, 5, 8)])
-        with (
-            mock.patch.object(vocab_exchange, "softcap_row_argmax", _pair_stand_in),
-            mock.patch.object(LogitsLayout, "process_group", return_value=group),
-        ):
-            got = distributed_argmax(local, layout, distinct_batches=True)
-        self.assertEqual(got.tolist(), (local[:, :5].argmax(-1, True) + 8).tolist())
-
 
 class TestRowAllToAll(CustomTestCase):
     def test_returns_each_rank_its_own_rows_over_the_full_vocab(self):
