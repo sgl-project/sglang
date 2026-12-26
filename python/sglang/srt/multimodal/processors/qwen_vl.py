@@ -59,10 +59,11 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
-    IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
+    DeferredVideoRetry,
     _get_processor_video_config,
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
@@ -77,8 +78,9 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import get_mm, get_parallel, get_resources
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -223,17 +225,57 @@ def _chunk_by_byte_budget(
 
 
 async def preprocess_video(
-    vr,
-    image_factor: int = IMAGE_FACTOR,
-    video_config: dict = {},
-    retry_on_cpu_after_gpu_oom: bool = False,
+    videos, io_executor, *, video_config, retry_on_cpu_after_gpu_oom: bool = False
 ):
-    return preprocess_video_sync(
-        vr,
-        image_factor=image_factor,
+    """Offload encoder-server videos using its I/O pool and bounded CPU workers."""
+    resources = get_resources()
+    cpu_executor = resources.cpu_video_executor
+    admission = (
+        resources.cpu_video_admission_executor
+        if io_executor is not None and io_executor._max_workers == 1
+        else None
+    )
+
+    def select_executor(video):
+        if isinstance(video, VideoDecoderWrapper) and not video.decodes_on_cuda:
+            return cpu_executor
+        return io_executor
+
+    def select_admission_executor(video):
+        if admission is not None and select_executor(video) is cpu_executor:
+            return admission
+
+    preprocess = partial(
+        preprocess_video_sync,
         video_config=video_config,
         retry_on_cpu_after_gpu_oom=retry_on_cpu_after_gpu_oom,
+        defer_cpu_retry=True,
     )
+    results = await run_media_batch(
+        io_executor,
+        preprocess,
+        ((video,) for video in videos),
+        select_executor=select_executor,
+        select_admission_executor=select_admission_executor,
+    )
+
+    # Queue only failed decodes. Waiting on the CPU pool from an I/O worker
+    # would tie up that worker and hide the queued retry from cancellation.
+    failed = [
+        i for i, result in enumerate(results) if isinstance(result, DeferredVideoRetry)
+    ]
+    if not failed:
+        return results
+
+    retries = await run_media_batch(
+        cpu_executor,
+        preprocess,
+        ((results[i],) for i in failed),
+        select_admission_executor=lambda _: admission,
+    )
+    for i, result in zip(failed, retries):
+        results[i] = result
+    return results
 
 
 def preprocess_videos_sync(
