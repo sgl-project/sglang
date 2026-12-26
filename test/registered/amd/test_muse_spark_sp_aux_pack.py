@@ -50,6 +50,8 @@ class _Layer(nn.Module):
             stream * (1.0 + 0.0123 * (self.index + 1))
             + torch.sin(attn_input.float()) * 0.37
         )
+        assert forward_batch.residual_stream.residual is stream
+        forward_batch.residual_stream.write(new)
         return new, _row_norm(new), None
 
 
@@ -154,7 +156,10 @@ def _run(model, embeds, *, world_size, use_sp=True):
             try:
                 group.set_rank(rank)
                 results[rank] = model.forward(
-                    None, torch.arange(tokens), None, input_embeds=embeds
+                    None,
+                    torch.arange(tokens),
+                    types.SimpleNamespace(),
+                    input_embeds=embeds,
                 )
             except BaseException as e:
                 # surfaced below; a dead rank would leave the others at the barrier

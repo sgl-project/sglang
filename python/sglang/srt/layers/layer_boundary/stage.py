@@ -365,16 +365,16 @@ class StageBoundary:
         )
 
     def sum_part(self, hidden_states, forward_batch, group: SumGroup):
-        """Complete the sum over ``group`` that one part of this FFN's output
+        """Complete the sum over ``group`` that one part of this stage's output
         owes.
 
-        For an FFN that builds the next stream itself (``writes_stream``) from
+        For a stage that builds the next stream itself (``writes_stream``) from
         several complete parts, normalizing each before combining them; the
         stream it hands to its exit is then complete.
         """
         if not self.declaration.update.writes_stream:
             raise RuntimeError(
-                "only an FFN that writes the next stream itself sums its parts"
+                "only a stage that writes the next stream itself sums its parts"
             )
         return sum_output(hidden_states, group, forward_batch, may_quantize=False)
 
@@ -405,10 +405,10 @@ class StageBoundary:
         return hidden_states
 
     def _prepare_input(self, hidden_states, stream, forward_batch, **call):
-        hidden_states, steps = self._select(hidden_states, forward_batch)
+        hidden_states, steps = self._select(hidden_states, stream, forward_batch)
         return self._prepare(hidden_states, stream, forward_batch, steps, **call)
 
-    def _select(self, hidden_states, forward_batch):
+    def _select(self, hidden_states, stream, forward_batch):
         """This call's path, looked up once the flags that select it are set:
         the stack's first stage starts a sequence-parallel batch. Publishes
         the rows LoRA reads for the stage's input."""
@@ -418,6 +418,9 @@ class StageBoundary:
             if (
                 plan.paths.get(BatchVariant.SEQUENCE_PARALLEL) is not None
                 and plan.enters_stack
+                # A written stream already has its residual rows, including
+                # when the embedding or a previous visit scattered them.
+                and stream.residual is None
             ):
                 get_forward().set(
                     "sp_active",
@@ -466,7 +469,7 @@ class StageBoundary:
                     capture(value)
                 else:
                     capture(value + previous, owned=True)
-        hidden_states, steps = self._select(hidden_states, forward_batch)
+        hidden_states, steps = self._select(hidden_states, stream, forward_batch)
         hidden_states, stream = self._prepare(
             hidden_states,
             stream,

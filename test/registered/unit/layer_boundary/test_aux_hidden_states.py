@@ -108,7 +108,10 @@ class TestAuxStorage(CustomTestCase):
             capture_move_allocates=False,
             capture_preserves_residual=None,
         )
-        stage._select = lambda hidden, batch: (hidden, SimpleNamespace(entry=entry))
+        stage._select = lambda hidden, stream, batch: (
+            hidden,
+            SimpleNamespace(entry=entry),
+        )
         return stage
 
     def test_packer_receives_borrowed_boundary_value_without_intermediate_clone(self):

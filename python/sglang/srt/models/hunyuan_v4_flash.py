@@ -15,6 +15,7 @@ import logging
 from copy import copy
 from typing import Iterable, Optional, Set, Tuple
 
+import msgspec
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -48,13 +49,18 @@ from sglang.srt.configs.hy_v4_flash import (
     HYV4FlashTextConfig,
     parse_dfly_config,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.engram import EngramHasher
-from sglang.srt.layers.layer_boundary import get_attn_tp_context
-from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    get_attn_tp_context,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -119,12 +125,6 @@ _DIRECT_WEIGHT_UPDATE_ERROR = (
     "load_format='direct' does not refresh the Hy4-Flash fused IndexPool and "
     "Engram weights; update weights with the default load format."
 )
-
-
-def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
-    if get_parallel().tp_size > 1:
-        return tensor_model_parallel_all_reduce(x)
-    return x
 
 
 class _FlashMRotaryEmbedding(HYV4RotaryAdapter):
@@ -1306,7 +1306,9 @@ class FlashEngram(nn.Module):
                 ),
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
-        kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
+        kv = F.linear(x, *self._fused_kv)
+        if get_parallel().tp_size > 1:
+            kv = get_parallel().tp_group.all_reduce(kv)
         if hidden.is_cuda:
             return hy4_flash_engram_combine(
                 kv,
@@ -1397,6 +1399,8 @@ class HYV4FlashAttention(HYV4Attention):
         alt_stream,
         rope_store: Optional[_MRopePositionStore] = None,
         external_indexer: Optional[nn.Module] = None,
+        *,
+        reduce_results: bool = True,
     ):
         self.is_window_layer = config.layer_types[layer_id] == SLIDING_ATTENTION
         layer_config = copy(config)
@@ -1421,8 +1425,8 @@ class HYV4FlashAttention(HYV4Attention):
                     neox_style=self.rotary_emb.is_neox_style,
                 ),
             )
-        # The sandwich norm needs the full sum before the post-projection norm.
-        self.o_proj.reduce_results = True
+        # Standalone DFly attention also owns the sandwich norm.
+        self.o_proj.reduce_results = reduce_results
         if external_indexer is not None:
             self.indexer = external_indexer
         elif self.is_window_layer:
@@ -1466,7 +1470,6 @@ class HYV4FlashAttention(HYV4Attention):
         hidden_states,
         forward_batch,
         zero_allocator,
-        apply_out_norm=True,
         gate_input_fp8=None,
         **kwargs,
     ):
@@ -1483,7 +1486,11 @@ class HYV4FlashAttention(HYV4Attention):
             self._gate_input = None
         if isinstance(out, tuple):
             out = out[0]
-        if apply_out_norm and self.post_proj_norm is not None and out.shape[0] > 0:
+        if (
+            self.o_proj.reduce_results
+            and self.post_proj_norm is not None
+            and out.shape[0] > 0
+        ):
             out = self.post_proj_norm(out)
         return out
 
@@ -1496,7 +1503,8 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
             config.hidden_act,
             quant_config=quant_config,
             prefix=prefix,
-            reduce_results=True,
+            reduce_results=False,
+            allow_fused_down=False,
         )
         self.post_fc2_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1507,12 +1515,6 @@ class HYV4FlashDenseMLP(DeepseekV2MLP):
     @property
     def out_norm(self):
         return self.post_fc2_norm
-
-    def forward(self, x, forward_batch=None, apply_out_norm=True):
-        out = super().forward(x)
-        if apply_out_norm and self.post_fc2_norm is not None and out.shape[0] > 0:
-            out = self.post_fc2_norm(out)
-        return out
 
 
 class HYV4FlashMoE(nn.Module):
@@ -1596,7 +1598,7 @@ class HYV4FlashMoE(nn.Module):
     def out_norm(self):
         return self.combine_output_norm
 
-    def forward(self, hidden_states, forward_batch=None, apply_out_norm=True):
+    def forward(self, hidden_states, forward_batch=None):
         if hidden_states.shape[0] == 0:
             return hidden_states
         router_logits = self.gate(hidden_states)
@@ -1610,10 +1612,102 @@ class HYV4FlashMoE(nn.Module):
         # output: one all-reduce instead of two.
         if self.routed_latent_up is not None:
             routed = self.routed_latent_up(routed)[0]
-        out = _maybe_all_reduce(routed + self.shared_experts(hidden_states))
-        if apply_out_norm and self.combine_output_norm is not None:
-            out = self.combine_output_norm(out)
-        return out
+        return routed + self.shared_experts(hidden_states)
+
+
+class _FlashIHCState(msgspec.Struct, frozen=True):
+    streams: torch.Tensor
+    post: torch.Tensor
+    gate_input_fp8: Optional[tuple]
+
+
+class _FlashIHCPost:
+    bind = None
+    replay_update = None
+    is_plain_add = False
+    outlives_layer = True
+    writes_stream = False
+    quantized_sum = False
+
+    def __init__(self, out_norm, *, applied_at_exit=False):
+        self.out_norm = out_norm
+        self.applied_at_exit = applied_at_exit
+
+    def update(self, output, state):
+        if self.out_norm is not None:
+            output = self.out_norm(output)
+        return fused_hy4_ihc_post(output, state.streams, state.post)
+
+    def slice_residual_attn_tp(self, state):
+        raise NotImplementedError("HYV4 Flash iHC requires unsharded token rows")
+
+    def gather_residual_attn_tp(self, state):
+        raise NotImplementedError("HYV4 Flash iHC requires unsharded token rows")
+
+
+class _FlashIHCRead:
+    is_plain_norm = False
+    completing_fusions = ()
+    gathering_reads = ()
+    reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
+
+    def __init__(self, hc, single_pass, cluster, quant=False):
+        self.hc = hc
+        self.single_pass = single_pass
+        self.cluster = cluster
+        self.quant = quant
+        self.engram = None
+
+    def bind(self, batch, context):
+        if context is None:
+            return self
+        bound = copy(self)
+        bound.engram = context
+        return bound
+
+    def init_residual(self, hidden_states):
+        return self.hc.prepare_input(hidden_states)
+
+    def read(self, residual, norm, quant_format="", post_residual_addition=None):
+        if self.engram is not None:
+            layer, hashes = self.engram
+            residual = layer(residual, hashes)
+        return self._pre(residual, norm)
+
+    def update_and_read(self, update, output, state, norm, **kwargs):
+        # Engram needs the updated streams before the next iHC pre.
+        if self.engram is not None:
+            return self.read(update.update(output, state), norm)
+        out_norm = update.out_norm
+        if out_norm is not None and not ihc_fuses_out_norm(
+            output.shape[0], single_pass=self.single_pass
+        ):
+            output = out_norm(output)
+            out_norm = None
+        return self._pre(state.streams, norm, output, state.post, out_norm)
+
+    def _pre(self, residual, norm, output=None, post=None, out_norm=None):
+        p = self.hc.hc_pre
+        streams, x, post, *fp8 = hy4_ihc_post_pre_norm(
+            output,
+            residual,
+            post,
+            p.hc_fn.weight,
+            p.hc_scale,
+            p.hc_base,
+            p.magnitude,
+            p.rms_norm_eps,
+            p.hc_eps,
+            norm.weight,
+            norm.variance_epsilon,
+            out_norm.weight if out_norm is not None else None,
+            out_norm.variance_epsilon if out_norm is not None else 0.0,
+            single_pass=self.single_pass,
+            cluster=self.cluster,
+            quant=self.quant,
+        )
+        return x, _FlashIHCState(streams, post, fp8[0] if fp8 else None)
 
 
 class HYV4FlashDecoderLayer(nn.Module):
@@ -1630,8 +1724,6 @@ class HYV4FlashDecoderLayer(nn.Module):
     ):
         super().__init__()
         self.layer_id = layer_id
-        self.ihc_single_pass = ihc_single_pass
-        self.ihc_cluster = ihc_cluster
         self.self_attn = HYV4FlashAttention(
             config,
             layer_id,
@@ -1639,13 +1731,15 @@ class HYV4FlashDecoderLayer(nn.Module):
             f"{prefix}.self_attn",
             alt_stream,
             rope_store=rope_store,
+            reduce_results=False,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        if config.mlp_layer_types[layer_id] == "dense":
-            self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
-        else:
+        sparse = config.mlp_layer_types[layer_id] != "dense"
+        if sparse:
             self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
+        else:
+            self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")
         self.engram_layer: Optional[FlashEngram] = None
@@ -1655,46 +1749,29 @@ class HYV4FlashDecoderLayer(nn.Module):
             self.self_attn.linear_gate
         )
 
-    @staticmethod
-    def _ihc_pre(
-        hc_layer,
-        norm,
-        residual,
-        output=None,
-        post=None,
-        out_norm=None,
-        single_pass=False,
-        cluster=False,
-        quant=False,
-    ):
-        """iHC pre and the block's input RMSNorm, with the previous block's
-        output RMSNorm (`out_norm`) and iHC post folded in when given."""
-        p = hc_layer.hc_pre
-        return hy4_ihc_post_pre_norm(
-            output,
-            residual,
-            post,
-            p.hc_fn.weight,
-            p.hc_scale,
-            p.hc_base,
-            p.magnitude,
-            p.rms_norm_eps,
-            p.hc_eps,
-            norm.weight,
-            norm.variance_epsilon,
-            out_norm.weight if out_norm is not None else None,
-            out_norm.variance_epsilon if out_norm is not None else 0.0,
-            single_pass=single_pass,
-            cluster=cluster,
-            quant=quant,
+        attn = declare_attn(
+            read=_FlashIHCRead(
+                self.hc_attn_layer, ihc_single_pass, ihc_cluster, self.gate_input_fp8
+            ),
+            update=_FlashIHCPost(self.self_attn.out_norm),
         )
-
-    @staticmethod
-    def _finish_post(residual, pending):
-        output, post, out_norm = pending
-        if out_norm is not None:
-            output = out_norm(output)
-        return fused_hy4_ihc_post(output, residual, post)
+        ffn = declare_ffn(
+            sparse=sparse,
+            dense_tp_size=get_parallel().tp_size,
+            read=_FlashIHCRead(self.hc_mlp_layer, ihc_single_pass, ihc_cluster),
+            update=_FlashIHCPost(
+                self.mlp.out_norm,
+                applied_at_exit=layer_id + 1 == config.num_hidden_layers,
+            ),
+        )
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (
+                attn,
+                self.input_layernorm,
+                {"qkv_latent_func": self.self_attn.prepare_qkv_latent},
+            ),
+            (ffn, self.post_attention_layernorm),
+        )
 
     def forward(
         self,
@@ -1703,41 +1780,12 @@ class HYV4FlashDecoderLayer(nn.Module):
         forward_batch,
         zero_allocator,
         engram_hashes=None,
-        pending=None,
     ):
-        """`pending` is the previous layer's (mlp output, post gates, deferred out
-        norm); its iHC post is fused into this layer's iHC pre when possible."""
-        defer_norm = ihc_fuses_out_norm(
-            hidden_states.shape[0], single_pass=self.ihc_single_pass
+        engram = (
+            None if self.engram_layer is None else (self.engram_layer, engram_hashes)
         )
-        if pending is not None and self.engram_layer is not None:
-            hidden_states = self._finish_post(hidden_states, pending)
-            pending = None
-        if pending is None:
-            residual = self.hc_attn_layer.prepare_input(hidden_states)
-            if self.engram_layer is not None:
-                residual = self.engram_layer(residual, engram_hashes)
-            residual, x, post, *x_fp8 = self._ihc_pre(
-                self.hc_attn_layer,
-                self.input_layernorm,
-                residual,
-                single_pass=self.ihc_single_pass,
-                cluster=self.ihc_cluster,
-                quant=self.gate_input_fp8,
-            )
-        else:
-            residual, x, post, *x_fp8 = self._ihc_pre(
-                self.hc_attn_layer,
-                self.input_layernorm,
-                hidden_states,
-                *pending,
-                single_pass=self.ihc_single_pass,
-                cluster=self.ihc_cluster,
-                quant=self.gate_input_fp8,
-            )
-        context = get_attn_tp_context()
-        context.set_attn_inputs(
-            AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
+        x = self.attn_boundary.prepare(
+            hidden_states, forward_batch, read_context=engram
         )
         try:
             x = self.self_attn(
@@ -1745,23 +1793,15 @@ class HYV4FlashDecoderLayer(nn.Module):
                 x,
                 forward_batch,
                 zero_allocator,
-                apply_out_norm=not defer_norm,
-                gate_input_fp8=x_fp8[0] if x_fp8 else None,
+                gate_input_fp8=residual_batch.written_residual(
+                    forward_batch
+                ).gate_input_fp8,
             )
         finally:
-            context.clear_attn_inputs()
-        residual, x, post = self._ihc_pre(
-            self.hc_mlp_layer,
-            self.post_attention_layernorm,
-            residual,
-            x,
-            post,
-            self.self_attn.out_norm if defer_norm else None,
-            single_pass=self.ihc_single_pass,
-            cluster=self.ihc_cluster,
-        )
-        x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
-        return residual, (x, post, self.mlp.out_norm if defer_norm else None)
+            get_attn_tp_context().clear_attn_inputs()
+        x = self.attn_boundary.finish(x, forward_batch)
+        x = self.ffn_boundary.prepare(x, forward_batch)
+        return self.ffn_boundary.finish(self.mlp(x, forward_batch), forward_batch)
 
 
 class HYV4FlashModel(nn.Module):
@@ -1802,19 +1842,20 @@ class HYV4FlashModel(nn.Module):
             if visual_token_ids is not None
             else None
         )
-        self.layers = nn.ModuleList(
-            HYV4FlashDecoderLayer(
-                config,
-                i,
-                quant_config,
-                f"{prefix}.layers.{i}",
-                self.alt_stream,
-                rope_store=self.rope_store,
-                ihc_single_pass=ihc_single_pass,
-                ihc_cluster=ihc_cluster,
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                HYV4FlashDecoderLayer(
+                    config,
+                    i,
+                    quant_config,
+                    f"{prefix}.layers.{i}",
+                    self.alt_stream,
+                    rope_store=self.rope_store,
+                    ihc_single_pass=ihc_single_pass,
+                    ihc_cluster=ihc_cluster,
+                )
+                for i in range(config.num_hidden_layers)
             )
-            for i in range(config.num_hidden_layers)
-        )
         if ihc_single_pass:
             out_norms = [layer.self_attn.out_norm for layer in self.layers]
             out_norms += [layer.mlp.out_norm for layer in self.layers]
@@ -1885,18 +1926,17 @@ class HYV4FlashModel(nn.Module):
             dtype=torch.float32,
             device=hidden_states.device,
         )
-        pending = None
+        residual_batch.start(forward_batch)
         for i, layer in enumerate(self.layers):
             layer_hashes = None
             if i in self.engram_index:
                 layer_hashes = hashes[:, self.engram_index[i]]
-            hidden_states, pending = layer(
+            hidden_states = layer(
                 positions,
                 hidden_states,
                 forward_batch,
                 zero_allocator,
                 layer_hashes,
-                pending,
             )
         if (
             self.rope_store is not None
@@ -1904,7 +1944,7 @@ class HYV4FlashModel(nn.Module):
             and not is_decode_or_verify
         ):
             self.rope_store.write(positions, forward_batch)
-        hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
+        hidden_states = residual_batch.take_output(hidden_states, forward_batch)
         return self.hc_head(hidden_states, self.norm)
 
 

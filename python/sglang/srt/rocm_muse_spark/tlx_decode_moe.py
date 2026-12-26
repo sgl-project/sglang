@@ -495,17 +495,24 @@ def _tp_moe(layer, expert_input, ids, scores, stream, ffn_boundary, pre_norm_dty
 
 
 def _experts_and_boundary(
-    layer, expert_input, ids, scores, stream, ffn_boundary, pre_norm_dtype
+    layer,
+    expert_input,
+    ids,
+    scores,
+    stream,
+    ffn_boundary,
+    pre_norm_dtype,
+    forward_batch,
 ):
     """The stock MoE tail: EP experts, their all-reduce, the unpooler and the FFN boundary."""
-    from sglang.srt.distributed import tensor_model_parallel_all_reduce
+    from sglang.srt.layers.layer_boundary import SumGroup
 
     moe = layer.mlp
     rows = expert_input.shape[0]
     output = moe.run_experts(
         expert_input, scores, ids, False, moe.uses_a4w4(rows, False)
     )
-    output = tensor_model_parallel_all_reduce(output)
+    output = layer.ffn_boundary.sum_part(output, forward_batch, SumGroup.TP)
     nxt, stream, _ = ffn_boundary.forward(
         stream,
         moe.unpool(output),
@@ -546,13 +553,24 @@ def forward_route(
         route=ops.route,
     )
     _, stream, _, _, expert_input, scores, ids = res
+    stream = layer.attn_boundary.finish(stream, forward_batch)
+    expert_input = layer.ffn_boundary.prepare(
+        stream, forward_batch, read_context=expert_input
+    )
     if ops.tp_weights is not None:
         nxt, stream = _tp_moe(
             layer, expert_input, ids, scores, stream, ffn_boundary, pre_norm_dtype
         )
     else:
         nxt, stream = _experts_and_boundary(
-            layer, expert_input, ids, scores, stream, ffn_boundary, pre_norm_dtype
+            layer,
+            expert_input,
+            ids,
+            scores,
+            stream,
+            ffn_boundary,
+            pre_norm_dtype,
+            forward_batch,
         )
     return stream, nxt, None
 

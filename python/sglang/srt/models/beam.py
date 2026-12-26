@@ -37,21 +37,24 @@ from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
 from sglang.kernels.spec import KernelBackend
 from sglang.srt.configs.beam import BeamConfig
-from sglang.srt.distributed import (
-    moe_expert_parallel_all_reduce,
-    moe_tensor_model_parallel_all_reduce,
-)
+from sglang.srt.distributed import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.communication import ar_fusion
-from sglang.srt.layers.dp_attention import (
-    dp_gather_replicate,
-    dp_scatter,
-    get_dp_global_num_tokens,
-    get_global_dp_buffer,
-    get_local_dp_buffer,
-    require_mlp_sync,
+from sglang.srt.layers.dp_attention import require_mlp_sync
+from sglang.srt.layers.layer_boundary import (
+    DeferredFinalize,
+    ReadoutFusion,
+    SumGroup,
+    UnreducedOutput,
+    append_stages,
+    declare_attn,
+    declare_ffn,
 )
+from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT
+from sglang.srt.layers.layer_boundary.residual.post_norm import PostNormAdd
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -67,8 +70,6 @@ from sglang.srt.layers.moe import (
     post_experts_output_is_complete,
     should_skip_mlp_all_reduce,
     should_skip_post_experts_all_reduce,
-    should_use_dp_reduce_scatterv,
-    should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -279,14 +280,15 @@ class BeamMLP(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=add_prefix("down_proj", prefix),
         )
         self.act_fn = BeamSiluAndMul()
 
-    def forward(self, x: torch.Tensor, skip_all_reduce: bool = False) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x, skip_all_reduce=skip_all_reduce)
+        x, _ = self.down_proj(x)
         return x
 
 
@@ -371,6 +373,7 @@ class BeamMoE(nn.Module):
             intermediate_size=config.moe_intermediate_size,
             layer_id=layer_id,
             inplace=False,
+            reduce_results=False,
             routed_scaling_factor=config.routed_scaling_factor,
             routing_method_type=RoutingMethodType.DeepSeekV3,
             quant_config=quant_config,
@@ -446,20 +449,9 @@ class BeamMoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         defer_sum: bool = False,
-        skip_all_reduce: bool = False,
     ) -> torch.Tensor:
-        """Return combined outputs, or local expert outputs for Beam's fusion.
-
-        `skip_all_reduce=True` returns this rank's partial sum and leaves the
-        post-experts all-reduce to the caller.
-
-        `defer_sum=True` is restricted by the caller to the unquantized Triton
-        TP path. It returns contiguous BF16 [tokens, top_k, hidden_size] outputs
-        with routing weights already applied in GEMM2. The consumer must sum
-        experts in FP32, apply `routed_scaling_factor`, round to BF16, and perform
-        the TP all-reduce before normalization. No expert sum, routed scale or
-        collective is applied by this deferred path.
-        """
+        # Deferred outputs are BF16 [tokens, top_k, hidden] with the routing
+        # weights applied. The consumer sums in FP32, then applies the scale.
         if hidden_states.shape[0] > 0:
             router_logits = self._router_logits(hidden_states)
             if self.refresh_correction_bias:
@@ -504,18 +496,7 @@ class BeamMoE(nn.Module):
                 defer_sum=True,
                 fuse_swiglu_interleaved=self.experts.quant_method.w13_swiglu_interleaved,
             )
-        output = self.experts(hidden_states, topk_output)
-        if skip_all_reduce:
-            return output
-        if self.ep_size > 1 and not should_skip_post_experts_all_reduce(
-            is_tp_path=False
-        ):
-            output = moe_expert_parallel_all_reduce(output)
-        if self.tp_size > 1 and not should_skip_post_experts_all_reduce(
-            is_tp_path=True
-        ):
-            output = moe_tensor_model_parallel_all_reduce(output)
-        return output
+        return self.experts(hidden_states, topk_output)
 
 
 class BeamAttention(nn.Module):
@@ -596,6 +577,7 @@ class BeamAttention(nn.Module):
             quant_config=quant_config,
             parallel_group="attn_tp",
             use_dp_attention_reduce=True,
+            reduce_results=False,
             prefix=add_prefix("o_proj", prefix),
         )
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -649,8 +631,6 @@ class BeamAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ssmax_scale: torch.Tensor | None,
-        *,
-        skip_all_reduce: bool = False,
     ):
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -691,8 +671,138 @@ class BeamAttention(nn.Module):
             self.gate_bias,
             self.head_dim,
         )
-        output, _ = self.o_proj(attention_output, skip_all_reduce=skip_all_reduce)
+        output, _ = self.o_proj(attention_output)
         return output
+
+
+class _BeamUpdate(PostNormAdd):
+    def __init__(self, norm, scales, sandwich, *, applied_at_exit=False):
+        super().__init__(norm, applied_at_exit=applied_at_exit)
+        self.scales = scales
+        self.sandwich = sandwich
+
+    def update(self, branch, residual):
+        if self.applied_at_exit and self.sandwich is not None:
+            # A pipeline handoff has no local consumer norm.
+            _, combined = self.sandwich(
+                branch,
+                residual,
+                self.norm.weight,
+                None,
+                self.norm.variance_epsilon,
+                self.scales,
+            )
+            return combined
+        return depth_scaled_residual(self.norm(branch), residual, self.scales)
+
+
+class _TopKOutput(DeferredFinalize, frozen=True):
+    branches: torch.Tensor
+    scale: float
+
+    def complete(self):
+        branch = (
+            self.branches.float().sum(dim=1).mul_(self.scale).to(self.branches.dtype)
+        )
+        return get_parallel().tp_group.all_reduce(branch)
+
+
+class _BeamFinalize:
+    @staticmethod
+    def ffn_input_fusions(plan):
+        return ()
+
+    @staticmethod
+    def can_defer_all_reduce(plan, batch):
+        return False
+
+    @staticmethod
+    def can_defer_finalize(plan, batch):
+        path = plan.path_for(batch)
+        return (
+            path.exit.single_sum
+            and path.output.may_defer_to_next
+            and not path.returns_over_dp
+            and not path.output_move_completes_sum
+        )
+
+
+class _BeamRead(PendingUpdateRead):
+    is_plain_norm = False
+    reads_before_dp_gather = True
+    reads_after_attn_tp_gather = True
+    gathering_reads = ()
+    init_residual = NORM_READOUT.init_residual
+    read = NORM_READOUT.read
+
+    def __init__(self, *, fused=False, comm=None, flashinfer=None, topk_comm=None):
+        self.fused = fused
+        self.comm = comm
+        self.flashinfer = flashinfer
+        self.topk_comm = topk_comm
+        self.completing_fusions = tuple(
+            ReadoutFusion(
+                group,
+                self._reduce_and_read,
+                reads=True,
+                carried=True,
+                accepts_update=self.accepts_pending_update,
+            )
+            for group in (SumGroup.ATTN_TP, SumGroup.TP, SumGroup.MOE_OUTPUT)
+        )
+
+    def bind(self, batch, context):
+        return self if context is None else context
+
+    @staticmethod
+    def accepts_pending_update(update):
+        return isinstance(update, _BeamUpdate)
+
+    def _reduce_and_read(self, output, residual, batch, norm, *, update):
+        comm = self.comm
+        scale = 1.0
+        if isinstance(output, _TopKOutput):
+            comm, scale, output = self.topk_comm, output.scale, output.branches
+            if comm is None:
+                return None
+        elif isinstance(output, UnreducedOutput):
+            output = output.partial
+        if comm is not None:
+            combined, normalized = ar_fusion.all_reduce_sandwich_norm(
+                comm,
+                output,
+                residual,
+                update.norm.weight,
+                norm.weight,
+                update.norm.variance_epsilon,
+                update.scales,
+                routed_scale=scale,
+            )
+            return normalized, combined
+        if self.flashinfer is None:
+            return None
+        return self.update_and_read(update, self.flashinfer(output), residual, norm)
+
+    def update_and_read(self, update, branch, residual, norm, **kwargs):
+        if self.fused:
+            return update.sandwich(
+                branch,
+                residual,
+                update.norm.weight,
+                norm.weight,
+                update.norm.variance_epsilon,
+                update.scales,
+            )
+        return self.read(update.update(branch, residual), norm)
+
+
+_BEAM_READ = _BeamRead()
+_BEAM_FUSED_READ = _BeamRead(fused=True)
+
+
+def _beam_offloaded():
+    offload = get_exec().offload
+    return offload.cpu_offload_gb > 0 or offload.offload_group_size > 0
 
 
 class BeamDecoderLayer(nn.Module):
@@ -706,20 +816,7 @@ class BeamDecoderLayer(nn.Module):
     ):
         super().__init__()
         self.layer_id = layer_id
-        self.rms_norm_eps = config.rms_norm_eps
         self.sandwich_residual_norm = BeamSandwichResidualRMSNormOp()
-        attn_depth = 2 * (layer_id + 1)
-        mlp_depth = attn_depth + 1
-        attn_denominator = math.sqrt(attn_depth)
-        mlp_denominator = math.sqrt(mlp_depth)
-        self.attn_residual_scales = (
-            1.0 / attn_denominator,
-            math.sqrt(attn_depth - 1) / attn_denominator,
-        )
-        self.mlp_residual_scales = (
-            1.0 / mlp_denominator,
-            math.sqrt(mlp_depth - 1) / mlp_denominator,
-        )
         self.self_attn = BeamAttention(
             config,
             layer_id,
@@ -748,52 +845,53 @@ class BeamDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        # The MLP is sharded over the full TP group, so attention-DP ranks
-        # gather their tokens around it; norms and residuals stay DP-local.
-        self.gather_mlp_tokens = get_parallel().attn_dp_size > 1 and not (
-            config.mlp_layer_types[layer_id] != "dense"
-            and (
-                get_moe_a2a_backend().is_flashinfer_megamoe()
-                or should_use_flashinfer_cutlass_moe_fp4_allgather()
-            )
+        attn, ffn = self.stage_facts(config, layer_id, layer=self)
+        finalize = _BeamFinalize() if ffn.sparse and quant_config is None else None
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (attn, self.input_layernorm),
+            (ffn, self.pre_feedforward_layernorm, {"fusions": finalize}),
         )
 
-    def _forward_mlp(
-        self,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-        skip_all_reduce: bool = False,
-    ) -> torch.Tensor:
-        """`skip_all_reduce=True` returns this rank's partial sum for the caller
-        to reduce; DP attention gathers tokens instead and never skips."""
-        if not self.gather_mlp_tokens:
-            return self.mlp(hidden_states, skip_all_reduce=skip_all_reduce)
-        assert not skip_all_reduce, "DP-gathered MLPs reduce-scatter their output"
-        local_hidden_states = hidden_states
-        hidden_states = get_global_dp_buffer(get_parallel().tp_group)
-        dp_gather_replicate(
-            global_tokens=hidden_states,
-            local_tokens=local_hidden_states,
-            forward_batch=forward_batch,
+    @staticmethod
+    def stage_facts(config, layer_id, *, layer=None):
+        # The wire carries only the written stream. Offload may evict the
+        # producer's post-norm as soon as its forward returns.
+        pp_size = get_parallel().pp_group.world_size
+        handoff = any(
+            get_pp_indices(config.num_hidden_layers, rank, pp_size)[1] == layer_id + 1
+            for rank in range(pp_size - 1)
         )
-        use_reduce_scatterv = (
-            isinstance(self.mlp, BeamMoE) and should_use_dp_reduce_scatterv()
+        offloaded = _beam_offloaded()
+
+        def update(depth, norm, *, at_exit=False):
+            denominator = math.sqrt(depth)
+            return _BeamUpdate(
+                norm,
+                (1 / denominator, math.sqrt(depth - 1) / denominator),
+                layer.sandwich_residual_norm
+                if layer is not None and not offloaded
+                else None,
+                applied_at_exit=at_exit,
+            )
+
+        depth = 2 * (layer_id + 1)
+        return (
+            declare_attn(
+                read=_BEAM_READ,
+                update=update(
+                    depth, layer.post_attention_layernorm if layer is not None else None
+                ),
+            ),
+            declare_ffn(
+                sparse=config.mlp_layer_types[layer_id] != "dense",
+                read=_BEAM_READ,
+                update=update(
+                    depth + 1,
+                    layer.post_feedforward_layernorm if layer is not None else None,
+                    at_exit=handoff or offloaded,
+                ),
+            ),
         )
-        with get_forward().scoped(mlp_reduce_scatter=use_reduce_scatterv):
-            global_output = self.mlp(hidden_states)
-        output = get_local_dp_buffer(get_parallel().tp_group)
-        # BeamMoE skips its all-reduces in this layout; reduce-scatter instead.
-        if use_reduce_scatterv:
-            get_parallel().tp_group.reduce_scatterv(
-                global_output, output=output, sizes=get_dp_global_num_tokens()
-            )
-        else:
-            dp_scatter(
-                local_tokens=output,
-                global_tokens=global_output,
-                forward_batch=forward_batch,
-            )
-        return output
 
     def forward(
         self,
@@ -801,135 +899,36 @@ class BeamDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ssmax_scale: torch.Tensor | None,
+        attn_read: _BeamRead = _BEAM_READ,
+        ffn_read: _BeamRead = _BEAM_READ,
+        capture_previous=None,
     ):
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.attn_boundary.prepare(
+            hidden_states, forward_batch, read_context=attn_read
+        )
+        if capture_previous is not None:
+            capture_previous(residual_batch.written_residual(forward_batch))
         hidden_states = self.self_attn(
             positions, hidden_states, forward_batch, ssmax_scale
         )
-        hidden_states = depth_scaled_residual(
-            self.post_attention_layernorm(hidden_states),
-            residual,
-            self.attn_residual_scales,
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states, forward_batch, read_context=ffn_read
         )
-        residual = hidden_states
-        hidden_states = self._forward_mlp(
-            hidden_states=self.pre_feedforward_layernorm(hidden_states),
-            forward_batch=forward_batch,
-        )
-        return depth_scaled_residual(
-            self.post_feedforward_layernorm(hidden_states),
-            residual,
-            self.mlp_residual_scales,
-        )
-
-    def forward_fused(
-        self,
-        positions: torch.Tensor,
-        normed: torch.Tensor,
-        residual: torch.Tensor,
-        forward_batch: ForwardBatch,
-        next_norm_weight: Optional[torch.Tensor],
-        ssmax_scale: torch.Tensor | None,
-        attention_beam_ar_comm=None,
-        attention_flashinfer_ar=None,
-        mlp_beam_ar_topk_comm=None,
-        mlp_beam_ar_comm=None,
-        mlp_flashinfer_ar=None,
-    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
-        """Same arithmetic as `forward` with the two norm/residual transitions fused.
-
-        `normed` is this layer's `input_layernorm(residual)`, produced by the
-        previous transition. Returns the next layer's normalized input (or None
-        when `next_norm_weight` is None, on the last layer of a pipeline stage
-        that does not own the final norm) and the new residual stream.
-        Each boundary takes at most one replacement for its TP all-reduce:
-        `*_beam_ar_comm` fuses the all-reduce and norm in `all_reduce_sandwich_norm`
-        (`mlp_beam_ar_topk_comm` also sums the top-k expert outputs, and wins
-        when it applies); `*_flashinfer_ar` runs FlashInfer's all-reduce ahead
-        of the unfused norm.
-        """
-        # A replacement, when given, owns the all-reduce o_proj would run.
-        attn = self.self_attn(
-            positions,
-            normed,
-            forward_batch,
-            ssmax_scale,
-            skip_all_reduce=attention_beam_ar_comm is not None
-            or attention_flashinfer_ar is not None,
-        )
-        normed, residual = self._boundary(
-            attn,
-            residual,
-            self.post_attention_layernorm.weight,
-            self.pre_feedforward_layernorm.weight,
-            self.attn_residual_scales,
-            attention_beam_ar_comm,
-            attention_flashinfer_ar,
-        )
-        if (
-            mlp_beam_ar_topk_comm is not None
-            and isinstance(self.mlp, BeamMoE)
-            and self.mlp.experts.quant_method.runner.runner_backend.is_triton()
-            and not self.mlp.experts._dwdp_bound
-        ):
-            # Per-expert outputs; the kernel sums them and applies the routed scale.
-            return self._boundary(
-                self.mlp(normed, defer_sum=True),
-                residual,
-                self.post_feedforward_layernorm.weight,
-                next_norm_weight,
-                self.mlp_residual_scales,
-                mlp_beam_ar_topk_comm,
-                None,
-                routed_scale=self.mlp.config.routed_scaling_factor,
-            )
-        mlp = self._forward_mlp(
-            normed,
-            forward_batch,
-            skip_all_reduce=mlp_beam_ar_comm is not None
-            or mlp_flashinfer_ar is not None,
-        )
-        return self._boundary(
-            mlp,
-            residual,
-            self.post_feedforward_layernorm.weight,
-            next_norm_weight,
-            self.mlp_residual_scales,
-            mlp_beam_ar_comm,
-            mlp_flashinfer_ar,
-        )
-
-    def _boundary(
-        self,
-        branch,
-        residual,
-        post_weight,
-        next_weight,
-        scales,
-        beam_ar_comm,
-        flashinfer_ar,
-        routed_scale=1.0,
-    ):
-        """Reduce `branch` by the given replacement (or not at all, when it was
-        reduced already) and apply the sandwich norm and residual combine."""
-        if beam_ar_comm is not None:
-            combined, normalized = ar_fusion.all_reduce_sandwich_norm(
-                beam_ar_comm,
-                branch,
-                residual,
-                post_weight,
-                next_weight,
-                self.rms_norm_eps,
-                scales,
-                routed_scale=routed_scale,
-            )
-            return normalized, combined
-        if flashinfer_ar is not None:
-            branch = flashinfer_ar(branch)
-        return self.sandwich_residual_norm(
-            branch, residual, post_weight, next_weight, self.rms_norm_eps, scales
-        )
+        with self.ffn_boundary.exit(forward_batch) as output:
+            if (
+                attn_read.topk_comm is not None
+                and output.defer_moe_finalize
+                and self.mlp.experts.quant_method.runner.runner_backend.is_triton()
+                and not self.mlp.experts._dwdp_bound
+            ):
+                hidden_states = _TopKOutput(
+                    self.mlp(hidden_states, defer_sum=True),
+                    self.mlp.config.routed_scaling_factor,
+                )
+            else:
+                hidden_states = self.mlp(hidden_states)
+            return output.finish(hidden_states)
 
 
 class BeamModel(nn.Module):
@@ -998,6 +997,8 @@ class BeamModel(nn.Module):
             pp_rank=self.pp_group.rank_in_group,
             pp_size=self.pp_group.world_size,
             prefix=add_prefix("layers", prefix),
+            stage_facts=partial(BeamDecoderLayer.stage_facts, config),
+            final_read=_BEAM_READ,
         )
         self.norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1017,14 +1018,7 @@ class BeamModel(nn.Module):
             and not (get_lora().enable_lora or get_lora().lora_paths)
         )
         self._beam_all_reduce_lease = _request_beam_workspace(config.hidden_size)
-        # Offload wrappers load weights through each layer's regular forward.
-        # Fusing across layer boundaries would bypass those wrappers.
-        # A custom PP partition can leave a stage with no layer to fuse from.
-        self.fuse_layers = (
-            get_exec().offload.cpu_offload_gb <= 0
-            and get_exec().offload.offload_group_size <= 0
-            and self.start_layer < self.end_layer
-        )
+        self.fuse_layers = not _beam_offloaded() and self.start_layer < self.end_layer
         # FlashInfer's all-reduce serves this token band once set up, on the
         # first eager forward (see _flashinfer_ar_for).
         self._flashinfer_ar_tokens = (
@@ -1189,39 +1183,54 @@ class BeamModel(nn.Module):
             hidden_states = (
                 self.embed_tokens(input_ids) if input_embeds is None else input_embeds
             )
+            residual_batch.start(forward_batch)
+        elif self.start_layer < self.end_layer:
+            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
+                pp_proxy_tensors, forward_batch
+            )
         else:
-            hidden_states = pp_proxy_tensors["hidden_states"]
-        # Positions are shared by every full-attention layer of this stage.
+            hidden_states = residual_batch.set_written(
+                pp_proxy_tensors["hidden_states"], forward_batch
+            )
         scale = compute_ssmax_scale(positions) if self.has_full_attention else None
+        attn_read, ffn_read = (
+            self._fused_reads(hidden_states)
+            if self.fuse_layers
+            else (_BEAM_READ, _BEAM_READ)
+        )
         aux_hidden_states = []
-        if self.fuse_layers:
-            return self._forward_fused(
-                positions, hidden_states, forward_batch, aux_hidden_states, scale
-            )
         for layer_id in range(self.start_layer, self.end_layer):
-            hidden_states = self.layers[layer_id](
-                positions, hidden_states, forward_batch, scale
+            # Capture the new stream after the consumer has fused its read.
+            capture = (
+                aux_hidden_states.append
+                if layer_id > self.start_layer
+                and layer_id - 1 in self.layers_to_capture
+                else None
             )
-            if layer_id in self.layers_to_capture:
-                # The post-layer residual stream, before the final norm.
-                aux_hidden_states.append(hidden_states)
+            hidden_states = self.layers[layer_id](
+                positions,
+                hidden_states,
+                forward_batch,
+                scale,
+                attn_read,
+                ffn_read,
+                capture,
+            )
         if not self.pp_group.is_last_rank:
-            return PPProxyTensors({"hidden_states": hidden_states})
-        hidden_states = self.norm(hidden_states)
+            return residual_batch.to_pp(hidden_states, forward_batch)
+        hidden_states, residual = residual_batch.read_output(
+            hidden_states, forward_batch, attn_read, self.norm
+        )
         if self.layers_to_capture:
+            if (
+                self.end_layer > self.start_layer
+                and self.end_layer - 1 in self.layers_to_capture
+            ):
+                aux_hidden_states.append(residual)
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def _forward_fused(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-        aux_hidden_states: list,
-        ssmax_scale: torch.Tensor | None,
-    ):
-        # Each fused transition also produces the next layer's normalized input,
-        # so the first norm of this stage is the only standalone one.
+    def _fused_reads(self, hidden_states):
         attention_beam_ar_comm = mlp_beam_ar_topk_comm = mlp_beam_ar_comm = None
         limits = self._all_reduce_limits(hidden_states)
         if limits is not None:
@@ -1236,39 +1245,28 @@ class BeamModel(nn.Module):
                 if self._can_replace_mlp_all_reduce():
                     mlp_beam_ar_comm = comm
         attention_flashinfer_ar = self._flashinfer_ar_for(hidden_states)
+        if (
+            attention_beam_ar_comm is None
+            and mlp_beam_ar_topk_comm is None
+            and attention_flashinfer_ar is None
+        ):
+            return _BEAM_FUSED_READ, _BEAM_FUSED_READ
         mlp_flashinfer_ar = None
         if attention_flashinfer_ar is not None and self._can_replace_mlp_all_reduce():
             mlp_flashinfer_ar = attention_flashinfer_ar
-        residual = hidden_states
-        normed = self.layers[self.start_layer].input_layernorm(residual)
-        for layer_id in range(self.start_layer, self.end_layer):
-            if layer_id + 1 < self.end_layer:
-                next_norm_weight = self.layers[layer_id + 1].input_layernorm.weight
-            elif self.pp_group.is_last_rank:
-                next_norm_weight = self.norm.weight
-            else:
-                next_norm_weight = None
-            normed, residual = self.layers[layer_id].forward_fused(
-                positions,
-                normed,
-                residual,
-                forward_batch,
-                next_norm_weight,
-                ssmax_scale,
-                attention_beam_ar_comm=attention_beam_ar_comm,
-                attention_flashinfer_ar=attention_flashinfer_ar,
-                mlp_beam_ar_topk_comm=mlp_beam_ar_topk_comm,
-                mlp_beam_ar_comm=mlp_beam_ar_comm,
-                mlp_flashinfer_ar=mlp_flashinfer_ar,
-            )
-            if layer_id in self.layers_to_capture:
-                aux_hidden_states.append(residual)
-        if not self.pp_group.is_last_rank:
-            return PPProxyTensors({"hidden_states": residual})
-        # `normed` already holds `self.norm(residual)`.
-        if self.layers_to_capture:
-            return normed, aux_hidden_states
-        return normed
+        return (
+            _BeamRead(
+                fused=True,
+                comm=mlp_beam_ar_comm,
+                flashinfer=mlp_flashinfer_ar,
+                topk_comm=mlp_beam_ar_topk_comm,
+            ),
+            _BeamRead(
+                fused=True,
+                comm=attention_beam_ar_comm,
+                flashinfer=attention_flashinfer_ar,
+            ),
+        )
 
 
 def get_beam_quantization(quant_config: Optional[QuantizationConfig]) -> Optional[str]:

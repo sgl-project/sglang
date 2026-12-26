@@ -43,6 +43,21 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.layer_boundary import (
+    SumGroup,
+    UnreducedOutput,
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.factories import residual_row_transport
+from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.post_norm import PostNormAdd
+from sglang.srt.layers.layer_boundary.row_transport import (
+    ComputeTransport,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ergo_mega_moe import (
     allocate_ergo_mega_moe_buffer,
@@ -199,6 +214,90 @@ def _prefill_seq_shard(
     return _SeqShard(num_tokens, get_parallel().attn_tp_group)
 
 
+class _ErgoRows(ComputeTransport):
+    """Only the projection operand spans the padded sequence. The FP32
+    residual and the MoE's independently combined branches stay on local rows.
+    """
+
+    def __init__(self, x, batch, seq_shard, rows, overlapped_rows):
+        self.rows = rows
+        self.shard = seq_shard if rows.group is not None else None
+        self.sum_in_return = self.shard is not None
+        self.input = self.shard.gather(x) if self.sum_in_return else x
+
+    def prepare_output(self, output):
+        self.input = None
+        if self.sum_in_return or self.rows.group is None or not output.shape[0]:
+            return output
+        if get_parallel().attn_tp_size == 1:
+            return output
+        return UnreducedOutput(output, group=get_parallel().attn_tp_group)
+
+    def return_output(self, output):
+        return self.shard.reduce_scatter(output) if self.sum_in_return else output
+
+
+class _ErgoUpdate(PostNormAdd):
+    def __init__(self, norm, blend, parts=None):
+        super().__init__(norm)
+        self.blend = blend
+        self.parts = parts
+
+    def update(self, hidden_states, residual):
+        if self.parts is not None:
+            shared_norm, routed = self.parts
+            hidden_states = fused_rmsnorm(
+                hidden_states, shared_norm.scale, self.norm.eps, post_add=routed
+            )
+        return self.blend(self.norm(hidden_states), residual)
+
+
+class _ErgoMoEUpdate(_ErgoUpdate):
+    def bind(self, batch, context):
+        return _ErgoUpdate(self.norm, self.blend, context)
+
+
+class _ErgoRead(PendingUpdateRead):
+    bind = None
+    is_plain_norm = False
+    reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
+    completing_fusions = ()
+    gathering_reads = ()
+
+    def __init__(self):
+        self.dtype = torch.get_default_dtype()
+
+    def accepts_pending_update(self, update):
+        return isinstance(update, _ErgoUpdate)
+
+    def init_residual(self, hidden_states):
+        return hidden_states
+
+    def read(self, residual, norm, quant_format="", post_residual_addition=None):
+        return norm(residual).to(self.dtype), residual
+
+    def update_and_read(self, update, hidden_states, residual, norm, **kwargs):
+        if update.parts is None:
+            residual, x = _blend(
+                hidden_states, residual, update.norm, update.blend, norm
+            )
+        else:
+            shared_norm, routed = update.parts
+            residual, x = ergo_moe_out_norm_residual_norm(
+                hidden_states,
+                routed,
+                residual,
+                shared_norm_weight=shared_norm.scale,
+                branch_norm_weight=update.norm.weight,
+                branch_coefficient=update.blend.branch_coefficient,
+                residual_coefficient=update.blend.residual_coefficient,
+                next_norm_weight=norm.weight,
+                eps=update.norm.eps,
+            )
+        return x, residual
+
+
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
@@ -254,19 +353,21 @@ class ErgoModel(nn.Module):
         self.tok_embeddings = _vpe.VocabParallelEmbedding(
             c.vocab_size, c.hidden_size, **kw
         )
-        self.layers = nn.ModuleList(
-            ErgoBlock(
-                c,
-                i,
-                qcfg,
-                add_prefix(f"layers.{i}", prefix),
-                host_backed_experts=is_ergo_host_backed_layer(
-                    c, i, self.gpu_expert_layers
-                ),
-                enable_persistent_experts=enable_persistent_experts,
+        self.final_read = _ErgoRead()
+        with layer_stack(final_read=self.final_read):
+            self.layers = nn.ModuleList(
+                ErgoBlock(
+                    c,
+                    i,
+                    qcfg,
+                    add_prefix(f"layers.{i}", prefix),
+                    host_backed_experts=is_ergo_host_backed_layer(
+                        c, i, self.gpu_expert_layers
+                    ),
+                    enable_persistent_experts=enable_persistent_experts,
+                )
+                for i in range(c.num_hidden_layers)
             )
-            for i in range(c.num_hidden_layers)
-        )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self._prefill_seq_parallel_logged = False
         self.aux_capture_layer_ids: tuple[int, ...] = ()
@@ -281,10 +382,10 @@ class ErgoModel(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
-        res = (
+        hidden = (
             self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
         ).float()
-        seq_shard = _prefill_seq_shard(forward_batch, res.shape[0])
+        seq_shard = _prefill_seq_shard(forward_batch, hidden.shape[0])
         if seq_shard is not None:
             if not self._prefill_seq_parallel_logged:
                 self._prefill_seq_parallel_logged = True
@@ -292,25 +393,30 @@ class ErgoModel(nn.Module):
                     logger.info(
                         "Ergo prefill sequence parallelism on: %d tokens -> %d rows per "
                         "rank (min %d tokens)",
-                        res.shape[0],
+                        hidden.shape[0],
                         seq_shard.rows,
                         _ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS,
                     )
-            res = seq_shard.shard(res)
-        hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
-        next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
+            hidden = seq_shard.shard(hidden)
         aux = []
+
+        def capture(value, *, owned=False):
+            aux.append(value.to(self.compute_dtype))
+
+        residual_batch.start(forward_batch)
         for lid, layer in enumerate(self.layers):
-            res, hidden = layer(
-                res,
+            hidden = layer(
                 hidden,
-                next_norms[lid],
                 positions,
                 forward_batch,
                 seq_shard=seq_shard,
+                capture=capture if lid - 1 in self.aux_capture_layer_ids else None,
             )
-            if lid in self.aux_capture_layer_ids:
-                aux.append(res.to(self.compute_dtype))
+        hidden, res = residual_batch.read_output(
+            hidden, forward_batch, self.final_read, self.norm
+        )
+        if len(self.layers) - 1 in self.aux_capture_layer_ids:
+            capture(res)
         if seq_shard is not None:
             return seq_shard.gather_outputs(hidden, aux)
         return hidden, aux or None
@@ -454,7 +560,8 @@ class ErgoBlock(nn.Module):
         self.post_attention_norm = ErgoRMSNorm(h, eps)
         self.post_attention_residual = ErgoResidual(h)
         pfx = add_prefix("feed_forward", prefix)
-        if not c.num_experts or lid < c.num_dense_blocks:
+        sparse = bool(c.num_experts) and lid >= c.num_dense_blocks
+        if not sparse:
             self.feed_forward = ErgoDenseFeedForward(c, not c.num_experts, pfx)
         else:
             self.feed_forward = ErgoMoEFeedForward(
@@ -467,24 +574,40 @@ class ErgoBlock(nn.Module):
             )
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
+        read = _ErgoRead()
+        attn = declare_attn(
+            read=read,
+            gathers_attn_tp_input=False,
+            update=_ErgoUpdate(self.post_attention_norm, self.post_attention_residual),
+            row_transport=residual_row_transport(_ErgoRows, group=SumGroup.ATTN_TP),
+        )
+        ffn_update = _ErgoMoEUpdate if sparse else _ErgoUpdate
+        ffn = declare_ffn(
+            sparse=sparse,
+            read=read,
+            update=ffn_update(self.post_ffn_norm, self.post_ffn_residual),
+            row_transport=residual_row_transport(
+                _ErgoRows, group=None if sparse else SumGroup.ATTN_TP
+            ),
+        )
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (attn, self.attention_norm), (ffn, self.ffn_norm)
+        )
 
     def forward(
         self,
-        res: torch.Tensor,
-        x: torch.Tensor,
-        next_norm: ErgoRMSNorm,
+        hidden_states: torch.Tensor,
         pos: torch.Tensor,
         fb: ForwardBatch,
         seq_shard: Optional[_SeqShard] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        a = self.attention(x, pos, fb, seq_shard=seq_shard)
-        res, ffn_in = _blend(
-            a,
-            res,
-            self.post_attention_norm,
-            self.post_attention_residual,
-            self.ffn_norm,
+        capture=None,
+    ) -> torch.Tensor:
+        x = self.attn_boundary.prepare(
+            hidden_states, fb, read_context=seq_shard, capture=capture
         )
+        a = self.attention(x, pos, fb, seq_shard=seq_shard)
+        a = self.attn_boundary.finish(a, fb)
+        ffn_in = self.ffn_boundary.prepare(a, fb, read_context=seq_shard)
         if (
             ffn_in.is_cuda
             and not torch.version.hip
@@ -495,16 +618,13 @@ class ErgoBlock(nn.Module):
         ):
             shared, routed = self.feed_forward.forward_parts(ffn_in, fb)
             if shared.dtype == routed.dtype == ffn_in.dtype:
-                return ergo_moe_out_norm_residual_norm(
+                return self.ffn_boundary.finish(
                     shared,
-                    routed,
-                    res,
-                    shared_norm_weight=self.feed_forward.shared_expert_output_norm.scale,
-                    branch_norm_weight=self.post_ffn_norm.weight,
-                    branch_coefficient=self.post_ffn_residual.branch_coefficient,
-                    residual_coefficient=self.post_ffn_residual.residual_coefficient,
-                    next_norm_weight=next_norm.weight,
-                    eps=self.post_ffn_norm.eps,
+                    fb,
+                    update_context=(
+                        self.feed_forward.shared_expert_output_norm,
+                        routed,
+                    ),
                 )
             f = fused_rmsnorm(
                 shared,
@@ -514,7 +634,7 @@ class ErgoBlock(nn.Module):
             ).to(ffn_in.dtype)
         else:
             f = self.feed_forward(ffn_in, fb, seq_shard=seq_shard)
-        return _blend(f, res, self.post_ffn_norm, self.post_ffn_residual, next_norm)
+        return self.ffn_boundary.finish(f, fb)
 
 
 class ErgoAttention(nn.Module):
@@ -527,7 +647,7 @@ class ErgoAttention(nn.Module):
         wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
         self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
         wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
-        self.wo = _lin.RowParallelLinear(nh * hd, h, **wo_kw)
+        self.wo = _lin.RowParallelLinear(nh * hd, h, reduce_results=False, **wo_kw)
         self.q_norm, self.k_norm = ErgoRMSNorm(hd, eps), ErgoRMSNorm(hd, eps)
         r_kw = {"rotary_dim": hd, "max_position": c.max_position_embeddings}
         r_kw |= {"base": c.rope_theta, "is_neox_style": False}
@@ -548,7 +668,7 @@ class ErgoAttention(nn.Module):
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
         if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)[: seq_shard.num_tokens]
+            hidden_states = hidden_states[: seq_shard.num_tokens]
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -562,7 +682,7 @@ class ErgoAttention(nn.Module):
                     q, None, None, forward_batch, save_kv_cache=False
                 )
                 if seq_shard is not None:
-                    return seq_shard.row_parallel(self.wo, attention_output)
+                    attention_output = seq_shard.pad(attention_output)
                 output, _ = self.wo(attention_output)
                 return output
             q, k = fused_qk_rmsnorm_from_qkv(
@@ -583,7 +703,7 @@ class ErgoAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         attention_output = self.attn(q, k, v, forward_batch)
         if seq_shard is not None:
-            return seq_shard.row_parallel(self.wo, attention_output)
+            attention_output = seq_shard.pad(attention_output)
         output, _ = self.wo(attention_output)
         return output
 
@@ -688,7 +808,8 @@ class ErgoDenseFeedForward(nn.Module):
             p_up = add_prefix("up", prefix)
             self.up = _lin.ColumnParallelLinear(h, d, prefix=p_up, **kw)
         dn = {"prefix": add_prefix("down", prefix), "use_dp_attention_reduce": True}
-        self.down, self._gated = _lin.RowParallelLinear(d, h, **dn, **kw), gated
+        self.down = _lin.RowParallelLinear(d, h, reduce_results=False, **dn, **kw)
+        self._gated = gated
 
     def forward(
         self,
@@ -696,8 +817,6 @@ class ErgoDenseFeedForward(nn.Module):
         forward_batch: ForwardBatch,
         seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
-        if seq_shard is not None:
-            hidden_states = seq_shard.gather(hidden_states)
         if hidden_states.shape[0] == 0:
             return hidden_states
         if self._gated:
@@ -707,8 +826,6 @@ class ErgoDenseFeedForward(nn.Module):
         else:
             up, _ = self.up(hidden_states)
             act = relu2(up, fast_math=False)
-        if seq_shard is not None:
-            return seq_shard.row_parallel(self.down, act)
         output, _ = self.down(act)
         return output
 
@@ -852,7 +969,9 @@ class ErgoMoEFeedForward(nn.Module):
             h, si, prefix=pf("shared_up_proj"), **s_kw
         )
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
-        self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
+        self.shared_down_proj = _lin.RowParallelLinear(
+            si, h, reduce_results=False, **d_kw, **s_kw
+        )
         self.shared_expert_output_norm = ErgoNormScale((h,))
         if (
             isinstance(self.experts.quant_method, Mxfp4MoEMethod)
@@ -922,9 +1041,11 @@ class ErgoMoEFeedForward(nn.Module):
             shared = hidden_states
         else:
             shared, _ = self.shared_up_proj(hidden_states)
-            shared, _ = self.shared_down_proj(
-                relu2(shared, fast_math=False), skip_all_reduce=combine_shared
-            )
+            shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
+            # The shared output must be summed before its own RMSNorm. Packed
+            # decode reduces it alongside the routed output instead.
+            if self.shard_shared_expert and not combine_shared:
+                shared = get_parallel().attn_tp_group.all_reduce(shared)
         if self.use_mega_moe:
             routed = forward_ergo_mega_moe(
                 self, hidden_states, forward_batch=forward_batch

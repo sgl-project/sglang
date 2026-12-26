@@ -188,6 +188,7 @@ class TestBeamLoraConstruction(CustomTestCase):
             layer_types=["full_attention"],
             mlp_layer_types=["sparse"],
         )
+        tp_group = SimpleNamespace(world_size=2, rank_in_group=0)
         pp_group = SimpleNamespace(
             is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
         )
@@ -207,6 +208,9 @@ class TestBeamLoraConstruction(CustomTestCase):
                     enable_lora=enabled, disable_custom_all_reduce=False
                 ),
                 get_parallel().override(
+                    tp_group=tp_group,
+                    attn_tp_group=tp_group,
+                    moe_tp_group=tp_group,
                     tp_size=2,
                     tp_rank=0,
                     attn_tp_size=2,

@@ -52,8 +52,14 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NORM_QUANT_READOUT,
     NORM_READOUT,
     PLAIN_ADD,
+    REPLACE_AT_EXIT,
 )
-from sglang.srt.layers.layer_boundary.row_transport import RowTransport
+from sglang.srt.layers.layer_boundary.residual.post_norm import PLAIN_READOUT
+from sglang.srt.layers.layer_boundary.row_transport import (
+    ComputeTransport,
+    RowTransport,
+    TransportRows,
+)
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.moe import is_moe_input_scattered_across_dp_ranks
 from sglang.srt.layers.moe.utils import bound_moe_backends
@@ -120,6 +126,20 @@ def _row_layouts(variant):
         TokenAxis.ATTN_DP, TokenAxis.ATTN_CP, TokenAxis.ATTN_TP, axis_sizes=axes
     )
     return axes, attention, local, Layout.sharded_over(axis_sizes=axes)
+
+
+def residual_row_transport(bind, *, group=None):
+    """Bind a compute operand that starts and ends on the residual's rows.
+
+    A specialized projection can gather internally, but must return to those
+    rows before handing the stream to the next stage.
+    """
+    rows = {}
+    for variant in BatchVariant:
+        _, attention, local, _ = _row_layouts(variant)
+        source = local if variant is BatchVariant.SEQUENCE_PARALLEL else attention
+        rows[variant] = TransportRows(source, source, source, group)
+    return RowTransport(rows, bind)
 
 
 def _ffn_on_rank_rows(sparse, dense_tp_size) -> bool:
@@ -474,6 +494,29 @@ class StageConnection:
     def __post_init__(self):
         object.__setattr__(self, "exits", MappingProxyType(dict(self.exits)))
         object.__setattr__(self, "entries", MappingProxyType(dict(self.entries)))
+
+
+class _StreamOperand(ComputeTransport):
+    def __init__(self, stream, batch, operand, rows, overlapped_rows):
+        self.rows = rows
+        self.input = stream if operand is None else operand
+
+
+def declare_stream_stage(kind: StageKind, *, sparse: bool = False):
+    """Declare a stage that writes its own complete residual on the input rows.
+
+    Use when the residual kernel also produces the next normalized operand.
+    Pass that operand as read_context to prepare, or omit it to read the
+    stream directly. Complete unfused branch sums with sum_part before the
+    kernel and pass its written residual to finish.
+    """
+    return StageDeclaration(
+        kind,
+        PLAIN_READOUT,
+        REPLACE_AT_EXIT,
+        sparse=sparse,
+        row_transport=residual_row_transport(_StreamOperand),
+    )
 
 
 def declare_attn(

@@ -51,7 +51,6 @@ from sglang.srt.configs.muse_spark import (
     MuseSparkTextConfig,
     should_skip_weight_loading,
 )
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
@@ -71,6 +70,15 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.layer_boundary import (
+    StageKind,
+    SumGroup,
+    append_stages,
+    declare_stream_stage,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.stage import StageBoundary
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -366,9 +374,11 @@ def _last_layer(
     if sp_active:
         layernorm_sp.set_sp_num_tokens(sp_tokens)
     rows = model._logits_rows(forward_batch)
-    _, hidden_states = model.layers[-1](
+    residual_batch.set_written(stream, forward_batch)
+    stream, hidden_states = model.layers[-1](
         positions, stream, attn_input, forward_batch, rows
     )
+    residual_batch.take_output(stream, forward_batch)
     if rows is None:
         out.copy_(hidden_states)
     model.rows_out = None if rows is None else (rows, hidden_states)
@@ -547,7 +557,7 @@ class MuseSpark1xAttention(nn.Module):
             input_size=config.num_attention_heads * self.head_dim,
             output_size=config.hidden_size,
             bias=False,
-            reduce_results=True,
+            reduce_results=False,
             quant_config=None,
             prefix=add_prefix("o_proj", prefix),
             parallel_group="attn_tp",
@@ -748,6 +758,7 @@ class MuseSpark1xMLP(nn.Module):
             prefix=add_prefix("gate_up_proj", prefix),
         )
         self.down_proj = RowParallelLinear(
+            reduce_results=False,
             input_size=config.intermediate_size,
             output_size=config.hidden_size,
             bias=False,
@@ -983,23 +994,12 @@ class MuseSpark1xMoE(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        router_input: Optional[torch.Tensor] = None,
-        forward_batch: Optional[ForwardBatch] = None,
+        router_input: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        boundary: StageBoundary,
     ) -> torch.Tensor:
-        if (
-            forward_batch is not None
-            and is_dp_attention_enabled()
-            and get_parallel().attn_dp_size > 1
-        ):
-            return self._forward_dp_attention(hidden_states, forward_batch)
-        return self._forward_tp(hidden_states, router_input, forward_batch)
-
-    def _forward_tp(
-        self,
-        hidden_states: torch.Tensor,
-        router_input: Optional[torch.Tensor] = None,
-        forward_batch: Optional[ForwardBatch] = None,
-    ) -> torch.Tensor:
+        if is_dp_attention_enabled() and get_parallel().attn_dp_size > 1:
+            return self._forward_dp_attention(hidden_states, forward_batch, boundary)
         ar_workspace = self.finalize_ar_workspace
         # All TP ranks must select the same reduction owner.
         if ar_workspace is not None and not (
@@ -1039,10 +1039,17 @@ class MuseSpark1xMoE(nn.Module):
             router_input,
             ar_workspace=ar_workspace,
         )
-        return self._reduce_and_unpool(output, already_reduced=ar_workspace is not None)
+        return self._reduce_and_unpool(
+            output, forward_batch, boundary, already_reduced=ar_workspace is not None
+        )
 
     def _reduce_and_unpool(
-        self, output: torch.Tensor, *, already_reduced: bool = False
+        self,
+        output: torch.Tensor,
+        forward_batch: ForwardBatch,
+        boundary: StageBoundary,
+        *,
+        already_reduced: bool,
     ) -> torch.Tensor:
         # Expert TP already reduced across ranks, before its post-expert norm.
         if (
@@ -1057,7 +1064,7 @@ class MuseSpark1xMoE(nn.Module):
                 )
                 if unpooled is not None:
                     return unpooled
-            output = tensor_model_parallel_all_reduce(output)
+            output = boundary.sum_part(output, forward_batch, SumGroup.TP)
         if self.post_expert_proj is not None:
             if _is_cpu:
                 output, _ = self.post_expert_proj(output)
@@ -1089,7 +1096,10 @@ class MuseSpark1xMoE(nn.Module):
         )
 
     def _forward_dp_attention(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        boundary: StageBoundary,
     ) -> torch.Tensor:
         # Every rank runs the experts on the same DP-replicated global batch,
         # so the full-TP all-reduce below stays correct.
@@ -1098,7 +1108,7 @@ class MuseSpark1xMoE(nn.Module):
         dp_gather_replicate(global_hidden, hidden_states, forward_batch)
         output = self._forward_experts(global_hidden)
         if self.tp_size > 1 and (not _is_cpu or self.moe_tp_size == 1):
-            output = tensor_model_parallel_all_reduce(output)
+            output = boundary.sum_part(output, forward_batch, SumGroup.TP)
         if self.post_expert_proj is not None:
             if _is_cpu:
                 output, _ = self.post_expert_proj(output)
@@ -1505,6 +1515,10 @@ class MuseSpark1xDecoderLayer(nn.Module):
             self.pre_feedforward_layernorm,
         )
         self._fused_ffn_boundary = None
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (declare_stream_stage(StageKind.ATTENTION), None),
+            (declare_stream_stage(StageKind.FFN, sparse=self.is_moe_layer), None),
+        )
 
     @staticmethod
     def _is_moe_layer(config: MuseSparkTextConfig, layer_idx: int) -> bool:
@@ -1529,7 +1543,16 @@ class MuseSpark1xDecoderLayer(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Returns the updated residual stream and the next layer's attention input."""
         sp = get_forward().sp_active
+        attn_input = self.attn_boundary.prepare(
+            stream, forward_batch, read_context=attn_input
+        )
         attn_output = self.self_attn(positions, attn_input, forward_batch, rows)
+        # SP projections reduce-scatter in the linear. Selecting logits rows
+        # switches the output projection back to a full attention-TP sum.
+        if not get_forward().sp_active and attn_output.shape[0]:
+            attn_output = self.attn_boundary.sum_part(
+                attn_output, forward_batch, SumGroup.ATTN_TP
+            )
         if rows is not None:
             stream = (
                 _sp_rows(stream, rows, getattr(self.mlp, "sp_buffers", None))
@@ -1545,10 +1568,24 @@ class MuseSpark1xDecoderLayer(nn.Module):
             branch_dtype=self.operator_dtype,
             router_dtype=router_dtype,
         )
+        stream = self.attn_boundary.finish(stream, forward_batch)
+        ffn_input = self.ffn_boundary.prepare(
+            stream, forward_batch, read_context=ffn_input
+        )
         if self.is_moe_layer:
-            ffn_output = self.mlp(ffn_input, router_input, forward_batch)
+            ffn_output = self.mlp(
+                ffn_input, router_input, forward_batch, self.ffn_boundary
+            )
         else:
             ffn_output = self.mlp(ffn_input)
+            if not get_forward().sp_active:
+                ffn_output = self.ffn_boundary.sum_part(
+                    ffn_output, forward_batch, SumGroup.TP
+                )
+        stream, next_input = self._finish_ffn(stream, ffn_output)
+        return self.ffn_boundary.finish(stream, forward_batch), next_input
+
+    def _finish_ffn(self, stream, ffn_output):
         # A TP-sliced branch means the unpooler gather was deferred to the FFN boundary.
         if ffn_output.shape[-1] != stream.shape[-1]:
             next_attn_input, stream = all_gather_norm_residual(
@@ -1625,19 +1662,20 @@ class MuseSpark1xModel(nn.Module):
         # torch.cuda.Stream() raises outright in a CPU-only build, so the CPU
         # path never builds one; _forward_experts skips the overlap there.
         side_stream = None if _is_cpu else torch.cuda.Stream()
-        for layer_idx in range(config.num_hidden_layers):
-            layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
-            layer = MuseSpark1xDecoderLayer(
-                config,
-                layer_idx,
-                _uses_nvfp4_experts(quant_config, layer_prefix),
-                layer_prefix,
-                quant_config,
-            )
-            if layer.is_moe_layer:
-                layer.mlp.side_stream = side_stream
-            _install_pre_attn_norm(config, layer)
-            self.layers.append(layer)
+        with layer_stack():
+            for layer_idx in range(config.num_hidden_layers):
+                layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
+                layer = MuseSpark1xDecoderLayer(
+                    config,
+                    layer_idx,
+                    _uses_nvfp4_experts(quant_config, layer_prefix),
+                    layer_prefix,
+                    quant_config,
+                )
+                if layer.is_moe_layer:
+                    layer.mlp.side_stream = side_stream
+                _install_pre_attn_norm(config, layer)
+                self.layers.append(layer)
         for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
             layer.bind_next_pre_attn_norm(next_layer.input_layernorm)
         self._sp_moe_dispatcher = None
@@ -1899,6 +1937,7 @@ class MuseSpark1xModel(nn.Module):
         """
         stream, attn_input = layer_input
         layer_input.clear()
+        residual_batch.set_written(stream, forward_batch)
         aux_hidden_states = []
         # Draft context projection reads operator dtype, not residual_dtype.
         keep_residual_dtype = (
@@ -1914,6 +1953,7 @@ class MuseSpark1xModel(nn.Module):
                     if keep_residual_dtype
                     else stream.to(self.operator_dtype)
                 )
+        stream = residual_batch.take_output(stream, forward_batch)
         return stream, attn_input, aux_hidden_states
 
     def pack_taps(
