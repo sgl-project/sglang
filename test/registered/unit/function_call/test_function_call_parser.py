@@ -4465,6 +4465,85 @@ class TestCohereCommand4Detector(unittest.TestCase):
         )
         self.assertEqual([call.tool_index for call in calls], [0, 1, 2])
 
+    @staticmethod
+    def _write_file_tools():
+        return [
+            function_tool(
+                name="write_file",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "text": {"type": "string"},
+                    },
+                },
+            )
+        ]
+
+    def test_end_action_inside_string_argument_is_value_text(self):
+        """Cutting the block at the first END_ACTION marker, even inside a
+        JSON string, truncates the argument; the marker must stay value text."""
+        tools = self._write_file_tools()
+        detector = CohereCommand4Detector()
+        text = "The call ends with " + detector.eot_token + " and then stops."
+        body = [
+            {
+                "tool_call_id": "0",
+                "tool_name": "write_file",
+                "parameters": {"path": "notes.txt", "text": text},
+            }
+        ]
+        result = detector.detect_and_parse(
+            detector.bot_token + json.dumps(body) + detector.eot_token, tools
+        )
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"path": "notes.txt", "text": text},
+        )
+
+    def test_streaming_end_action_inside_string_argument_is_value_text(self):
+        """Char-by-char streaming must not emit the call early when an
+        END_ACTION marker inside an open JSON string arrives mid-stream."""
+        tools = self._write_file_tools()
+        detector = CohereCommand4Detector()
+        text = "The call ends with " + detector.eot_token + " and then stops."
+        body = [
+            {
+                "tool_call_id": "0",
+                "tool_name": "write_file",
+                "parameters": {"path": "notes.txt", "text": text},
+            }
+        ]
+        full = detector.bot_token + json.dumps(body) + detector.eot_token
+        calls, normal = [], ""
+        for ch in full:
+            result = detector.parse_streaming_increment(ch, tools)
+            calls.extend(result.calls)
+            normal += result.normal_text or ""
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters), {"path": "notes.txt", "text": text}
+        )
+
+    def test_unclosed_string_falls_back_to_first_end_action(self):
+        """When a string is never closed (malformed output), the legacy cut
+        at the first END_ACTION must still recover the truncated call."""
+        tools = self._write_file_tools()
+        detector = CohereCommand4Detector()
+        text = (
+            detector.bot_token + '[{"tool_call_id": "0", "tool_name": "write_file", '
+            '"parameters": {"path": "notes.txt", "text": "unclosed' + detector.eot_token
+        )
+        result = detector.detect_and_parse(text, tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"path": "notes.txt", "text": "unclosed"},
+        )
+
 
 class TestGigaChat3Detector(unittest.TestCase):
     def setUp(self):
