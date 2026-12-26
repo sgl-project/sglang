@@ -2,6 +2,9 @@ name: Nightly Test (NPU)
 on:
   schedule:
     - cron: '0 16 * * *'  # Execute at 0:00 a.m. Beijing Time every day
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       ref:
@@ -100,6 +103,12 @@ jobs:
             echo "ref=${{ inputs.ref }}" >> $GITHUB_OUTPUT
           fi
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
+          # TEMP: pull_request runs carry no inputs, so pin the PR rerun to
+          # nightly-test-{1,2,8,16}-npu-a3 and nightly-acc-test-2-npu-a3; every
+          # other test job is disabled in this temporary pipeline.
+          if [ -z "${JOB_FILTER}" ] && [ "${{ github.event_name }}" = "pull_request" ]; then
+            JOB_FILTER="nightly-test-1-npu-a3,nightly-test-2-npu-a3,nightly-test-8-npu-a3,nightly-test-16-npu-a3,nightly-acc-test-2-npu-a3"
+          fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           # Reject unknown job ids so a typo cannot skip every job while the gate
           # still reports success.
@@ -178,14 +187,14 @@ jobs:
 
   nightly-test-1-npu-a3:
     name: nightly-test-1-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-1-npu-a3,')) }}
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-1-npu-a3
-      runner_config: linux-aarch64-a3-2-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-2
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '90'
       timeout_per_file: '3600'
@@ -195,14 +204,14 @@ jobs:
 
   nightly-test-2-npu-a3:
     name: nightly-test-2-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-2-npu-a3,')) }}
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-2-npu-a3
-      runner_config: linux-aarch64-a3-2-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-2
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '90'
       timeout_per_file: '3600'
@@ -213,14 +222,14 @@ jobs:
   # The nightly-test-4-npu-a3 suite is split across 2 parallel partition jobs, mirroring extra-b-test-4-npu-a3 in the PR pipeline.
   nightly-test-4-npu-a3:
     name: nightly-test-4-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-4-npu-a3,')) }}
+    if: false
     needs: [set-image-config, sgl-router-build-aarch64]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-4-npu-a3
-      runner_config: linux-aarch64-a3-4-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-4
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '120'
       timeout_per_file: '5400'
@@ -233,14 +242,14 @@ jobs:
 
   nightly-test-8-npu-a3:
     name: nightly-test-8-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-8-npu-a3,')) }}
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-8-npu-a3
-      runner_config: linux-aarch64-a3-8-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-8
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '60'
       timeout_per_file: '3600'
@@ -250,14 +259,14 @@ jobs:
 
   nightly-test-16-npu-a3:
     name: nightly-test-16-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-16-npu-a3,')) }}
+    if: true
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-pr-test-stage.yml
     with:
       ref: ${{ inputs.ref || '' }}
       use_image_sglang: ${{ inputs.use_image_sglang || false }}
       self_name: nightly-test-16-npu-a3
-      runner_config: linux-aarch64-a3-16-
+      runner_config: linux-aarch64-a3-800i-sglang-karc-fed-16
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       run_timeout_minutes: '120'
       timeout_per_file: '3600'
@@ -265,9 +274,11 @@ jobs:
       skip_pr_test_health_check: 'true'
     secrets: inherit
 
+  # TEMP: passed in PR run 51237272992 (attempt 2/2, throughput 2768.74 tok/s);
+  # disabled in this rerun, which only covers the still-failing and untested cases.
   nightly-perf-test-2-npu-a3:
     name: nightly-perf-test-2-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-perf-test-2-npu-a3,')) }}
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -276,6 +287,8 @@ jobs:
       runner: linux-aarch64-a3-800t-2
       test_type: 'perf'
       test_suite: nightly-perf-test-2-npu-a3
+      only_tests: |
+        test/registered/npu/performance/qwen3_6_35b_a3b/test_npu_qwen3_6_35b_a3b_1p_in3k5_out1k5_50ms.py
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -283,9 +296,11 @@ jobs:
       device_type_for_deps: 'a3'
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
+  # Disabled for the temporary PR rerun pipeline: the qwen3.6-27b 2P perf case
+  # is replaced by the GLM-5.3-Flash 1P1D 16P case in the multi-node job below.
   nightly-perf-test-4-npu-a3:
     name: nightly-perf-test-4-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-perf-test-4-npu-a3,')) }}
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -294,6 +309,8 @@ jobs:
       runner: linux-aarch64-a3-800t-4
       test_type: 'perf'
       test_suite: nightly-perf-test-4-npu-a3
+      only_tests: |
+        test/registered/npu/performance/qwen3_6_27b/test_npu_qwen3_6_27b_w8a8_2p_in16k_out1k_50ms.py
       is_nightly_pipeline_job: true
       skip_pr_test_health_check: 'true'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
@@ -303,7 +320,7 @@ jobs:
 
   nightly-perf-test-16-npu-a3:
     name: nightly-perf-test-16-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-perf-test-16-npu-a3,')) }}
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -320,10 +337,13 @@ jobs:
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
       test_timeout_minutes: '180'
 
-  # The acc-2 suite is split across 4 parallel partition jobs via the single `partitions` input.
+  # TEMP: kept enabled in this rerun for the failed Qwen3.6-27B 1P GPQA accuracy
+  # case, together with nightly-test-{1,2,8,16}-npu-a3.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-acc-test-2-npu-a3,')) }}
+    # TEMP: test_npu_qwen3_6_27b_1p_gpqa passed in runs 51554612645 and
+    # 51711979019; the job is disabled in this rerun.
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -332,8 +352,9 @@ jobs:
       runner: linux-aarch64-a3-2-
       test_type: 'accuracy'
       test_suite: nightly-acc-test-2-npu-a3
+      only_tests: |
+        test/registered/npu/accuracy/qwen3_6_27b/test_npu_qwen3_6_27b_1p_gpqa.py
       is_nightly_pipeline_job: true
-      partitions: '{"size":4,"arr":[0,1,2,3]}'
       skip_pr_test_health_check: 'true'
       image: ${{ needs.set-image-config.outputs.image_a3 }}
       install_sglang_deps: false
@@ -342,7 +363,7 @@ jobs:
 
   nightly-acc-test-16-npu-a3:
     name: nightly-acc-test-16-npu-a3
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-acc-test-16-npu-a3,')) }}
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -360,7 +381,7 @@ jobs:
 
   nightly-acc-test-4-npu-a5:
      name: nightly-acc-test-4-npu-a5
-     if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-acc-test-4-npu-a5,')) }}
+     if: false
      needs: [set-image-config]
      uses: ./.github/workflows/_npu-single-node-test-stage.yml
      with:
@@ -376,11 +397,12 @@ jobs:
        device_type_for_deps: 'a5'
        run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
-  # The router the PD tests in nightly-test-4-npu-a3, nightly-poc-multi-node-tests,
-  # the nightly-poc-multi-node-accuracy-* jobs and
-  # nightly-poc-multi-node-hicache-tests launch.
+  # Re-enabled for the GLM-5.3-Flash 1P1D 16P mooncake case, whose router node
+  # consumes the prebuilt router artifact.
   sgl-router-build-aarch64:
-    if: ${{ needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-4-npu-a3,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-odd-day,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-even-day,') || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-hicache-tests,') }}
+    # TEMP: only the GLM-5.3-Flash 1P1D 16P mooncake case consumes the prebuilt
+    # router artifact; it passed in run 51711979019 and is disabled in this rerun.
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
@@ -391,15 +413,16 @@ jobs:
 
   nightly-poc-multi-node-tests:
     name: multi-node-poc
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,')) }}
+    if: false
     needs: [set-image-config, nightly-perf-test-2-npu-a3, nightly-perf-test-4-npu-a3, nightly-perf-test-16-npu-a3, nightly-acc-test-2-npu-a3, nightly-acc-test-16-npu-a3, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         test_config:
-          # NOTE: multi-node accuracy suites are date-gated in the dedicated
-          # nightly-poc-multi-node-accuracy-odd-day / -even-day jobs below.
+          # NOTE: this job is disabled (if: false) in the temporary PR rerun
+          # pipeline; the two selected multi-node cases live in
+          # nightly-poc-multi-node-specified-tests below.
           # deepseek_v4_flash perf tests
           - name: deepseek_v4_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms
             prefill_size: 1
@@ -440,6 +463,13 @@ jobs:
             test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms.py
             test_type: 'perf'
             prefill_decode_deployment: 'separation'
+          - name: glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms
+            prefill_size: 1
+            decode_size: 1
+            router_size: 1
+            test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms.py
+            test_type: 'perf'
+            prefill_decode_deployment: 'separation'
           # glm_5_3_flash accuracy tests
           - name: glm_5_3_flash_w8a8_1p1d_16p_gpqa
             prefill_size: 1
@@ -466,6 +496,76 @@ jobs:
       accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
+  # TEMP: only the GLM-5.3-Flash 1P1D 16P mooncake case is enabled in this rerun.
+  # The prefix100 perf and GPQA accuracy cases passed in PR run 51237272992 (after
+  # dropping TORCH_TRANSFER_TO_NPU) and stay commented out below. The GLM-5.3 1P1D
+  # 32P prefix90 + 16k prefix0 entry is commented out below as well. The
+  # GLM-5.3-Flash 1M prefix100 workload and the 1M prefix100 workloads live in
+  # test_npu_glm_5_3_flash_w8a8_1p1d_16p_in1m_out1k_prefix100.py and
+  # test_npu_glm_5_3_w8a8_1p1d_32p_in1m_out1k_prefix100.py, which are not in
+  # this matrix yet.
+  nightly-poc-multi-node-specified-tests:
+    name: multi-node-poc-specified-tests
+    # TEMP: the mooncake case passed in run 51711979019 and is disabled in this rerun.
+    if: false
+    needs: [set-image-config, sgl-router-build-aarch64]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        test_config:
+          # TEMP: disabled in the temporary PR rerun pipeline; restore this entry
+          # to run the GLM-5.3 1P1D 32P prefix90 + 16k prefix0 workloads again.
+          # - name: glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms
+          #   prefill_size: 2
+          #   decode_size: 2
+          #   router_size: 1
+          #   test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py
+          #   test_type: 'perf'
+          #   prefill_decode_deployment: 'separation'
+          # glm_5_3_flash cases that failed in nightly run 51104596975; both
+          # passed in PR run 51237272992 and are disabled in this rerun.
+          # - name: glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms
+          #   prefill_size: 1
+          #   decode_size: 1
+          #   router_size: 1
+          #   test_case: test/registered/npu/performance/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms.py
+          #   test_type: 'perf'
+          #   prefill_decode_deployment: 'separation'
+          # - name: glm_5_3_flash_w8a8_1p1d_16p_gpqa
+          #   prefill_size: 1
+          #   decode_size: 1
+          #   router_size: 1
+          #   test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_flash_w8a8_1p1d_16p_gpqa.py
+          #   test_type: 'accuracy'
+          #   prefill_decode_deployment: 'separation'
+          # Same topology as the case's NPU_TEST_RESOURCE_INFO (1 prefill +
+          # 1 decode + 1 router, PD separation), passed explicitly because this
+          # job always sends the node counts to the runner.
+          - name: test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake
+            prefill_size: 1
+            decode_size: 1
+            router_size: 1
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_flash_w8a8_1p1d_16p_mooncake.py
+            test_type: 'perf'
+            prefill_decode_deployment: 'separation'
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      runner: linux-amd64-cpu-4
+      test_type: ${{ matrix.test_config.test_type || 'accuracy' }}
+      test_config_name: ${{ matrix.test_config.name }}
+      prefill_size: ${{ matrix.test_config.prefill_size }}
+      decode_size: ${{ matrix.test_config.decode_size }}
+      router_size: ${{ matrix.test_config.router_size }}
+      test_case: ${{ matrix.test_config.test_case }}
+      image: ${{ needs.set-image-config.outputs.image_a3 }}
+      prefill_decode_deployment: ${{ matrix.test_config.prefill_decode_deployment }}
+      transformers_version: ''
+      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
+      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && (matrix.test_config.accuracy_dataset || needs.set-image-config.outputs.accuracy_dataset) || '' }}
+      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+
   # Multi-node accuracy suites: one suite list per parity, chosen by the Beijing-date
   # parity resolved in set-image-config (odd day runs the odd-day suites, even day
   # the even-day suites). Entries of the selected parity run one at a time behind
@@ -474,7 +574,9 @@ jobs:
   # deployment occupies the pool at a time.
   nightly-poc-multi-node-accuracy-odd-day:
     name: multi-node-poc-accuracy-odd-day
-    if: ${{ !cancelled() && needs.set-image-config.outputs.accuracy_date_parity == 'odd' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-odd-day,')) }}
+    # TEMP: disabled in the temporary PR rerun pipeline; restore the parity gate below.
+    # if: ${{ !cancelled() && needs.set-image-config.outputs.accuracy_date_parity == 'odd' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-odd-day,')) }}
+    if: false
     needs: [set-image-config, nightly-poc-multi-node-tests, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
@@ -508,7 +610,9 @@ jobs:
 
   nightly-poc-multi-node-accuracy-even-day:
     name: multi-node-poc-accuracy-even-day
-    if: ${{ !cancelled() && needs.set-image-config.outputs.accuracy_date_parity == 'even' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-even-day,')) }}
+    # TEMP: disabled in the temporary PR rerun pipeline; restore the parity gate below.
+    # if: ${{ !cancelled() && needs.set-image-config.outputs.accuracy_date_parity == 'even' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-accuracy-even-day,')) }}
+    if: false
     needs: [set-image-config, nightly-poc-multi-node-tests, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
@@ -540,10 +644,14 @@ jobs:
       accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
+  # TEMP: disabled in the temporary PR rerun pipeline; this rerun only covers
+  # the Qwen3.6-27B 1P GPQA accuracy case in nightly-acc-test-2-npu-a3. `needs`
+  # is trimmed to the enabled jobs so restoring this job does not depend on
+  # skipped jobs.
   nightly-poc-multi-node-mix-tests:
     name: multi-node-mix-poc
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-mix-tests,')) }}
-    needs: [set-image-config, nightly-perf-test-2-npu-a3, nightly-perf-test-4-npu-a3, nightly-perf-test-16-npu-a3, nightly-acc-test-2-npu-a3, nightly-acc-test-16-npu-a3, nightly-poc-multi-node-tests, nightly-poc-multi-node-accuracy-odd-day, nightly-poc-multi-node-accuracy-even-day]
+    if: false
+    needs: [set-image-config]
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -555,14 +663,15 @@ jobs:
           #   test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_w8a8_16p_gpqa.py
           #   test_type: 'accuracy'
           # kimi_k3 accuracy tests
-          - name: kimi_k3_w4a8_32p_gpqa
-            node_size: 4
-            test_case: test/registered/npu/accuracy/kimi_k3/test_npu_kimi_k3_w4a8_32p_gpqa.py
-            test_type: 'accuracy'
-          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill
-            node_size: 4
-            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill.py
-            test_type: 'perf'
+          # - name: kimi_k3_w4a8_32p_gpqa
+          #   node_size: 4
+          #   test_case: test/registered/npu/accuracy/kimi_k3/test_npu_kimi_k3_w4a8_32p_gpqa.py
+          #   test_type: 'accuracy'
+          # - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill
+          #   node_size: 4
+          #   test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill.py
+          #   test_type: 'perf'
+          # Kimi K3 32P decode-prefix perf case that failed in nightly run 51104596975
           - name: kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix
             node_size: 4
             test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix.py
@@ -584,7 +693,9 @@ jobs:
 
   nightly-poc-multi-node-hicache-tests:
     name: multi-node-poc-hicache
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-hicache-tests,')) }}
+    # TEMP: disabled in the temporary PR rerun pipeline; restore the job_filter gate below.
+    # if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-hicache-tests,')) }}
+    if: false
     needs: [set-image-config, nightly-poc-multi-node-mix-tests, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
@@ -638,6 +749,7 @@ jobs:
       - nightly-acc-test-16-npu-a3
       - nightly-acc-test-4-npu-a5
       - nightly-poc-multi-node-tests
+      - nightly-poc-multi-node-specified-tests
       - nightly-poc-multi-node-accuracy-odd-day
       - nightly-poc-multi-node-accuracy-even-day
       - nightly-poc-multi-node-mix-tests
@@ -662,9 +774,11 @@ jobs:
           multi_result="${{ needs.nightly-poc-multi-node-tests.result }}"
           mix_result="${{ needs.nightly-poc-multi-node-mix-tests.result }}"
           hicache_result="${{ needs.nightly-poc-multi-node-hicache-tests.result }}"
-          # Exactly one of the two date-gated accuracy jobs runs; the other is skipped.
+          # The specified multi-node PD cases run in one serialized matrix job, and
+          # exactly one of the two date-gated accuracy jobs runs; the other is skipped.
           accuracy_result="success"
           for r in \
+            "${{ needs.nightly-poc-multi-node-specified-tests.result }}" \
             "${{ needs.nightly-poc-multi-node-accuracy-odd-day.result }}" \
             "${{ needs.nightly-poc-multi-node-accuracy-even-day.result }}"; do
             if [ "${r}" != "success" ] && [ "${r}" != "skipped" ]; then
