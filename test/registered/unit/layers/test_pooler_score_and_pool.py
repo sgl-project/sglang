@@ -111,6 +111,47 @@ class TestScoreAndPool(CustomTestCase):
             expected = hidden_lp[2048:].float().mean(dim=0)
             torch.testing.assert_close(pooled[1].float(), expected, atol=0.05, rtol=0)
 
+    def test_mean_pooling_isolates_requests_on_cpu(self):
+        """A long prompt must not round the next request's small vector to zero."""
+        pooler = Pooler(pooling_type=PoolingType.MEAN, normalize=False)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                # The short row is below half an fp32 ULP at the prefix sum.
+                hidden = torch.full((4098, 2), 4.0, dtype=dtype)
+                hidden[4096] = torch.tensor([0.0004, -0.0004])
+                hidden[-1] = torch.nan  # tail padding
+                fb = _make_forward_batch(extend_seq_lens=[4096, 1])
+                pooled = pooler(hidden, fb).embeddings
+                torch.testing.assert_close(pooled, hidden[[0, 4096]], atol=0, rtol=0)
+
+    def test_mean_pooling_does_not_propagate_nonfinite_requests_on_cpu(self):
+        """A NaN in one prompt must not invalidate a later prompt's embedding."""
+        pooler = Pooler(pooling_type=PoolingType.MEAN, normalize=False)
+        values = torch.tensor([torch.nan, 1.0, 3.0, 7.0, torch.nan])
+        hidden = values[:, None].repeat(1, 128)
+        for lengths, expected in (([2, 2], 5.0), ([1, 3], 11.0 / 3)):
+            with self.subTest(lengths=lengths):
+                fb = _make_forward_batch(extend_seq_lens=lengths)
+                pooled = pooler(hidden, fb).embeddings
+                self.assertTrue(pooled[0].isnan().all())
+                torch.testing.assert_close(pooled[1], torch.full((128,), expected))
+
+    def test_mean_pooling_zero_length_padding_on_cpu(self):
+        """Empty segments return zeros without reading a neighbor or tail padding."""
+        pooler = Pooler(pooling_type=PoolingType.MEAN, normalize=False)
+        values = torch.tensor([1.0, 3.0, 7.0, torch.nan])
+        hidden = values[:, None].repeat(1, 128)
+        for lengths, expected in (
+            ([2, 0, 1], [2.0, 0.0, 7.0]),
+            ([0, 0], [0.0, 0.0]),
+            ([], []),
+        ):
+            with self.subTest(lengths=lengths):
+                fb = _make_forward_batch(extend_seq_lens=lengths)
+                pooled = pooler(hidden, fb).embeddings
+                reference = torch.tensor(expected).view(-1, 1).expand(-1, 128)
+                torch.testing.assert_close(pooled, reference)
+
     def test_setwise_extracts_at_anchor_positions(self):
         """Setwise pools AT the anchor index (no delimiter-1 shift)."""
         input_ids = torch.tensor([0, 1, 2, 3, 4, 5])
