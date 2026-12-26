@@ -93,6 +93,7 @@ fn build_kind(
 ) -> Result<Arc<dyn Policy>> {
     let (tree, block_size_oracle) = (Arc::clone(tree), Arc::clone(block_size_oracle));
     Ok(match kind {
+        PolicyKind::MediaAffinity => return Err(anyhow!("media_affinity requires bucket routing")),
         PolicyKind::RoundRobin => Arc::new(RoundRobinPolicy::new()),
         PolicyKind::Random => Arc::new(RandomPolicy::new()),
         PolicyKind::PowerOfTwo => Arc::new(PowerOfTwoChoicesPolicy::new()),
@@ -190,6 +191,7 @@ fn build_score_policy(
 #[cfg(test)]
 pub fn build_policy_kind_only(kind: PolicyKind) -> Result<Arc<dyn Policy>> {
     Ok(match kind {
+        PolicyKind::MediaAffinity => return Err(anyhow!("media_affinity requires bucket routing")),
         PolicyKind::RoundRobin => Arc::new(RoundRobinPolicy::new()),
         PolicyKind::Random => Arc::new(RandomPolicy::new()),
         PolicyKind::PowerOfTwo => Arc::new(PowerOfTwoChoicesPolicy::new()),

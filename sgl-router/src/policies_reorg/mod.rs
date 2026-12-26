@@ -10,6 +10,7 @@ pub mod cache_aware;
 pub mod factory;
 pub mod load_based;
 mod load_based_model;
+pub mod media;
 pub mod power_of_two;
 pub mod session_aware;
 
@@ -40,6 +41,7 @@ pub struct PickRequest<'a> {
     pub cache_namespace: &'a CacheNamespace,
     pub session_key: Option<&'a str>,
     pub routing_key: Option<&'a str>,
+    pub media: Option<&'a media::MediaRequest>,
 }
 
 impl<'a> PickRequest<'a> {
@@ -56,6 +58,7 @@ impl<'a> PickRequest<'a> {
             cache_namespace: CacheNamespace::NONE,
             session_key: None,
             routing_key: None,
+            media: None,
         }
     }
 }

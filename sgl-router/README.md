@@ -199,6 +199,10 @@ under reorg) or per group in a bucket file:
   plain engines compare estimated prefill queue time, waiting uncached tokens,
   waiting, running, then in-flight requests; decode engines compare waiting and
   running requests, then KV usage. Decode groups always default to it.
+- **`media_affinity`** routes JSON image, video and speech generation to plain
+  engines. It prefers recent shape and conditioning matches within one request
+  of the lowest load. Use `--policy media_affinity --no-tokenizer` on a
+  dedicated media pool. See [media routing](ARCHITECTURE.md#15-media-generation).
 - **`cache_aware`**: prefers the engine holding the longest cached prefix of the
   prompt (at least `--cache-affinity-min-matched-tokens`, default 1024, and
   optionally `--cache-affinity-min-match-ratio` of the prompt). Plain and
@@ -413,8 +417,8 @@ unset fields inherit the CLI flags. See
 
 ### Operations
 
-- **No tokenizer**: `--no-tokenizer` for load-only policies (`power_of_two`,
-  `session_aware`); see [optional tokenizer](REFERENCE.md#optional-tokenizer-for-load-only-routing).
+- **No tokenizer**: `--no-tokenizer` for `power_of_two`, `media_affinity` and
+  `session_aware`; see [optional tokenizer](REFERENCE.md#optional-tokenizer-for-load-only-routing).
 - **Retries**: `--retry-max-attempts N` resends a request that failed before
   any response to another worker; see [retries](REFERENCE.md#retries).
 - **Circuit breaker**: a worker leaves routing after `--cb-threshold`

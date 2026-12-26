@@ -375,6 +375,30 @@ impl Proxy {
         body: Bytes,
         abort_rid: Option<&str>,
     ) -> Result<Response<Body>, ApiError> {
+        let mut response = self
+            .forward_buffered_to(
+                worker_url, protocol, on_closed, breaker, path, headers, body, abort_rid,
+            )
+            .await?;
+        response.headers_mut().insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        Ok(response.map(Body::from))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_buffered_to(
+        &self,
+        worker_url: &str,
+        protocol: WireProtocol,
+        on_closed: ClosedConnection,
+        breaker: &CircuitBreaker,
+        path: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        abort_rid: Option<&str>,
+    ) -> Result<Response<Bytes>, ApiError> {
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker_url.to_string(),
         })?;
@@ -401,6 +425,7 @@ impl Proxy {
                 Self::send_error(worker_url.clone(), e, path, protocol, on_closed, breaker)
             })?;
         let status = resp.status();
+        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).cloned();
         // Defer breaker recording until after the body completes — a
         // worker that returns 2xx headers and then drops mid-body is
         // still failing the request, and crediting it as healthy lets
@@ -436,12 +461,12 @@ impl Proxy {
             BreakerOutcome::Neutral => breaker.record_backpressure(),
         }
         permit.disarm();
-        let mut out = Response::new(Body::from(bytes));
+        let mut out = Response::new(bytes);
         *out.status_mut() = status;
-        out.headers_mut().insert(
-            HeaderName::from_static("content-type"),
-            HeaderValue::from_static("application/json"),
-        );
+        if let Some(content_type) = content_type {
+            out.headers_mut()
+                .insert(reqwest::header::CONTENT_TYPE, content_type);
+        }
         Ok(out)
     }
 

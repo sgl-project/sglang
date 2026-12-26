@@ -116,6 +116,48 @@ A and B are checked against the same group admission limits (for example
       subsequent decode selection fails.
 - **No A, or A fails admission (either mode):** fall back to B.
 
+### 1.5 Media generation
+
+Use a separate router for each plain media pool. For example, to route video
+generation across two workers, start the router with the following arguments.
+
+```sh
+sgl-router --model-id video --policy media_affinity --no-tokenizer \
+  --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000
+```
+
+This policy enables three JSON POST routes. The router forwards the body
+unchanged and never retries a submission that could have created a job.
+
+| Route | Affinity hints |
+| --- | --- |
+| `/v1/images/generations` | Explicit `width` and `height` or `size` such as `"832x480"`, one frame |
+| `/v1/videos` | The same dimensions together with `num_frames` |
+| `/v1/audio/speech` | Optional `condition_hash` for a recurring speaker or reference |
+
+All three accept an optional string `condition_hash` supplied by the caller.
+Use the same opaque identifier only when the conditioning inputs match.
+Workers must accept that field. The router never fetches references or serves
+cached outputs. It scopes hints by endpoint, model and `cache_salt`. Visual
+shapes also include `quality`. A successful HTTP submission records the
+placement for up to ten minutes, with up to 8,192 hints per group. A worker
+may evict an entry or still be generating an asynchronous video.
+
+Group admission runs first. Load is the greater of local in-flight submissions
+and fresh reported running plus waiting requests. Among workers within one
+request of the minimum, an exact pair wins, followed by a worker matching
+both individual hints, then a shape match, then a conditioning match. Lower
+load breaks ties and equal choices rotate. Without hints this gives least-load
+routing. The router reserves the selected slot until the HTTP response
+finishes. Background jobs after submission contribute only through worker
+load reports.
+
+Poll `GET /v1/videos/{id}` or retrieve `GET /v1/videos/{id}/content` and
+`GET /v1/images/{id}/content` through the same router replica. It tracks up to
+16,384 job owners for one hour. An unknown ID, an evicted mapping or a replaced
+worker returns 404. This path supports buffered submissions and streamed
+downloads. Multipart uploads, streaming speech and P/D are outside its scope.
+
 ## 2. Configuration examples
 
 **CLI flags** set the defaults for every engine group. A **bucket file**

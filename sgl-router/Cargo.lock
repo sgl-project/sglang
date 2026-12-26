@@ -3853,6 +3853,7 @@ dependencies = [
  "kube",
  "memchr",
  "minijinja",
+ "moka",
  "parking_lot",
  "prost",
  "rand 0.8.8",
