@@ -1069,7 +1069,7 @@ class TestMLASetKvBuffer(CustomTestCase):
             ),
             create=True,
         ):
-            packed = pool._pack_dsa_quant_kv_cache(
+            packed = pool.pack_dsa_kv(
                 torch.zeros(1, kv_lora_rank), torch.zeros(1, 8)
             )
         self.assertEqual(packed.dtype, torch.float8_e4m3fn)
