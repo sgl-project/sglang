@@ -3,6 +3,7 @@
 import hashlib
 
 BUCKET_HEX_CHARS = 2
+CLEANER_LOCK_FILENAME = ".sglang-nixl-cleaner.lock"
 _BUCKET_MASK = (1 << (4 * BUCKET_HEX_CHARS)) - 1
 
 
