@@ -1246,19 +1246,6 @@ class MiniMaxM3Attention(nn.Module):
         )
         self._fused_qkv_index = None
         self._fused_main_size = self.q_size + 2 * self.kv_size
-        self._can_share_npu_mxfp8_input = (
-            _is_npu
-            and self.is_sparse_attention_layer
-            and self.hidden_size == 6144
-            and all(
-                type(proj) is QKVParallelLinear
-                and type(proj.quant_method) is ModelSlimLinearMethod
-                and type(proj.scheme) is ModelSlimMXFP8Scheme
-                and proj.input_size == self.hidden_size
-                and not proj.gather_output
-                for proj in (self.qkv_proj, self.index_qkv_proj)
-            )
-        )
         if _is_hip:
             _hip.init_attention(self)
 
@@ -1788,7 +1775,8 @@ class MiniMaxM3Attention(nn.Module):
 
         projection_input = hidden_states
         if (
-            self._can_share_npu_mxfp8_input
+            self.is_sparse_attention_layer
+            and self.hidden_size == 6144
             and forward_batch.forward_mode.is_target_verify()
             and is_npu_arch35()
             and not get_forward().sp_active
@@ -1797,10 +1785,17 @@ class MiniMaxM3Attention(nn.Module):
             and hidden_states.shape[1] == self.hidden_size
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and not self.qkv_proj._forward_pre_hooks
-            and not self.qkv_proj._forward_hooks
-            and not self.index_qkv_proj._forward_pre_hooks
-            and not self.index_qkv_proj._forward_hooks
+            # LoRA can replace a projection after model construction.
+            and all(
+                type(proj) is QKVParallelLinear
+                and type(proj.quant_method) is ModelSlimLinearMethod
+                and type(proj.scheme) is ModelSlimMXFP8Scheme
+                and proj.input_size == self.hidden_size
+                and not proj.gather_output
+                and not proj._forward_pre_hooks
+                and not proj._forward_hooks
+                for proj in (self.qkv_proj, self.index_qkv_proj)
+            )
         ):
             qx, scales = npu_quant_ops.dynamic_mx_quant(
                 hidden_states, dst_type=torch.float8_e4m3fn
