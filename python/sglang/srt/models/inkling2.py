@@ -26,6 +26,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
@@ -64,10 +65,13 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_mm,
+    get_model,
     get_parallel,
     get_platform,
+    get_schedule,
     get_spec,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
 
@@ -537,6 +541,46 @@ class Inkling2CausalLLM(nn.Module):
             return hidden, captures.finalize()
         return hidden
 
+    @staticmethod
+    def _takes_ua_prefill(attention) -> bool:
+        """Whether a layer can take the gfx950 UA prefill fork under this server's settings
+        (deterministic mode off, a bf16 KV cache, the layer's geometry and page size, and a
+        Gluon that compiles the fork); other layers need no transposed projection, and
+        direct weight updates stay allowed for them."""
+        from sglang.srt.layers.attention.triton_backend_hip import (
+            ua_available,
+            ua_supports,
+        )
+
+        radix = attention.attn
+        if isinstance(radix, nn.ModuleList):
+            radix = radix[0]
+        # The runner sets its KV cache dtype only after the weights load, so resolve it
+        # here by the same rules: "auto" is the model's dtype, which the projection is
+        # built in (Inkling2's quant config names no KV cache dtype).
+        _, kv_dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=get_model().kv_cache_dtype,
+            quant_config=None,
+            model_dtype=attention.rel_logits_proj.proj.dtype,
+            is_draft_worker=False,
+            is_dflash=False,
+            speculative_draft_attention_backend=None,
+        )
+        return (
+            not get_exec().deterministic.enable_deterministic_inference
+            and ua_supports(
+                is_local=attention.is_local,
+                q_heads=attention.num_tp_heads,
+                kv_heads=attention.num_tp_kv_heads,
+                head_dim=attention.head_dim,
+                d_rel=attention.d_rel,
+                window=radix.sliding_window_size,
+                page_size=get_schedule().page_size,
+                kv_dtype=kv_dtype,
+            )
+            and ua_available()
+        )
+
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
         updating in place on reload so captured graphs keep their pointers."""
@@ -549,6 +593,21 @@ class Inkling2CausalLLM(nn.Module):
                     # ROCm's attention residual reads the pre-weights stacked too
                     if platform.is_hip and norms[0].pre_weight is not None:
                         _stack_into_rows([n.pre_weight for n in norms])
+        if get_platform().is_hip and is_gfx95_supported():
+            # gfx950 prefill reads each layer's relative-logits projection transposed;
+            # copy on reload so captured graphs keep the pointer.
+            for layer in self.layers:
+                if not Inkling2CausalLLM._takes_ua_prefill(layer.attn):
+                    continue
+                proj_t = layer.attn.rel_logits_proj.proj.data.t().contiguous()
+                if layer.attn.ua_proj_t is None:
+                    layer.attn.ua_proj_t = proj_t
+                else:
+                    layer.attn.ua_proj_t.copy_(proj_t)
+                layer.attn._direct_weight_update_error = (
+                    "load_format='direct' does not refresh Inkling2's transposed "
+                    "relative-logits projection; update weights with the default load format."
+                )
         if self.config.loop_config is None:
             return
         scaled = scaled_loop_queries(
