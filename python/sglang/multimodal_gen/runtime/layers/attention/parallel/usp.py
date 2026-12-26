@@ -17,6 +17,9 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    diffusion_ulysses_all_to_all,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_sp_group,
@@ -123,6 +126,11 @@ def _usp_all_to_all_single(x: torch.Tensor, role: str | None = None) -> torch.Te
     assert ulysses_pg is not None, "Ulysses process group is not initialized."
     x_shape = x.shape
     x = x.flatten().contiguous()
+    op_group = getattr(sp_group, "ulysses_all_to_all_op_group", None)
+    if op_group is not None and not x.is_cpu and torch.compiler.is_compiling():
+        # One opaque op per exchange instead of a functional collective; see
+        # diffusion_ulysses_all_to_all.
+        return diffusion_ulysses_all_to_all(x, group_name=op_group).reshape(x_shape)
     if x.is_cuda and not _UNCACHED_STAGING and not torch.compiler.is_compiling():
         from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
             IPC_A2A_MULTI,
