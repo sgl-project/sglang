@@ -143,29 +143,38 @@ class PinnedSmallD2HRing:
         dev_type = tensor.device.type
         if dev_type == "cpu":
             return tensor
-        pin_ok = self._pin_available.get(dev_type)
-        if pin_ok is None:
-            pin_ok = is_pin_memory_available(tensor.device)
-            self._pin_available[dev_type] = pin_ok
+        is_mps_tensor = dev_type == "mps"
+        if is_mps_tensor:
+            pin_ok = False
+        else:
+            pin_ok = self._pin_available.get(dev_type)
+            if pin_ok is None:
+                pin_ok = is_pin_memory_available(tensor.device)
+                self._pin_available[dev_type] = pin_ok
         numel = tensor.numel()
-        if numel > self._MAX_NUMEL or not tensor.is_contiguous() or not pin_ok:
+        if (
+            numel > self._MAX_NUMEL
+            or not tensor.is_contiguous()
+            or (not pin_ok and not is_mps_tensor)
+        ):
             return _async_d2h(tensor)
         key = (name, tensor.dtype)
         ring = self._slots.get(key)
         if ring is None:
             cap = max(numel, 64)
             ring = [
-                torch.empty((cap,), dtype=tensor.dtype, pin_memory=True)
+                torch.empty((cap,), dtype=tensor.dtype, pin_memory=pin_ok)
                 for _ in range(self._RING_SIZE)
             ]
             self._slots[key] = ring
         buf = ring[slot_idx]
         if buf.numel() < numel:
-            buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=True)
+            buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=pin_ok)
             ring[slot_idx] = buf
         host = buf[:numel].view(tensor.shape)
         host.copy_(tensor, non_blocking=True)
-        tensor.record_stream(stream)
+        if not is_mps_tensor:
+            tensor.record_stream(stream)
         return host
 
 

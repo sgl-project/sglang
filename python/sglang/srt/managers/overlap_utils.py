@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,7 @@ def decide_needs_confidence_relay() -> bool:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_mps = is_mps()
 _is_npu = is_npu()
 
 # Token-buf consume tracking: init to -1, assert non-negative on gather,
@@ -95,7 +96,7 @@ def spec_relay_bypass_enabled(
     )
 
 
-@torch.compile(dynamic=True, disable=_is_npu)
+@torch.compile(dynamic=True, disable=_is_npu or _is_mps)
 def _assert_nonneg_and_invalidate(
     values: torch.Tensor, buf: torch.Tensor, indices: torch.Tensor
 ) -> None:
@@ -151,8 +152,9 @@ def resolve_forward_inputs(
         if batch.mix_running_indices is not None:
             # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
             # after merge_batch) alive on the forward stream until this gather completes.
-            # CPU has no cross-stream reuse hazard (and record_stream rejects CPU tensors).
-            if batch.mix_running_indices.device.type != "cpu":
+            # CPU and MPS (single implicit queue) have no cross-stream reuse hazard, and
+            # record_stream rejects CPU/MPS tensors.
+            if batch.mix_running_indices.device.type not in ("cpu", "mps"):
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
@@ -619,7 +621,7 @@ class FutureMap:
         self.flush_deferred_relay()
         # FIXME: indices = batch.req_pool_indices, pinned 2 iters via
         # record_batch_in_overlap; record_stream here is redundant.
-        if indices.device.type != "cpu":
+        if indices.device.type not in ("cpu", "mps"):
             indices.record_stream(torch.get_device_module(self.device).current_stream())
         if self.need_topk:
             hidden_states_buf = (
@@ -664,7 +666,7 @@ class FutureMap:
         if pregathered is None or pregathered[0] is not indices:
             return self.output_tokens_buf[indices]
         bonus_tokens = pregathered[1]
-        if bonus_tokens.device.type != "cpu":
+        if bonus_tokens.device.type not in ("cpu", "mps"):
             bonus_tokens.record_stream(
                 torch.get_device_module(self.device).current_stream()
             )

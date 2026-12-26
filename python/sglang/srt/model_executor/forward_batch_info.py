@@ -1171,6 +1171,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()
+                or batch.forward_mode.is_decode()
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,

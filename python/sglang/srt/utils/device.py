@@ -640,7 +640,10 @@ def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.
     """A host list on ``device``; staged in pinned memory so the copy is enqueued
     on the current stream instead of synchronizing like a pageable copy."""
     pin = is_pin_memory_available(device)
-    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+    non_blocking = pin or torch.device(device).type == "mps"
+    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(
+        device, non_blocking=non_blocking
+    )
 
 
 def rows_where(mask: torch.Tensor, count: int) -> torch.Tensor:
@@ -659,10 +662,11 @@ def async_h2d_stack(
     if not tensors[0].is_cpu:
         return torch.stack(tensors).to(device)
     pin = is_pin_memory_available(device)
+    non_blocking = pin or torch.device(device).type == "mps"
     out = torch.empty(
         (len(tensors), *tensors[0].shape), dtype=tensors[0].dtype, pin_memory=pin
     )
-    return torch.stack(tensors, out=out).to(device, non_blocking=pin)
+    return torch.stack(tensors, out=out).to(device, non_blocking=non_blocking)
 
 
 def async_h2d_tensor(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:
@@ -681,6 +685,12 @@ def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
     """Enqueue an accelerator-to-pinned-host copy on the current stream."""
     if tensor.device.type == "cpu":
         return tensor
+    if tensor.device.type == "mps":
+        # Apple Silicon uses unified memory without pinned host allocations,
+        # and MPS executes on one implicit queue (no cross-stream record_stream).
+        host = torch.empty(tensor.shape, dtype=tensor.dtype)
+        host.copy_(tensor, non_blocking=True)
+        return host
     if not is_pin_memory_available(tensor.device):
         return tensor.to("cpu")
     host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)

@@ -31,6 +31,13 @@ class TorchNativeAttnBackend(AttentionBackend):
         )
         # full->SWA translated out_cache_loc, computed once per forward
         self.swa_out_cache_loc = None
+        # Host-mirrored decode lengths/slots avoid per-layer device->host syncs
+        # when slicing req_to_token in eager attention (important for MPS overlap).
+        # Keyed by source CPU tensor identities so stale mirrors cannot be reused
+        # if a caller skips init_forward_metadata.
+        self._decode_cpu_mirrors: Optional[
+            tuple[torch.Tensor, torch.Tensor, list[int], list[int]]
+        ] = None
 
     @staticmethod
     def _make_sliding_window_mask(
@@ -55,6 +62,20 @@ class TorchNativeAttnBackend(AttentionBackend):
             )
         else:
             self.swa_out_cache_loc = None
+        if (
+            forward_batch.forward_mode.is_decode()
+            and forward_batch.seq_lens_cpu is not None
+            and forward_batch.req_pool_indices_cpu is not None
+            and forward_batch.encoder_lens is None
+        ):
+            self._decode_cpu_mirrors = (
+                forward_batch.seq_lens_cpu,
+                forward_batch.req_pool_indices_cpu,
+                forward_batch.seq_lens_cpu.tolist(),
+                forward_batch.req_pool_indices_cpu.tolist(),
+            )
+        else:
+            self._decode_cpu_mirrors = None
 
     def _run_sdpa_forward_extend(
         self,
@@ -186,6 +207,8 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        seq_lens_cpu: Optional[list[int]] = None,
+        req_pool_indices_cpu: Optional[list[int]] = None,
     ):
         """Run the decode forward by using torch native sdpa op.
 
@@ -211,12 +234,15 @@ class TorchNativeAttnBackend(AttentionBackend):
         query = query.movedim(0, query.dim() - 2)
 
         start_q, start_kv = 0, 0
-        for seq_idx in range(seq_lens.shape[0]):
+        num_seqs = len(seq_lens_cpu) if seq_lens_cpu is not None else seq_lens.shape[0]
+        for seq_idx in range(num_seqs):
             # TODO: this loop process a sequence per iter, this is inefficient.
             # Need optimize the performance later.
 
             seq_len_q = 1
-            seq_len_kv = seq_lens[seq_idx]
+            seq_len_kv = (
+                seq_lens_cpu[seq_idx] if seq_lens_cpu is not None else seq_lens[seq_idx]
+            )
             end_q = start_q + seq_len_q
             if encoder_lens is not None:
                 if is_cross_attn:
@@ -234,7 +260,11 @@ class TorchNativeAttnBackend(AttentionBackend):
             # get key and value from cache. per_req_tokens contains the kv cache
             # index for each token in the sequence.
 
-            req_pool_idx = req_pool_indices[seq_idx]
+            req_pool_idx = (
+                req_pool_indices_cpu[seq_idx]
+                if req_pool_indices_cpu is not None
+                else req_pool_indices[seq_idx]
+            )
             per_req_tokens = req_to_token[req_pool_idx, start_kv:end_kv]
             per_req_key = k_cache[per_req_tokens].movedim(0, query.dim() - 2)
             per_req_value = v_cache[per_req_tokens].movedim(0, query.dim() - 2)
@@ -387,6 +417,19 @@ class TorchNativeAttnBackend(AttentionBackend):
         q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         o_ = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
+        bs = forward_batch.seq_lens.shape[0]
+        mirrors = self._decode_cpu_mirrors
+        if (
+            forward_batch.encoder_lens is None
+            and mirrors is not None
+            and mirrors[0] is forward_batch.seq_lens_cpu
+            and mirrors[1] is forward_batch.req_pool_indices_cpu
+            and len(mirrors[2]) == bs
+            and len(mirrors[3]) == bs
+        ):
+            seq_lens_cpu, req_pool_indices_cpu = mirrors[2], mirrors[3]
+        else:
+            seq_lens_cpu, req_pool_indices_cpu = None, None
         self._run_sdpa_forward_decode(
             q_,
             o_,
@@ -407,6 +450,8 @@ class TorchNativeAttnBackend(AttentionBackend):
                 and layer.sliding_window_size > -1
                 else None
             ),
+            seq_lens_cpu=seq_lens_cpu,
+            req_pool_indices_cpu=req_pool_indices_cpu,
         )
 
         return o
