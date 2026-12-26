@@ -107,6 +107,55 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(edited[edited.index("--dp") + 1], "2")
         self.assertEqual(edited[edited.index("--npu_num") + 1], "4")
 
+    def test_benchmark_checks_actual_dataset_and_stream_mode(self):
+        """Working help commands must not hide a missing GSM8K runtime dependency."""
+        source = self.root / "aisbench_auto_tools_prefix"
+        source.mkdir()
+        for name in (
+            "cal_prefix_hit_rate.py",
+            "data_picker.py",
+            "generate_dataset.py",
+            "save_file.py",
+            "GSM8K.jsonl",
+        ):
+            (source / name).touch()
+        (source / "aisbench_test.py").write_text(
+            "print('--prefix_seed --prefix_test --repeat_rate --dp --output_len')"
+        )
+        template = source / "default_api.py"
+        template.write_text("models = [dict(\n    type=test_type_for_replace,\n)]\n")
+        bench = self.root / "aisbench_benchmark/ais_bench/benchmark"
+        (bench / "cli").mkdir(parents=True)
+        (bench / "cli/main.py").touch()
+        (bench / "models.py").write_text("VLLMCustomAPIChatStream = object()\n")
+        dataset = bench / "datasets"
+        dataset.mkdir()
+        (dataset / "__init__.py").write_text(
+            "try:\n    from .gsm8k import GSM8KDataset\nexcept ImportError:\n    pass\n"
+        )
+        (dataset / "gsm8k.py").write_text(
+            "import missing_gsm8k_dependency\nclass GSM8KDataset: pass\n"
+        )
+        python = self.root / "python3"
+        python.write_text(
+            f'#!/bin/bash\nif [[ $3 == -c ]]; then exit 0; fi\nexec "{sys.executable}" "$@"\n'
+        )
+        python.chmod(0o755)
+        env = {"PATH": f"{self.root}:{os.environ['PATH']}"}
+        cmd = ["bash", SCRIPTS / "e0/prepare_aisbench.sh", self.root, "apply", "", "1"]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No module named 'missing_gsm8k_dependency'", result.stderr)
+        (self.root / "lib").mkdir()
+        (self.root / "lib/missing_gsm8k_dependency.py").touch()
+        subprocess.check_output(cmd, env=env)
+        copy = (self.root / "tools/default_api.py").read_text()
+        for client, expected in [("VLLMCustomAPIChatStream", True), ("VLLMCustomAPIChat", False)]:
+            scope = {client: object()}
+            exec(copy.replace("test_type_for_replace", client), scope)
+            self.assertIs(scope["models"][0]["stream"], expected)
+        self.assertNotIn("stream=", template.read_text())
+
     def test_plan_no_remote_or_receipt(self):
         config = dict(
             schema="npu-bringup-e0/v1",

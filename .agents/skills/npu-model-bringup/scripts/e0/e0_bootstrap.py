@@ -582,6 +582,8 @@ def install_wheels(route, c, root):
         "markdown-it-py": "markdown_it",
         "mdurl": "mdurl",
         "pygments": "pygments",
+        "evaluate": "evaluate",
+        "janus": "janus",
     }
     cid = c["id"]
     py = ".".join(c["python"].split(".")[:2])

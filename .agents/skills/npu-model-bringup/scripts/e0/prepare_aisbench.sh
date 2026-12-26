@@ -18,7 +18,7 @@ if [[ $action == wheels ]]; then
 fi
 [[ $action == check || $action == apply ]] || exit 2
 python3 -I -B - "$root" "$action" "$3" "$4" <<'PY'
-import json, os, sys
+import os, re, sys
 from pathlib import Path
 root, action, config, install = sys.argv[1:]
 root = Path(root)
@@ -40,9 +40,21 @@ def ensure(path, data, create=True):
     if not path.is_file() or path.read_bytes() != data:
         sys.exit('Missing or changed file: '+str(path))
 
-for name in ('aisbench_test.py','cal_prefix_hit_rate.py','data_picker.py','default_api.py',
+for name in ('aisbench_test.py','cal_prefix_hit_rate.py','data_picker.py',
              'generate_dataset.py','save_file.py','GSM8K.jsonl'):
     ensure(root/'tools'/name, (source/name).read_bytes())
+
+# The sweep validates the model config before the stream client is constructed.
+template = (source/'default_api.py').read_text(encoding='utf-8')
+if not re.search(r'(?m)^\s*stream\s*=', template):
+    template, count = re.subn(
+        r'(?m)^([ \t]*)type\s*=\s*test_type_for_replace\s*,[ \t]*$',
+        r'\g<0>\n\1stream="test_type_for_replace" == "VLLMCustomAPIChatStream",',
+        template,
+    )
+    if count != 1:
+        sys.exit('Unknown AISBench model template; verify stream mode before benchmarking')
+ensure(root/'tools/default_api.py', template.encode())
 ensure(root/'tools/config.py', config.encode())
 launcher = '''#!/usr/bin/env bash
 set -euo pipefail
@@ -58,6 +70,16 @@ PY
 cd "$root/tools"
 export PATH="$root/bin:$PATH"
 python3 -I -B -c 'import pandas, requests, transformers'
+# Guarded dataset exports can hide a missing dependency even when --help succeeds.
+PYTHONPATH="$root/aisbench_benchmark:$root/lib${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -B - <<'PY' >&2
+from ais_bench.benchmark.datasets.gsm8k import GSM8KDataset
+from ais_bench.benchmark.datasets import GSM8KDataset as exported_dataset
+from ais_bench.benchmark.models import VLLMCustomAPIChatStream
+
+if exported_dataset is not GSM8KDataset:
+    raise ImportError('Unexpected GSM8K dataset export')
+PY
 "$root/bin/ais_bench" --help >/dev/null
 help=$(python3 aisbench_test.py --help)
 for flag in --prefix_seed --prefix_test --repeat_rate --dp --output_len; do
