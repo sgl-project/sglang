@@ -528,7 +528,7 @@ class TestInkling2DataParallelism(_IsolatedPublish):
         from sglang.test.test_utils import published_topology
 
         config = SimpleNamespace(
-            text_config=SimpleNamespace(hidden_size=64, num_layer_visits=1),
+            text_config=SimpleNamespace(hidden_size=64, num_layer_steps=1),
             vision_config=SimpleNamespace(),
         )
         with (

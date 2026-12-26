@@ -2819,11 +2819,11 @@ class TestQliKvLens(CustomTestCase):
         ):
             self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [7])
 
-    def test_verify_prefers_the_final_cpu_mirror(self):
+    def test_verify_ignores_stale_cpu_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([9], dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([3], dtype=torch.int32),
+            seq_lens_cpu_int=torch.tensor([3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9], dtype=torch.int32),
         )
         batch = SimpleNamespace(
             seq_lens=torch.tensor([6], dtype=torch.int32),
@@ -2832,7 +2832,7 @@ class TestQliKvLens(CustomTestCase):
         )
         self.assertEqual(backend._dsv41_qli_kv_lens(batch).tolist(), [9])
 
-    def test_verify_falls_back_to_the_device_final_lengths(self):
+    def test_verify_reads_device_final_lengths_without_mirror(self):
         backend = _low_ratio_backend()
         backend.forward_metadata = SimpleNamespace(
             seq_lens_cpu_int=None,
@@ -2856,7 +2856,7 @@ class TestQliKvLens(CustomTestCase):
 
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
-            seq_lens_cpu_int=torch.tensor([9, 8], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([9, 8], dtype=torch.int32),
             kernel_metadata={},
         )
         batch = _verify_batch(
@@ -2952,10 +2952,10 @@ class TestVerifyPaddingRows(CustomTestCase):
     def test_idle_dp_dummy_window_reads_nothing(self):
         # Graph-mode idle participation builds a TARGET_VERIFY dummy with
         # seq_lens == 1 (< W); the plain ``seq_lens > 0`` rule misreads it as
-        # live and faults. With the final mirror every row must zero.
+        # live and faults. With the final KV lengths every row must zero.
         backend = _low_ratio_backend(window=4)
         backend.forward_metadata = SimpleNamespace(
-            seq_lens_cpu_int=torch.tensor([1], dtype=torch.int32)
+            actual_seq_lengths_kv=torch.tensor([1], dtype=torch.int32)
         )
         batch = _verify_batch(
             positions=[0, 0],
@@ -2971,7 +2971,9 @@ class TestVerifyPaddingRows(CustomTestCase):
             backend._dsv41_cmp_topk_length(batch, 2)[:, 0].tolist(), [0, 0]
         )
         # A busy window on the same shape keeps its live rows (final = W + L > W).
-        backend.forward_metadata.seq_lens_cpu_int = torch.tensor([3], dtype=torch.int32)
+        backend.forward_metadata.actual_seq_lengths_kv = torch.tensor(
+            [3], dtype=torch.int32
+        )
         _, lengths = backend._dsv41_window_indices(batch)
         self.assertEqual(lengths[:, 0].tolist(), [1, 1])
 

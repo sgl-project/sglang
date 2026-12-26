@@ -78,8 +78,6 @@ class TestOOTSpecGraphRunnerSelection(CustomTestCase):
             gpu_id=0,
             draft_attn_backend=object(),
             draft_extend_attn_backend=object(),
-            _specialized_graph_memory_usage={},
-            _specialized_graph_time_usage={},
         )
         decode_cfg = SimpleNamespace(backend="custom")
         exec_cfg = SimpleNamespace(
