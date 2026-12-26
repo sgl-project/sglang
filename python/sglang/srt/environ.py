@@ -1319,6 +1319,12 @@ class Envs:
     # (matches `gate_mode="separated"`, the layout used by gptoss_fp4 tuned
     # configs and by Mxfp4MoEMethod's post-fix weight shuffle).
     SGLANG_USE_AITER_MOE_GU_ITLV = EnvBool(True)
+    # gfx1250 GPT-OSS: quantize the BF16 qkv_proj / o_proj weights to FP8 per output channel at load and
+    # run them with per-token FP8 activations (gfx1250_dense_fp8.py). Off by default: changes numerics.
+    SGLANG_GFX1250_GPT_OSS_DENSE_FP8 = EnvBool(False)
+    # With SGLANG_GFX1250_GPT_OSS_DENSE_FP8, also o_proj. Off by default: its BF16 attention output needs a standalone
+    # per-token quant, which costs more than the FP8 GEMM saves at small decode batches.
+    SGLANG_GFX1250_GPT_OSS_DENSE_FP8_O_PROJ = EnvBool(False)
     # gfx1250 GPT-OSS W4A8 MoE (aiter moe_gemm_a8w4): backend of both expert
     # GEMMs. "" lets aiter choose (gluon on gfx1250); "triton" or "gluon" forces one.
     SGLANG_GFX1250_W4A8_BACKEND = EnvStr("")
