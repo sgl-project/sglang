@@ -172,11 +172,13 @@ def _maybe_compile_deep_gemm_one_type_all(
     n: int,
     k: int,
     num_groups: int,
+    **executor_kwargs,
 ) -> None:
     global _INITIALIZATION_DICT
     global _BUILTIN_M_LIST
 
-    query_key = (kernel_type, n, k, num_groups)
+    # Scale recipes select a different kernel for the same shape.
+    query_key = (kernel_type, n, k, num_groups, executor_kwargs.get("recipes"))
     if (
         _ENABLE_JIT_DEEPGEMM_PRECOMPILE
         and _DO_COMPILE_ALL
@@ -212,6 +214,7 @@ def _maybe_compile_deep_gemm_one_type_all(
                 k=k,
                 num_groups=num_groups,
                 m_list=_BUILTIN_M_LIST,
+                **executor_kwargs,
             )
 
 
@@ -256,6 +259,7 @@ def _compile_deep_gemm_one_type_all(
     k: int,
     num_groups: int,
     m_list: List[int],
+    **executor_kwargs,
 ) -> None:
     # Symmetric memory allocation performs a collective operation across all the GPUs.
     # Temporary disable symmetric memory during compilation since it only runs on the first rank.
@@ -275,21 +279,25 @@ def _compile_deep_gemm_one_type_all(
 
         # If the memory budget is less memory requirement, we need to reduce max_m to avoid out of memory, which might further cause hanging during warmup
         max_m = max(m_list)
-        required_memory = _BaseWarmupExecutor.get_memory_requirement(
-            kernel_type, max_m=max_m, n=n, k=k, num_groups=num_groups
-        )
+        borrows_rhs = "rhs" in executor_kwargs
+
+        def memory_requirement(max_m: int) -> float:
+            return _warmup_memory_requirement(
+                kernel_type,
+                max_m=max_m,
+                n=n,
+                k=k,
+                num_groups=num_groups,
+                borrows_rhs=borrows_rhs,
+            )
+
+        required_memory = memory_requirement(max_m)
         logger.info(
             f"Required memory for warmup: {required_memory}GB, Available memory: {memory_budget}GB"
         )
         if memory_budget < required_memory:
             # TODO: Maybe compute the max_m based on the memory budget
-            while (
-                _BaseWarmupExecutor.get_memory_requirement(
-                    kernel_type, max_m=max_m, n=n, k=k, num_groups=num_groups
-                )
-                > memory_budget
-                and max_m > 2048
-            ):
+            while memory_requirement(max_m) > memory_budget and max_m > 2048:
                 max_m = max_m // 2
             logger.warning(
                 f"Available memory {memory_budget}GB is less than required memory {required_memory}GB for warmup, reducing max_m to {max_m} to avoid out of memory"
@@ -298,7 +306,12 @@ def _compile_deep_gemm_one_type_all(
 
         # Need some methods to estimate needed memory for warmup
         executor = _BaseWarmupExecutor.create(
-            kernel_type, max_m=max_m, n=n, k=k, num_groups=num_groups
+            kernel_type,
+            max_m=max_m,
+            n=n,
+            k=k,
+            num_groups=num_groups,
+            **executor_kwargs,
         )
 
         has_compile_mode_api = hasattr(deep_gemm, "get_compile_mode") and hasattr(
@@ -321,6 +334,29 @@ def _compile_deep_gemm_one_type_all(
     finally:
         # Restore symmetric memory context
         restore_symmetric_memory_context(saved_context)
+
+
+def _warmup_memory_requirement(
+    kernel_type: Enum,
+    *,
+    max_m: int,
+    n: int,
+    k: int,
+    num_groups: int,
+    borrows_rhs: bool,
+) -> float:
+    """Warmup memory in GB, less the grouped FP8 weights and scales the
+    executor borrows from the caller instead of allocating."""
+    required = _BaseWarmupExecutor.get_memory_requirement(
+        kernel_type, max_m=max_m, n=n, k=k, num_groups=num_groups
+    )
+    if borrows_rhs and kernel_type.name in (
+        "GROUPED_GEMM_NT_F8F8BF16_CONTIG",
+        "GROUPED_GEMM_NT_F8F8BF16_MASKED",
+    ):
+        rhs_scales = ceil_div(n, _BLOCK_SIZE) * ceil_div(k, _BLOCK_SIZE) * 4
+        required -= num_groups * (n * k + rhs_scales) / (1 << 30)
+    return required
 
 
 def check_and_skip_execute(func):
@@ -536,23 +572,81 @@ class _NormalWarmupExecutor(_BaseWarmupExecutor):
         )
 
 
-class _GroupedContWarmupExecutor(_BaseWarmupExecutor):
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+class _GroupedFP8WarmupExecutor(_BaseWarmupExecutor):
+    """Grouped FP8 GEMMs run the caller's weights and scale recipes when given,
+    so the warmup compiles the kernel the model runs (an MXFP4 weight scales
+    every 32 K, the FP8 stand-in every 128) and holds no copy of the weights."""
+
+    def __init__(
+        self, max_m: int, n: int, k: int, num_groups: int, rhs=None, recipes=()
+    ):
+        self._rhs = rhs
+        self.recipes = dict(recipes)
         super().__init__(max_m, n, k, num_groups)
 
+    def _lhs_block_size(self) -> int:
+        recipe_a = self.recipes.get("recipe_a")
+        return recipe_a[1] if recipe_a else _BLOCK_SIZE
+
+    def _rhs_or_stand_in(self, num_groups: int, n: int, k: int):
+        if self._rhs is not None:
+            return self._rhs
+        return _empty_block_fp8((num_groups, n, k))
+
+
+def _runner_contiguous_alignments(num_groups: int) -> List[int]:
+    """Layout alignments the MoE runner can pick for ``num_groups`` experts.
+
+    The runner aligns each batch to get_contiguous_layout_alignment of its
+    assignments, and DeepGEMM compiles one kernel per alignment (its BLOCK_M).
+    The alignment depends only on the rows per expert, and from the base
+    alignment up it is the base, so rows 1..base reach every one.
+    """
+    from sglang.srt.layers.deep_gemm_wrapper import entrypoint
+
+    if getattr(entrypoint, "deep_gemm", None) is None:
+        return []
+    base = entrypoint.base_contiguous_layout_alignment()
+    return sorted(
+        {
+            entrypoint.get_contiguous_layout_alignment(
+                rows * num_groups, num_groups, base
+            )
+            for rows in range(1, base + 1)
+        }
+    )
+
+
+class _GroupedContWarmupExecutor(_GroupedFP8WarmupExecutor):
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
-        self.lhs_q, self.lhs_s = _empty_token_fp8((max_m, k))
-        self.rhs_q, self.rhs_s = _empty_block_fp8((num_groups, n, k))
+        from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+            contiguous_layout_alignment_scope,
+        )
+
+        self.lhs_q, self.lhs_s = _empty_token_fp8((max_m, k), self._lhs_block_size())
+        self.rhs_q, self.rhs_s = self._rhs_or_stand_in(num_groups, n, k)
         self.m_indices = torch.zeros((max_m,), device="cuda", dtype=torch.int32)
         self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.runner_alignments = _runner_contiguous_alignments(num_groups)
+        self.alignment_scope = contiguous_layout_alignment_scope
 
-    def execute(self, m):
+    def _run(self, m):
         deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
             self.out[:m],
             self.m_indices[:m],
+            **self.recipes,
         )
+
+    def execute(self, m):
+        self._run(m)
+        # Warmup runs at the alignment of the call that triggered it; the first
+        # M to reach each other alignment warms that kernel at M = alignment.
+        while self.runner_alignments and self.runner_alignments[0] <= m:
+            alignment = self.runner_alignments.pop(0)
+            with self.alignment_scope(alignment):
+                self._run(alignment)
 
 
 class _BF16GroupedContWarmupExecutor(_BaseWarmupExecutor):
@@ -574,13 +668,12 @@ class _BF16GroupedContWarmupExecutor(_BaseWarmupExecutor):
         )
 
 
-class _GroupedMaskedWarmupExecutor(_BaseWarmupExecutor):
-    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
-        super().__init__(max_m, n, k, num_groups)
-
+class _GroupedMaskedWarmupExecutor(_GroupedFP8WarmupExecutor):
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
-        self.lhs_q, self.lhs_s = _empty_token_fp8((num_groups, max_m, k))
-        self.rhs_q, self.rhs_s = _empty_block_fp8((num_groups, n, k))
+        self.lhs_q, self.lhs_s = _empty_token_fp8(
+            (num_groups, max_m, k), self._lhs_block_size()
+        )
+        self.rhs_q, self.rhs_s = self._rhs_or_stand_in(num_groups, n, k)
         self.masked_m = torch.zeros((num_groups,), device="cuda", dtype=torch.int32)
         self.out = torch.empty(
             (num_groups, max_m, n), device="cuda", dtype=torch.bfloat16
@@ -594,6 +687,7 @@ class _GroupedMaskedWarmupExecutor(_BaseWarmupExecutor):
             masked_m=self.masked_m,
             # DeepGEMM uses `expect_m` instead of input shape for `get_best_config`
             expected_m=m,
+            **self.recipes,
         )
 
 
@@ -649,20 +743,26 @@ _WARMUP_EXECUTORS: Dict[Enum, Callable] = {
 
 
 def deep_gemm_execution_hook(
-    m: int, n: int, k: int, num_groups: int, kernel_type: Enum
+    m: int, n: int, k: int, num_groups: int, kernel_type: Enum, **executor_kwargs
 ):
+    """``executor_kwargs`` reach the warmup executor: grouped FP8 calls pass
+    their weights as ``rhs`` and their scale recipes as ``recipes``."""
     if _is_musa:
         return nullcontext()
 
-    return _deep_gemm_execution_hook(m, n, k, num_groups, kernel_type)
+    return _deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, **executor_kwargs
+    )
 
 
 @contextmanager
 def _deep_gemm_execution_hook(
-    m: int, n: int, k: int, num_groups: int, kernel_type: Enum
+    m: int, n: int, k: int, num_groups: int, kernel_type: Enum, **executor_kwargs
 ):
     if m > 0:
-        _maybe_compile_deep_gemm_one_type_all(kernel_type, n, k, num_groups)
+        _maybe_compile_deep_gemm_one_type_all(
+            kernel_type, n, k, num_groups, **executor_kwargs
+        )
     yield
 
 
