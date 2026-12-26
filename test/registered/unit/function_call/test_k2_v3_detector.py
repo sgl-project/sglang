@@ -83,6 +83,41 @@ class TestK2V3Detector(CustomTestCase):
             {"city": "Tokyo", "days": 2},
         )
 
+    def test_json_trailing_stray_arg_value_tag_is_ignored(self):
+        """A complete JSON call must not be dropped over a stray XML tag."""
+        wire = (
+            "<ifm|tool_calls>\n<ifm|tool_call>"
+            '{"name":"get_weather","arguments":{"city":"Tokyo","days":2}}'
+            "</ifm|arg_value>\n</ifm|tool_call>\n</ifm|tool_calls>"
+        )
+        result = K2V3Detector().detect_and_parse(wire, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"city": "Tokyo", "days": 2},
+        )
+
+        detector = K2V3Detector()
+        calls = []
+        for char in wire:
+            calls.extend(detector.parse_streaming_increment(char, self.tools).calls)
+        calls.extend(detector.finish(self.tools).calls)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"city": "Tokyo", "days": 2},
+        )
+
+    def test_incomplete_json_with_stray_tag_is_forwarded_as_text(self):
+        wire = (
+            "<ifm|tool_call>"
+            '{"name":"get_weather","arguments":{"city":"Tokyo"}'
+            "</ifm|arg_value></ifm|tool_call>"
+        )
+        result = K2V3Detector().detect_and_parse(wire, self.tools)
+        self.assertEqual(result.calls, [])
+        self.assertEqual(result.normal_text, wire)
+
     def test_json_strings_are_not_reinterpreted_without_a_schema(self):
         wire = (
             "<ifm|tool_call>"
