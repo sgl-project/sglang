@@ -37,7 +37,7 @@ use self::models::{
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
     deepseek_v4_continued_message, deepseek_v4_parse_start, deepseek_v4_special_tokens,
-    deepseek_v4_task, pydantic_bool,
+    deepseek_v4_task,
 };
 pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
@@ -263,14 +263,12 @@ impl ChatFormatter {
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
                 // SGLang rejects images on a text-only server.
-                render_deepseek_v4(v41, request, default_kwargs)
-                    .and_then(|(prompt, images)| {
-                        if !images.is_empty() {
-                            return Err("image input is not supported for this model".into());
-                        }
-                        Ok((prompt, String::new()))
-                    })
-                    .map_err(RenderError::Failed)
+                render_deepseek_v4(v41, request, default_kwargs).and_then(|(prompt, images)| {
+                    if !images.is_empty() {
+                        return Err("image input is not supported for this model".into());
+                    }
+                    Ok((prompt, String::new()))
+                })
             }
             ChatFormatter::Glm53 {
                 formatter,
@@ -383,6 +381,19 @@ impl ChatFormatter {
         })
     }
 
+    /// Enable the fast encoder for DeepSeek recipe text segments if this
+    /// formatter encodes its own prompts. Returns whether it was enabled.
+    #[cfg(feature = "tokenizer")]
+    pub fn enable_deepseek_fastokens(&mut self) -> Result<bool, String> {
+        match self {
+            Self::DeepSeekV4(Some(tokenizer)) | Self::DeepSeekV41(Some(tokenizer)) => {
+                Arc::make_mut(tokenizer).enable_fastokens()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// The prompt ids of [`Self::render_request`], for formatters that encode
     /// their own prompts: DeepSeek-V4 and V4.1 with their checkpoint tokenizer,
     /// whose plain text never parses as special tokens. `None` for the others.
@@ -427,7 +438,7 @@ impl ChatFormatter {
                     images,
                 })
             });
-        Some(encoded.map_err(|message| TemplateError::Renderer { message }))
+        Some(encoded.map_err(template_error))
     }
 
     /// The template's stop strings — Python `Conversation.stop_str`

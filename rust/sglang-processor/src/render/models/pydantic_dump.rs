@@ -4,6 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use super::schema_types::normalize_json_schema_types;
+use crate::chat_protocol::pydantic_bool;
 use crate::render::RenderError;
 
 /// The request's `continue_final_message`, coerced as pydantic's `bool`; or
@@ -118,7 +119,7 @@ pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
 /// Parse a single assistant `function.arguments` JSON string into an object.
 /// Nesting beyond serde_json's recursion limit and integers outside 64-bit
 /// range (which serde_json decodes as f64 or rejects) are left to the engine.
-pub(super) fn parse_tool_argument_str(text: &str) -> Result<Value, RenderError> {
+fn parse_tool_argument_str(text: &str) -> Result<Value, RenderError> {
     let parsed = serde_json::from_str::<Value>(text).map_err(|error| {
         let message = error.to_string();
         if message.starts_with("recursion limit exceeded") {
@@ -142,15 +143,7 @@ pub(super) fn parse_tool_argument_str(text: &str) -> Result<Value, RenderError> 
 /// parse to a JSON object. Nesting beyond serde_json's recursion limit and
 /// integers beyond 64 bits are left to the engine.
 pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
-    if message["role"] != "assistant" {
-        return Ok(());
-    }
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for arguments in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-    {
+    for arguments in tool_arguments(message) {
         if let Some(text) = arguments.as_str() {
             *arguments = parse_tool_argument_str(text)?;
         }
@@ -196,26 +189,6 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
     }
     Ok(function)
 }
-
-/// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.
-pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
-    let parsed = match value {
-        Value::Bool(value) => Some(*value),
-        Value::Number(number) => match number.as_f64() {
-            Some(0.0) => Some(false),
-            Some(1.0) => Some(true),
-            _ => None,
-        },
-        Value::String(text) => match text.to_lowercase().as_str() {
-            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
-            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
-            _ => None,
-        },
-        _ => None,
-    };
-    parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

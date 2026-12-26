@@ -182,7 +182,11 @@ class TestPDDecodeMMFeatures(CustomTestCase):
                 self.assertEqual(rq.origin_input_ids == rr.origin_input_ids, pixel == 0)
                 sl = torch.tensor([len(r.input_ids) + 1])
                 fwd = NS(seq_lens=sl, seq_lens_cpu=sl)
-                comp(fwd, NS(device=torch.device("cpu")), NS(multimodal_inputs=[mm]))
+                comp(
+                    fwd,
+                    NS(device=torch.device("cpu")),
+                    NS(multimodal_inputs=[mm], reqs=[NS(eviction_request=None)]),
+                )
                 assert_close(fwd.mrope_positions, torch.full((3, 1), 3))
         for use_pickle in (True, False):
             with patch.object(io_struct, "_USE_PICKLE_IPC", use_pickle):

@@ -52,7 +52,7 @@ import zmq
 import zmq.asyncio
 from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
-from sglang.srt.beam_search.types import BeamSearchSequence
+from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
@@ -148,6 +148,9 @@ class BeamSearchOutput(BaseBatchReq, kw_only=True):
     sequences: List[BeamSearchSequence]
 
 
+BeamSearchOutputItem = Union[BeamSearchOutput, PackedBeamOutput]
+
+
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
     """Keep the historical IPC tag for opaque fields.
 
@@ -188,6 +191,14 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # first (new media, another cache_salt) shares nothing. A hybrid model that
     # cannot save its recurrent state at an exact depth aborts the request.
     share_history: Optional[bool] = None
+    # Attention-eviction sessions only: truncate full-attention KV back to this
+    # token length on commit while keeping all recurrent states intact.
+    evict_attention_to: Optional[int] = None
+    # Attention-eviction generation turns only: if the first generated token is
+    # in this list, keep the full turn instead of truncating to evict_attention_to.
+    evict_attention_keep_first_token_ids: Optional[List[int]] = None
+    # Exact three-axis MRoPE positions for this request's appended input tokens.
+    mrope_positions: Optional[List[List[int]]] = None
 
 
 # Type definitions for multimodal input data
@@ -753,7 +764,7 @@ class GenerateReqInput:
             num = self.batch_size * self.parallel_sample_num
 
         # Expand input based on type
-        self._expand_inputs(num)
+        self._expand_inputs()
         self._normalize_rid(num)
         self._normalize_lora_paths(num)
         self._normalize_image_data(num)
@@ -772,7 +783,7 @@ class GenerateReqInput:
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
 
-    def _expand_inputs(self, num):
+    def _expand_inputs(self):
         """Expand the main inputs (text, input_ids, input_embeds) for parallel sampling."""
         if self.text is not None:
             if not isinstance(self.text, list):
@@ -2021,7 +2032,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -2068,6 +2079,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2122,7 +2134,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -2154,6 +2166,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:
@@ -2380,6 +2393,24 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
 
     is_pause: bool
     control_id: Optional[str] = None
+
+
+class AbortBroadcastReq(BaseReq, kw_only=True):
+    """Sent from router to tokenizer workers to cancel queued local waiters."""
+
+    abort_all: bool = False
+
+
+class AbortConsumedReq(BaseReq, kw_only=True):
+    """Sent by a tokenizer worker to router after cancelling undispatched rids locally."""
+
+    rids: List[str]
+
+
+class ShmWaiterTrackReq(BaseReq, kw_only=True):
+    """Track a tokenizer worker's live SHM budget waiter on MultiTokenizerRouter."""
+
+    active: bool = True
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
@@ -2751,6 +2782,8 @@ class AbortReq(BaseReq, kw_only=True):
     prefill_weight_versions: Optional[WeightVersionSpans] = None
     # The sending tokenizer worker does not hold this rid; read only by the router.
     from_non_owner: bool = False
+    # Cleanup owns one concrete request. Explicit aborts can target a group.
+    exact_match: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code
@@ -2759,7 +2792,9 @@ class AbortReq(BaseReq, kw_only=True):
 
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        if self.abort_all:
+            return True
+        return rid == self.rid if self.exact_match else rid.startswith(self.rid)
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):
@@ -2923,6 +2958,7 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
+    attention_eviction: bool = False
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):
