@@ -3888,12 +3888,24 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
             device = next_token_ids.device
+            target_hidden, extra_hidden = self._split_target_hidden(
+                logits_output.hidden_states
+            )
+            extend_lens, prefix_lens = batch.extend_lens, batch.prefix_lens
+            if (
+                self.draft_kv_ring is not None
+                and self.corrector is None
+                and self.lilicorr is None
+            ):
+                target_hidden, extend_lens, prefix_lens = (
+                    self.draft_kv_ring.trim_context(
+                        target_hidden, extend_lens, prefix_lens
+                    )
+                )
             # Enqueue metadata copies without waiting for the target prefill's
             # outstanding GPU work; the same stream orders their consumers.
-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
-            draft_seq_lens = async_h2d(
-                batch.prefix_lens, dtype=torch.int32, device=device
-            )
+            ctx_lens = async_h2d(extend_lens, dtype=torch.int32, device=device)
+            draft_seq_lens = async_h2d(prefix_lens, dtype=torch.int32, device=device)
 
             if batch.out_cache_loc is None:
                 raise RuntimeError(
@@ -3903,7 +3915,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self.model_runner.prefill_attention_backend_str,
                 draft_seq_lens,
                 ctx_lens,
-                int(sum(batch.extend_lens)),
+                int(sum(extend_lens)),
             )
             if self.draft_kv_ring is not None:
                 self.draft_kv_ring.record_floors(
@@ -3920,9 +3932,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
-            target_hidden, extra_hidden = self._split_target_hidden(
-                logits_output.hidden_states
-            )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,

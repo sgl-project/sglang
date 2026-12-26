@@ -363,6 +363,25 @@ class DFlashDraftKVRing:
         base = req_pool_indices.to(torch.int32) * self.pages_per_req + 1
         torch.add(page_cols, base[:, None], out=out)
 
+    def trim_context(
+        self,
+        hidden: torch.Tensor,
+        extend_lens: List[int],
+        prefix_lens: List[int],
+    ) -> Tuple[torch.Tensor, List[int], List[int]]:
+        if max(extend_lens, default=0) <= self.span:
+            return hidden, extend_lens, prefix_lens
+
+        parts, lengths, prefixes = [], [], []
+        offset = 0
+        for length, prefix in zip(extend_lens, prefix_lens, strict=True):
+            keep = min(length, self.span)
+            offset += length
+            parts.append(hidden[offset - keep : offset])
+            lengths.append(keep)
+            prefixes.append(prefix + length - keep)
+        return (parts[0] if len(parts) == 1 else torch.cat(parts)), lengths, prefixes
+
     def extend_locs(
         self,
         *,
