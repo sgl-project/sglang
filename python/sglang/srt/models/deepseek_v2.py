@@ -603,8 +603,10 @@ class DeepseekV2MLP(nn.Module):
 
 def routes_with_fp32_correction_bias(config) -> bool:
     """GLM-5.3-Flash's 288 fp32 biases per layer sit in a ~0.4-wide band where bf16
-    keeps 8-11 of them, which reorders top-k, so it routes with the fp32 bias."""
-    return config.model_type == "glm5_next_text"
+    keeps 8-11 of them, which reorders top-k, so it routes with the fp32 bias.
+    GLM-5.4 (glm_loop) is worse: its 256 biases per layer sit at offsets of 4-36
+    with a 0.3-0.8 spread, where bf16 keeps 3-17 of them."""
+    return config.model_type in ("glm5_next_text", "glm_loop", "glm_loop_text")
 
 
 class MoEGate(nn.Module):
