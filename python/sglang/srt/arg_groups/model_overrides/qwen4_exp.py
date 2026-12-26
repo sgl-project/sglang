@@ -39,6 +39,17 @@ def _dflash_draft_kind(cfg: Any):
     return "dmtp" if is_dmtp_draft_config(_load_draft_hf_config(cfg)) else "dflash"
 
 
+def _serves_decision_head(server_args: Any) -> bool:
+    """A Clef (joint schema head) or Kev (pointer head) checkpoint: each request is
+    one prefill read by the head, with no decode, so an FP4 KV cache adds
+    quantization error to the decision without a throughput gain."""
+    model_config = model_config_of(server_args)
+    return (
+        getattr(model_config, "joint_head_config", None) is not None
+        or getattr(model_config, "pointer_head", None) is not None
+    )
+
+
 @_register_for("Qwen4ExpForConditionalGeneration")
 def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     """Compressed QSA must own ``page_size`` here,
@@ -142,6 +153,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             dflash_draft == "dflash"
             or draft_kv_cache_dtype in (None, "fp4_e4m3_block16")
         )
+        and not _serves_decision_head(server_args)
     ):
         kv_cache_dtype = overrides["kv_cache_dtype"] = "fp4_e4m3_block16"
         logger.info("Use fp4_e4m3_block16 KV cache by default for Qwen4 on Blackwell")
