@@ -66,14 +66,12 @@ def _init():
 
 def _skip_off_push_plane(comm: CustomAllReduceV2, x: torch.Tensor) -> None:
     # the fused path declines these sizes, e.g. hier_2shot_push on DPX pairs
-    choice = carv2.choose_algo(
+    choice = carv2.choose_route(
         comm.config, x.nbytes, can_use_graph=comm._can_use_graph()
     )
-    if (
-        choice is None
-        or choice.use_hier
-        or choice.algo is None
-        or not choice.algo.is_push()
+    if choice is None or choice.route not in (
+        carv2.Route.ONE_SHOT_PUSH,
+        carv2.Route.TWO_SHOT_PUSH,
     ):
         pytest.skip(f"the all-reduce of {x.nbytes} bytes leaves the push plane")
 
