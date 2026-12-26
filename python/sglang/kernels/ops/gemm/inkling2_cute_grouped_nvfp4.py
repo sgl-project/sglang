@@ -215,7 +215,9 @@ class MaskedScheduler:
         self,
         current_work_linear_idx: Int32,
     ) -> WorkTileInfo:
-        num_tiles_n = self.params.problem_shape_ntile_mnl[0]
+        num_tiles_n = (
+            self.params.problem_shape_ntile_mnl[0] // self.params.cluster_shape_mn[0]
+        )
         # schedule[b] = (block << 16) | expert for 128-row token blocks, -1 past the end
         token_block = current_work_linear_idx // num_tiles_n
         is_valid = token_block < cute.size(self.params.schedule)
@@ -309,6 +311,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         mma_tiler_mn: Tuple[int, int],
         cluster_shape_mn: Tuple[int, int],
         sm_version: str,
+        fused_scale: bool = False,
     ):
         supported_sm_versions = ["sm_100", "sm_103", "sm_107"]
         assert sm_version in supported_sm_versions, (
@@ -319,6 +322,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         self.sf_vec_size = sf_vec_size
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
         self.cluster_shape_mn = cluster_shape_mn
+        self.fused_scale = fused_scale
         # K dimension is deferred in _setup_attributes
         self.mma_tiler = (*mma_tiler_mn, 1)
 
@@ -486,6 +490,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         schedule: cute.Tensor,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
+        x_amax: Optional[cute.Tensor] = None,
+        w_amax: Optional[cute.Tensor] = None,
+        w_denominator: Optional[cute.Tensor] = None,
     ):
         alpha_tensor = None
         # Setup static attributes before smem/grid/tma computation
@@ -711,6 +718,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             self.c_smem_layout_staged,
             self.epi_tile,
             self.tile_sched_params,
+            x_amax,
+            w_amax,
+            w_denominator,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -749,6 +759,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         c_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         epi_tile: cute.Tile,
         tile_sched_params: MaskedSchedulerParams,
+        x_amax: Optional[cute.Tensor],
+        w_amax: Optional[cute.Tensor],
+        w_denominator: Optional[cute.Tensor],
     ):
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -824,6 +837,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
         )
 
+        if cutlass.const_expr(use_2cta_instrs):
+            if warp_idx == self.tma_warp_id:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(
+                        storage.tmem_dealloc_mbar_ptr.ptr,
+                        self.threads_per_warp * len(self.epilog_warp_id) * 2,
+                    )
         cute.arch.mbarrier_init_fence()
 
         #
@@ -834,6 +854,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner
         )
         smem_out_ptrs = storage.combine_out_ptrs.get_tensor(
+            cute.make_layout(self.mma_inst_shape_mnk[1])
+        )
+        smem_row_scales = storage.combine_topk.get_tensor(
             cute.make_layout(self.mma_inst_shape_mnk[1])
         )
         # (MMA, MMA_M, MMA_K, STAGE)
@@ -856,6 +879,19 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         b_full_mcast_mask = None
         sfa_full_mcast_mask = None
         sfb_full_mcast_mask = None
+        if cutlass.const_expr(
+            self.num_mcast_ctas_a > 1 or self.num_mcast_ctas_b > 1 or use_2cta_instrs
+        ):
+            a_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
+            )
+            b_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1
+            )
+            sfa_full_mcast_mask = a_full_mcast_mask
+            sfb_full_mcast_mask = cpasync.create_tma_multicast_mask(
+                cluster_layout_sfb_vmnk, block_in_cluster_coord_sfb_vmnk, mcast_mode=1
+            )
 
         #
         # Local_tile partition global tensors
@@ -977,9 +1013,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         #
         # Cluster wait before tensor memory alloc
         #
-        cute.arch.barrier(
-            barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta
-        )
+        if cutlass.const_expr(cute.size(self.cluster_shape_mn) > 1):
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
+        else:
+            cute.arch.barrier(
+                barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta
+            )
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
 
@@ -1059,12 +1099,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     )
 
                     # TMA load A/B/SFA/SFB
+                    evict_first = cutlass.Int64(0x12F0000000000000)
+                    evict_last = cutlass.Int64(0x14F0000000000000)
                     cute.copy(
                         tma_atom_a,
                         tAgA_slice[(None, ab_producer_state.count)],
                         tAsA[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=a_full_mcast_mask,
+                        cache_policy=evict_first,
                     )
                     cute.copy(
                         tma_atom_b,
@@ -1072,6 +1115,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         tBsB[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=b_full_mcast_mask,
+                        cache_policy=evict_last,
                     )
                     cute.copy(
                         tma_atom_sfa,
@@ -1079,6 +1123,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         tAsSFA[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=sfa_full_mcast_mask,
+                        cache_policy=evict_first,
                     )
                     cute.copy(
                         tma_atom_sfb,
@@ -1086,6 +1131,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         tBsSFB[(None, ab_producer_state.index)],
                         tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
                         mcast_mask=sfb_full_mcast_mask,
+                        cache_policy=evict_last,
                     )
 
                     # Peek (try_wait) AB buffer empty for k_block = prefetch_k_block_cnt + k_block + 1
@@ -1311,7 +1357,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Wait for accumulator buffer empty
             #
-            acc_pipeline.producer_tail(acc_producer_state)
+            if is_leader_cta:
+                acc_pipeline.producer_tail(acc_producer_state)
         #
         # Specialized epilogue warps
         #
@@ -1363,6 +1410,23 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 tiled_copy_t2r, tTR_rC, epi_tidx, sC
             )
             bSG_sC = self.epilog_gmem_copy_and_partition(sC)
+            tTR_sScale = None
+            rcp_scale_denom = cutlass.Float32(1.0)
+            if cutlass.const_expr(self.fused_scale):
+                thr_copy_t2r = tiled_copy_t2r.get_slice(epi_tidx)
+                sScale_mn = cute.make_tensor(
+                    smem_row_scales.iterator,
+                    cute.make_layout(
+                        (self.cta_tile_shape_mnk[0], self.mma_inst_shape_mnk[1]),
+                        stride=(0, 1),
+                    ),
+                )
+                sScale_epi = cute.flat_divide(sScale_mn, epi_tile)
+                tTR_sScale = thr_copy_t2r.partition_D(sScale_epi)
+                tTR_sScale = cute.group_modes(tTR_sScale, 3, cute.rank(tTR_sScale))
+                rcp_scale_denom = cutlass.Float32(1.0) / (
+                    cutlass.Float32(1536.0) * w_denominator[0]
+                )
 
             #
             # Persistent tile scheduling loop
@@ -1412,8 +1476,14 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             mC_mnl.iterator.toint()
                             + Int64(out_row) * col_size * c_dtype_bytes
                         )
+                        if cutlass.const_expr(self.fused_scale):
+                            smem_row_scales[tidx] = (
+                                x_amax[out_row] * w_amax[prefetch_l_idx]
+                            ) * rcp_scale_denom
                     else:
                         smem_out_ptrs[tidx] = Int64(0)
+                        if cutlass.const_expr(self.fused_scale):
+                            smem_row_scales[tidx] = cutlass.Float32(0.0)
 
                 cute.arch.barrier(
                     barrier_id=self.epilog_sync_bar_id,
@@ -1433,7 +1503,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
-                cur_tile_dim0_offset = cur_tile_coord[0] * self.mma_inst_shape_mnk[0]
+                cur_tile_dim0_offset = cur_tile_coord[0] * self.cta_tile_shape_mnk[0]
                 cur_tile_dim1_offset = cur_tile_coord[1] * self.mma_inst_shape_mnk[1]
                 #
                 # Store accumulator to global memory in subtiles
@@ -1459,6 +1529,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     # Convert to C type
                     #
                     acc_vec = tTR_rAcc.load()
+                    if cutlass.const_expr(self.fused_scale):
+                        scale_vec = tTR_sScale[(None, None, None, subtile_idx)].load()
+                        acc_vec = acc_vec * scale_vec
 
                     acc_vec = acc_vec.to(self.c_dtype)
                     tRS_rC.store(acc_vec)
@@ -1542,13 +1615,22 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=use_2cta_instrs)
-            cute.arch.barrier(
-                barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
-            )
-            if warp_idx == self.epilog_warp_id[0]:
-                cute.arch.dealloc_tmem(
-                    acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=use_2cta_instrs
+            if cutlass.const_expr(use_2cta_instrs):
+                cute.arch.mbarrier_arrive(storage.tmem_dealloc_mbar_ptr.ptr, 0)
+                cute.arch.mbarrier_arrive(storage.tmem_dealloc_mbar_ptr.ptr, 1)
+                cute.arch.mbarrier_wait(storage.tmem_dealloc_mbar_ptr.ptr, 0)
+                if warp_idx == self.epilog_warp_id[0]:
+                    cute.arch.dealloc_tmem(
+                        acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=True
+                    )
+            else:
+                cute.arch.barrier(
+                    barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
                 )
+                if warp_idx == self.epilog_warp_id[0]:
+                    cute.arch.dealloc_tmem(
+                        acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False
+                    )
             #
             # Wait for C store complete
             #
@@ -1561,6 +1643,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             cute.arch.barrier(
                 barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
             )
+
+        if cutlass.const_expr(cute.size(self.cluster_shape_mn) > 1):
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.cluster_wait()
 
     def mainloop_s2t_copy_and_partition(
         self,
@@ -1739,6 +1825,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         num_ab_stage = (
             smem_capacity // occupancy - (mbar_helpers_bytes + c_bytes)
         ) // ab_bytes_per_stage
+        # Keep the pipeline ring power-of-two sized (<= 8 stages) to avoid
+        # non-power-of-two modulo overhead on smaller BF16 tiles.
+        if num_ab_stage > 8:
+            num_ab_stage = 8
 
         # Refine epilogue stages:
         # Calculate remaining smem after allocating for A/B/SFA/SFB stages and reserved bytes
@@ -1778,21 +1868,33 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
 class _RoutedSwapGemm:
     def __init__(
-        self, experts: int, n: int, k: int, sm_version: str, token_tile: int = 128
+        self,
+        experts: int,
+        n: int,
+        k: int,
+        sm_version: str,
+        token_tile: int = 128,
+        fused_scale: bool = False,
     ):
-        if token_tile not in (32, 128):
-            raise ValueError("token_tile must be 32 or 128")
+        if token_tile not in (32, 64, 128):
+            raise ValueError("token_tile must be 32, 64, or 128")
         self.experts, self.n, self.k = experts, n, k
+        self.fused_scale = fused_scale
+        use_2cta = n >= 256 and n % 256 == 0
+        mma_tiler_mn = (256 if use_2cta else 128, token_tile)
+        cluster_shape_mn = (2, 1) if use_2cta else (1, 1)
         self.gemm = Sm100BlockScaledPersistentDenseGemmKernel(
             sf_vec_size=16,
-            mma_tiler_mn=(128, token_tile),
-            cluster_shape_mn=(1, 1),
+            mma_tiler_mn=mma_tiler_mn,
+            cluster_shape_mn=cluster_shape_mn,
             sm_version=sm_version,
+            fused_scale=fused_scale,
         )
-        self.max_active_clusters = utils.HardwareInfo().get_max_active_clusters(1)
+        self.max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
+            cluster_shape_mn[0] * cluster_shape_mn[1]
+        )
 
-    @cute.jit
-    def __call__(
+    def _run(
         self,
         weight: cute.Tensor,
         weight_scales: cute.Tensor,
@@ -1803,6 +1905,9 @@ class _RoutedSwapGemm:
         offsets: cute.Tensor,
         schedule: cute.Tensor,
         stream: cuda.CUstream,
+        x_amax: Optional[cute.Tensor] = None,
+        w_amax: Optional[cute.Tensor] = None,
+        w_denominator: Optional[cute.Tensor] = None,
     ):
         rows = x.shape[0]
         a = cute.make_tensor(
@@ -1836,11 +1941,90 @@ class _RoutedSwapGemm:
             schedule,
             self.max_active_clusters,
             stream,
+            x_amax,
+            w_amax,
+            w_denominator,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        weight: cute.Tensor,
+        weight_scales: cute.Tensor,
+        x: cute.Tensor,
+        x_scales: cute.Tensor,
+        out: cute.Tensor,
+        counts: cute.Tensor,
+        offsets: cute.Tensor,
+        schedule: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self._run(
+            weight, weight_scales, x, x_scales, out, counts, offsets, schedule, stream
         )
 
 
+class _RoutedSwapScaledGemm(_RoutedSwapGemm):
+    def __init__(
+        self,
+        experts: int,
+        n: int,
+        k: int,
+        sm_version: str,
+        token_tile: int = 128,
+    ):
+        super().__init__(experts, n, k, sm_version, token_tile, fused_scale=True)
+
+    @cute.jit
+    def __call__(
+        self,
+        weight: cute.Tensor,
+        weight_scales: cute.Tensor,
+        x: cute.Tensor,
+        x_scales: cute.Tensor,
+        out: cute.Tensor,
+        counts: cute.Tensor,
+        offsets: cute.Tensor,
+        schedule: cute.Tensor,
+        x_amax: cute.Tensor,
+        w_amax: cute.Tensor,
+        w_denominator: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self._run(
+            weight,
+            weight_scales,
+            x,
+            x_scales,
+            out,
+            counts,
+            offsets,
+            schedule,
+            stream,
+            x_amax,
+            w_amax,
+            w_denominator,
+        )
+
+
+_TORCH_TO_CUTLASS_OUT_DTYPE = {
+    torch.float32: cutlass.Float32,
+    torch.bfloat16: cutlass.BFloat16,
+}
+
+
 @functools.cache
-def _compile(experts: int, n: int, k: int, token_tile: int = 128):
+def _compile(
+    experts: int,
+    n: int,
+    k: int,
+    token_tile: int = 128,
+    out_dtype: torch.dtype = torch.float32,
+    fused_scale: bool = False,
+):
+    c_dtype = _TORCH_TO_CUTLASS_OUT_DTYPE.get(out_dtype)
+    if c_dtype is None:
+        raise ValueError(f"Unsupported routed_swap_matmul output dtype: {out_dtype}")
     major, minor = torch.cuda.get_device_capability()
     rows, scale_rows, out_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
     blocks = cute.sym_int64()
@@ -1853,16 +2037,32 @@ def _compile(experts: int, n: int, k: int, token_tile: int = 128):
             assumed_align=align,
         )
 
-    return cute.compile(
-        _RoutedSwapGemm(experts, n, k, f"sm_{major}{minor}", token_tile),
+    args = [
         fake(cutlass.Uint8, (experts, n, k // 2)),
         fake(cutlass.Uint8, (experts * ((n + 127) // 128 * 128) * (k // 16),)),
         fake(cutlass.Uint8, (rows, k // 2)),
         fake(cutlass.Uint8, (scale_rows, k // 16)),
-        fake(cutlass.Float32, (out_rows, n)),
+        fake(c_dtype, (out_rows, n)),
         fake(cutlass.Int32, (experts,), 4),
         fake(cutlass.Int32, (experts + 1,), 4),
         fake(cutlass.Int32, (blocks,), 4),
+    ]
+    if fused_scale:
+        args.extend(
+            [
+                fake(cutlass.Float32, (rows,), 4),
+                fake(cutlass.Float32, (experts,), 4),
+                fake(cutlass.Float32, (1,), 4),
+            ]
+        )
+        gemm_obj = _RoutedSwapScaledGemm(
+            experts, n, k, f"sm_{major}{minor}", token_tile
+        )
+    else:
+        gemm_obj = _RoutedSwapGemm(experts, n, k, f"sm_{major}{minor}", token_tile)
+    return cute.compile(
+        gemm_obj,
+        *args,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
@@ -1879,11 +2079,16 @@ def routed_swap_matmul(
     out,
     *,
     max_expert_rows=None,
+    scale_params=None,
 ):
     """out[r] = values[r] @ weight[e].T for the routed rows r of each local expert
     e (offsets[e] <= r < offsets[e] + counts[e]); values/x_scales are what the routed
     quantize kernels write, scales what swizzle_blockscale returns, schedule is route_metadata's 128-row block
     schedule. Other rows of out are left unset.
+
+    When scale_params=(x_amax, w_amax, w_denominator) is provided, each output row
+    is multiplied in the epilogue by (x_amax[r] * w_amax[e]) / (1536 * w_denominator[0])
+    before casting to out.dtype (torch.bfloat16 or torch.float32).
 
     max_expert_rows, when supplied, must be an upper bound on counts[e] for
     every local expert e. This precondition is not checked on the device;
@@ -1896,20 +2101,44 @@ def routed_swap_matmul(
     k = packed * 2
     scale_rows = (values.shape[0] + 127 * experts + 127) // 128 * 128
     # The model's distinct top-k experts bound each expert's rows by its input
-    # token count. At <=32 rows each active expert has one 128-row schedule block;
-    # a smaller compute tile consumes the same first scale block. No GPU scalar
-    # reads are needed, including during CUDA graph capture. Larger/unknown
-    # groups retain the original schedule and compute tile.
-    token_tile = (
-        32 if max_expert_rows is not None and 0 < max_expert_rows <= 32 else 128
+    # token count. At <=32 or <=64 rows each active expert has one 128-row
+    # schedule block; a smaller compute tile consumes the same first scale
+    # block. No GPU scalar reads are needed, including during CUDA graph
+    # capture. Larger/unknown groups retain the original schedule and compute
+    # tile.
+    if max_expert_rows is not None and 0 < max_expert_rows <= 32:
+        token_tile = 32
+    elif max_expert_rows is not None and 32 < max_expert_rows <= 64:
+        token_tile = 64
+    else:
+        token_tile = 128
+    compiled = _compile(experts, n, k, token_tile, out.dtype, scale_params is not None)
+    x_scales_2d = x_scales.view(torch.uint8)[: scale_rows * (k // 16)].view(
+        scale_rows, k // 16
     )
-    _compile(experts, n, k, token_tile)(
-        weight,
-        scales.view(torch.uint8).view(-1),
-        values,
-        x_scales.view(torch.uint8)[: scale_rows * (k // 16)].view(scale_rows, k // 16),
-        out,
-        counts,
-        offsets,
-        schedule,
-    )
+    if scale_params is not None:
+        x_amax, w_amax, w_denominator = scale_params
+        compiled(
+            weight,
+            scales.view(torch.uint8).view(-1),
+            values,
+            x_scales_2d,
+            out,
+            counts,
+            offsets,
+            schedule,
+            x_amax,
+            w_amax,
+            w_denominator,
+        )
+    else:
+        compiled(
+            weight,
+            scales.view(torch.uint8).view(-1),
+            values,
+            x_scales_2d,
+            out,
+            counts,
+            offsets,
+            schedule,
+        )

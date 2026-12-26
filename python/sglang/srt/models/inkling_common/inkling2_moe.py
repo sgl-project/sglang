@@ -735,7 +735,7 @@ class Inkling2Experts(nn.Module):
         return post_reorder(down, src2dst, torch.ones_like(weights))
 
     def _nvfp4_routed(self, x, dst2src, top_k, gammas, counts, offsets, schedule):
-        accumulator, x_amax = routed_expert_matmul(
+        gate_up, _ = routed_expert_matmul(
             x.contiguous(),
             dst2src,
             top_k,
@@ -745,10 +745,15 @@ class Inkling2Experts(nn.Module):
             offsets,
             schedule,
             max_expert_rows=x.shape[0],
+            out_dtype=x.dtype,
+            weight_scale_params=(
+                self.w13_amax,
+                self.w13_outer_scale_denominator,
+            ),
         )
-        accumulator, x_amax = routed_swiglu_expert_matmul(
-            accumulator,
-            x_amax,
+        down, _ = routed_swiglu_expert_matmul(
+            gate_up,
+            None,
             self.w13_amax,
             self.w13_outer_scale_denominator,
             gammas,
@@ -761,8 +766,13 @@ class Inkling2Experts(nn.Module):
             x.dtype,
             schedule,
             max_expert_rows=x.shape[0],
+            gemm_out_dtype=x.dtype,
+            weight_scale_params=(
+                self.w2_amax,
+                self.w2_outer_scale_denominator,
+            ),
         )
-        return accumulator, (x_amax, self.w2_amax, self.w2_outer_scale_denominator)
+        return down, None
 
     def _forward_prefill(self, x, weights, ids, exchange):
         """The grouped path for this rank's expert rows only: token rows are

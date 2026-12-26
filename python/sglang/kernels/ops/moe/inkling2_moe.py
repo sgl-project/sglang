@@ -23,6 +23,10 @@ def routed_quant_module(width: int):
             ("quantize", f"inkling2_routed_quant::quantize<{width}>"),
             ("swiglu_quantize", f"inkling2_routed_quant::swiglu_quantize<{width}>"),
             (
+                "swiglu_quantize_bf16",
+                f"inkling2_routed_quant::swiglu_quantize_bf16<{width}>",
+            ),
+            (
                 "mxfp8_swiglu_quantize",
                 f"inkling2_routed_quant::mxfp8_swiglu_quantize<{width}>",
             ),

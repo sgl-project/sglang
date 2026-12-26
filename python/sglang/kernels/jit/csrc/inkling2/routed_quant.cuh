@@ -329,6 +329,62 @@ __global__ void __launch_bounds__(split_threads(N)) swiglu_quantize_routed(
   zero_tails(s_offsets, experts, x_scales, (N + 63) / 64 * 4);
 }
 
+template <int N>
+__global__ void __launch_bounds__(split_threads(N)) swiglu_quantize_routed_bf16(
+    __nv_bfloat16 const* __restrict__ acc,
+    float const* __restrict__ gammas,
+    uint8_t* values,
+    uint8_t* x_scales,
+    float* amax_out,
+    int const* __restrict__ offsets,
+    int experts,
+    float gate_cap,
+    float up_cap) {
+  constexpr int kThreads = split_threads(N), kSplit = split(N), E = 16 / kSplit;
+  static_assert(N % 64 == 0 && kSplit > 1);
+  __shared__ int s_offsets[kMaxExperts + 1];
+  __shared__ float red[2][kThreads / 32];
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;");
+  int const lo = offsets[0], hi = offsets[experts];
+  if (lo + static_cast<int>(blockIdx.x) >= hi) return;
+  load_offsets(offsets, experts, s_offsets);
+  int const block = threadIdx.x / kSplit, part = threadIdx.x % kSplit;
+  bool const active = block < N / 16;
+  int parity = 0;
+  for (int row = lo + blockIdx.x; row < hi; row += gridDim.x, parity ^= 1) {
+    int expert = row_expert(s_offsets, experts, row);
+    float v[E];
+#pragma unroll
+    for (int i = 0; i < E; ++i)
+      v[i] = 0.0f;
+    if (active) {
+      uint4 const* src = reinterpret_cast<uint4 const*>(acc + int64_t(row) * 2 * N + block * 32 + part * 2 * E);
+      uint4 raw[E / 4];
+#pragma unroll
+      for (int i = 0; i < E / 4; ++i)
+        raw[i] = src[i];
+      __nv_bfloat16 const* h = reinterpret_cast<__nv_bfloat16 const*>(raw);
+      float gamma = gammas[row];
+#pragma unroll
+      for (int i = 0; i < E; ++i) {
+        float gate = __bfloat162float(h[2 * i]);
+        float up = __bfloat162float(h[2 * i + 1]);
+        v[i] = __bfloat162float(__float2bfloat16_rn(capped_swiglu(gate, up, gamma, gate_cap, up_cap)));
+      }
+    }
+    float block_max = part_max<E>(v);
+    float amax = block_max_reduce<kThreads>(block_max, red[parity]);
+    uint32_t packed;
+    uint8_t scale_bits;
+    quantize_part<E>(v, amax, block_max, packed, scale_bits);
+    if (active) {
+      if (threadIdx.x == 0) amax_out[row] = amax;
+      store_part<E>(values, x_scales, s_offsets, expert, row, block, part, N, packed, scale_bits);
+    }
+  }
+}
+
 // _mxfp8_block in ops/moe/inkling2_moe.py for one 32-value block split over a lane pair.
 __device__ __forceinline__ void mxfp8_half_block(float const (&x)[16], uint4& values, uint8_t& exponent_out) {
   float amax = 0.0f;
@@ -478,6 +534,34 @@ void swiglu_quantize(
           static_cast<float const*>(acc_amax.data_ptr()),
           static_cast<float const*>(w_amax.data_ptr()),
           static_cast<float const*>(w_denominator.data_ptr()),
+          static_cast<float const*>(gammas.data_ptr()),
+          static_cast<uint8_t*>(values.data_ptr()),
+          static_cast<uint8_t*>(x_scales.data_ptr()),
+          static_cast<float*>(amax.data_ptr()),
+          static_cast<int const*>(offsets.data_ptr()),
+          experts,
+          float(gate_cap),
+          float(up_cap));
+}
+
+template <int N>
+void swiglu_quantize_bf16(
+    tvm::ffi::TensorView acc,
+    tvm::ffi::TensorView gammas,
+    tvm::ffi::TensorView values,
+    tvm::ffi::TensorView x_scales,
+    tvm::ffi::TensorView amax,
+    tvm::ffi::TensorView offsets,
+    double gate_cap,
+    double up_cap,
+    int64_t sm_count) {
+  using host::RuntimeCheck;
+  int experts = offsets.size(0) - 1;
+  RuntimeCheck(acc.size(1) == 2 * N && experts <= kMaxExperts, "Unsupported routed NVFP4 swiglu quantize shape");
+  host::LaunchKernel(grid_size(acc.size(0), sm_count), split_threads(N), acc.device())
+      .enable_pdl(true)(
+          swiglu_quantize_routed_bf16<N>,
+          static_cast<__nv_bfloat16 const*>(acc.data_ptr()),
           static_cast<float const*>(gammas.data_ptr()),
           static_cast<uint8_t*>(values.data_ptr()),
           static_cast<uint8_t*>(x_scales.data_ptr()),
