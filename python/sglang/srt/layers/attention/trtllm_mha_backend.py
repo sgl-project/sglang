@@ -416,6 +416,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
             for module in model_runner.model.modules()
         )
+        for module in model_runner.model.modules():
+            if isinstance(module, RadixAttention):
+                self._check_layer_supported(module)
 
         # SWA hybrid models split the KV cache into full and SWA pools with
         # separate index spaces; SWA layers need a translated page_table.
@@ -2131,6 +2134,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             kv_cache_block_scales = (k_scale, v_scale)
         return kv_cache, kv_cache_block_scales
 
+    def _check_layer_supported(self, layer: RadixAttention) -> None:
+        logit_cap = getattr(layer, "logit_cap", 0.0)
+        if (
+            isinstance(logit_cap, (int, float))
+            and not isinstance(logit_cap, bool)
+            and logit_cap > 0
+        ):
+            raise ValueError(
+                "The trtllm_mha attention backend does not support logit cap "
+                f"(got logit_cap={logit_cap})."
+            )
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -2142,6 +2157,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Run forward for decode using TRTLLM MHA kernel."""
+        self._check_layer_supported(layer)
 
         kv_dtype = self._layer_kv_dtype(layer)
         use_fused_fp8_path = self._should_use_fused_fp8_path(
@@ -2272,6 +2288,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         save_kv_cache=True,
         **kwargs,
     ):
+        self._check_layer_supported(layer)
         cp_active = is_cp_active(forward_batch)
         uses_native_fp4 = self._forward_extend_uses_native_fp4(forward_batch)
         if uses_native_fp4 and cp_active:

@@ -209,6 +209,12 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
     if "trtllm_mha" in (prefill_backend, decode_backend):
+        if getattr(model_config, "has_attn_logit_softcapping", False):
+            raise ValueError(
+                "The trtllm_mha attention backend does not support attention logit "
+                "softcapping (attn_logit_softcapping > 0). Please use a different "
+                "attention backend such as fa4, flashinfer, or triton."
+            )
         if prefill_backend == "trtllm_mha" and not (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
         ):

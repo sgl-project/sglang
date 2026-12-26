@@ -1800,6 +1800,7 @@ class ModelConfig:
                 )
 
         self.has_attention_sinks = self._detect_attention_sinks()
+        self.has_attn_logit_softcapping = self._detect_attn_logit_softcapping()
 
         self.is_hybrid_swa_compress = self.hf_config.architectures[0] in [
             *MIMO_V2_MODEL_ARCHS,
@@ -1852,6 +1853,19 @@ class ModelConfig:
                 self.hf_text_config, "add_swa_attention_sink_bias", False
             ) or getattr(self.hf_text_config, "add_full_attention_sink_bias", False)
         return bool(getattr(self.hf_text_config, "learnable_sink", False))
+
+    def _detect_attn_logit_softcapping(self) -> bool:
+        """Check whether attention layers enable logit softcapping."""
+        softcap = getattr(self.hf_text_config, "attn_logit_softcapping", None)
+        if softcap is None:
+            archs = self.hf_config.architectures or []
+            if any(a in ("Grok1ForCausalLM", "Grok1ModelForCausalLM") for a in archs):
+                softcap = 30.0
+        return (
+            isinstance(softcap, (int, float))
+            and not isinstance(softcap, bool)
+            and softcap > 0
+        )
 
     def _derive_context_length(self, context_length: int):
         is_draft_model = self.is_draft_model

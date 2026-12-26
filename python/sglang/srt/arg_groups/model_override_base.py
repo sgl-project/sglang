@@ -376,6 +376,13 @@ def _sm100_mha_backend(model_config) -> str:
     # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
     if model_config.has_asymmetric_kv:
         return "fa4"
+    if getattr(model_config, "has_attn_logit_softcapping", False):
+        backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
+        logger.info(
+            "trtllm_mha does not support attention logit softcapping; using %s.",
+            backend,
+        )
+        return backend
     if trtllm_gen_mha_serves_head_dims(model_config):
         return "trtllm_mha"
     backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
