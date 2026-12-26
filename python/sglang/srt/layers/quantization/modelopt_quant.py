@@ -13,7 +13,7 @@ import regex as re
 import torch
 from torch.nn.parameter import Parameter
 
-from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz, scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import (
     MoeRunner,
@@ -54,6 +54,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     can_auto_enable_marlin_fp8,
     cutlass_fp8_supported,
     flashinfer_per_tensor_fp8_supported,
+    normalize_e4m3fn_to_e4m3fnuz,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
@@ -573,6 +574,14 @@ class ModelOptFp8Config(ModelOptQuantConfig):
         )
 
 
+def _convert_fp8_params_to_fnuz(layer: torch.nn.Module, prefix: str = "") -> None:
+    """Rewrite e4m3fn weights and their scales as e4m3fnuz, the FP8 format of gfx942."""
+    names = [f"{prefix}{name}" for name in ("weight", "weight_scale", "input_scale")]
+    values = normalize_e4m3fn_to_e4m3fnuz(*(getattr(layer, n).data for n in names))
+    for name, value in zip(names, values):
+        setattr(layer, name, Parameter(value, requires_grad=False))
+
+
 class ModelOptFp8LinearMethod(LinearMethodBase):
     """Linear method for ModelOpt static FP8 quantization.
 
@@ -661,6 +670,8 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Requantizes weights after loading using the maximum scale."""
+        if is_fp8_fnuz():
+            _convert_fp8_params_to_fnuz(layer)
         max_w_scale, quantized_weight = requantize_with_max_scale(
             layer.weight, layer.weight_scale, layer.logical_widths
         )
@@ -1413,6 +1424,10 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
 
         # Handle scale parameters
         if hasattr(layer, "w13_weight_scale") and layer.w13_weight_scale is not None:
+            if is_fp8_fnuz():
+                _convert_fp8_params_to_fnuz(layer, "w13_")
+                _convert_fp8_params_to_fnuz(layer, "w2_")
+
             # Fp8 moe kernel needs single weight scale for w13 per expert.
             # We take the max of the w1 and w3 scales then dequant and requant each expert.
             if layer.w13_weight_scale.dim() == 2:  # Shape: (num_experts, 2)

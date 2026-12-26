@@ -60,7 +60,13 @@ from sglang.srt.hf_transformers import (
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx942_supported,
+    is_hip,
+    is_npu,
+    retry,
+)
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -2695,7 +2701,7 @@ class ModelConfig:
             "inkling2",
             "minimax_m3_nvfp4",
         ]
-        if is_gfx95_supported():
+        if is_gfx95_supported() or is_gfx942_supported():
             rocm_supported_quantization.append("modelopt_fp8")
         optimized_quantization_methods = [
             "fp8",
