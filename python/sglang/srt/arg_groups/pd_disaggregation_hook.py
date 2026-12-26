@@ -394,6 +394,19 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.language_only
+        and cfg.attn_dp_size > 1
+        and cfg.encoder_transfer_backend == "zmq_to_scheduler"
+    ):
+        # The scheduler receiver waits for one delivery per TP rank, but an
+        # attention-DP request lives on one rank, so the wait never completes.
+        raise ValueError(
+            "--encoder-transfer-backend zmq_to_scheduler does not support "
+            "--attn-dp-size > 1 on a language-only server; set "
+            "--encoder-transfer-backend zmq_to_tokenizer on the encoder and "
+            "language servers."
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

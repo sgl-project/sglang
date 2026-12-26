@@ -83,6 +83,11 @@ from sglang.srt.mem_cache.index_pool_ring import (
     indexpool_bytes_per_row,
     indexpool_ring_rows,
 )
+from sglang.srt.mem_cache.kv.sizing import (
+    DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES,
+    DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD,
+    estimate_default_max_running_requests,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
@@ -197,7 +202,7 @@ def _should_elide_dsa_index_k(
             or memory_config.enable_unified_cache_external_linker
         )
         or get_spec().speculative_algorithm is None
-    )
+    ) and not (_is_npu and memory_config.enable_unified_cache_external_linker)
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
@@ -2229,6 +2234,7 @@ class KVCacheConfigurator:
             token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                max_running_requests=req_to_token_pool.req_to_token.shape[0],
                 is_dsa_model=is_dsa_model,
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
@@ -3011,6 +3017,7 @@ class KVCacheConfigurator:
         *,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
+        max_running_requests: int,
         is_dsa_model: bool,
         mla_pool_class: type,
         dsa_pool_class: type,
@@ -3033,14 +3040,27 @@ class KVCacheConfigurator:
             "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
         }
         if is_dsa_model:
+            hf_config = self.model_config.hf_config
             full_pool_kwargs.update(
-                index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
+                index_head_dim=get_dsa_index_head_dim(hf_config),
                 kv_cache_dim=calculate_mla_kv_cache_dim(
                     model_config=self.model_config,
                     kv_cache_dtype=self.kv_cache_dtype,
                 ),
                 use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
+                index_kpool=get_dsa_index_kpool(hf_config),
+                index_kpool_compress=get_dsa_index_kpool_compress(hf_config),
+                tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
+                max_running_requests=max_running_requests,
+                kv_scale_ue8m0=is_kimi_k31(hf_config),
+                fp8_cast_on_write=uses_dsa_fp8_cast_on_write(hf_config),
             )
+            if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
+                # Indexed by the full sub-pool's own layer order.
+                full_pool_kwargs["skip_topk_layers"] = [
+                    dsa_layer_skips_topk(hf_config, layer_id)
+                    for layer_id in self.layer_info.full_attention_layer_ids
+                ]
 
         self._reject_kv_cache_dtype_skip_layers(pool="MLA sliding-window KV pools")
         return SWAKVPool(
@@ -4142,14 +4162,26 @@ class KVCacheConfigurator:
         token capacity."""
         if get_memory().enable_unified_memory and self._unified_sized is not None:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
-        # Estimate pool size (used as upper bound when user specifies max_running_requests)
-        estimated = int(token_capacity / self.model_config.context_len * 512)
-        estimated = max(min(estimated, 4096), MIN_DEFAULT_MAX_RUNNING_REQUESTS)
+        context_len = self.model_config.context_len
+        estimated = estimate_default_max_running_requests(token_capacity, context_len)
 
         max_num_reqs = get_schedule().max_running_requests
         if max_num_reqs is not None:
             requested_per_worker = max(1, max_num_reqs // self.attn_dp_size)
             max_num_reqs = min(requested_per_worker, token_capacity // 2)
+            req_to_token_bytes = (max_num_reqs + 1) * context_len * 4
+            if (
+                context_len > DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD
+                and req_to_token_bytes > 2 * DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES
+            ):
+                logger.warning(
+                    "Explicit --max-running-requests resolves to %d per DP worker at "
+                    "context_len=%d, allocating %.2f GiB/GPU for req_to_token alone; "
+                    "consider lowering --max-running-requests if GPU memory is tight.",
+                    max_num_reqs,
+                    context_len,
+                    req_to_token_bytes / (1 << 30),
+                )
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)

@@ -85,6 +85,36 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
         return dict(self.state_units)[name]
 
 
+DEFAULT_MAX_RUNNING_REQUESTS_FLOOR = 2048
+DEFAULT_MAX_RUNNING_REQUESTS_CEIL = 4096
+DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES = 2 << 30
+DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD = 262_144
+DEFAULT_MAX_RUNNING_REQUESTS_MIN_FLOOR = 128
+
+
+def estimate_default_max_running_requests(token_capacity: int, context_len: int) -> int:
+    """Estimate default max_running_requests per DP worker.
+
+    Preserves the historic [2048, 4096] range up to 256K context (<= 2 GiB for
+    int32 req_to_token); above 256K, scales the default cap so req_to_token stays
+    within 2 GiB unless the user passes --max-running-requests explicitly.
+    """
+    ctx = max(1, context_len)
+    estimated = int(token_capacity / ctx * 512)
+    if ctx <= DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD:
+        return max(
+            min(estimated, DEFAULT_MAX_RUNNING_REQUESTS_CEIL),
+            DEFAULT_MAX_RUNNING_REQUESTS_FLOOR,
+        )
+    budget_cap = max(
+        DEFAULT_MAX_RUNNING_REQUESTS_MIN_FLOOR,
+        DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES // (4 * ctx),
+    )
+    floor = min(DEFAULT_MAX_RUNNING_REQUESTS_FLOOR, budget_cap)
+    ceil = min(DEFAULT_MAX_RUNNING_REQUESTS_CEIL, budget_cap)
+    return max(min(estimated, ceil), floor)
+
+
 def _request_estimate(plan, inp):
     if inp.max_running_requests is not None:
         running = inp.max_running_requests
@@ -93,13 +123,8 @@ def _request_estimate(plan, inp):
             tokens = inp.full_tokens
         else:
             tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
-        running = max(
-            1,
-            min(
-                tokens // 2,
-                max(2048, min(4096, tokens * 512 // max(1, inp.context_len or 1))),
-            ),
-        )
+        estimated = estimate_default_max_running_requests(tokens, inp.context_len or 1)
+        running = max(1, min(tokens // 2, estimated))
     return running if inp.running_cap is None else min(running, inp.running_cap)
 
 

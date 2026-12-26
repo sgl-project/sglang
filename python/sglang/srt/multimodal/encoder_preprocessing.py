@@ -18,6 +18,9 @@ class EncoderMediaProcessorConfig:
 
     image_decode_mode: bool | str = False
     apply_exif_orientation: bool = True
+    # Mirrors the unified processor's smart_rgb_conversion: transparency is
+    # composited by smart_to_rgb instead of dropped by convert("RGB").
+    smart_rgb_conversion: bool = False
     preserve_media_metadata: bool = False
     # The model hook runs in the preprocess executor and receives videos the
     # encoder already loaded in its IO executor.
