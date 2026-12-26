@@ -55,7 +55,7 @@ SERVER_ARGS = [
     "8192",
     "--disable-radix-cache",
     "--mem-fraction-static",
-    "0.79",
+    "0.67",
     "--context-length",
     "73728",
     "--reasoning-parser",

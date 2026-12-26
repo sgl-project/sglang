@@ -80,7 +80,7 @@ class TestDeepSeekR1HiCacheMI35x(CustomTestCase):
             "8",
             "--trust-remote-code",
             "--mem-fraction-static",
-            "0.6",
+            "0.51",
             "--kv-cache-dtype",
             "fp8_e4m3",
             "--attention-backend",

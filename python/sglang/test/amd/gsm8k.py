@@ -106,7 +106,9 @@ def _check_models(case, title, evaluate, *, show_variant, plain_status):
         raise AssertionError(f"Failed models: {failed}")
 
 
-def check_grok_accuracy(case, title, model, tokenizer, *, int4_weight):
+def check_grok_accuracy(
+    case, title, model, tokenizer, *, int4_weight, mem_fraction_static="0.85"
+):
     env = os.environ.copy()
     env["RCCL_MSCCL_ENABLE"] = "0"
     env["SGLANG_USE_AITER"] = "1"
@@ -124,7 +126,7 @@ def check_grok_accuracy(case, title, model, tokenizer, *, int4_weight):
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.85",
+            mem_fraction_static,
             "--tokenizer-path",
             tokenizer,
             "--trust-remote-code",

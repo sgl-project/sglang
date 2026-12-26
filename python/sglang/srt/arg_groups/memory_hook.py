@@ -368,31 +368,32 @@ def handle_mem_fraction_static(server_args: Any):
             mem_fraction_static=mem_fraction_static,
         )
 
-    # aiter with a long context keeps attention workspace outside the static pool.
+    # aiter with a long context keeps attention workspace outside the static
+    # pool, so an automatic mem fraction leaves 15% for it. An explicit
+    # --mem-fraction-static is the operator's budget and is allocated as given
+    # (sgl-project/sglang#50045).
     model_config = model_config_of(server_args)
     if (
         resolved_view(server_args).attention_backend == "aiter"
         and model_config.context_len > 8192
+        and not caller_supplied(server_args, "mem_fraction_static")
+        and cfg.mem_fraction_static is not None
     ):
-        if (
-            caller_supplied(server_args, "mem_fraction_static")
-            and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
-        ):
-            logger.warning(
-                "attention_backend=aiter with context_len=%d (>8192) normally "
-                "scales mem_fraction_static by 0.85 to reserve non-static "
-                "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
-                "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
-                "is left for attention workspace and CUDA graphs.",
-                model_config.context_len,
-                cfg.mem_fraction_static,
-            )
-        else:
-            declare_resolution(
-                server_args,
-                "handle_mem_fraction_static",
-                mem_fraction_static=cfg.mem_fraction_static * 0.85,
-            )
+        adjusted = cfg.mem_fraction_static * 0.85
+        logger.info(
+            "attention_backend=aiter with context_len=%d (>8192) "
+            "scales the automatic mem_fraction_static from %.3f to %.3f "
+            "to reserve non-static attention workspace. Pass "
+            "--mem-fraction-static to use a different fraction.",
+            model_config.context_len,
+            cfg.mem_fraction_static,
+            adjusted,
+        )
+        declare_resolution(
+            server_args,
+            "handle_mem_fraction_static",
+            mem_fraction_static=adjusted,
+        )
 
 
 def reserve_for_graph_mb(server_args: Any) -> float:

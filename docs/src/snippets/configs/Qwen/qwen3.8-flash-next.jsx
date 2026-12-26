@@ -1510,9 +1510,9 @@ export const config = {
     // NEXTN MTP with `--attention-backend aiter --page-size 64`, as measured in
     // SemiAnalysis InferenceX (the "MI355X deployment measured with SemiAnalysis
     // InferenceX" section of this page lists the higher-concurrency HiCache points).
-    // `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` keeps `--mem-fraction-static` as
-    // given instead of the aiter backend's 0.85 scaling for long-context models;
-    // `AITER_GDR_FLYDSL=1` runs the GDN recurrence on the FlyDSL kernels.
+    // An explicit `--mem-fraction-static` is used as given. Above 8,192 context
+    // tokens the aiter backend scales that fraction by 0.85 only when the flag
+    // is left unset. `AITER_GDR_FLYDSL=1` runs the GDN recurrence on the FlyDSL kernels.
     // `SGLANG_USE_AITER=1` is the ROCm image's default, but a native install
     // leaves it unset, and it gates the FlyDSL QSA sparse decode and causal conv1d
     // prefill on gfx950.
@@ -1528,7 +1528,6 @@ export const config = {
       verified: true,
       env: [
         "SGLANG_USE_AITER=1",
-        "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
         "AITER_GDR_FLYDSL=1",
       ],
       flags: [
@@ -1578,7 +1577,6 @@ export const config = {
       verified: true,
       env: [
         "SGLANG_USE_AITER=1",
-        "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
         "AITER_GDR_FLYDSL=1",
         "SGLANG_USE_AITER_UNIFIED_ATTN=1",
         "SGLANG_AITER_K3_OPT=1",

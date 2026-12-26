@@ -70,7 +70,7 @@ COOKBOOK_ARGS = [
     "--kv-cache-dtype",
     "fp8_e4m3",
     "--mem-fraction-static",
-    "0.85",
+    "0.72",
     "--max-running-requests",
     str(MAX_RUNNING_REQUESTS),
     "--cuda-graph-max-bs-decode",

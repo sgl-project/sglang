@@ -76,7 +76,7 @@ MI35X_MINIMAX_M25_TP4_MODELS = [
             "--attention-backend",
             "aiter",
             "--mem-fraction-static",
-            "0.85",
+            "0.72",
             "--disable-radix-cache",
             "--kv-cache-dtype",
             "fp8_e4m3",
