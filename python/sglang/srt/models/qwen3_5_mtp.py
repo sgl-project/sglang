@@ -240,6 +240,12 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         if head is not None and not self.config.tie_word_embeddings:
             del self.lm_head.weight
             self.lm_head.weight = head
+        elif (
+            head is not None
+            and head.shape[0] != self.model.embed_tokens.weight.shape[0]
+        ):
+            self.lm_head = nn.Module()
+            self.lm_head.weight = head
         current_platform.empty_cache()
         current_platform.synchronize()
 
