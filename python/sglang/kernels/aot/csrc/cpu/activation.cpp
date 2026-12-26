@@ -138,12 +138,17 @@ void silu_and_mul_clamp_kernel_impl(
 // input   : {num_tokens, 2 * d}
 // output  : {num_tokens, d}
 at::Tensor silu_and_mul_cpu(at::Tensor& input) {
+  TORCH_CHECK(input.ndimension() >= 1, "input must have at least 1 dimension");
+  TORCH_CHECK(input.size(-1) % 2 == 0, "input last dim must be even");
   auto sizes = input.sizes().vec();
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
-  int64_t num_tokens = input.numel() / input.size(-1);
   at::Tensor out = at::empty(sizes, input.options());
+  if (input.numel() == 0) {
+    return out;
+  }
+  int64_t num_tokens = input.numel() / input.size(-1);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "silu_and_mul", [&] {
     using Vec = at::vec::Vectorized<float>;
@@ -159,12 +164,17 @@ at::Tensor silu_and_mul_cpu(at::Tensor& input) {
 }
 
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input) {
+  TORCH_CHECK(input.ndimension() >= 1, "input must have at least 1 dimension");
+  TORCH_CHECK(input.size(-1) % 2 == 0, "input last dim must be even");
   auto sizes = input.sizes().vec();
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
-  int64_t num_tokens = input.numel() / input.size(-1);
   at::Tensor out = at::empty(sizes, input.options());
+  if (input.numel() == 0) {
+    return out;
+  }
+  int64_t num_tokens = input.numel() / input.size(-1);
   const float sqrt_2_div_pi = std::sqrt(2.f / M_PI);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "gelu_tanh_and_mul", [&] {
@@ -190,12 +200,17 @@ at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input) {
 }
 
 at::Tensor gelu_and_mul_cpu(const at::Tensor& input) {
+  TORCH_CHECK(input.ndimension() >= 1, "input must have at least 1 dimension");
+  TORCH_CHECK(input.size(-1) % 2 == 0, "input last dim must be even");
   auto sizes = input.sizes().vec();
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
-  int64_t num_tokens = input.numel() / input.size(-1);
   at::Tensor out = at::empty(sizes, input.options());
+  if (input.numel() == 0) {
+    return out;
+  }
+  int64_t num_tokens = input.numel() / input.size(-1);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "gelu_and_mul", [&] {
     using Vec = at::vec::Vectorized<float>;
@@ -259,6 +274,9 @@ void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double 
   int64_t d = expected_sizes.back() / 2;
   expected_sizes.back() = d;
   TORCH_CHECK(output.sizes() == expected_sizes, "output shape must match input shape with halved last dim");
+  if (input.numel() == 0) {
+    return;
+  }
 
   int64_t num_tokens = input.numel() / input.size(-1);
   const float limit = static_cast<float>(swiglu_limit);
