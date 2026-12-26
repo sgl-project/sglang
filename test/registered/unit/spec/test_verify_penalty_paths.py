@@ -174,6 +174,44 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             ],
         )
 
+    def test_chain_penalty_matches_generic_tree_path(self):
+        """The chain fast path (topk=1) reproduces the generic tree walk bit-for-bit."""
+        bs, width = 2, 3
+        # 0 -> 1 -> 2 per request; the repeated token makes later rows count it.
+        verify_tokens = torch.tensor([[9, 5, 5], [9, 6, 5]])
+        next_child = torch.tensor([[1, 2, -1]] * bs)
+        next_sibling = torch.full((bs, width), -1)
+        verify_input = _tree_input(verify_tokens, next_child, next_sibling)
+
+        step = _step(bs)
+        tables = step.pool.live_tables()
+        params = step._params(tables).gather(step.penalty_indices)
+        generator = torch.Generator().manual_seed(0)
+        for base in (
+            torch.randn(bs * width, VOCAB_SIZE, generator=generator),
+            torch.zeros(bs * width, VOCAB_SIZE),
+        ):
+            generic = base.clone()
+            step._apply_verify_torch(
+                generic, VerifyRows.tree(verify_input, full_mask=False), tables, params
+            )
+            chain = base.clone()
+            step._apply_verify_chain(
+                chain,
+                VerifyRows.tree(verify_input, full_mask=False, is_chain=True),
+                tables,
+                params,
+            )
+            self.assertTrue(torch.equal(generic, chain))
+        # Row 1 adds node 1; row 2 adds nodes 1 and 2. The root (9) is the
+        # last accepted token, already counted in the request history, so it
+        # is never added again. The second request holds token 6 in node 1,
+        # so token 5 only reaches its third row.
+        self.assertEqual(
+            _row_counts(generic, [5, 9]),
+            [[0, 0], [1, 0], [2, 0], [0, 0], [0, 0], [1, 0]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

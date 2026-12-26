@@ -42,9 +42,14 @@ class VerifyRows(msgspec.Struct, frozen=True):
     custom_mask: Optional[torch.Tensor]
     # `custom_mask` has the FULL_MASK layout, prefix columns included.
     full_mask: bool
+    # Chain topology is known from the speculative configuration, without a
+    # device-to-host check of the tree links.
+    is_chain: bool = False
 
     @classmethod
-    def tree(cls, verify_input: _TreeVerifyInput, *, full_mask: bool) -> VerifyRows:
+    def tree(
+        cls, verify_input: _TreeVerifyInput, *, full_mask: bool, is_chain: bool = False
+    ) -> VerifyRows:
         return cls(
             draft_tokens=verify_input.draft_token.reshape(
                 -1, verify_input.draft_token_num
@@ -54,6 +59,7 @@ class VerifyRows(msgspec.Struct, frozen=True):
             next_sibling=verify_input.retrieve_next_sibling,
             custom_mask=verify_input.custom_mask,
             full_mask=full_mask,
+            is_chain=is_chain,
         )
 
     @classmethod
@@ -67,6 +73,7 @@ class VerifyRows(msgspec.Struct, frozen=True):
             next_sibling=None,
             custom_mask=None,
             full_mask=False,
+            is_chain=True,
         )
 
     @property
