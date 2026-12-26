@@ -429,6 +429,7 @@ class ModelRunner:
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
+    _mooncake_poll_masked_ranks: Optional[Callable[[], None]] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -538,6 +539,16 @@ class ModelRunner:
         self.use_mla_backend = self.model_config.attention_arch == AttentionArch.MLA
         self.attention_chunk_size = model_config.attention_chunk_size
         self.enable_elastic_ep = get_exec().moe.elastic_ep_backend is not None
+        if not self.enable_elastic_ep and (
+            get_exec().moe.moe_a2a_backend == "mooncake"
+            or (
+                self.is_draft_worker
+                and get_spec().speculative_moe_a2a_backend == "mooncake"
+            )
+        ):
+            from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+            self._mooncake_poll_masked_ranks = EPBuffer.poll_masked_ranks
         self.forward_pass_id = 0
         self._pending_elastic_scale_update = None
         self._elastic_pending_graph_recapture = False
@@ -2396,6 +2407,8 @@ class ModelRunner:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
                 )
+            elif self._mooncake_poll_masked_ranks is not None:
+                self._mooncake_poll_masked_ranks()
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
