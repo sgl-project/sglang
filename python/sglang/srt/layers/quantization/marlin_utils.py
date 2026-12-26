@@ -312,7 +312,13 @@ def check_moe_marlin_supports_layer(
         # intermediate dimension before Marlin repack. The original K still
         # needs to fit a Marlin tile family, and quant groups must stay whole.
         supports_shape = (
-            hidden_size % 64 == 0 and intermediate_size_per_partition % group_size == 0
+            hidden_size % 64 == 0
+            and (group_size <= 0 or hidden_size % group_size == 0)
+            and (
+                intermediate_size_per_partition % group_size == 0
+                if group_size > 0
+                else intermediate_size_per_partition % 16 == 0
+            )
         )
     else:
         # gate-up: (n, k) = (intermediate_size_per_partition * 2, hidden_size)

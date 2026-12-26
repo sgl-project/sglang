@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
@@ -218,6 +219,57 @@ class GPTQMarlinLinearKernel:
         )
 
 
+def _pad_moe_intermediate_for_marlin(
+    w13_qweight: torch.Tensor,
+    w13_scales: torch.Tensor,
+    w2_qweight: torch.Tensor,
+    w2_scales: torch.Tensor,
+    intermediate_size: int,
+    group_size: int,
+    pack_factor: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Zero-pad expert intermediate channels to a multiple of Marlin's 128-tile.
+
+    Zeroing ``w13_scales`` (and ``w2_scales`` when grouped) on padded channels
+    keeps ``gate = 0``, ``up = 0``, and ``act(0) * 0 = 0``, preserving exact
+    outputs even though packed ``uint4b8``/``uint8b128`` zeros decode to ``-8``/``-128``.
+    """
+    padded_intermediate = ((intermediate_size + 127) // 128) * 128
+    pad_n = padded_intermediate - intermediate_size
+    if pad_n == 0:
+        return w13_qweight, w13_scales, w2_qweight, w2_scales, padded_intermediate
+
+    if intermediate_size % pack_factor != 0:
+        raise ValueError(
+            f"Marlin MoE tile padding requires intermediate_size ({intermediate_size}) "
+            f"to be divisible by pack_factor ({pack_factor})."
+        )
+    if group_size > 0 and intermediate_size % group_size != 0:
+        raise ValueError(
+            f"Marlin MoE tile padding requires intermediate_size ({intermediate_size}) "
+            f"to be divisible by group_size ({group_size})."
+        )
+
+    def _pad_w13(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.shape[2] == 2 * intermediate_size:
+            gate, up = tensor.split(intermediate_size, dim=2)
+            return torch.cat(
+                [F.pad(gate, (0, pad_n)), F.pad(up, (0, pad_n))], dim=2
+            ).contiguous()
+        if tensor.shape[2] == intermediate_size:
+            return F.pad(tensor, (0, pad_n)).contiguous()
+        raise ValueError(
+            f"Unexpected w13 shape {tuple(tensor.shape)} for intermediate_size={intermediate_size}."
+        )
+
+    w13_qweight = _pad_w13(w13_qweight)
+    w13_scales = _pad_w13(w13_scales)
+    w2_qweight = F.pad(w2_qweight, (0, 0, 0, pad_n // pack_factor)).contiguous()
+    if group_size > 0:
+        w2_scales = F.pad(w2_scales, (0, 0, 0, pad_n // group_size)).contiguous()
+    return w13_qweight, w13_scales, w2_qweight, w2_scales, padded_intermediate
+
+
 class GPTQMarlinMoEKernel:
     def __init__(self, quant_config: Optional[QuantizationConfig] = None):
         self.quant_config = quant_config
@@ -265,40 +317,62 @@ class GPTQMarlinMoEKernel:
                 torch.empty((num_experts, 0), dtype=torch.int32, device=device),
                 requires_grad=False,
             )
+        w13_qweight = layer.w13_qweight
+        w13_scales = layer.w13_scales
+        w2_qweight = layer.w2_qweight
+        w2_scales = layer.w2_scales
+        w13_size_k = int(w13_qweight.shape[1] * self.quant_config.pack_factor)
+        if not self.quant_config.desc_act:
+            intermediate_size = int(
+                getattr(
+                    layer,
+                    "intermediate_size_per_partition",
+                    w2_qweight.shape[1] * self.quant_config.pack_factor,
+                )
+            )
+            w13_qweight, w13_scales, w2_qweight, w2_scales, w2_size_k = (
+                _pad_moe_intermediate_for_marlin(
+                    w13_qweight,
+                    w13_scales,
+                    w2_qweight,
+                    w2_scales,
+                    intermediate_size,
+                    self.quant_config.group_size,
+                    int(self.quant_config.pack_factor),
+                )
+            )
+        else:
+            w2_size_k = int(w2_qweight.shape[1] * self.quant_config.pack_factor)
+
         # Repack weights
         marlin_w13_qweight = gptq_marlin_moe_repack(
-            layer.w13_qweight,
+            w13_qweight,
             layer.w13_g_idx_sort_indices,
-            layer.w13_qweight.shape[1] * self.quant_config.pack_factor,
-            layer.w13_qweight.shape[2],
+            w13_size_k,
+            w13_qweight.shape[2],
             self.quant_config.weight_bits,
         )
         replace_parameter(layer, "w13_qweight", marlin_w13_qweight)
         marlin_w2_qweight = gptq_marlin_moe_repack(
-            layer.w2_qweight,
+            w2_qweight,
             layer.w2_g_idx_sort_indices,
-            layer.w2_qweight.shape[1] * self.quant_config.pack_factor,
-            layer.w2_qweight.shape[2],
+            w2_size_k,
+            w2_qweight.shape[2],
             self.quant_config.weight_bits,
         )
         replace_parameter(layer, "w2_qweight", marlin_w2_qweight)
         # Repack scales
         marlin_w13_scales = marlin_moe_permute_scales(
-            s=layer.w13_scales,
-            size_k=layer.intermediate_size_per_partition,
-            size_n=layer.w13_scales.shape[2],
+            s=w13_scales,
+            size_k=w13_size_k,
+            size_n=w13_scales.shape[2],
             group_size=self.quant_config.group_size,
         )
         replace_parameter(layer, "w13_scales", marlin_w13_scales)
         marlin_w2_scales = marlin_moe_permute_scales(
-            s=layer.w2_scales,
-            size_k=layer.w2_scales.shape[1]
-            * (
-                self.quant_config.group_size
-                if self.quant_config.group_size != -1
-                else self.quant_config.pack_factor
-            ),
-            size_n=layer.w2_scales.shape[2],
+            s=w2_scales,
+            size_k=w2_size_k,
+            size_n=w2_scales.shape[2],
             group_size=self.quant_config.group_size,
         )
         replace_parameter(layer, "w2_scales", marlin_w2_scales)
