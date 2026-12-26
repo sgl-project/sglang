@@ -10,6 +10,7 @@ import os
 from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.model_config import is_multimodal_model
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention
@@ -36,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_spec,
+    should_skip_vision_tower,
 )
 
 from .protocol import (
@@ -160,16 +162,28 @@ def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
     return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
 
 
-def _model_class(model_config: ModelConfig) -> str:
+def _resolve_model_cls(model_config: ModelConfig):
     """The class get_model_architecture builds the model from.
 
     It can import a model's remote code; the loader does the same when it builds
     the model.
     """
     if not model_config.hf_config.architectures:
-        return ""
+        return None
     model_cls, _ = get_model_architecture(model_config)
-    return f"{model_cls.__module__}.{model_cls.__qualname__}"
+    return model_cls
+
+
+def _skips_vision_tower(model_config: ModelConfig, model_cls) -> bool:
+    if model_cls is None or not getattr(model_cls, "vision_weight_prefixes", ()):
+        return False
+    architectures = model_config.hf_config.architectures
+    if not (
+        model_config.is_multimodal
+        or (architectures and is_multimodal_model(architectures))
+    ):
+        return False
+    return should_skip_vision_tower(model_config.hf_config)
 
 
 def _expert_placement() -> str:
@@ -233,15 +247,21 @@ def build_load_spec(
             else "row_major"
         )
 
+    model_cls = _resolve_model_cls(model_config)
+    model_class = (
+        "" if model_cls is None else f"{model_cls.__module__}.{model_cls.__qualname__}"
+    )
+
     return LoadSpec(
         # Model config.
         checkpoint_id=checkpoint_id,
         model_arch=architectures[0] if architectures else "",
-        model_class=_model_class(model_config),
+        model_class=model_class,
         hf_config_hash=_hf_config_hash(model_config.hf_config),
         dtype=str(model_config.dtype),
         role="draft" if model_config.is_draft_model else "target",
         draft_model_idx=draft_model_idx,
+        skip_vision_tower=_skips_vision_tower(model_config, model_cls),
         # Quantization config.
         quant_method=quant_method,
         quant_config_hash=hash_quant_config(quant_config),

@@ -6,7 +6,7 @@ target. Guards: ragged M and small N still match a dequantized reference,
 ``gfx1250_fp8_scaled_mm_supported`` rejects the shapes the K loop cannot cover,
 an all-zero activation row quantizes to exact zeros, and ``Fp8LinearMethod``
 both reaches the tile for an online-quantized checkpoint, lays its weights out
-row-major, and stays off the tile when the kill switch is set.
+row-major, and leaves serialized FP8 weights on the checkpoint path.
 """
 
 import unittest
@@ -24,7 +24,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -137,12 +136,13 @@ class TestFp8LinearMethodDispatchGfx1250(CustomTestCase):
         rel = ((out.float() - ref).abs().mean() / ref.abs().mean()).item()
         self.assertLess(rel, 0.05, f"FP8 linear drifted from the BF16 result: {rel}")
 
-    def test_kill_switch_leaves_the_tile_unselected(self):
-        envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.set(True)
-        try:
-            self.assertFalse(Fp8LinearMethod(Fp8Config()).use_gfx1250_triton_fp8)
-        finally:
-            envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.clear()
+    def test_serialized_weights_keep_the_checkpoint_path(self):
+        for block_size in (None, [128, 128]):
+            with self.subTest(block_size=block_size):
+                config = Fp8Config(
+                    is_checkpoint_fp8_serialized=True, weight_block_size=block_size
+                )
+                self.assertFalse(Fp8LinearMethod(config).use_gfx1250_triton_fp8)
 
 
 if __name__ == "__main__":

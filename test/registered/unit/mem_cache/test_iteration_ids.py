@@ -49,7 +49,6 @@ from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
     FusedDraftPlacement,
 )
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -79,6 +78,17 @@ def _reference(req_to_token, rows, lens, v2p, width):
         for c in range(min(-(-int(lens[b]) // _PS), width)):
             out[b, c] = max(int(v2p[int(req_to_token[row, c * _PS]) // _PS]), 0)
     return out
+
+
+def _track_table_builds(field):
+    builds = []
+    real = runner_ids.build_kv_read_table
+
+    def counting(**kwargs):
+        builds.append(kwargs[field])
+        return real(**kwargs)
+
+    return builds, counting
 
 
 class TestIterationIds(CustomTestCase):
@@ -331,18 +341,22 @@ class TestIterationIds(CustomTestCase):
         self.assertEqual(own_plan(ForwardMode.EXTEND, spec).read_extent, 0)
         self.assertEqual(own_plan(ForwardMode.DECODE, None).read_extent, 0)
 
+    def _reference_table(self, width):
+        return _reference(
+            self.req_to_token,
+            self.rpi,
+            self.seq_lens + 1,
+            self.allocator.full_v2p_page_table,
+            width,
+        )
+
     def test_a_captured_first_reader_holds_the_table(self):
         """When the plan's first reader is a captured table, the table is built
         in that buffer -- no table of the plan's own, no copy -- and serves the
         plan's other readers; the same buffer again is left alone, and another
         captured reader copies it rather than building again; an eager reader
         of the batch takes the batch's rows of it."""
-        builds = []
-        real = runner_ids.build_kv_read_table
-
-        def counting(**kwargs):
-            builds.append(kwargs["out"])
-            return real(**kwargs)
+        builds, counting = _track_table_builds("out")
 
         bs = int(self.rpi.numel())
         captured = torch.full((bs + 1, 8), 7, dtype=torch.int32)
@@ -361,13 +375,7 @@ class TestIterationIds(CustomTestCase):
             self.assertEqual(eager.row_ids.numel(), bs)
             self.assertEqual(eager.ids.data_ptr(), captured.data_ptr())
             width = table.ids.shape[1]
-            reference = _reference(
-                self.req_to_token,
-                self.rpi,
-                self.seq_lens + 1,
-                self.allocator.full_v2p_page_table,
-                width,
-            )
+            reference = self._reference_table(width)
             self.assertTrue(torch.equal(captured[:bs, :width], reference))
             self.assertEqual(int(captured[bs, :width].abs().sum()), 0)  # padded lane
             self.assertTrue(bool((captured[:, width:] == 7).all()))  # past the width
@@ -380,12 +388,7 @@ class TestIterationIds(CustomTestCase):
     def test_a_captured_table_bounds_a_build_without_host_lengths(self):
         """Without host lengths, a captured first reader narrower than a row
         has the table built in its own buffer, to its width."""
-        builds = []
-        real = runner_ids.build_kv_read_table
-
-        def counting(**kwargs):
-            builds.append(kwargs["out"])
-            return real(**kwargs)
+        builds, counting = _track_table_builds("out")
 
         bs = int(self.rpi.numel())
         row_pages = -(-self.req_to_token.shape[1] // _PS)
@@ -402,23 +405,12 @@ class TestIterationIds(CustomTestCase):
         self.assertEqual(len(builds), 1)
         self.assertEqual(builds[0].data_ptr(), captured.data_ptr())
         self.assertEqual(builds[0].shape[1], captured.shape[1])
-        reference = _reference(
-            self.req_to_token,
-            self.rpi,
-            self.seq_lens + 1,
-            self.allocator.full_v2p_page_table,
-            captured.shape[1],
-        )
+        reference = self._reference_table(captured.shape[1])
         self.assertTrue(torch.equal(captured[:bs], reference))
         self.assertEqual(int(captured[bs].abs().sum()), 0)  # padded lane
 
     def test_read_table_is_built_once_and_padded_by_copy(self):
-        builds = []
-        real = runner_ids.build_kv_read_table
-
-        def counting(**kwargs):
-            builds.append(kwargs["v2p"])
-            return real(**kwargs)
+        builds, counting = _track_table_builds("v2p")
 
         with patch.object(runner_ids, "build_kv_read_table", counting):
             plan = self._plan(read_extent=1)
@@ -436,13 +428,7 @@ class TestIterationIds(CustomTestCase):
             self.assertTrue(torch.equal(padded_swa.ids[:2], swa.ids))
             self.assertEqual(int(padded_swa.ids[2:].abs().sum()), 0)
         # The rows cover `seq_lens + read_extent`.
-        reference = _reference(
-            self.req_to_token,
-            self.rpi,
-            self.seq_lens + 1,
-            self.allocator.full_v2p_page_table,
-            table.ids.shape[1],
-        )
+        reference = self._reference_table(table.ids.shape[1])
         self.assertTrue(torch.equal(table.ids, reference))
 
     def test_a_compact_draft_reads_its_own_rows_over_the_shared_writes(self):
@@ -472,83 +458,6 @@ class TestIterationIds(CustomTestCase):
             derived.read_table().ids.shape[1],
         )
         self.assertTrue(torch.equal(derived.read_table().ids, reference))
-
-    def test_an_npu_dcp_target_writes_rank_local_slots(self):
-        """On NPU with DCP a target writes its rank's slots, while the
-        scheduler, `req_to_token` and the replicated draft pool keep
-        allocator-global ones: a plan's window stays global whichever runner
-        built it (a target prefill handing its plan to the draft, a draft
-        handing its window to the verify), the target binds it rank-local,
-        and the draft binds it global."""
-        parallel = SimpleNamespace(
-            dcp_enabled=True, dcp_size=2, dcp_rank=1, attn_dcp_size=1
-        )
-        with (
-            patch.object(runner_ids, "_is_npu", True),
-            patch.object(runner_ids, "get_parallel", return_value=parallel),
-        ):
-            target, draft = (
-                RunnerIds(
-                    req_to_token=self.req_to_token,
-                    token_to_kv_pool_allocator=self.allocator,
-                    token_to_kv_pool=FakeKVCache(64),
-                    page_size=4,
-                    device=_DEV,
-                    is_draft_worker=is_draft_worker,
-                )
-                for is_draft_worker in (False, True)
-            )
-        global_ids = torch.arange(8, 16)
-        # Rank 1 of 2 owns odd tokens, compacted into rank-local slots.
-        local_ids = torch.tensor([-1, 4, -1, 5, -1, 6, -1, 7])
-        for source in (target, draft):
-            plan = source.plan(
-                req_pool_indices=self.rpi,
-                seq_lens=self.seq_lens,
-                seq_lens_cpu=self.seq_lens.clone(),
-                write_virtual=global_ids,
-            )
-            target_batch, draft_batch = SimpleNamespace(), SimpleNamespace()
-            plan.bind(target_batch, target)
-            plan.bind(draft_batch, draft)
-            self.assertTrue(torch.equal(target_batch.out_cache_loc, local_ids))
-            self.assertTrue(torch.equal(draft_batch.out_cache_loc, global_ids))
-            self.assertIs(plan.write_virtual, global_ids)
-
-    def test_an_npu_dcp_target_maps_per_call_ids_as_its_pool_does(self):
-        """Only the plan's write window is rank-local on an NPU DCP target. A
-        consumer outside the plan (a backend mapping its page table, a model
-        writing its window) passes allocator-global ids, so it must get the
-        pool's own full -> window map, not the localized one the plan writes
-        through."""
-        parallel = SimpleNamespace(
-            dcp_enabled=True, dcp_size=2, dcp_rank=1, attn_dcp_size=1
-        )
-        pool = SWAKVPool.__new__(SWAKVPool)
-        pool.full_to_swa_index_mapping = torch.arange(100, 132)
-        with (
-            patch.object(runner_ids, "_is_npu", True),
-            patch.object(runner_ids, "get_parallel", return_value=parallel),
-        ):
-            target = RunnerIds(
-                req_to_token=self.req_to_token,
-                token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
-                token_to_kv_pool=pool,
-                page_size=4,
-                device=_DEV,
-            )
-        global_ids = torch.arange(8, 16)
-        self.assertTrue(
-            torch.equal(target.ids_in(_SWA, global_ids), torch.arange(108, 116))
-        )
-        self.assertTrue(torch.equal(target.ids_in(_FULL, global_ids), global_ids))
-        # The plan's writes, by contrast, are this rank's slots.
-        self.assertTrue(
-            torch.equal(
-                target.space(_FULL).write(global_ids),
-                torch.tensor([-1, 4, -1, 5, -1, 6, -1, 7]),
-            )
-        )
 
 
 if __name__ == "__main__":

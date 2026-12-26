@@ -33,6 +33,26 @@ class Ling3Detector(Glm4MoeDetector):
             re.DOTALL,
         )
 
+    def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
+        result = super().detect_and_parse(text, tools)
+        # Leave prose-only input and the parent's parse-error fallback alone.
+        if result.normal_text == text:
+            return result
+
+        # Use the same call boundaries as the parent (including an unfinished
+        # final call), but keep the prose between them. Whitespace immediately
+        # before a call is framing, as it is in the streaming parser.
+        parts = []
+        end = 0
+        for match in re.finditer(self.func_call_regex, text, re.DOTALL):
+            parts.append(text[end : match.start()].replace(self.eot_token, "").rstrip())
+            end = match.end()
+        tail = text[end:].replace(self.eot_token, "")
+        if tail.strip():
+            parts.append(tail)
+        result.normal_text = "".join(parts)
+        return result
+
     def parse_streaming_increment(
         self, new_text: str, tools: list[Tool]
     ) -> StreamingParseResult:

@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
     aiter_can_use_preshuffle_paged_mqa,
 )
+from sglang.srt.platforms import current_platform
 
 _use_aiter_preshuffle = aiter_can_use_preshuffle_paged_mqa()
 
@@ -22,6 +23,21 @@ class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
         num_pages = self._num_pages(index_buf_size)
+        if pool.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
+                alloc_fabric_buffers,
+            )
+
+            self.buffer = alloc_fabric_buffers(
+                self,
+                device=pool.device,
+                dtype=pool.index_k_with_scale_buffer_dtype,
+                shapes=[
+                    self._buffer_shape(self._layer_num_pages(i, num_pages))
+                    for i in range(pool.layer_num)
+                ],
+            )
+            return
         if pool.post_capture_active:
             self.buffer = pool._create_post_capture_owner_buffers(
                 [
@@ -30,6 +46,8 @@ class IndexKeyCache:
                 ],
                 pool.index_k_with_scale_buffer_dtype,
                 tokens_per_row=pool.page_size,
+                # Under DCP the index keys cover the widened id space, not the rows.
+                tokens_for=pool._index_token_count,
             )
             return
         with pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -152,7 +170,7 @@ class IndexKeyCache:
     def cpu_copy(self, indices):
         # Retracted pages may be reused before resume, so offload index-K with KV.
         page_indices = indices[:: self.pool.page_size] // self.pool.page_size
-        torch.cuda.synchronize()
+        current_platform.synchronize()
         index_k_cpu = []
         chunk_size = self.pool.cpu_offloading_chunk_size
         page_chunk_size = max(1, chunk_size // self.pool.page_size)
@@ -166,12 +184,12 @@ class IndexKeyCache:
                     "cpu", non_blocking=True
                 )
                 index_k_cpu[-1].append(idx_cpu)
-        torch.cuda.synchronize()
+        current_platform.synchronize()
         return index_k_cpu
 
     def load_cpu_copy(self, index_k_cpu, indices) -> None:
         page_indices = indices[:: self.pool.page_size] // self.pool.page_size
-        torch.cuda.synchronize()
+        current_platform.synchronize()
         chunk_size = self.pool.cpu_offloading_chunk_size
         page_chunk_size = max(1, chunk_size // self.pool.page_size)
         for layer_id in range(self.pool.layer_num):
@@ -183,7 +201,7 @@ class IndexKeyCache:
                 assert idx_cpu.shape[0] == len(chunk_page_indices)
                 idx_chunk = idx_cpu.to(self.buffer[layer_id].device, non_blocking=True)
                 self.buffer[layer_id][chunk_page_indices] = idx_chunk
-        torch.cuda.synchronize()
+        current_platform.synchronize()
 
     def _item_len(self, layer_idx: int) -> int:
         # 0-row layers (skip-topk, or non-owned under CP layer split) have no item.
