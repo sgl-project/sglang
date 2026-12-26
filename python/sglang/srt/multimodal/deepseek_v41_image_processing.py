@@ -152,6 +152,26 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     return torch.tensor(types, dtype=torch.int64)
 
 
+def pack_image_span(
+    features: torch.Tensor,
+    height: int,
+    width: int,
+    start: torch.Tensor,
+    newline: torch.Tensor,
+    end: torch.Tensor,
+) -> torch.Tensor:
+    """Write start, rows with trailing newlines, and end into one contiguous span."""
+    hidden = start.numel()
+    grid = features.reshape(height, width, hidden)
+    span = features.new_empty((num_image_tokens(height, width), hidden))
+    rows = span[1:-1].view(height, width + 1, hidden)
+    rows[:, :width].copy_(grid)
+    rows[:, width].copy_(newline)
+    span[0].copy_(start)
+    span[-1].copy_(end)
+    return span
+
+
 def _plan_image_resize(image_width, image_height, args):
     lh, lw, height, width = plan_image_grid(image_width, image_height, args)
     stretch = (

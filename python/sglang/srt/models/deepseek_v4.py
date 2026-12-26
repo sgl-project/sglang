@@ -228,8 +228,8 @@ from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     materialize_image_gpu,
+    pack_image_span,
     unpack_patches,
 )
 from sglang.srt.runtime_context import (
@@ -5344,15 +5344,16 @@ class DeepseekV4ForCausalLM(
                 patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
             r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
+            spans.append(
+                pack_image_span(
+                    features.to(dtype),
+                    height=(h + r - 1) // r,
+                    width=(w + r - 1) // r,
+                    start=self.image_start,
+                    newline=self.image_newline,
+                    end=self.image_end,
+                )
             )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):

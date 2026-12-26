@@ -17,6 +17,10 @@ from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
 )
+from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    image_token_types,
+    pack_image_span,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -260,6 +264,25 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     )
                     torch.testing.assert_close(batch.input_ids, original)
                     self.assertNotIn("input_ids_global", vars(batch))
+
+    def test_complete_spans_preserve_row_order_and_delimiters(self):
+        start, newline, end = torch.arange(12).view(3, 4).float()
+        actual, expected = [], []
+        for height, width in [(1, 1), (3, 2), (2, 5)]:
+            rows = torch.arange(height * width * 8).float().view(-1, 8)[:, ::2]
+            types = image_token_types(height, width)
+            ref = torch.empty(len(types), 4)
+            for i, value in enumerate((start, rows, newline, end)):
+                ref[types == i] = value
+            span = pack_image_span(rows, height, width, start, newline, end)
+            self.assertTrue(span.is_contiguous())
+            actual.append(span)
+            expected.append(ref)
+        torch.testing.assert_close(
+            torch.cat(actual), torch.cat(expected), rtol=0, atol=0
+        )
+        with self.assertRaises(RuntimeError):
+            pack_image_span(rows[:1], height, width, start, newline, end)
 
     def test_image_embedding_failure_does_not_mutate_scheduler_ids(self):
         ids = torch.tensor([7, MM_PAD_SHIFT_VALUE + 12, 8])
