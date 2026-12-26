@@ -5,7 +5,11 @@ import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    is_npu_arch35,
+    npu_format_cast,
+)
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 
 if TYPE_CHECKING:
@@ -1374,6 +1378,15 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
     gmm1 quantizes only when no activation scales were supplied.
     """
 
+    # DeepEP low-latency dispatch quantizes activations to MXFP8 (E8M0 block
+    # scales); normal dispatch stays BF16 because Ascend 950 MXFP8 normal
+    # dispatch is intranode-only, which also preserves multi-node prefill when
+    # ``deepep-mode=auto``.
+    DISPATCHER_QUANT_CONFIG = {
+        "normal_dispatcher_output_dtype": "bf16",
+        "low_latency_dispatcher_output_dtype": "mxfp8",
+    }
+
     def __init__(self, weight_prefix: str):
         super().__init__(quant_config=None)
         if weight_prefix == "w13":
@@ -1459,10 +1472,31 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         if weight_prefix == "w13":
             from sglang.srt.layers.moe import get_moe_a2a_backend
 
-            # The online/ModelSlim loading path retains BF16 DeepEP dispatch;
-            # checkpoint-specific adapters may select MXFP8 per mode instead.
-            dispatcher_dtype = "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
-            self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
+            # Ascend 950+ DeepEP: configure both dispatch modes in one
+            # guarded write — normal stays BF16 (950 MXFP8 normal dispatch
+            # is intranode-only, preserving multi-node prefill), low
+            # latency gets MXFP8 directly (saves one activation requant).
+            # Other paths keep the base per-mode dtype selection below.
+            if (
+                get_moe_a2a_backend().is_deepep()
+                and is_npu_arch35()
+                and hasattr(layer, "dispatcher")
+            ):
+                # Keep the layer attribute in sync with the config's normal
+                # mode (BF16, matching the base DeepEP selection) for any
+                # get_dispatch_dtype consumer; the dispatcher gets both modes
+                # in a single write instead of a redundant single-key write
+                # followed by the full config.
+                ascend_dispatch.set_dispatch_dtype(layer, "bf16")
+                layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))
+            else:
+                # The online/ModelSlim loading path retains BF16 DeepEP
+                # dispatch; checkpoint-specific adapters may select MXFP8
+                # per mode instead.
+                dispatcher_dtype = (
+                    "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
+                )
+                self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
 
     def apply_fused_gmm1_swiglu(
         self,
@@ -1485,6 +1519,15 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         """
         if pertoken_scale is None:
             hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
+        elif pertoken_scale.dim() != 3:
+            # Flat MXFP8 scales arrive from DeepEP low-latency dispatch (1D)
+            # or a plain per-token quant (2D); the grouped matmul takes the
+            # pair-split [T, H // 64, 2] view. Scales that are already
+            # pair-split (normalize_mxfp_scale on the standard Ascend
+            # routing path) pass through untouched.
+            pertoken_scale = pertoken_scale.reshape(
+                hidden_states.shape[0], hidden_states.shape[1] // 64, 2
+            )
 
         e8m0_dtype = _require_e8m0_dtype()
         return self.matmul.forward(
