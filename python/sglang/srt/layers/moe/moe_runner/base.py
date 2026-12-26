@@ -39,6 +39,8 @@ class MoeRunnerConfig:
     layer_id: Optional[int] = None
     top_k: Optional[int] = None
     num_fused_shared_experts: Optional[int] = None
+    # Fused shared experts striped over the EP ranks (uses_striped_fused_shared_slots).
+    striped_shared_slots: bool = False
     params_dtype: Optional[torch.dtype] = None
     routing_method_type: Optional[RoutingMethodType] = None
 

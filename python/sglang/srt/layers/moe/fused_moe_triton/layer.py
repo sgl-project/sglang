@@ -61,6 +61,7 @@ from sglang.srt.layers.moe.utils import (
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
     uses_per_rank_fused_shared_slots,
+    uses_striped_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -513,7 +514,14 @@ class FusedMoE(torch.nn.Module):
         # per-rank physical shared slots, while other backends keep fused
         # shared experts as global shared slots. When fusion is disabled,
         # num_fused_shared_experts is 0 and no shared slots are added here.
-        if has_per_rank_fused_shared_slots(num_fused_shared_experts):
+        # Striped slots (GLM-5.x on aiter under EP) are per-rank shared ids as well.
+        self._striped_shared_slots = uses_striped_fused_shared_slots(
+            num_fused_shared_experts
+        )
+        if (
+            has_per_rank_fused_shared_slots(num_fused_shared_experts)
+            or self._striped_shared_slots
+        ):
             num_shared_slots = num_fused_shared_experts * self.moe_ep_size
         else:
             num_shared_slots = num_fused_shared_experts
@@ -582,6 +590,7 @@ class FusedMoE(torch.nn.Module):
             layer_id=layer_id,
             top_k=top_k,
             num_fused_shared_experts=num_fused_shared_experts,
+            striped_shared_slots=self._striped_shared_slots,
             params_dtype=params_dtype,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,

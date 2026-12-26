@@ -1963,10 +1963,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         "ModelOpt FP4 keeps shared experts unquantized while routed "
                         "experts are quantized."
                     )
-        if get_parallel().moe_ep_size > 1:
+        striped = cls._striped_shared_fusion_requested()
+        if get_parallel().moe_ep_size > 1 and not striped:
             return (
                 "Shared experts fusion is not supported together with expert "
-                "parallelism yet."
+                "parallelism yet (SGLANG_HIP_GLM5_SHARED_EP_FUSION stripes it over "
+                "the EP ranks on gfx950)."
             )
 
         if _is_cuda:
@@ -1986,7 +1988,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     "backend is enabled."
                 )
             parallel = get_parallel()
-            if (
+            if striped:
+                # one EP group over the whole TP group: every rank routes every row
+                if (
+                    parallel.tp_size not in (2, 4, 8)
+                    or parallel.moe_ep_size != parallel.tp_size
+                    or parallel.moe_tp_size != 1
+                    or get_exec().moe.ep_num_redundant_experts
+                    or get_exec().moe.ep_dispatch_algorithm is not None
+                    or not get_moe_runner_backend().is_aiter()
+                ):
+                    return (
+                        "Striped HIP shared experts fusion needs EP = TP in (2, 4, 8), "
+                        "the aiter MoE runner and no EPLB."
+                    )
+            elif (
                 parallel.tp_size not in (4, 8)
                 or parallel.moe_tp_size != parallel.tp_size
             ):
@@ -2085,6 +2101,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
             ) or not all(deep_compare(routed, cfg) for cfg in shared):
                 return reason
         return None
+
+    @staticmethod
+    def _striped_shared_fusion_requested() -> bool:
+        return (
+            not _is_cuda
+            and _use_aiter_gfx95
+            and envs.SGLANG_HIP_GLM5_SHARED_EP_FUSION.get()
+            and get_parallel().moe_ep_size > 1
+        )
+
+    @classmethod
+    def shared_experts_striped_ep_slots(cls, hf_config) -> bool:
+        """Under EP the fused shared expert is striped over the ranks (see
+        SharedExpertsConfig.striped_ep_slots); the gate above admits EP only then."""
+        return cls._striped_shared_fusion_requested()
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:

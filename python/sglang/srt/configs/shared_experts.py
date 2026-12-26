@@ -15,6 +15,10 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
     # MoE layers that keep their shared expert standalone although the model
     # fuses, by the index the model's checkpoint numbers them with.
     unfused_layers: frozenset[int] = frozenset()
+    # Under EP > 1 every rank holds a replica of the fused shared expert, and row m's shared
+    # slot is id num_routed + (m % ep_size): rank r computes the shared expert for its stripe
+    # of the (TP-replicated) rows only, with weight 1 (no 1 / ep_size scaling).
+    striped_ep_slots: bool = False
 
     @property
     def num_shared_topk_slots(self) -> int:

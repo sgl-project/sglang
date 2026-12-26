@@ -87,6 +87,23 @@ class TestStandardDispatcherPrebuild(CustomTestCase):
                 dispatcher.prebuild()
                 self.assertIsNone(dispatcher.local_expert_mapping)
 
+    def test_striped_shared_slots_map_to_the_rank_replica(self):
+        """Striped fused shared slots (GLM-5.x on aiter under EP): id 8 + r is rank r's
+        replica of the shared expert, local id 4; the other ranks' ids stay off."""
+        for rank in (0, 1):
+            with self.subTest(moe_ep_rank=rank):
+                dispatcher = _ep_dispatcher(moe_ep_rank=rank, num_shared=1)
+                dispatcher.num_experts = 8 + 2
+                dispatcher.striped_shared_slots = True
+                mapping = dispatcher._build_local_expert_mapping()
+                expected = torch.full((10,), -1, dtype=torch.int32)
+                expected[4 * rank : 4 * rank + 4] = torch.arange(4, dtype=torch.int32)
+                expected[8 + rank] = 4
+                self.assertTrue(torch.equal(mapping, expected))
+                dispatcher.use_aiter_moe_runner = True
+                mask = (mapping >= 0) & (mapping < dispatcher.num_local_experts)
+                self.assertEqual(int(mask.sum()), 5)
+
 
 class TestLayerRunnerDispatch(CustomTestCase):
     def setUp(self):

@@ -842,6 +842,10 @@ def apply_aiter_small_moe_sort_patch() -> bool:
     if orig_fp4_quant is not None and not _leads_with(orig_fp4_quant, _QUANT_PARAMS):
         orig_fp4_quant = None
     resolve_activation_dtype = getattr(fm, "resolve_activation_dtype", None)
+    from sglang.kernels.ops.moe.glm_moe_front_gfx950 import (
+        take_front_quant,
+        take_front_sort,
+    )
     from sglang.kernels.ops.moe.rocm_dsv4_tp_router import take_sorted_routes
 
     def stage1_quant_dtype(hidden_states, w1, topk_ids, args, kwargs):
@@ -875,6 +879,22 @@ def apply_aiter_small_moe_sort_patch() -> bool:
     def fused_moe_wrapper(
         hidden_states, w1, w2, topk_weight, topk_ids, *args, **kwargs
     ):
+        # GLM-5.x MoE front: these rows were quantized (1x128 fp8) by the router launch, as
+        # aiter's 2-stage block-FP8 experts quantize them (a clamped SwiGLU keeps aiter off
+        # its 1-stage asm kernels, whose prequantized-input path wants transposed scales)
+        front_q = (
+            take_front_quant(hidden_states, topk_ids)
+            if not args
+            and kwargs.get("a1_scale") is None
+            and kwargs.get("swiglu_limit") is not None
+            and w1.dtype == dtypes.fp8
+            and kwargs.get("quant_type")
+            in (fm.QuantType.per_128x128, fm.QuantType.per_1x128)
+            else None
+        )
+        if front_q is not None:
+            kwargs.setdefault("dtype", hidden_states.dtype)
+            hidden_states, kwargs["a1_scale"] = front_q
         quant_type = kwargs.get("quant_type", fm.QuantType.No)
         # aiter runs SwiGLU on separated MXFP4 weights with bf16 or fp4 activations,
         # never fp8, so nothing would read an mxfp8 quant emitted for it
@@ -953,6 +973,21 @@ def apply_aiter_small_moe_sort_patch() -> bool:
         # newer aiter passes a caller-owned moe_buf as output=; only the small
         # sort below takes it, the other sorts leave it to aiter
         output = orig_kwargs.get("output")
+        # the sort the GLM-5.x MoE front wrote for exactly these routes (any expert mask)
+        if not output_aux and not return_local_topk_ids:
+            front = take_front_sort(
+                topk_ids,
+                topk_weights,
+                num_experts=num_experts,
+                model_dim=model_dim,
+                moebuf_dtype=moebuf_dtype,
+                block_size=block_size,
+                accumulate=accumulate,
+                num_local_tokens=num_local_tokens,
+                output=output,
+            )
+            if front is not None:
+                return front
         # routes the DeepSeek-V4 TP router gate wrote with their stage1 quant
         if not output_aux and not return_local_topk_ids and expert_mask is None:
             routed = (
