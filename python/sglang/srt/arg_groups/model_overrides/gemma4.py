@@ -5,16 +5,22 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    apply_platform_attention_fallback,
+    build_attention_backend_request,
+    effective_attention_backends,
     is_attention_backend_not_set,
+    is_out_of_tree_platform,
     model_config_of,
+    oot_triton_attention_fallback,
+    resolve_platform_attention_overrides,
     resolving_view,
 )
-from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.interface import AttentionBackendRequest
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
-_BUILTIN_ATTENTION_BACKENDS = (
+GEMMA4_BUILTIN_ATTENTION_BACKENDS = (
     "trtllm_mha",
     "triton",
     "fa4",
@@ -24,30 +30,42 @@ _BUILTIN_ATTENTION_BACKENDS = (
     "intel_amx",
     "aiter",
 )
+_BUILTIN_ATTENTION_BACKENDS = GEMMA4_BUILTIN_ATTENTION_BACKENDS
 
 
-def gemma4_attention_backends() -> tuple[str, ...]:
+def gemma4_attention_backends(
+    server_args: Any = None,
+    hf_config: Any = None,
+    *,
+    model_config: Any = None,
+) -> tuple[str, ...]:
     """Return the attention backends accepted by Gemma4 on this platform.
 
-    An OOT platform owns the compatibility of its declared default backend.
+    An OOT platform owns the compatibility of its resolved attention backend.
     Built-in platforms keep Gemma4's model-specific allowlist unchanged.
     """
-    if not current_platform.is_out_of_tree():
-        return _BUILTIN_ATTENTION_BACKENDS
+    if not is_out_of_tree_platform():
+        return GEMMA4_BUILTIN_ATTENTION_BACKENDS
 
-    try:
-        platform_default = current_platform.get_default_attention_backend()
-    except NotImplementedError:
-        return _BUILTIN_ATTENTION_BACKENDS
-    return tuple(dict.fromkeys((*_BUILTIN_ATTENTION_BACKENDS, platform_default)))
+    req = (
+        build_attention_backend_request(
+            server_args,
+            hf_config,
+            model_config=model_config,
+            has_sliding_window=True,
+        )
+        if server_args is not None
+        else AttentionBackendRequest(
+            model_arch="Gemma4ForCausalLM",
+            has_sliding_window=True,
+        )
+    )
+    return effective_attention_backends(GEMMA4_BUILTIN_ATTENTION_BACKENDS, req)
 
 
-def _gemma4_default_attention_backend(is_diffusion: bool) -> str:
-    """Preserve built-in defaults while honoring the active OOT platform."""
+def _gemma4_builtin_default_attention_backend(is_diffusion: bool) -> str:
     if is_diffusion:
         return "triton"
-    if current_platform.is_out_of_tree():
-        return current_platform.get_default_attention_backend()
     return "trtllm_mha" if get_platform().is_sm100 else "triton"
 
 
@@ -64,8 +82,35 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
         hf_config is not None
         and hf_config.architectures[0] == "DiffusionGemmaForBlockDiffusion"
     )
-    if is_attention_backend_not_set(cfg):
-        default_attention_backend = _gemma4_default_attention_backend(is_diffusion)
+    if is_out_of_tree_platform():
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend is None
+            or cfg.decode_attention_backend is None
+        ):
+            platform_overrides = resolve_platform_attention_overrides(
+                server_args,
+                hf_config,
+                has_sliding_window=True,
+                is_diffusion=is_diffusion,
+            )
+            fallback = (
+                "triton"
+                if is_diffusion
+                else lambda: oot_triton_attention_fallback("Gemma4 attention backend")
+            )
+            resolved = apply_platform_attention_fallback(
+                cfg, platform_overrides, fallback
+            )
+            if resolved:
+                overrides.update(resolved)
+                logger.info(
+                    "Use %s as default attention backend for Gemma4",
+                    resolved,
+                )
+    elif is_attention_backend_not_set(cfg):
+        default_attention_backend = _gemma4_builtin_default_attention_backend(
+            is_diffusion
+        )
         logger.info(
             f"Use {default_attention_backend} as default attention backend for Gemma4"
         )
@@ -76,7 +121,9 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
     elif cfg.attention_backend is None and (
         cfg.prefill_attention_backend is None or cfg.decode_attention_backend is None
     ):
-        overrides["attention_backend"] = _gemma4_default_attention_backend(is_diffusion)
+        overrides["attention_backend"] = _gemma4_builtin_default_attention_backend(
+            is_diffusion
+        )
     if get_platform().is_sm100 and cfg.moe_runner_backend == "auto":
         if model_config_of(server_args).quantization == "modelopt_fp4":
             overrides["quantization"] = "modelopt_fp4"
