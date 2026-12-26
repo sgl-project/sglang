@@ -52,7 +52,7 @@ import zmq
 import zmq.asyncio
 from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
-from sglang.srt.beam_search.types import BeamSearchSequence
+from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
@@ -138,6 +138,19 @@ class MMInputsProcessError(msgspec.Struct, frozen=True):
 
 class BeamSearchOutput(BaseBatchReq, kw_only=True):
     sequences: List[BeamSearchSequence]
+
+
+BeamSearchOutputItem = Union[BeamSearchOutput, PackedBeamOutput]
+
+
+class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
+    """Keep the historical IPC tag for opaque fields.
+
+    Multimodal workers carry versioned MessagePack bytes here regardless of
+    SGLANG_USE_PICKLE_IPC. Only text-only deployments retain legacy decoding.
+    """
+
+    data: bytes
 
 
 class RequestTiming(msgspec.Struct, array_like=True, forbid_unknown_fields=True):
@@ -751,7 +764,7 @@ class GenerateReqInput:
             num = self.batch_size * self.parallel_sample_num
 
         # Expand input based on type
-        self._expand_inputs(num)
+        self._expand_inputs()
         self._normalize_rid(num)
         self._normalize_lora_paths(num)
         self._normalize_image_data(num)
@@ -770,7 +783,7 @@ class GenerateReqInput:
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
 
-    def _expand_inputs(self, num):
+    def _expand_inputs(self):
         """Expand the main inputs (text, input_ids, input_embeds) for parallel sampling."""
         if self.text is not None:
             if not isinstance(self.text, list):
@@ -2017,7 +2030,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -2119,7 +2132,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -2767,6 +2780,8 @@ class AbortReq(BaseReq, kw_only=True):
     prefill_weight_versions: Optional[WeightVersionSpans] = None
     # The sending tokenizer worker does not hold this rid; read only by the router.
     from_non_owner: bool = False
+    # Cleanup owns one concrete request. Explicit aborts can target a group.
+    exact_match: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code
@@ -2775,7 +2790,9 @@ class AbortReq(BaseReq, kw_only=True):
 
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        if self.abort_all:
+            return True
+        return rid == self.rid if self.exact_match else rid.startswith(self.rid)
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

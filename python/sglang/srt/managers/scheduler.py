@@ -1489,7 +1489,7 @@ class Scheduler(
             tic = time.perf_counter()
             model_runner.post_capture_resize_kv_pool(
                 draft_runners=(
-                    self.draft_worker._draft_model_runners()
+                    self.draft_worker.draft_model_runners()
                     if self.draft_worker is not None
                     else ()
                 )
@@ -4412,6 +4412,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         if req.eviction_request is not None:
             try:
                 req.eviction_request.validate_input(
@@ -4885,6 +4888,29 @@ class Scheduler(
             transfer_backend=self.transfer_backend,
         )
 
+    def _reject_over_mm_patch_budget(self, req: Req) -> bool:
+        mm = req.multimodal_inputs
+        if mm is None:
+            return False
+        cfg = get_schedule()
+        limits = (cfg.max_mm_patch_tokens_per_request, cfg.max_prefill_mm_patch_tokens)
+        if limits == (None, None):
+            return False
+        try:
+            total = mm.vit_patch_tokens()
+        except ValueError as error:
+            self._reject_bad_request(req, str(error))
+            return True
+        for limit, kind in zip(limits, ("per-request", "prefill batch")):
+            if limit is not None and total > limit:
+                self._reject_bad_request(
+                    req,
+                    f"The multimodal input requires {total} raw ViT patch tokens "
+                    f"after image alignment, exceeding the {kind} limit of {limit}.",
+                )
+                return True
+        return False
+
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
         self._flush_linker_ingress_batch()
@@ -5111,6 +5137,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
+        if self._reject_over_mm_patch_budget(req):
+            return
+
         # Validate prompts length
         error_msg = validate_input_length(
             req,
@@ -5185,6 +5214,7 @@ class Scheduler(
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
+                    exact_match=True,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
                 )
@@ -5743,6 +5773,7 @@ class Scheduler(
                     running_batch=running_batch,
                     num_held_rows=waiting_held_rows,
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return False
@@ -5798,6 +5829,7 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
+        schedule = get_schedule()
         return self.get_prefill_adder_class()(
             self.page_size,
             self.tree_cache,
@@ -5810,7 +5842,8 @@ class Scheduler(
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.get_max_running_requests(),
-            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_max_requests=schedule.prefill_max_requests,
+            max_prefill_mm_patch_tokens=schedule.max_prefill_mm_patch_tokens,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
