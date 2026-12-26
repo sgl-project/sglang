@@ -56,12 +56,6 @@ LAYER_FULL = "full"
 LAYER_WINDOW = "window"
 LAYER_STATE = "state"
 
-_LAYER_KIND_NOUN = {
-    LAYER_FULL: "full-attention",
-    LAYER_WINDOW: "sliding-window",
-    LAYER_STATE: "recurrent-state",
-}
-
 
 class DraftMLAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     kv_lora_rank: int
@@ -540,59 +534,47 @@ class FusedDraftDecision(msgspec.Struct, frozen=True, kw_only=True):
 
 class WindowMiss(msgspec.Struct, frozen=True, kw_only=True):
     reason: str
-    fixable_by_draft: bool = False
 
 
 def window_sharing_refusal(
     *,
     placement: FusedDraftPlacement,
-    profile: DraftKVProfile,
     ctx: PlacementContext,
-    window_miss: Optional[WindowMiss],
 ) -> Optional[str]:
-    hosts = placement.hosts()
-    if all(
-        isinstance(part.lifetime, WindowLifetime)
-        and shared_lifetime(ctx.target_lifetimes, part.lifetime) is not None
-        for part in placement.parts.values()
-    ):
+    # PD sends each sub-pool as a whole entry envelope, so it carries a draft
+    # part in the full sub-pool or in a window sub-pool, but not in a state one.
+    # Decode sizes its window paths by the target's windows, so a draft-only
+    # band needs one beside it.
+    target_has_window = any(w is not None and w > 0 for w in ctx.target_windows)
+
+    def carried(lifetime) -> bool:
+        if isinstance(lifetime, FullLifetime):
+            return True
+        if isinstance(lifetime, WindowLifetime):
+            return shared_lifetime(ctx.target_lifetimes, lifetime) is not None or (
+                lifetime.window is not None and target_has_window
+            )
+        return False
+
+    def reason(lifetime) -> str:
+        if isinstance(lifetime, StateLifetime):
+            return "the draft carries recurrent state"
+        if isinstance(lifetime, WindowLifetime) and not target_has_window:
+            return "the target has no sliding-window sub-pool of known length"
+        return "PD does not carry a draft window the target lacks"
+
+    refused = [
+        host for host, part in placement.parts.items() if not carried(part.lifetime)
+    ]
+    if not refused:
         return None
-    reasons = []
-    fixable_by_draft = False
-    full = profile.kinds.get(LAYER_FULL)
-    if full is not None:
-        what = f"{len(full.layer_ids)} draft layer(s)"
-        if window_miss is None:
-            reasons.append(f"{what} are full-attention layers")
-            fixable_by_draft = True
-        else:
-            reasons.append(f"{what} use full-attention storage: {window_miss.reason}")
-            fixable_by_draft = window_miss.fixable_by_draft
-    for kind, layers in profile.kinds.items():
-        why = _sharing_refusal(kind, layers, ctx)
-        if why is not None:
-            reasons.append(
-                f"{len(layers.layer_ids)} {_LAYER_KIND_NOUN[kind]} draft layer(s) "
-                f"need a band of their own: {why}"
-            )
-            fixable_by_draft |= kind == LAYER_WINDOW and (
-                layers.window not in ctx.target_windows
-            )
-    if LAYER_STATE in profile.kinds:
-        reasons.append("the draft carries recurrent state")
-    target_has_window = any(
-        window_sub_pool_name(w) in ctx.host_names
-        for w in ctx.target_windows
-        if w is not None and w > 0
-    )
+    reasons = list(dict.fromkeys(reason(placement.parts[h].lifetime) for h in refused))
     own = sorted(placement.own_bands(ctx.target_lifetimes))
     bands = f" (draft-only: {own})" if own else ""
-    text = f"this draft would use {list(hosts)}{bands} because {'; '.join(reasons)}."
-    if fixable_by_draft and target_has_window:
-        text += (
-            " Use an all-sliding-window DFLASH draft whose window matches the target's."
-        )
-    return text
+    return (
+        f"this draft would use {list(placement.hosts())}{bands} because "
+        f"{'; '.join(reasons)}."
+    )
 
 
 def _runner_layers(

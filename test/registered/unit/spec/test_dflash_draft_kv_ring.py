@@ -98,6 +98,14 @@ class TestResolveDraftKVRing(CustomTestCase):
                 )
                 self.assertTrue(self._resolve(args))
 
+    def test_on_with_unified_memory(self):
+        # The ring keeps the draft out of the unified arena, which then caches
+        # target KV only.
+        for mode in ("null", "prefill", "decode"):
+            with self.subTest(mode=mode), _switch():
+                args = _args(enable_unified_memory=True, disaggregation_mode=mode)
+                self.assertTrue(self._resolve(args))
+
     def test_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
             "prefill over mori": _args(
@@ -107,7 +115,6 @@ class TestResolveDraftKVRing(CustomTestCase):
                 disaggregation_mode="decode",
                 disaggregation_decode_host_receive_threshold=0.5,
             ),
-            "unified": _args(enable_unified_memory=True),
             "flashinfer": _args(speculative_draft_attention_backend="flashinfer"),
         }
         for name, args in cases.items():
@@ -284,6 +291,7 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             ({"dcp_size": 2}, "context-parallel"),
             ({"page_size": 256}, "splits 256-token pages"),
             ({"sm100": False}, "SM100"),
+            ({"enable_unified_memory": True}, "--enable-unified-memory"),
             ({"attn_dp_size": 2}, None),
             ({"speculative_draft_attention_backend": "flashinfer"}, None),
             ({"disaggregation_mode": "prefill"}, None),

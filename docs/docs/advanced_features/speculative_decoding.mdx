@@ -701,7 +701,9 @@ draft KV rows and their window floor independently of target prefix-cache hits.
 MHA drafts require matching prefill/decode attention TP sizes and do not support
 attention DP or DCP; CP is supported only on a CP-TP group-sharing PD prefill,
 whose draft runs plain TP. Do not combine the ring with
-`--speculative-draft-window-size`, unified memory, or host KV receive.
+`--speculative-draft-window-size` or host KV receive. With
+`--enable-unified-memory`, the ring keeps the draft's KV out of the unified
+arena, which then caches target KV only.
 
 ### XPress refinement
 
