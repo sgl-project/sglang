@@ -22,6 +22,8 @@ from sglang.kernels.ops.attention.linear.tma import (
     make_recurrent_state_tma_args,
 )
 
+from ._cache import get_gdn_blackwell_jit_cache
+
 
 class Sm100ChunkHKernel:
     """For each sequence, compute the chunk recurrent update.
@@ -645,49 +647,62 @@ class Sm100ChunkHKernel:
         BT: int = 64,
         num_stages: int = 2,
     ):
-        total_t = cute.sym_int()
-        pad_t = cute.sym_int()
-        total_chunks_n = cute.sym_int()
-        num_state_slots = cute.sym_int()
-        num_sequences = cute.sym_int()
-        cu_entries = cute.sym_int()
+        jit_cache = get_gdn_blackwell_jit_cache("h")
+        dtype_name = h_dtype.__name__ if hasattr(h_dtype, "__name__") else str(h_dtype)
+        key = (
+            H,
+            Hv,
+            K_dim,
+            V_dim,
+            dtype_name,
+            BT,
+            num_stages,
+        )
+        if key not in jit_cache:
+            total_t = cute.sym_int()
+            pad_t = cute.sym_int()
+            total_chunks_n = cute.sym_int()
+            num_state_slots = cute.sym_int()
+            num_sequences = cute.sym_int()
+            cu_entries = cute.sym_int()
 
-        K = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
-        V = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
-        W = make_fake_tensor(BFloat16, (pad_t, Hv, K_dim), divisibility=16)
-        V_new = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
-        g_cu = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
-        h = make_fake_tensor(
-            BFloat16, (total_chunks_n, Hv, V_dim, K_dim), divisibility=16
-        )
-        h0 = make_fake_tensor(
-            h_dtype, (num_state_slots, Hv, V_dim, K_dim), divisibility=16
-        )
-        ht = make_fake_tensor(
-            h_dtype, (num_state_slots, Hv, V_dim, K_dim), divisibility=16
-        )
-        cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
-        chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
-        state_indices = make_fake_tensor(Int32, (num_sequences,), divisibility=1)
+            K = make_fake_tensor(BFloat16, (total_t, H, K_dim), divisibility=16)
+            V = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
+            W = make_fake_tensor(BFloat16, (pad_t, Hv, K_dim), divisibility=16)
+            V_new = make_fake_tensor(BFloat16, (pad_t, Hv, V_dim), divisibility=16)
+            g_cu = make_fake_tensor(Float32, (total_t, Hv), divisibility=4)
+            h = make_fake_tensor(
+                BFloat16, (total_chunks_n, Hv, V_dim, K_dim), divisibility=16
+            )
+            h0 = make_fake_tensor(
+                h_dtype, (num_state_slots, Hv, V_dim, K_dim), divisibility=16
+            )
+            ht = make_fake_tensor(
+                h_dtype, (num_state_slots, Hv, V_dim, K_dim), divisibility=16
+            )
+            cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
+            chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
+            state_indices = make_fake_tensor(Int32, (num_sequences,), divisibility=1)
 
-        kernel = Sm100ChunkHKernel(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)
-        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        return cute.compile(
-            kernel,
-            K,
-            V,
-            W,
-            V_new,
-            g_cu,
-            h,
-            h0,
-            ht,
-            cu_seqlens,
-            chunk_offsets,
-            state_indices,
-            stream,
-            options="--enable-tvm-ffi",
-        )
+            kernel = Sm100ChunkHKernel(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            jit_cache[key] = cute.compile(
+                kernel,
+                K,
+                V,
+                W,
+                V_new,
+                g_cu,
+                h,
+                h0,
+                ht,
+                cu_seqlens,
+                chunk_offsets,
+                state_indices,
+                stream,
+                options="--enable-tvm-ffi",
+            )
+        return jit_cache[key]
 
 
 def h_cutedsl(
