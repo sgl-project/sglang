@@ -427,6 +427,20 @@ def dispatch_custom_allreduce(
                 log_info_on_rank0(logger, "[AR] Using CustomAllReduceV2 (JIT)")
             else:
                 logger.debug("[AR] Using CustomAllReduceV2 (JIT-compiled)")
+                from sglang.srt.runtime_context import (
+                    get_context,
+                    get_exec,
+                    live_update_enabled_of,
+                )
+
+                if (
+                    _is_cuda
+                    and get_context().is_config_namespace_published("exec")
+                    and live_update_enabled_of(getattr(get_exec(), "features", None))
+                ):
+                    from sglang.srt.live_update.all_reduce import LiveUpdateAllReduce
+
+                    return LiveUpdateAllReduce
             return CustomAllReduceV2
 
     if _is_cuda or _is_musa:

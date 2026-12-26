@@ -285,6 +285,19 @@ class WeightCacheModelLoader(BaseModelLoader):
         # IPC. If the daemon dies, those pointers dangle, so watch it and fail
         # loud. vmm_fd mappings keep the memory alive, so a dead daemon is
         # only logged there.
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_exec,
+            live_update_enabled_of,
+        )
+
+        if get_context().is_config_namespace_published(
+            "exec"
+        ) and live_update_enabled_of(getattr(get_exec(), "features", None)):
+            from sglang.srt.live_update.recorder import record_weight_peer
+
+            record_weight_peer(cache_data.get("pid"))
+
         self._start_daemon_liveness_watchdog(
             cache_data.get("pid"),
             fatal=self._transport_backend.name == TORCH_IPC_BACKEND,

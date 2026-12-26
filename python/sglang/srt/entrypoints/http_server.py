@@ -353,6 +353,12 @@ async def lifespan(fast_api_app: FastAPI):
         warmup_thread_kwargs = _multi_tokenizer_warmup_kwargs(server_args, worker_id)
         thread_label = f"MultiTokenizer-{worker_id}"
 
+    if (
+        getattr(_global_state.tokenizer_manager, "live_update_admission", None)
+        is not None
+    ):
+        _global_state.tokenizer_manager.auto_create_handle_loop()
+
     # Add prometheus middleware
     if get_observability().enable_metrics:
         if get_observability().metrics_server_port is None:
@@ -584,6 +590,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_serving,
     get_spec,
+    live_update_enabled_of,
     publish,
 )
 
@@ -958,6 +965,11 @@ async def server_info(request: Request):
     ] = await _global_state.tokenizer_manager.get_internal_state()
 
     server_args = _global_state.tokenizer_manager.server_args
+    extra_info: dict[str, Any] = {}
+    if live_update_enabled_of(server_args):
+        extra_info["live_update"] = (
+            _global_state.tokenizer_manager.get_live_update_status()
+        )
 
     chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
@@ -971,6 +983,7 @@ async def server_info(request: Request):
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": chat.supports_inline_system,
                 "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
+                **extra_info,
             }
         )
     )
@@ -1737,6 +1750,44 @@ async def pd_role_switch(
         msgspec_to_builtins(result),
         status_code=HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST,
     )
+
+
+@app.api_route("/live_update", methods=["POST"])
+async def live_update(request: Request):
+    """Check, prepare, commit, roll back, or warm-restart a live code update (#55337).
+    Requires --enable-live-update and --admin-api-key; strictly decoded via msgspec."""
+    from sglang.srt.managers.io_struct import parse_live_update_http_json
+    from sglang.srt.utils.auth import AuthLevel, decide_request_auth
+
+    # A root_path like /metrics may be exempt from the shared middleware.
+    # Enforce the admin policy on this route itself before reading any code.
+    decision = decide_request_auth(
+        method="POST",
+        path="/live_update",
+        authorization_header=request.headers.get("authorization"),
+        api_key=None,
+        admin_api_key=get_serving().admin_api_key,
+        auth_level=AuthLevel.ADMIN_FORCE,
+    )
+    if not decision.allowed:
+        return ORJSONResponse(
+            {"error": "Unauthorized"}, status_code=decision.error_status_code
+        )
+
+    try:
+        raw_body = await request.body()
+        obj = parse_live_update_http_json(raw_body)
+    except (TypeError, ValueError) as exc:
+        return ORJSONResponse(
+            {"success": False, "error_code": "invalid_request", "message": str(exc)},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    try:
+        result = await _global_state.tokenizer_manager.live_update(obj, request)
+    except Exception as e:  # noqa: BLE001 - control plane error response
+        return _create_error_response(e)
+    status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
+    return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
 
 
 @app.api_route("/load_lora_adapter", methods=["POST"])
@@ -3621,6 +3672,14 @@ def launch_server(
     reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
     try:
+        if live_update_enabled_of(server_args):
+            from sglang.srt.live_update.host import (
+                prepare_source_tree,
+                wire_http_server,
+            )
+
+            source_tree = prepare_source_tree()
+
         # Launch subprocesses
         (
             tokenizer_manager,
@@ -3684,6 +3743,24 @@ def launch_server(
                     else:
                         scheduler_init_result.block_until_scheduler_exits()
         else:
+            if live_update_enabled_of(server_args):
+                launch_callback = wire_http_server(
+                    tree=source_tree.result(),
+                    app=app,
+                    server_args=server_args,
+                    tokenizer=tokenizer_manager,
+                    template=template_manager,
+                    ports=port_args,
+                    group=scheduler_init_result,
+                    watchdog=subprocess_watchdog,
+                    daemons=_weight_cache_daemon_procs,
+                    scheduler_target=run_scheduler_process_func,
+                    detokenizer_target=run_detokenizer_process_func,
+                    publish_info=lambda info: setattr(
+                        get_global_state(), "scheduler_info", info
+                    ),
+                    launch_callback=launch_callback,
+                )
             _setup_and_run_http_server(
                 server_args,
                 tokenizer_manager,
