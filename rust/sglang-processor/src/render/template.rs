@@ -8,15 +8,16 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
-use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
-use super::{
-    ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
-};
+use super::models::{continues_final_message, function_dump, split_continuation};
+use super::{ChatFormatter, TemplateArgsRequest, TemplateError, requested_thinking};
+use crate::chat_protocol::pydantic_bool;
+use crate::reasoning::normalized_request_effort;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]
 pub struct TemplateArgs {
     kwargs: HashMap<String, Value>,
+    effort_error: Option<String>,
     continuing: Result<bool, String>,
     tools: Option<Value>,
 }
@@ -34,17 +35,22 @@ impl TemplateArgs {
             .as_object()
             .cloned()
             .unwrap_or_default();
+        let (request_effort, effort_error) = match normalized_request_effort(body) {
+            Ok(effort) => (effort, None),
+            Err(message) => (None, Some(message)),
+        };
         // `pop("reasoning_effort", None)`: a null keeps the request's effort.
         let effort = own
             .remove("reasoning_effort")
             .filter(|effort| !effort.is_null())
-            .or_else(|| requested_effort(body).cloned());
+            .or(request_effort);
         kwargs.extend(own);
         if let Some(effort) = effort {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
         }
         Self {
             kwargs,
+            effort_error,
             continuing: continues_final_message(body),
             tools: jinja_tools(body),
         }
@@ -59,6 +65,11 @@ impl ChatFormatter {
         request: &CreateChatCompletionRequest,
         args: &TemplateArgs,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if let Some(message) = &args.effort_error {
+            return Err(TemplateError::Renderer {
+                message: message.clone(),
+            });
+        }
         let continuing = args
             .continuing
             .clone()
@@ -363,5 +374,75 @@ mod tests {
                 ("other".to_owned(), json!(1)),
             ])
         );
+    }
+
+    #[test]
+    fn off_effort_reaches_template_as_none() {
+        let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
+        let none = HashMap::new();
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        for body in [
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"effort": "off"}}),
+        ] {
+            let (prompt, _) = formatter
+                .render_template(&request, &TemplateArgs::new(&body, &none))
+                .unwrap();
+            assert_eq!(prompt.into_text(), "none|False|False", "{body}");
+        }
+    }
+
+    #[test]
+    fn template_args_propagates_invalid_request_effort_even_with_kwargs_override() {
+        let formatter = jinja("{{ reasoning_effort }}");
+        let none = HashMap::new();
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        for (body, expected) in [
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"}),
+                "invalid reasoning effort",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": 1.5}),
+                "must be in [0, 0.99]",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": true}),
+                "invalid reasoning effort",
+            ),
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "reasoning": {"effort": "bogus"},
+                    "thinking": {"effort": "high"},
+                }),
+                "invalid reasoning effort",
+            ),
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "reasoning_effort": "bogus",
+                    "chat_template_kwargs": {"reasoning_effort": "high"},
+                }),
+                "invalid reasoning effort",
+            ),
+        ] {
+            let err = formatter
+                .render_template(&request, &TemplateArgs::new(&body, &none))
+                .expect_err("invalid request effort must fail loudly");
+            match err {
+                TemplateError::Renderer { ref message } if message.contains(expected) => {}
+                other => panic!("{body}: expected Renderer({expected:?}), got {other:?}"),
+            }
+        }
     }
 }

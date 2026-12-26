@@ -6,12 +6,12 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{
-    continues_final_message, engine_message, pydantic_bool, tool_arguments,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, tool_arguments};
 use super::schema_types::normalize_json_schema_types;
+use super::template_context::prints_unlike_python;
+use crate::chat_protocol::{is_media_part_type, pydantic_bool};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
@@ -81,9 +81,10 @@ pub(crate) fn render(
             .as_str()
             .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
     };
+    let request_effort = normalized_request_effort(request)?;
     let effort = kwargs_effort
         .as_ref()
-        .or_else(|| requested_effort(request))
+        .or(request_effort.as_ref())
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
@@ -209,13 +210,17 @@ pub(crate) fn render(
 fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
+        if parts
+            .iter()
+            .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
+        {
             return Err(RenderError::Declined("Kimi K3 media".into()));
+        }
+        if parts
+            .iter()
+            .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+        {
+            return Err(RenderError::Declined("thinking content parts".into()));
         }
         parts.retain(|part| part["type"] == "text");
     }
@@ -261,21 +266,6 @@ fn neutralize(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(neutralize),
         Value::Object(fields) => fields.values_mut().for_each(neutralize),
         _ => {}
-    }
-}
-
-/// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
-/// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
-/// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
-fn prints_unlike_python(value: &Value) -> bool {
-    match value {
-        Value::Number(number) => number.as_f64().is_some_and(|f| {
-            let positive_zero = f == 0.0 && f.is_sign_positive();
-            number.is_f64() && !positive_zero && !(1e-4..1e16).contains(&f.abs())
-        }),
-        Value::Array(items) => items.iter().any(prints_unlike_python),
-        Value::Object(fields) => fields.values().any(prints_unlike_python),
-        _ => false,
     }
 }
 
@@ -392,6 +382,7 @@ impl OAIChatLikeRequest for KimiRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::{ChatFormatter, TemplateError};
 
     fn sample_tool(name: &str) -> Value {
         json!({
@@ -432,5 +423,32 @@ mod tests {
         assert!(text.contains("\"name\":\"write_audit_log\""));
         assert!(!text.contains("\"name\":\"get_weather\""));
         assert!(text.contains("`tool_choice=required`"));
+    }
+
+    #[test]
+    fn off_effort_matches_none_and_invalid_request_effort_fails() {
+        let formatter = ChatFormatter::KimiK3;
+        let none_req = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "none",
+        });
+        let off_req = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "off",
+        });
+        let (none_prompt, _) = formatter.render_request(none_req, &HashMap::new()).unwrap();
+        let (off_prompt, _) = formatter.render_request(off_req, &HashMap::new()).unwrap();
+        assert_eq!(off_prompt.into_text(), none_prompt.into_text());
+
+        let invalid = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "bogus",
+        });
+        match formatter.render_request(invalid, &HashMap::new()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(message.contains("invalid reasoning effort"), "{message}");
+            }
+            other => panic!("expected invalid effort error, got {other:?}"),
+        }
     }
 }
