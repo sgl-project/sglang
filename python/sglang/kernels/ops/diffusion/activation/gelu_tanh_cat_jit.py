@@ -1,7 +1,9 @@
 """Concatenate attention with tanh GELU while retaining the BF16 rounding boundary.
 
-The inputs are contiguous BF16 tensors with equal leading dimensions and
-16-byte aligned rows. The result matches ``cat((attn, gelu(mlp)), dim=-1)``.
+The inputs are BF16 tensors with equal leading dimensions, packed leading dims,
+a contiguous last dimension and 16-byte aligned rows. The last two dimensions may
+be a slice of a wider row (e.g. HunyuanVideo's fused QKV+MLP projection split).
+The result matches ``cat((attn, gelu(mlp)), dim=-1)``.
 """
 
 from __future__ import annotations

@@ -201,5 +201,95 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# HunyuanVideo -- single-stream GELU+cat over the strided MLP slice
+# -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tokens", [33, 1024])
+@torch.no_grad()
+def test_hunyuanvideo_gelu_cat_strided_slice_rounding(tokens):
+    from sglang.kernels.ops.diffusion import fused_gelu_tanh_cat
+
+    torch.manual_seed(7)
+    proj = torch.randn(1, tokens, 21504, device="cuda", dtype=torch.bfloat16)
+    # MMSingleStreamBlock splits linear1's [3*hidden, mlp] output bit-for-bit.
+    mlp = proj[..., 9216:]
+    attn = torch.randn(1, tokens, 3072, device="cuda", dtype=torch.bfloat16)
+    reference = torch.cat((attn, F.gelu(mlp, approximate="tanh")), dim=-1)
+    actual = fused_gelu_tanh_cat(attn, mlp)
+    assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+    # Contiguous inputs keep the LongCat launch unchanged.
+    contiguous = fused_gelu_tanh_cat(attn, mlp.contiguous())
+    assert torch.equal(contiguous.view(torch.int16), reference.view(torch.int16))
+
+
+@torch.no_grad()
+def test_hunyuanvideo_gelu_cat_gate_and_fallbacks(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import hunyuanvideo
+
+    activation = nn.GELU(approximate="tanh")
+    proj = torch.randn(1, 64, 21504, device="cuda", dtype=torch.bfloat16)
+    attn = torch.randn(1, 64, 3072, device="cuda", dtype=torch.bfloat16)
+    mlp = proj[..., 9216:]
+    expected = torch.cat((attn, activation(mlp)), dim=-1)
+
+    gate = BitExactFusionGate("test hunyuan gelu+cat")
+    monkeypatch.setattr(hunyuanvideo, "_HUNYUAN_GELU_CAT", gate)
+    with patch.object(
+        hunyuanvideo, "fused_gelu_tanh_cat", wraps=hunyuanvideo.fused_gelu_tanh_cat
+    ) as fused:
+        actual = hunyuanvideo._hunyuan_gelu_cat(attn, mlp, activation)
+        assert fused.call_count == 1
+        assert gate.verified and not gate.disabled
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        # Non-tanh activations stay on the eager path.
+        plain = nn.GELU(approximate="none")
+        ignored = torch.cat((attn, plain(mlp)), dim=-1)
+        assert torch.equal(
+            hunyuanvideo._hunyuan_gelu_cat(attn, mlp, plain).view(torch.int16),
+            ignored.view(torch.int16),
+        )
+        assert fused.call_count == 1
+
+    # A mismatch disables the gate and returns the eager reference.
+    bad_gate = BitExactFusionGate("test hunyuan gelu+cat mismatch")
+    monkeypatch.setattr(hunyuanvideo, "_HUNYUAN_GELU_CAT", bad_gate)
+    with monkeypatch.context() as context:
+        context.setattr(
+            hunyuanvideo,
+            "fused_gelu_tanh_cat",
+            lambda attn_, mlp_: torch.zeros_like(expected),
+        )
+        assert torch.equal(
+            hunyuanvideo._hunyuan_gelu_cat(attn, mlp, activation).view(torch.int16),
+            expected.view(torch.int16),
+        )
+    assert bad_gate.disabled
+
+    # Capture cannot verify; warmed replay reads current inputs.
+    graph_gate = BitExactFusionGate("test hunyuan gelu+cat capture")
+    monkeypatch.setattr(hunyuanvideo, "_HUNYUAN_GELU_CAT", graph_gate)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = hunyuanvideo._hunyuan_gelu_cat(attn, mlp, activation)
+    graph.replay()
+    assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
+    assert not graph_gate.verified and not graph_gate.disabled
+    assert torch.equal(
+        hunyuanvideo._hunyuan_gelu_cat(attn, mlp, activation).view(torch.int16),
+        expected.view(torch.int16),
+    )
+    assert graph_gate.verified and not graph_gate.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = hunyuanvideo._hunyuan_gelu_cat(attn, mlp, activation)
+    attn.add_(0.125)
+    proj.mul_(0.75)
+    graph.replay()
+    expected = torch.cat((attn, activation(proj[..., 9216:])), dim=-1)
+    assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
