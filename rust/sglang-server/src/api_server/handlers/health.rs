@@ -195,7 +195,7 @@ impl CoreHandle {
             match call.recv().await {
                 Some(CoreEvent::Finished(_)) => return Ok(()),
                 Some(CoreEvent::Failed(e)) => return Err(e),
-                Some(CoreEvent::Delta(_)) => {}
+                Some(CoreEvent::Delta(_) | CoreEvent::PrefillStarted) => {}
                 None => return Err(CoreError::ResponseTruncated),
             }
         }

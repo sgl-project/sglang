@@ -302,6 +302,8 @@ pub(crate) enum CoreEvent {
     Delta(CoreOutput),
     /// The final model-output update for this request.
     Finished(CoreOutput),
+    /// Prefill first scheduled this request under deferred decode allocation.
+    PrefillStarted,
     /// A request-scoped failure. Other requests in a batch may continue.
     Failed(CoreError),
 }

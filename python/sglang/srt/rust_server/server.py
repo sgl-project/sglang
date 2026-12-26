@@ -1272,6 +1272,11 @@ class RustServer:
         """Acknowledge the health probes skipped while the scheduler was busy."""
         self.server.push_health_ack()
 
+    def push_prefill_started(self, rids: List[str]) -> None:
+        """Notify active gRPC streams that prefill first scheduled `rids`."""
+        if rids:
+            self.server.push_prefill_started(rids)
+
     def push_generation(
         self,
         payload: BatchTokenIDOutput,

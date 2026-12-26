@@ -271,8 +271,6 @@ def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
         unsupported.append("prefill HiCache other than L2 write_back")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         unsupported.append("staging buffers")
-    if envs.SGLANG_RUST_SERVER.get():
-        unsupported.append("the Rust bootstrap registry")
     if unsupported:
         raise ValueError(
             f"--disaggregation-decode-allocation-policy {policy} does not "

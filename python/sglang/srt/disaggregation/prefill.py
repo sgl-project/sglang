@@ -1359,13 +1359,17 @@ class SchedulerDisaggregationPrefillMixin:
             or get_disagg().disaggregation_decode_allocation_policy != "prefill_start"
         ):
             return
+        signaled_rids: List[str] = []
         for req in batch.reqs:
             if (
                 req.pending_bootstrap
                 and not is_aborted(req)
                 and req.disagg_kv_sender is not None
             ):
-                req.disagg_kv_sender.signal_decode_readiness()
+                if req.disagg_kv_sender.signal_decode_readiness():
+                    signaled_rids.append(req.rid)
+        if signaled_rids and self.rust_server is not None:
+            self.rust_server.push_prefill_started(signaled_rids)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_prefill_batch_to_run(

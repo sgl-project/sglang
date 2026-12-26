@@ -254,7 +254,7 @@ class BaseKVSender(ABC):
         """
         ...
 
-    def signal_decode_readiness(self) -> None:
+    def signal_decode_readiness(self) -> bool:
         """Signal decode to reserve destination KV for a deferred allocation policy."""
         raise NotImplementedError
 

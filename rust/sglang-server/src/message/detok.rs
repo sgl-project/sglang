@@ -42,6 +42,8 @@ pub enum DetokMsg {
     },
     /// Control result: one already-serialized payload delivered to the sink verbatim.
     Result { rid: Rid, payload: bytes::Bytes },
+    /// Prefill first scheduled this request under deferred decode allocation.
+    PrefillStarted { rid: Rid },
     /// Terminal per-request failure → an `Error` to the sink (a 400, not a crash).
     Fail { rid: Rid, message: String },
     /// Drop the `rid -> sink` entry for a request rejected before the scheduler

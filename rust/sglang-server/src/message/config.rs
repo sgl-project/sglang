@@ -740,6 +740,7 @@ pub struct DeploymentInfo {
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
+    pub disaggregation_decode_allocation_policy: Option<String>,
 }
 
 impl DeploymentInfo {

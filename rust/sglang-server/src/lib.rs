@@ -403,6 +403,12 @@ impl Server {
         self.push_frame(py, crate::message::response::frame_health_ack())
     }
 
+    /// Notify active gRPC streams that prefill first scheduled `rids`.
+    /// Blocks for backpressure; `False` only on shutdown.
+    pub fn push_prefill_started(&self, py: Python<'_>, rids: Vec<String>) -> bool {
+        self.push_frame(py, crate::message::response::frame_prefill_started(&rids))
+    }
+
     /// Spawn the MM worker pool for the pipeline in `spec` (built from the
     /// resolved processor config; see `RustMmProcessor.resolve_spec` and
     /// `RustServer._build_mm_spec`). Image-only requests are processed entirely

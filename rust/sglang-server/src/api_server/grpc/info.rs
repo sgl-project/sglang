@@ -139,6 +139,8 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                     grpc_port: listener.grpc_port.map(u32::from),
                 })
                 .collect(),
+            disaggregation_decode_allocation_policy: deployment_info
+                .disaggregation_decode_allocation_policy,
         }),
     })
 }

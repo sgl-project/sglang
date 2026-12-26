@@ -1533,12 +1533,19 @@ pub struct GenerateStreamError {
     #[prost(uint32, optional, tag = "2")]
     pub index: ::core::option::Option<u32>,
 }
-/// One item of the gRPC Generate stream: a frame, or one request's failure
-/// (the stream continues — other batch items may still be running). On HTTP
-/// the same failure is an in-stream SSE error frame.
+/// Emitted once when prefill first schedules a single-request stream under
+/// deferred decode allocation (`prefill_start`), signaling external routers to
+/// dispatch decode. Applies to single-request Generate streams only (carries no
+/// batch index).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefillStarted {}
+/// One item of the gRPC Generate stream: a frame, one request's failure
+/// (the stream continues — other batch items may still be running), or a
+/// prefill-start notification. On HTTP the failure is an in-stream SSE error
+/// frame and prefill-start notifications are not emitted.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenerateStreamItem {
-    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2")]
+    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2, 3")]
     pub item: ::core::option::Option<generate_stream_item::Item>,
 }
 /// Nested message and enum types in `GenerateStreamItem`.
@@ -1549,6 +1556,8 @@ pub mod generate_stream_item {
         Frame(super::GenerateResponse),
         #[prost(message, tag = "2")]
         Error(super::GenerateStreamError),
+        #[prost(message, tag = "3")]
+        PrefillStarted(super::PrefillStarted),
     }
 }
 /// One media item's source and per-item hints. Unknown keys are an error: a
@@ -4143,6 +4152,11 @@ pub struct DeploymentInfo {
     /// `KvEvents`: the block size, in tokens, of their block hashes.
     #[prost(uint32, optional, tag = "21")]
     pub grpc_kv_events_block_size: ::core::option::Option<u32>,
+    /// PD disaggregation decode KV allocation policy (`early`, `prefill_start`,
+    /// `prefill_complete`).
+    #[prost(string, optional, tag = "22")]
+    pub disaggregation_decode_allocation_policy:
+        ::core::option::Option<::prost::alloc::string::String>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.

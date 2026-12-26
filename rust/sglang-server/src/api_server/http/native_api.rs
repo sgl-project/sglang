@@ -1306,6 +1306,7 @@ pub(super) async fn drain_unary_frame(
                 request.observe(&mut out);
                 accumulated.append_delta(&out);
             }
+            CoreEvent::PrefillStarted => {}
             CoreEvent::Finished(mut out) => {
                 request.finish(&mut out);
                 accumulated.append_delta(&out);
@@ -1470,6 +1471,7 @@ fn event_stream(
                         accumulated[i].append_delta(&out);
                         terminal = Some(out);
                     }
+                    CoreEvent::PrefillStarted => {}
                     CoreEvent::Failed(error) => {
                         requests[i].fail(&error);
                         failed = Some(error);
@@ -5372,5 +5374,26 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn http_generate_ignores_prefill_started() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ResponseItem::PrefillStarted).await.unwrap();
+        tx.send(done(1, "ok")).await.unwrap();
+        let (mut call, req) = timed_call(1, rx);
+        let unary = drain_unary_frame(&mut call, "1", req).await.unwrap();
+        assert_eq!(unary.frame.text, "ok");
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ResponseItem::PrefillStarted).await.unwrap();
+        tx.send(done(2, "ok")).await.unwrap();
+        let frames: Vec<serde_json::Value> =
+            generation_event_stream(vec![timed_call(2, rx)], false, false)
+                .filter_map(|s| async move { (s != "[DONE]").then(|| parse(&s)) })
+                .collect()
+                .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["text"], "ok");
     }
 }

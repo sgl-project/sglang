@@ -915,6 +915,7 @@ pub(crate) fn chat_event_stream(
         while let Some((index, event)) = events.next().await {
             let output = match event {
                 CoreEvent::Delta(output) | CoreEvent::Finished(output) => output,
+                CoreEvent::PrefillStarted => continue,
                 CoreEvent::Failed(error) => {
                     yield Annotated {
                         data: None,

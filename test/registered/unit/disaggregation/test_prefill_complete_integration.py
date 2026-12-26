@@ -1811,21 +1811,47 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertNotIn(1, mgr.request_status)
 
     def test_prefill_start_admits_on_first_readiness_and_is_idempotent(self):
+        """Each scheduled request admits decode and emits one Rust notification."""
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        emitted = []
+        scheduler.rust_server = SimpleNamespace(push_prefill_started=emitted.append)
+
         with get_context().override_server_args(
             disaggregation_decode_allocation_policy="prefill_start"
         ):
             self.assertEqual(
-                self.receiver(room=2, policy="prefill_complete").poll(), KVPoll.Failed
+                self.receiver(room=3, policy="prefill_complete").poll(), KVPoll.Failed
             )
             sender, receiver = self.sender(), self.receiver(policy="prefill_start")
+            req = FakeReq(
+                rid="prefill-start",
+                disagg_kv_sender=sender,
+                pending_bootstrap=True,
+                finished_reason=None,
+            )
+            next_sender = self.sender(room=2)
+            next_receiver = self.receiver(room=2, policy="prefill_start")
+            next_req = FakeReq(
+                rid="prefill-next",
+                disagg_kv_sender=next_sender,
+                pending_bootstrap=True,
+                finished_reason=None,
+            )
             self.flush()
             self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
 
-            sender.signal_decode_readiness()
+            scheduler.signal_prefill_start_decode_readiness(SimpleNamespace(reqs=[req]))
             self.flush()
             self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+            self.assertEqual(next_receiver.poll(), KVPoll.Bootstrapping)
+            self.assertEqual(emitted, [[req.rid]])
 
-            sender.signal_decode_readiness()
+            scheduler.signal_prefill_start_decode_readiness(
+                SimpleNamespace(reqs=[req, next_req])
+            )
+            self.flush()
+            self.assertEqual(next_receiver.poll(), KVPoll.WaitingForInput)
+            self.assertEqual(emitted, [[req.rid], [next_req.rid]])
             self.assertEqual(len(self.wire), 0)
 
     def test_speculative_zero_prefix_rebuilds_only_on_nonzero_decode_prefix(self):
@@ -1920,6 +1946,13 @@ class TestAllocationIntegration(CustomTestCase):
             disaggregation_decode_enable_radix_cache=True,
         )
         _validate_deferred_decode_allocation(ServerArgs(**base))
+        with patch.dict("os.environ", {"SGLANG_RUST_SERVER": "1"}):
+            for policy in ("prefill_start", "prefill_complete"):
+                _validate_deferred_decode_allocation(
+                    ServerArgs(
+                        **{**base, "disaggregation_decode_allocation_policy": policy}
+                    )
+                )
         with self.assertRaises(ValueError):
             _validate_deferred_decode_allocation(
                 ServerArgs(**{**base, "enable_hierarchical_cache": True})

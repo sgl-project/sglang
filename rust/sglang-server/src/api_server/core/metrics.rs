@@ -905,6 +905,7 @@ impl RequestMetrics {
         match item {
             Some(ResponseItem::Frame(chunk)) => self.observe_output(chunk, false),
             Some(ResponseItem::Done(chunk)) => self.observe_output(chunk, true),
+            Some(ResponseItem::PrefillStarted) => {}
             Some(ResponseItem::Error(Error::QueueFull(stage))) => {
                 self.terminal = true;
                 self.metrics.queue_full(*stage).inc(1);

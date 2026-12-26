@@ -102,6 +102,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.req_to_metadata_buffer_idx_allocator = Mock()
         self.enable_hicache_storage = True
         self.chunked_req = None
+        self.rust_server = None
 
 
 def _batch(req):

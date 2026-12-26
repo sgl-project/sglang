@@ -262,13 +262,21 @@ message GenerateStreamError {
   optional uint32 index = 2;
 }
 
-// One item of the gRPC Generate stream: a frame, or one request's failure
-// (the stream continues — other batch items may still be running). On HTTP
-// the same failure is an in-stream SSE error frame.
+// Emitted once when prefill first schedules a single-request stream under
+// deferred decode allocation (`prefill_start`), signaling external routers to
+// dispatch decode. Applies to single-request Generate streams only (carries no
+// batch index).
+message PrefillStarted {}
+
+// One item of the gRPC Generate stream: a frame, one request's failure
+// (the stream continues — other batch items may still be running), or a
+// prefill-start notification. On HTTP the failure is an in-stream SSE error
+// frame and prefill-start notifications are not emitted.
 message GenerateStreamItem {
   oneof item {
     GenerateResponse frame = 1;
     GenerateStreamError error = 2;
+    PrefillStarted prefill_started = 3;
   }
 }
 

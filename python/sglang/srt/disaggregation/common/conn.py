@@ -3218,9 +3218,9 @@ class CommonKVSender(BaseKVSender):
             f"CommonKVSender init with num_kv_indices: {num_kv_indices} and aux_index: {aux_index}"
         )
 
-    def signal_decode_readiness(self) -> None:
+    def signal_decode_readiness(self) -> bool:
         if self.kv_mgr.deferred_bootstrap is None:
-            return
+            return False
         # Give decode admission a fresh budget, excluding prefill queue wait.
         if self._readiness_time is None:
             self._readiness_time = time.time()
@@ -3228,6 +3228,8 @@ class CommonKVSender(BaseKVSender):
                 self.bootstrap_room,
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
+            return True
+        return False
 
     def pop_decode_prefix_len(self) -> int:
         decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
