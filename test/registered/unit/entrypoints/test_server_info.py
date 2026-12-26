@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.rust_server import config as rust_config
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -417,7 +417,47 @@ class TestServerInfoKvEventsField(CustomTestCase):
 
 
 class TestServerInfoControlPlaneUpdates(CustomTestCase):
-    """/server_info answers what was asked for, not what is in effect."""
+    """/server_info reports startup settings alongside live per-rank state."""
+
+    def test_per_rank_limit_tracks_the_live_cap(self):
+        """Batch benchmarks use the per-rank limit to decide what fits in one wave."""
+        from sglang.srt.managers.io_struct import SetInternalStateReq
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.internal_state import (
+            SchedulerInternalStateController,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        with published_topology(
+            tp_size=2,
+            attn_dp_size=2,
+            max_running_requests=32,
+            pp_max_micro_batch_size=16,
+        ) as args:
+            scheduler = Scheduler.__new__(Scheduler)
+            scheduler.max_running_requests = 16
+            scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
+            scheduler.running_batch = SimpleNamespace(batch_is_full=False)
+            scheduler.startup_time = {}
+            scheduler.metrics_reporter = SimpleNamespace(last_gen_throughput=0.0)
+            controller = SchedulerInternalStateController(
+                scheduler, record_step_time=False
+            )
+
+            for cap, expected in ((8, 4), (None, 16)):
+                with self.subTest(cap=cap):
+                    update = SetInternalStateReq(
+                        server_args={"max_running_requests_cap": cap}
+                    )
+                    self.assertTrue(controller.set_internal_state(update).updated)
+                    state = {}
+                    controller._add_topology(state)
+                    info = _call_server_info_with(args, [state])
+                    self.assertEqual(info["max_running_requests"], 32)
+                    rank = info["internal_states"][0]
+                    self.assertEqual(
+                        rank["effective_max_running_requests_per_dp"], expected
+                    )
 
     def test_the_readback_reports_the_record_not_the_control_plane(self):
         # A runtime weight-version change is reported by /model_info and its
