@@ -30,7 +30,9 @@ _PAGED_BALANCED_MAX_BATCH = 4096
 _SPARSE_MIN_LEN = 65536
 
 
-@triton.jit(do_not_specialize=["length"])
+# The sort uses BLOCK lanes. Short requests can vary both k and the stride
+# of their top-k indices within the same power-of-two tile.
+@triton.jit(do_not_specialize=["length", "k", "index_row_stride"])
 def _finish_prefill_indexer_topk_kernel(
     indices,
     slots,
@@ -39,8 +41,8 @@ def _finish_prefill_indexer_topk_kernel(
     raw,
     pages,
     length,
-    K: tl.constexpr,
-    I0: tl.constexpr,
+    k,
+    index_row_stride,
     I1: tl.constexpr,
     S: tl.constexpr,
     T: tl.constexpr,
@@ -50,19 +52,27 @@ def _finish_prefill_indexer_topk_kernel(
     P0: tl.constexpr,
     P1: tl.constexpr,
     WRITE_PAGES: tl.constexpr,
+    PACKED_TILE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    # Once a request reaches the fixed top-k, a packed power-of-two row
+    # needs no width masks or runtime stride arithmetic.
+    if PACKED_TILE:
+        k = BLOCK
+        index_row_stride = BLOCK
     cols = tl.arange(0, BLOCK)
-    idx = tl.load(indices + row * I0 + cols * I1, cols < K, -1).to(tl.int32)
+    idx = tl.load(indices + row * index_row_stride + cols * I1, cols < k, -1).to(
+        tl.int32
+    )
     idx = tl.sort(tl.where((idx >= 0) & (idx < length), idx, length), descending=False)
     token = tl.load(tokens + row * T).to(tl.int64)
     visible = tl.minimum(tl.load(lengths + row * L), length)
-    valid = (cols < K) & (idx < visible)
+    valid = (cols < k) & (idx < visible)
     if WRITE_PAGES:
         slot = tl.load(slots + idx * S, valid, -1)
-        tl.store(pages + token * P0 + cols * P1, slot, cols < K)
-    tl.store(raw + token * R0 + cols * R1, tl.where(valid, idx, -1), cols < K)
+        tl.store(pages + token * P0 + cols * P1, slot, cols < k)
+    tl.store(raw + token * R0 + cols * R1, tl.where(valid, idx, -1), cols < k)
 
 
 def finish_prefill_indexer_topk(
@@ -77,6 +87,7 @@ def finish_prefill_indexer_topk(
     """Sort selected positions and write their physical slots in one launch."""
     rows, k = indices.shape
     if rows and k:
+        block = triton.next_power_of_2(k)
         _finish_prefill_indexer_topk_kernel[(rows,)](
             indices,
             slots,
@@ -93,7 +104,8 @@ def finish_prefill_indexer_topk(
             *raw_indices.stride(),
             *(page_indices.stride() if page_indices is not None else (0, 0)),
             page_indices is not None,
-            triton.next_power_of_2(k),
+            k == block and indices.stride(0) == block,
+            block,
             num_warps=4,
         )
 

@@ -53,7 +53,7 @@ register_cuda_ci(est_time=50, stage="base-b-kernel-unit", runner_config="1-gpu-l
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="Hopper prefill selection",
 )
-@pytest.mark.parametrize("width,topk", [(21, 32), (1021, 16), (32781, 2048)])
+@pytest.mark.parametrize("width,topk", [(21, 32), (25, 32), (1021, 16), (32781, 2048)])
 def test_fused_prefill_candidate_selection(width, topk):
     # Distinct maxima make the selected set unambiguous.
     logits = torch.randperm(width, device="cuda").float().repeat(3, 1)
@@ -83,6 +83,31 @@ def test_fused_prefill_writeback():
         pages,
         pages.new_tensor([[-1, -1, -1], [50, 51, -1], [-1, -1, -1], [52, -1, -1]]),
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper prefill selection",
+)
+def test_fused_prefill_writeback_same_tile():
+    # Vary the live width and row stride within one 128-lane sort tile.
+    slots = torch.arange(128, device="cuda") + 100
+    tokens = torch.tensor([1, 0], device="cuda")
+    lens = torch.tensor([128, 128], device="cuda")
+    for k, stride in [(97, 97), (109, 112), (128, 128)]:
+        idx = torch.arange(stride, device="cuda").repeat(2, 1)
+        idx[1] += 1
+        idx = idx[:, :k]
+        raw = torch.full((2, 129), -2, device="cuda", dtype=torch.int32)
+        pages = raw.clone()
+        finish_prefill_indexer_topk(idx, slots, tokens, lens, raw, pages, 128)
+        expected = idx.flip(0).int()
+        expected.masked_fill_(expected >= 128, -1)
+        torch.testing.assert_close(raw[:, :k], expected)
+        torch.testing.assert_close(
+            pages[:, :k], torch.where(expected >= 0, expected + 100, -1)
+        )
+        assert (raw[:, k:] == -2).all() and (pages[:, k:] == -2).all()
 
 
 register_cuda_ci(est_time=50, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
