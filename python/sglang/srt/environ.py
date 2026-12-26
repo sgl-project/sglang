@@ -2375,6 +2375,15 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # NPU Engram host offload: start each layer's MemFabric lookup on a side
+    # stream before its consumer layer, and hash on that stream when possible.
+    SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH = EnvBool(False)
+    # Single-node MTE with OFFLOAD_PREFETCH: also run each layer's WKV
+    # projection, eager extend hashing and DSpark history on the side stream.
+    SGLANG_NPU_ENGRAM_WKV_SIDE_STREAM = EnvBool(False)
+    # Put the side-stream WKV on the prefetch stream instead of a separate
+    # compute stream; use it to A/B the two-stream layout.
+    SGLANG_NPU_ENGRAM_WKV_SHARE_GATHER_STREAM = EnvBool(False)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)

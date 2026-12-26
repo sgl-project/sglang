@@ -62,6 +62,7 @@ from sglang.srt.speculative.spec_utils import (
     simulated_acc_len_generator,
 )
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_device_stream_capturing
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 logger = logging.getLogger(__name__)
@@ -793,6 +794,18 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
+def launch_engram_commit(hasher, commit, *args, **kwargs):
+    """Order history after accept. The caller joins before reusing verify IO."""
+    stream = getattr(hasher, "offload_stream", None)
+    if stream is None:
+        commit(*args, **kwargs)
+        return None
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        commit(*args, **kwargs)
+        return stream.record_event()
+
+
 class DsparkVerifyEpilogue:
     _sim_greedy_bs: Optional[int] = None
     _sim_temp_ref: Optional[torch.Tensor] = None
@@ -959,20 +972,29 @@ class DsparkVerifyEpilogue:
             draft_tokens=candidates[:, 1:].contiguous(),
             seq_lens=forward_batch.seq_lens,
         )
-        committed_engram = self._commit_engram_history(
-            candidates,
-            forward_batch.req_pool_indices,
-            accept_lens,
-            self.verify_lens_buf[:bs],
-            self.inject_gate_buf,
-        )
-        if committed_engram and (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        hasher = self._engram_hasher()
+        history = None if hasher is None else hasher.history
+        done = None
+        if history is not None:
+            done = launch_engram_commit(
+                hasher,
+                engram_commit_history,
+                history,
+                candidates,
+                forward_batch.req_pool_indices,
+                accept_lens,
+                live_rows=self.verify_lens_buf[:bs],
+                gate=self.inject_gate_buf,
+            )
+        if history is not None and is_device_stream_capturing(
+            forward_batch.req_pool_indices.device
         ):
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
         if not self.folds_static_commit:
+            if done is not None:
+                torch.npu.current_stream().wait_event(done)
             return
         gated_commit_lens = (
             torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
@@ -1010,12 +1032,18 @@ class DsparkVerifyEpilogue:
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
         )
+        if done is not None:
+            # Close the captured fork on every path, including deferred KV.
+            torch.npu.current_stream().wait_event(done)
+
+    def _engram_hasher(self):
+        if self.commit_ctx is None or self.commit_ctx.resolve_engram_hasher is None:
+            return None
+        return self.commit_ctx.resolve_engram_hasher()
 
     def engram_history(self) -> Optional[torch.Tensor]:
         """The engram history the static epilogue commits into, or None."""
-        if self.commit_ctx is None or self.commit_ctx.resolve_engram_hasher is None:
-            return None
-        hasher = self.commit_ctx.resolve_engram_hasher()
+        hasher = self._engram_hasher()
         return None if hasher is None else hasher.history
 
     def _sim_bonus_args(self, logits, bs: int) -> dict:
@@ -1032,24 +1060,6 @@ class DsparkVerifyEpilogue:
     def sim_bonus(self, logits, bs: int) -> torch.Tensor:
         """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe."""
         return simulated_bonus_sample_graph(**self._sim_bonus_args(logits, bs))
-
-    def _commit_engram_history(
-        self, candidates, req_pool_indices, accept_lens, verify_lens, gate
-    ) -> bool:
-        """The post-verify engram history commit, gated per row: padded rows
-        (verify_lens 0) and steps the graph does not commit (gate 0) are skipped."""
-        history = self.engram_history()
-        if history is None:
-            return False
-        engram_commit_history(
-            history,
-            candidates,
-            req_pool_indices,
-            accept_lens,
-            live_rows=verify_lens,
-            gate=gate,
-        )
-        return True
 
     def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
         """Unconditional: a step that takes another accept publishes and stashes on
