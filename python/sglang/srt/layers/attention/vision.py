@@ -1194,14 +1194,30 @@ class VisionAiterAttention(nn.Module):
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
+        padded = None
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
         else:
             cu_seqlens_gpu = resolve_seqlens(cu_seqlens, bsz, seq_len, device=q.device)
             cu_seqlens_gpu = cu_seqlens_gpu.to(dtype=torch.int32).to(q.device)
+            if cu_seqlens is not None:
+                padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
             seq_lens = cu_seqlens_gpu[1:] - cu_seqlens_gpu[:-1]
             max_seqlen = seq_lens.max().item()
+
+        aiter_kwargs = {}
+        if padded is not None:
+            # AITER takes the real lengths from cu_seqlens and the row offsets
+            # from cu_seqlens_*_padded; padding rows of `out` are not written.
+            aiter_kwargs = dict(
+                cu_seqlens_q_padded=padded[0],
+                cu_seqlens_k_padded=padded[0],
+                out=torch.zeros_like(q),
+            )
 
         return self.flash_attn_varlen_func(
             q=q,
@@ -1212,6 +1228,7 @@ class VisionAiterAttention(nn.Module):
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
             softmax_scale=softmax_scale,
+            **aiter_kwargs,
         )
 
 

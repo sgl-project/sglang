@@ -1,4 +1,4 @@
-"""CUDA vision attention backends on padded image batches.
+"""Vision attention backends on padded image batches.
 
 Idefics2 (MiniCPM-V/o) pads every image to one length and passes the real
 lengths in ``cu_seqlens``. Each image must attend only over its own real rows,
@@ -13,9 +13,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_hip
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd")
 
 if not torch.cuda.is_available():
     pytest.skip("requires CUDA", allow_module_level=True)
@@ -35,6 +37,13 @@ BACKENDS = [
         ),
     ),
 ]
+if is_hip():
+    BACKENDS = [
+        pytest.param(vision.VisionTritonAttention, id="triton_attn"),
+        pytest.param(vision.VisionAiterAttention, id="aiter_attn"),
+    ]
+
+cuda_only = pytest.mark.skipif(is_hip(), reason="FA3 is a CUDA kernel")
 
 
 def _qkv(rows):
@@ -110,8 +119,10 @@ def test_padded_batch_attends_within_each_image(backend, lens, use_metadata):
     )
 
     _poison_allocator(q)
-    # The padded path must not read anything back to the host.
-    torch.cuda.set_sync_debug_mode("error")
+    # The padded path must not read anything back to the host. AITER itself reads
+    # the first padded offset back to validate it.
+    if backend is not vision.VisionAiterAttention:
+        torch.cuda.set_sync_debug_mode("error")
     try:
         out = backend().forward(
             q,
@@ -230,6 +241,7 @@ def test_dense_batch_without_cu_seqlens_skips_padded_path(backend, monkeypatch):
         )
 
 
+@cuda_only
 def test_fa3_padded_batch_without_fa3_kernel_uses_triton(monkeypatch):
     """The FA2 fallback ignores seqused_q/k and out, so it must not be used."""
 
@@ -241,6 +253,7 @@ def test_fa3_padded_batch_without_fa3_kernel_uses_triton(monkeypatch):
     _run_padded(vision.VisionFlash3Attention, [1014, 1036, 1036])
 
 
+@cuda_only
 @pytest.mark.skipif(
     torch.cuda.get_device_capability()[0] != 9, reason="FA3 requires sm_90"
 )
@@ -268,6 +281,7 @@ def test_fa3_padded_batch_zeroes_padding_when_kernel_drops_out(monkeypatch):
     assert calls
 
 
+@cuda_only
 def test_fa3_padded_batch_without_fa3_kernel_rejects_window(monkeypatch):
     """The Triton path has no window or sinks, so it must not silently drop them."""
     monkeypatch.setattr(vision, "_is_fa3_supported", lambda: False)
