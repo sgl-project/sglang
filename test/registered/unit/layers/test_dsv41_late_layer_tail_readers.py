@@ -340,7 +340,7 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
     """Decoder SWA bounded replay under attention DP needs every rank's late-layer
     row count wired into the MoE path, which TP MoE and MegaMoE have."""
 
-    def _validate(self, *, platform, a2a, replay=True):
+    def _validate(self, *, platform, a2a, replay=True, loop=None):
         view = SimpleNamespace(
             dsv4_attn_backend="dsv4",
             cuda_graph_config=SimpleNamespace(
@@ -363,6 +363,7 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
             ep_join_mode=None,
             moe_a2a_backend=a2a,
             enable_decoder_swa_bounded_replay=replay,
+            training_free_loop=loop,
         )
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v41")
@@ -389,6 +390,12 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
         if declare.call_args is None:
             return None
         return declare.call_args.kwargs["enable_decoder_swa_bounded_replay"]
+
+    def test_loop_requires_full_prefill(self):
+        kwargs = dict(platform="cuda", a2a="none", loop='{"start":21,"end":24}')
+        self.assertFalse(self._validate(replay=None, **kwargs))
+        with self.assertRaisesRegex(ValueError, "training-free-loop"):
+            self._validate(replay=True, **kwargs)
 
     def test_supported_moe_paths_admit_dp(self):
         for platform in ("rocm", "cuda"):

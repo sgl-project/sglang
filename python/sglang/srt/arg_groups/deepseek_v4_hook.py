@@ -340,6 +340,27 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
         )
 
 
+def validate_deepseek_v4_loop(config, hf_config, cfg):
+    """A V4.1 loop must replay the same rows, index inputs and compressor state."""
+    if hf_config.model_type != "deepseek_v41" or not get_platform().is_cuda:
+        raise ValueError("--training-free-loop requires DeepSeek-V4.1 on CUDA")
+    if cfg.enable_encoder_swa_bounded_replay or cfg.enable_decoder_swa_bounded_replay:
+        raise ValueError("--training-free-loop requires full DeepSeek-V4.1 prefill")
+    for start, end in config.windows():
+        # Engram runs in the outer model loop, outside the indexed layer call.
+        if any(start <= i < end for i in hf_config.engram_layer_ids):
+            raise ValueError("--training-free-loop cannot replay Engram layers")
+        # A C2 compressor writes a ring of pending pairs needed at re-entry.
+        if any(
+            start <= i < end and hf_config.compress_ratios[i] == 2
+            for i in hf_config.kv_source_layer_ids
+        ):
+            raise ValueError("--training-free-loop cannot replay a ratio-2 KV source")
+        # A later indexer overwrites the shared indices the first layer reads.
+        if any(start < i < end for i in hf_config.index_source_layer_ids):
+            raise ValueError("--training-free-loop cannot cross an index source")
+
+
 def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_triton,
@@ -466,7 +487,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
+    from sglang.srt.layers.utils.training_free_loop import parse_loop_config
+
     incompatible = (
+        # A captured or compacted tail bypasses the ordinary layer call sites.
+        ("--training-free-loop", parse_loop_config(cfg.training_free_loop) is not None),
         (
             "LoRA without --lora-backend triton_v2",
             lora and cfg.lora_backend != "triton_v2",

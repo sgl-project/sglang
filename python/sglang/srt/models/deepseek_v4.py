@@ -4187,6 +4187,7 @@ class DeepseekV4Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             final_read=hc_boundary.FinalRead() if _is_cuda else None,
+            loop_read_residual=hc_boundary.read_residual,
             stage_facts=functools.partial(hc_boundary.stages, config)
             if _is_cuda
             else None,

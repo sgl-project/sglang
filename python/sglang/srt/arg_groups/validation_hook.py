@@ -290,6 +290,10 @@ def validate_training_free_loop(server_args: Any) -> None:
         num_hidden_layers=model_config.num_hidden_layers,
         pp_size=cfg.pp_size,
     )
+    if "DeepseekV4ForCausalLM" in model_config.hf_config.architectures:
+        from sglang.srt.arg_groups.deepseek_v4_hook import validate_deepseek_v4_loop
+
+        validate_deepseek_v4_loop(config, model_config.hf_config, cfg)
     chunk = cfg.chunked_prefill_size
     unsupported = unsupported_with(
         config,

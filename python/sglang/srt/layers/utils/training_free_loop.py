@@ -162,7 +162,9 @@ def unsupported_with(
     return names
 
 
-def configured_stack_loop(*, cache_rows=None) -> Optional[TrainingFreeLoop]:
+def configured_stack_loop(
+    *, cache_rows=None, read_residual=None
+) -> Optional[TrainingFreeLoop]:
     """The loop the server's ``--training-free-loop`` applies to the served
     model's decoder stack, or None."""
 
@@ -173,8 +175,9 @@ def configured_stack_loop(*, cache_rows=None) -> Optional[TrainingFreeLoop]:
         return None
     architectures = process_model_config().hf_config.architectures or []
     contract = loopable_call_contract(architectures)
-    if cache_rows is not None:
-        contract = msgspec.structs.replace(contract, cache_rows=cache_rows)
+    contract = msgspec.structs.replace(
+        contract, cache_rows=cache_rows, read_residual=read_residual
+    )
     logger.info("training-free loop: %s", config)
     return TrainingFreeLoop(config=config, contract=contract)
 
@@ -238,24 +241,40 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
 
         config = self.config
 
-        def evaluate(hidden):
-            value = run_pass(hidden, 0)
-            return residual_batch.materialize(value, forward_batch)
+        read = self.contract.read_residual
+        restore_entry = restore_exit = None
+        if read is not None:
+            rows, restore_entry = read(state, forward_batch)
+            state = residual_batch.stream_of(forward_batch).residual
+            x0 = rows.clone()
+        else:
+            stream = residual_batch.stream_of(forward_batch)
+            if stream.pending is not None:
+                if stream.pending.update.is_plain_add:
+                    state = residual_batch.complete_output(state, forward_batch)
+                else:
+                    state = residual_batch.materialize(state, forward_batch)
+            x0 = residual_batch.snapshot(state, forward_batch)
 
-        stream = residual_batch.stream_of(forward_batch)
-        if stream.pending is not None:
-            if stream.pending.update.is_plain_add:
-                state = residual_batch.complete_output(state, forward_batch)
-            else:
-                state = residual_batch.materialize(state, forward_batch)
-        x0 = residual_batch.snapshot(state, forward_batch)
+        def evaluate(hidden):
+            nonlocal restore_exit
+            value = run_pass(hidden, 0)
+            if read is None:
+                return residual_batch.materialize(value, forward_batch)
+            # Keep the outgoing mix of the same pass that writes the cache.
+            rows, restore_exit = read(value, forward_batch)
+            return rows
+
         # Iteration k=1 is the model's own pass on the stream as it arrives.
         first = evaluate(state).clone()
 
         def pass_from(x: torch.Tensor) -> torch.Tensor:
             # The next add+norm updates the written residual in place, and the
             # caller still reads x.
-            return evaluate(residual_batch.set_written(x.clone(), forward_batch))
+            state = x.clone()
+            if restore_entry is not None:
+                state = restore_entry(state)
+            return evaluate(residual_batch.set_written(state, forward_batch))
 
         x = anchored_euler(
             x0=x0,
@@ -266,6 +285,8 @@ class TrainingFreeLoop(msgspec.Struct, frozen=True, kw_only=True):
         )
         if config.cache_strategy != "last_iteration":
             pass_from(x if config.cache_strategy == "last" else x0)
+        if restore_exit is not None:
+            x = restore_exit(x)
         if self.hands_off_to_pp and not self.contract.written_pp:
             return _pp_handoff(x, forward_batch)
         # The next layer reads x as the complete residual stream.

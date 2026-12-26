@@ -812,6 +812,55 @@ class TestCallContract(CustomTestCase):
 
 
 class TestWindowState(CustomTestCase):
+    def test_lagged_mix_uses_entry_weights_and_selected_exit(self):
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+
+        class Update:
+            bind = None
+
+            def post(self, output, rows, *, next):
+                return boundary.mhc.HcState(rows + output, rows.squeeze(-1))
+
+        class Layer(nn.Module):
+            def forward(self, hidden_states, forward_batch):
+                rows = hidden_states.residual
+                output = rows + hidden_states.pre.unsqueeze(-1)
+                hidden_states.release()
+                stream = residual_batch.stream_of(forward_batch)
+                stream.write(rows)
+                return stream.record(output, Update())
+
+        x0 = torch.arange(4.0).view(1, 4, 1)
+        pre = torch.ones(1, 4)
+        x = x0
+        for _ in range(3):
+            last = x
+            x = x + (x + 1) / 3
+        expected = 0.35 * (2 * x0 + 1) + 0.65 * x
+        for strategy, source in (
+            ("first", x0),
+            ("last", expected),
+            ("last_iteration", last),
+        ):
+            with self.subTest(strategy=strategy):
+                loop = TrainingFreeLoop(
+                    config=_config(start=0, end=1, k=3, cache_strategy=strategy),
+                    contract=LayerCallContract(read_residual=boundary.read_residual),
+                )
+                layers = _layer_list(
+                    [Layer()],
+                    loop=loop,
+                    num_hidden_layers=1,
+                    start_layer=0,
+                    end_layer=1,
+                )
+                batch = _batch()
+                state = residual_batch.set_written(boundary.mhc.HcState(x0, pre), batch)
+                result = layers[0](state, batch)
+                self.assertIs(result, residual_batch.written_residual(batch))
+                torch.testing.assert_close(result.residual, expected)
+                torch.testing.assert_close(result.pre, source.squeeze(-1))
+
     def test_recurrent_slots_and_pending_updates(self):
         """Each evaluation sees the same past. Only the selected pass advances it."""
 
@@ -970,6 +1019,7 @@ class TestListedArchitectureLayers(CustomTestCase):
         import inspect
 
         from sglang.srt.models.beam import BeamDecoderLayer
+        from sglang.srt.models.deepseek_v4 import DeepseekV4CudaDecoderLayer
         from sglang.srt.models.ergo import ErgoBlock
         from sglang.srt.models.gpt_oss import GptOssDecoderLayer
         from sglang.srt.models.hunyuan_v4 import HYV4DecoderLayer
@@ -984,6 +1034,7 @@ class TestListedArchitectureLayers(CustomTestCase):
 
         for architecture, layer_cls in (
             ("BeamForCausalLM", BeamDecoderLayer),
+            ("DeepseekV4ForCausalLM", DeepseekV4CudaDecoderLayer),
             ("ErgoForCausalLM", ErgoBlock),
             ("HYV4ForCausalLM", HYV4DecoderLayer),
             ("InklingForConditionalGeneration", InklingDecoderLayer),
@@ -1041,6 +1092,34 @@ class TestStartupValidation(CustomTestCase):
             enable_mixed_chunk=True,
             chunked_prefill_size=-1,
         )
+
+    def test_deepseek_v41_window_constraints(self):
+        from sglang.srt.arg_groups import deepseek_v4_hook
+
+        model = _model_config("DeepseekV4ForCausalLM", num_hidden_layers=40)
+        hf = model.hf_config
+        hf.model_type = "deepseek_v41"
+        hf.engram_layer_ids = [1, 14]
+        hf.kv_source_layer_ids = [2, 8, 14, 20]
+        hf.index_source_layer_ids = [2, 8, 14, 20, 24, 28, 32, 36]
+        hf.compress_ratios = [0] * 2 + [2] * 18 + [1] * 20
+        with patch.object(
+            deepseek_v4_hook, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+        ):
+            self._validate(model, training_free_loop='{"start":36,"end":40}')
+            self._validate(
+                model, training_free_loop='{"start":35,"end":40,"mode":"layer"}'
+            )
+            for raw, reason in (
+                ('{"start":1,"end":2}', "Engram"),
+                ('{"start":8,"end":9}', "ratio-2"),
+                ('{"start":35,"end":40}', "index source"),
+            ):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self._validate(model, training_free_loop=raw)
+            hf.model_type = "deepseek_v4"
+            with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1"):
+                self._validate(model, training_free_loop=self.LOOP)
 
     def test_rejects_bad_configs_and_models(self):
         for fields, model_config, message in (

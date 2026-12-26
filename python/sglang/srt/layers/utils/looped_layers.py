@@ -151,10 +151,14 @@ class LayerCallContract(msgspec.Struct, frozen=True, kw_only=True):
     written_pp: bool = False
     carry_arg: str | None = None
     cache_rows: Callable | None = None
+    # Structured streams expose their rows and a constructor retaining the
+    # non-interpolated state needed to read replacement rows.
+    read_residual: Callable | None = None
 
 
 # Architectures whose forward meets the contract, verified per model.
 _LOOPABLE_ARCHITECTURES: Dict[str, LayerCallContract] = {
+    "DeepseekV4ForCausalLM": LayerCallContract(),
     "InklingForConditionalGeneration": LayerCallContract(),
     "NemotronHForCausalLM": LayerCallContract(),
     "HYV4ForCausalLM": LayerCallContract(
