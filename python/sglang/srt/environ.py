@@ -1180,6 +1180,11 @@ class Envs:
     SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
+    # DeepSeek-family MoE under MORI EPv2: run the shared expert on its own side
+    # stream, overlapping the MORI transfer, and join it after "combine" or after
+    # "dispatch". "off" (or empty) keeps it on the main stream. Independent of
+    # SGLANG_ROCM_USE_MULTI_STREAM.
+    SGLANG_MORI_SHARED_EXPERT_STREAM = EnvStr("combine")
 
     # ===================================================================
     # AMD, ROCm, and AITER

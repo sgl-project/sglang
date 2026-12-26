@@ -301,6 +301,16 @@ _enable_pcg_dsv2_dual_stream = (
     _is_cuda and envs.SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM.get()
 )
 
+_mori_shared_stream: Optional[torch.cuda.Stream] = None
+
+
+def _get_mori_shared_stream() -> torch.cuda.Stream:
+    # One side stream for every MoE layer: each layer joins it before the next starts.
+    global _mori_shared_stream
+    if _mori_shared_stream is None:
+        _mori_shared_stream = torch.cuda.Stream()
+    return _mori_shared_stream
+
 
 def _silu_and_mul_fp8_quant(
     gate_up: torch.Tensor, *, swiglu_limit: Optional[float] = None
@@ -1151,6 +1161,22 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_ascend_ops()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        self._mori_shared_join = None
+        mori_shared_join = envs.SGLANG_MORI_SHARED_EXPERT_STREAM.get().lower()
+        if mori_shared_join not in ("combine", "dispatch", "off", ""):
+            raise ValueError(
+                "SGLANG_MORI_SHARED_EXPERT_STREAM must be 'combine', 'dispatch' or "
+                f"'off'; got {mori_shared_join!r}"
+            )
+        if (
+            mori_shared_join in ("combine", "dispatch")
+            and self.alt_stream is None
+            and get_moe_a2a_backend().is_mori()
+            and envs.SGLANG_MORI_EP_V2.get()
+            and not self._fuse_shared_experts_inside_sbo
+        ):
+            self.alt_stream = _get_mori_shared_stream()
+            self._mori_shared_join = mori_shared_join
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -2067,18 +2093,30 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
-
-        if (
+        shared_on_alt = (
             hidden_states.shape[0] > 0
             and not sbo_enabled_flag
             and self.num_fused_shared_experts == 0
             and self.alt_stream is not None
             and not is_in_breakable_cuda_graph()
-        ):
+        )
+        if shared_on_alt and self._mori_shared_join == "dispatch":
+            # Keep the shared expert off the routed experts' CUs: join once the
+            # MORI dispatch is done instead of after combine.
+            def _join_shared_hook(dispatcher, dispatch_output):
+                torch.cuda.current_stream().wait_event(shared_event)
+                join_shared_handle.remove()
+
+            join_shared_handle = self.experts.dispatcher.register_post_dispatch_hook(
+                _join_shared_hook
+            )
+
+        final_hidden_states = self.experts(
+            hidden_states=hidden_states,
+            topk_output=topk_output,
+        )
+
+        if shared_on_alt and self._mori_shared_join != "dispatch":
             torch.cuda.current_stream().wait_event(shared_event)
 
         return _scale_routed_and_add_shared(
