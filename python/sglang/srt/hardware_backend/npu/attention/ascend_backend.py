@@ -794,6 +794,11 @@ class AscendAttnBackend(AttentionBackend):
     ):
         pass
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        # The page-table copy width derives from host sequence lengths.
+        return True
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,

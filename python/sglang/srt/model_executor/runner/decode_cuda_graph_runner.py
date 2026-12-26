@@ -297,6 +297,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
     _padded_glue = False
+    # Set in __init__: the glue graph serves an NPU target-verify replay.
+    _npu_target_metadata_glue = False
     # Set in __init__: a speculative verify's checkpoint ids for its replay prep.
     _verify_checkpoint_ids: Optional[torch.Tensor] = None
     _skips_prefilled_inputs = False
@@ -666,6 +668,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "the metadata glue graph."
             )
             enable_metadata_glue = False
+        on_npu = torch.device(model_runner.device).type == "npu"
+        if (
+            enable_metadata_glue
+            and on_npu
+            and (
+                model_runner.is_draft_worker
+                or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
+            )
+        ):
+            # On NPU the glue graph is validated for the target verify replay
+            # only; every other NPU replay mode keeps its eager metadata prep.
+            enable_metadata_glue = False
+        self._npu_target_metadata_glue = enable_metadata_glue and on_npu
         self._metadata_glue = (
             MetadataGlueGraph(self.device) if enable_metadata_glue else None
         )
@@ -687,7 +702,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.device, strict=envs.SGLANG_IS_IN_CI.get()
             )
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
-        self._padded_glue = self._draft_metadata_glue and not self.ragged_verify_mode
+        # A padded NPU target-verify replay carries raw_bs in its glue key (see
+        # _replay_glue_key), so it may reuse a captured prep too.
+        self._padded_glue = (
+            self._draft_metadata_glue and not self.ragged_verify_mode
+        ) or self._npu_target_metadata_glue
 
         # --- capture --------------------------------------------------
         try:
@@ -1662,6 +1681,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
+        # The pre-captured graph serves the unpadded replays of this batch size.
+        glue_key = self._replay_glue_key(glue_key, raw_bs=bs)
         if self._metadata_glue.is_captured(glue_key):
             return
         fb_view = build_replay_fb_view(
@@ -1845,6 +1866,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
+        glue_key = self._replay_glue_key(glue_key, raw_bs=raw_bs)
         staged_slots = self._take_staged_inputs(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
         )
@@ -1982,6 +2004,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_route = (
             self._metadata_glue is not None
             and not self._metadata_glue.disabled
+            and not (self._npu_target_metadata_glue and self.ragged_verify_mode)
             and (raw_bs == bs or (self._padded_glue and 0 < raw_bs < bs))
             and not self.enable_two_batch_overlap
             and self.model_runner.lora_manager is None
@@ -2071,6 +2094,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # runtime mode is IDLE, so IDLE and active DECODE are different python branches
         # and must not share a captured graph.
         return (bs, str(self.capture_forward_mode), actual_mode)
+
+    def _replay_glue_key(self, glue_key: tuple, *, raw_bs: int) -> tuple:
+        """The key of a target-verify replay; the pre-capture and load_batch
+        must build it alike."""
+        if self._npu_target_metadata_glue:
+            # Padding changes host branches, and ragged tiers may share a slot
+            # count; neither may reuse another shape's captured metadata.
+            return glue_key + (raw_bs,)
+        return glue_key
 
     def _take_staged_inputs(
         self,
