@@ -1822,6 +1822,16 @@ class DummyModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         pass  # Nothing to download
 
+    @staticmethod
+    def _process_dummy_weights(module, quant_method):
+        from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        if isinstance(quant_method, (Mxfp4MoEMethod, KTEPWrapperMethod)):
+            quant_method.process_weights_after_loading(module, dummy_weights=True)
+        else:
+            quant_method.process_weights_after_loading(module)
+
     def load_model(
         self,
         *,
@@ -1853,7 +1863,7 @@ class DummyModelLoader(BaseModelLoader):
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
                 if quant_method is not None:
-                    quant_method.process_weights_after_loading(module)
+                    self._process_dummy_weights(module, quant_method)
 
         return model.eval()
 
@@ -4033,6 +4043,7 @@ def load_model_with_cpu_quantization(
 ) -> nn.Module:
     target_device = torch.device(device_config.device)
     quant_config = self.model_quant_config(model_config)
+    is_dummy = isinstance(self, DummyModelLoader)
     with set_default_torch_dtype(model_config.dtype):
         model = _initialize_model(
             model_config,
@@ -4040,7 +4051,7 @@ def load_model_with_cpu_quantization(
             quant_config,
         )
 
-        if not isinstance(self, DummyModelLoader):
+        if not is_dummy:
             _load_validated_weights(model, self._get_all_weights(model_config, model))
 
         for _, module in model.named_modules():
@@ -4052,7 +4063,10 @@ def load_model_with_cpu_quantization(
                 # case where cpu offloading is used, where we will move the
                 # parameters onto device for processing and back off after.
                 with device_loading_context(module, target_device):
-                    quant_method.process_weights_after_loading(module)
+                    if is_dummy:
+                        self._process_dummy_weights(module, quant_method)
+                    else:
+                        quant_method.process_weights_after_loading(module)
 
         model.to(target_device)
 
