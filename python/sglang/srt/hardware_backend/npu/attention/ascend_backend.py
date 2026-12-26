@@ -454,17 +454,7 @@ class AscendAttnBackend(AttentionBackend):
             )
         parallel = get_parallel()
         self.attn_cp_size = parallel.attn_cp_size
-        # Keep masks and non-causal DFlash draft attention on FIA.
-        self.use_flash_attn = (
-            envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
-            and self.attn_cp_size <= 1
-            and not self.use_mla
-            and not self.use_quant_flash_attn
-            and not model_runner.spec_algorithm.is_ngram()
-            and not model_runner.spec_algorithm.is_dflash_family()
-            and not model_runner.is_hybrid_swa
-            and not model_runner.model_config.has_attention_sinks
-        )
+        self.use_flash_attn = self._can_use_flash_attn(model_runner)
         if self.use_flash_attn:
             from sgl_kernel_npu.operators.attention import (
                 flash_attn,
@@ -684,6 +674,19 @@ class AscendAttnBackend(AttentionBackend):
         if self.dllm_config is not None:
             self.is_dllm_model = True
             self.dllm_block_size = self.dllm_config.block_size
+
+    def _can_use_flash_attn(self, model_runner: ModelRunner) -> bool:
+        # Keep masks and non-causal DFlash draft attention on FIA.
+        return (
+            envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get()
+            and self.attn_cp_size <= 1
+            and not self.use_mla
+            and not self.use_quant_flash_attn
+            and not model_runner.spec_algorithm.is_ngram()
+            and not model_runner.spec_algorithm.is_dflash_family()
+            and not model_runner.is_hybrid_swa
+            and not model_runner.model_config.has_attention_sinks
+        )
 
     def _init_dspark_ragged_verify(self, model_runner: ModelRunner) -> None:
         hf_config = model_runner.model_config.hf_config
