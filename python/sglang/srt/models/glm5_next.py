@@ -20,6 +20,7 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.kernels.ops.layernorm.mhc import prewarm_mhc_pre
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import (
@@ -159,6 +160,8 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -2544,6 +2547,57 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
+
+    def precompile_kernels_after_loading(self) -> None:
+        if (
+            not _is_cuda
+            or self.model is None
+            or not self.config.mhc
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+            or get_device().device != "cuda"
+        ):
+            return
+
+        disagg = get_disagg()
+        if disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch:
+            return
+
+        parallel = get_parallel()
+        # Eager prefills in these deployments can reach splits outside graph capture.
+        if not (
+            parallel.enable_prefill_cp
+            or parallel.pp_size > 1
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        ):
+            return
+
+        if self.model.start_layer == self.model.end_layer:
+            return
+        layer = self.model.layers[self.model.start_layer]
+        if layer.hc_attn_fn.is_meta:
+            return
+
+        # The load hook bypasses the decoder's forward-time CPU weight onload.
+        device = torch.device("cuda", torch.cuda.current_device())
+        prewarm_mhc_pre(
+            residual=torch.zeros(
+                (1, self.config.hc_mult, self.config.hidden_size),
+                dtype=torch.bfloat16,
+                device=device,
+            ),
+            fn=layer.hc_attn_fn.detach().to(device),
+            hc_scale=layer.hc_attn_scale.detach().to(device),
+            hc_base=layer.hc_attn_base.detach().to(device),
+            rms_eps=self.config.rms_norm_eps,
+            hc_pre_eps=self.config.hc_eps,
+            hc_sinkhorn_eps=self.config.hc_eps,
+            hc_post_mult_value=_MHC_POST_MULT_VALUE,
+            sinkhorn_repeat=self.config.hc_sinkhorn_iters,
+            n_splits=1,
+            n_splits_pre=32,
+            norm_weight=layer.input_layernorm.weight.detach().to(device),
+            norm_eps=layer.input_layernorm.variance_epsilon,
+        )
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:
