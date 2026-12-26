@@ -58,6 +58,26 @@ class _FakeTokenizer:
         return "".join(ID_TO_TEXT[int(i)] for i in ids)
 
 
+class _SpecialTokenizer(_FakeTokenizer):
+    """Hides EOS and the tool-call marker the way a fast HF tokenizer does. Like
+    transformers 5, `all_special_ids` leaves out the marker."""
+
+    is_fast = True
+    eos_token_id = EOS_ID
+    all_special_ids = [EOS_ID]
+    special = {EOS_ID: "<|im_end|>", TOOL_CALL_ID: "<|tool|>"}
+
+    def decode(
+        self, ids, skip_special_tokens=False, spaces_between_special_tokens=True
+    ):
+        return "".join(
+            ("" if skip_special_tokens else self.special[int(i)])
+            if int(i) in self.special
+            else ID_TO_TEXT[int(i)]
+            for i in ids
+        )
+
+
 class _MockTokenizerForNormalize:
     """Mock tokenizer for normalize() - returns char-count as token list."""
 
@@ -74,9 +94,11 @@ def _make_req(
     ignore_stop_in_reasoning=False,
     require_reasoning=False,
     initial_reasoning_state=None,
+    skip_special_tokens=True,
 ):
     sp = SamplingParams(
         max_new_tokens=1000,
+        skip_special_tokens=skip_special_tokens,
         stop=stop,
         stop_regex=stop_regex,
         ignore_stop_in_reasoning=ignore_stop_in_reasoning,
@@ -382,6 +404,119 @@ class TestStopStrSpeculative(unittest.TestCase):
             ),
             "",
         )
+
+    # --- special tokens hidden from the client ---
+    def _respond(self, ids, *, step, no_stop_trim=False, **kwargs):
+        """Commit `ids` `step` at a time; return the request and the text the
+        client receives."""
+        from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+
+        req = _make_req([], **kwargs)
+        req.tokenizer = _SpecialTokenizer()
+        for i in range(0, len(ids), step):
+            accepted = ids[i : i + step]
+            req.output_ids.extend(accepted)
+            req.update_finish_state(len(accepted))
+            if req.finished():
+                break
+        reason = req.finished_reason.to_json() if req.finished() else None
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        out = DetokenizerManager.trim_matched_stop(
+            stub, list(req.output_ids_through_stop), reason, no_stop_trim
+        )
+        text = req.tokenizer.decode(
+            out, skip_special_tokens=req.sampling_params.skip_special_tokens
+        )
+        return req, DetokenizerManager.trim_matched_stop(
+            stub, text, reason, no_stop_trim
+        )
+
+    def test_stop_inside_hidden_special_token_is_ignored(self):
+        """A stop that matches only part of a hidden token must neither end the
+        generation nor remove text the client can see."""
+        dots = [61] * 8
+        for stop in (
+            {"stop_regex": [r"\b"]},
+            {"stop_regex": ["[a-z]+"]},
+            {"stop": ["im"]},
+        ):
+            for step in (1, 4, 9):
+                for no_stop_trim in (False, True):
+                    with self.subTest(stop=stop, step=step, no_stop_trim=no_stop_trim):
+                        req, text = self._respond(
+                            dots + [EOS_ID],
+                            step=step,
+                            no_stop_trim=no_stop_trim,
+                            **stop,
+                        )
+                        self.assertEqual(text, "." * 8)
+                        self.assertEqual(req.finished_reason.matched, EOS_ID)
+
+        # The first visible letter stops the output, not the marker before it.
+        for step in (1, 5):
+            req, text = self._respond(
+                [61, TOOL_CALL_ID, 61, 62, 61], step=step, stop_regex=["[a-z]+"]
+            )
+            self.assertEqual((text, req.finished_len), ("..", 4))
+
+    def test_stop_naming_hidden_special_token_still_stops(self):
+        """`stop=["<|tool|>"]` must keep working while the token is hidden, and
+        trimming removes only the visible part of the match."""
+        ids = [70, 71, TOOL_CALL_ID, 61, 62]
+        for stop, trimmed, kept in (
+            ({"stop": ["<|tool|>"]}, "XY", "XY"),
+            ({"stop": ["Y<|tool|>"]}, "X", "XY"),
+            ({"stop_regex": [r"Y?<\|tool\|>"]}, "X", "XY"),
+            ({"stop_regex": [r"<\|tool\|>\."]}, "XY", "XY."),
+        ):
+            for step in (1, 5):
+                with self.subTest(stop=stop, step=step):
+                    req, text = self._respond(ids, step=step, **stop)
+                    self.assertEqual(text, trimmed)
+                    self.assertEqual(req.finished_len, 4 if "." in kept else 3)
+                    _, text = self._respond(ids, step=step, no_stop_trim=True, **stop)
+                    self.assertEqual(text, kept)
+
+    def test_stop_spanning_hidden_special_token(self):
+        # The client reads "XY"; the hidden marker between them is not text.
+        for stop in ({"stop": ["XY"]}, {"stop_regex": ["XY"]}):
+            for step in (1, 5):
+                with self.subTest(stop=stop, step=step):
+                    req, text = self._respond(
+                        [61, 70, TOOL_CALL_ID, 71, 62], step=step, **stop
+                    )
+                    self.assertEqual((text, req.finished_len), (".", 4))
+
+        req = _make_req([61, 70, TOOL_CALL_ID], stop=["XY"])
+        req.tokenizer = _SpecialTokenizer()
+        self.assertTrue(req.check_match_stop_str_prefix())
+
+    def test_visible_special_tokens_match_as_text(self):
+        # skip_special_tokens=False sends the marker, so its text can match.
+        req, text = self._respond(
+            [61, TOOL_CALL_ID, 61],
+            step=1,
+            stop_regex=["[a-z]+"],
+            skip_special_tokens=False,
+        )
+        self.assertEqual((text, req.finished_len), (".<|", 2))
+
+    def test_accepted_len_preview_agrees_with_finish(self):
+        accepted = [61, TOOL_CALL_ID, 61, 62, 61]
+        for stop, expected in (
+            ({"stop_regex": ["[a-z]+"]}, 4),
+            ({"stop": ["<|tool|>"]}, 2),
+            ({"stop": ["tool"]}, None),
+        ):
+            with self.subTest(stop=stop):
+                req = _make_req([], **stop)
+                req.tokenizer = _SpecialTokenizer()
+                self.assertEqual(req.find_str_stop_accepted_len(accepted), expected)
+                req.output_ids.extend(accepted)
+                req.update_finish_state(len(accepted))
+                self.assertEqual(req.finished_len, expected)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,19 @@ from concurrent.futures import Future
 from enum import Enum, auto
 from functools import cached_property
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -66,6 +78,7 @@ from sglang.srt.managers.req_types import (
     get_return_hidden_states_mode,
     media_kv_namespace_identities,
 )
+from sglang.srt.managers.stop_text import StopMatch, StopText
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     CacheRequestHandle,
@@ -1461,56 +1474,51 @@ class Req(ReqDllmMixin):
             token_window = accepted_list[start - prev_len :]
         first_count = max(1, len(token_window) - new_len + 1)
         for token_count in range(first_count, len(token_window) + 1):
-            text = self.tokenizer.decode(token_window[:token_count])
+            text = self._stop_text(token_window[:token_count])
             accepted_count = (start + token_count) - prev_len
-            if stop_strs and any(s in text for s in stop_strs):
+            if stop_strs and any(text.find_str(s) is not None for s in stop_strs):
                 return accepted_count
             if stop_regex_strs:
                 try:
-                    if any(re.search(p, text) is not None for p in stop_regex_strs):
+                    if any(text.find_regex(p) is not None for p in stop_regex_strs):
                         return accepted_count
                 except (re.error, RecursionError):
                     return accepted_count
         return None
 
-    def tail_str(self, new_accepted_len: int = 1) -> str:
+    def _stop_text(self, token_ids: Sequence[int]) -> StopText:
+        return StopText(
+            self.tokenizer,
+            token_ids,
+            skip_special_tokens=self.sampling_params.skip_special_tokens,
+            spaces_between_special_tokens=self.sampling_params.spaces_between_special_tokens,
+        )
+
+    def _stop_tail_text(self, new_accepted_len: int = 1) -> Optional[StopText]:
         # Check stop strings and stop regex patterns together
         if (
             len(self.sampling_params.stop_strs) == 0
             and len(self.sampling_params.stop_regex_strs) == 0
         ):
-            return ""
+            return None
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
         if tail_len <= 0:
-            return ""
-        return self.tokenizer.decode(self.output_ids[-tail_len:])
+            return None
+        return self._stop_text(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
             return False
 
-        tail_str = self.tail_str()
-
-        # Early return if tail_str is empty
-        if not tail_str:
+        tail = self._stop_tail_text()
+        if tail is None:
             return False
-
-        for stop_str in self.sampling_params.stop_strs:
-            if not stop_str:
-                continue
-            # Check if stop_str is contained in tail_str (fastest check first)
-            if stop_str in tail_str:
-                return True
-
-            # Check if tail_str suffix matches stop_str prefix
-            # Only check if stop_str is not empty, it's for stream output
-            min_len = min(len(tail_str), len(stop_str))
-            for i in range(1, min_len + 1):
-                if tail_str[-i:] == stop_str[:i]:
-                    return True
-
-        return False
+        return any(
+            tail.ends_with_prefix_of(stop_str)
+            for stop_str in self.sampling_params.stop_strs
+            if stop_str
+        )
 
     def get_stop_token_ids(self) -> frozenset[int]:
         """Resolve and cache token-stop membership for finishing and min-length masking."""
@@ -1551,126 +1559,91 @@ class Req(ReqDllmMixin):
 
         return False
 
-    def _locate_str_stop_match(
+    def _locate_stop_match(
         self,
         new_accepted_len: int,
-        *,
-        tail_str: str,
-        stop_str: Optional[str] = None,
-        stop_regex: Optional[str] = None,
-        full_window_matched: bool = True,
-    ) -> Optional[Tuple[int, str, int]]:
-        """Map a matched stop string/regex to (finished_len, matched_text, trim_suffix_len)."""
-
-        def find_match(text: str) -> Optional[Tuple[str, int]]:
-            if stop_str is not None:
-                pos = text.find(stop_str)
-                if pos == -1:
-                    return None
-                return stop_str, len(text) - (pos + len(stop_str))
-            match = re.search(stop_regex, text)
-            if match is None:
-                return None
-            return match.group(0), len(text) - match.end()
-
-        tail_len = self._stop_match_tail_len(new_accepted_len)
-        if tail_len <= 0:
-            return None
-        start = len(self.output_ids) - tail_len
-        token_window = self.output_ids[start:]
+        tail_match: Optional[StopMatch],
+        find_match: Callable[[StopText], Optional[StopMatch]],
+    ) -> Optional[Tuple[int, StopMatch]]:
+        """Return the earliest (finished_len, match) among the newly accepted
+        tokens. `tail_match` is the match in the full tail window."""
+        token_window = self.output_ids[-self._stop_match_tail_len(new_accepted_len) :]
+        start = len(self.output_ids) - len(token_window)
 
         # Old prefixes were checked in the previous step.
         for token_count in range(
             max(1, len(token_window) - new_accepted_len + 1), len(token_window)
         ):
-            hit = find_match(self.tokenizer.decode(token_window[:token_count]))
-            if hit is not None:
-                matched_text, suffix_len = hit
-                return start + token_count, matched_text, suffix_len
+            match = find_match(self._stop_text(token_window[:token_count]))
+            if match is not None:
+                return start + token_count, match
 
-        if not full_window_matched:
+        if tail_match is None:
             return None
-        # The full tail window is already known to match by the caller.
-        hit = find_match(tail_str)
-        if hit is None:
-            return None
-        matched_text, suffix_len = hit
-        return len(self.output_ids), matched_text, suffix_len
+        return len(self.output_ids), tail_match
 
     def _check_str_based_finish(self, new_accepted_len: int = 1):
-        if (
-            len(self.sampling_params.stop_strs) > 0
-            or len(self.sampling_params.stop_regex_strs) > 0
-        ):
-            tail_str = self.tail_str(new_accepted_len)
-            if not tail_str:
-                return False
+        tail = self._stop_tail_text(new_accepted_len)
+        if tail is None or not tail.raw:
+            return False
 
-            # Check stop strings
-            if len(self.sampling_params.stop_strs) > 0:
-                for stop_str in self.sampling_params.stop_strs:
-                    if stop_str in tail_str:
-                        match = self._locate_str_stop_match(
-                            new_accepted_len, tail_str=tail_str, stop_str=stop_str
-                        )
-                        if match is not None:
-                            finished_len, _, suffix_len = match
-                            self.finished_reason = FINISH_MATCHED_STR(
-                                matched=stop_str, trim_suffix_len=suffix_len
-                            )
-                            self.finished_len = finished_len
-                            return True
+        # Check stop strings
+        for stop_str in self.sampling_params.stop_strs:
+            tail_match = tail.find_str(stop_str)
+            if tail_match is None:
+                continue
+            located = self._locate_stop_match(
+                new_accepted_len, tail_match, lambda text: text.find_str(stop_str)
+            )
+            self.finished_len, match = located
+            self.finished_reason = FINISH_MATCHED_STR(
+                matched=stop_str,
+                matched_text=match.text,
+                trim_suffix_len=match.suffix_len,
+            )
+            return True
 
-            # Check stop regex
-            if len(self.sampling_params.stop_regex_strs) > 0:
-                for stop_regex_str in self.sampling_params.stop_regex_strs:
-                    # Seatbelt, not validation: patterns are checked at ingress
-                    # (Python's `normalize`, or the rust server's stricter
-                    # `stop_regex_bound`). This runs per decode step on the hot
-                    # path, so an `re.error` escaping here would take the whole
-                    # scheduler down over one malformed request. Fail that request
-                    # instead.
-                    try:
-                        matched = re.search(stop_regex_str, tail_str)
-                    except (re.error, RecursionError) as e:
-                        logger.warning(
-                            "req %s: invalid stop_regex %r (%s); aborting the request",
-                            self.rid,
-                            stop_regex_str,
-                            e,
-                        )
-                        self.finished_reason = FINISH_ABORT(
-                            f"invalid stop_regex {stop_regex_str!r}: {e}",
-                            HTTPStatus.BAD_REQUEST,
-                            "BadRequestError",
-                        )
-                        break
-                    if matched:
-                        match = self._locate_str_stop_match(
-                            new_accepted_len,
-                            tail_str=tail_str,
-                            stop_regex=stop_regex_str,
-                        )
-                    elif new_accepted_len > 1:
-                        # An end-anchored pattern can match after a token
-                        # accepted mid-step but not after the last one.
-                        match = self._locate_str_stop_match(
-                            new_accepted_len,
-                            tail_str=tail_str,
-                            stop_regex=stop_regex_str,
-                            full_window_matched=False,
-                        )
-                    else:
-                        match = None
-                    if match is not None:
-                        finished_len, matched_text, suffix_len = match
-                        self.finished_reason = FINISHED_MATCHED_REGEX(
-                            matched=stop_regex_str,
-                            matched_text=matched_text,
-                            trim_suffix_len=suffix_len,
-                        )
-                        self.finished_len = finished_len
-                        return True
+        # Check stop regex
+        for stop_regex_str in self.sampling_params.stop_regex_strs:
+            # Seatbelt, not validation: patterns are checked at ingress
+            # (Python's `normalize`, or the rust server's stricter
+            # `stop_regex_bound`). This runs per decode step on the hot
+            # path, so an `re.error` escaping here would take the whole
+            # scheduler down over one malformed request. Fail that request
+            # instead.
+            try:
+                tail_match = tail.find_regex(stop_regex_str)
+            except (re.error, RecursionError) as e:
+                logger.warning(
+                    "req %s: invalid stop_regex %r (%s); aborting the request",
+                    self.rid,
+                    stop_regex_str,
+                    e,
+                )
+                self.finished_reason = FINISH_ABORT(
+                    f"invalid stop_regex {stop_regex_str!r}: {e}",
+                    HTTPStatus.BAD_REQUEST,
+                    "BadRequestError",
+                )
+                break
+            if tail_match is None and new_accepted_len <= 1:
+                continue
+            # Without a tail match, an end-anchored pattern can still match after
+            # a token accepted mid-step.
+            located = self._locate_stop_match(
+                new_accepted_len,
+                tail_match,
+                lambda text: text.find_regex(stop_regex_str),
+            )
+            if located is None:
+                continue
+            self.finished_len, match = located
+            self.finished_reason = FINISHED_MATCHED_REGEX(
+                matched=stop_regex_str,
+                matched_text=match.text,
+                trim_suffix_len=match.suffix_len,
+            )
+            return True
 
         return False
 
