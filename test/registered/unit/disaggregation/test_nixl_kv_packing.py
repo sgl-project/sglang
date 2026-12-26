@@ -251,7 +251,6 @@ class TestPackedKVSenderGatherOnDevice(CustomTestCase):
                     gpu_id=0,
                     size_bytes=1 << 20,
                     register_memory=Mock(return_value="key"),
-                    await_handles=Mock(),
                 )
             src_ptrs = [pool.data_ptr() for pool in pools]
             # Both halves of the source heads: a prefill rank feeding two decode ranks.
