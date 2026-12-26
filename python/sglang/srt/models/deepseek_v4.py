@@ -1249,6 +1249,8 @@ class MqaAttentionBase(nn.Module):
         quantization into its epilogue. Not known until wo_b's weights load."""
         # Test harnesses stand non-module objects in for wo_b, so the fetch must
         # tolerate a missing quant_method (isinstance(None, ...) is False).
+        if getattr(self.wo_b, "dsv41_mxfp4", None) is not None:
+            return False
         quant_method = getattr(self.wo_b, "quant_method", None)
         # Fp8LinearMethod sets `block_fp8_mxfp8_ready` on the layer while its
         # weights load, only under the method's `block_fp8_as_mxfp8` gate.
@@ -1400,6 +1402,7 @@ class MqaAttentionBase(nn.Module):
         if (
             _is_cuda
             and self.is_dsv41
+            and getattr(self.wq_b, "dsv41_mxfp4", None) is None
             and get_platform().is_blackwell
             and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
             and q.ndim == 2
@@ -1839,6 +1842,7 @@ class MQALayer(MqaAttentionBase):
             method = getattr(linear, "quant_method", None)
             return bool(
                 linear is not None
+                and getattr(linear, "dsv41_mxfp4", None) is None
                 and getattr(method, "mxfp8_dense_backend", None)
                 in (
                     Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL,
@@ -5655,6 +5659,34 @@ class DeepseekV4ForCausalLM(
 
         if is_nextn:
             return
+        if _is_cuda and envs.SGLANG_OPT_DSV41_MXFP4_DENSE.get():
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.layers.quantization.dsv41_mxfp4 import (
+                refresh_side_weight,
+                target_projections,
+            )
+
+            # Pack after MegaAttention's query-row permutation. Preserve
+            # graph pointers on reload.
+            packed_count = packed_bytes = 0
+            for i in range(self.model.start_layer, self.model.end_layer):
+                layer = self.model.layers[i]
+                for linear in target_projections(layer):
+                    refresh_side_weight(
+                        linear,
+                        sm=get_platform().device_sm,
+                        batch_invariant=is_batch_invariant_mode_enabled(),
+                    )
+                    if linear.dsv41_mxfp4 is not None:
+                        packed_count += 1
+                        packed_bytes += sum(t.nbytes for t in linear.dsv41_mxfp4)
+                layer.self_attn.__dict__.pop("use_flashinfer_mxfp8_wo_b", None)
+                layer.self_attn.__dict__.pop("_accepts_mxfp8_swizzled_input", None)
+            log_info_on_rank0(
+                logger,
+                f"DSV4.1 target MXFP4 packed {packed_count} projections "
+                f"({packed_bytes / 2**20:.2f} MiB on this rank)",
+            )
         load_gate_basis = getattr(self.quant_config, "load_engram_gate_basis", None)
         if load_gate_basis is not None:
             load_gate_basis(self.config, self.model)

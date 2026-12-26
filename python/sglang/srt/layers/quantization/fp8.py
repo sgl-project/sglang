@@ -1673,6 +1673,19 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        packed = layer.__dict__.get("dsv41_mxfp4")
+        if (
+            packed is not None
+            and isinstance(x, torch.Tensor)
+            and x.ndim == 2
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and bias is None
+        ):
+            from sglang.srt.layers.quantization.dsv41_mxfp4 import linear_mxfp4
+
+            return linear_mxfp4(x, packed)
+
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,

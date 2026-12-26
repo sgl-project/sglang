@@ -211,6 +211,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_OPT_DSV41_MXFP4_DENSE` | Enable experimental MXFP4 weights and activations on eligible DeepSeek-V4.1-Flash target projections with SM107, attention TP 1 and FlashInfer MXFP8. Keeps the original weights for fallback. This increases memory usage and can change accuracy. Disabled in batch-invariant mode. | `false` |
 | `SGLANG_INT4_WEIGHT` | Enable INT4 weight quantization | `false` |
 | `SGLANG_FORCE_FP8_MARLIN` | Force using FP8 MARLIN kernels even if other FP8 kernels are available | `false` |
 | `SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN` | Quantize q_b_proj from BF16 to FP8 when launching DeepSeek NVFP4 checkpoint | `false` |
