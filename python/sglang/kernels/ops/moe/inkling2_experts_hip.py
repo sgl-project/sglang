@@ -379,6 +379,13 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     return GemmConfig(128, 128, 128, 1, 4, 1)
 
 
+def _fit_tile(tile, size, floor):
+    """The largest power-of-two fraction of tile (at least floor) that divides size."""
+    while tile > floor and size % tile:
+        tile //= 2
+    return tile
+
+
 def activation_dtype(weight_dtype):
     """The dtype expert_gemm takes the fake-quantized activations in."""
     return (
@@ -450,9 +457,12 @@ def expert_gemm(
         return out.unsqueeze(0)
     cfg = config or default_config(rows, num_experts, nvfp4, mfma_order)
     if config is None:
-        # Inkling-2-Mini's w2 is 1152 wide (9 x 128): halve BK until it divides K
-        while width % cfg.bk and cfg.bk > 64:
-            cfg = cfg._replace(bk=cfg.bk // 2)
+        # Tiles narrower than the sweeps' widths (Inkling-2-Mini's w2 is 1152 = 9 x 128;
+        # 288 columns per rank at moe_tp 8) shrink until they divide.
+        # Floors: BK spans whole MXFP8/NVFP4 scale blocks (32), BN one MFMA tile (16).
+        cfg = cfg._replace(
+            bk=_fit_tile(cfg.bk, width, 32), bn=_fit_tile(cfg.bn, out_size, 16)
+        )
     assert width % cfg.bk == 0 and out_size % cfg.bn == 0
     # The largest split of at most cfg.split_k that divides the K tiles evenly.
     tiles = width // cfg.bk
