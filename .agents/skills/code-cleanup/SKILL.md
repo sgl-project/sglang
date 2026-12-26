@@ -1,6 +1,6 @@
 ---
 name: code-cleanup
-description: Audit, simplify or review SGLang production code using lessons from cleanup PRs, RFCs and reverts. Use for behavior-preserving refactors, dead code removal, kernel or dispatch deduplication, redundant flags and environment variables, compatibility shims, misplaced modules, hardware gates and feature or backend retirement. Covers evidence for numerical, performance and test parity.
+description: Simplify SGLang code (dead code, shims, flags/envs, dedup, retirement) with parity evidence.
 ---
 
 # Code Cleanup
