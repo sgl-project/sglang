@@ -228,8 +228,8 @@ from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     materialize_image_gpu,
+    num_image_tokens,
     unpack_patches,
 )
 from sglang.srt.runtime_context import (
@@ -251,6 +251,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import async_h2d_tensor
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
@@ -5334,7 +5335,11 @@ class DeepseekV4ForCausalLM(
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature, device=device)
+            pixels = (
+                async_h2d_tensor(item.feature, device)
+                if isinstance(item.feature, torch.Tensor)
+                else torch.as_tensor(item.feature, device=device)
+            )
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
             if plan is not None:
                 patches = materialize_image_gpu(pixels, plan).to(dtype)
@@ -5344,14 +5349,18 @@ class DeepseekV4ForCausalLM(
                 patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
             r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
+            rows, cols = (h + r - 1) // r, (w + r - 1) // r
+            hidden_size = self.config.hidden_size
             span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
+                (num_image_tokens(rows, cols), hidden_size), device=device, dtype=dtype
             )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
+            # Each row ends in a newline. Slicing the grid avoids the host
+            # synchronization from nonzero on CUDA boolean masks.
+            span[0] = self.image_start
+            grid = span[1:-1].view(rows, cols + 1, hidden_size)
+            grid[:, :cols].copy_(features.reshape(rows, cols, hidden_size))
+            grid[:, cols] = self.image_newline
+            span[-1] = self.image_end
             spans.append(span)
         return spans
 

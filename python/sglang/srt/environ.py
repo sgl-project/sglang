@@ -829,6 +829,11 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
+    # Minimum active prefill extend tokens required to overlap launching the
+    # next non-eager disaggregated prefill batch; smaller active batches or
+    # eager next batches drain first so completed KV transfers do not wait
+    # behind CPU launch overhead (0 = always overlap unless disabled above).
+    SGLANG_OPT_DISAGG_PREFILL_OVERLAP_MIN_TOKENS = EnvInt(0)
     # Force-enable the WAR (write-after-read) barrier for the overlap and PP schedulers
     # off CUDA (e.g. ROCm); it is always on on CUDA or with --enable-unified-memory.
     SGLANG_ENABLE_WAR_BARRIER = EnvBool(False)
