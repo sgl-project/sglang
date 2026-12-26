@@ -225,6 +225,24 @@ def log_to_jsonl_file(data, file_path="performance_metrics.jsonl", tag=""):
         print(f"Error writing to JSONL file: {e}")
 
 
+def _assign_client_sub_questions(sub_question_inputs, client_total_rounds):
+    followup_counts = tuple(
+        max(total_rounds - 1, 0) for total_rounds in client_total_rounds
+    )
+    required = sum(followup_counts)
+    if len(sub_question_inputs) < required:
+        raise ValueError(
+            f"Expected at least {required} sub-question samples, "
+            f"got {len(sub_question_inputs)}"
+        )
+    assigned = []
+    offset = 0
+    for count in followup_counts:
+        assigned.append(tuple(sub_question_inputs[offset : offset + count]))
+        offset += count
+    return tuple(assigned)
+
+
 class ReadyQueue:
     """
     Thread-safe queue that can pop requests in different orders based on given policy.
@@ -338,7 +356,7 @@ class WorkloadGenerator:
 
         num_sub_questions = sum(max(t - 1, 0) for t in self.client_total_rounds)
 
-        self.sub_question_inputs = sample_random_requests(
+        sub_question_inputs = sample_random_requests(
             input_len=sub_question_input_length,
             output_len=args.output_length,
             num_prompts=max(num_sub_questions, 1),
@@ -347,6 +365,9 @@ class WorkloadGenerator:
             dataset_path=args.dataset_path,
             random_sample=not args.disable_random_sample,
             return_text=False,
+        )
+        self.client_sub_questions = _assign_client_sub_questions(
+            sub_question_inputs, self.client_total_rounds
         )
 
         if self.api_format == "openai":
@@ -535,7 +556,7 @@ class WorkloadGenerator:
 
                 client_total = self.client_records[client_id]["total_rounds"]
                 if self.client_records[client_id]["round"] < client_total:
-                    sub_q = self.sub_question_inputs.pop()
+                    sub_q = self.client_sub_questions[client_id][current_round]
                     if self.api_format == "openai":
                         # Append sub-question as a new user message
                         sub_q_text = self.tokenizer.decode(list(sub_q.prompt))
