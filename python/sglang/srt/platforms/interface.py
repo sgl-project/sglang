@@ -77,6 +77,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
+    ``blocking_d2h_copy``: a device-to-host copy blocks the thread that issues
+    it, so the overlap scheduler issues result readback from a worker thread.
+    Read for out-of-tree platforms; in-tree devices decide from the hardware
+    mode (NVIDIA Confidential Computing).
     ``supported_speculative_algorithms``: canonical uppercase names of the
     built-in algorithms accepted by the default ``supports_speculative_algorithm`` hook.
     """
@@ -89,6 +93,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_megakernel: bool = False
     supports_flashinfer: bool = False
     prefill_only_noop_kv_pool: bool = False
+    blocking_d2h_copy: bool = False
     supported_speculative_algorithms: frozenset[str] = frozenset()
 
 
