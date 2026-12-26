@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed
 
-from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
+from sglang.srt.configs.model_config import (
+    AttentionArch,
+    dsa_kv_source_layers,
+    is_deepseek_dsa,
+)
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
@@ -55,7 +59,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -65,7 +75,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import async_d2h, is_npu
+from sglang.srt.utils.device import async_d2h, is_cuda, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -206,6 +216,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_auto_fence_output_recv: bool = False
     _pp_layout_launch_seq: int = 0
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
@@ -1084,6 +1095,12 @@ class SchedulerPPMixin:
             pp_spec_stable_rows_enabled()
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
+        )
+        self._pp_auto_fence_output_recv = (
+            not envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.is_set()
+            and is_cuda()
+            and attention_backends()[1] == "flashinfer"
+            and self.model_config.attention_arch == AttentionArch.MLA
         )
         self._pp_prefill_result_async_d2h = (
             envs.SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H.get()
@@ -2229,12 +2246,14 @@ class SchedulerPPMixin:
                 )
                 return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
-                # An early recv spins on an SM and can stall or hang kernels that need every SM
-                # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
+                # A relay recv can also launch a TP all-gather. Keep both behind
+                # this stage's forward to avoid a cross-stream deadlock (#60406).
                 if (
-                    envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
+                    (
+                        self._pp_auto_fence_output_recv
+                        or envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
+                    )
                     and get_parallel().pp_async_batch_depth == 0
-                    and self.pp_group.is_first_rank
                     and not self._pp_spec_relay
                     and self.launch_event is not None
                 ):
