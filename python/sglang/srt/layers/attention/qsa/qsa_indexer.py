@@ -303,18 +303,17 @@ class QSAIndexer(MultiPlatformOp):
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
         if _is_npu:
             from sgl_kernel_npu.operators.indexer import qsa_compress_group_slots
-            from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
+
+            from sglang.srt.hardware_backend.npu.attention.qsa import (
+                store_compressed_keys,
+            )
 
             # [NPU QSA block path] Pool each group and cache one key per block.
             pooled, first = qsa_compress_group_slots(
                 source_keys, source_rope, group_locs
             )
             k = self.normalize_compressed_keys(pooled, self._rope_from_matrix(first))
-            qsa_store_cache_rows(
-                compressed_buffer.unsqueeze(1),
-                write_locs,
-                k.to(compressed_buffer.dtype),
-            )
+            store_compressed_keys(compressed_buffer, write_locs, k)
             return
         qsa_index_k_compress_store(
             source_keys.reshape(source_keys.shape[0], -1)

@@ -98,14 +98,21 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
 
     profile = parse_qsa_profile(hf_config)
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
-        # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
         platform = get_platform()
-        if not (
+        if platform.is_npu:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if not is_npu_arch35():
+                raise ValueError(
+                    "--qsa-indexer-dtype fp8_e4m3 requires Ascend A5 on NPU"
+                )
+        elif not (
             platform.is_cuda
             and (platform.is_sm90 or platform.is_sm100 or platform.is_sm120)
         ):
             raise ValueError(
-                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU"
+                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU "
+                "or Ascend A5"
             )
         if profile is None:
             raise ValueError(
@@ -188,6 +195,10 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
 
             if supports_npu_qsa_block_path(profile):
                 overrides["page_size"] = 128
+            elif cfg.qsa_indexer_dtype == "fp8_e4m3":
+                raise ValueError(
+                    "--qsa-indexer-dtype fp8_e4m3 requires the NPU QSA block path"
+                )
         logger.info(
             "Setting page size to %d for compressed QSA "
             "(full//ratio compressed addressing).",

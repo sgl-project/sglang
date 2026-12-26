@@ -94,12 +94,15 @@ class QSATokenToKVPool(HybridLinearKVPool):
         num_layers: int,
         compressed_dtype: torch.dtype = torch.bfloat16,
     ) -> int:
-        """Per-token QSA index-cache cost: compressed keys only;
+        """Per-token QSA index-cache cost including any shared K descales;
         the per-request pending ring is budgeted with the other per-request buffers."""
         index_k_bytes = _index_k_bytes(
             kv_heads=kv_heads, head_dim=head_dim, dtype=compressed_dtype
         )
-        return index_k_bytes // compress_ratio * num_layers
+        cost = index_k_bytes // compress_ratio * num_layers
+        if _is_npu and compressed_dtype == torch.float8_e4m3fn:
+            cost += kv_heads * torch.float32.itemsize // compress_ratio
+        return cost
 
     def __init__(
         self,
@@ -137,6 +140,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
             )
         # super().__init__ computes mem_usage via the overridden get_kv_size_bytes,
         # so the QSA buffers get placeholders first; mem_usage is recomputed last.
+        self.qsa_k_descale = None
         self.qsa_key_state_buffer_pool = []
         self.qsa_compressed_k_buffer_pool = []
         self.qsa_rope_position_buffer = torch.empty(0)
@@ -255,6 +259,16 @@ class QSATokenToKVPool(HybridLinearKVPool):
                 dtype=self.qsa_compressed_dtype,
                 device=device,
             )
+        # Plain E4M3 casts use unit descales. Share one read-only paged
+        # tensor across all layers and batches, including captured graphs.
+        if _is_npu and self.qsa_compressed_dtype == torch.float8_e4m3fn:
+            self.qsa_k_descale = torch.ones(
+                self.qsa_compressed_capacity // self.qsa_compressed_page_size,
+                self.qsa_compressed_page_size,
+                self.qsa_index_kv_heads,
+                dtype=torch.float32,
+                device=device,
+            )
         self.qsa_compressed_k_buffer_pool = [
             self.qsa_compressed_flat[layer_offset].view(
                 self.qsa_compressed_capacity,
@@ -369,4 +383,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
             )
             + self.qsa_rope_position_buffer.numel() * 8
         )
+        if self.qsa_k_descale is not None:
+            qsa_k_size += self.qsa_k_descale.nbytes
         return k_size + qsa_k_size, v_size
