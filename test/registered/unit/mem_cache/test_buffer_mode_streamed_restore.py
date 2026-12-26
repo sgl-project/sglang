@@ -23,6 +23,7 @@ from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
+    EvictParams,
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -683,10 +684,10 @@ class TestBufferModeStreamedRestore(
         busy_ticks = [False, False]
         real_has_slot = cons.has_free_load_back_slot
 
-        def _throttled_slot():
+        def _throttled_slot(*args, **kwargs):
             if busy_ticks:
                 return busy_ticks.pop()
-            return real_has_slot()
+            return real_has_slot(*args, **kwargs)
 
         req_id = CacheRequestHandle("stream-defer-slot", 0)
         with mock.patch.object(
@@ -1235,6 +1236,313 @@ class TestBufferModeStreamedRestore(
         self.assertTrue(torch.equal(got_k, expected_full[0]))
         self.assertTrue(torch.equal(got_v, expected_full[1]))
         self._assert_clean_idle(cons, avail0)
+
+    def test_producer_slot_gating_prevents_stream_and_admission_ring_wrap(self):
+        """Intermediate stream chunks reserve one producer slot without burning
+        the device-capacity deferral budget; single-stage `init_load_back`
+        defers cleanly on a full ring (while sharing a non-empty `load_queue`),
+        and `PP > 1` synchronizes the soon-to-be-reused slot instead of
+        diverging across stages."""
+        cfg = CacheConfig(page_size=4, components=(ComponentType.FULL,), kv_size=512)
+        storage_dir = self._make_storage_dir()
+        # Host pool = 100 tokens (25 pages), max_chunk = 20 pages.
+        # Oversized = 26 pages (104 tokens) -> chunk 1 = 6 pages (24 tokens),
+        # so 3 intermediate chunks (72 tok) + 3 1-page hits (12 tok) fit together.
+        stream_seqs = [self._make_seq(1300 + i * 30, 26) for i in range(3)]
+        small_seqs = [self._make_seq(1450 + i * 10, 1) for i in range(3)]
+        expected_streams = [
+            self._produce_l3(cfg, storage_dir, s, full_base=500.0 + i * 10.0)[0]
+            for i, s in enumerate(stream_seqs)
+        ]
+        expected_smalls = [
+            self._produce_l3(cfg, storage_dir, s, full_base=600.0 + i * 10.0)[0]
+            for i, s in enumerate(small_seqs)
+        ]
+
+        cons, cons_alloc, _ = self._build_cache(
+            cfg, storage_dir, hicache_ratio=0.1875, prefetch_policy="wait_complete"
+        )
+        cc = cons.cache_controller
+        num_counters = cc.layer_done_counter.num_counters
+        self.assertLess(cc.mem_pool_host.size, len(stream_seqs[0]))
+        self.assertEqual(num_counters, 3)
+        avail0 = self._host_avail_sizes(cons)
+
+        stream_handles = [CacheRequestHandle(f"slot-stream-{i}", 0) for i in range(3)]
+        small_handles = [CacheRequestHandle(f"slot-small-{i}", 0) for i in range(3)]
+
+        with mock.patch.object(cons, "loading_check", return_value=None):
+            for h, s in zip(stream_handles, stream_seqs, strict=True):
+                cons.prefetch_from_storage(
+                    h, cons.root_node_handle(), array("q", s), None, None
+                )
+            for h, s in zip(small_handles, small_seqs, strict=True):
+                cons.prefetch_from_storage(
+                    h, cons.root_node_handle(), array("q", s), None, None
+                )
+            self._pump_hicache_until(
+                cons,
+                lambda: (
+                    len(cc.ack_load_queue) == num_counters - 1
+                    and cons.buffer_pipeline.has_pending_stream_loads()
+                    and all(cons.buffer_pipeline.has_staged(h) for h in small_handles)
+                ),
+                "expected 2 launched stream chunks, 1 parked chunk, and 3 staged hits",
+            )
+            self.assertEqual(len(cons.buffer_pipeline._stream._pending_loads), 1)
+            # Slot contention must not consume the device-capacity deferral budget.
+            for _ in range(cons.buffer_pipeline.max_staged_admission_defers + 5):
+                cons.buffer_pipeline.flush_pending_stream_loads()
+            self.assertEqual(len(cons.buffer_pipeline._stream._pending_loads), 1)
+            self.assertEqual(cons.buffer_pipeline._stream._pending_loads[0].defers, 0)
+
+            # First admission takes the reserved 3rd slot; a second request in
+            # the same batch shares the non-empty load_queue.
+            req0 = self._prepare_prefetch(cons, small_handles[0], small_seqs[0])
+            self.assertIsNotNone(
+                cons.init_load_back(
+                    InitLoadBackParams(
+                        best_match_node=None,
+                        host_hit_length=req0.host_hit_length,
+                        req=req0,
+                    )
+                )
+            )
+            req1 = self._prepare_prefetch(cons, small_handles[1], small_seqs[1])
+            with mock.patch.object(cons, "has_free_load_back_slot", return_value=False):
+                self.assertIsNotNone(
+                    cons.init_load_back(
+                        InitLoadBackParams(
+                            best_match_node=None,
+                            host_hit_length=req1.host_hit_length,
+                            req=req1,
+                        )
+                    )
+                )
+            self.assertEqual(len(cc.load_queue), 2)
+            self.assertGreaterEqual(cons.ready_to_load_host_cache(), 0)
+            self.assertEqual(len(cc.ack_load_queue), num_counters)
+
+            # Ring is now full (3/3) and load_queue is empty: single-stage
+            # admission defers cleanly on the same req without dropping staging.
+            req2 = self._prepare_prefetch(cons, small_handles[2], small_seqs[2])
+            self.assertIsNone(
+                cons.init_load_back(
+                    InitLoadBackParams(
+                        best_match_node=None,
+                        host_hit_length=req2.host_hit_length,
+                        req=req2,
+                    )
+                )
+            )
+            self.assertEqual(len(cc.load_queue), 0)
+            self.assertTrue(cons.buffer_pipeline.has_staged(small_handles[2]))
+            self.assertEqual(
+                cons.buffer_pipeline._staged_admission_defers.get(small_handles[2], 0),
+                0,
+            )
+
+            # With PP > 1, buffer_only synchronizes the next producer slot
+            # instead of returning None so PP stages cannot diverge schedules.
+            counter = cc.layer_done_counter
+            next_idx = (counter.producer_index + 1) % counter.num_counters
+            orig_pp = cons.pp_size
+            orig_ev = counter.events[next_idx].load_events[-1]
+            synced = [False]
+            mock_ev = mock.Mock()
+            mock_ev.query.side_effect = lambda: synced[0]
+            mock_ev.synchronize.side_effect = lambda: synced.__setitem__(0, True)
+            try:
+                cons.pp_size = 2
+                counter.events[next_idx].load_events[-1] = mock_ev
+                self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req2))
+                self.assertIsNotNone(
+                    cons.init_load_back(
+                        InitLoadBackParams(
+                            best_match_node=None,
+                            host_hit_length=req2.host_hit_length,
+                            req=req2,
+                        )
+                    )
+                )
+                mock_ev.synchronize.assert_called_once()
+                self.assertEqual(cons.ready_to_load_host_cache(), next_idx)
+            finally:
+                counter.events[next_idx].load_events[-1] = orig_ev
+                cons.pp_size = orig_pp
+
+            # Single-counter ring clamps reserve=1 to 0 so it never deadlocks.
+            orig_num = counter.num_counters
+            orig_acks = list(cc.ack_load_queue)
+            try:
+                counter.num_counters = 1
+                cc.ack_load_queue.clear()
+                self.assertTrue(cons.has_free_load_back_slot(reserve=1))
+            finally:
+                counter.num_counters = orig_num
+                cc.ack_load_queue.extend(orig_acks)
+
+        # Drain all remaining acks and streams and verify bit-exact KV.
+        remaining = list(
+            zip(stream_handles, stream_seqs, expected_streams, strict=True)
+        )
+        while remaining:
+            self._pump_hicache_until(
+                cons,
+                lambda: any(
+                    cons.check_prefetch_progress(h)
+                    and cons.buffer_pipeline.has_staged(h)
+                    for h, _, _ in remaining
+                ),
+                "no oversized stream finished staging after ring drained",
+            )
+            for item in list(remaining):
+                h, s, exp = item
+                if not (
+                    cons.check_prefetch_progress(h)
+                    and cons.buffer_pipeline.has_staged(h)
+                ):
+                    continue
+                req = self._prepare_prefetch(cons, h, s)
+                spliced_len, _ = cons.init_load_back(
+                    InitLoadBackParams(
+                        best_match_node=None,
+                        host_hit_length=req.host_hit_length,
+                        req=req,
+                    )
+                )
+                self.assertGreater(spliced_len, 0)
+                cons.ready_to_load_host_cache()
+                self._pump_hicache_until(
+                    cons,
+                    lambda: not cons.cache_controller.ack_load_queue,
+                    "stream final load-back did not finish",
+                )
+                m = match_prefix(cons, s)
+                self.assertEqual(m.device_prefix_len, len(s))
+                got_k, got_v = self._snapshot_full_kv(
+                    cons_alloc, cons.path_device_indices(m.last_device_node)
+                )
+                self.assertTrue(torch.equal(got_k, exp[0]))
+                self.assertTrue(torch.equal(got_v, exp[1]))
+                remaining.remove(item)
+        for s, exp in zip(small_seqs, expected_smalls, strict=True):
+            m = match_prefix(cons, s)
+            self.assertEqual(m.device_prefix_len, len(s))
+            got_k, got_v = self._snapshot_full_kv(
+                cons_alloc, cons.path_device_indices(m.last_device_node)
+            )
+            self.assertTrue(torch.equal(got_k, exp[0]))
+            self.assertTrue(torch.equal(got_v, exp[1]))
+        self._assert_clean_idle(cons, avail0)
+
+    def test_cache_mode_init_load_back_defers_when_producer_ring_full(self):
+        """In regular `cache` mode, `UnifiedRadixCache.init_load_back` returns
+        None without changing `load_back_refusals` when the producer ring is
+        full and `cc.load_queue` is empty, while still sharing a non-empty
+        `cc.load_queue` within the same prefill batch."""
+        cfg = CacheConfig(page_size=4, components=(ComponentType.FULL,), kv_size=64)
+        self.cfg = cfg
+        parallel_override = get_parallel().override(
+            tp_rank=0, tp_size=1, pp_rank=0, pp_size=1
+        )
+        parallel_override.__enter__()
+        self.addCleanup(parallel_override.__exit__, None, None, None)
+
+        cache, allocator, rtp = build_fixture(cfg)
+        server_args = ServerArgs(
+            model_path="dummy",
+            page_size=cfg.page_size,
+            hicache_io_backend="kernel",
+            hicache_write_policy="write_through",
+            hicache_host_memory_mode="cache",
+            hicache_ratio=2.0,
+        )
+        server_args._mamba_cache_chunk_size = max(FLA_CHUNK_SIZE, cfg.page_size)
+        set_global_server_args_for_scheduler(server_args)
+        cache.init_hicache(server_args, cache.cache_init_params)
+        self.addCleanup(drop_hicache_atexit_pin, cache)
+        self.addCleanup(cache.release_host_resources)
+        cache.load_back_threshold = 0
+
+        seq1 = self._make_seq(1500, 4)
+        seq2 = self._make_seq(1520, 4)
+        expected = []
+        for idx, seq in enumerate((seq1, seq2)):
+            self._insert(cache, allocator, rtp, seq)
+            m = match_prefix(cache, seq)
+            indices = cache.path_device_indices(m.last_device_node)
+            self._fill_distinct_full_kv(allocator, indices, base=700.0 + idx * 50.0)
+            expected.append(self._snapshot_full_kv(allocator, indices))
+            self._backup_node(cache, m.last_device_node)
+        self._pump_hicache_until(
+            cache,
+            lambda: (
+                not cache.ongoing_write_through
+                and not cache.cache_controller.ack_write_queue
+            ),
+            "cache-mode backup did not complete",
+        )
+        cache.evict(EvictParams(num_tokens=len(seq1) + len(seq2)))
+        m1, m2 = match_prefix(cache, seq1), match_prefix(cache, seq2)
+        self.assertEqual((m1.device_prefix_len, m1.host_hit_length), (0, len(seq1)))
+        self.assertEqual((m2.device_prefix_len, m2.host_hit_length), (0, len(seq2)))
+
+        req1 = self._make_req(cache.req_to_token_pool)
+        req1.rid = "cache-mode-slot-full-1"
+        req1.load_back_refusals = 2
+        self._apply_match_to_req(req1, m1)
+        req2 = self._make_req(cache.req_to_token_pool)
+        req2.rid = "cache-mode-slot-full-2"
+        self._apply_match_to_req(req2, m2)
+
+        cc = cache.cache_controller
+        with mock.patch.object(cache, "has_free_load_back_slot", return_value=False):
+            self.assertIsNone(
+                cache.init_load_back(
+                    InitLoadBackParams(
+                        best_match_node=m1.best_match_node,
+                        host_hit_length=m1.host_hit_length,
+                        req=req1,
+                    )
+                )
+            )
+            self.assertEqual(req1.load_back_refusals, 2)
+            self.assertEqual(len(cc.load_queue), 0)
+
+        # Once a slot is free, req1 queues onto cc.load_queue and req2 shares
+        # the same batch's slot even if no second producer slot exists.
+        res1 = cache.init_load_back(
+            InitLoadBackParams(
+                best_match_node=m1.best_match_node,
+                host_hit_length=m1.host_hit_length,
+                req=req1,
+            )
+        )
+        self.assertIsNotNone(res1)
+        with mock.patch.object(cache, "has_free_load_back_slot", return_value=False):
+            res2 = cache.init_load_back(
+                InitLoadBackParams(
+                    best_match_node=m2.best_match_node,
+                    host_hit_length=m2.host_hit_length,
+                    req=req2,
+                )
+            )
+        self.assertIsNotNone(res2)
+        self.assertEqual(len(cc.load_queue), 2)
+        self.assertGreaterEqual(cache.ready_to_load_host_cache(), 0)
+        self._pump_hicache_until(
+            cache,
+            lambda: not cache.ongoing_load_back and not cc.ack_load_queue,
+            "cache-mode load-back did not complete",
+        )
+        for (_, node), exp in zip((res1, res2), expected, strict=True):
+            got_k, got_v = self._snapshot_full_kv(
+                allocator, cache.path_device_indices(node)
+            )
+            self.assertTrue(torch.equal(got_k, exp[0]))
+            self.assertTrue(torch.equal(got_v, exp[1]))
+        cache.sanity_check()
 
 
 if __name__ == "__main__":

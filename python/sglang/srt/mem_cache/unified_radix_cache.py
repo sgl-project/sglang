@@ -5620,7 +5620,8 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> Optional[tuple[int, NodeId]]:
         """None means admission retries without committing a load: buffer
         mode, a host-only anchor whose previous load-back is still in flight,
-        or a refused load-back whose device anchor has no state to extend from."""
+        a full load-back producer ring, or a refused load-back whose device
+        anchor has no state to extend from."""
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -5642,6 +5643,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             )
         ):
+            if (
+                self.cache_controller is not None
+                and not self.cache_controller.load_queue
+                and not self.has_free_load_back_slot()
+            ):
+                return None
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
             # request can reach this anchor before the first H->D is acked.
@@ -5983,10 +5990,21 @@ class UnifiedRadixCache(BasePrefixCache):
         ].finish_event
         return finish_event.query()
 
-    def has_free_load_back_slot(self) -> bool:
-        """Acks are reaped in lockstep, so every rank agrees on this."""
+    def has_free_load_back_slot(self, reserve: int = 0) -> bool:
+        """Acks are reaped in lockstep across TP/CP ranks (and across PP stages
+        in cache mode; buffer_only with PP > 1 reaps acks per PP stage).
+
+        ``reserve`` keeps up to that many producer slots available for
+        higher-priority callers when ``num_counters > 1``.
+        """
         cc = self.cache_controller
-        return len(cc.ack_load_queue) < cc.layer_done_counter.num_counters
+        if cc is None:
+            return True
+        num_counters = cc.layer_done_counter.num_counters
+        effective_reserve = (
+            min(reserve, num_counters - 1) if reserve > 0 and num_counters > 1 else 0
+        )
+        return len(cc.ack_load_queue) + effective_reserve < num_counters
 
     # ---- Query / Inspection APIs ----
     # These APIs exist for compatibility with other RadixTree implementations.

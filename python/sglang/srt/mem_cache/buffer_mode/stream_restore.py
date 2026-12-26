@@ -529,7 +529,7 @@ class BufferStreamRestore:
             operation_id=operation.id,
             media_identity=media_identity.slice(0, raw_len),
         )
-        if not self._try_launch_load(pending):
+        if self._try_launch_load(pending) is not True:
             self._pending_loads.append(pending)
         return False
 
@@ -647,10 +647,16 @@ class BufferStreamRestore:
 
         return matched_full, rotation_base
 
-    def _try_launch_load(self, pending: PendingStreamLoad) -> bool:
+    def _try_launch_load(self, pending: PendingStreamLoad) -> Optional[bool]:
         """Queue and start H2D for one intermediate chunk without publishing it
         to the device tree yet (publication happens in `finish_load_back` after
-        the copy event synchronizes)."""
+        the copy event synchronizes).
+
+        Returns True when handled (launched or dropped), None when deferred by
+        transient load-back slot or admission-queue contention (does not count
+        against `max_staged_admission_defers`), and False when device KV
+        capacity allocation failed.
+        """
         pipeline = self._pipeline
         cache = pipeline._cache
         cc = cache.cache_controller
@@ -663,7 +669,7 @@ class BufferStreamRestore:
         # Never drain admission loads queued for a forward batch's
         # ready_to_load_host_cache() consumer index.
         if cc.load_queue:
-            return False
+            return None
 
         chunk_key = self._build_chunk_key(
             key_tokens=pending.key_tokens,
@@ -679,9 +685,12 @@ class BufferStreamRestore:
         chunk_end = pending.matched_len + pending.num_tokens
         trim_tokens = matched_full - pending.matched_len
         load_tokens = pending.num_tokens - trim_tokens
-        if not cache.has_free_load_back_slot() or not pipeline._ensure_full_capacity(
-            load_tokens
-        ):
+        # Reserve one producer slot for normal prefill admission when multiple
+        # counters exist so intermediate stream chunks cannot fill the ring
+        # ahead of `get_next_batch_to_run`.
+        if not cache.has_free_load_back_slot(reserve=1):
+            return None
+        if not pipeline._ensure_full_capacity(load_tokens):
             return False
 
         load_back_id = -(pending.operation_id) - 1
@@ -736,7 +745,11 @@ class BufferStreamRestore:
         remaining: deque[PendingStreamLoad] = deque()
         while self._pending_loads:
             pending = self._pending_loads.popleft()
-            if self._try_launch_load(pending):
+            launched = self._try_launch_load(pending)
+            if launched is True:
+                continue
+            if launched is None:
+                remaining.append(pending)
                 continue
             pending.defers += 1
             if pending.defers < pipeline.max_staged_admission_defers:
