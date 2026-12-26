@@ -196,10 +196,14 @@ def send_single(
         return ret["text"]
 
 
+def _flush_cache(args):
+    requests.post(f"http://{args.host}:{args.port}/flush_cache").raise_for_status()
+
+
 def send_prefix(
     args, batch_size: int, prompts: List[str], return_full_response: bool = False
 ):
-    requests.post(f"http://{args.host}:{args.port}/flush_cache")
+    _flush_cache(args)
 
     batch_data = []
     sampled_indices = []
@@ -289,7 +293,7 @@ def _test_mode_p_vs_d(args, batch_size):
 
     # warmup + flush
     send_single(args, input_ids=[1] * 64, max_new_tokens=65, return_full_response=True)
-    requests.post(f"http://{args.host}:{args.port}/flush_cache")
+    _flush_cache(args)
 
     prompts = _create_prompts()
 
@@ -303,7 +307,7 @@ def _test_mode_p_vs_d(args, batch_size):
     )
     info_a = _extract_ids_and_logprobs(resp_a)
 
-    requests.post(f"http://{args.host}:{args.port}/flush_cache")
+    _flush_cache(args)
 
     resp_b = send_single(
         args,
@@ -586,7 +590,7 @@ def test_deterministic(args):
         )
 
         # Flush cache first to make sure there is no cache hit from previous tests
-        requests.post(f"http://{args.host}:{args.port}/flush_cache")
+        _flush_cache(args)
 
         prefix_len = 100
         print(f"Step 1: Generating random {prefix_len} token IDs...")
@@ -643,7 +647,7 @@ def test_deterministic(args):
         print(f"  Logprob:  {cached_logprob:.10f}")
 
         print(f"\nStep 4: Flushing cache...")
-        requests.post(f"http://{args.host}:{args.port}/flush_cache")
+        _flush_cache(args)
 
         print(
             f"\nStep 5: Generating without cache (same 164 tokens prefill, no cache)..."
