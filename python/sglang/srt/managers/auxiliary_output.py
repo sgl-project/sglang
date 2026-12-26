@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Optional,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 import torch
 
@@ -27,6 +34,19 @@ class DeviceAuxiliaryOutput(Protocol):
     def copy_to_host(
         self, copy_tensor: Callable[[torch.Tensor], torch.Tensor]
     ) -> HostAuxiliaryOutput: ...
+
+
+@runtime_checkable
+class DeviceForwardOutput(DeviceAuxiliaryOutput, Protocol):
+    """Token-aligned forward output selected before sampler output is appended."""
+
+    def select_rows(self, indices: torch.Tensor) -> DeviceForwardOutput:
+        """Gather [request, token] row indices; negative indices denote padding."""
+        ...
+
+    def reshape_block(self, batch_size: int, block_size: int) -> DeviceForwardOutput:
+        """Reshape contiguous [batch_size * block_size, ...] rows into [batch_size, block_size, ...]."""
+        ...
 
 
 class HostAuxiliaryOutput(Protocol):
@@ -62,6 +82,28 @@ class CompositeHostAuxiliaryOutput:
 @dataclass(frozen=True)
 class CompositeDeviceAuxiliaryOutput:
     outputs: tuple[DeviceAuxiliaryOutput, ...]
+
+    def select_rows(self, indices: torch.Tensor) -> CompositeDeviceAuxiliaryOutput:
+        return CompositeDeviceAuxiliaryOutput(
+            tuple(
+                output.select_rows(indices)
+                if isinstance(output, DeviceForwardOutput)
+                else output
+                for output in self.outputs
+            )
+        )
+
+    def reshape_block(
+        self, batch_size: int, block_size: int
+    ) -> CompositeDeviceAuxiliaryOutput:
+        return CompositeDeviceAuxiliaryOutput(
+            tuple(
+                output.reshape_block(batch_size, block_size)
+                if isinstance(output, DeviceForwardOutput)
+                else output
+                for output in self.outputs
+            )
+        )
 
     def copy_to_host(
         self, copy_tensor: Callable[[torch.Tensor], torch.Tensor]
