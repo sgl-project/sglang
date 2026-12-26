@@ -1,0 +1,249 @@
+---
+title: "DeepSeek-V4.1-Flash"
+metatags:
+  description: "Run DeepSeek-V4.1-Flash with static DSpark on Ascend 950DT NPUs and compare single-node serving with one prefill and one decode node."
+---
+
+Use these text-only configurations to serve DeepSeek-V4.1-Flash on Ascend 950DT. Start with one node to verify model loading, MoE dispatch, and decode graph capture. Add a second node to isolate prefill from decode and test KV transfer.
+
+| Configuration | Nodes | NPUs | Parallelism per worker | Client endpoint |
+| --- | --- | --- | --- | --- |
+| [Unified serving](#unified-serving) | 1 | 8 | TP8, attention DP8, EP8 | Local server |
+| [Disaggregated serving](#disaggregated-serving) | 1 prefill + 1 decode | 16 | TP8, attention DP8, EP8 | Router |
+
+Both configurations use 128-token pages, a 32K context limit, and the same DSpark draft weights bundled with the target checkpoint. The [benchmark](#benchmark) uses 16K input and 1K output tokens per request.
+
+## Before you start
+
+- Follow the [model tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#installation) to prepare a Linux container with CANN 9.2, ATB, and compatible TorchNPU and `sgl-kernel-npu` packages. Use the same SGLang revision and [950-series checkpoint](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#model-weights) on each node. Mount the checkpoint into each container.
+- Run `npu-smi info` inside each container and check that all eight NPUs are available. Allow enough device memory for both models, the Engram tables, KV cache, and graph capture.
+- For 1P1D, use two hosts on a fabric that supports MemFabric `device_urma`. Prepare [Mooncake with the MemFabric transport](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#mooncake-pd-disaggregation) on both hosts and [sgl-router](/docs/advanced_features/pd_disaggregation#router-integration) on the prefill host. Use host networking. Allow the workers to reach each other on the service and bootstrap ports and the dynamically allocated transfer ports.
+
+Run the scripts in Bash inside the containers after sourcing the CANN and ATB environment scripts. For 1P1D, also initialize MemFabric on both hosts.
+
+## Unified serving
+
+Replace the placeholders at the top of the script. Save it as `unified.sh` and run `bash unified.sh` on one host.
+
+```bash
+#!/usr/bin/env bash
+set -eo pipefail
+
+MODEL_PATH="/path/to/DeepSeek-V4.1-Flash"
+HOST_IP="<local-ip>"
+NIC="<local-interface>"
+PORT="<server-http-port>"
+
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY ASCEND_LAUNCH_BLOCKING
+export SGLANG_HOST_IP="$HOST_IP"
+export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
+export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32 TASK_QUEUE_ENABLE=1 INF_NAN_MODE_FORCE_DISABLE=1
+export SGLANG_SET_CPU_AFFINITY=1
+
+# Select the NPU-compatible model paths.
+export SGLANG_OPT_FUSE_WQA_WKV=0 SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=0 SGLANG_OPT_FP8_WO_A_GEMM=0
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=0 SGLANG_OPT_USE_TILELANG_MHC_POST=0
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=0
+export SGLANG_RAGGED_VERIFY_MODE=static SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64
+
+python3 -m sglang.launch_server \
+  --model-path "$MODEL_PATH" --served-model-name dsv41 \
+  --host 127.0.0.1 --port "$PORT" \
+  --chunked-prefill-size 32768 --max-prefill-tokens 32768 \
+  --cuda-graph-bs-decode 1 2 4 \
+  --trust-remote-code --language-model-only \
+  --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}' \
+  --device npu --attention-backend dsv4 --page-size 128 --context-length 32768 \
+  --tp-size 8 --attn-dp-size 8 --ep-size 8 --enable-dp-lm-head \
+  --load-balance-method round_robin --max-running-requests 32 \
+  --mem-fraction-static 0.85 --cuda-graph-backend-prefill disabled \
+  --moe-a2a-backend ascend_ops --speculative-moe-a2a-backend ascend_ops \
+  --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}' \
+  --speculative-algorithm DSPARK --speculative-draft-model-path "$MODEL_PATH" \
+  --speculative-draft-attention-backend ascend \
+  --speculative-dspark-block-size 5 --speculative-num-draft-tokens 6 \
+  --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41 \
+  --watchdog-timeout 900 --enable-metrics
+```
+
+After graph capture and warmup, [verify generation](#verify-generation) from another shell on the same host using the server port.
+
+## Disaggregated serving
+
+Stop the unified server before reusing its NPUs. Each worker uses all eight NPUs on its host. Keep the DSpark settings, KV cache layout, and page size identical across the two workers.
+
+### Prefill and decode workers
+
+Replace the placeholders at the top of `pd.sh`. Use each host's peer-facing IPv4 address and interface. Run the same `bash pd.sh` command on both hosts. The script selects the local role from `hostname -I` and generates a temporary Mooncake TENT configuration for that host.
+
+```bash
+#!/usr/bin/env bash
+set -eo pipefail
+
+MODEL_PATH="/path/to/DeepSeek-V4.1-Flash"
+P_IP="<prefill-ip>"
+P_IF="<prefill-interface>"
+P_PORT="<prefill-http-port>"
+BOOTSTRAP_PORT="<prefill-bootstrap-port>"
+D_IP="<decode-ip>"
+D_IF="<decode-interface>"
+D_PORT="<decode-http-port>"
+
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY ASCEND_LAUNCH_BLOCKING
+local_ips=" $(hostname -I) "
+if [[ "$local_ips" == *" $P_IP "* ]]; then
+    export SGLANG_HOST_IP="$P_IP"
+    export HCCL_SOCKET_IFNAME="$P_IF" GLOO_SOCKET_IFNAME="$P_IF"
+elif [[ "$local_ips" == *" $D_IP "* ]]; then
+    export SGLANG_HOST_IP="$D_IP"
+    export HCCL_SOCKET_IFNAME="$D_IF" GLOO_SOCKET_IFNAME="$D_IF"
+else
+    echo "Neither P_IP nor D_IP matches a local address" >&2
+    exit 1
+fi
+
+export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32 TASK_QUEUE_ENABLE=1 INF_NAN_MODE_FORCE_DISABLE=1
+export SGLANG_SET_CPU_AFFINITY=1
+
+# Select the NPU-compatible model paths.
+export SGLANG_OPT_FUSE_WQA_WKV=0 SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=0 SGLANG_OPT_FP8_WO_A_GEMM=0
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=0 SGLANG_OPT_USE_TILELANG_MHC_POST=0
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=0
+export SGLANG_RAGGED_VERIFY_MODE=static SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64
+
+# Mooncake KV transfer over MemFabric
+mf=$(python3 -c 'import memfabric_hybrid as m, pathlib; print(pathlib.Path(m.__file__).parent)')
+mc=$(python3 -c 'import mooncake, pathlib; print(pathlib.Path(mooncake.__file__).parent)')
+export LD_LIBRARY_PATH="$mf/lib:$mc${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true MC_USE_TENT=1
+export MF_PROTOCOL=device_urma MF_HYBM_USE_VMM_SEGMENT=1 MF_TRANSFER_TIMEOUT=10000
+MC_TENT_CONF=$(mktemp "${TMPDIR:-/tmp}/tent.XXXXXX.json")
+export MC_TENT_CONF
+trap 'rm -f -- "$MC_TENT_CONF"' EXIT
+echo "Using $MC_TENT_CONF for $SGLANG_HOST_IP"
+cat > "$MC_TENT_CONF" <<EOF
+{
+  "metadata_type": "p2p",
+  "rpc_server_hostname": "$SGLANG_HOST_IP",
+  "rpc_server_port": 0,
+  "log_level": "info",
+  "transports": {
+    "memfabric": {"enable": true},
+    "ascend_direct": {"enable": false}, "rdma": {"enable": false},
+    "tcp": {"enable": false}, "shm": {"enable": false},
+    "gds": {"enable": false}, "hp_tcp": {"enable": false},
+    "fabric": {"enable": false}, "mnnvl": {"enable": false},
+    "nvlink": {"enable": false}
+  },
+  "policy": [{"name": "default_memory", "segment_type": "memory", "transports": ["memfabric"]}]
+}
+EOF
+
+# Prefill
+if [[ "$SGLANG_HOST_IP" == "$P_IP" ]]; then
+    python3 -m sglang.launch_server \
+      --model-path "$MODEL_PATH" --served-model-name dsv41 \
+      --host "$P_IP" --port "$P_PORT" \
+      --disaggregation-mode prefill --disaggregation-transfer-backend mooncake \
+      --disaggregation-bootstrap-port "$BOOTSTRAP_PORT" \
+      --chunked-prefill-size 32768 --max-prefill-tokens 32768 \
+      --disable-decode-cuda-graph \
+      --trust-remote-code --language-model-only \
+      --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}' \
+      --device npu --attention-backend dsv4 --page-size 128 --context-length 32768 \
+      --tp-size 8 --attn-dp-size 8 --ep-size 8 --enable-dp-lm-head \
+      --load-balance-method round_robin --max-running-requests 32 \
+      --mem-fraction-static 0.85 --cuda-graph-backend-prefill disabled \
+      --moe-a2a-backend ascend_ops --speculative-moe-a2a-backend ascend_ops \
+      --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}' \
+      --speculative-algorithm DSPARK --speculative-draft-model-path "$MODEL_PATH" \
+      --speculative-draft-attention-backend ascend \
+      --speculative-dspark-block-size 5 --speculative-num-draft-tokens 6 \
+      --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41 \
+      --watchdog-timeout 900 --enable-metrics
+fi
+
+# Decode
+if [[ "$SGLANG_HOST_IP" == "$D_IP" ]]; then
+    python3 -m sglang.launch_server \
+      --model-path "$MODEL_PATH" --served-model-name dsv41 \
+      --host "$D_IP" --port "$D_PORT" \
+      --disaggregation-mode decode --disaggregation-transfer-backend mooncake \
+      --chunked-prefill-size -1 --disable-radix-cache \
+      --cuda-graph-bs-decode 1 2 4 \
+      --trust-remote-code --language-model-only \
+      --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}' \
+      --device npu --attention-backend dsv4 --page-size 128 --context-length 32768 \
+      --tp-size 8 --attn-dp-size 8 --ep-size 8 --enable-dp-lm-head \
+      --load-balance-method round_robin --max-running-requests 32 \
+      --mem-fraction-static 0.85 --cuda-graph-backend-prefill disabled \
+      --moe-a2a-backend ascend_ops --speculative-moe-a2a-backend ascend_ops \
+      --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}' \
+      --speculative-algorithm DSPARK --speculative-draft-model-path "$MODEL_PATH" \
+      --speculative-draft-attention-backend ascend \
+      --speculative-dspark-block-size 5 --speculative-num-draft-tokens 6 \
+      --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41 \
+      --watchdog-timeout 900 --enable-metrics
+fi
+```
+
+### Router
+
+Once both workers are ready, run this command in a second shell on the prefill host. Use the worker addresses and HTTP ports from `pd.sh`. The router discovers the prefill bootstrap port from `/server_info`. Its `--model-id` must match both workers' `--served-model-name`.
+
+```bash
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+sgl-router --model-id dsv41 --no-tokenizer \
+  --worker-urls "http://<prefill-ip>:<prefill-http-port>" "http://<decode-ip>:<decode-http-port>" \
+  --host 127.0.0.1 --port "<router-http-port>"
+```
+
+Wait for the router's `/readiness` endpoint to return HTTP 200 before sending requests.
+
+## Verify generation
+
+Run this command on the unified server or router host. Use the unified server's HTTP port for single-node serving or the router's HTTP port for 1P1D. Request multiple tokens to exercise decode. A single token can come entirely from prefill.
+
+```bash
+PORT="<server-or-router-http-port>"
+curl --noproxy '*' -fsS "http://127.0.0.1:$PORT/generate" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Count from one to ten: one, two,","sampling_params":{"temperature":0,"max_new_tokens":16,"ignore_eos":true}}'
+```
+
+Check for a nonempty `text` field and `meta_info.completion_tokens` equal to `16`. A positive `meta_info.spec_verify_ct` shows that the target ran speculative verification.
+
+If the router is ready but the request fails during KV transfer, check the advertised IPs in both TENT files, network reachability between workers, and the first Mooncake or MemFabric error on each host. The worker prints the path to its TENT file at startup.
+
+## Size the decode batch
+
+DSpark proposes five draft tokens per step. The target verifies six positions per request, including the input token. Keep `--speculative-num-draft-tokens` one greater than `--speculative-dspark-block-size` on both workers.
+
+AscendOps uses `alltoallv` for prefill and `low_latency` for decode. The largest decode graph here covers four requests per attention DP rank, so the target verifies `4 × 6 = 24` positions per rank. If you increase the graph batch size or the draft length, check that `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` covers the resulting verification batch. Larger dispatch buffers also require more HCCL memory.
+
+## Benchmark
+
+Use the same workload for either endpoint. This uses the local tokenizer and synthetic token IDs so you can control the prompt length without downloading a dataset.
+
+```bash
+MODEL_PATH="/path/to/DeepSeek-V4.1-Flash"
+PORT="<server-or-router-http-port>"
+NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 python3 -m sglang.benchmark.server_traffic \
+  --backend sglang --host 127.0.0.1 --port "$PORT" \
+  --model dsv41 --tokenizer "$MODEL_PATH" \
+  --dataset-name random-ids --tokenize-prompt --random-range-ratio 1 \
+  --random-input-len 16384 --random-output-len 1024 \
+  --num-prompts 32 --max-concurrency 8
+```
+
+Check that all 32 requests completed before comparing time to first token (TTFT), time per output token (TPOT), and output token throughput. To compare throughput per NPU, divide the reported output throughput by 8 for unified serving or 16 for the full 1P1D deployment.
