@@ -654,63 +654,49 @@ class CLIPModel(nn.Module):
 
 # monkey patch weight loader to remove open_clip file
 def monkey_patch_weight_loader():
-    import glob
     import os
 
     from sglang.srt.model_loader.loader import DefaultModelLoader
-    from sglang.srt.model_loader.weight_utils import (
-        download_weights_from_hf,
-        filter_files_not_needed_for_inference,
-    )
+
+    original_prepare_weights = DefaultModelLoader._prepare_weights
+    if getattr(original_prepare_weights, "_clip_open_clip_filter", False):
+        return
 
     def prepare_weights(
         self,
         model_name_or_path: str,
         revision: Optional[str],
         fall_back_to_pt: bool,
-        # Must mirror DefaultModelLoader._prepare_weights; the override pins
-        # allow_patterns to *.bin, so the caller's patterns and index are ignored.
         allow_patterns_overrides: Optional[List[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str], bool]:
-        model_name_or_path = (
-            self._maybe_download_from_modelscope(model_name_or_path, revision)
-            or model_name_or_path
+        # Delegate to the default resolution so load_format handling and
+        # safetensors-first selection keep working for CLIP checkpoints;
+        # only the open_clip weights shipped alongside HF CLIP repos are
+        # dropped.
+        hf_folder, hf_weights_files, use_safetensors = original_prepare_weights(
+            self,
+            model_name_or_path,
+            revision,
+            fall_back_to_pt,
+            allow_patterns_overrides,
+            safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
-
-        is_local = os.path.isdir(model_name_or_path)
-        use_safetensors = False
-        allow_patterns = ["*.bin"]
-
-        if not is_local:
-            hf_folder = download_weights_from_hf(
-                model_name_or_path,
-                self.load_config.download_dir,
-                allow_patterns,
-                revision,
-                ignore_patterns=self.load_config.ignore_patterns,
-            )
-        else:
-            hf_folder = model_name_or_path
-
-        hf_weights_files: List[str] = []
-        for pattern in allow_patterns:
-            hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
-
-        hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
-
-        # remove open_clip file
         hf_weights_files = [
-            file for file in hf_weights_files if "open_clip" not in file
+            file
+            for file in hf_weights_files
+            if "open_clip" not in os.path.basename(file)
         ]
-
         if len(hf_weights_files) == 0:
             raise RuntimeError(
                 f"Cannot find any model weights with `{model_name_or_path}`"
             )
-
         return hf_folder, hf_weights_files, use_safetensors
 
+    prepare_weights._clip_open_clip_filter = True
     setattr(DefaultModelLoader, "_prepare_weights", prepare_weights)
 
 
