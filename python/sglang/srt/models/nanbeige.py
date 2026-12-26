@@ -305,6 +305,8 @@ class NanbeigeModel(nn.Module):
 
         # Use the provided decoder layer type or default to NanbeigeDecoderLayer
         decoder_layer_type = decoder_layer_type or NanbeigeDecoderLayer
+        self.loop_plan = build_nanbeige_loop_plan(config)
+        norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: decoder_layer_type(
@@ -316,19 +318,15 @@ class NanbeigeModel(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=partial(decoder_layer_type.stage_facts, config),
-            loop_plan=build_nanbeige_loop_plan(config),
+            loop_plan=self.loop_plan,
+            loop_execution=SequentialLoopExecution(
+                between_passes=partial(
+                    residual_batch.restart_pass,
+                    norm=None if config.skip_loop_final_norm else norm,
+                )
+            ),
         )
-        if self.pp_group.is_last_rank:
-            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        else:
-            self.norm = PPMissingLayer(return_tuple=True)
-
-        self.layers.execution = SequentialLoopExecution(
-            between_passes=partial(
-                residual_batch.restart_pass,
-                norm=None if config.skip_loop_final_norm else self.norm,
-            )
-        )
+        self.norm = norm
         # For EAGLE3 / DFLASH: capture *before* unrolled layer id (ids already +1'd).
         self.layers_to_capture = []
 
@@ -377,7 +375,7 @@ class NanbeigeModel(nn.Module):
             forward_batch,
             self.norm,
             capture=aux_hidden_states.capture
-            if self.layers.loop_plan.num_visits in self.layers_to_capture
+            if self.loop_plan.num_visits in self.layers_to_capture
             else None,
             skip_empty=True,
         )

@@ -23,8 +23,8 @@ import torch
 from sglang.srt.configs.loop_plan import LoopPlan
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.looped_layers import (
+    LoopedLayerList,
     LoopExecution,
-    PlannedLayerList,
     StackLoop,
     with_loop_windows,
 )
@@ -62,7 +62,7 @@ def make_layers(
     it to run under pipeline parallelism. ``final_read`` is the stack's
     terminal read when it is not a plain final norm (see layer_stack).
 
-    A native ``loop_plan`` returns a PlannedLayerList. Its optional
+    A native ``loop_plan`` returns a LoopedLayerList. Its optional
     ``loop_execution`` controls the repeated core through run_pass(state, pass_idx).
 
     With ``loop`` (see looped_layers), the stack is a ``LoopedLayerList``
@@ -132,7 +132,7 @@ def make_layers(
             ]
         )
     if loop_plan is not None:
-        modules = PlannedLayerList(modules, loop_plan, loop_execution)
+        modules = LoopedLayerList(modules, plan=loop_plan, execution=loop_execution)
     elif loop is not None:
         modules = with_loop_windows(
             modules,
