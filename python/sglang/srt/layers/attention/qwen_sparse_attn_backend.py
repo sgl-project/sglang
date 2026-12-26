@@ -89,6 +89,14 @@ _TRTLLM_SPARSE_PAGE_SIZE = 64
 _FA3_PAGE_TABLE_ALIGN = 64
 
 
+def _use_triton_packed_decode(device: torch.device) -> bool:
+    # ROCm has no FlashAttention varlen path here. The vendored FA4 CuTe kernels
+    # used on CUDA require SM90+, so pre-Hopper GPUs use the Triton fallback.
+    return is_hip() or (
+        device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 9
+    )
+
+
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
     """Adapt NPU KV cache layouts to rank-3 physical-token pools.
 
