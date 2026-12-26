@@ -2329,8 +2329,16 @@ class Qwen4ExpAttentionDecoderLayer(
             output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
             return output
         if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+            if _is_npu:
+                from sgl_kernel_npu.operators.quant import (
+                    fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
+                )
+
+                # One launch, with independent E4M3 scales for K and V.
+                k, v = npu_fake_quant_compressed_kv(k, v)
+            else:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2353,7 +2361,12 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        if (
+            gate is not None
+            and "topk_indices" in attention_kwargs
+            and not _is_npu
+            and q.is_cuda
+        ):
             attention_kwargs["output_gate"] = gate
             gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
