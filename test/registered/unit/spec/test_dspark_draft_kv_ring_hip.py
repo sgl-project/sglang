@@ -259,6 +259,7 @@ def _draft_worker(*, backend=None):
         sample_from_anchor=True,
         uses_own_vocab_modules=True,
         supports_pre_gather_target_hidden_projection=False,
+        lm_head=torch.nn.Linear(draft_config.hidden_size, target_config.vocab_size),
         markov_head=None,
         confidence_head=None,
     )

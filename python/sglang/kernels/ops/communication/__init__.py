@@ -13,6 +13,13 @@ from sglang.kernels.spec import KernelBackend
 __all__ = []
 
 register_op(
+    "communication.dspark_sharded_accept",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    target="sglang.kernels.ops.communication.dspark_sharded_accept:accept_sampling_sharded",
+)
+
+register_op(
     "communication.dcp_a2a_lse_reduce_hip",
     KernelBackend.JIT,
     spec.HIP_ONLY,
