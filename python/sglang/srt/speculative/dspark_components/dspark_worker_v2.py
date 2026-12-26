@@ -520,16 +520,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
-        static_mode = (
-            self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
-            and get_parallel().pp_size == 1
+        static_pp1 = (
+            self._verify_planner.mode_value == "static" and parallel.pp_size == 1
         )
-        dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
+        # Static verify can accept from target input_ids without a folded proposal.
+        self._standalone_static_accept = static_pp1 and _is_npu
+        static_allowed = self._standalone_static_accept or (
+            static_pp1 and not parallel.attn_dp_enabled
+        )
+        dsv41_static = static_allowed and target_is_dsv41 and self._draft_is_moe
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
         self._enable_ring_static_epilogue = (
-            static_mode
+            static_allowed
             and not dsv41_static
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
@@ -544,13 +547,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
         # really folds once they do.
         self._static_epilogue_needs_draft_fold = (
-            static_mode
+            static_allowed
             and not dsv41_static
             and not self._enable_ring_static_epilogue
             and getattr(self.draft_model, "folds_static_verify_commit", False)
         )
         static_epilogue_supported = (
-            dsv41_static
+            self._standalone_static_accept
+            or dsv41_static
             or self._static_epilogue_needs_draft_fold
             or self._enable_ring_static_epilogue
         )
@@ -1332,7 +1336,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
-            and proposal.folded
+            and (proposal.folded or self._standalone_static_accept)
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
