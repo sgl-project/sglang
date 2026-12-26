@@ -637,5 +637,7 @@ POSITIONAL_FIELD_ORDER = (
     "ssl_allowed_client_identities",
     "plaintext_listener_routes",
     "ssl_client_auth",
+    "disaggregation_decode_admission_cap",
+    "disaggregation_decode_admission_max_wait_ms",
 )
 # fmt: on
