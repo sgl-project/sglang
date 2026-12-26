@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
+    Dsv41BoundedPrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
@@ -3401,7 +3402,6 @@ class DeepseekV4AscendAttnBackend(
         # High-water mark of written page-table columns per shared graph
         # buffer; see _copy_page_table_into_graph.
         self._graph_table_high_water: dict[str, int] = {}
-        # Bounded graphs pin only the tail selectors. Other graphs also pin operator metadata.
         self.use_captured_forward_metadata_for_breakable_cuda_graph = (
             self._supports_dsv4_prefill_graph_capture()
         )
@@ -3415,7 +3415,6 @@ class DeepseekV4AscendAttnBackend(
         )
         self.capture_attention_in_breakable_cuda_graph = (
             self.use_captured_forward_metadata_for_breakable_cuda_graph
-            and not self.bounded_prefill_graph
         )
         # Sources and attention must agree on whether the top-k buffer is captured.
         self.low_ratio_prefill_graph = (
@@ -3428,7 +3427,7 @@ class DeepseekV4AscendAttnBackend(
                 "max %d request(s) per replay.",
                 ".1" if self._dsv4_is_v41_model else "",
                 (
-                    "bounded replay projections + tail"
+                    "bounded replay sources + attention"
                     if self.bounded_prefill_graph
                     else "low-ratio sources + attention"
                     if self._dsv4_is_v41_model
@@ -3473,7 +3472,7 @@ class DeepseekV4AscendAttnBackend(
         return Dsv4PrefillGraphMetadata
 
     def _supports_dsv41_prefill_graph_capture(self) -> bool:
-        """Bounded replay shares the prefill graph, with dynamic KV and attention breaks."""
+        """Check whether V4.1 can capture the prefill operators."""
         parallel = get_parallel()
         if parallel.pp_size != 1:
             raise ValueError(
@@ -5535,12 +5534,13 @@ class DeepseekV4AscendAttnBackend(
         set_live_pages(pages_by_kind, broadcast_by_kind)
 
     def _init_bounded_prefill_graph(self, batch, state=None):
-        # Breaks use this step's exact positions, folded replay mask and window layout.
+        # Build live metadata before refreshing the captured full and tail buffers.
         if state is None:
             input_rows = int(batch.out_cache_loc.shape[0])
             cap = self._prefill_graph_tail_block_rows(batch)
         else:
-            cap, input_rows = state
+            input_rows = state.num_tokens
+            cap = state.tail.num_tokens if state.tail is not None else 0
         rows = sum(batch.extend_seq_lens_cpu)
         if batch.positions.shape[0] > rows or batch.out_cache_loc.shape[0] > rows:
             batch = copy(batch)
@@ -5576,11 +5576,10 @@ class DeepseekV4AscendAttnBackend(
             scatter_indices=scatter_buf,
             real_rows_count=real_rows,
         )
-        return (cap, input_rows)
 
     def init_forward_metadata_for_breakable_cuda_graph_capture(
         self, forward_batch: ForwardBatch
-    ) -> ForwardMetadata | tuple[int, int] | None:
+    ) -> ForwardMetadata | Dsv41BoundedPrefillGraphMetadata:
         """Pin only the inputs that captured segments read by address."""
         if forward_batch.batch_size > MAX_PREFILL_GRAPH_REQS:
             raise RuntimeError(
@@ -5596,7 +5595,21 @@ class DeepseekV4AscendAttnBackend(
                 "--enable-two-batch-overlap or --cuda-graph-backend-prefill=breakable."
             )
         if self.bounded_prefill_graph:
-            return self._init_bounded_prefill_graph(forward_batch)
+            self._init_bounded_prefill_graph(forward_batch)
+            state = Dsv41BoundedPrefillGraphMetadata.allocate(
+                backend=self,
+                seed=self.forward_metadata,
+                num_tokens=int(forward_batch.out_cache_loc.shape[0]),
+                max_context_len=forward_batch.max_seq_len_override,
+            )
+            if self.tail_forward_metadata is not None:
+                state.tail = Dsv41BoundedPrefillGraphMetadata.allocate(
+                    backend=self,
+                    seed=self.tail_forward_metadata,
+                    num_tokens=self._prefill_graph_tail_block_rows(forward_batch),
+                    max_context_len=forward_batch.max_seq_len_override,
+                )
+            return state
         self.init_forward_metadata(forward_batch)
         # allocate() refreshes the eager metadata in place, so this object is
         # also the one the capture forward reads.
@@ -5622,8 +5635,9 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.forward_mode.is_idle()
                 or forward_batch.global_num_token_non_padded_cpu == 0
             ):
-                if capture_metadata is not None:
-                    cap, input_rows = capture_metadata
+                if capture_metadata.tail is not None:
+                    cap = capture_metadata.tail.num_tokens
+                    input_rows = capture_metadata.num_tokens
                     if self._bcg_tail_buffers is not None:
                         idx_buf, pos_buf, scatter_buf = self._bcg_tail_buffers[:3]
                         idx_buf[:cap].zero_()
@@ -5636,8 +5650,17 @@ class DeepseekV4AscendAttnBackend(
                     if self.enable_decoder_swa_bounded_replay
                     else None
                 )
-                return
-            self._init_bounded_prefill_graph(forward_batch, capture_metadata)
+            else:
+                self._init_bounded_prefill_graph(forward_batch, capture_metadata)
+            capture_metadata.refresh(
+                backend=self, live=self.forward_metadata, forward_batch=forward_batch
+            )
+            if capture_metadata.tail is not None:
+                capture_metadata.tail.refresh(
+                    backend=self,
+                    live=self.tail_forward_metadata,
+                    forward_batch=forward_batch,
+                )
             return
         state = getattr(capture_metadata, "dsv4_prefill_graph_state", None)
         if state is None:

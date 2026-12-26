@@ -3731,6 +3731,9 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
             fm = backend.forward_metadata = _eager_ratio_metadata(batch)
             backend._set_extend_q_lengths(fm, batch.extend_seq_lens_cpu, "cpu")
             fm.actual_seq_lengths_kv = batch.seq_lens
+            fm.start_pos = batch.seq_lens - fm.actual_seq_lengths_q
+            fm.seqused = fm.actual_seq_lengths_q
+            fm.dsv4_cycle_state_block_table = batch.req_pool_indices
             backend.request_window_controller.init_forward(fm, batch)
             fm.kernel_metadata = backend._compute_kernel_metadata(batch)
             return fm
@@ -3742,6 +3745,7 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
         return SimpleNamespace(
             forward_mode=dsv4_backend.ForwardMode.EXTEND,
             can_run_tbo=False,
+            max_seq_len_override=None,
             batch_size=1,
             req_pool_indices=torch.tensor([1]),
             input_ids=torch.arange(bucket),
@@ -3764,7 +3768,8 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
         state = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
             self._batch(256)
         )
-        self.assertEqual(state, (128, 256))
+        self.assertEqual((state.tail.num_tokens, state.num_tokens), (128, 256))
+        captured = state.tail.metadata.request_window_layout
         idx_buf, pos_buf, scatter_buf = backend._bcg_tail_buffers[:3]
         count_ptr = None
         for n in (3, 139):
@@ -3776,6 +3781,10 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
             main = backend.forward_metadata
             tail = backend.tail_forward_metadata.late_layer_tail
             live = min(128, n)
+            self.assertEqual(
+                state.metadata.request_window_layout.pos[:n].tolist(),
+                main.request_window_layout.pos.tolist(),
+            )
             self.assertEqual(tail.token_indices.data_ptr(), idx_buf.data_ptr())
             self.assertEqual(tail.positions.data_ptr(), pos_buf.data_ptr())
             self.assertEqual(tail.scatter_indices.data_ptr(), scatter_buf.data_ptr())
@@ -3785,6 +3794,11 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
             self.assertEqual(scatter_buf[live:128].tolist(), [256] * (128 - live))
             backend.prefill_graph_enter_late_layer_tail(batch)
             self.assertEqual(batch.global_num_token_non_padded_cpu, live)
+            self.assertEqual(
+                captured.pos[:live].tolist(), backend.request_window.layout.pos.tolist()
+            )
+            self.assertFalse(captured.commit_mask[live:].any())
+            self.assertFalse(captured.lengths[live:].any())
             self.assertEqual(int(batch.global_num_token_non_padded.item()), live)
             self.assertIs(
                 batch.global_num_token_non_padded,
@@ -3817,13 +3831,17 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
         self.assertTrue((pos_buf[:128] == 0).all())
         self.assertTrue((scatter_buf[:128] == 256).all())
         self.assertIsNone(backend.tail_forward_metadata.late_layer_tail)
+        self.assertFalse(captured.commit_mask.any())
+        self.assertFalse(state.metadata.request_window_layout.commit_mask.any())
         backend.prefill_graph_enter_late_layer_tail(idle)
         backend.prefill_graph_exit_late_layer_tail(idle)
         # Smaller buckets slice the same persistent buffers without reallocating.
         small_state = backend.init_forward_metadata_for_breakable_cuda_graph_capture(
             self._batch(64, bucket=64)
         )
-        self.assertEqual(small_state, (64, 64))
+        self.assertEqual(
+            (small_state.tail.num_tokens, small_state.num_tokens), (64, 64)
+        )
         small_tail = backend.tail_forward_metadata.late_layer_tail
         self.assertEqual(small_tail.token_indices.shape[0], 64)
         self.assertEqual(small_tail.token_indices.data_ptr(), idx_buf.data_ptr())

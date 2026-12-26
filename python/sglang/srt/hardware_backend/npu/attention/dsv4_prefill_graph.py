@@ -45,6 +45,7 @@ from __future__ import annotations
 import abc
 from typing import TYPE_CHECKING, Dict, Optional, Self
 
+import msgspec
 import torch
 
 if TYPE_CHECKING:
@@ -701,3 +702,93 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         metadata.c1_topk_indices = None
         metadata.c2_topk_indices = None
         metadata.dsv41_candidate_blocks = None
+
+
+class Dsv41BoundedPrefillGraphMetadata(Dsv41PrefillGraphMetadata):
+    """Capture full and late-layer attention against separate replay windows."""
+
+    tail: Optional[Self] = None
+
+    def _fill_idle(self, backend) -> None:
+        super()._fill_idle(backend)
+        if backend.enable_encoder_swa_bounded_replay:
+            window = self.metadata.request_window_layout
+            window.history_src.fill_(backend.request_window.zero_row)
+            window.commit_mask.zero_()
+
+    def _copy_sequence_scalars(self, live: ForwardMetadata) -> None:
+        if getattr(live, "late_layer_tail", None) is None:
+            super()._copy_sequence_scalars(live)
+            _copy_1d(self.cycle_state_block_table, live.dsv4_cycle_state_block_table)
+        else:
+            # Tail queries read compressed KV produced by the full pass.
+            _copy_cu(self.actual_q_pa, live.actual_seq_lengths_q_pa)
+            _copy_cu(self.actual_q, live.actual_seq_lengths_q)
+            _copy_1d(self.actual_kv, live.actual_seq_lengths_kv)
+
+    def _fill_rows(self, *, backend, live, forward_batch) -> None:
+        tail = getattr(live, "late_layer_tail", None)
+        _copy_table(self.full_block_table, live.block_tables, "full_block_table")
+        for ratio in self.ratios:
+            _copy_table(
+                self.index_page_tables[ratio],
+                getattr(live, f"c{ratio}_index_page_table"),
+                f"c{ratio}_index_page_table",
+            )
+            _copy_1d(
+                self.cmp_topk_length[ratio].view(-1),
+                getattr(live, f"dsv41_cmp_topk_length_c{ratio}"),
+            )
+            if tail is None:
+                # Preserve the folded encoder replay mask, including skipped C2 slots.
+                _copy_1d(
+                    self.positions[ratio],
+                    getattr(live, f"positions_cmp_padding_c{ratio}"),
+                )
+                slots = getattr(live, f"c{ratio}_loc")
+                dst = self.locs[ratio]
+                dst[: slots.numel()].copy_(slots)
+                dst[slots.numel() :].fill_(backend._DSV41_SLOT_SKIP)
+
+        indices = live.dsv41_win_sparse_indices
+        n = indices.shape[0]
+        if backend.enable_encoder_swa_bounded_replay:
+            if forward_batch is not None:
+                window = self.metadata.request_window_layout
+                src = live.request_window_layout
+                window.history_src.copy_(src.history_src)
+                _copy_1d(window.req, src.req)
+                _copy_1d(window.pos, src.pos)
+                _copy_1d(window.commit_mask, src.commit_mask)
+        else:
+            if not self.swa_shared_with_full:
+                _copy_table(self.swa_page_table, live.swa_page_table, "swa_page_table")
+            if tail is not None:
+                _copy_1d(self.swa_loc, tail.swa_out_cache_loc)
+            elif forward_batch is not None:
+                loc = backend.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    forward_batch.out_cache_loc[:n]
+                )
+                _copy_1d(self.swa_loc, loc)
+
+        self.win_sparse_indices[:n].copy_(indices)
+        self.win_sparse_indices[n:].fill_(-1)
+        _copy_1d(self.win_topk_length.view(-1), live.dsv41_win_topk_length)
+        self._copy_kernel_metadata(live.kernel_metadata, strict=True)
+
+    def _bind(self, metadata: ForwardMetadata) -> None:
+        super()._bind(metadata)
+        window = getattr(metadata, "request_window_layout", None)
+        if window is not None:
+            # Tail positions may be a slice of the full pass. Keep distinct commit inputs.
+            msgspec.structs.replace(
+                window,
+                pos=self.positions_token.copy_(window.pos),
+                indices=self.win_sparse_indices.squeeze(1),
+                lengths=self.win_topk_length.squeeze(1),
+                commit_rows=(),
+            ).bind(metadata)
+        elif getattr(metadata, "late_layer_tail", None) is not None:
+            metadata.late_layer_tail = msgspec.structs.replace(
+                metadata.late_layer_tail, swa_out_cache_loc=self.swa_loc
+            )

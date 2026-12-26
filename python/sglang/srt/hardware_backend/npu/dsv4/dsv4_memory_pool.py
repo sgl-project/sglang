@@ -507,6 +507,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             arch35=is_npu_arch35(), is_v41=self._is_v41_model(), ratio=compress_ratio
         )
 
+    @override
     def _window_kv_layout(self, *, request_window: bool = False):
         layout = NPUDSV4KVLayout.resolve(
             arch35=is_npu_arch35(), is_v41=self._is_v41_model()
