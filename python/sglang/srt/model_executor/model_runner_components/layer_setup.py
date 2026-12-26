@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import msgspec
 from torch import nn
 
-from sglang.srt.configs.glm_loop import glm_loop_borrowed_prefix_slots
-
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
@@ -185,10 +183,8 @@ def resolve_layer_indices(
         if draft_owns_its_depth
         else range(pp_range.start_layer, pp_range.end_layer)
     )
-    # A stage cut inside a repeated loop keeps KV for the first-cycle layers its
-    # later cycles attend, which an earlier stage runs.
-    borrowed_layer_ids = glm_loop_borrowed_prefix_slots(
-        model_config.hf_config, start=owned_layers.start, end=owned_layers.stop
+    borrowed_layer_ids = _resolve_borrowed_layer_ids(
+        model_config=model_config, owned_layers=owned_layers
     )
     swa_attention_layer_ids, full_attention_layer_ids = (
         _resolve_local_hybrid_swa_layer_ids(
@@ -230,6 +226,20 @@ def check_layer_types_hybrid_swa_split(*, model: nn.Module, model_config: ModelC
             f"{misplaced} in the wrong KV pool for the attention the model builds. "
             "Pass --disable-hybrid-swa-memory to serve it from a single KV pool."
         )
+
+
+def _resolve_borrowed_layer_ids(
+    *, model_config: ModelConfig, owned_layers: range
+) -> tuple[int, ...]:
+    """The layers an earlier pipeline stage runs whose KV this stage also reads."""
+    if model_config.swa_attention_layer_ids is None:
+        return ()
+    sources = {
+        source
+        for layer_id, source in model_config.prefix_kv_source_layer_ids.items()
+        if layer_id in owned_layers and source not in owned_layers
+    }
+    return tuple(sorted(sources))
 
 
 def _resolve_local_hybrid_swa_layer_ids(

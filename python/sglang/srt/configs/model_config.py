@@ -20,7 +20,7 @@ import os
 from enum import Enum, IntEnum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 import torch
 from transformers import PretrainedConfig
@@ -39,7 +39,11 @@ from sglang.srt.configs.ernie55 import (
     to_dspark_draft_config,
     to_nextn_draft_config,
 )
-from sglang.srt.configs.glm_loop import GLM_LOOP_ARCHITECTURE, glm_loop_window_slots
+from sglang.srt.configs.glm_loop import (
+    GLM_LOOP_ARCHITECTURE,
+    glm_loop_window_slots,
+    resolve_glm_loop_layout,
+)
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.load_config import LoadFormat
@@ -1750,6 +1754,9 @@ class ModelConfig:
         # Whole-model split, read-only; per-runner slices live on ModelLayerInfo.
         self.swa_attention_layer_ids: Optional[List[int]] = None
         self.full_attention_layer_ids: Optional[List[int]] = None
+        # A repeated loop's later-pass layer -> the first-pass layer whose
+        # full-length KV it also reads.
+        self.prefix_kv_source_layer_ids: Dict[int, int] = {}
 
         if self.is_hybrid_swa:
             logger.debug(f"Hybrid swa model: {self.hf_config.architectures=}")
@@ -1767,6 +1774,9 @@ class ModelConfig:
                 # The window a later cycle's current bank reads; the config
                 # names it loop_swa_window rather than sliding_window.
                 self.sliding_window_size = self.hf_text_config.loop_swa_window
+                self.prefix_kv_source_layer_ids = dict(
+                    resolve_glm_loop_layout(self.hf_config).alias_pairs
+                )
 
         self.has_attention_sinks = self._detect_attention_sinks()
 

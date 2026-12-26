@@ -407,7 +407,9 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
                 manager.kv_args = SimpleNamespace(
-                    mla_compression_ratios=None, prefill_start_layer=0
+                    mla_compression_ratios=None,
+                    prefill_start_layer=0,
+                    prefill_swa_start_layer=0,
                 )
                 reason = manager._state_stride_mismatch(
                     num_src_entries=2,

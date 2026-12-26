@@ -707,15 +707,6 @@ def _cycle_is_open(layout: GlmLoopLayout, *, cut: int) -> bool:
     return layout.cycles > 1 and layout.first_cycle_start < cut < layout.first_coda_slot
 
 
-def glm_loop_borrowed_prefix_slots(config, *, start: int, end: int) -> Tuple[int, ...]:
-    """Cycle-0 slots of earlier stages whose KV the stage ``[start, end)`` keeps
-    a copy of; empty for any other model."""
-    layout = resolve_glm_loop_layout(config)
-    if layout is None:
-        return ()
-    return resolve_glm_loop_stage(layout, start=start, end=end).borrowed_prefix
-
-
 def expand_glm_loop_config(text_config: GlmLoopTextConfig) -> GlmLoopLayout:
     """Rewrite the physical per-layer fields into effective slots, in place.
 

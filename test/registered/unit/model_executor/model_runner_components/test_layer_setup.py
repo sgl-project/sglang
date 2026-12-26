@@ -66,6 +66,7 @@ def _hybrid_swa_model_config(*, architecture="Hybrid"):
         is_hybrid_swa=True,
         full_attention_layer_ids=list(GLOBAL_FULL_IDS),
         swa_attention_layer_ids=list(GLOBAL_SWA_IDS),
+        prefix_kv_source_layer_ids={},
     )
 
 

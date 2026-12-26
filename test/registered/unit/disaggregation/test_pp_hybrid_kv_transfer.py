@@ -3,15 +3,17 @@ hybrid-linear models and NPU MLA pools."""
 
 import itertools
 import unittest
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.configs.glm_loop import (
-    GlmLoopTextConfig,
-    expand_glm_loop_config,
-    glm_loop_window_slots,
+    GlmLoopConfig,
+    resolve_glm_loop_layout,
+    resolve_glm_loop_stage,
 )
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
@@ -28,13 +30,13 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     HybridLinearKVPool,
     MLATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     resolve_layer_indices,
 )
@@ -42,6 +44,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.mori_stub import mori_stub
+from sglang.test.pool_configurator_fixtures import publish_config
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -239,6 +242,20 @@ class TestSwaHybridStageOffsets(CustomTestCase):
                         [(entry, entry) for entry in src],
                     )
 
+    def test_mla_stage_entries_land_on_their_own_layers(self):
+        """An MLA pool lists one entry per layer, for either kind of layer."""
+        for stage in self._stages():
+            for state_type, ids in ((None, stage.full), (StateType.SWA, stage.swa)):
+                src = [layer_id for layer_id in ids if layer_id in stage.owned]
+                manager = _RecordingKVManager(
+                    prefill_start_layer=None, pp_size=stage.pp_size
+                )
+                manager.is_mla_backend = True
+                manager.kv_args = self._kv_args(stage)
+                with self.subTest(stage=stage.label, state_type=state_type):
+                    _, dst, _ = manager.get_mla_kv_ptrs_with_pp(src, ids, state_type)
+                    self.assertEqual(dst, src)
+
 
 class _RecordingKVManager:
     get_mha_kv_ptrs_with_pp = CommonKVManager.get_mha_kv_ptrs_with_pp
@@ -270,29 +287,24 @@ class _RecordingKVManager:
         return 0
 
 
-def _loop_model_config():
-    config = GlmLoopTextConfig(
+def _loop_model_config() -> ModelConfig:
+    config = GlmLoopConfig(
         architectures=["GlmLoopForConditionalGeneration"],
-        num_hidden_layers=9,
-        loop_prelude_layers=3,
-        loop_layers=4,
-        loop_cycles=2,
-        loop_coda_layers=2,
-        loop_swa_window=128,
-        layer_types=["indexed_attention"] * 9,
-        mlp_layer_types=["dense"] * 2 + ["sparse"] * 7,
+        text_config=dict(
+            num_hidden_layers=9,
+            loop_prelude_layers=3,
+            loop_layers=4,
+            loop_cycles=2,
+            loop_coda_layers=2,
+            loop_swa_window=128,
+            layer_types=["indexed_attention"] * 9,
+            mlp_layer_types=["dense"] * 2 + ["sparse"] * 7,
+        ),
+        vision_config={},
     )
-    num_slots = expand_glm_loop_config(config).effective_layers
-    window = glm_loop_window_slots(config)
-    return SimpleNamespace(
-        hf_config=config,
-        hf_text_config=config,
-        num_hidden_layers=num_slots,
-        num_attention_layers=num_slots,
-        num_nextn_predict_layers=None,
-        swa_attention_layer_ids=list(window),
-        full_attention_layer_ids=[i for i in range(num_slots) if i not in window],
-    )
+    with TemporaryDirectory() as checkpoint:
+        config.save_pretrained(checkpoint)
+        return ModelConfig(model_path=checkpoint)
 
 
 class _LoopStagePeer:
@@ -305,28 +317,21 @@ class _LoopStagePeer:
             model_config=model_config,
             is_draft_worker=False,
         )
-        common = dict(
-            page_size=64,
-            kv_lora_rank=8,
-            qk_rope_head_dim=8,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        self.pool = SWAKVPool(
-            size=64,
-            size_swa=64,
-            page_size=64,
-            dtype=torch.bfloat16,
-            head_num=0,
-            head_dim=0,
-            swa_attention_layer_ids=layers.swa_attention_layer_ids,
-            full_attention_layer_ids=layers.full_attention_layer_ids,
-            borrowed_full_layer_ids=layers.borrowed_layer_ids,
-            device="cpu",
-            full_kv_pool_class=DSATokenToKVPool,
-            swa_kv_pool_class=MLATokenToKVPool,
-            full_kv_pool_kwargs=dict(**common, index_head_dim=128, kv_cache_dim=16),
-            swa_kv_pool_kwargs=common,
+        self.pool = KVCacheConfigurator._build_hybrid_mla_swa_kv_pool(
+            SimpleNamespace(
+                device="cpu",
+                model_config=model_config,
+                kv_cache_dtype=torch.bfloat16,
+                layer_info=layers,
+                is_draft_worker=False,
+                _reject_kv_cache_dtype_skip_layers=lambda *, pool: None,
+            ),
+            full_max_total_num_tokens=64,
+            swa_max_total_num_tokens=64,
+            max_running_requests=1,
+            is_dsa_model=True,
+            mla_pool_class=MLATokenToKVPool,
+            dsa_pool_class=DSATokenToKVPool,
         )
         self.owned = range(start, end)
         self.borrowed = layers.borrowed_layer_ids
@@ -364,10 +369,12 @@ class TestLoopStageTransfer(CustomTestCase):
 
     def setUp(self):
         self.enterContext(get_parallel().override(attn_dcp_size=1))
+        publish_config(self, page_size=64)
 
     def test_every_decode_entry_is_written_once_by_the_stage_running_it(self):
         model_config = _loop_model_config()
         num_slots = model_config.num_hidden_layers
+        layout = resolve_glm_loop_layout(model_config.hf_config)
         decode = _LoopStagePeer(model_config=model_config, start=0, end=num_slots)
         borrowed_by_split = {}
         for cuts in itertools.combinations(range(1, num_slots), 2):
@@ -377,6 +384,13 @@ class TestLoopStageTransfer(CustomTestCase):
             for start, end in bounds:
                 stage = _LoopStagePeer(model_config=model_config, start=start, end=end)
                 borrowed_by_split[cuts] += len(stage.borrowed)
+                # The model fills the copies the pool allocated.
+                self.assertEqual(
+                    stage.borrowed,
+                    resolve_glm_loop_stage(
+                        layout, start=start, end=end
+                    ).borrowed_prefix,
+                )
                 self.assertEqual(list(stage.entries), list(decode.entries))
                 manager = _RecordingKVManager(
                     prefill_start_layer=None, pp_size=len(bounds)
