@@ -123,6 +123,7 @@ class ViduS3TextLoader(ComponentLoader):
     def load_customized(self, component_model_path, server_args, component_name):
         from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
             fold_text_encoder,
+            keep_unfolded_text_encoder_on_gpu,
         )
         from sglang.multimodal_gen.runtime.models.encoders.vidu_s3_text import (
             ViduS3TextEncoder,
@@ -142,6 +143,10 @@ class ViduS3TextLoader(ComponentLoader):
         )
         if fold:
             model.shard_projections(get_replica_group())
+        else:
+            device = get_local_torch_device()
+            if keep_unfolded_text_encoder_on_gpu(server_args, device):
+                model.to(device)
         return model
 
 
