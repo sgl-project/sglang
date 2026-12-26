@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -161,6 +161,8 @@ class AscendOpsConfig:
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
       gmm -> combine_v2).
     - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
+    - ``fused_op_provider``: CANN by default. DeepGEMM uses one packed
+      weight layout for both phases and includes the shared expert.
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
@@ -174,8 +176,15 @@ class AscendOpsConfig:
     decode: str = "low_latency"
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
+    fused_op_provider: str = "cann"
 
     def __post_init__(self) -> None:
+        if self.fused_op_provider not in ("cann", "deepgemm"):
+            raise ValueError("fused_op_provider must be 'cann' or 'deepgemm'")
+        if self.fused_op_provider == "deepgemm" and not (
+            self.prefill == self.decode == "fused_op"
+        ):
+            raise ValueError("DeepGEMM requires fused_op for both prefill and decode")
         if self.prefill not in self.PREFILL_CHOICES:
             raise ValueError(
                 f"invalid moe-ascend-ops-config prefill mode {self.prefill!r}; "
@@ -208,24 +217,14 @@ class AscendOpsConfig:
             raise ValueError(
                 f"moe-ascend-ops-config must be a JSON object, got {type(data).__name__}"
             )
-        unknown = set(data) - {
-            "prefill",
-            "decode",
-            "ll_dispatch_alg",
-            "ll_combine_alg",
-        }
+        allowed = {field.name for field in fields(cls)}
+        unknown = data.keys() - allowed
         if unknown:
             raise ValueError(
                 f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
-                "only 'prefill', 'decode', 'll_dispatch_alg' and "
-                "'ll_combine_alg' are supported"
+                f"expected one of {sorted(allowed)}"
             )
-        return cls(
-            prefill=data.get("prefill", cls.prefill),
-            decode=data.get("decode", cls.decode),
-            ll_dispatch_alg=data.get("ll_dispatch_alg", cls.ll_dispatch_alg),
-            ll_combine_alg=data.get("ll_combine_alg", cls.ll_combine_alg),
-        )
+        return cls(**data)
 
 
 class _MoeRunnerBackendPredicates:

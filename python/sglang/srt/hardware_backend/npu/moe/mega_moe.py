@@ -31,7 +31,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
+_MASK_CACHE: dict[bool, dict[tuple, torch.Tensor]] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 
 
@@ -56,8 +56,6 @@ def _mega_moe_ops():
 
 
 def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dtype):
-    # Validate every call against the provider's one-buffer-per-group contract.
-    buffers = get_buffer(_BUFFER_NAME, dict)
     geometry = dict(
         num_experts=config.num_experts,
         num_max_tokens_per_rank=capacity,
@@ -68,23 +66,39 @@ def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dt
         dispatch_quant_mode=quant_mode,
         dispatch_quant_out_dtype=quant_dtype,
     )
-    entry = buffers.get(group)
-    if entry is None:
-        _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
-        # The CANN provider looks up an initialized HCCL communicator.
-        backend = group._get_backend(device)
-        rank = torch.distributed.get_rank(group)
-        if not backend.get_hccl_comm_name(rank, init_comm=True):
-            raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(group, **geometry)
-        buffers[group] = (geometry, buffer)
-    else:
+    return get_mega_moe_buffer(device, group, geometry)
+
+
+def get_mega_moe_buffer(device, group, geometry, *, deepgemm=None, is_draft=False):
+    """Register each EP workspace once and validate its layout on reuse."""
+    # DeepGEMM draft and target models may have different expert counts or FFN widths.
+    key = group if deepgemm is None else (group, "deepgemm", is_draft)
+    buffers = get_buffer(_BUFFER_NAME, dict)
+    entry = buffers.get(key)
+    if entry is not None:
         registered_geometry, buffer = entry
         if geometry != registered_geometry:
             raise ValueError(
                 "MegaMoE layers sharing an EP group require identical symmetric "
                 f"buffer parameters. Registered {registered_geometry}, got {geometry}."
             )
+        return buffer
+
+    if deepgemm is None:
+        _, allocate = _mega_moe_ops()
+    else:
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError(
+                "Warm up DeepGEMM before graph capture to register its EP workspace"
+            )
+        allocate = deepgemm.SymmBuffer
+
+    backend = group._get_backend(device)
+    rank = torch.distributed.get_rank(group)
+    if not backend.get_hccl_comm_name(rank, init_comm=True):
+        raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
+    buffer = allocate(group, **geometry)
+    buffers[key] = (geometry, buffer)
     return buffer
 
 
@@ -169,7 +183,7 @@ def configure_arch35_prefill_capacity(
 
 
 def prepare_arch35_workspace(model, device) -> None:
-    """Allocate the resident W4A4 EP buffer before profiling free HBM."""
+    """Allocate resident MegaMoE weights and EP buffers before profiling free HBM."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,
@@ -198,10 +212,15 @@ def prepare_arch35_workspace(model, device) -> None:
     for layer in model.modules():
         dispatcher = getattr(layer, "dispatcher", None)
         if (
-            isinstance(dispatcher, AscendOpsDispatcher)
-            and dispatcher.ep_group is group
-            and isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod)
+            not isinstance(dispatcher, AscendOpsDispatcher)
+            or dispatcher.ep_group is not group
         ):
+            continue
+        if dispatcher.deepgemm is not None:
+            # The EP buffer is shared, but each layer packs its own shared FFN.
+            dispatcher.deepgemm.prepare_workspace(torch.device(device), is_draft=False)
+            continue
+        if isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod):
             fp4 = _get_float4_e2m1fn_x2_dtype()
             if type(fp4) is not int:
                 raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")
@@ -476,8 +495,10 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
         except TypeError:
             return None
         _MASK_CACHE_OWNER = ref
-        _MASK_CACHE = {}
-    return _MASK_CACHE
+        _MASK_CACHE = {False: {}, True: {}}
+    # A capture nested in an eager forward must record its own mask operations.
+    capturing = is_npu() and torch.npu.is_current_stream_capturing()
+    return _MASK_CACHE[capturing]
 
 
 def _get_active_mask(
@@ -544,6 +565,9 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.deepgemm is not None:
+        return state.deepgemm.run(x, config, state)
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (

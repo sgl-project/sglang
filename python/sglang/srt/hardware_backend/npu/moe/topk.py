@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -7,6 +8,11 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
+)
+from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+    _dummy_ids,
+    _get_active_mask,
+    _mask_cache_for_current_forward,
 )
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
@@ -20,11 +26,95 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
+
+
+@lru_cache(maxsize=1)
+def supports_mega_gate() -> bool:
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return False
+    try:
+        from deep_gemm import bf16_mega_gate
+    except ImportError:
+        return False
+    return callable(bf16_mega_gate)
+
+
+def mega_gate_row_masks(
+    moe,
+    rows: int,
+    bound: torch.Tensor | None,
+    image_input_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Reuse the AscendOps forward cache for padding and image routing."""
+    valid = None
+    if bound is not None:
+        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
+    if image_input_ids is None:
+        return valid, None
+
+    cache = _mask_cache_for_current_forward()
+    image_id = moe.config.image_token_id
+    key = ("image", rows, image_input_ids, image_id)
+    if cache is not None and key in cache:
+        return valid, cache[key]
+    image = (image_input_ids[:rows] == image_id).contiguous()
+    if cache is not None:
+        cache[key] = image
+    return valid, image
+
+
+def finalize_mega_gate_ids(
+    moe,
+    ids: torch.Tensor,
+    valid: torch.Tensor | None,
+    dispatch_info: "ExpertLocationDispatchInfo | None",
+) -> torch.Tensor:
+    """Keep masked routes out of statistics while giving AscendOps legal IDs."""
+    # MegaGate already zeroed masked weights and wrote -1 for their IDs.
+    # Retain these IDs for the recorder when no expert remap is needed.
+    ids = ids.to(torch.int32)
+    recorder_ids = ids
+    if valid is not None:
+        ids = torch.where(valid[:, None], ids, _dummy_ids(ids.shape[1], ids.device))
+    if not moe.is_hash:
+        capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)
+    if dispatch_info is not None:
+        ids = topk_ids_logical_to_physical(ids, dispatch_info)
+        recorder_ids = ids if valid is None else torch.where(valid[:, None], ids, -1)
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+    return ids
+
+
+def try_mega_gate(
+    moe, hidden_states, input_ids, forward_batch
+) -> StandardTopKOutput | None:
+    """Fuse the gate projection and routing for AscendOps, or use the regular router."""
+    if not moe.moe_a2a_backend.is_ascend_ops():
+        return None
+
+    from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
+
+    if not should_use_mega_gate(moe, hidden_states, forward_batch):
+        return None
+    routing = run_mega_gate(moe, hidden_states, input_ids, forward_batch=forward_batch)
+    if routing is None:
+        return None
+
+    # AscendOps consumes only the selected weights and IDs. Hash routes
+    # come from the checkpoint and need not contain distinct expert IDs.
+    get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
+    return StandardTopKOutput(
+        routing.topk_weights,
+        routing.topk_ids,
+        hidden_states.new_empty((0, moe.gate.weight.shape[0])),
+    )
 
 
 def fused_topk_npu(

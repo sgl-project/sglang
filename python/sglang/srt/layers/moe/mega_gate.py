@@ -17,7 +17,12 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-from sglang.srt.utils import get_device_sm
+from sglang.srt.utils import get_device_sm, is_npu
+
+if is_npu():
+    from sglang.srt.hardware_backend.npu.moe import topk as _npu_topk
+else:
+    _npu_topk = None
 
 _device_sm = get_device_sm()
 
@@ -33,8 +38,13 @@ class MegaGateRouting(NamedTuple):
 
 
 def mega_gate_supported(moe) -> bool:
+    supported = (
+        _npu_topk.supports_mega_gate()
+        if _npu_topk is not None
+        else _device_sm // 10 == 10
+    )
     if (
-        _device_sm // 10 != 10
+        not supported
         or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
@@ -146,6 +156,9 @@ def mega_gate_forward_scope(forward_batch):
 
 def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
     """(valid-row mask, image-token mask) for the gate, built once per forward."""
+    if _npu_topk is not None:
+        return _npu_topk.mega_gate_row_masks(moe, num_tokens, bound, image_input_ids)
+
     cache = getattr(forward_batch, _ROW_MASKS_ATTR, None)
     key = (
         num_tokens,
@@ -257,6 +270,11 @@ def run_mega_gate(
         )
         return MegaGateRouting(None, None, 1.0, True)
 
+    output_scale = 1.0 if fused_in_topk else routed_scaling_factor
+    if _npu_topk is not None:
+        ids = _npu_topk.finalize_mega_gate_ids(moe, ids, valid, dispatch_info)
+        return MegaGateRouting(weights, ids, output_scale, False)
+
     if moe.is_hash:
         config = TopKConfig(
             top_k=moe.topk.topk,
@@ -280,6 +298,4 @@ def run_mega_gate(
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_ids
         )
-    return MegaGateRouting(
-        weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
-    )
+    return MegaGateRouting(weights, ids, output_scale, False)
