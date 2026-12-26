@@ -2531,7 +2531,14 @@ class ModelConfig:
                 for layer_info in quantized_layers.values()
                 if isinstance(layer_info, dict)
             )
-            if has_modelopt_nvfp4_layers:
+            # W4AFP8 checkpoints have no layer map, or INT4 layers in it.
+            has_only_fp8_layers = bool(quantized_layers) and all(
+                isinstance(layer_info, dict)
+                and str(layer_info.get("quant_algo") or "").upper()
+                in ("FP8", "MXFP8", "FP8_PB_WO", "FP8_BLOCK_SCALES")
+                for layer_info in quantized_layers.values()
+            )
+            if has_modelopt_nvfp4_layers or has_only_fp8_layers:
                 return {"quant_method": "modelopt_mixed", "quant_algo": quant_algo}
             return {"quant_method": "w4afp8", "quant_algo": quant_algo}
         elif quant_algo and ("FP4" in quant_algo or "NVFP4" in quant_algo):

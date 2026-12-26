@@ -952,6 +952,27 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
 
         self.assertEqual(result["quant_method"], "modelopt_mixed")
 
+    def test_mixed_precision_without_nvfp4_layers(self):
+        model_config = ModelConfig.__new__(ModelConfig)
+
+        for layer_algo, expected in (
+            ("MXFP8", "modelopt_mixed"),
+            ("FP8_PB_WO", "modelopt_mixed"),
+            ("FP8_BLOCK_SCALES", "modelopt_mixed"),
+            ("W4A8_AWQ", "w4afp8"),
+        ):
+            with self.subTest(layer_algo=layer_algo):
+                result = model_config._parse_modelopt_quant_config(
+                    {
+                        "quant_algo": "MIXED_PRECISION",
+                        "quantized_layers": {
+                            "model.layers.0.mlp.experts": {"quant_algo": layer_algo},
+                            "model.layers.0.self_attn.q_proj": {"quant_algo": "FP8"},
+                        },
+                    }
+                )
+                self.assertEqual(result["quant_method"], expected)
+
     def test_flat_hf_quant_config_without_quantization_key(self):
         """Diffusion/unified ModelOpt exports use a flat hf_quant_config.json.
 
