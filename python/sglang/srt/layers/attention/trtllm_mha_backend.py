@@ -990,6 +990,54 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if buf is not None:
             metadata.swa_page_table = buf[:bs, :]
 
+    def _decode_bidirectional_window_verify(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        *,
+        kv_cache,
+        page_table: torch.Tensor,
+        bmm1_scale,
+        bmm2_scale,
+        sinks,
+    ) -> torch.Tensor:
+        """Verify a block on a bidirectional sliding-window layer.
+
+        The kernel takes one window per call, counted back from the end of the
+        KV, while position i of the block reads its own window plus the rest of
+        the block: ``window_left + block - 1 - i`` keys before the last one. So
+        each block position takes its own call.
+        """
+        assert not self.forward_metadata.is_ragged_verify, (
+            "ENCODER_ONLY target_verify does not support ragged verify layouts"
+        )
+        bs = forward_batch.batch_size
+        block = self.forward_metadata.max_seq_len_q
+        q = q.view(bs, block, layer.tp_q_head_num, layer.head_dim)
+        outputs = [
+            flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                query=q[:, i].contiguous(),
+                kv_cache=kv_cache,
+                workspace_buffer=self.workspace_buffer,
+                block_tables=page_table,
+                seq_lens=self.forward_metadata.cache_seqlens_int32,
+                max_seq_len=self.max_kv_len,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                window_left=layer.sliding_window_size + block - 1 - i,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                out_dtype=self.q_data_type,
+                q_len_per_req=1,
+                multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+            )
+            for i in range(block)
+        ]
+        return torch.stack(outputs, dim=1).view(
+            bs * block, layer.tp_q_head_num, layer.head_dim
+        )
+
     def _get_layer_page_table(
         self, layer: RadixAttention, forward_batch: ForwardBatch
     ) -> torch.Tensor:
@@ -2400,10 +2448,26 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if o is not None:
             pass
         elif uses_decode_kernel:
-            if (
+            bidirectional_verify = (
                 forward_batch.forward_mode.is_target_verify()
                 and layer.attn_type == AttentionType.ENCODER_ONLY
+            )
+            if (
+                bidirectional_verify
+                and layer.sliding_window_size > -1
+                and not uses_native_fp4
             ):
+                o = self._decode_bidirectional_window_verify(
+                    q,
+                    layer,
+                    forward_batch,
+                    kv_cache=kv_cache,
+                    page_table=page_table,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    sinks=attention_sink,
+                )
+            elif bidirectional_verify:
                 # ENCODER_ONLY layers need bidirectional attention over the
                 # verify window; the spec-decode kernel is causal in-window, so
                 # run single-token rows over the full window instead (the
