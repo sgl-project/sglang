@@ -55,6 +55,11 @@ from sglang.srt.layers.layer_boundary import (
     declare_ffn,
     is_dense_ffn_fully_dp,
 )
+from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+    CustomAllReduceFusion,
+    install_terminal_finalize,
+    push_plane_fusion_supported,
+)
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -80,6 +85,9 @@ from sglang.srt.layers.quantization.batch_invariant_quant import (
     use_flashinfer_bi_quantizers,
 )
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
+from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+    register_fused_all_reduce_comm,
+)
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     accepts_mxfp8_deepgemm_input,
@@ -1980,21 +1988,6 @@ class MiniMaxM3Attention(nn.Module):
         return self.forward_core(s)
 
 
-def _uses_push_plane_fusion() -> bool:
-    """Fuse each TP boundary into one push-plane kernel (cluster launch: SM90+)."""
-    parallel = get_parallel()
-    return bool(
-        _is_cuda
-        and get_platform().device_sm >= 90
-        and parallel.attn_tp_size == parallel.tp_size
-        and parallel.attn_cp_size == 1
-        and parallel.pp_size == 1
-        and not is_dp_attention_enabled()
-        and not is_dense_ffn_fully_dp()
-        and get_moe_a2a_backend().is_none()
-    )
-
-
 def _input_rows(hidden_states) -> int:
     # an input norm that quantized for a projection returns (fp8, scale[, bf16])
     if isinstance(hidden_states, tuple):
@@ -2079,11 +2072,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self._norm_quant = _hip.norm_quant(self) if _is_gfx95_supported else None
 
         options = {}
-        if _uses_push_plane_fusion():
-            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
-                CustomAllReduceFusion,
-            )
-
+        if push_plane_fusion_supported():
             options["fusions"] = CustomAllReduceFusion(
                 hidden_size=config.hidden_size,
                 defers_finalize=self.is_layer_sparse
@@ -2300,11 +2289,7 @@ class MiniMaxM3Model(nn.Module):
         else:
             self.norm = PPMissingLayer(return_tuple=True)
         self.finalize_norm = None
-        if _uses_push_plane_fusion():
-            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
-                install_terminal_finalize,
-            )
-
+        if push_plane_fusion_supported():
             self.finalize_norm = install_terminal_finalize(self.layers, self.norm)
 
         for i in range(self.start_layer, self.end_layer):
@@ -2550,11 +2535,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         return self.model.embed_tokens.weight, self.lm_head.weight
 
     def precompile_kernels_after_loading(self) -> None:
-        if _uses_push_plane_fusion():
-            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
-                register_fused_all_reduce_comm,
-            )
-
+        if push_plane_fusion_supported():
             # Decode and verify batches up to 341 rows at hidden 6144.
             register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
 

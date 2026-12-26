@@ -13,10 +13,12 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
+    dp_ranks_can_run_decode_graph,
     require_attn_tp_gather,
     require_gathered_buffer,
     require_mlp_sync,
     require_mlp_tp_gather,
+    require_uniform_dp_decode_graph,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -95,9 +97,12 @@ def _topk_in_place(spec_info, buffers) -> bool:
 
 
 def _relay_private_inputs() -> frozenset[str]:
-    if spec_relay_bypass_enabled() and get_parallel().moe_ep_size == 1:
-        return frozenset({"topk_p", "topk_index", "hidden_states"})
-    return frozenset()
+    if not spec_relay_bypass_enabled():
+        return frozenset()
+    private = {"dsa_seed_topk"}
+    if get_parallel().moe_ep_size == 1:
+        private |= {"topk_p", "topk_index", "hidden_states"}
+    return frozenset(private)
 
 
 class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
@@ -141,6 +146,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
         self.require_mlp_sync = require_mlp_sync()
+        self.require_uniform_dp_decode_graph = require_uniform_dp_decode_graph()
         self.require_attn_tp_gather = require_attn_tp_gather()
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
         self.speculative_num_steps = (
@@ -335,15 +341,28 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
 
-        # Metadata glue graph is intentionally not used for the EAGLE draft
-        # runner.  FlashInferMLAMultiStepDraftBackend.init_forward_metadata_out_graph
-        # re-plans the per-step CUDA-graph wrappers that were already captured
-        # (decode_cuda_graph_metadata dict entries).  Capturing that re-plan
-        # into a secondary glue graph would corrupt the wrapper's internal GPU
-        # state on replay.  The main decode runner (DecodeCudaGraphRunner) is
-        # where the glue graph saves latency; draft metadata is cheaper and
-        # already amortised over speculative_num_steps.
+        # Metadata glue graph is only enabled for pure-device DSA multi-step
+        # draft backends when SGLANG_ENABLE_METADATA_GLUE_GRAPH is set.
+        # FlashInferMLAMultiStepDraftBackend re-plans captured per-step wrapper
+        # state on the host and must keep _metadata_glue = None.
         self._metadata_glue = None
+        if envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get():
+            from sglang.srt.layers.attention.dsa_backend import (
+                DeepseekSparseAttnMultiStepBackend,
+            )
+            from sglang.srt.model_executor.runner.metadata_glue_graph import (
+                MetadataGlueGraph,
+            )
+
+            if (
+                isinstance(self.draft_attn_backend, DeepseekSparseAttnMultiStepBackend)
+                and not self.draft_attn_backend.requires_eager_metadata
+                and all(
+                    b.dsa_decode_impl != "flashmla_kv"
+                    for b in self.draft_attn_backend.attn_backends
+                )
+            ):
+                self._metadata_glue = MetadataGlueGraph(self.device)
 
     def _replay_graph(self, shape_key, forward_batch):
         with self.model_context():
@@ -409,10 +428,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         )
 
         if self.require_mlp_sync:
+            dp_num_tokens_cpu = (
+                forward_batch.dp_all_num_tokens_cpu
+                or forward_batch.original_global_num_tokens_cpu
+            )
             is_bs_supported = (
                 is_bs_supported
                 and forward_batch.can_run_decode_cuda_graph
                 and forward_batch.can_run_dp_draft_cuda_graph
+                and dp_ranks_can_run_decode_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    require_uniform_dp_decode_graph=self.require_uniform_dp_decode_graph,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    dp_num_tokens_cpu=dp_num_tokens_cpu,
+                )
             )
 
         return is_bs_supported
@@ -690,6 +722,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 (buffers.topk_p, spec_info.topk_p),
                 (buffers.topk_index, spec_info.topk_index),
                 (buffers.hidden_states, spec_info.hidden_states),
+                (buffers.dsa_seed_topk, spec_info.dsa_topk_indices),
             ):
                 if buf is None:
                     continue
@@ -699,8 +732,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     buf.zero_()
             if buffers.draft_probs is not None:
                 buffers.draft_probs.zero_()
-            if buffers.dsa_seed_topk is not None:
-                buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()
 
         num_tokens = bs * self.captured_req_width
@@ -774,7 +805,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if buffers.dsa_seed_topk is not None:
             seed = forward_batch.spec_info.dsa_topk_indices
             if seed is not None:
-                buffers.dsa_seed_topk[:raw_bs].copy_(seed)
+                if not _same_storage(seed, buffers.dsa_seed_topk):
+                    buffers.dsa_seed_topk[:raw_bs].copy_(seed)
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
         # TODO(ch-wan): support num_token_non_padded
@@ -820,11 +852,39 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.seq_lens_cpu = buffers.seq_lens_cpu[:bs]
 
         # Prepare per-step draft attention metadata (kv_indptr / kv_indices for
-        # each speculative step).  The glue-graph optimisation is not applied
-        # here — see __init__ comment for why.
-        self.draft_attn_backend.init_forward_metadata_out_graph(
-            SimpleNamespace(**vars(forward_batch), num_padding=bs - raw_bs)
+        # each speculative step).  For pure-device DSA multi-step backends with
+        # MetadataGlueGraph enabled and no padding, replay through static buffer
+        # views so the captured glue graph reads pointer-stable device inputs.
+        metadata_glue = getattr(self, "_metadata_glue", None)
+        server_args = getattr(self.model_runner, "server_args", None)
+        glue_route = (
+            metadata_glue is not None
+            and not metadata_glue.disabled
+            and raw_bs == bs
+            and not getattr(server_args, "enable_two_batch_overlap", False)
+            and getattr(self.model_runner, "lora_manager", None) is None
         )
+        if glue_route:
+            glue_key = (bs,)
+            if metadata_glue.is_captured(glue_key):
+                metadata_glue.replay(glue_key)
+            else:
+                fb_meta = SimpleNamespace(**vars(forward_batch), num_padding=0)
+                fb_meta.seq_lens = buffers.seq_lens[:bs]
+                fb_meta.req_pool_indices = buffers.req_pool_indices[:bs]
+                fb_meta.positions = buffers.positions[:num_tokens]
+                fb_meta.out_cache_loc = buffers.out_cache_loc[
+                    : num_tokens * self.speculative_num_steps
+                ]
+                if forward_batch.seq_lens_cpu is not None:
+                    fb_meta.seq_lens_cpu = buffers.seq_lens_cpu[:bs]
+                metadata_glue.run(self.draft_attn_backend, fb_meta, glue_key)
+        else:
+            if metadata_glue is not None:
+                metadata_glue.note_not_routed()
+            self.draft_attn_backend.init_forward_metadata_out_graph(
+                SimpleNamespace(**vars(forward_batch), num_padding=bs - raw_bs)
+            )
         self.raw_bs = raw_bs
         self.bs = bs
 

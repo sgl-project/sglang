@@ -72,8 +72,11 @@ class DeepseekModelNextN(nn.Module):
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        *,
+        fuse_eh_norm: bool = True,
     ) -> None:
         super().__init__()
+        self.fuse_eh_norm = fuse_eh_norm and _is_cuda
         if enable_nextn_moe_bf16_cast_to_fp8(quant_config):
             # refer to real DeepSeek V3 quant config
             moe_quant_config_override = Fp8Config(
@@ -220,10 +223,16 @@ class DeepseekModelNextN(nn.Module):
                     zero_allocator,
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
+            if forward_batch.forward_mode.is_idle():
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
+                )
+            else:
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    finalize_norm=getattr(self, "finalize_norm", None),
                 )
 
             index_topk_share.update(topk_indices)
@@ -267,7 +276,7 @@ class DeepseekModelNextN(nn.Module):
             previous_hidden_states = torch.matmul(
                 previous_hidden_states, self.rot_weight
             )
-        if _is_cuda:
+        if self.fuse_eh_norm:
             eh_input = fused_eh_norm(
                 input_embeds,
                 previous_hidden_states,
@@ -309,6 +318,8 @@ class DeepseekModelNextN(nn.Module):
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
+    # The JIT fused_eh_norm rounds some rows 1 ulp apart from RMSNorm (flashinfer).
+    fuse_eh_norm = True
 
     # Support amd/DeepSeek-R1-0528-MXFP4 renaming: model.layers.61*.
     # Ref: HF config.json for amd/DeepSeek-R1-0528-MXFP4
@@ -350,8 +361,8 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         self.use_dsa = is_deepseek_dsa(config)
         nextn_quant_config = self._resolve_nextn_quant_config(config, quant_config)
 
-        self.model = DeepseekModelNextN(
-            config, nextn_quant_config, prefix=add_prefix("model", prefix)
+        self.model = self._build_model(
+            config, nextn_quant_config, add_prefix("model", prefix)
         )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -361,6 +372,14 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config, is_draft=True)
+
+    def _build_model(self, config, quant_config, prefix: str) -> DeepseekModelNextN:
+        return DeepseekModelNextN(
+            config,
+            quant_config,
+            prefix=prefix,
+            fuse_eh_norm=self.fuse_eh_norm,
+        )
 
     @torch.no_grad()
     def forward(

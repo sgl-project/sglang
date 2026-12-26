@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import sys
+from contextlib import ExitStack
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from sglang.srt.disaggregation.decode import CLIP_MAX_NEW_TOKEN, DecodePreallocQueue
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.allocation_sizing import (
+    decode_alloc_targets,
+    get_spec_decode_headroom,
+)
+from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, ReceiveStatus
+from sglang.srt.mem_cache.kv.advance import retire_window_rows
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    decode_window_cap,
+    decode_window_peak_tokens,
+    window_retirement,
+)
+from sglang.srt.mem_cache.kv.storage import window_tail_len
+from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.common import ceil_align
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+_NOP = lambda *_, **__: None
+
+
+class _StubAlloc(BaseTokenToKVPoolAllocator):
+    state, request_allocators, page_size, size = None, (), 64, 200_000
+    alloc = free = clear = _NOP
+    window_pool_names = lambda s: ("swa",)
+    sub_pool_roles = lambda s: ("full", ("swa",), None)
+    full_available_size = owner_available_size = available_size = lambda s: s._full
+    window_available_size = lambda s, _n: s._win
+    window_capacity_and_available = lambda s, _n: (s.size_swa, s._win)
+
+    def __init__(self, win_cap: int):
+        self._full, self.size_swa, self._win = 200_000, win_cap, win_cap
+
+    def adjust(self, full_delta: int, swa_delta: int) -> None:
+        self._full, self._win = self._full + full_delta, self._win + swa_delta
+
+
+class _Q(DecodePreallocQueue):
+    def __init__(self):
+        pass
+
+
+def _req(rid: str, prompt: int = 200, alloc: int = 0, prot: int = 0, evict: int = 0):
+    kv, out = ReqKvInfo(), [2] * max(0, alloc - prompt)
+    kv.kv_allocated_len, kv.cache_protected_len = alloc, prot
+    if evict:
+        kv.set_evicted_seqlen("swa", evict)
+    sp = NS(max_new_tokens=32768)
+    r = NS(rid=rid, origin_input_ids=[1] * prompt, kv=kv, output_ids=out)
+    r.sampling_params, r.is_retracted, r.lock = sp, False, None
+    r.finished_reason, r.return_logprob, r.finish_outside_step = None, False, _NOP
+    return r
+
+
+def _queue(win_cap=4736, window=128, reserved=512, running=(), ev=0, ckpt=0, rep=0):
+    alloc = _StubAlloc(win_cap)
+    rp = NS(holds_state_slots=False, available_size=lambda: 16)
+    tfn = lambda s, *, keep_insert_boundary: {
+        "swa": window_tail_len(s, window, 64, keep_insert_boundary=keep_insert_boundary)
+    }
+    st = NS(retained_window_lengths=lambda: {"swa": window}, window_tails=tfn)
+    tree = NS(full_evictable_size=lambda: 0, evictable_size=lambda: 0)
+    tree.supports_prefix_sharing, tree.window_evictable_size = (
+        lambda: False,
+        lambda _: ev,
+    )
+    tree.window_checkpoint_interval = lambda: ckpt
+    tree.window_reprefill_tail_tokens = lambda _=None: rep
+    pkw = dict(bind_window_tails=True, tree_cache=tree, full_counters=True)
+    pa = DecodePreallocator(rp, alloc, reserved, **pkw)
+    sched = NS(running_batch=NS(reqs=list(running)), waiting_queue=[], last_batch=None)
+    sched.enable_hisparse, sched.tp_worker = False, NS(is_hybrid_swa=True)
+    q = _Q()
+    q.token_to_kv_pool_allocator, q.req_to_token_pool, q.tree_cache = alloc, rp, tree
+    q.num_reserved_decode_tokens, q.max_total_num_tokens = reserved, 200_000
+    q.retracted_queue, q.scheduler, q.preallocator = [], sched, pa
+    q.request_retirer = NS(retire_unadmitted=_NOP)
+    q.transfer_queue = NS(queue=NS(items=lambda: []))
+    pa.storage = q._storage = lambda: st
+    return q, alloc
+
+
+def _admit(q: DecodePreallocQueue, alloc: _StubAlloc, req) -> bool:
+    cr = q.preallocator.running_credit(q.scheduler.running_batch.reqs)
+    bg = q._admission_budget(credit=cr, extra_reserved_reqs=0)
+    fill, af = len(req.origin_input_ids), ceil_align(len(req.origin_input_ids), 64)
+    kw = dict(allocated=af, resident=0, credit=cr, budget=bg, clip=CLIP_MAX_NEW_TOKEN)
+    if q.preallocator.admit_receive(req, **kw) is not ReceiveStatus.READY:
+        return False
+    tail = q.preallocator.window_tails(fill)["swa"]
+    alloc.adjust(-af, -ceil_align(tail, 64))
+    req.kv.kv_allocated_len = af
+    req.kv.set_evicted_seqlen("swa", fill - tail)
+    return True
+
+
+def _ctx(stack: ExitStack, shares: bool = False, algo="EAGLE", draft=4):
+    kw = dict(disaggregation_mode="decode", page_size=64, max_running_requests=4)
+    kw.update(disable_radix_cache=not shares, disaggregation_decode_extra_slots=0)
+    kw.update(disaggregation_decode_enable_radix_cache=shares)
+    kw.update(speculative_algorithm=algo, speculative_eagle_topk=1 if algo else None)
+    kw.update(speculative_num_steps=3 if algo == "EAGLE" else (1 if algo else None))
+    kw.update(speculative_num_draft_tokens=draft if algo else None)
+    ov = get_context().override_server_args(**kw)
+    ov.install()
+    stack.callback(ov.restore)
+
+
+def test_decode_window_cap_oom_guard_and_retractable_credit():
+    for algo, draft, win in ((None, 0, 128), ("EAGLE", 4, 128), ("DFLASH", 16, 8192)):
+        with ExitStack() as s:
+            _ctx(s, algo=algo, draft=draft)
+            ret = window_retirement(shares_prefixes=False)
+            ckw = dict(eviction_interval=ret.eviction_interval)
+            ckw.update(decode_retire_lag=ret.decode_retire_lag)
+            ckw.update(headroom=get_spec_decode_headroom(64))
+            skw = dict(page_size=64, window=win, attn_dp_size=4)
+            cap_one = compute_swa_request_cap(max_running_requests=4, **skw)
+            assert decode_window_cap(win, 64, **ckw) <= ceil_align(cap_one, 64)
+    pkw = dict(window=0, page_size=64, eviction_interval=128)
+    assert decode_window_peak_tokens(200, 4096, **pkw) == 4296
+
+    with ExitStack() as s:
+        _ctx(s)
+        q, alloc = _queue(win_cap=1500)
+        for i in range(4):
+            r = _req(f"r{i}")
+            assert _admit(q, alloc, r)
+            q.scheduler.running_batch.reqs.append(r)
+        over = _req("over")
+        assert not _admit(q, alloc, over)
+        alloc.adjust(q.scheduler.running_batch.reqs.pop(0).kv.kv_allocated_len, 192)
+        assert _admit(q, alloc, over)
+
+        long_r = _req("long", prompt=512, alloc=3520, evict=3264)
+        qr, ar = _queue(win_cap=448, reserved=0, running=[long_r])
+        ar.adjust(-3520, -256)
+        assert qr.preallocator._window_retractable_lens(long_r) == {"swa": 256}
+        assert not _admit(qr, ar, _req("inc"))
+
+        qb, ab = _queue(win_cap=4608, window=8192, reserved=0)
+        big = _req("big", prompt=94)
+        assert not _admit(qb, ab, big) and qb._check_if_req_exceed_kv_capacity(big)
+
+    with ExitStack() as s:
+        _ctx(s, shares=True)
+        hit = _req("hit", 512, 512, 512, 320)
+        q_hit, _ = _queue(running=[hit], ev=192)
+        assert q_hit.preallocator._window_retractable_lens(hit) == {"swa": 0}
+
+
+def test_forward_cadence_retirement_matches_real_peak():
+    env_p = "sglang.srt.environ.envs.SGLANG_SWA_EVICTION_INTERVAL.get"
+    fwd_p = "sglang.srt.mem_cache.kv.alloc.demand.windows_retire_by_forward"
+    for shares, ckpt, rep in ((False, 0, 0), (True, 256, 128)):
+        with ExitStack() as s:
+            _ctx(s, shares=shares)
+            s.enter_context(patch(env_p, return_value=16))
+            s.enter_context(patch(fwd_p, return_value=True))
+            kv = ReqKvInfo()
+            kv.req_pool_idx, kv.kv_allocated_len, kv.kv_committed_len = 0, 64, 63
+            t0 = window_tail_len(63, 128, 64, keep_insert_boundary=shares)
+            kv.set_evicted_seqlen("swa", 63 - t0)
+            sim = NS(kv=kv)
+            rp = NS(req_to_token=torch.zeros((1, 4096), dtype=torch.int32))
+            rkw = dict(sliding_window_size=128, page_size=64, req_to_token_pool=rp)
+            rkw.update(
+                token_to_kv_pool_allocator=NS(page_size=64, free_swa_segment=_NOP)
+            )
+            rkw.update(supports_prefix_sharing=shares, eviction_interval=1)
+            rkw.update(window_sub_pool="swa", reprefill_tail_tokens=rep)
+            peak = 64 - kv.get_evicted_seqlen("swa")
+            for step in range(160):
+                if step >= 1 and step % 16 == 0:
+                    f = kv.kv_committed_len - 1
+                    fl = ((f // ckpt) * ckpt - 128) if (ckpt and shares) else None
+                    retire_window_rows(sim, f, retain_floor=fl, **rkw)
+                kv.kv_allocated_len = decode_alloc_targets([sim], page_size=64)[1][0]
+                peak = max(peak, kv.kv_allocated_len - kv.get_evicted_seqlen("swa"))
+                kv.kv_committed_len += 4
+            q, alloc = _queue(win_cap=peak - 64, ckpt=ckpt, rep=rep)
+            req = _req("fwd", prompt=63)
+            assert q.preallocator._window_admission_tokens(req, {})["swa"] >= peak
+            assert not _admit(q, alloc, req)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

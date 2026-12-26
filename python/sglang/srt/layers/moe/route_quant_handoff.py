@@ -33,16 +33,20 @@ from typing import Any, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.kernels.ops.moe import sigmoid_topk_nvfp4_quant
+
 
 class _Handoff(msgspec.Struct):
     # staged by the model layer: the activation rows the runner will quantize
     request_x: Optional[torch.Tensor] = None
     request_layer: Optional[Any] = None
+    request_nvfp4_global_scale: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
     fused_routing_ok: bool = False
     padded_rows_masked: bool = False
     # published by the routing dispatch, keyed by the staged activations
     produced_x: Optional[torch.Tensor] = None
+    produced_nvfp4_global_scale: Optional[torch.Tensor] = None
     packed: Optional[torch.Tensor] = None
     prepared_ids: Optional[torch.Tensor] = None
     routing_metadata: Optional[Any] = None
@@ -54,12 +58,18 @@ class _Handoff(msgspec.Struct):
 _handoff = _Handoff()
 
 
-def stage(x: torch.Tensor, layer: Optional[Any] = None) -> None:
+def stage(
+    x: torch.Tensor,
+    layer: Optional[Any] = None,
+    *,
+    nvfp4_global_scale: Optional[torch.Tensor] = None,
+) -> None:
     """Publish the routed activations for the upcoming topk call. Caller pairs
     this with clear() after the experts call (try/finally)."""
     clear()
     _handoff.request_x = x
     _handoff.request_layer = layer
+    _handoff.request_nvfp4_global_scale = nvfp4_global_scale
 
 
 def clear() -> None:
@@ -161,9 +171,43 @@ def try_route_quant_fused(
     return _publish(x, weights, ids, packed, x_q, x_s)
 
 
-def _publish(x, weights, ids, packed, x_q, x_s):
+def try_sigmoid_topk_nvfp4_quant(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    *,
+    num_fused_shared_experts: int,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    apply_routed_scaling_factor_on_output: bool,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Fused replacement for the AOT-numerics single-group sigmoid router
+    plus linear NVFP4 activation quant. Returns (weights, ids) on a hit."""
+    x = _handoff.request_x
+    global_scale = _handoff.request_nvfp4_global_scale
+    if x is None or global_scale is None or num_fused_shared_experts != 0:
+        return None
+    if not sigmoid_topk_nvfp4_quant.covered(
+        gating_output, correction_bias, topk, x, global_scale
+    ) or not sigmoid_topk_nvfp4_quant.available(gating_output.device):
+        return None
+    weights, ids, x_q, x_s = sigmoid_topk_nvfp4_quant.sigmoid_topk_nvfp4_quant(
+        gating_output,
+        correction_bias,
+        x,
+        global_scale,
+        renormalize=renormalize,
+        routed_scaling_factor=routed_scaling_factor,
+        apply_scale=apply_routed_scaling_factor_on_output,
+    )
+    return _publish(x, weights, ids, None, x_q, x_s, nvfp4_global_scale=global_scale)
+
+
+def _publish(x, weights, ids, packed, x_q, x_s, *, nvfp4_global_scale=None):
     _handoff.request_x = None
+    _handoff.request_nvfp4_global_scale = None
     _handoff.produced_x = x
+    _handoff.produced_nvfp4_global_scale = nvfp4_global_scale
     _handoff.packed = packed
     _handoff.x_q = x_q
     _handoff.x_s = x_s
@@ -182,8 +226,10 @@ def take_prepared_routing(ids: torch.Tensor) -> Optional[Tuple[Any, Any]]:
 
 def take(
     x: torch.Tensor,
+    *,
+    nvfp4_global_scale: Optional[torch.Tensor] = None,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Consume the published (packed_topk, x_q, x_s int32) for these exact
+    """Consume the published (packed_topk, x_q, x_s) for these exact
     activation rows, or None. Storage identity is verified so a re-viewed or
     copied tensor simply misses."""
     produced = _handoff.produced_x
@@ -196,8 +242,21 @@ def take(
         or produced.stride() != x.stride()
     ):
         return None
+    produced_gs = _handoff.produced_nvfp4_global_scale
+    if nvfp4_global_scale is None:
+        if produced_gs is not None:
+            return None
+    else:
+        if (
+            produced_gs is None
+            or produced_gs.data_ptr() != nvfp4_global_scale.data_ptr()
+            or produced_gs.dtype != nvfp4_global_scale.dtype
+            or produced_gs.numel() != nvfp4_global_scale.numel()
+        ):
+            return None
     out = (_handoff.packed, _handoff.x_q, _handoff.x_s)
     _handoff.produced_x = None
+    _handoff.produced_nvfp4_global_scale = None
     _handoff.packed = None
     _handoff.x_q = None
     _handoff.x_s = None

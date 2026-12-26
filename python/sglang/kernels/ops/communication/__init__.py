@@ -25,6 +25,7 @@ for _mod, _fns in (
         "push",
         (
             "all_reduce_residual_norm",
+            "all_reduce_residual_norm_prepushed",
             "moe_finalize_all_reduce_residual_norm",
             "moe_finalize_shared_gate_all_reduce",
             "all_reduce_mhc_post_combine_norm",

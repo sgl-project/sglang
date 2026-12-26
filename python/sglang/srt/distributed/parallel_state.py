@@ -475,6 +475,7 @@ class GroupCoordinator:
         # group is not eligible for the allreduce-only kAllReduce path. Stamped
         # by _tag_groups_for_flashinfer_allreduce_only() after group init.
         self._fi_workspace_hint: Optional[str] = None
+        self._dp_collective_key: Optional[str] = None
         self.local_size = get_int_env_var("LOCAL_SIZE", 0)
         # Scale cohorts create these groups without the serving ranks.
         use_local_synchronization = rank_offset > 0 and not recovered_rank
@@ -2413,6 +2414,11 @@ class GroupCoordinator:
         callbacks, self._on_destroy = self._on_destroy, []
         for close in reversed(callbacks):
             close()
+        if getattr(self, "_dp_collective_key", None) is not None:
+            from sglang.kernels.ops.communication.sp_collective import unregister_comm
+
+            unregister_comm(self._dp_collective_key)
+            self._dp_collective_key = None
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:

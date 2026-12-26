@@ -7,6 +7,7 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
+    draft_topk1_commit_tokens,
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
@@ -101,6 +102,7 @@ from sglang.srt.speculative.eagle_utils import (
 )
 from sglang.srt.speculative.eagle_worker_common import (
     EagleDraftWorkerBase,
+    bind_eagle_draft_sharded_topk1,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     check_draft_branch_tail_copy,
@@ -109,6 +111,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     run_eagle_verify,
 )
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
+from sglang.srt.speculative.sharded_verify import sharded_target_tokens
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -976,16 +979,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             fold = None
         forward_batch.draft_step_fold = fold
         mrope = None
-        if fold is not None and self.draft_runner.model_config.model_is_mrope:
-            mrope = forward_batch.mrope_positions
+        mrope_commit = None
+        if self.draft_runner.model_config.model_is_mrope:
+            mrope_candidate = forward_batch.mrope_positions
             positions = forward_batch.positions
             if (
-                mrope.shape != (3, positions.numel())
-                or mrope.dtype != positions.dtype
-                or mrope.untyped_storage().data_ptr()
-                == positions.untyped_storage().data_ptr()
+                mrope_candidate is not None
+                and mrope_candidate.shape == (3, positions.numel())
+                and mrope_candidate.dtype == positions.dtype
+                and mrope_candidate.stride(1) == 1
+                and mrope_candidate.untyped_storage().data_ptr()
+                != positions.untyped_storage().data_ptr()
             ):
-                mrope = None  # aliased operands keep the sequential updates
+                mrope_commit = mrope_candidate
+                if fold is not None:
+                    mrope = mrope_candidate
 
         # Forward multiple steps
         scores = None
@@ -1035,6 +1043,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                layout = getattr(logits_output, "next_token_logits_layout", None)
+                vocab_shard = (
+                    layout.vocab
+                    if layout is not None and layout.kind == "vocab"
+                    else None
+                )
+                mrope_updated = False
                 if needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
@@ -1056,6 +1071,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             i + 1,
                             mrope,
                         )
+                        mrope_updated = mrope is not None
+                    elif (_is_cuda or _is_hip) and vocab_shard is not None:
+                        tokens = sharded_target_tokens(
+                            logits_output.next_token_logits,
+                            vocab_shard,
+                            get_parallel().tp_group,
+                        )
+                        topk_p, topk_index = draft_topk1_commit_tokens(
+                            tokens,
+                            forward_batch.positions,
+                            draft_tokens_topk1,
+                            i + 1,
+                            mrope_positions=mrope_commit,
+                        )
+                        mrope_updated = mrope_commit is not None
                     elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
@@ -1077,13 +1107,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
                     forward_batch.positions.add_(1)
-                if self.draft_runner.model_config.model_is_mrope and mrope is None:
+                if self.draft_runner.model_config.model_is_mrope and not mrope_updated:
                     forward_batch.mrope_positions.add_(1)
+                oob_vocab_size = (
+                    vocab_shard.vocab_size
+                    if vocab_shard is not None
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    oob_vocab_size,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={oob_vocab_size}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1590,8 +1625,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 dsa_extend_topk_capture = self.cuda_graph_runner_for_draft_extend.buffers.dsa_seed_topk_capture
             else:
                 dsa_extend_topk_capture = forward_batch.spec_info.dsa_seed_topk_capture
-            # Fancy indexing returns a fresh tensor (detached from the buffer).
-            dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
+            dst_seed = (
+                self.cuda_graph_runner.buffers.dsa_seed_topk
+                if (
+                    can_run_decode_cuda_graph
+                    and self.cuda_graph_runner_for_draft_extend.keep_hidden_in_place
+                    and self.cuda_graph_runner is not None
+                )
+                else None
+            )
+            if dst_seed is not None and select_index.shape[0] <= dst_seed.shape[0]:
+                dsa_seed_topk_indices = dst_seed[: select_index.shape[0]]
+                torch.index_select(
+                    dsa_extend_topk_capture,
+                    0,
+                    select_index,
+                    out=dsa_seed_topk_indices,
+                )
+            else:
+                # Fancy indexing returns a fresh tensor (detached from the buffer).
+                dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
@@ -1627,16 +1680,35 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
-            if self.topk == 1 and _is_hip:
-                ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
-                    draft_logits_output.next_token_logits
+            if self.topk == 1:
+                sharded_argmax = getattr(
+                    draft_logits_output, "next_token_sharded_argmax", None
                 )
-            elif self.topk == 1:
-                # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
-                # MTP draft selection on FP8 logits.
-                ret_topk_p, ret_topk_index = draft_top1_proposal(
-                    draft_logits_output.next_token_logits
+                extend_layout = getattr(
+                    draft_logits_output, "next_token_logits_layout", None
                 )
+                extend_vocab_shard = (
+                    extend_layout.vocab
+                    if extend_layout is not None and extend_layout.kind == "vocab"
+                    else None
+                )
+                if sharded_argmax is None and extend_vocab_shard is not None:
+                    sharded_argmax = sharded_target_tokens(
+                        draft_logits_output.next_token_logits,
+                        extend_vocab_shard,
+                        get_parallel().tp_group,
+                    ).unsqueeze(-1)
+                if sharded_argmax is not None:
+                    ret_topk_index = sharded_argmax
+                    ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+                elif _is_hip:
+                    ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
+                        draft_logits_output.next_token_logits
+                    )
+                else:
+                    ret_topk_p, ret_topk_index = draft_top1_proposal(
+                        draft_logits_output.next_token_logits
+                    )
             else:
                 probs = renorm_draft_probs(
                     draft_logits_output.next_token_logits,
@@ -1796,6 +1868,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
         )
+        if self._draft_worker is not None:
+            bind_eagle_draft_sharded_topk1(
+                self._draft_worker.draft_runner,
+                supports_sharded_draft_topk1=(
+                    self.topk == 1
+                    and self._draft_worker.hot_token_id is None
+                    and not get_spec().speculative_use_rejection_sampling
+                ),
+            )
         # not in __init__, which the standalone and frozen-KV workers do not run
         if (
             self._draft_worker is not None
@@ -2073,6 +2154,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.global_num_tokens_for_logprob = (
                 batch.global_num_tokens_for_logprob
             )
+            draft_batch.dp_all_num_tokens = batch.dp_all_num_tokens
         if draft_batch.spec_info is None:
             hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 self.draft_worker.draft_runner

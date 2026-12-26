@@ -13,10 +13,12 @@ from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
+    dp_ranks_can_run_decode_graph,
     require_attn_tp_gather,
     require_gathered_buffer,
     require_mlp_sync,
     require_mlp_tp_gather,
+    require_uniform_dp_decode_graph,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -51,6 +53,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
+from sglang.srt.speculative.sharded_verify import sharded_target_tokens
 from sglang.srt.speculative.spec_utils import (
     draft_top1_proposal,
     resolve_num_tokens_per_req,
@@ -150,6 +153,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
         self.require_mlp_sync = require_mlp_sync()
+        self.require_uniform_dp_decode_graph = require_uniform_dp_decode_graph()
         self.require_attn_tp_gather = require_attn_tp_gather()
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
         self.speculative_num_steps = (
@@ -378,6 +382,23 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
 
+        # Metadata glue graph for pure-device DSA draft-extend metadata replay.
+        self._metadata_glue = None
+        if envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get():
+            from sglang.srt.layers.attention.dsa_backend import (
+                DeepseekSparseAttnBackend,
+            )
+            from sglang.srt.model_executor.runner.metadata_glue_graph import (
+                MetadataGlueGraph,
+            )
+
+            if (
+                isinstance(self.draft_extend_attn_backend, DeepseekSparseAttnBackend)
+                and not self.draft_extend_attn_backend.requires_eager_metadata
+                and self.draft_extend_attn_backend.dsa_decode_impl != "flashmla_kv"
+            ):
+                self._metadata_glue = MetadataGlueGraph(self.device)
+
     def _replay_graph(self, shape_key, forward_batch):
         with self.model_context():
             return self.backend.replay(shape_key, forward_batch)
@@ -442,8 +463,22 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         )
 
         if self.require_mlp_sync:
+            dp_num_tokens_cpu = (
+                forward_batch.dp_all_num_tokens_cpu
+                or forward_batch.original_global_num_tokens_cpu
+            )
             is_bs_supported = (
-                is_bs_supported and forward_batch.can_run_decode_cuda_graph
+                is_bs_supported
+                and forward_batch.can_run_decode_cuda_graph
+                and dp_ranks_can_run_decode_graph(
+                    require_mlp_sync=self.require_mlp_sync,
+                    require_mlp_tp_gather=self.require_mlp_tp_gather,
+                    require_uniform_dp_decode_graph=self.require_uniform_dp_decode_graph,
+                    max_bs=self.max_bs,
+                    capture_bs=self.capture_bs,
+                    disable_padding=self.disable_padding,
+                    dp_num_tokens_cpu=dp_num_tokens_cpu,
+                )
             )
 
         return is_bs_supported
@@ -620,11 +655,25 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch.positions,
                 forward_batch,
             )
+            layout = getattr(ret, "next_token_logits_layout", None)
+            vocab_shard = (
+                layout.vocab if layout is not None and layout.kind == "vocab" else None
+            )
+            if (
+                vocab_shard is not None
+                and self.eagle_worker.topk == 1
+                and not get_spec().speculative_use_rejection_sampling
+            ):
+                ret.next_token_sharded_argmax = sharded_target_tokens(
+                    ret.next_token_logits,
+                    vocab_shard,
+                    get_parallel().tp_group,
+                ).unsqueeze(-1)
 
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
-            if captures_top1:
+            if captures_top1 and vocab_shard is None:
                 return self._capture_top1(ret, bs=bs, num_tokens=num_tokens)
             return ret
 
@@ -807,35 +856,62 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.spec_info.num_correct_drafts = buffers.num_correct_drafts[:bs]
             forward_batch.spec_info.num_accept_tokens = buffers.num_accept_tokens[:bs]
 
-        from types import SimpleNamespace
-
-        seq_lens_sum = forward_batch.seq_lens_sum
-        if seq_lens_sum is not None:
-            seq_lens_sum = seq_lens_sum + (bs - raw_bs) * self.seq_len_fill_value
-        fb_view = SimpleNamespace(
-            batch_size=bs,
-            forward_mode=self.forward_mode,
-            ragged_verify_layout=None,
-            input_ids=getattr(forward_batch, "input_ids", None),
-            req_pool_indices=buffers.req_pool_indices,
-            seq_lens=buffers.seq_lens,
-            seq_lens_sum=seq_lens_sum,
-            # Mirror absence must survive replay (stale buffer defeats None-guards).
-            seq_lens_cpu=(
-                None if forward_batch.seq_lens_cpu is None else buffers.seq_lens_cpu
-            ),
-            max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
-            encoder_lens=None,
-            out_cache_loc=buffers.out_cache_loc[:num_tokens],
-            out_cache_loc_virtual=forward_batch.out_cache_loc_virtual,
-            iteration_ids=forward_batch.iteration_ids,
-            iteration_cols=forward_batch.iteration_cols,
-            out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),
-            # Virtual input stays separate from the backend's physical buffer.
-            mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
-            spec_info=forward_batch.spec_info,
+        metadata_glue = getattr(self, "_metadata_glue", None)
+        server_args = getattr(self.model_runner, "server_args", None)
+        glue_route = (
+            metadata_glue is not None
+            and not metadata_glue.disabled
+            and raw_bs == bs
+            and not getattr(server_args, "enable_two_batch_overlap", False)
+            and getattr(self.model_runner, "lora_manager", None) is None
         )
-        self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
+        if glue_route and metadata_glue.is_captured((bs,)):
+            metadata_glue.replay((bs,))
+        else:
+            from types import SimpleNamespace
+
+            seq_lens_sum = forward_batch.seq_lens_sum
+            if seq_lens_sum is not None:
+                seq_lens_sum = seq_lens_sum + (bs - raw_bs) * self.seq_len_fill_value
+            fb_view = SimpleNamespace(
+                batch_size=bs,
+                forward_mode=self.forward_mode,
+                ragged_verify_layout=None,
+                input_ids=getattr(forward_batch, "input_ids", None),
+                req_pool_indices=buffers.req_pool_indices,
+                seq_lens=buffers.seq_lens,
+                seq_lens_sum=seq_lens_sum,
+                # Mirror absence must survive replay (stale buffer defeats None-guards).
+                seq_lens_cpu=(
+                    None if forward_batch.seq_lens_cpu is None else buffers.seq_lens_cpu
+                ),
+                max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
+                encoder_lens=None,
+                out_cache_loc=buffers.out_cache_loc[:num_tokens],
+                out_cache_loc_virtual=forward_batch.out_cache_loc_virtual,
+                iteration_ids=forward_batch.iteration_ids,
+                iteration_cols=forward_batch.iteration_cols,
+                out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),
+                # Virtual input stays separate from the backend's physical buffer.
+                mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
+                spec_info=forward_batch.spec_info,
+            )
+            if glue_route:
+                # Point spec_info fields at static buffers so captured ops read
+                # pointer-stable device inputs across replays.
+                spec_info = forward_batch.spec_info
+                fb_view.spec_info = SimpleNamespace(
+                    extend_seq_lens_cpu=spec_info.extend_seq_lens_cpu,
+                    extend_seq_lens_tensor=buffers.extend_seq_lens[:bs],
+                    positions=buffers.positions[:num_tokens],
+                    num_correct_drafts=buffers.num_correct_drafts[:bs],
+                    num_accept_tokens=buffers.num_accept_tokens[:bs],
+                )
+                metadata_glue.run(self.draft_extend_attn_backend, fb_view, (bs,))
+            else:
+                if metadata_glue is not None:
+                    metadata_glue.note_not_routed()
+                self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
 
         # Draft extend is the last shared reader. UNKNOWN must discard any
         # earlier phase's event so the scheduler uses its whole-forward fence.
@@ -863,12 +939,17 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 self._kv_writes_done_event(shared_read_ends)
             )
 
+        sharded_argmax = getattr(out, "next_token_sharded_argmax", None)
         ret = DraftExtendLogitsOutput(
             # None when the megakernel's draft_extend kept the logits
             next_token_logits=(
                 None
                 if out.next_token_logits is None
                 else out.next_token_logits[:raw_bs]
+            ),
+            next_token_logits_layout=getattr(out, "next_token_logits_layout", None),
+            next_token_sharded_argmax=(
+                None if sharded_argmax is None else sharded_argmax[:raw_bs]
             ),
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.

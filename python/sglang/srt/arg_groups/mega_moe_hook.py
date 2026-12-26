@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import fnmatch
+import json
 import logging
+import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -45,7 +48,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
     ):
         raise ValueError(
             "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 / MXFP4 experts) "
-            "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
+            "or an SM100-class GPU (MXFP4 / NVFP4 / FP8 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
         )
@@ -77,7 +80,14 @@ def mega_moe_needs_token_budget(
         "modelopt_fp4",
         "minimax_m3_nvfp4",
     ) or "FP4" in str(hf_quant_config.get("quant_algo", ""))
-    return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
+    # Block-FP8 and MXFP8 experts are rebuilt into the mega layout on SM100: no fallback.
+    block_fp8_experts = get_platform().is_sm100 and (
+        quantization == "mxfp8"
+        or list(hf_quant_config.get("weight_block_size") or []) == [128, 128]
+    )
+    return (
+        model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts or block_fp8_experts
+    )
 
 
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
@@ -425,3 +435,134 @@ def handle_moe_runner_backend_alias(server_args: ServerArgs) -> None:
         moe_runner_backend="auto",
         moe_a2a_backend="megamoe",
     )
+
+
+_EXCL = (
+    "exclude",
+    "exclude_modules",
+    "ignore",
+    "ignored_layers",
+    "modules_to_not_convert",
+)
+
+
+def _norm_quant(qcfg: dict, explicit: str | None) -> str | None:
+    if explicit:
+        return explicit
+    algo = str(qcfg.get("quant_algo", "")).upper()
+    if algo == "MIXED_PRECISION":
+        return "modelopt_mixed"
+    return "modelopt_fp4" if "FP4" in algo else qcfg.get("quant_method")
+
+
+def _raw_quant_config(hf_cfg, path, rev, fallback, quant) -> dict:
+    # lazy: model_config imports arg_groups transitively; avoid circular import.
+    from sglang.srt.configs.model_config import unwrap_modelopt_quantization_config
+
+    txt = getattr(hf_cfg, "text_config", None)
+    raw = getattr(hf_cfg, "quantization_config", None) or getattr(
+        txt, "quantization_config", None
+    )
+    src = raw if isinstance(raw, dict) else fallback
+    qcfg = unwrap_modelopt_quantization_config(src) if isinstance(src, dict) else {}
+    mixed = _norm_quant(qcfg, quant) == "modelopt_mixed"
+    if (qcfg and not (mixed and not qcfg.get("quantized_layers"))) or not path:
+        return qcfg or {}
+    fn = "hf_quant_config.json"
+    qf = os.path.join(path, fn)
+    if not os.path.isfile(qf) and not (
+        os.path.exists(path) or os.path.isabs(path) or path[0] == "."
+    ):
+        try:
+            # lazy: huggingface_hub is only needed for remote/cached Hub IDs.
+            import huggingface_hub as hub
+
+            offline = hub.constants.HF_HUB_OFFLINE
+            qf = hub.hf_hub_download(path, fn, revision=rev, local_files_only=offline)
+        except Exception:
+            qf = ""
+    if qf and os.path.isfile(qf):
+        with open(qf) as f:
+            side = unwrap_modelopt_quantization_config(json.load(f))
+        if isinstance(side, dict) and side:
+            qcfg = {**qcfg, **side}
+    return qcfg or {}
+
+
+def _is_draft_moe_unquantized(hf_cfg, qcfg: dict, quant: str | None, runner) -> bool:
+    # lazy: keep arg_groups free of heavy config-module cycles at import time.
+    from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
+
+    if quant == "modelopt_fp4":
+        return not (
+            envs.SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE.get() and runner == "deep_gemm"
+        )
+    layout = resolve_glm_loop_layout(hf_cfg)
+    txt = getattr(hf_cfg, "text_config", None) or hf_cfg
+    n_layers = getattr(txt, "num_hidden_layers", None)
+    layers = (
+        {layout.physical_layers, layout.effective_layers}
+        if layout is not None
+        else ({n_layers} if n_layers is not None else set())
+    )
+    ql = qcfg.get("quantized_layers")
+    if quant == "modelopt_mixed" and isinstance(ql, dict) and ql and layers:
+        if not any(
+            f"layers.{layer}.mlp.experts." in f"{k}." for layer in layers for k in ql
+        ):
+            return True
+    excls = [p for k in _EXCL for p in (qcfg.get(k) or ()) if isinstance(p, str) and p]
+    if not excls:
+        return False
+    cands = ["mtp.layers.0.mlp.experts"] if layout is None else []
+    for layer in sorted(layers):
+        tail = f"layers.{layer}.mlp.experts"
+        cands.extend((f"model.{tail}", f"model.language_model.{tail}"))
+    return any(
+        fnmatch.fnmatchcase(c, p) or f"{c}.".startswith(p.rstrip(".") + ".")
+        for c in cands
+        for p in excls
+    )
+
+
+def resolve_mega_moe_speculative_draft(view) -> dict:
+    """Default unquantized draft MoE layers off megamoe under EP>1."""
+    if (
+        view.moe_a2a_backend != "megamoe"
+        or view.ep_size <= 1
+        or not view.speculative_algorithm
+        or view.speculative_moe_a2a_backend is not None
+        or getattr(view, "encoder_only", False)
+        or parse_connector_type(view.model_path) == ConnectorType.INSTANCE
+    ):
+        return {}
+    # lazy: speculative.spec_info imports torch; avoid loading torch in arg_groups.
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if SpeculativeAlgorithm.from_string(view.speculative_algorithm).is_ngram():
+        return {}
+    runner = getattr(view, "speculative_moe_runner_backend", None) or getattr(
+        view, "moe_runner_backend", None
+    )
+    dp = getattr(view, "speculative_draft_model_path", None)
+    trev = getattr(view, "revision", None)
+    drev = getattr(view, "speculative_draft_model_revision", None)
+    drev = drev or ("main" if dp else trev)
+    if (dp and dp != view.model_path) or (
+        (drev or "main") != (trev or "main") and not os.path.exists(view.model_path)
+    ):
+        # lazy: hf_transformers pulls transformers at import time.
+        from sglang.srt.hf_transformers import get_config
+
+        path, rev, fb, quant, req_q = dp or view.model_path, drev, None, None, True
+        hf = get_config(path, trust_remote_code=view.trust_remote_code, revision=rev)
+    else:
+        mc = model_config_of(view)
+        hf, path, rev, fb = mc.hf_config, view.model_path, trev, mc.hf_quant_config
+        quant, req_q = view.quantization or getattr(mc, "quantization", None), False
+    q = _raw_quant_config(hf, path, rev, fb, quant)
+    nq = _norm_quant(q, quant)
+    if not ((req_q and not q) or _is_draft_moe_unquantized(hf, q, nq, runner)):
+        return {}
+    logger.info("Defaulting speculative_moe_a2a_backend='none' for unquantized draft.")
+    return {"speculative_moe_a2a_backend": "none"}

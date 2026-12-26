@@ -296,5 +296,105 @@ def test_startup_rejects_a_decode_capacity_one_rank_can_overflow(startup):
         startup(_cfg(max_running_requests=8 * 1024, speculative_algorithm=None))
 
 
+def test_uniform_dp_decode_graph_sync():
+    from sglang.srt.layers.dp_attention import (
+        dp_ranks_can_run_decode_graph,
+        require_uniform_dp_decode_graph,
+    )
+
+    def eligible(counts, *, padded, backend="megamoe"):
+        return dp_ranks_can_run_decode_graph(
+            require_mlp_sync=True,
+            require_mlp_tp_gather=False,
+            require_uniform_dp_decode_graph=require_uniform_dp_decode_graph(
+                moe_a2a_backend=backend
+            ),
+            max_bs=8,
+            capture_bs=[1, 2, 4, 8],
+            disable_padding=not padded,
+            dp_num_tokens_cpu=counts,
+        )
+
+    assert eligible([0, 8], padded=True) and not eligible([4, 12], padded=True)
+    assert eligible([2, 4], padded=False) and not eligible([0, 4], padded=False)
+    assert eligible([4, 12], padded=True, backend="deepep")
+
+
+def test_draft_auto_fallback_and_unbuilt_ep_fail_fast(tmp_path, monkeypatch):
+    import json
+
+    import sglang.srt.layers.moe.mega_moe as mega_cuda
+    from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+    def _view(qcfg=None, **kw):
+        hf = SimpleNamespace(
+            model_type="glm_loop",
+            num_hidden_layers=106,
+            loop_prelude_layers=20,
+            loop_layers=28,
+            loop_cycles=2,
+            loop_coda_layers=30,
+            quantization_config=qcfg,
+        )
+        v = SimpleNamespace(
+            model_path="/tmp/m",
+            moe_a2a_backend="megamoe",
+            ep_size=8,
+            _model_config=SimpleNamespace(hf_config=hf, hf_quant_config={}),
+            speculative_algorithm="EAGLE",
+            speculative_moe_a2a_backend=None,
+            quantization="modelopt_mixed",
+        )
+        v.__dict__.update(kw)
+        return v
+
+    none_override = {"speculative_moe_a2a_backend": "none"}
+    ql = {"model.language_model.layers.10.mlp.experts.0": {}}
+    qf = tmp_path / "hf_quant_config.json"
+    qf.write_text(
+        json.dumps(
+            {"quantization": {"quant_algo": "MIXED_PRECISION", "quantized_layers": ql}}
+        )
+    )
+    iq = {"quant_method": "modelopt_mixed", "ignore": ["lm_head"]}
+    assert (
+        hook.resolve_mega_moe_speculative_draft(_view(iq, model_path=str(tmp_path)))
+        == none_override
+    )
+
+    monkeypatch.setenv("SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE", "1")
+    v = _view(
+        {"quant_method": "modelopt_fp4", "ignore": ["model.layers.78.*"]},
+        quantization="modelopt_fp4",
+    )
+    v.speculative_moe_runner_backend = "flashinfer_trtllm"
+    assert hook.resolve_mega_moe_speculative_draft(v) == none_override
+    v.speculative_moe_runner_backend = "deep_gemm"
+    assert hook.resolve_mega_moe_speculative_draft(v) == {}
+
+    for excl_cfg in (
+        {"quant_method": "fp8", "ignore": ["model.layers.106.*"]},
+        {"quant_method": "quark", "exclude": ["model.layers.106.mlp.experts"]},
+    ):
+        assert (
+            hook.resolve_mega_moe_speculative_draft(
+                _view(excl_cfg, quantization=excl_cfg["quant_method"])
+            )
+            == none_override
+        )
+
+    exp_stub = SimpleNamespace(
+        _mega_moe_weights_built=False, moe_ep_size=8, moe_ep_rank=3
+    )
+    moe_stub = SimpleNamespace(
+        layer_id=78,
+        moe_a2a_backend=MoeA2ABackend.MEGAMOE,
+        moe_ep_size=8,
+        experts=exp_stub,
+    )
+    with pytest.raises(RuntimeError, match="ep_rank=3.*ep_size=8"):
+        mega_cuda.should_use_mega_moe(moe_stub, torch.empty((2, 4)))
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))

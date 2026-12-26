@@ -174,7 +174,11 @@ def handle_moe_kernel_config(server_args: Any):
                     "auto or nvfp4."
                 )
 
-    if view.moe_runner_backend in ["flashinfer_trtllm", "experimental_sgl_trtllm"]:
+    if view.moe_runner_backend in [
+        "flashinfer_trtllm",
+        "experimental_sgl_trtllm",
+        "flashinfer_trtllm_mxfp8_decode",
+    ]:
         assert view.quantization in [
             "modelopt_fp4",
             "nvfp4_online",
@@ -269,15 +273,18 @@ def handle_moe_kernel_config(server_args: Any):
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _moe_runner_fusion_disable)
 
-    if resolved_view(server_args).moe_runner_backend == "cutlass" and resolved_view(
-        server_args
-    ).quantization in [
-        "fp8",
-        "mxfp8",
-    ]:
-        assert resolved_view(server_args).ep_size == 1, (
-            "FP8/MXFP8 Cutlass MoE is only supported with ep_size == 1"
-        )
+    view = resolved_view(server_args)
+    if view.moe_runner_backend == "cutlass" and view.quantization in ("fp8", "mxfp8"):
+        if view.ep_size != 1 and not (
+            view.quantization == "mxfp8"
+            and get_platform().is_sm100
+            and view.moe_a2a_backend == "none"
+            and view.ep_size == cfg.tp_size
+        ):
+            raise ValueError(
+                "CUTLASS FP8 expert parallelism requires native MXFP8 on SM100, "
+                "the standard dispatcher, and ep_size equal to tp_size."
+            )
 
 
 def handle_flashinfer_a2a_dispatch_type(server_args: Any):
@@ -389,6 +396,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",
         "Glm4MoeForCausalLM",
+        "GlmLoopForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "NemotronHForCausalLM",
         "NemotronHPuzzleForCausalLM",

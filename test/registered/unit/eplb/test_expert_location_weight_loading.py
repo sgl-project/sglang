@@ -8,11 +8,14 @@ import contextlib
 import random
 import types
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
     _compute_logical_to_all_physical_map,
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
@@ -163,6 +166,89 @@ def _load_with_fused_moe(
 def _scale_up_layout(num_logical, per_rank):
     """EP 2 -> 4 scale-up: the new ranks' slots repeat experts 0..num_logical-1."""
     return [list(range(num_logical)) + [i % num_logical for i in range(2 * per_rank)]]
+
+
+@contextlib.contextmanager
+def _shared_layer_model(shared_layers, *, num_layers=3, num_logical_experts=8):
+    """EP 2 on one node, with an expert-location config that declares shared layers."""
+    config = ModelConfigForExpertLocation(
+        num_layers=num_layers,
+        num_logical_experts=num_logical_experts,
+        shared_layers=shared_layers,
+    )
+    with (
+        mock.patch.object(
+            ModelConfigForExpertLocation, "from_model_config", return_value=config
+        ),
+        get_context().override_server_args(
+            ep_size=2,
+            nnodes=1,
+            ep_num_redundant_experts=0,
+            eplb_algorithm="deepseek",
+            # init_by_eplb builds no per-rank table under dynamic dispatch, so no process group.
+            ep_dispatch_algorithm="dynamic",
+            device="cpu",
+        ),
+    ):
+        yield
+
+
+class TestSharedLayerPlacement(CustomTestCase):
+    """A layer that shares another layer's expert weights (GLM LoopLM's later
+    loop cycles) must route through exactly the placement those weights were
+    loaded with, or its tokens silently reach the wrong experts."""
+
+    def test_sharing_layer_routes_through_the_owner_placement_of_both_counts(self):
+        # Layer 1 owns the weights that layer 2 shares; their hot experts differ,
+        # so a placement fitted to either layer alone is not the shared one.
+        counts = torch.ones(1, 3, 8, dtype=torch.int64)
+        counts[0, 1, :2] = 100
+        counts[0, 2, 6:] = 100
+        with _shared_layer_model(((2, 1),)):
+            shared = ExpertLocationMetadata.init_by_eplb(None, logical_count=counts)
+        folded = counts.clone()
+        folded[0, 1] += counts[0, 2]
+        with _shared_layer_model(()):
+            reference = ExpertLocationMetadata.init_by_eplb(None, logical_count=folded)
+            alone = ExpertLocationMetadata.init_by_eplb(None, logical_count=counts)
+
+        owner_row = reference.physical_to_logical_map_cpu[1]
+        for layer in (1, 2):
+            self.assertTrue(
+                torch.equal(shared.physical_to_logical_map_cpu[layer], owner_row)
+            )
+            self.assertTrue(
+                torch.equal(
+                    shared.logical_to_all_physical_map_cpu[layer],
+                    reference.logical_to_all_physical_map_cpu[1],
+                )
+            )
+        # The fixture is only meaningful if the shared layer alone would differ.
+        self.assertFalse(torch.equal(alone.physical_to_logical_map_cpu[2], owner_row))
+
+    def test_a_mapping_that_splits_shared_layers_is_rejected(self):
+        trivial = list(range(8))
+        swapped = [1, 0] + list(range(2, 8))
+        with _shared_layer_model(((2, 1),)):
+            ExpertLocationMetadata.init_by_mapping(
+                None, physical_to_logical_map=[trivial, swapped, swapped], moe_ep_rank=0
+            )
+            with self.assertRaises(ValueError):
+                ExpertLocationMetadata.init_by_mapping(
+                    None,
+                    physical_to_logical_map=[trivial, swapped, trivial],
+                    moe_ep_rank=0,
+                )
+        manager = types.SimpleNamespace(
+            _owner_of_shared_layer={54: 26, 55: 27},
+            _rebalance_layers_per_chunk=1,
+            _get_model=lambda: types.SimpleNamespace(
+                routed_experts_weights_of_layer={i: [] for i in (3, 26, 54, 55, 27)}
+            ),
+        )
+        chunks = EPLBManager._compute_update_layer_ids_chunks(manager)
+        self.assertEqual(sorted(sum(chunks, [])), [3, 26, 27])
+        self.assertEqual(EPLBManager._sharing_layer_ids(manager, [26]), (54,))
 
 
 class TestExpertLocationWeightLoading(CustomTestCase):

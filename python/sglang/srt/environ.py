@@ -1305,6 +1305,7 @@ class Envs:
     # Set uniformly across all workers before graph capture.
     SGLANG_DSV41_MOE_LEADER_LANE = EnvBool(False)
     SGLANG_DSV41_MOE_CHECK_REPLICAS = EnvBool(False)
+    SGLANG_OPT_DP_COLLECTIVES = EnvBool(True)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
@@ -1927,8 +1928,8 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(8192)
-    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
-    # residency margin so every cluster can launch beside other streams.
+    # MegaMoE (Hopper and Blackwell) uses a whole-grid software barrier. Keep a
+    # small residency margin so every CTA can launch beside other streams' kernels.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
@@ -2418,6 +2419,7 @@ class Envs:
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100. DSA
     # layers the in-repo kernel does not take (FlashIndexer's 8 heads, MXFP4 index K) use the optional HALOps wheel.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
+    SGLANG_OPT_USE_EXACT_FUSED_INDEXER_TOPK = EnvBool(True)
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)

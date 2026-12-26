@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+from sglang.srt.arg_groups.cuda_graph_hook import (
+    apply_deepep_adjustments,
+    generate_decode_cuda_graph_batch_sizes,
+    generate_prefill_cuda_graph_batch_sizes,
+)
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+from sglang.srt.runtime_context import get_platform
+
+if TYPE_CHECKING:
+    from sglang.srt.server_args import ServerArgs
+
+logger = logging.getLogger(__name__)
+
+_GLM_LOOP_EAGLE_ALGOS = frozenset({"EAGLE", "EAGLE3", "NEXTN"})
+_GLM_LOOP_MAX_AUTO_DECODE_CG_BS = 512
+_GLM_LOOP_MAX_AUTO_PREFILL_CG_BS = 32768
+
+
+def apply_glm_loop_defaults(server_args: ServerArgs, hf_config) -> None:
+    """Apply safe GlmLoop-only runtime defaults while preserving explicit overrides."""
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    if not is_glm_loop_config(hf_config):
+        return
+    cfg = resolving_view(server_args)
+    if cfg.encoder_only:
+        return
+
+    attn_dp_size = max(1, getattr(cfg, "attn_dp_size", 1) or 1)
+    pp_size = max(1, getattr(cfg, "pp_size", 1) or 1)
+
+    spec_algo = (getattr(cfg, "speculative_algorithm", None) or "").upper()
+    if spec_algo in _GLM_LOOP_EAGLE_ALGOS:
+        spec_updates: dict[str, int] = {}
+        topk = getattr(cfg, "speculative_eagle_topk", None)
+        if topk is None:
+            topk = 1
+            spec_updates["speculative_eagle_topk"] = 1
+        if not getattr(cfg, "speculative_adaptive", False):
+            steps = getattr(cfg, "speculative_num_steps", None)
+            draft_tokens = getattr(cfg, "speculative_num_draft_tokens", None)
+            default_steps, default_draft_tokens = (
+                (5, 6)
+                if getattr(cfg, "moe_a2a_backend", None) == "megamoe"
+                and attn_dp_size > 1
+                else (3, 4)
+            )
+            if steps is None and draft_tokens is None:
+                spec_updates["speculative_num_steps"] = default_steps
+                spec_updates["speculative_num_draft_tokens"] = default_draft_tokens
+            elif steps is not None and draft_tokens is None and topk == 1:
+                spec_updates["speculative_num_draft_tokens"] = steps + 1
+            elif (
+                steps is None
+                and draft_tokens is not None
+                and topk == 1
+                and draft_tokens >= 2
+            ):
+                spec_updates["speculative_num_steps"] = draft_tokens - 1
+        if spec_updates:
+            declare_resolution(server_args, "apply_glm_loop_defaults", **spec_updates)
+
+    if (
+        (cfg.disaggregation_mode == "prefill" and cfg.enable_prefill_cp)
+        or cfg.disaggregation_mode == "decode"
+    ) and not envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.is_set():
+        envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.set(True)
+        logger.info(
+            "Enabling SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1 for "
+            "GlmLoopForConditionalGeneration PD (%s).",
+            cfg.disaggregation_mode,
+        )
+
+    max_running_requests = getattr(cfg, "max_running_requests", None)
+    cg_config = getattr(cfg, "cuda_graph_config", None)
+    locked = getattr(server_args, "_cuda_graph_config_locked", set())
+    cg_updated = False
+    prefill_cg_updated = False
+    if (
+        max_running_requests is not None
+        and max_running_requests > 0
+        and getattr(cfg, "device", "cuda") != "cpu"
+        and cfg.disaggregation_mode != "prefill"
+        and cg_config is not None
+        and cg_config.decode.backend != Backend.DISABLED
+        and (Phase.DECODE, "max_bs") not in locked
+        and (Phase.DECODE, "bs") not in locked
+    ):
+        divisor = attn_dp_size * pp_size
+        required_bs = min(
+            (max_running_requests + divisor - 1) // divisor,
+            _GLM_LOOP_MAX_AUTO_DECODE_CG_BS,
+        )
+        current_bs = cg_config.decode.max_bs or 0
+        if current_bs < required_bs:
+            cg_config = with_phase(
+                cg_config,
+                Phase.DECODE,
+                max_bs=required_bs,
+                bs=generate_decode_cuda_graph_batch_sizes(server_args, required_bs),
+            )
+            cg_updated = True
+
+    chunked_prefill_size = getattr(cfg, "chunked_prefill_size", None)
+    enable_prefill_cp = bool(getattr(cfg, "enable_prefill_cp", False))
+    prefill_cg_active = cg_config is not None and (
+        cg_config.prefill.backend == Backend.BREAKABLE
+        or (
+            enable_prefill_cp
+            and pp_size == 1
+            and (Phase.PREFILL, "backend") not in locked
+        )
+    )
+    if (
+        enable_prefill_cp
+        and chunked_prefill_size is not None
+        and chunked_prefill_size > 0
+        and getattr(cfg, "device", "cuda") != "cpu"
+        and cfg.disaggregation_mode != "decode"
+        and prefill_cg_active
+        and getattr(cfg, "cuda_graph_max_bs_prefill", None) is None
+        and (Phase.PREFILL, "max_bs") not in locked
+        and (Phase.PREFILL, "bs") not in locked
+    ):
+        required_prefill_bs = min(
+            max(1, chunked_prefill_size // attn_dp_size),
+            _GLM_LOOP_MAX_AUTO_PREFILL_CG_BS,
+        )
+        max_total_tokens = getattr(cfg, "max_total_tokens", None)
+        if max_total_tokens is not None and max_total_tokens > 0:
+            required_prefill_bs = min(required_prefill_bs, max_total_tokens)
+        current_prefill_bs = cg_config.prefill.max_bs or 0
+        if current_prefill_bs < required_prefill_bs:
+            cg_config = with_phase(
+                cg_config,
+                Phase.PREFILL,
+                max_bs=required_prefill_bs,
+                bs=generate_prefill_cuda_graph_batch_sizes(required_prefill_bs),
+            )
+            cg_updated = True
+            prefill_cg_updated = True
+
+    if cg_updated:
+        declare_resolution(
+            server_args,
+            "apply_glm_loop_defaults",
+            cuda_graph_config=cg_config,
+        )
+        if prefill_cg_updated:
+            apply_deepep_adjustments(server_args)
+
+
+def apply_glm_loop_autotune_skips(server_args: ServerArgs, hf_config) -> None:
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    if not is_glm_loop_config(hf_config):
+        return
+    cfg = resolving_view(server_args)
+    # TRTLLM MLA has one tactic; synthetic LSE buckets can exceed its workspace.
+    declare_resolution(
+        server_args,
+        "apply_glm_loop_autotune_skips",
+        flashinfer_autotune_skip_ops=sorted(
+            set(cfg.flashinfer_autotune_skip_ops or ()) | {"trtllm_batch_decode_mla"}
+        ),
+    )
+
+
+def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
+    """Reject deployments the expanded-slot layout does not serve.
+
+    Each rejection names a mechanism the loop region breaks, not a preference:
+    the cycles share one set of parameters, and a later cycle's attention
+    reads two cache banks of the same batch.
+    """
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    if not is_glm_loop_config(hf_config):
+        return
+    text_config = getattr(hf_config, "text_config", hf_config)
+    cfg = resolving_view(server_args)
+    # An encoder-only server runs the vision tower alone; the loop region and
+    # its attention backends never execute there.
+    if cfg.encoder_only:
+        return
+
+    def reject(flag: str, value, requirement: str):
+        raise ValueError(f"GLM LoopLM does not support {flag}={value!r}; {requirement}")
+
+    if cfg.pp_size != 1:
+        reject(
+            "--pipeline-parallel-size",
+            cfg.pp_size,
+            "a pipeline stage boundary inside the loop region would split the "
+            "damp blend from the cycle it commits",
+        )
+    if cfg.enable_two_batch_overlap:
+        reject(
+            "--enable-two-batch-overlap",
+            True,
+            "two interleaved micro-batches would share one loop pass's "
+            "cycle-0 Top-K and damp state",
+        )
+    _validate_prefill_cp(cfg, reject)
+    if cfg.dcp_size > 1:
+        reject(
+            "--dcp-size",
+            cfg.dcp_size,
+            "the dual-bank read requires both KV banks on the same attention rank",
+        )
+    if cfg.cpu_offload_gb > 0:
+        reject(
+            "--cpu-offload-gb",
+            cfg.cpu_offload_gb,
+            "an alias slot holds the cycle-0 storage, so offloading it would "
+            "move the same weights twice",
+        )
+    if cfg.enable_aiter_allreduce_fusion:
+        reject(
+            "--enable-aiter-allreduce-fusion",
+            True,
+            "the fused allreduce + norm path is not validated on ROCm for the "
+            "loop region's boundaries",
+        )
+
+    if text_config.loop_cycles <= 1:
+        return
+    if cfg.enable_unified_memory:
+        reject(
+            "--enable-unified-memory",
+            True,
+            "GLM LoopLM dual-bank attention runs on the static KV pool",
+        )
+    if cfg.enable_hisparse:
+        reject(
+            "--enable-hisparse",
+            True,
+            "GLM LoopLM dual-bank attention does not support HiSparse",
+        )
+    if cfg.speculative_eagle_topk not in (None, 1):
+        reject(
+            "--speculative-eagle-topk",
+            cfg.speculative_eagle_topk,
+            "the current-cycle window supports a linear draft chain",
+        )
+    if cfg.attention_backend != "dsa":
+        reject(
+            "--attention-backend",
+            cfg.attention_backend,
+            "the loop slots run DSA sparse attention",
+        )
+    two_bank_backends = ("flashmla_sparse", "trtllm", "prims_ts")
+    for flag, backend in (
+        ("--dsa-prefill-backend", cfg.dsa_prefill_backend),
+        ("--dsa-decode-backend", cfg.dsa_decode_backend),
+    ):
+        if backend not in two_bank_backends:
+            reject(
+                flag,
+                backend,
+                "a later cycle merges two sparse banks, which is implemented "
+                "for flashmla_sparse, trtllm and prims_ts",
+            )
+    backends = {cfg.dsa_prefill_backend, cfg.dsa_decode_backend}
+    fp8 = cfg.kv_cache_dtype == "fp8_e4m3"
+    fp8_on_raw = fp8 and backends <= {"trtllm", "prims_ts"}
+    fp8_packed = fp8 and backends == {"flashmla_sparse"}
+    if cfg.kv_cache_dtype not in ("bf16", "bfloat16") and not (
+        fp8_on_raw or fp8_packed
+    ):
+        reject(
+            "--kv-cache-dtype",
+            cfg.kv_cache_dtype,
+            "the dual-bank read takes bf16, or fp8_e4m3 with both "
+            "--dsa-prefill-backend and --dsa-decode-backend on one row layout: "
+            "trtllm and prims_ts read unscaled fp8 rows, flashmla_sparse "
+            "reads tile-scaled rows, and the two layouts cannot share a pool",
+        )
+    platform = get_platform()
+    is_sm90 = platform.is_cuda and (platform.is_sm90 or platform.device_sm == 90)
+    if is_sm90:
+        for flag, backend in (
+            ("--dsa-prefill-backend", cfg.dsa_prefill_backend),
+            ("--dsa-decode-backend", cfg.dsa_decode_backend),
+        ):
+            if backend in ("trtllm", "prims_ts"):
+                reject(
+                    flag,
+                    backend,
+                    "trtllm and prims_ts sparse MLA require SM100/SM103; "
+                    "on Hopper (SM90) use flashmla_sparse",
+                )
+    if fp8_packed:
+        _validate_packed_kv(cfg, reject, allow_prefill_cp=is_sm90)
+
+
+def _validate_packed_kv(cfg, reject, *, allow_prefill_cp: bool = False) -> None:
+    """The packed rows flashmla_sparse dequantizes are read on the
+    static pool of one server; the paths that move or re-address rows are not
+    wired to them."""
+    for flag, value, requirement in (
+        (
+            "--enable-prefill-cp",
+            cfg.enable_prefill_cp
+            and not (allow_prefill_cp and cfg.cp_strategy == "interleave"),
+            "a CP rank's ragged rows are not the batch's, which the "
+            "dequantized banks index",
+        ),
+        (
+            "--enable-unified-memory",
+            cfg.enable_unified_memory,
+            "the dequantized banks index the static pool's token ids",
+        ),
+        (
+            "--enable-hisparse",
+            cfg.enable_hisparse,
+            "a HiSparse buffer row is addressed through its own translation",
+        ),
+        (
+            "--disaggregation-mode",
+            None if cfg.disaggregation_mode == "null" else cfg.disaggregation_mode,
+            "KV transfer is not validated for these packed window rows",
+        ),
+    ):
+        if value:
+            reject(
+                flag,
+                value,
+                f"with --kv-cache-dtype {cfg.kv_cache_dtype} on flashmla_sparse: {requirement}",
+            )
+
+
+def _validate_prefill_cp(cfg, reject) -> None:
+    """Prefill CP runs a later cycle's two banks on each rank's interleaved
+    query rows, over KV every rank stores whole."""
+    if not cfg.enable_prefill_cp:
+        if cfg.attn_cp_size > 1:
+            reject(
+                "--attn-cp-size",
+                cfg.attn_cp_size,
+                "context parallelism runs prefill only; pass --enable-prefill-cp "
+                "--cp-strategy interleave",
+            )
+        return
+    if cfg.cp_strategy != "interleave":
+        reject(
+            "--cp-strategy",
+            cfg.cp_strategy,
+            "DSA prefill CP runs the interleave strategy",
+        )
+    for flag, value in (
+        ("--enable-dsa-cache-layer-split", cfg.enable_dsa_cache_layer_split),
+        ("--enable-kv-cache-sharding", cfg.enable_kv_cache_sharding),
+        ("--cp-kv-layout", cfg.cp_kv_layout),
+    ):
+        if value:
+            reject(
+                flag,
+                value,
+                "a later cycle reads both the cycle-0 slot's and its own KV "
+                "layer on each CP rank, so every rank keeps every layer whole",
+            )

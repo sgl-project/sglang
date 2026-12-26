@@ -234,6 +234,7 @@ def _forget_parent_executor_wakeups():
 
 
 def _init_cpu_worker(media_url_policy: tuple) -> None:
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
     kill_itself_when_parent_died()
     _forget_parent_executor_wakeups()
     clear_inherited_media_budget()

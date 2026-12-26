@@ -20,8 +20,37 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
-from sglang.srt.runtime_context import get_parallel, get_resources
+from sglang.srt.runtime_context import get_context, get_parallel, get_resources
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
+
+
+class TestDecodeMoeAutotuneEligibility(CustomTestCase):
+    def test_decode_moe_backends_enable_flashinfer_autotune(self):
+        for backend, quantization, expected in (
+            ("flashinfer_trtllm_mxfp8_decode", "mxfp8", True),
+            ("triton", None, False),
+        ):
+            runner = SimpleNamespace(
+                device="cuda",
+                model=torch.nn.Module(),
+                model_config=SimpleNamespace(quantization=quantization),
+                spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                is_draft_worker=False,
+            )
+            with (
+                self.subTest(backend=backend),
+                get_context().override_server_args(
+                    model_path="dummy",
+                    moe_runner_backend=backend,
+                    moe_a2a_backend="none",
+                    bf16_gemm_backend="cutedsl",
+                ),
+                patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+            ):
+                self.assertEqual(
+                    autotune.should_run_flashinfer_autotune(runner), expected
+                )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "FlashInfer requires CUDA")

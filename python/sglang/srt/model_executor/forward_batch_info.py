@@ -75,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_parallel,
+    get_spec,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -743,6 +744,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
+    dp_all_num_tokens_cpu: Optional[List[int]] = None
     _original_batch_size: Optional[int] = None
     _original_forward_mode: Optional[ForwardMode] = None
     # Not a field: dataclasses.replace() drops it, so also set it on the final batch.
@@ -1051,6 +1053,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
+        self.dp_all_num_tokens_cpu = batch.dp_all_num_tokens
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
         self.global_num_tokens_gpu = None
@@ -1069,6 +1072,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
         extend_position_info=None,
         spec_mrope_positions: Optional[torch.Tensor] = None,
+        draft_position_shift_applied: bool = False,
         pp_loras: Optional[set[Optional[str]]] = None,
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
@@ -1399,6 +1403,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     device=device,
                 )
 
+        draft_shift = draft_input_position_shift(model_runner, ret.forward_mode)
+        if draft_shift and not draft_position_shift_applied:
+            ret.positions = ret.positions + draft_shift
+
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
             if _is_npu and ret.forward_mode.is_target_verify():
@@ -1406,26 +1414,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 model_runner.ngram_embedding_manager.prepare_for_verify(ret)
 
         if model_runner.model_config.model_is_mrope:
-            if spec_mrope_positions is not None:
-                ret.mrope_positions = spec_mrope_positions
-            elif (
-                extend_position_info is not None and extend_position_info[2] is not None
-            ):
-                ret.mrope_positions = extend_position_info[2]
+            # The shift covers mrope_positions too: a VLM NextN head rotates on
+            # those axes, so shifting only the 1-D positions would leave the
+            # draft rotating at a position its own tokens do not have.
+            precomputed_mrope = spec_mrope_positions
+            if precomputed_mrope is None and extend_position_info is not None:
+                precomputed_mrope = extend_position_info[2]
+            if precomputed_mrope is not None:
+                ret.mrope_positions = (
+                    precomputed_mrope + draft_shift
+                    if draft_shift and not draft_position_shift_applied
+                    else precomputed_mrope
+                )
             elif (
                 ret.spec_info is not None
                 and getattr(ret.spec_info, "positions", None) is not None
-            ):
-                ret.compute_spec_mrope_positions(model_runner, batch)
-            elif ret.forward_mode.is_draft_extend_v2():
-                # Draft-extend tokens are uniform text continuation; reuse the
-                # spec mrope path with the input-consistent `ret.positions` rather
-                # than the per-request rebuild (which mis-sizes mm requests).
+            ) or ret.forward_mode.is_draft_extend_v2():
+                # Spec and draft-extend rows are uniform text continuation; take
+                # the axes from the input-consistent `ret.positions` rather than
+                # the per-request rebuild (which mis-sizes mm requests).
                 ret.compute_spec_mrope_positions(
                     model_runner, batch, seq_positions=ret.positions
                 )
             else:
-                ret._compute_mrope_positions(model_runner, batch)
+                ret._compute_mrope_positions(
+                    model_runner, batch, token_shift=draft_shift
+                )
 
         # Init lora information
         if (
@@ -1702,10 +1716,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def compute_spec_mrope_positions(
         self, model_runner: ModelRunner, batch: ScheduleBatch, seq_positions=None
     ):
-        ragged_layout = None
+        ragged_layout = self.ragged_verify_layout
         if seq_positions is None:
             seq_positions = batch.spec_info.positions
-            ragged_layout = self.ragged_verify_layout
         base = compute_spec_mrope_positions(
             seq_positions,
             batch.multimodal_inputs,
@@ -1768,7 +1781,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         mrope_positions = mm_input.mrope_position_delta_repeated_cache + seq_len
         return mrope_positions
 
-    def _compute_mrope_positions(self, model_runner: ModelRunner, batch: ScheduleBatch):
+    def _compute_mrope_positions(
+        self,
+        model_runner: ModelRunner,
+        batch: ScheduleBatch,
+        *,
+        token_shift: int = 0,
+    ):
         # mrope_positions shape: [3, total_seq_len]
         # The first dimension corresponds to temporal, height and width positions.
         forward_mode = self.forward_mode
@@ -1784,7 +1803,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 f"_compute_mrope_positions called with unsupported forward_mode: {forward_mode}"
             )
 
-        self._compute_mrope_positions_extend(model_runner, batch)
+        self._compute_mrope_positions_extend(
+            model_runner, batch, token_shift=token_shift
+        )
 
     def _compute_mrope_positions_decode(
         self, model_runner: ModelRunner, batch: ScheduleBatch
@@ -1870,19 +1891,23 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         )
 
     def _compute_mrope_positions_extend(
-        self, model_runner: ModelRunner, batch: ScheduleBatch
+        self,
+        model_runner: ModelRunner,
+        batch: ScheduleBatch,
+        *,
+        token_shift: int = 0,
     ):
         text_rows = self._text_only_mrope_positions(batch)
         if text_rows is not None:
             self.mrope_positions = text_rows
             return
         self.mrope_positions = ForwardBatch.extend_mrope_positions_cpu(
-            batch, self.seq_lens_cpu
+            batch, self.seq_lens_cpu, token_shift=token_shift
         ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
 
     @staticmethod
     def extend_mrope_positions_cpu(
-        batch: ScheduleBatch, seq_lens_cpu: torch.Tensor
+        batch: ScheduleBatch, seq_lens_cpu: torch.Tensor, *, token_shift: int = 0
     ) -> torch.Tensor:
         batch_size = seq_lens_cpu.shape[0]
         mm_inputs = batch.multimodal_inputs
@@ -1895,7 +1920,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         for batch_idx in range(batch_size):
             mm_input = mm_inputs[batch_idx]
             extend_seq_len = extend_lens[batch_idx]
-            extend_prefix_len = prefix_lens[batch_idx]
+            # An MTP draft row holds the next token, so it reads that token's
+            # coordinates; inside an image they do not advance by (1, 1, 1).
+            extend_prefix_len = prefix_lens[batch_idx] + token_shift
             eviction_request = batch.reqs[batch_idx].eviction_request
             if eviction_request is not None:
                 mrope_positions = torch.tensor(
@@ -1918,12 +1945,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     :,
                     extend_prefix_len : extend_prefix_len + extend_seq_len,
                 ]
-                if (
-                    batch.reqs[batch_idx].session is not None
-                    and mrope_positions.shape[1] < extend_seq_len
-                ):
-                    # Session history includes generated and appended text that
-                    # is not covered by the saved prompt positions.
+                if mrope_positions.shape[1] < extend_seq_len:
+                    # Rows past the saved prompt coordinates: session history's
+                    # generated and appended text, or an MTP draft's last row,
+                    # which holds the token after the prompt. Both are text, so
+                    # the three axes are linear + delta from there.
                     tail_len = extend_seq_len - mrope_positions.shape[1]
                     tail_start = extend_prefix_len + mrope_positions.shape[1]
                     text_positions = ForwardBatch._expand_mrope_from_input(
@@ -1931,10 +1957,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ) + torch.arange(tail_len)
                     mrope_positions = torch.cat(
                         [mrope_positions, text_positions], dim=1
-                    )
-                elif mrope_positions.numel() == 0:
-                    mrope_positions = ForwardBatch._expand_mrope_from_input(
-                        mm_input, seq_lens_cpu[batch_idx]
                     )
             mrope_positions_list[batch_idx] = mrope_positions
 
@@ -2747,6 +2769,26 @@ class PPProxyTensors:
 
     def __repr__(self) -> str:
         return f"PPProxyTensors(tensors={self.tensors})"
+
+
+def draft_input_position_shift(
+    model_runner: ModelRunner, forward_mode: ForwardMode
+) -> int:
+    """How far an MTP draft's rows lead the tokens their row index addresses.
+
+    The draft's row ``t`` holds token ``t+1`` and the target hidden state ``h_t``,
+    so it runs at that token's own position: training shifts the tokens and the
+    position ids together, and inference shifts the tokens in the draft extends
+    and in the decode loop. EAGLE3 and multi-layer EAGLE feed the draft
+    unshifted tokens and take no shift.
+    """
+    return int(
+        not forward_mode.is_idle()
+        and model_runner.is_draft_worker
+        and model_runner.spec_algorithm.is_eagle()
+        and not model_runner.spec_algorithm.is_eagle3()
+        and not get_spec().enable_multi_layer_eagle
+    )
 
 
 def compute_spec_mrope_positions(

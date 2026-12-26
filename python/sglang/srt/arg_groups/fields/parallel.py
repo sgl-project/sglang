@@ -164,6 +164,7 @@ class Parallel(msgspec.Struct):
         Arg(
             help="Sharding strategy for prefill CP. 'zigzag' assigns each rank one early and one late sequence block; 'interleave' assigns token indices modulo the CP size.",
             choices=CP_STRATEGY_CHOICES,
+            resolvable=True,
         ),
     ] = None
     cp_kv_layout: A[

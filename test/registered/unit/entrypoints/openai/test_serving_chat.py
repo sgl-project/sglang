@@ -928,6 +928,31 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
 
+    def test_text_only_vlm_request_skips_prompt_decode(self):
+        self.tm.model_config.is_multimodal = True
+        self.tm.model_config.hf_config.architectures = [
+            "GlmLoopForConditionalGeneration"
+        ]
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.encode = Mock(
+            side_effect=lambda s, **kw: [] if s == "" else [11, 22, 33]
+        )
+        self.tm.tokenizer.apply_chat_template = Mock(return_value="rendered prompt")
+        self.tm.tokenizer.decode = Mock(return_value="decoded")
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        chat._prompt_text_round_trip_is_lossy = False
+        chat._tokenizer_auto_adds_specials = False
+        self.tm.tokenizer.decode.reset_mock()
+
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "hello world"}],
+        )
+        res = chat._apply_jinja_template(req, None, is_multimodal=True)
+        self.assertEqual(res.prompt_ids, [11, 22, 33])
+        self.assertTrue(chat._can_reuse_text_only_prompt_ids(res, is_multimodal=True))
+        self.tm.tokenizer.decode.assert_not_called()
+
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
             "image_url": {
@@ -2251,6 +2276,56 @@ class ServingChatTestCase(CustomTestCase):
         processed = self.chat._process_messages(req, is_multimodal=False)
 
         self.assertIsNone(processed.tool_call_constraint)
+
+    def test_glm47_grammar_uses_resolved_template_thinking(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.tool_call_parser = "glm47"
+        named = ToolChoice(function=ToolChoiceFuncName(name="probe"))
+        on = ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True)
+        off = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=False
+        )
+        for p_name, cfg, kw, choice, strict, en in (
+            ("glm45", on, {"enable_thinking": False}, "auto", False, False),
+            ("glm45", on, {}, "auto", False, True),
+            ("glm45", off, {}, "required", True, False),
+            (None, on, {}, named, False, True),
+        ):
+            self.chat.reasoning_parser = p_name
+            self.chat._reasoning_detector = (
+                ReasoningParser(p_name).detector if p_name else None
+            )
+            self.template_manager.reasoning_config = cfg
+            ps = {"type": "object", "properties": {}, "additionalProperties": False}
+            tool = Tool(function=Function(name="probe", parameters=ps, strict=strict))
+            msg = [{"role": "user", "content": "x"}]
+            req = ChatCompletionRequest(
+                model="x",
+                messages=msg,
+                tools=[tool],
+                tool_choice=choice,
+                chat_template_kwargs=kw,
+            )
+            res = self.chat._process_messages(req, is_multimodal=False)
+            self.assertEqual(res.require_reasoning, bool(p_name) and en)
+            kind, cst = res.tool_call_constraint
+            call = "<tool_call>probe</tool_call>"
+            if strict:
+                self.assertEqual(kind, "structural_tag")
+                self.assertTrue(
+                    _is_grammar_accept_string(Grammar.from_structural_tag(cst), call)
+                )
+            else:
+                g = Grammar.from_ebnf(cst)
+                self.assertEqual(
+                    (
+                        _is_grammar_accept_string(g, "Plan</think>" + call),
+                        _is_grammar_accept_string(g, call),
+                    ),
+                    (en, not en),
+                )
 
     def test_glm47_full_assistant_opt_out_preserves_required_fallback(self):
         self.chat.tool_call_parser = "glm47"

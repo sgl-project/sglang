@@ -1090,6 +1090,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
         "HYV4VLForConditionalGeneration",
@@ -1105,6 +1106,26 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
 )
 
 
+def _is_glm_loop_ep1_mxfp8_decode_default(
+    *,
+    model_arch: str,
+    quantization: Any,
+    quant_cfg: Any,
+    view: Any,
+) -> bool:
+    if model_arch != "GlmLoopForConditionalGeneration" or quantization != "mxfp8":
+        return False
+    if getattr(view, "tp_size", 1) <= 1 or getattr(view, "ep_size", 1) != 1:
+        return False
+    raw_cfg = quant_cfg.to_dict() if hasattr(quant_cfg, "to_dict") else quant_cfg
+    if not isinstance(raw_cfg, dict):
+        return False
+    block_size = raw_cfg.get("weight_block_size")
+    return block_size is None or (
+        isinstance(block_size, (list, tuple)) and list(block_size) == [1, 32]
+    )
+
+
 @register_post_process
 def _deepseek_moe_quant_resolution(view: Any) -> dict:
     """Resolve DeepSeek MoE quantization after DSA has read the input quantization."""
@@ -1115,7 +1136,13 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
     overrides: Dict[str, Any] = {}
     if get_platform().is_sm100:
         quant_method = get_quantization_config(hf_config)
-        quant_cfg = getattr(hf_config, "quantization_config", None) or {}
+        quant_cfg = (
+            getattr(hf_config, "quantization_config", None)
+            or getattr(
+                getattr(hf_config, "text_config", None), "quantization_config", None
+            )
+            or {}
+        )
         config_groups = quant_cfg.get("config_groups", {})
         group0 = config_groups.get("group_0", {})
         weights_cfg = group0.get("weights", {})
@@ -1162,20 +1189,31 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
             and not model_arch.startswith("LongcatFlash")
             and (
                 quantization
-                in ["fp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
+                in ["fp8", "mxfp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
                 or is_kimi_k2_k25_thinking_int4
                 or quantization is None
             )
         ):
-            overrides["moe_runner_backend"] = "flashinfer_trtllm"
-            if is_kimi_k2_k25_thinking_int4:
+            if _is_glm_loop_ep1_mxfp8_decode_default(
+                model_arch=model_arch,
+                quantization=quantization,
+                quant_cfg=quant_cfg,
+                view=view,
+            ):
+                overrides["moe_runner_backend"] = "flashinfer_trtllm_mxfp8_decode"
                 logger.info(
-                    "Use flashinfer_trtllm as MoE runner backend on Blackwell for Kimi K2 / K2.5 thinking int4"
+                    "Use flashinfer_trtllm_mxfp8_decode as MoE runner backend on sm100 for GlmLoopForConditionalGeneration (ep=1)"
                 )
             else:
-                logger.info(
-                    "Use flashinfer_trtllm as MoE runner backend on sm100 for DeepseekV3ForCausalLM"
-                )
+                overrides["moe_runner_backend"] = "flashinfer_trtllm"
+                if is_kimi_k2_k25_thinking_int4:
+                    logger.info(
+                        "Use flashinfer_trtllm as MoE runner backend on Blackwell for Kimi K2 / K2.5 thinking int4"
+                    )
+                else:
+                    logger.info(
+                        "Use flashinfer_trtllm as MoE runner backend on sm100 for DeepseekV3ForCausalLM"
+                    )
         if (
             model_arch in ["LongcatFlashForCausalLM", "LongcatFlashForCausalLMNextN"]
             and view.fp8_gemm_runner_backend == "auto"
@@ -1280,6 +1318,7 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
         "DeepseekV4ForCausalLM",
         "GptOssForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "GlmLoopForConditionalGeneration",
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "MistralLarge3ForCausalLM",
@@ -2261,8 +2300,25 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
 
         if view.moe_a2a_backend == "flashinfer_megamoe":
             mxfp8_default = "flashinfer_megamoe"
+        elif view.moe_a2a_backend in ("megamoe", "deepep", "deepep_v2"):
+            mxfp8_default = "triton" if is_gfx95_mxfp8 else "deep_gemm"
         else:
             mxfp8_default = "triton" if is_gfx95_mxfp8 else "flashinfer_trtllm"
+
+        if view.moe_a2a_backend in (
+            "megamoe",
+            "deepep",
+            "deepep_v2",
+        ) and moe_runner_backend in (
+            "flashinfer_trtllm",
+            "flashinfer_trtllm_routed",
+            "flashinfer_trtllm_mxfp8_decode",
+        ):
+            raise ValueError(
+                f"--moe-a2a-backend {view.moe_a2a_backend} is incompatible with "
+                f"--moe-runner-backend {moe_runner_backend} for mxfp8 quantization; "
+                f"use --moe-runner-backend {mxfp8_default}."
+            )
 
         if moe_runner_backend == "auto":
             moe_runner_backend = mxfp8_default
@@ -2300,7 +2356,11 @@ def _moe_runner_fusion_disable(view: Any) -> dict:
             "FlashInfer CuteDSL MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )
         return {"disable_shared_experts_fusion": True}
-    if runner in ("flashinfer_trtllm", "experimental_sgl_trtllm"):
+    if runner in (
+        "flashinfer_trtllm",
+        "experimental_sgl_trtllm",
+        "flashinfer_trtllm_mxfp8_decode",
+    ):
         logger.warning(
             "FlashInfer TRTLLM MoE is enabled. --disable-shared-experts-fusion is automatically set."
         )

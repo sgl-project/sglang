@@ -52,6 +52,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
+from sglang.srt.layers.quantization.mxfp8_block_convert import dequant_mxfp8_2d_to_bf16
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.utils.common import bind_or_assign
 from sglang.srt.model_loader.utils import (
@@ -128,12 +129,19 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _get_indexer_weight_block_size(
+def _dequant_indexer_weight(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
     quant_config: Optional[QuantizationConfig],
-) -> List[int]:
-    if quant_config is not None and quant_config.weight_block_size is not None:
-        return quant_config.weight_block_size
-    return [128, 128]
+) -> torch.Tensor:
+    if scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        # A mixed checkpoint's model-wide block size need not describe this shard.
+        if scale.shape == (weight.shape[0], weight.shape[1] // 32):
+            return dequant_mxfp8_2d_to_bf16(weight, scale.view(torch.uint8))
+        # Block-FP8 can also serialize E8M0 scales shared by multiple rows.
+        scale = scale.view(torch.float8_e8m0fnu).float()
+    block_size = getattr(quant_config, "weight_block_size", None)
+    return block_quant_dequant(weight, scale, block_size or [128, 128], torch.bfloat16)
 
 
 def _resolve_quark_fp8_block_scale_name(
@@ -246,8 +254,7 @@ def _pair_block_fp8_half(
     del pending[module_name]
     weight = entry.pop("weight")
     (scale,) = entry.values()
-    block_size = _get_indexer_weight_block_size(quant_config)
-    return block_quant_dequant(weight, scale, block_size, torch.bfloat16)
+    return _dequant_indexer_weight(weight, scale, quant_config)
 
 
 def _load_fused_expert_tensor(
@@ -891,9 +898,7 @@ class DeepseekV2WeightLoaderMixin:
 
                     # In multiple weight loading scenarios (e.g. RL), we need to inverse the scale of the weights after the requantization happened at the first loading.
                     if is_ue8m0_uint8:
-                        weight_scale = (weight_scale.to(torch.int32) << 23).view(
-                            torch.float32
-                        )
+                        weight_scale = weight_scale.view(torch.float8_e8m0fnu).float()
                     elif (
                         should_deepgemm_weight_requant_ue8m0(
                             weight_block_size=weight_block_size
@@ -904,7 +909,13 @@ class DeepseekV2WeightLoaderMixin:
                             weight_scale, mn=weight.shape[-2]
                         )
 
-                    if (
+                    if _is_cuda and is_ue8m0_uint8 and weight_block_size == [1, 32]:
+                        # Absorbed MLA reads BF16 weights directly. Preserve the MX
+                        # groups instead of requantizing the whole matrix to one scale.
+                        w = block_quant_dequant(
+                            weight, weight_scale, weight_block_size, torch.bfloat16
+                        )
+                    elif (
                         (_is_cuda or _is_musa or _is_xpu)
                         and weight_block_size[0] == 128
                         and weight_block_size[1] == 128

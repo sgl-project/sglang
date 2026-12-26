@@ -159,6 +159,7 @@ class TestMlpSyncPadUnpad(CustomTestCase):
         batch = SimpleNamespace(
             global_num_tokens=[2, 0, 3],
             global_num_tokens_for_logprob=[2, 0, 3],
+            dp_all_num_tokens=[2, 0, 3],
             can_run_decode_cuda_graph=True,
             can_run_dp_draft_cuda_graph=False,
             dp_spec_prefill_coordination_applied=False,
@@ -210,11 +211,14 @@ class TestMlpSyncPadUnpad(CustomTestCase):
             runner.disable_padding = False
             runner.captured_req_width = 1
             runner.max_bs = 8
+            runner.capture_bs = [1, 2, 4, 8]
+            runner.require_uniform_dp_decode_graph = False
 
         forward_batch = SimpleNamespace(
             spec_info=SimpleNamespace(num_tokens_per_req=1),
             batch_size=1,
             seq_lens=torch.ones(1),
+            dp_all_num_tokens_cpu=[1],
             can_run_decode_cuda_graph=True,
             can_run_dp_draft_cuda_graph=False,
         )
@@ -549,6 +553,7 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
         return SimpleNamespace(
             global_num_tokens=global_num_tokens,
             global_num_tokens_for_logprob=global_num_tokens_for_logprob,
+            dp_all_num_tokens=global_num_tokens,
             draft_global_num_tokens=draft_global_num_tokens,
             draft_global_num_tokens_for_logprob=draft_global_num_tokens_for_logprob,
             dp_spec_prefill_coordination_applied=coordination_applied,
@@ -915,6 +920,102 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
                     self.assertEqual(
                         fb.global_num_tokens_for_logprob_gpu.tolist(), [2, 0, 1, 1]
                     )
+
+    def test_dp_reduce_scatter_uses_native_group_collectives_unless_deterministic(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers import dp_attention as dpa
+        from sglang.srt.layers.communication import dp_collective
+        from sglang.srt.layers.layer_boundary.ops import dp_reduce_scatterv
+
+        calls = []
+
+        class _FakeGroup:
+            world_size = 2
+            rank_in_group = 0
+            device_group = "pg"
+
+            def reduce_scatterv(self, inp, *, output=None, sizes=None):
+                calls.append(("reduce_scatterv", sizes))
+                output.copy_(inp[: output.shape[0]])
+                return output
+
+            def reduce_scatter_tensor(self, out, inp):
+                calls.append(("reduce_scatter_tensor", None))
+                out.copy_(inp[: out.shape[0]])
+
+            def all_to_all_single(self, recv, send):
+                calls.append(("group_a2a", None))
+                half = send.numel() // 2
+                recv[:half].copy_(send[:half])
+                recv[half:].copy_(send[half:])
+
+        grp = _FakeGroup()
+        src_eq = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
+        out_eq = torch.zeros((2, 2))
+
+        topo_kw = dict(
+            tp_group=grp,
+            tp_size=2,
+            tp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_dp_size=2,
+            attn_dp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            moe_tp_size=2,
+        )
+
+        with (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
+            envs.SGLANG_OPT_DP_COLLECTIVES.override(True),
+            patch.object(dp_collective, "try_dp_reduce_scatter", return_value=False),
+            patch.object(
+                torch.distributed,
+                "all_to_all_single",
+                side_effect=AssertionError("unexpected all_to_all_single"),
+            ),
+            get_parallel().override(**topo_kw),
+        ):
+            dpa.set_dp_buffer_len(4, 2, False, [2, 2])
+            try:
+                dp_reduce_scatterv(out_eq, src_eq, None)
+                dpa.dp_reduce_scatter_tensor(out_eq, src_eq)
+            finally:
+                dpa.set_dp_buffer_len(0, 0, False)
+
+        self.assertEqual(
+            calls, [("reduce_scatterv", [2, 2]), ("reduce_scatter_tensor", None)]
+        )
+
+        calls.clear()
+        src_var = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+        out_var = torch.zeros((2, 2))
+
+        def _fake_dist_a2a(recv, send, output_split_sizes, input_split_sizes, group):
+            calls.append(("dist_a2a", output_split_sizes, input_split_sizes))
+            recv[:2].copy_(send[:2])
+            recv[2:].copy_(torch.tensor([[10.0, 20.0], [30.0, 40.0]]))
+
+        with (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(True),
+            patch.object(torch.distributed, "all_to_all_single", _fake_dist_a2a),
+            get_parallel().override(**topo_kw),
+        ):
+            dpa.set_dp_buffer_len(3, 2, False, [2, 1])
+            try:
+                dp_reduce_scatterv(out_var, src_var, None)
+            finally:
+                dpa.set_dp_buffer_len(0, 0, False)
+            dpa.dp_reduce_scatter_tensor(out_eq, src_eq)
+
+        self.assertEqual(calls, [("dist_a2a", [2, 2], [2, 1]), ("group_a2a", None)])
+        self.assertTrue(
+            torch.equal(out_var, torch.tensor([[11.0, 22.0], [33.0, 44.0]]))
+        )
+        self.assertTrue(torch.equal(out_eq, torch.tensor([[6.0, 8.0], [10.0, 12.0]])))
 
 
 if __name__ == "__main__":

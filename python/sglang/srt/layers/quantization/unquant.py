@@ -244,10 +244,22 @@ _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
 _mm_bf16 = None
 _flashinfer_autotuner = None
-# CuTe DSL tactics lose to the hand tables and TGV/cuBLAS at M = 24/32.
+# CuTe DSL tactics beat hand tables and TGV/cuBLAS for M <= 16 (and up to M <= 32
+# when K >= 2048 and no hand-tuned split-K table entry exists).
 _BF16_LOW_M_AUTOTUNE_MAX_M = 16
+_BF16_LOW_M_AUTOTUNE_LARGE_K_MAX_M = 32
+_BF16_LOW_M_AUTOTUNE_LARGE_K_MIN_K = 2048
 # FlashInfer's cute-dsl mm_bf16 raises, rather than falling back, unless K % CTA_K == 0.
 _CUTE_DSL_BF16_CTA_K = 128
+
+
+def _bf16_low_m_autotune_max_m(k: int) -> int:
+    return (
+        _BF16_LOW_M_AUTOTUNE_LARGE_K_MAX_M
+        if k >= _BF16_LOW_M_AUTOTUNE_LARGE_K_MIN_K
+        else _BF16_LOW_M_AUTOTUNE_MAX_M
+    )
+
 
 # GB300 TP16 tactics measured under CUDA graph replay with PDL and cold weights.
 # Unlisted shapes, including M=64, retain the existing TGV/cuBLAS path.
@@ -468,6 +480,30 @@ def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
 
 
 def prefer_bf16_splitk_over_fused_a(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    if _mm_bf16 is not None and x.ndim >= 2 and x.shape[-1] > 0:
+        m = x.numel() // x.shape[-1]
+        k = weight.shape[1]
+        tuning = (
+            _flashinfer_autotuner is not None and _flashinfer_autotuner.is_tuning_mode
+        )
+        in_graph = (
+            torch.compiler.is_compiling()
+            or get_is_capture_mode()
+            or is_in_prefill_graph_scope()
+            or (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        )
+        if (
+            m > 0
+            and (tuning or (in_graph and m <= _bf16_low_m_autotune_max_m(k)))
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and weight.is_contiguous()
+            and k % _CUTE_DSL_BF16_CTA_K == 0
+            and not weight.requires_grad
+        ):
+            return True
     return (
         _use_sm107_splitk_tactics
         and (x.shape[0], *weight.shape) in _BF16_SM107_FUSED_A_SPLITK_KEYS
@@ -729,14 +765,23 @@ def _bf16_low_m_autotune(
 ) -> Optional[torch.Tensor]:
     """Use autotuned low-M kernels for CUDA graphs, avoiding eager dispatch overhead.
 
-    Under FlashInfer autotune, every other eligible call profiles M <= 16 bias-free.
+    Under FlashInfer autotune, every other eligible call profiles M <= max_m bias-free
+    (16 for small K, 32 when K >= 2048 without a hand-tuned split-K table entry).
     """
     if _mm_bf16 is None:
         return None
     m = x.numel() // x.shape[-1]
+    n, k = weight.shape[0], weight.shape[1]
+    max_m = _bf16_low_m_autotune_max_m(k)
+    if (
+        m > _BF16_LOW_M_AUTOTUNE_MAX_M
+        and _enable_bf16_splitk_gemm
+        and use_bf16_splitk_gemm(m, n, k)
+    ):
+        return None
     taken = (
         bias is None
-        and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M
+        and 0 < m <= max_m
         and (
             torch.compiler.is_compiling()
             or get_is_capture_mode()
@@ -752,19 +797,19 @@ def _bf16_low_m_autotune(
         and weight.dtype == torch.bfloat16
         and x.is_contiguous()
         and weight.is_contiguous()
-        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
+        and k % _CUTE_DSL_BF16_CTA_K == 0
         and not weight.requires_grad
     ):
         return None
     output = _mm_bf16(
-        x.view(-1, x.shape[-1])[:_BF16_LOW_M_AUTOTUNE_MAX_M],
+        x.view(-1, x.shape[-1])[:max_m],
         weight.T,
         None,
         pdl=True,
         out=out if taken else None,
         backend="cute-dsl",
     )
-    return output.view(*x.shape[:-1], weight.shape[0]) if taken else None
+    return output.view(*x.shape[:-1], n) if taken else None
 
 
 def _bf16_gemm_dispatch_impl(
