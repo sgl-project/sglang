@@ -37,8 +37,10 @@ certificate. With `--enable-ssl-refresh`, a background task reads the
 certificate and key every 10 s and swaps in the new pair when their content
 changed (whatever their mtimes), the key matches the leaf certificate and the
 leaf is valid now; otherwise the loaded pair keeps serving, and the failure is
-logged once per content. Handshakes never read the files. ALPN offers `h2`
-only with `--enable-http2`. Requests
+logged once per content. Handshakes never read the files. With metrics on,
+`sglang:frontend_tls_certificate_expiry_timestamp_seconds` exports the loaded
+leaf's notAfter and `sglang:frontend_tls_certificate_reloads_total` counts the
+reloads by `outcome`. ALPN offers `h2` only with `--enable-http2`. Requests
 carry an `AcceptedOn` extension naming the listener. `tls_client_config` is the
 same certificate's client side, for an embedding package's calls to a peer
 engine's TLS listener: it presents the certificate (reloaded as the listener
