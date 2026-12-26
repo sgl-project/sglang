@@ -7,6 +7,8 @@ import json
 import math
 import re
 
+import msgspec
+
 from sglang.srt.configs.nemotron_decision import (
     PACKED_ATTENTION_LAYOUT,
     is_nemotron_decision,
@@ -21,6 +23,12 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.entrypoints.systemone.nemotron_packing import score_packed_decisions
 from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
 from sglang.srt.runtime_context import get_device
+
+
+class _RequestCache(msgspec.Struct):
+    # The state is constant, but the rendered prefix can vary by question.
+    state_prefix: str | None = None
+    prefix_ids: dict[str, list[int]] = msgspec.field(default_factory=dict)
 
 
 class NemotronDecisionEncoder:
@@ -199,7 +207,7 @@ class NemotronDecisionEncoder:
 
     def encode_questions(self, state, questions, chat_template_kwargs):
         # Keep state tokens within this request, including when iterators interleave.
-        prefix_cache = {}
+        prefix_cache = _RequestCache()
         for name, question in questions.items():
             try:
                 yield self.encode(
@@ -294,15 +302,24 @@ class NemotronDecisionEncoder:
                 return '"' + text + '"'
             text = "".join((*pieces, text[last:]))
 
+    def _state_prefix(self, state):
+        return self._json_content(dict(state=state))[:-1] + self.state_end_token + ", "
+
     def _encode_content(self, content, *, prefix_cache=None):
-        state = self._json_content(dict(state=content["state"]))[:-1]
+        if isinstance(prefix_cache, _RequestCache):
+            if prefix_cache.state_prefix is None:
+                prefix_cache.state_prefix = self._state_prefix(content["state"])
+            state_prefix = prefix_cache.state_prefix
+            prefix_cache = prefix_cache.prefix_ids
+        else:
+            state_prefix = self._state_prefix(content["state"])
         question = self._json_content(
             {key: value for key, value in content.items() if key != "state"}
         )[1:]
         rendered = self.tokenizer.apply_chat_template(
             [{"role": "user", "content": ""}],
             chat_template=self.metadata["chat_template"],
-            decision_content=state + self.state_end_token + ", " + question,
+            decision_content=state_prefix + question,
             tokenize=False,
             add_generation_prompt=False,
         )
