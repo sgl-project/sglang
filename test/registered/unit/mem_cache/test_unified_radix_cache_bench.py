@@ -26,6 +26,7 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
+    EvictResult,
     InsertParams,
     MatchPrefixParams,
     TreeLock,
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import restore_context, snapshot_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -386,6 +388,9 @@ class BenchResult:
     total_tokens: int
     elapsed_s: float
     latencies_us: list[float]
+    evicted: EvictResult | None = None
+    requested_tokens: int = 0
+    zero_evictions: int = 0
 
     @property
     def ops_per_sec(self):
@@ -409,13 +414,23 @@ class BenchResult:
     def report(self):
         tok = (
             f"{self.tokens_per_sec:>12,.0f} tok/s"
-            if self.total_tokens > 0
+            if self.total_tokens > 0 or self.evicted is not None
             else f"{'N/A':>12s} tok/s"
         )
-        return (
+        line = (
             f"  {self.name:<18s} | {tok} | {self.ops_per_sec:>10,.0f} ops/s | "
             f"p50={self.p50_us:>8,.0f}us  p99={self.p99_us:>8,.0f}us"
         )
+        if self.evicted is not None:
+            line += (
+                " (host latency over all measured calls)"
+                f"\n    full_tokens={self.total_tokens:,} (requested={self.requested_tokens:,})"
+                f"  window_tokens={self.evicted.window_num_tokens_evicted}"
+                f"  mamba_states={self.evicted.mamba_num_evicted:,}"
+                f"\n    calls_with_release={self.num_ops - self.zero_evictions}"
+                f"  calls_without_release={self.zero_evictions}"
+            )
+        return line
 
 
 def bench_api(
@@ -531,6 +546,26 @@ def bench_match_prefix(
     )
 
 
+def _record_evictions(
+    result: BenchResult, samples: list[EvictResult], evict_batch: int, warmup: int
+):
+    # Warmup drains the cache but does not contribute to measured throughput.
+    total = EvictResult()
+    zero = 0
+    for sample in samples[warmup:]:
+        total.add(sample)
+        if not (
+            sample.num_tokens_evicted
+            or sample.mamba_num_evicted
+            or any(sample.window_num_tokens_evicted.values())
+        ):
+            zero += 1
+    result.evicted = total
+    result.requested_tokens = evict_batch * result.num_ops
+    result.total_tokens = total.num_tokens_evicted
+    result.zero_evictions = zero
+
+
 def bench_evict(
     num_seqs=5000,
     chunk_len=256,
@@ -539,7 +574,7 @@ def bench_evict(
     verify=False,
     page_size=1,
 ):
-    """Eviction throughput — fill pool then repeatedly evict batches."""
+    """Full KV throughput and host latencies over all calls, including empty ones."""
     env = _make_env(num_seqs, chunk_len, kv_size, components, page_size)
     inserted = _fill_no_evict(env)
 
@@ -548,15 +583,35 @@ def bench_evict(
     items = [(evict_batch,)] * (num_evictions + 50)
     warmup = min(20, num_evictions // 10)
 
-    return bench_api(
+    samples = []
+    free_before = env.alloc.owner_available_size() if verify else 0
+
+    def evict(item):
+        samples.append(env.tree.evict(EvictParams(num_tokens=item[0], mamba_num=2)))
+
+    def verify_eviction(_):
+        nonlocal free_before
+        env.tree.sanity_check()
+        if len(samples) == warmup:
+            free_before = env.alloc.owner_available_size()
+
+    result = bench_api(
         "evict",
         lambda: items,
-        lambda item: env.tree.evict(EvictParams(num_tokens=item[0], mamba_num=2)),
+        evict,
         num_evictions - warmup,
-        evict_batch,
-        warmup,
-        (lambda _: env.tree.sanity_check()) if verify else None,
+        warmup=warmup,
+        verify_fn=verify_eviction if verify else None,
     )
+    # Aggregate outside the timed loop so per-component bookkeeping isn't timed.
+    _record_evictions(result, samples, evict_batch=evict_batch, warmup=warmup)
+    if verify:
+        # No refills during eviction, so the Full KV pool gives an independent count.
+        freed = env.alloc.owner_available_size() - free_before
+        assert result.total_tokens == freed, (
+            f"Reported {result.total_tokens} Full KV tokens, allocator freed {freed}"
+        )
+    return result
 
 
 def bench_lock_unlock(
@@ -757,6 +812,77 @@ _CI_BENCH_CONFIGS = [
         kv_size=200_000,
     ),
 ]
+
+
+class TestEvictionAccounting(CustomTestCase):
+    def test_warmup_drains_cache(self):
+        """Empty measured calls must report zero throughput even without --verify."""
+        self.addCleanup(restore_context, snapshot_context())
+        # Each of the 10 warmup calls requests eviction of 100 tokens. Cap the
+        # cache at 512 tokens so warmup evicts everything before timing starts.
+        (result,) = run_all_benchmarks(
+            num_seqs=16,
+            chunk_len=8,
+            kv_size=512,
+            components=(ComponentType.FULL,),
+            benchmarks=["evict"],
+        )
+        self.assertEqual(result.total_tokens, 0)
+        self.assertGreater(result.requested_tokens, 0)
+        self.assertEqual(result.zero_evictions, result.num_ops)
+        self.assertEqual(result.tokens_per_sec, 0)
+
+    def test_measured_evictions_drain_cache(self):
+        """Warmup leaves Full KV tokens for some, but not all, measured calls."""
+        self.addCleanup(restore_context, snapshot_context())
+        (result,) = run_all_benchmarks(
+            num_seqs=128,
+            chunk_len=64,
+            kv_size=8192,
+            components=(ComponentType.FULL,),
+            benchmarks=["evict"],
+            verify=True,
+        )
+        self.assertGreater(result.total_tokens, 0)
+        self.assertLess(result.total_tokens, result.requested_tokens)
+        self.assertGreater(result.zero_evictions, 0)
+        self.assertLess(result.zero_evictions, result.num_ops)
+
+    def test_actual_tokens_can_differ_from_request(self):
+        """Eviction can overshoot a target or exhaust the cache partway through."""
+        # Each call requests 100 tokens. Evicting a whole node frees 128 on
+        # the first call, leaving just 16 for the second and none for the third.
+        samples = [
+            EvictResult(num_tokens_evicted=128),
+            EvictResult(num_tokens_evicted=16),
+            EvictResult(),
+        ]
+        result = BenchResult("evict", 3, 0, 2.0, [])
+        _record_evictions(result, samples, evict_batch=100, warmup=0)
+        self.assertEqual(result.total_tokens, 144)
+        self.assertEqual(result.tokens_per_sec, 72)
+        self.assertEqual(result.zero_evictions, 1)
+
+    def test_only_warmup_freed_full_tokens(self):
+        """Window and state releases count as work, not Full KV throughput."""
+        # Warmup frees the last 128 Full KV tokens and one Mamba state.
+        # The next two calls free only window tokens and Mamba states, so
+        # Full KV throughput stays at zero. Only the final call frees nothing.
+        samples = [
+            EvictResult(num_tokens_evicted=128, mamba_num_evicted=1),
+            EvictResult(window_num_tokens_evicted={"swa": 32, "other": 16}),
+            EvictResult(mamba_num_evicted=2),
+            EvictResult(window_num_tokens_evicted={"swa": 0}),
+        ]
+        result = BenchResult("evict", 3, 0, 1.0, [])
+        _record_evictions(result, samples, evict_batch=100, warmup=1)
+        self.assertEqual(result.requested_tokens, 300)
+        self.assertEqual(result.tokens_per_sec, 0)
+        self.assertEqual(
+            result.evicted.window_num_tokens_evicted, {"swa": 32, "other": 16}
+        )
+        self.assertEqual(result.evicted.mamba_num_evicted, 2)
+        self.assertEqual(result.zero_evictions, 1)
 
 
 class _BenchSuite:
