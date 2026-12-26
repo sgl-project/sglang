@@ -32,6 +32,17 @@ def test_murmur_hash32_cpu_known_values(positions_dtype):
 
     torch.testing.assert_close(actual, expected)
 
+    # Split the middle row between two workers. Repeating the known columns
+    # checks both partial rows and the transition to the next full row.
+    columns = col_indices.repeat(257)[:1025]
+    prev_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        actual = murmur_hash32(seed[:3], positions[:3], columns)
+    finally:
+        torch.set_num_threads(prev_threads)
+    torch.testing.assert_close(actual, expected[:3].repeat(1, 257)[:, :1025])
+
 
 @pytest.mark.parametrize("positions_dtype", [torch.int64, torch.uint64])
 def test_murmur_hash32_cpu_shape_and_dtype(positions_dtype):

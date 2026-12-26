@@ -45,39 +45,22 @@ void murmur_hash32_kernel_impl(
   const int64_t total = n * m;
 
   at::parallel_for(0, total, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t idx = begin; idx < end; ++idx) {
-      const int64_t row = idx / m;
-      const int64_t col_idx = idx % m;
+    // A worker may start or stop partway through a row. Keep the flat
+    // partition so a single request can still use multiple threads.
+    for (int64_t row = begin / m; row * m < end; ++row) {
+      const int64_t offset = row * m;
+      const int64_t col_begin = std::max<int64_t>(0, begin - offset);
+      const int64_t col_end = std::min(m, end - offset);
+
       const uint64_t seed = seed_ptr[row];
+      uint32_t prefix = murmur3_mix(0, static_cast<uint32_t>(seed));
+      prefix = murmur3_mix(prefix, static_cast<uint32_t>(seed >> 32));
+      prefix = murmur3_mix(prefix, static_cast<uint32_t>(positions_ptr[row]));
 
-      const uint32_t pos = static_cast<uint32_t>(positions_ptr[row]);
-
-      const uint32_t col = static_cast<uint32_t>(col_indices_ptr[col_idx]);
-
-      // Split 64-bit seed into two 32-bit blocks.
-      const uint32_t seed_low = static_cast<uint32_t>(seed);
-
-      const uint32_t seed_high = static_cast<uint32_t>(seed >> 32);
-
-      uint32_t h = 0;
-
-      // Process seed_low
-      h = murmur3_mix(h, seed_low);
-
-      // Process seed_high
-      h = murmur3_mix(h, seed_high);
-
-      // position
-      h = murmur3_mix(h, pos);
-
-      // column index
-      h = murmur3_mix(h, col);
-
-      h ^= 16u;
-
-      h = fmix32(h);
-
-      output_ptr[idx] = h;
+      for (int64_t col = col_begin; col < col_end; ++col) {
+        const uint32_t h = murmur3_mix(prefix, static_cast<uint32_t>(col_indices_ptr[col]));
+        output_ptr[offset + col] = fmix32(h ^ 16u);
+      }
     }
   });
 }
