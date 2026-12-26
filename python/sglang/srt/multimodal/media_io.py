@@ -1073,12 +1073,37 @@ def _load_image(
         image = Image.open(BytesIO(image_bytes))
     except (OSError, SyntaxError) as e:
         raise ImageDecodeError(f"Could not decode image: {e}") from e
-    image = _fully_load_pil_image(image)
-    return _apply_exif_orientation(image) if apply_exif_orientation else image
+    return _decode_pil_image(image, apply_exif_orientation)
 
 
 class ImageDecodeError(ValueError):
     """Pillow could not decode the supplied image."""
+
+
+class ImageTooWideError(ImageDecodeError):
+    """A row of the image is longer than Pillow can decode or export."""
+
+
+# Pillow's C codecs raise an empty MemoryError when a row has more than
+# INT_MAX // bits_per_pixel - 7 pixels. 64 bits is its widest pixel (16-bit RGBA PNG).
+_MAX_IMAGE_WIDTH = (2**31 - 1) // 64 - 7
+
+
+def _check_image_width(image: Image.Image) -> None:
+    if image.width > _MAX_IMAGE_WIDTH:
+        raise ImageTooWideError(
+            f"Image is {image.width} pixels wide, the limit is {_MAX_IMAGE_WIDTH}"
+        )
+
+
+def _decode_pil_image(image: Image.Image, apply_exif_orientation: bool) -> Image.Image:
+    _check_image_width(image)
+    image = _fully_load_pil_image(image)
+    if apply_exif_orientation:
+        image = _apply_exif_orientation(image)
+        # A 90-degree rotation turns the height into the width.
+        _check_image_width(image)
+    return image
 
 
 def _fully_load_pil_image(image: Image.Image) -> Image.Image:
@@ -1122,9 +1147,7 @@ def load_image(
     image = None
     image_size: Optional[tuple[int, int]] = None
     if isinstance(image_file, Image.Image):
-        image = _fully_load_pil_image(image_file)
-        if apply_exif_orientation:
-            image = _apply_exif_orientation(image)
+        image = _decode_pil_image(image_file, apply_exif_orientation)
         image_size = (image.width, image.height)
     elif isinstance(image_file, bytes):
         charge_media_buffer(image_file)

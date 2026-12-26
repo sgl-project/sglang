@@ -1,13 +1,15 @@
 import io
 import os
+import struct
 import tempfile
 import threading
 import unittest
+import zlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pybase64
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.arg_groups.fields.mm import Mm
 from sglang.srt.multimodal.cache.identity import snapshot_media
@@ -222,6 +224,27 @@ class TestImageDecodeErrors(CustomTestCase):
         ):
             processor.decode_media_snapshot(snapshot, Modality.IMAGE)
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+
+    def test_image_row_too_long_for_pillow(self):
+        # Only the header is wide: the width must be refused before the decode.
+        png = bytearray(_image_bytes("PNG"))
+        png[16:24] = struct.pack(">II", 90_000_000, 1)
+        png[29:33] = struct.pack(">I", zlib.crc32(png[12:29]))
+        with self.assertRaisesRegex(ValueError, "90000000 pixels wide"):
+            _KimiStub._load_single_item(bytes(png), Modality.IMAGE)
+
+    def test_width_limit_applies_after_exif_rotation(self):
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 32)).save(buf, format="PNG", exif=exif)
+        with patch("sglang.srt.multimodal.media_io._MAX_IMAGE_WIDTH", 16):
+            with self.assertRaisesRegex(ValueError, "32 pixels wide"):
+                _KimiStub._load_single_item(buf.getvalue(), Modality.IMAGE)
+            image, _ = load_image(
+                buf.getvalue(), gpu_image_decode=False, apply_exif_orientation=False
+            )
+        self.assertEqual(image.size, (8, 32))
 
 
 if __name__ == "__main__":
