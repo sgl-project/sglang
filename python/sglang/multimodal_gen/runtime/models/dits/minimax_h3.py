@@ -2390,7 +2390,7 @@ class MiniMaxH3Attention(nn.Module):
             branch = live_packed_prompt.get()
             if cu_seqlens_host == () and branch is not None and branch.capture_varlen:
                 # The normal two capture-stream warmups initialize the same backend and workspace.
-                out = self._attention_impl.forward_varlen(
+                out = self._attention_impl.forward_padded_single_sequence(
                     q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
                 )
             else:
