@@ -30,7 +30,7 @@ limitations under the License.
 #define WARP_SIZE 32
 #endif
 
-#define CEILDIV(x, y) (((x) + (y)-1) / (y))
+#define CEILDIV(x, y) (((x) + (y) - 1) / (y))
 
 #define VEC_SIZE 4
 namespace sglang {

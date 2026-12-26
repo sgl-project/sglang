@@ -24,7 +24,6 @@ else:
 from sglang.kernels.ops.moe.ep_moe_kernels import (
     compute_cutlass_w4a8_moe_input_scale,
     compute_problem_sizes_w4a8,
-    prepare_w4a8_routes,
     deepep_ll_get_cutlass_w4a8_moe_mm_data,
     deepep_permute_triton_kernel,
     deepep_post_reorder_triton_kernel,
@@ -32,6 +31,7 @@ from sglang.kernels.ops.moe.ep_moe_kernels import (
     fp8_per_token_to_per_tensor_quant_triton,
     post_reorder_for_cutlass_moe,
     pre_reorder_for_cutlass_moe,
+    prepare_w4a8_routes,
     silu_and_mul_masked_post_per_tensor_quant_fwd,
     silu_mul_dynamic_tensorwise_quant_for_cutlass_moe,
     silu_mul_static_tensorwise_quant_for_cutlass_moe,

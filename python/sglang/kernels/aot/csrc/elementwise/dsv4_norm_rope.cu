@@ -16,13 +16,12 @@ limitations under the License.
 // DeepSeek-V4 indexer Q RoPE + Hadamard + FP8 quant kernel, ported from the JIT kernel in
 // python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh for the ROCm build.
 
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_fp8.h>
 #include <hip/hip_runtime.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
 
 #include <cstdint>

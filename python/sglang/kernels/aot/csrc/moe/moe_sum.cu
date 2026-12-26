@@ -11,9 +11,9 @@
 #include <ATen/MemoryOverlap.h>
 #include <musa_runtime.h>
 
+#include "gguf_moe_weights.cuh"
 #include "torch_musa/csrc/core/MUSAGuard.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
-#include "gguf_moe_weights.cuh"
 #endif
 #include "utils.h"
 
