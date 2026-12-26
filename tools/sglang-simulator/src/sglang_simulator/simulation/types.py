@@ -122,6 +122,21 @@ class RequestStats:
     prefill_instance: int = 0
     decode_instance: int = 0
 
+    def record_tokens(
+        self, count: int, timestamp: float, *, verified: bool = False
+    ) -> None:
+        """Account for newly committed tokens once, including overlap replays."""
+        new_tokens = count - len(self.gen_token_latencies)
+        if new_tokens > 0:
+            elapsed = timestamp - self.last_event_time
+            if verified:
+                # All tokens accepted by one verification step arrive together.
+                self.gen_token_latencies.append(elapsed)
+                self.gen_token_latencies.extend([0.0] * (new_tokens - 1))
+            else:
+                self.gen_token_latencies.extend([elapsed / new_tokens] * new_tokens)
+            self.last_event_time = timestamp
+
     def is_complete(self) -> bool:
         return True
 

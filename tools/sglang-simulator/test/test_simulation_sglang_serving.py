@@ -45,7 +45,6 @@ class SGLangServingRunner:
             SGLANG_USE_CPU_ENGINE="1",
             SGLANG_SIMULATOR_CONFIG_PATH=str(config_path),
             SGLANG_SIMULATOR_OUTPUT_MODE=mode.upper(),
-            SGLANG_SIMULATOR_OUTPUT_DIR=str(self.output_dir),
         )
         cmd = [
             sys.executable,
@@ -125,6 +124,7 @@ class SGLangServingRunner:
         request_rate=None,
         seed=42,
         base_url=None,
+        profile=False,
     ) -> dict:
         client = (
             ["-m", serving_benchmark_module_name()]
@@ -146,7 +146,9 @@ class SGLangServingRunner:
         ]
         env = os.environ.copy()
         if self.mode == "offline":
-            env["SGLANG_SIMULATOR_OUTPUT_DIR"] = str(self.output_dir)
+            cmd.append("--output-details")
+        if profile:
+            cmd.extend(["--profile", f"--profile-output-dir={self.output_dir}"])
         if request_rate is not None:
             cmd.extend([f"--request-rate={request_rate}", f"--seed={seed}"])
 
@@ -181,12 +183,11 @@ class SGLangServingRunner:
         subprocess.run(cmd, check=True, env=env, timeout=180)
         assert output_file.is_file()
         if self.mode == "blocking":
-            for name in ("request.jsonl", "iteration.jsonl", "metrics.json"):
-                assert not (self.output_dir / name).exists()
-            return json.loads(output_file.read_text().splitlines()[-1])
-        return json.loads(
-            (self.output_dir / "metrics.json").read_text(encoding="utf-8")
-        )
+            assert not list(self.output_dir.rglob("metrics.json"))
+            if not profile:
+                assert not list(self.output_dir.rglob("*iteration.jsonl"))
+        assert not list(self.output_dir.rglob("request.jsonl"))
+        return json.loads(output_file.read_text().splitlines()[-1])
 
     def shutdown(self):
         for server in self.servers:
@@ -233,11 +234,19 @@ def test_blocking_attention_dp_benchmark(tmp_path, monkeypatch):
         nnodes=2,
     )
     try:
-        metrics = runner.benchmark(tmp_path / "benchmark.json")
+        metrics = runner.benchmark(tmp_path / "benchmark.json", profile=True)
     finally:
         runner.shutdown()
 
     assert_decode_metrics(metrics)
+    files = list(runner.output_dir.glob("*/*.iteration.jsonl"))
+    assert len(files) == tp_size
+    assert {path.name.split("-TP-")[-1] for path in files} == {
+        f"{rank}-DP-{rank // 2}.iteration.jsonl" for rank in range(tp_size)
+    }
+    for path in files:
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert rows and all(row["requests"] for row in rows)
 
 
 def test_launch_server_rejects_legacy_scheduler_cp(tmp_path, monkeypatch):

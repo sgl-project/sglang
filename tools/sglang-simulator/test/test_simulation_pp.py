@@ -686,7 +686,6 @@ class _PPServingRunner:
             SGLANG_USE_CPU_ENGINE="1",
             SGLANG_SIMULATOR_CONFIG_PATH=str(config_path),
             SGLANG_SIMULATOR_OUTPUT_MODE=mode.upper(),
-            SGLANG_SIMULATOR_OUTPUT_DIR=str(self.output_dir),
         )
         cmd = [
             sys.executable,
@@ -746,17 +745,13 @@ class _PPServingRunner:
             "--disable-tqdm",
             f"--admin-api-key={ADMIN_API_KEY}",
             f"--output-file={output_file}",
+            "--profile",
+            f"--profile-output-dir={self.output_dir}",
         ]
-        env = os.environ.copy()
         if self.mode == "offline":
-            env["SGLANG_SIMULATOR_OUTPUT_DIR"] = str(self.output_dir)
-        subprocess.run(cmd, env=env, check=True, timeout=180)
-        assert output_file.is_file()
-        if self.mode == "blocking":
-            return json.loads(output_file.read_text(encoding="utf-8").splitlines()[-1])
-        return json.loads(
-            (self.output_dir / "metrics.json").read_text(encoding="utf-8")
-        )
+            cmd.append("--output-details")
+        subprocess.run(cmd, check=True, timeout=180)
+        return json.loads(output_file.read_text(encoding="utf-8").splitlines()[-1])
 
     def shutdown(self):
         if self.server_proc.poll() is not None:
@@ -825,6 +820,22 @@ def test_pp2_serving_blocking(engine_args, tmp_path):
     assert metrics["mean_tpot_ms"] > 0
     assert metrics["mean_itl_ms"] > 0
     assert metrics["input_throughput"] > 0
+    for stage in range(2):
+        (path,) = runner.output_dir.rglob(f"*-TP-0-PP-{stage}.iteration.jsonl")
+        _check_pp_profile(path)
+
+
+def _check_pp_profile(iteration_file):
+    iter_rows = [
+        json.loads(line)
+        for line in iteration_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert iter_rows
+    assert all(len(row.get("stage_latencies", ())) == 2 for row in iter_rows)
+    assert all(
+        row.get("pp_comm_latency", 0.0) == pytest.approx(0.002) for row in iter_rows
+    )
+    return iter_rows
 
 
 def test_pp2_serving_offline_records_stage_latencies_and_correct_drafts(tmp_path):
@@ -854,28 +865,15 @@ def test_pp2_serving_offline_records_stage_latencies_and_correct_drafts(tmp_path
         runner.shutdown()
 
     assert metrics["completed"] == 3
-    requests = [
-        json.loads(line)
-        for line in (runner.output_dir / "request.jsonl").read_text().splitlines()
-    ]
+    requests = metrics["request_outputs"]
     lengths = sorted(req["output_length"] for req in requests)
     assert lengths == [7, 9, 9]
     assert metrics["total_output"] == sum(lengths)
     for req in requests:
         assert len(req["gen_token_latencies"]) == req["output_length"]
     assert metrics["mean_ttft_ms"] >= 35.0
-    iter_rows = [
-        json.loads(line)
-        for line in (runner.output_dir / "iteration.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line.strip()
-    ]
-    assert iter_rows
-    assert all(len(row.get("stage_latencies", ())) == 2 for row in iter_rows)
-    assert all(
-        row.get("pp_comm_latency", 0.0) == pytest.approx(0.002) for row in iter_rows
-    )
+    (path,) = runner.output_dir.rglob("iteration.jsonl")
+    iter_rows = _check_pp_profile(path)
 
     # A verify round emits one bonus token plus its accepted drafts. The
     # next round for a continuing row must start after all of those KV slots.

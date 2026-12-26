@@ -1,7 +1,9 @@
 import json
 
 import pytest
+import requests
 from test_simulation_sglang_serving import (
+    ADMIN_API_KEY,
     REPLAY_CONFIG,
     SGLangServingRunner,
     assert_decode_metrics,
@@ -24,10 +26,52 @@ RELATIVE_TOLERANCES = {
 }
 
 
+def _finished_output(runner, stream):
+    payload = {
+        "input_ids": [3, 4, 5, 6],
+        "sampling_params": {"max_new_tokens": 3, "ignore_eos": True},
+        "stream": stream,
+    }
+    with requests.post(
+        runner.base_url + "/generate", json=payload, stream=stream, timeout=30
+    ) as response:
+        response.raise_for_status()
+        if stream:
+            frames = [
+                json.loads(line[6:])["meta_info"]
+                for line in response.iter_lines()
+                if line.startswith(b"data: ") and line != b"data: [DONE]"
+            ]
+            assert not any(frame.get("output") for frame in frames[:-1])
+            meta = frames[-1]
+        else:
+            meta = response.json()["meta_info"]
+    assert meta["finish_reason"]
+    row = meta["output"][-1]
+    assert row["rid"] == meta["id"]
+    assert row["input_length"] == meta["prompt_tokens"] == 4
+    assert row["output_length"] == meta["completion_tokens"] == 3
+    assert (
+        row["created_time"]
+        <= row["queue_start"]
+        <= row["queue_end"]
+        <= row["last_event_time"]
+    )
+    gaps = row["gen_token_latencies"]
+    assert len(gaps) == 3 and all(gap > 0 for gap in gaps)
+    assert sum(gaps) == pytest.approx(row["last_event_time"] - row["created_time"])
+    return row
+
+
 def _run_mode(mode, tmp_path, config_path):
     case_dir = tmp_path / mode
     case_dir.mkdir()
-    runner = SGLangServingRunner(config_path, case_dir, mode=mode)
+    runner = SGLangServingRunner(
+        config_path,
+        case_dir,
+        mode=mode,
+        engine_args=("--disable-overlap-schedule", "--incremental-streaming-output"),
+    )
     try:
         metrics = runner.benchmark(
             case_dir / "benchmark.json",
@@ -37,22 +81,53 @@ def _run_mode(mode, tmp_path, config_path):
         )
         arrivals = []
         if mode == "offline":
-            with (runner.output_dir / "request.jsonl").open() as requests:
-                arrivals = sorted(
-                    req["created_time"] for req in map(json.loads, requests)
-                )
+            arrivals = sorted(req["created_time"] for req in metrics["request_outputs"])
+            assert not runner.output_dir.exists()
             trace_metrics = runner.benchmark(
-                case_dir / "benchmark-trace.json", workload="timestamp_trace"
+                case_dir / "benchmark-trace.json",
+                workload="timestamp_trace",
+                profile=True,
             )
             assert_decode_metrics(trace_metrics)
-            with (runner.output_dir / "request.jsonl").open() as requests:
-                trace_arrivals = sorted(
-                    req["created_time"] for req in map(json.loads, requests)
-                )
+            trace_arrivals = sorted(
+                req["created_time"] for req in trace_metrics["request_outputs"]
+            )
             assert trace_arrivals == pytest.approx([0, 0.075, 0.250])
+            (profile_file,) = runner.output_dir.glob("*/iteration.jsonl")
+            assert profile_file.stat().st_size > 0
+
+        outputs = [_finished_output(runner, stream=False)]
+        manual_dir = case_dir / "manual-profile"
+        headers = {"Authorization": f"Bearer {ADMIN_API_KEY}"}
+        requests.post(
+            runner.base_url + "/start_profile",
+            json={
+                "output_dir": str(manual_dir),
+                "profile_prefix": "test",
+                "profile_id": "123",
+            },
+            headers=headers,
+            timeout=30,
+        ).raise_for_status()
+        outputs.append(_finished_output(runner, stream=True))
+        requests.post(
+            runner.base_url + "/stop_profile", headers=headers, timeout=30
+        ).raise_for_status()
+        filename = (
+            "test-123-TP-0.iteration.jsonl" if mode == "blocking" else "iteration.jsonl"
+        )
+        rows = [
+            json.loads(line)
+            for line in (manual_dir / filename).read_text().splitlines()
+        ]
+        assert len(rows) == 3
+        assert all(row["requests"] and row["forward_latency"] > 0 for row in rows)
+        if mode == "blocking":
+            assert any(row["blocking_wall_latency"] > 0 for row in rows)
+            assert all(row["postprocess_latency"] >= 0 for row in rows)
     finally:
         runner.shutdown()
-    return metrics, arrivals
+    return metrics, arrivals, outputs
 
 
 def test_request_rate_offline_matches_blocking(tmp_path):
@@ -65,8 +140,15 @@ def test_request_rate_offline_matches_blocking(tmp_path):
     config_path = tmp_path / "sim-config.json"
     config_path.write_text(json.dumps(config))
 
-    offline_metrics, offline_arrivals = _run_mode("offline", tmp_path, config_path)
-    blocking_metrics, _ = _run_mode("blocking", tmp_path, config_path)
+    offline_metrics, offline_arrivals, offline_outputs = _run_mode(
+        "offline", tmp_path, config_path
+    )
+    blocking_metrics, _, blocking_outputs = _run_mode("blocking", tmp_path, config_path)
+
+    for offline, blocking in zip(offline_outputs, blocking_outputs, strict=True):
+        assert offline.keys() == blocking.keys()
+        assert offline["final_device_hit_len"] == blocking["final_device_hit_len"]
+    assert blocking_outputs[1]["final_device_hit_len"] > 0
 
     for metrics in (offline_metrics, blocking_metrics):
         assert_decode_metrics(metrics, total_output_tokens=3 * 32)
@@ -195,8 +277,8 @@ def test_offline_idle_host_work_is_counted_once(
         "ScheduleBatch", (), {"__module__": "sglang.srt.managers.schedule_batch"}
     )
     batch = batch_type()
-    batch.reqs = [SimpleNamespace(rid="next", output_ids=[1])]
-    stats = stats_manager.get_req_stats("next")
+    batch.reqs = [SimpleNamespace(rid="next", output_ids=[1], spec_verify_ct=0)]
+    stats = stats_manager.start("next")
     stats.created_time = stats.last_event_time = 1.0
 
     StateManager.reset()
@@ -208,7 +290,7 @@ def test_offline_idle_host_work_is_counted_once(
         clock.now += 0.002
         StateManager.set_current_inference_dur(0.010)
         scheduler.process_batch_result(batch, None)
-        assert hook.ITERATION_STATS[-1]["requests"] == []
+        assert hook.ITERATION_STATS == []
         if ignore_cpu_overhead:
             expected_latency = 0.010001
         else:
