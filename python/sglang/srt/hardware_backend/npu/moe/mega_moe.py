@@ -31,7 +31,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple, torch.Tensor] = {}
+_MASK_CACHE: dict[bool, dict[tuple, torch.Tensor]] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 
 
@@ -495,8 +495,10 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
         except TypeError:
             return None
         _MASK_CACHE_OWNER = ref
-        _MASK_CACHE = {}
-    return _MASK_CACHE
+        _MASK_CACHE = {False: {}, True: {}}
+    # A capture nested in an eager forward must record its own mask operations.
+    capturing = is_npu() and torch.npu.is_current_stream_capturing()
+    return _MASK_CACHE[capturing]
 
 
 def _get_active_mask(

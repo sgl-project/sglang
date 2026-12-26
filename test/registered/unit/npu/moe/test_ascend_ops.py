@@ -539,24 +539,15 @@ class TestDeepGemmMegaMoE(CustomTestCase):
         """Each pair of E8M0 exponent bytes must stay with its MXFP8 output."""
         from sglang.srt.hardware_backend.npu.moe import deepgemm
 
-        def projection(n):
-            return SimpleNamespace(
+        for n in (8, 4):
+            linear = SimpleNamespace(
                 weight=torch.arange(128 * n, dtype=torch.uint8)
                 .view(128, n)
                 .view(torch.float8_e4m3fn),
                 weight_scale_inv=torch.arange(4 * n, dtype=torch.uint8).view(2, n, 2),
                 bias=None,
             )
-
-        shared = SimpleNamespace(gate_up_proj=projection(8), down_proj=projection(4))
-        vendor = SimpleNamespace(transform_weights_for_mega_moe=lambda a, b: (a, b))
-        with patch.object(deepgemm, "_provider", return_value=vendor):
-            packed = deepgemm.pack_shared_weights(shared, 2.5)
-        self.assertEqual(packed.routed_post_scale, 2.5)
-        for linear, (weight, scales) in (
-            (shared.gate_up_proj, packed.gate_up),
-            (shared.down_proj, packed.down),
-        ):
+            weight, scales = deepgemm._mxfp8_pair(linear)
             torch.testing.assert_close(
                 weight.view(torch.uint8), linear.weight.view(torch.uint8).T
             )

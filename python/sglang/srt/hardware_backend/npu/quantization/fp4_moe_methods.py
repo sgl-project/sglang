@@ -150,6 +150,9 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+            AscendOpsDispatcher,
+        )
 
         if layer.w13_weight_scale_inv.data.max() == 0:
             raise RuntimeError(
@@ -165,9 +168,11 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             )
 
         dispatcher = getattr(layer, "dispatcher", None)
-        provider = getattr(dispatcher, "deepgemm", None)
-        if provider is not None:
-            provider.pack_routed_weights(
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.deepgemm is not None
+        ):
+            dispatcher.deepgemm.pack_routed_weights(
                 layer, up_first=getattr(self, "load_up_proj_weight_first", False)
             )
             return
@@ -181,10 +186,8 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale_inv.data, requires_grad=False
         )
 
-        if hasattr(layer, "dispatcher"):
-            layer.dispatcher.set_quant_config(
-                dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
-            )
+        if dispatcher is not None:
+            dispatcher.set_quant_config(dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG))
 
     def apply(self, layer: torch.nn.Module, dispatch_output: "DispatchOutput"):
         if self.runner is None:

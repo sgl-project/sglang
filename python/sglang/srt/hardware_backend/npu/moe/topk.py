@@ -61,17 +61,9 @@ def mega_gate_row_masks(
 
     cache = _mask_cache_for_current_forward()
     image_id = moe.config.image_token_id
-    if cache is not None:
-        key = (
-            "image",
-            rows,
-            image_input_ids,
-            image_id,
-            torch.npu.is_current_stream_capturing(),
-        )
-        cached = cache.get(key)
-        if cached is not None:
-            return valid, cached
+    key = ("image", rows, image_input_ids, image_id)
+    if cache is not None and key in cache:
+        return valid, cache[key]
     image = (image_input_ids[:rows] == image_id).contiguous()
     if cache is not None:
         cache[key] = image

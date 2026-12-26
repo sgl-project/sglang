@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from functools import lru_cache, partial
 from inspect import signature
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -89,6 +89,7 @@ def _provider():
 
 
 _WeightPair = tuple[torch.Tensor, torch.Tensor]
+_ExpertWeights = tuple[_WeightPair, _WeightPair]
 
 
 def _fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
@@ -103,42 +104,29 @@ def _fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
     )
 
 
-class PackedSharedExpert(NamedTuple):
-    gate_up: _WeightPair
-    down: _WeightPair
-    routed_post_scale: float
-
-
-def pack_shared_weights(shared, routed_post_scale: float) -> PackedSharedExpert:
-    """Convert the NPU linear layout [K,N] with paired E8M0 scales to MegaMoE."""
-
-    def pair(linear):
-        weight, scales = linear.weight.detach(), linear.weight_scale_inv.detach()
-        if (
-            weight.ndim != 2
-            or weight.dtype != torch.float8_e4m3fn
-            or weight.size(0) % 64
-            or scales.shape != (weight.size(0) // 64, weight.size(1), 2)
-            or scales.element_size() != 1
-            or scales.device != weight.device
-            or linear.bias is not None
-        ):
-            raise ValueError(
-                "Expected a bias-free MXFP8 projection [K,N] with paired "
-                "E8M0 scales [K/64,N,2] on the same device"
-            )
-        # One vendor scale word holds two adjacent block-32 E8M0 bytes.
-        # Keep the pair together when transposing from [K/64, N, 2].
-        k, n = weight.shape
-        return (
-            weight.T.contiguous(),
-            scales.transpose(0, 1).contiguous().view(torch.int16).reshape(n, k // 64),
+def _mxfp8_pair(linear: torch.nn.Module) -> _WeightPair:
+    """Transpose the shared projection without splitting its paired E8M0 scales."""
+    weight, scales = linear.weight.detach(), linear.weight_scale_inv.detach()
+    if (
+        weight.ndim != 2
+        or weight.dtype != torch.float8_e4m3fn
+        or weight.size(0) % 64
+        or scales.shape != (weight.size(0) // 64, weight.size(1), 2)
+        or scales.element_size() != 1
+        or scales.device != weight.device
+        or linear.bias is not None
+    ):
+        raise ValueError(
+            "Expected a bias-free MXFP8 projection [K,N] with paired "
+            "E8M0 scales [K/64,N,2] on the same device"
         )
-
-    gate_up, down = _provider().transform_weights_for_mega_moe(
-        pair(shared.gate_up_proj), pair(shared.down_proj)
+    # One vendor scale word holds two adjacent block-32 E8M0 bytes.
+    # Keep the pair together when transposing from [K/64, N, 2].
+    k, n = weight.shape
+    return (
+        weight.T.contiguous(),
+        scales.transpose(0, 1).contiguous().view(torch.int16).reshape(n, k // 64),
     )
-    return PackedSharedExpert(gate_up, down, routed_post_scale)
 
 
 def _stage_tile(buffer, x, ids, weights):
@@ -198,8 +186,8 @@ class DeepGemmMegaMoE:
             num_max_tokens_per_rank=self.capacity,
             num_shared_experts=1,
         )
-        self.routed: tuple[_WeightPair, _WeightPair] | None = None
-        self.shared: PackedSharedExpert | None = None
+        self.routed: _ExpertWeights | None = None
+        self.shared: _ExpertWeights | None = None
         self._shared_expert: torch.nn.Module | None = None
 
     def pack_routed_weights(self, layer: torch.nn.Module, *, up_first: bool) -> None:
@@ -271,8 +259,9 @@ class DeepGemmMegaMoE:
                 )
             if self._shared_expert is None or self.routed is None:
                 raise RuntimeError("DeepGEMM requires routed and shared expert weights")
-            self.shared = pack_shared_weights(
-                self._shared_expert, self._routed_post_scale
+            self.shared = self.provider.transform_weights_for_mega_moe(
+                _mxfp8_pair(self._shared_expert.gate_up_proj),
+                _mxfp8_pair(self._shared_expert.down_proj),
             )
             self._shared_expert = None
 
@@ -311,14 +300,15 @@ class DeepGemmMegaMoE:
     def _run_tile(self, buffer, config, x, ids, weights, out, *, low_latency):
         _stage_tile(buffer, x, ids, weights)
         gate_up, down = self.routed
+        shared_gate_up, shared_down = self.shared
         self.provider.fp8_fp4_mega_moe(
             out,
             gate_up,
             down,
             buffer,
-            shared_l1_weights=self.shared.gate_up,
-            shared_l2_weights=self.shared.down,
-            shared_routed_post_scale=self.shared.routed_post_scale,
+            shared_l1_weights=shared_gate_up,
+            shared_l2_weights=shared_down,
+            shared_routed_post_scale=self._routed_post_scale,
             activation_clamp=config.swiglu_limit,
             low_latency=low_latency,
         )

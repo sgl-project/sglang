@@ -22,34 +22,41 @@ from sglang.srt.layers.moe import mega_gate, topk  # noqa: E402
 
 
 class TestAscendMegaGate(CustomTestCase):
-    def test_image_mask_follows_the_forward_context(self):
+    def test_masks_follow_forward_and_capture_scope(self):
         from sglang.srt.hardware_backend.npu.moe import mega_moe
 
         moe = SimpleNamespace(config=SimpleNamespace(image_token_id=2))
         ids = torch.tensor([1, 2])
-        context = SimpleNamespace(moe_num_token_non_padded=lambda: None)
+        bound = torch.tensor([2], dtype=torch.int32)
+        context = SimpleNamespace(moe_num_token_non_padded=lambda: bound)
 
-        def image_mask():
-            return npu_topk.mega_gate_row_masks(moe, 2, None, ids)[1]
+        def masks():
+            return npu_topk.mega_gate_row_masks(moe, 2, bound, ids)
 
         with (
             patch.object(mega_moe, "has_forward_context", return_value=True),
             patch.object(mega_moe, "get_forward_context", return_value=context),
+            patch.object(mega_moe, "is_npu", return_value=True),
             patch.object(torch, "npu", create=True) as npu,
         ):
             npu.is_current_stream_capturing.return_value = False
-            mask = image_mask()
-            self.assertEqual(mask.tolist(), [False, True])
-            self.assertIs(mask, image_mask())
-            # Capture must build its own mask even inside a warmed-up forward.
+            valid, image = masks()
+            self.assertEqual(valid.tolist(), [True, True])
+            self.assertEqual(image.tolist(), [False, True])
+
+            # Capture reuses the input storage, but needs fresh mask operations.
             npu.is_current_stream_capturing.return_value = True
-            captured = image_mask()
-            self.assertIsNot(captured, mask)
-            self.assertIs(captured, image_mask())
-            # Graph replay can reuse the same input storage for a different batch.
-            context.moe_num_token_non_padded = lambda: None
+            bound.fill_(1)
             ids.fill_(1)
-            self.assertEqual(image_mask().tolist(), [False, False])
+            captured = masks()
+            self.assertEqual(captured[0].tolist(), [True, False])
+            self.assertEqual(captured[1].tolist(), [False, False])
+            for first, second in zip(captured, masks(), strict=True):
+                self.assertIs(first, second)
+
+            context.moe_num_token_non_padded = lambda: bound
+            ids.fill_(2)
+            self.assertEqual(masks()[1].tolist(), [True, True])
 
     def test_padding_and_scale(self):
         """Padding must contribute zero load whether scaling happens in the gate or later."""
