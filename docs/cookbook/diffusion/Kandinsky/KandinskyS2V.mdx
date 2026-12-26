@@ -31,7 +31,10 @@ speech track; the prompt is optional. See the
 
 The request returns a video job ID. Poll `GET /v1/videos/{id}` until `status` is
 `completed`, then download `GET /v1/videos/{id}/content`: an MP4 at 25 fps whose
-audio track is the speech you sent. See
+audio track is the speech you sent. The completed job reports the actual
+`size` and `seconds` after the worker selects a resolution and trims the clip.
+For multiple outputs, pass `n` and download each with `?variant=0`,
+`?variant=1`, and so on. See
 [Download a completed video](#5-download-a-completed-video).
 
 ## 2. Model capabilities

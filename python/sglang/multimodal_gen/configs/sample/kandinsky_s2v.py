@@ -85,6 +85,41 @@ class KandinskyS2VDistilledSamplingParams(SamplingParams):
             kwargs.pop("num_frames", None)
         return kwargs
 
+    def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any]:
+        # Each chunk loop consumes one generator, just like offline generation.
+        from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
+            expand_request_outputs,
+        )
+
+        return expand_request_outputs(req)
+
+    def project_video_queued_job_fields(self, req: Any) -> dict[str, str]:
+        # The worker selects the bucket and trims the clip to the speech.
+        fields = {"seconds": ""}
+        if self.width is None:
+            fields["size"] = ""
+        return fields
+
+    def validate_video_final_outputs(
+        self, output_paths: list[str], req: Any
+    ) -> dict[str, str]:
+        import av
+
+        with av.open(output_paths[0]) as container:
+            video = container.streams.video[0]
+            if (
+                not container.streams.audio
+                or video.average_rate != KANDINSKY_S2V_FPS
+                or video.frames < 1
+            ):
+                raise ValueError(
+                    "Expected a non-empty 25 fps Kandinsky S2V video with speech"
+                )
+            return {
+                "size": f"{video.width}x{video.height}",
+                "seconds": f"{video.frames / KANDINSKY_S2V_FPS:g}",
+            }
+
     def _validate(self) -> None:
         super()._validate()
         if self.fps != KANDINSKY_S2V_FPS:
@@ -93,8 +128,12 @@ class KandinskyS2VDistilledSamplingParams(SamplingParams):
                 f"Kandinsky S2V runs at {KANDINSKY_S2V_FPS} fps, the clock its speech "
                 f"features are aligned to; got fps={self.fps}"
             )
-        if self.num_chunks is not None and self.num_chunks < 1:
-            raise ValueError(f"num_chunks must be >= 1, got {self.num_chunks}")
+        if self.num_chunks is not None and (
+            type(self.num_chunks) is not int or self.num_chunks < 1
+        ):
+            raise ValueError(
+                f"num_chunks must be an integer >= 1, got {self.num_chunks}"
+            )
         if (self.height is None) != (self.width is None):
             raise ValueError(
                 "pass both height and width, or neither to pick the 512 bucket "
@@ -108,6 +147,10 @@ class KandinskyS2VDistilledSamplingParams(SamplingParams):
                 f"height x width must be one of {KANDINSKY_S2V_BUCKETS}, "
                 f"got {self.height}x{self.width}"
             )
+
+    def should_use_classifier_free_guidance(self) -> bool:
+        # Even with a negative prompt and true_cfg_scale, PiFlow has one branch.
+        return False
 
     def _validate_with_pipeline_config(self, pipeline_config) -> None:
         super()._validate_with_pipeline_config(pipeline_config)

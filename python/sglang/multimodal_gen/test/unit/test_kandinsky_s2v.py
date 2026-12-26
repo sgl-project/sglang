@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.pipelines.kandinsky_s2v_pipeline import (
     KandinskyS2VDistilledPipeline,
     KandinskyS2VOmniThinker,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky_s2v.helpers import (
     audio_rope_pos,
     init_memory,
@@ -299,6 +300,45 @@ def test_chunk_length_is_bounded(num_latent_frames):
     )
     with pytest.raises(ValueError, match="num_latent_frames"):
         params._validate_with_pipeline_config(KandinskyS2VPipelineConfig())
+
+
+@pytest.mark.parametrize("chunks", [0, -1, 1.5, True, "2"])
+def test_chunk_count_requires_positive_integer(chunks):
+    with pytest.raises(ValueError, match="num_chunks"):
+        KandinskyS2VDistilledSamplingParams(num_chunks=chunks)
+
+
+def test_distilled_ignores_true_cfg_scale():
+    params = KandinskyS2VDistilledSamplingParams(
+        true_cfg_scale=3.0, negative_prompt="watermark"
+    )
+    assert not params.should_use_classifier_free_guidance()
+
+
+def test_video_api_expands_independent_outputs():
+    params = KandinskyS2VDistilledSamplingParams(seed=42, num_outputs_per_prompt=2)
+    req = Req(sampling_params=params)
+    outputs = params.expand_video_request_outputs_for_queue(req)
+    assert [out.seed for out in outputs] == [42, 43]
+    assert all(out.num_outputs_per_prompt == 1 for out in outputs)
+
+
+def test_video_api_metadata_follows_rendered_frames(monkeypatch):
+    from contextlib import nullcontext
+
+    import av
+
+    params = KandinskyS2VDistilledSamplingParams()
+    assert params.project_video_queued_job_fields(None) == {"size": "", "seconds": ""}
+    video = SimpleNamespace(width=768, height=512, frames=250, average_rate=25)
+    container = SimpleNamespace(
+        streams=SimpleNamespace(video=[video], audio=[object()])
+    )
+    monkeypatch.setattr(av, "open", lambda _: nullcontext(container))
+    assert params.validate_video_final_outputs(["out.mp4"], None) == {
+        "size": "768x512",
+        "seconds": "10",
+    }
 
 
 def test_video_api_request_keeps_the_model_clock():
