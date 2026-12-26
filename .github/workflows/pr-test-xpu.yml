@@ -86,6 +86,9 @@ jobs:
               - "python/sglang/test/*.py"
               - "python/sglang/test/!(ascend|observability|mock_model|manual|external_models|kernels)/**/!(*.md)"
               - "python/pyproject_xpu.toml"
+              # The Rust TreeCore is the default radix tree on XPU; the suite builds it from the checkout.
+              - "rust/sglang-radix-tree/**"
+              - "rust/rust-toolchain.toml"
               - "python/sglang/kernels/ops/speculative/@(reconstruct_tree|ngram_corpus).py"
               - "python/sglang/kernels/jit/csrc/ngram_corpus/**"
               - "test/registered/xpu/**/!(*.md)"
