@@ -79,9 +79,11 @@ else:
     upsample3d_residual_ndhwc = None
     can_use_upsample3d_residual_ndhwc = None
 
+
 def _lossless_gate_enabled(module: nn.Module) -> bool:
     gate = getattr(module, "_vae_fast_path_gate", None)
     return bool(gate is not None and gate.enabled)
+
 
 logger = init_logger(__name__)
 
@@ -394,9 +396,8 @@ class LTX2VideoCausalConv3d(nn.Module):
         )
         if reflect:
             _, height_pad, width_pad = conv.padding
-            if (
-                pad3d_ndhwc_replicate_reflect is not None
-                and can_use_pad3d_ndhwc(hidden_states, 0, 0, height_pad, width_pad)
+            if pad3d_ndhwc_replicate_reflect is not None and can_use_pad3d_ndhwc(
+                hidden_states, 0, 0, height_pad, width_pad
             ):
                 hidden_states = pad3d_ndhwc_replicate_reflect(
                     hidden_states, 0, 0, height_pad, width_pad
