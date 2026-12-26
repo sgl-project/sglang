@@ -34,8 +34,17 @@ Usage::
 
 from __future__ import annotations
 
-from array import array
 from typing import Any
+
+from pydantic_core import SchemaValidator, ValidationError, core_schema
+
+
+_LIST_I64_VALIDATOR = SchemaValidator(
+    core_schema.list_schema(
+        core_schema.int_schema(strict=True, ge=-(2**63), le=2**63 - 1),
+        fail_fast=True,
+    )
+)
 
 
 def validate_list_i64_1d(v: Any) -> list[int]:
@@ -46,11 +55,11 @@ def validate_list_i64_1d(v: Any) -> list[int]:
         raise ValueError(f"must be list; got {type(v).__name__}")
     if not v:
         return v
-    if not isinstance(v[0], int):
-        raise ValueError(f"elements must be int; got {type(v[0]).__name__}")
     try:
-        array("q", v)
-    except (TypeError, OverflowError) as e:
+        _LIST_I64_VALIDATOR.validate_python(v)
+    except ValidationError as e:
+        if isinstance(e.errors(include_url=False)[0]["input"], bool):
+            raise ValueError("elements must be int; got bool") from None
         raise ValueError(f"contains non-int64 element: {e}") from None
     return v
 
