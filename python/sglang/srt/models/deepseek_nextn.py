@@ -63,6 +63,23 @@ _H86_EMBED_EH_NORM = (
     and os.environ.get("SGLANG_OPT_EH_NORM_SM103", "0") == "1"
 )
 _H86_LOGGED = [False]
+# SGLANG_OPT_H86_LAZY_ZERO=1: the draft forward's 2-float zero buffer is created at its first allocate() (the fp8
+# gate_up path only), so the BF16 draft step does not launch a fill kernel ahead of the embedding. Same zeros, same
+# consumers: bit-exact.
+_H86_LAZY_ZERO = os.environ.get("SGLANG_OPT_H86_LAZY_ZERO", "0") == "1"
+
+
+class _H86LazyZeroAllocator(BumpAllocator):
+    def __init__(self, buffer_size: int, dtype, device):
+        self._args = (buffer_size, dtype, device)
+        self._buffer = None
+        self._pointer = 0
+
+    def allocate(self, size: int):
+        if self._buffer is None:
+            n, dtype, device = self._args
+            self._buffer = torch.zeros((n,), dtype=dtype, device=device)
+        return super().allocate(size)
 
 
 def _request_nextn_moe_defer_finalize(decoder: nn.Module) -> None:
@@ -263,7 +280,7 @@ class DeepseekModelNextN(nn.Module):
             )
 
         try:
-            zero_allocator = BumpAllocator(
+            zero_allocator = (_H86LazyZeroAllocator if _H86_LAZY_ZERO else BumpAllocator)(
                 buffer_size=2,
                 dtype=torch.float32,
                 device=(
