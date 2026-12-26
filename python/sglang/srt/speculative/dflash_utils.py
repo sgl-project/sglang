@@ -9,6 +9,8 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling.topk import radix_topk
@@ -1257,6 +1259,60 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
+@triton.jit
+def _dflash_adj_top_p_triton_kernel(
+    logits_ptr,
+    max_ptr,
+    temp_ptr,
+    topk_sum_ptr,
+    top_p_ptr,
+    out_ptr,
+    V,
+    stride_l,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0)
+    m = tl.load(max_ptr + row).to(tl.float32)
+    inv_t = 1.0 / tl.load(temp_ptr + row).to(tl.float32)
+    acc = tl.zeros([BLOCK_V], dtype=tl.float32)
+    base = logits_ptr + row * stride_l
+    for off in range(0, V, BLOCK_V):
+        cols = off + tl.arange(0, BLOCK_V)
+        mask = cols < V
+        x = tl.load(base + cols, mask=mask, other=-1e30).to(tl.float32)
+        acc += tl.where(mask, tl.exp(x * inv_t - m), 0.0)
+    full_sum = tl.sum(acc, axis=0)
+    tk_sum = tl.load(topk_sum_ptr + row).to(tl.float32)
+    tp = tl.load(top_p_ptr + row).to(tl.float32)
+    res = tl.minimum(tp * (full_sum / tk_sum), 1.0)
+    tl.store(out_ptr + row, res)
+
+
+def _adjust_top_p_for_top_k_triton(
+    scaled_topk_logits: torch.Tensor,
+    full_logits: torch.Tensor,
+    top_ps: torch.Tensor,
+    temperatures: torch.Tensor,
+) -> torch.Tensor:
+    R, V = full_logits.shape
+    max_l = scaled_topk_logits.amax(dim=-1).contiguous()
+    tk_sum = (scaled_topk_logits - max_l.unsqueeze(-1)).exp().sum(dim=-1).contiguous()
+    out = torch.empty((R,), device=full_logits.device, dtype=torch.float32)
+    _dflash_adj_top_p_triton_kernel[(R,)](
+        full_logits,
+        max_l,
+        temperatures.reshape(-1).contiguous(),
+        tk_sum,
+        top_ps.reshape(-1).contiguous(),
+        out,
+        V,
+        full_logits.stride(0),
+        BLOCK_V=4096,
+        num_warps=8,
+    )
+    return out
+
+
 @torch.compile(dynamic=True)
 def _adjust_top_p_for_top_k(
     scaled_topk_logits: torch.Tensor,
@@ -1399,13 +1455,16 @@ def build_speculative_verify_target_probs(
                 repeated_top_ps = torch.repeat_interleave(
                     sampling_info.top_ps, draft_token_num, dim=0
                 )
-                scaled_logits = next_token_logits / expanded_temperature
                 if is_cuda() and sampling_info.sampling_seeds is None:
-                    adjusted_top_ps = _adjust_top_p_for_top_k(
-                        topk_logits, scaled_logits, repeated_top_ps[:, None]
-                    ).squeeze(-1)
+                    adjusted_top_ps = _adjust_top_p_for_top_k_triton(
+                        topk_logits,
+                        next_token_logits,
+                        repeated_top_ps,
+                        expanded_temperature,
+                    )
                 else:
                     # Preserve the existing rounding for seeded sampling and other backends.
+                    scaled_logits = next_token_logits / expanded_temperature
                     topk_mass = torch.exp(
                         torch.logsumexp(topk_logits, dim=-1)
                         - torch.logsumexp(scaled_logits, dim=-1)
