@@ -705,6 +705,9 @@ class Sampler(nn.Module):
         filtered_probs = None
         if simple_sampling_case:
             probs = torch.softmax(logits, dim=-1)
+            if return_sampling_mask:
+                # No truncation ran, so the exported weights are the raw softmax.
+                filtered_probs = probs
             if sampling_info.sampling_seeds is not None:
                 probabilities = probs.to(torch.float64).log_()
                 batch_next_token_ids = multinomial_with_seed(
