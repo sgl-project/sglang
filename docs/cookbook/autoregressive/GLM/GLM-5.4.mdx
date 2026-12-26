@@ -18,7 +18,7 @@ capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 Choose your hardware in the selector. On NVIDIA, AMD, and TPU7x, the **Docker** tab generates a complete `docker run` command for the host. The **Python** tab provides the command to run inside the matching container.
 
 - **NVIDIA Blackwell and Hopper** use `lmsysorg/sglang:glm-5.4` on `linux/amd64` or `linux/arm64`. The image bundles `sgl-router`, FlashInfer `0.7.8`, `transformers >= 5.26.0`, and `sgl-deep-gemm >= 0.3.0` for Blackwell MegaMoE. When upgrading `sgl-deep-gemm` from `0.2.9` to `0.3.0`, set `SGLANG_DG_CACHE_DIR` to a clean directory to recompile cached JIT artifacts.
-- **AMD Instinct MI350X and MI355X** use `lmsysorg/sglang-rocm:glm-5.4`. Select **Single Node** on an eight-GPU host. Both strategies use AITER and Triton DSA.
+- **AMD Instinct MI350X and MI355X** use `lmsysorg/sglang-rocm:glm-5.4`. Select **Single Node** on an eight-GPU host; the MXFP4 recipe on MI350X needs four GPUs. All AMD recipes use AITER and Triton DSA.
 - **Google Cloud TPU7x** uses `lmsysorg/sglang-tpu:glm-5.4`. Run the command on both hosts of the `2x2x2` slice with distinct node ranks and the same host 0 address. With a source installation of `sglang-torchtpu` that supports GLM LoopLM, you can also launch directly with `MODEL_PATH=<checkpoint> python3 -m benchmark.tpu.launch_server --config recipe/configs/glm_loop/coloc_c32.py`.
 - **T-HEAD Zhenwu M890 and Zhenwu 810E** use PPU SDK 2.2.2. Pull the image with `docker pull lmsysorg/sglang-ppu:glm-5.4` and launch it with `--privileged --network host --ipc=host --pids-limit=-1`. On Podman, omit `--shm-size` when using host IPC. Mount the [persistent caches](#ppu-caches) and run the **Python** command inside the container.
 
@@ -39,7 +39,7 @@ import { benchmarks } from "/src/snippets/configs/zai-org/glm-5.4-benchmarks.jsx
 
 <Deployment config={config} benchmarks={benchmarks} />
 
-The selector covers **81 recipes** across 11 hardware choices. **60 Verified** and **21 Not Verified** badges reflect checks for each specific recipe and workload.
+The selector covers **82 recipes** across 11 hardware choices. **60 Verified** and **22 Not Verified** badges reflect checks for each specific recipe and workload.
 
 - **8x B300 and 4x / 2x4 GB300** passed full GSM8K (1,319 questions, 100% natural stop) and P50 throughput and latency checks on a pre-release SGLang build across all 21 MXFP8 recipes. Long Context also passed RULER2 256K and 991K three-needle recall.
 - **NVFP4 on B300 and GB300** adds 21 verified recipes and 17 benchmark cards measured on a pre-release SGLang build (`SGLang pre-release`). The four router selections share the paired workers’ results. Full GSM8K results are available for B300 TP8 and DEP8.
@@ -106,6 +106,12 @@ import { Playground } from "/src/snippets/_playground.jsx";
       <td>MXFP4 + Per-Channel FP8</td>
       <td className="text-right">~384 GiB</td>
       <td>Recommended for T-HEAD Zhenwu M890 (MXFP4 routed experts + offline Per-Channel FP8 dense/attention/indexer/shared experts, <code>-45.5%</code> footprint); includes built-in NextN MTP head.</td>
+    </tr>
+    <tr>
+      <td><a href="https://huggingface.co/OneNexus/GLM-5.4-MXFP4"><code>OneNexus/GLM-5.4-MXFP4</code></a></td>
+      <td>MXFP4 (W4A4)</td>
+      <td className="text-right">~413 GiB</td>
+      <td>Quark checkpoint for AMD Instinct MI350X: MXFP4 W4A4 routed experts in layers 3–77, BF16 elsewhere. Runs on four GPUs with <code>TP4</code> and MTP <code>3/1/4</code>, using the built-in MTP layer.</td>
     </tr>
     <tr>
       <td><a href="https://huggingface.co/RadixArk/GLM-5.4-INT8"><code>RadixArk/GLM-5.4-INT8</code></a></td>
@@ -209,9 +215,9 @@ SGLang's `glm_loop` configuration hooks automatically resolve model-specific set
     </tr>
     <tr>
       <td><strong>AMD Instinct MI350X and MI355X</strong></td>
-      <td>Single Node (8 GPUs)</td>
+      <td>Single Node (8 GPUs; 4 for MXFP4)</td>
       <td>Supported in the selector (Not Verified)</td>
-      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>.</td>
+      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>. On MI350X, <code>OneNexus/GLM-5.4-MXFP4</code> runs <code>TP4</code> with FP8 KV (131,072 tokens) and MTP <code>3/1/4</code>.</td>
     </tr>
   </tbody>
 </table>

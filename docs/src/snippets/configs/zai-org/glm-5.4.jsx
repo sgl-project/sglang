@@ -53,6 +53,14 @@ export const config = {
             "NVFP4 W4A4 kernels require Blackwell (B300, GB300, B200, GB200).",
         },
         {
+          id: "mxfp4",
+          label: "MXFP4",
+          subtitle: "MI350X (W4A4)",
+          disabled: (s) => s.hw !== "mi350x",
+          disableReason:
+            "MXFP4 W4A4 routed experts (OneNexus/GLM-5.4-MXFP4) are tested on 4x AMD MI350X. Select MXFP8 on MI355X.",
+        },
+        {
           id: "fp8",
           label: "FP8 (Block-128)",
           subtitle: "Hopper / TPU7x / M890",
@@ -151,9 +159,9 @@ export const config = {
           id: "high-throughput",
           label: "High Throughput",
           subtitle: "DEP / WideEP / 4D DEP4",
-          disabled: (s) => s.hw === "m890" && s.quant === "fp8",
+          disabled: (s) => (s.hw === "m890" && s.quant === "fp8") || s.quant === "mxfp4",
           disableReason:
-            "High-throughput DP-Attention + EP recipes target quantized checkpoints (NVFP4 on Blackwell, MXFP8 on Blackwell and MI35x, Block-128 FP8 on Hopper and TPU7x, MXFP4-FP8 on Zhenwu M890, W8A8 INT8 on Zhenwu 810E).",
+            "High-throughput DP-Attention + EP recipes target quantized checkpoints (NVFP4 on Blackwell, MXFP8 on Blackwell and MI35x, Block-128 FP8 on Hopper and TPU7x, MXFP4-FP8 on Zhenwu M890, W8A8 INT8 on Zhenwu 810E). MXFP4 on MI350X uses Low Latency (TP4).",
         },
         {
           id: "long-context",
@@ -174,6 +182,7 @@ export const config = {
   modelNames: {
     mxfp8: "zai-org/GLM-5.4",
     nvfp4: "RadixArk/GLM-5.4-NVFP4",
+    mxfp4: "OneNexus/GLM-5.4-MXFP4",
     fp8: "zai-org/GLM-5.4-FP8",
     "mxfp4-fp8": "RadixArk/GLM-5.4-MXFP4-FP8",
     int8: "RadixArk/GLM-5.4-INT8",
@@ -362,6 +371,30 @@ sgl-eval run ruler2 \\
   },
 
   resolveRecipe: (raw) => {
+    if (["mi355x", "mi350x"].includes(raw.match.hw) && raw.match.quant === "mxfp4") {
+      return {
+        ...raw,
+        env: ["SGLANG_USE_AITER=1", "SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST=1"],
+        flags: [
+          "--model-path {{MODEL_NAME}}",
+          "--dsa-prefill-backend triton",
+          "--dsa-decode-backend triton",
+          "--host {{HOST_IP}}",
+          "--port {{PORT}}",
+          "--tp-size 4",
+          "--reasoning-parser glm45",
+          "--tool-call-parser glm47",
+          "--kv-cache-dtype fp8_e4m3",
+          "--mem-fraction-static 0.85",
+          "--context-length 131072",
+          "--speculative-algorithm EAGLE",
+          "--speculative-num-steps 3",
+          "--speculative-eagle-topk 1",
+          "--speculative-num-draft-tokens 4",
+        ],
+      };
+    }
+
     if (["mi355x", "mi350x"].includes(raw.match.hw)) {
       const tp8 = raw.match.strategy === "low-latency";
       const env = ["SGLANG_USE_AITER=1", "SGLANG_SET_CPU_AFFINITY=0"];
@@ -2373,6 +2406,11 @@ sgl-eval run ruler2 \\
     },
     {
       match: { hw: "mi350x", quant: "mxfp8", pdMode: "single", strategy: "high-throughput" },
+      nnodes: 1,
+      verified: false,
+    },
+    {
+      match: { hw: "mi350x", quant: "mxfp4", pdMode: "single", strategy: "low-latency" },
       nnodes: 1,
       verified: false,
     },
