@@ -6,8 +6,10 @@ import triton.language as tl
 
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_hip
 
 _is_cpu = is_cpu()
+_is_hip = is_hip()
 
 if _is_cpu:
     from sgl_kernel import copy_all_layer_kv_cache_cpu
@@ -184,12 +186,20 @@ def _store_cache_fp8_kernel(
     k_stride_h,
     v_stride_t,
     v_stride_h,
-    k_cache_stride,
-    v_cache_stride,
+    k_cache_stride_p,
+    k_cache_stride_h,
+    k_cache_stride_s,
+    v_cache_stride_p,
+    v_cache_stride_h,
+    v_cache_stride_s,
     size_limit,
     HEADS: tl.constexpr,
     DK: tl.constexpr,
     DV: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
+    SATURATE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
     K_IS_SCALED: tl.constexpr,
     V_IS_SCALED: tl.constexpr,
     K_SCALE_IS_TENSOR: tl.constexpr,
@@ -210,24 +220,43 @@ def _store_cache_fp8_kernel(
     if V_SCALE_IS_TENSOR:
         v_scale = tl.load(v_scale)
 
-    # No clamp before the casts: Triton's e4m3 cast saturates on CUDA, as eager's.
-    h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS))[:, None]
+    h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS)).to(tl.int64)[:, None]
+    if PAGE_SIZE > 1:
+        page = loc // PAGE_SIZE
+        off = loc % PAGE_SIZE
+        k_base = page * k_cache_stride_p + h * k_cache_stride_h + off * k_cache_stride_s
+        v_base = page * v_cache_stride_p + h * v_cache_stride_h + off * v_cache_stride_s
+    else:
+        k_base = loc * k_cache_stride_p + h * k_cache_stride_h
+        v_base = loc * v_cache_stride_p + h * v_cache_stride_h
+
     dk = tl.arange(0, DK)[None, :]
     k = tl.load(k_ptr + t * k_stride_t + h * k_stride_h + dk)
     if K_IS_SCALED:
         k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
-    tl.store(
-        k_cache_ptr + loc * k_cache_stride + h * DK + dk,
-        k.to(k_cache_ptr.dtype.element_ty),
+    # Saturate on ROCm/FNUZ where casts can emit NaN on overflow; CUDA e4m3fn saturates natively.
+    if SATURATE:
+        k = _saturate_to_fp8_range(k, FP8_MAX, k_ptr.dtype.element_ty)
+    # Widen FNUZ via fp32: direct bf16->fp8e4b8 hits an LLVM intrinsic selection crash on gfx1100.
+    k = (
+        k.to(tl.float32).to(k_cache_ptr.dtype.element_ty)
+        if IS_FNUZ
+        else k.to(k_cache_ptr.dtype.element_ty)
     )
+    tl.store(k_cache_ptr + k_base + dk, k)
+
     dv = tl.arange(0, DV)[None, :]
     v = tl.load(v_ptr + t * v_stride_t + h * v_stride_h + dv)
     if V_IS_SCALED:
         v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
-    tl.store(
-        v_cache_ptr + loc * v_cache_stride + h * DV + dv,
-        v.to(v_cache_ptr.dtype.element_ty),
+    if SATURATE:
+        v = _saturate_to_fp8_range(v, FP8_MAX, v_ptr.dtype.element_ty)
+    v = (
+        v.to(tl.float32).to(v_cache_ptr.dtype.element_ty)
+        if IS_FNUZ
+        else v.to(v_cache_ptr.dtype.element_ty)
     )
+    tl.store(v_cache_ptr + v_base + dv, v)
 
 
 # A custom op, so torch.compile sees K/V cache writes: traced as a raw Triton
@@ -245,43 +274,63 @@ def store_cache_fp8(
     k_scale_host: float = 1.0,
     v_scale_host: float = 1.0,
     size_limit: int = 0,
+    page_size: int = 0,
+    is_fnuz: bool = False,
 ) -> None:
-    """``store_cache`` for an e4m3 cache fed BF16/FP16 K/V: divide by the scale,
-    cast and scatter in one launch, byte-identical to the eager
-    ``x.div_(scale).to(float8_e4m3fn)`` followed by ``store_cache``.
+    """Fused scale, FP8 e4m3 cast, and scatter into NHD or HND KV caches.
 
-    Coverage: CUDA SM89+ (Triton has no FP8 conversion below), e4m3 only (an
-    eager e5m2 cast overflows to inf, this one saturates), token-major slot rows,
-    power-of-two head dims. ``set_kv_buffer_prefix_valid_tiled_fp8`` is the
-    variant for a padded [batch, block] slot table; it has no padding slot,
-    bounds check, strided source or asymmetric K/V width.
-
-    Args:
-        k (torch.Tensor): Keys [tokens, heads, DK], contiguous in the last dim.
-        v (torch.Tensor): Values [tokens, heads, DV], contiguous in the last dim.
-        k_cache (torch.Tensor): Key cache rows [slots, ...], one byte an element.
-        v_cache (torch.Tensor): Value cache rows [slots, ...].
-        indices (torch.Tensor): Slot of each token, contiguous. Slot 0 is the
-            reserved padding slot: writes to it are skipped.
-        k_scale (torch.Tensor): 0-dim CUDA key scale; ``k_scale_host`` when None.
-        v_scale (torch.Tensor): 0-dim CUDA value scale; ``v_scale_host`` when None.
-        k_scale_host (float): Host key scale, 1.0 for no scale.
-        v_scale_host (float): Host value scale, 1.0 for no scale.
-        size_limit (int): Valid slot bound, the cache row count when 0. A slot
-            outside [0, size_limit) fails a device assert.
+    Coverage: CUDA SM89+ (``float8_e4m3fn``) and ROCm (``float8_e4m3fn`` or
+    ``float8_e4m3fnuz`` via ``is_fnuz``); power-of-two head dims; 2-D/3-D NHD
+    ``[slots, ...]`` or 4-D HND ``[pages, heads, page_size, head_dim]`` caches
+    with unit last-dim stride. Rejects e5m2 (eager overflows to inf). Slot 0
+    is the reserved padding slot and skipped; slots outside ``[0, size_limit)``
+    trigger a device assert.
     """
     n, h, dk = k.shape
     dv = v.shape[-1]
-    if n == 0:
+    if n == 0 or h == 0:
         return
+    if k_cache.ndim not in (2, 3, 4) or v_cache.ndim != k_cache.ndim:
+        raise ValueError("K and V caches must have the same rank of 2, 3 or 4")
+    if k_cache.dtype != v_cache.dtype:
+        raise ValueError("K and V caches must have the same dtype")
+    if k_cache.dtype == torch.float8_e5m2:
+        raise ValueError("store_cache_fp8 supports e4m3 only, not float8_e5m2")
+    if k_cache.stride(-1) != 1 or v_cache.stride(-1) != 1:
+        raise ValueError("K and V caches must be contiguous in the last dimension")
+    if k_cache.ndim == 4:
+        page = k_cache.shape[2] if page_size == 0 else page_size
+        if page <= 0 or page != k_cache.shape[2] or page != v_cache.shape[2]:
+            raise ValueError("page_size must match both HND cache page sizes")
+        k_stride_p, k_stride_h_c, k_stride_s, _ = k_cache.stride()
+        v_stride_p, v_stride_h_c, v_stride_s, _ = v_cache.stride()
+        default_size_limit = k_cache.shape[0] * page
+    else:
+        if page_size not in (0, 1):
+            raise ValueError("NHD caches require page_size of 0 or 1")
+        page = 1
+        k_stride_p = k_cache.stride(0)
+        k_stride_h_c = k_cache.stride(1) if k_cache.ndim == 3 else dk
+        k_stride_s = 0
+        v_stride_p = v_cache.stride(0)
+        v_stride_h_c = v_cache.stride(1) if v_cache.ndim == 3 else dv
+        v_stride_s = 0
+        default_size_limit = k_cache.shape[0]
+
+    if not indices.is_contiguous():
+        indices = indices.contiguous()
+    use_fnuz = is_fnuz or k_cache.dtype == torch.float8_e4m3fnuz
+    cache_dtype = torch.float8_e4m3fnuz if use_fnuz else torch.float8_e4m3fn
+    saturate = _is_hip or use_fnuz
+    fp8_max = 240.0 if use_fnuz else 448.0
     # The largest power of two that divides the head count, in blocks of at most
     # 1024 elements: larger ones slow down small decode batches (few programs, each
     # with more to do), smaller ones long prefills (launch overhead).
     heads = min(h & -h, max(1, 1024 // max(dk, dv)))
     # Typed here, not by the caller: given a dtype view as the mutated argument,
     # torch.compile clones the cache again.
-    k_cache = k_cache.view(torch.float8_e4m3fn)
-    v_cache = v_cache.view(torch.float8_e4m3fn)
+    k_cache = k_cache.view(cache_dtype)
+    v_cache = v_cache.view(cache_dtype)
     _store_cache_fp8_kernel[(n, h // heads)](
         k,
         v,
@@ -294,12 +343,20 @@ def store_cache_fp8(
         k.stride(1),
         v.stride(0),
         v.stride(1),
-        k_cache.stride(0),
-        v_cache.stride(0),
-        size_limit or k_cache.shape[0],
+        k_stride_p,
+        k_stride_h_c,
+        k_stride_s,
+        v_stride_p,
+        v_stride_h_c,
+        v_stride_s,
+        size_limit or default_size_limit,
         HEADS=heads,
         DK=dk,
         DV=dv,
+        PAGE_SIZE=page,
+        IS_FNUZ=use_fnuz,
+        SATURATE=saturate,
+        FP8_MAX=fp8_max,
         K_IS_SCALED=k_scale is not None or k_scale_host != 1.0,
         V_IS_SCALED=v_scale is not None or v_scale_host != 1.0,
         K_SCALE_IS_TENSOR=k_scale is not None,

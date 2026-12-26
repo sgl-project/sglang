@@ -3541,12 +3541,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         k_scale_host=k_store_scale[1],
                         v_scale_host=v_store_scale[1],
                         size_limit=self.size + self.page_size,
+                        page_size=self.page_size if self.use_hnd else 1,
+                        is_fnuz=self.dtype == torch.float8_e4m3fnuz,
                     )
                     return
             if k_scale is not None:
                 cache_k.div_(k_scale)
             if v_scale is not None:
                 cache_v.div_(v_scale)
+            if _is_hip and self.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                # Saturate on ROCm so eager matches the fused store and avoids NaN overflow.
+                cache_k = saturate_to_fp8_range(cache_k, self.dtype)
+                cache_v = saturate_to_fp8_range(cache_v, self.dtype)
             cache_k = cache_k.to(self.dtype)
             cache_v = cache_v.to(self.dtype)
 
@@ -3609,19 +3615,18 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         cache_v: torch.Tensor,
         dcp_kv_mask,
     ) -> bool:
-        """fp8 pool fed bf16/fp16 K/V on the plain NHD slot layout: the cast can
-        run inside the scatter (store_cache_fp8) instead of two aten casts."""
         return (
-            _is_cuda
+            (_is_cuda or _is_hip)
             and _fp8_fused_prefix_valid_supported()
-            # e4m3 only: Triton's cast saturates as the eager one does there, but
-            # for e5m2 the eager cast overflows to inf
-            and self.dtype == torch.float8_e4m3fn
+            # e4m3 only: e5m2 eager cast overflows to inf rather than saturating.
+            and (
+                self.dtype == torch.float8_e4m3fn
+                or (_is_hip and self.dtype == torch.float8_e4m3fnuz)
+            )
             and cache_k.dtype in (torch.bfloat16, torch.float16)
             and cache_v.dtype == cache_k.dtype
             and dcp_kv_mask is None
-            and not self.use_hnd
-            and self.kv_cache_layout != "vectorized_5d"
+            and self.kv_cache_layout in ("nhd", "hnd")
             and cache_k.dim() == 3
             and cache_v.dim() == 3
             and cache_k.stride(-1) == 1
