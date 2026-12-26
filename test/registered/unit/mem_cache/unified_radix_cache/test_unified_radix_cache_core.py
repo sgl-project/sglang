@@ -2982,5 +2982,165 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                 self.assertEqual(self._matched_len(cache, prompt), matched)
 
 
+class TestSwaRetainWindowsOnlyEdgeCases(CustomTestCase):
+    def test_advance_unpublished_without_window_slots_under_retain_windows_only(self):
+        """SGLANG_SWA_RETAIN_WINDOWS_ONLY must be a no-op on a Full-only cache."""
+        from sglang.srt.managers.req import Req
+
+        cfg = CacheConfig(
+            components=(ComponentType.FULL,),
+            page_size=4,
+            sliding_window_size=None,
+            kv_size=64,
+        )
+        cache, allocator, pool = build_fixture(cfg)
+        prompt = list(range(1, 21))
+        req = Req(
+            rid="full-only-unpub",
+            origin_input_text="",
+            origin_input_ids=list(prompt),
+            sampling_params=None,
+        )
+        pool.alloc([req])
+        req.fill_ids = array("q", prompt)
+        req.full_untruncated_fill_ids = array("q", prompt)
+        req.output_ids = array("q")
+        req.kv.kv_committed_len = len(prompt)
+        req.kv.kv_allocated_len = len(prompt)
+        req.extend_end = len(prompt)
+        ids = allocator.alloc(len(prompt))
+        pool.write((req.kv.req_pool_idx, slice(0, len(prompt))), ids)
+        with (
+            envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
+            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(8),
+        ):
+            self.assertEqual(cache._unpublished_retain_ranges(req, len(prompt)), [])
+            cache.advance_unpublished_req(req)
+        req.finished_reason = FINISH_ABORT()
+        release_kv_cache(req, cache, checkpoint=False)
+        cache.sanity_check()
+
+    def test_two_window_sizes_concurrent_publisher_does_not_free_tree_rows(self):
+        """With two window lengths (16 and 8), retaining behind the larger
+        window leaves a surplus prefix on the smaller pool; when a concurrent
+        publisher already inserted the prefix, _consume_retained_covers must
+        free the request's own surplus rows rather than the tree-rebound row."""
+        from sglang.srt.managers.req import Req
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+        from sglang.srt.mem_cache.kv.decl import (
+            MHAGeometry,
+            WindowLayers,
+            kv_layer_decls,
+        )
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+        from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+        prompt = list(range(100, 180))
+        dense = MHAGeometry(
+            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        decls = kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=dense,
+            windows=(
+                WindowLayers(layer_ids=(1,), geometry=dense, window=16),
+                WindowLayers(layer_ids=(2,), geometry=dense, window=8),
+            ),
+        )
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                setup_allocator_context()
+                plan = plan_kv_storage(decls, page_size=4)
+                sized = size_plan(
+                    plan,
+                    KVSizingInputs(
+                        full_tokens=256,
+                        window_tokens=256,
+                        state_slots=0,
+                        max_running_requests=4,
+                        context_len=128,
+                        req_to_token_row_width=128,
+                        alignment=1,
+                    ),
+                )
+                ctx = UnifiedBuildContext(
+                    device="cpu",
+                    start_layer=0,
+                    end_layer=3,
+                    max_num_reqs=4,
+                    lazy_compaction=True,
+                    enable_memory_saver=False,
+                    need_sort=False,
+                )
+                storage = build_kv_storage(plan, sized, ctx)
+                cache = UnifiedRadixCache(
+                    CacheInitParams(
+                        disable=False,
+                        req_to_token_pool=storage.requests,
+                        token_to_kv_pool_allocator=storage.allocator,
+                        page_size=4,
+                        sliding_window_size=16,
+                        tree_slots=storage.tree_slots(),
+                        tree_core_backend=backend,
+                    )
+                )
+
+                def make_alloc_req(rid: str) -> Req:
+                    r = Req(
+                        rid=rid,
+                        origin_input_text="",
+                        origin_input_ids=list(prompt),
+                        sampling_params=None,
+                    )
+                    storage.requests.alloc([r])
+                    r.fill_ids = array("q", prompt)
+                    r.full_untruncated_fill_ids = array("q", prompt)
+                    r.output_ids = array("q")
+                    r.kv.kv_committed_len = len(prompt)
+                    r.kv.kv_allocated_len = len(prompt)
+                    ids = storage.allocator.alloc(len(prompt))
+                    storage.requests.write(
+                        (r.kv.req_pool_idx, slice(0, len(prompt))), ids
+                    )
+                    return r
+
+                with (
+                    envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
+                        True
+                    ),
+                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
+                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
+                ):
+                    r_pub = make_alloc_req("pub")
+                    r_unpub = make_alloc_req("unpub")
+                    r_unpub.extend_end = 64
+                    cache.advance_unpublished_req(r_unpub)
+                    self.assertEqual(
+                        r_unpub.kv.retained_window_ranges("window_8"), [(16, 32)]
+                    )
+                    # Concurrent publisher inserts the prefix first.
+                    r_pub.extend_end = len(prompt)
+                    cache.checkpoint(r_pub, up_to=len(prompt))
+                    # Now the unpublished request checkpoints over the same prefix.
+                    r_unpub.extend_end = len(prompt)
+                    cache.checkpoint(r_unpub, up_to=len(prompt))
+                    self.assertEqual(r_unpub.kv.retained_window_ranges("window_8"), [])
+                    self.assertEqual(r_unpub.kv.retained_window_ranges("window_16"), [])
+                    self.assertEqual(storage.accounting_violations(), [])
+                    r_pub.finished_reason = FINISH_LENGTH(length=1)
+                    r_unpub.finished_reason = FINISH_LENGTH(length=1)
+                    release_kv_cache(r_pub, cache, checkpoint=True)
+                    release_kv_cache(r_unpub, cache, checkpoint=True)
+                self.assertEqual(storage.accounting_violations(), [])
+                cache.sanity_check()
+                self.assertEqual(
+                    match_prefix(cache, prompt).device_prefix_len, len(prompt)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1939,17 +1939,42 @@ class UnifiedRadixCache(BasePrefixCache):
                         positions = sorted(set(positions) | {branch_end})
         with self._branch_frontier(min(above_branch) if above_branch else None):
             for position in positions:
+                # Release retained rows below this point's window before
+                # `_checkpoint_into_tree` runs: duplicate-prefix inserts free
+                # owner Full KV rows (requiring window rows already released)
+                # and rebind `req_to_token` to canonical tree rows.
+                for slot in self.window_slots():
+                    comp = self.components[slot]
+                    ws = max(
+                        self._window_start(position, comp.sliding_window_size),
+                        req.kv.cache_protected_len,
+                    )
+                    self._free_retained_windows(
+                        req.kv, below=ws, sub_pool=comp.window_sub_pool
+                    )
                 covers = self._retained_covers(req, position)
+                prev_protected = req.kv.cache_protected_len
                 self._checkpoint_into_tree(
                     req,
                     up_to=position,
                     interior=True,
                     window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
                 )
-                if req.kv.cache_protected_len >= position:
-                    self._consume_retained_covers(req, covers, position)
+                if req.kv.cache_protected_len > prev_protected:
+                    self._consume_retained_covers(
+                        req, covers, req.kv.cache_protected_len
+                    )
         if positions and self.metrics_collector is not None:
             self.metrics_collector.increment_swa_interior_resume_points(len(positions))
+        effective_up_to = (
+            min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
+        )
+        aligned_end = (
+            max(0, effective_up_to - int(self.tree_core.is_eagle))
+            // self.page_size
+            * self.page_size
+        )
+        self._free_retained_windows(req.kv, below=aligned_end)
         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
         self._free_retained_windows(req.kv, below=req.kv.cache_protected_len)
 
@@ -2035,33 +2060,41 @@ class UnifiedRadixCache(BasePrefixCache):
         the range below ``position`` back and keeps what lies above it."""
         row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
         for sub_pool, (start, end), ws in covers.values():
+            if position <= start:
+                continue
             req.kv.drop_retained_window(sub_pool, start, end)
             if start < ws:
+                cut = min(ws, position)
                 self.kv_storage().free_window_rows(
-                    sub_pool, row[start:ws], start_pos=start
+                    sub_pool, row[start:cut], start_pos=start
                 )
             if position < end:
                 req.kv.add_retained_window(sub_pool, position, end)
 
     def _free_retained_windows(
-        self, kv: ReqKvInfo, *, below: Optional[int] = None
+        self,
+        kv: ReqKvInfo,
+        *,
+        below: Optional[int] = None,
+        sub_pool: Optional[str] = None,
     ) -> None:
         """Give back retained window rows: those below ``below`` (the tree owns
         that prefix now, so nothing else frees them), or all of them."""
         if not any(kv.retained_windows.values()):
             return
         row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
-        for sub_pool in list(kv.retained_windows):
-            for start, end in kv.retained_window_ranges(sub_pool):
+        pools = [sub_pool] if sub_pool is not None else list(kv.retained_windows)
+        for pool in pools:
+            for start, end in kv.retained_window_ranges(pool):
                 cut = end if below is None else min(end, below)
                 if cut <= start:
                     continue
-                kv.drop_retained_window(sub_pool, start, end)
+                kv.drop_retained_window(pool, start, end)
                 self.kv_storage().free_window_rows(
-                    sub_pool, row[start:cut], start_pos=start
+                    pool, row[start:cut], start_pos=start
                 )
                 if cut < end:
-                    kv.add_retained_window(sub_pool, cut, end)
+                    kv.add_retained_window(pool, cut, end)
 
     def _interior_resume_points(self, req: Req, *, up_to: int) -> list[int]:
         """Positions in ``(cache_protected_len, up_to)`` where a checkpoint keeps
@@ -2557,11 +2590,15 @@ class UnifiedRadixCache(BasePrefixCache):
         """The windows behind the interior points of ``(cache_protected_len,
         up_to)``, merged where they overlap, for an unpublished request to keep
         (SGLANG_SWA_RETAIN_WINDOWS_ONLY)."""
-        window = max(
-            self.components[slot].sliding_window_size for slot in self.window_slots()
-        )
+        window_slots = self.window_slots()
+        if not window_slots:
+            return []
+        points = self._interior_resume_points(req, up_to=up_to)
+        if not points:
+            return []
+        window = max(self.components[slot].sliding_window_size for slot in window_slots)
         merged: list[tuple[int, int]] = []
-        for p in self._interior_resume_points(req, up_to=up_to):
+        for p in points:
             ws = self._window_start(p, window)
             if merged and ws <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], p))
