@@ -391,6 +391,10 @@ class ReqState:
 
     # Prevent duplicate releases after completion or ownership transfer.
     lora_released: bool = False
+    # An n > 1 sample's (cached_tokens, cached_tokens_details), taken from the
+    # prefix warmup sent before it: the sample's own hit includes the prefix
+    # the warmup cached.
+    warmup_cache_hit: Optional[Tuple[int, Optional[Dict[str, Any]]]] = None
     # The /dev/shm bytes of this request's features, held until it ends.
     shm_feature_lease: Optional[ShmBudgetLease] = None
 
@@ -4182,6 +4186,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Cache the common prefix for parallel sampling
+            warmup_cache_hits = []
             for i in range(batch_size):
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release
@@ -4213,7 +4218,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await self._send_with_disconnect_monitor(
                     self._send_one_request(tokenized_obj), tmp_obj, request
                 )
-                await self._wait_one_response(tmp_obj, request, state=state).__anext__()
+                warmup_out = await self._wait_one_response(
+                    tmp_obj, request, state=state
+                ).__anext__()
+                warmup_meta_info = warmup_out["meta_info"]
+                # An aborted warmup reports no cache hit; its samples keep their own.
+                warmup_cache_hits.append(
+                    (
+                        warmup_meta_info["cached_tokens"],
+                        warmup_meta_info.get("cached_tokens_details"),
+                    )
+                    if "cached_tokens" in warmup_meta_info
+                    else None
+                )
 
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
@@ -4244,6 +4261,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[tmp_obj.rid]
                     # Initial states own the references until every sample exists.
                     state.lora_released = True
+                    state.warmup_cache_hit = warmup_cache_hits[i]
                     request_states[tmp_obj.rid] = state
                     tokenized_obj.time_stats = state.time_stats
                     if tmp_obj.return_prompt_token_ids:
@@ -4821,6 +4839,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         prefill_spans
                     )
                 meta_info["cached_tokens_details"] = request_stats.cached_tokens_details
+                if state.warmup_cache_hit is not None:
+                    (
+                        meta_info["cached_tokens"],
+                        meta_info["cached_tokens_details"],
+                    ) = state.warmup_cache_hit
                 if customized_info is not None:
                     self.update_request_meta_info(
                         meta_info,
