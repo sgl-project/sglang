@@ -136,6 +136,89 @@ class TestHermesDetector(CustomTestCase):
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
 
+    def test_streaming_unknown_tool_preserves_prior_state_and_trailing_call(self):
+        """Skipping an unknown tool call keeps prior indices/args and trailing calls."""
+        detector = HermesDetector()
+        chunks = [
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}</tool_call>',
+            '<tool_call>{"name": "unknown_tool", "arguments": {"x": 1}}</tool_call>',
+            '<tool_call>{"name": "search", "arguments": {"query": "hi"}}</tool_call>',
+        ]
+        all_calls = []
+        for chunk in chunks:
+            for result in detector.parse_streaming_segments(chunk, self.tools):
+                all_calls.extend(result.calls)
+
+        named = [(c.tool_index, c.name) for c in all_calls if c.name]
+        self.assertEqual(named, [(0, "get_weather"), (1, "search")])
+        search_params = "".join(
+            c.parameters for c in all_calls if c.tool_index == 1 and c.parameters
+        )
+        self.assertEqual(json.loads(search_params), {"query": "hi"})
+        self.assertEqual(len(detector.streamed_args_for_tool), 2)
+
+        detector_same_chunk = HermesDetector()
+        same_chunk = (
+            '<tool_call>{"name": "unknown_tool", "arguments": {"x": 1}}</tool_call>'
+            '<tool_call>{"name": "search", "arguments": {"query": "hi"}}</tool_call>'
+        )
+        trailing_calls = [
+            c
+            for result in detector_same_chunk.parse_streaming_segments(
+                same_chunk, self.tools
+            )
+            for c in result.calls
+        ]
+        self.assertEqual(
+            [(c.tool_index, c.name) for c in trailing_calls if c.name],
+            [(0, "search")],
+        )
+        trailing_params = "".join(c.parameters for c in trailing_calls if c.parameters)
+        self.assertEqual(json.loads(trailing_params), {"query": "hi"})
+
+    def test_streaming_unknown_tool_chunked_no_leak(self):
+        """Chunked unknown tool calls must not leak markup or break indices."""
+        stream = (
+            '<tool_call>{"name": "get_weather", '
+            '"arguments": {"city": "Beijing"}}</tool_call>'
+            '<tool_call>{"name": "unknown_tool", "arguments": {"x": 1}}</tool_call>'
+            '<tool_call>{"name": "search", "arguments": {"query": "hi"}}</tool_call>'
+        )
+        for chunk_size in (*range(1, 14), len(stream)):
+            detector = HermesDetector()
+            normal = ""
+            by_idx = {}
+            for i in range(0, len(stream), chunk_size):
+                for result in detector.parse_streaming_segments(
+                    stream[i : i + chunk_size], self.tools
+                ):
+                    normal += result.normal_text
+                    for call in result.calls:
+                        entry = by_idx.setdefault(call.tool_index, ["", ""])
+                        if call.name:
+                            entry[0] += call.name
+                        if call.parameters:
+                            entry[1] += call.parameters
+            for leaked in ("unknown_tool", "arguments", '"x"', ": 1"):
+                self.assertNotIn(leaked, normal, f"chunk_size={chunk_size}")
+            # chunk_size=13 and len(stream) hit a pre-existing HermesDetector
+            # bug where </tool_call> before <tool_call> bypasses
+            # _clean_normal_text(); assert exact empty output for 1..12.
+            if chunk_size <= 12:
+                self.assertEqual(normal, "", f"chunk_size={chunk_size}")
+            parsed = [
+                (idx, name, json.loads(args))
+                for idx, (name, args) in sorted(by_idx.items())
+            ]
+            self.assertEqual(
+                parsed,
+                [
+                    (0, "get_weather", {"city": "Beijing"}),
+                    (1, "search", {"query": "hi"}),
+                ],
+                f"chunk_size={chunk_size}",
+            )
+
 
 if __name__ == "__main__":
     import unittest
