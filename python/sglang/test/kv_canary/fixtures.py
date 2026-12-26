@@ -259,8 +259,8 @@ def make_buffer_group(
         source = real_kv_source or RealKvSource(
             tensor=torch.zeros(num_slots, 16, dtype=torch.uint8, device=device),
             page_size=1,
-            num_bytes_per_token=16,
-            read_bytes=16,
+            token_stride_bytes=16,
+            read_bytes_per_segment=16,
         )
         real_kv_sources = (source,)
     else:

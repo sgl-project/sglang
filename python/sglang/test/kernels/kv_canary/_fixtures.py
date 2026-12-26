@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import random
 from typing import Literal, Optional
 
@@ -79,36 +80,49 @@ def make_req_to_token(
 def make_real_kv_source(
     *,
     num_slots: int = DEFAULT_NUM_SLOTS,
-    num_bytes_per_token: int = 16,
+    token_stride_bytes: int = 16,
     page_size: int = 1,
     read_bytes: Optional[int] = None,
     pad_dim1: int = 0,
     row_gap: int = 0,
+    num_segments: int = 1,
+    segment_gap: int = 0,
     device: torch.device,
     fill: int = 0,
 ) -> RealKvSource:
     """Allocate one RealKvSource with the canonical [num_rows, dim1_bytes] uint8 shape.
 
     ``pad_dim1`` adds trailing per-row bytes the canary should skip — used by the "holey dim 1" case to
-    confirm the kernel never reads past ``page_size * num_bytes_per_token``.
+    confirm the kernel never reads past ``page_size * token_stride_bytes``.
 
     ``row_gap`` makes the source a strided view: each row is followed by ``row_gap`` bytes that belong
     to the backing buffer but not to the view (filled with the complement of ``fill``), the way a
     per-layer view into a larger KV entry is laid out. The kernel must step rows by ``stride(0)``.
+
+    ``num_segments`` lays each row out as that many segments of ``page_size`` slots, the way an HND
+    page keeps one per head; each is followed by ``segment_gap`` bytes no slot owns (filled with the
+    complement of ``fill``).
     """
     num_rows = (num_slots + page_size - 1) // page_size
-    cols = page_size * num_bytes_per_token + pad_dim1
+    segment_bytes = page_size * token_stride_bytes
+    segment_stride = segment_bytes + segment_gap
+    cols = num_segments * segment_stride + pad_dim1
     backing = torch.full(
         (num_rows, cols + row_gap), fill_value=fill, dtype=torch.uint8, device=device
     )
+    for segment in range(num_segments):
+        gap_start = segment * segment_stride + segment_bytes
+        backing[:, gap_start : gap_start + segment_gap] = ~fill & 0xFF
     backing[:, cols:] = ~fill & 0xFF
     tensor = backing[:, :cols]
-    effective_read = read_bytes if read_bytes is not None else num_bytes_per_token
+    effective_read = read_bytes if read_bytes is not None else token_stride_bytes
     return RealKvSource(
         tensor=tensor,
         page_size=page_size,
-        num_bytes_per_token=num_bytes_per_token,
-        read_bytes=effective_read,
+        token_stride_bytes=token_stride_bytes,
+        read_bytes_per_segment=effective_read,
+        num_segments=num_segments,
+        segment_stride_bytes=segment_stride if num_segments > 1 else 0,
     )
 
 
@@ -118,23 +132,27 @@ FillStrategy = Literal["constant_per_source", "random_bytes"]
 def make_real_kv_sources(
     *,
     count: int,
-    num_bytes_per_token: int = 16,
+    token_stride_bytes: int = 16,
     page_size: int = 1,
     num_slots: int = DEFAULT_NUM_SLOTS,
     device: torch.device,
     rng: Optional[random.Random] = None,
     fill_strategy: FillStrategy = "constant_per_source",
     row_gap: int = 0,
+    num_segments: int = 1,
+    segment_gap: int = 0,
 ) -> tuple[RealKvSource, ...]:
     sources: list[RealKvSource] = []
     for i in range(count):
-        read_bytes_eff = num_bytes_per_token
+        read_bytes_eff = token_stride_bytes
         src = make_real_kv_source(
             num_slots=num_slots,
-            num_bytes_per_token=num_bytes_per_token,
+            token_stride_bytes=token_stride_bytes,
             page_size=page_size,
             read_bytes=read_bytes_eff,
             row_gap=row_gap,
+            num_segments=num_segments,
+            segment_gap=segment_gap,
             device=device,
             fill=(i + 1) * 17,
         )
@@ -151,15 +169,7 @@ def make_real_kv_sources(
 def clone_real_kv_sources(
     sources: tuple[RealKvSource, ...],
 ) -> tuple[RealKvSource, ...]:
-    return tuple(
-        RealKvSource(
-            tensor=src.tensor.clone(),
-            page_size=src.page_size,
-            num_bytes_per_token=src.num_bytes_per_token,
-            read_bytes=src.read_bytes,
-        )
-        for src in sources
-    )
+    return tuple(dataclasses.replace(src, tensor=src.tensor.clone()) for src in sources)
 
 
 PaddingKind = Literal["none", "trailing", "interleaved"]

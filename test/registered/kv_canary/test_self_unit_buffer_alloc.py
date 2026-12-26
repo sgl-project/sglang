@@ -63,15 +63,15 @@ class TestMakeRowSource(CustomTestCase):
             with self.subTest(label=label):
                 sources = make_row_source(layer_buffer=layer_buf, read_bytes=read_bytes)
                 self.assertEqual(len(sources), 1)
-                self.assertEqual(sources[0].read_bytes, expected_read)
-                self.assertEqual(sources[0].num_bytes_per_token, bytes_per_token)
+                self.assertEqual(sources[0].read_bytes_per_segment, expected_read)
+                self.assertEqual(sources[0].token_stride_bytes, bytes_per_token)
 
     def test_make_row_source_small_stride_raises(self) -> None:
         """Verify row sources reject 8-byte strides (cannot satisfy 16-byte aligned loads)."""
         layer_buf = torch.zeros(4, 8, dtype=torch.uint8)
         for label, read_bytes in [("partial", 32), ("all", sys.maxsize)]:
             with self.subTest(label=label):
-                with self.assertRaisesRegex(ValueError, "num_bytes_per_token"):
+                with self.assertRaisesRegex(ValueError, "token_stride_bytes"):
                     make_row_source(layer_buffer=layer_buf, read_bytes=read_bytes)
 
 
