@@ -283,6 +283,45 @@ class TestLoraSampling(CustomTestCase):
                     self.assertNotEqual(actual, other_seed)
 
 
+class TestServerTrafficWorkloadSeed(_BenchmarkRunTestCase):
+    def test_seed_in_jsonl_summary_and_return(self):
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        seed = 12_345
+
+        result = self._run([row], backend="vllm-chat", seed=seed)
+
+        self.assertIsInstance(result["seed"], int)
+        self.assertEqual(result["seed"], seed)
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            record = json.loads(f.readlines()[-1])
+        self.assertIsInstance(record["seed"], int)
+        self.assertEqual(record["seed"], seed)
+
+    def test_seed_in_jsonl_with_output_details(self):
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        seed = 99
+
+        result = self._run(
+            [row], backend="vllm-chat", seed=seed, output_details=True
+        )
+
+        self.assertEqual(result["seed"], seed)
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            record = json.loads(f.readlines()[-1])
+        self.assertIn("input_lens", record)
+        self.assertEqual(record["seed"], seed)
+
+    def test_two_seeds_appended_to_same_jsonl_keep_their_seeds(self):
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+
+        self._run([row], backend="vllm-chat", seed=42)
+        self._run([row], backend="vllm-chat", seed=7)
+
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            records = [json.loads(line) for line in f]
+        self.assertEqual([record["seed"] for record in records], [42, 7])
+
+
 class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
     def test_ratio_adds_a_steady_state_report(self):
         rows = [
