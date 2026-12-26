@@ -158,7 +158,7 @@ def _assess_risk(
     history: list[dict],
     other_frameworks: list[str],
 ) -> tuple[str, str]:
-    """Assess risk for a given case, returning (emoji, reason).
+    """Assess risk for a given case, returning (risk label, alert reason).
 
     Rules (checked in order):
     - N/A latency → ❌ broken
@@ -166,7 +166,8 @@ def _assess_risk(
     - Competitor exists & SGLang slower → 🔴 competitive risk
     - SGLang faster than all competitors by >20% → 🟢 strong advantage
     - SGLang faster than all competitors by ≤20% → 🟡 moderate advantage
-    - Default → ✅ stable
+    - Comparable historical baseline → ✅ stable
+    - No baseline or competitor to compare against → not assessed
     """
     sg_lat = current_cases.get(cid, {}).get("sglang")
 
@@ -213,8 +214,9 @@ def _assess_risk(
             else:
                 return "🟡", ""
 
-    # Default: stable
-    return "✅", ""
+    if baseline is not None and baseline > 0:
+        return "✅", ""
+    return "Not assessed (no baseline)", ""
 
 
 def _trend_emoji(current: float | None, previous: float | None) -> str:
@@ -302,6 +304,7 @@ def generate_dashboard(
         for run in history
         if run.get("methodology") == current.get("methodology")
         and run.get("warmup_requests") == current.get("warmup_requests")
+        and run.get("benchmark_ref") == current.get("benchmark_ref")
     ]
     lines: list[str] = []
     lines.append("# SGLang-Diffusion Nightly Performance Dashboard\n")
@@ -322,7 +325,7 @@ def generate_dashboard(
     if excluded_runs:
         lines.append(
             f"*Excluded {excluded_runs} historical run(s) from baselines and trends "
-            "because their measurement methodology or warmup count differs. "
+            "because their benchmark ref, measurement methodology or warmup count differs. "
             "Missing metadata is not treated as matching explicit metadata.*\n"
         )
 
@@ -427,9 +430,9 @@ def generate_dashboard(
             else "N/A"
         )
 
-        risk_emoji, _ = risk_map.get(cid, ("✅", ""))
+        risk, _ = risk_map[cid]
         row = (
-            f"| {r['model'].split('/')[-1]} | {risk_emoji} | "
+            f"| {r['model'].split('/')[-1]} | {risk} | "
             f"{sample_count or 'N/A'} | {server_samples} | "
             f"{_fmt_latency(sg_record.get('first_request_latency_s'))} |"
         )

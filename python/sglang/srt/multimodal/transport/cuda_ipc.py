@@ -28,6 +28,8 @@ DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY = (
 BORROW_CUDA_IPC_FEATURE_KEY = "_sglang_borrow_cuda_ipc_feature"
 CUDA_IPC_FEATURE_COPY_EVENT_KEY = "_sglang_cuda_ipc_feature_copy_event"
 RETAINED_CUDA_IPC_FEATURE_PROXY_KEY = "_sglang_retained_cuda_ipc_feature_proxy"
+# Attention-TP rank that encoded a deferred item; it encodes the item again if needed.
+DP_ENCODER_RANK_KEY = "_sglang_dp_encoder_rank"
 
 
 def get_mm_feature_pool_size_per_worker(
@@ -162,6 +164,20 @@ class MmItemMemoryPool:
             ready_byte_offset=proxy.ready_byte_offset,
             ack_byte_offset=proxy.ack_byte_offset,
             generation=proxy.generation,
+        )
+
+    def move_proxy_to_host(self, proxy: "CudaIpcTensorTransportProxy") -> torch.Tensor:
+        """Copy an undispatched slice to host memory, then return its lease."""
+        ipc_extra = proxy.proxy_state["ipc_extra"]
+        host_bytes = self._pool.copy_lease_to_host(
+            start=ipc_extra["pool_byte_offset"],
+            nbytes=ipc_extra["nbytes"],
+            ready_byte_offset=proxy.ready_byte_offset,
+            generation=proxy.generation,
+        )
+        self.cancel_proxy(proxy)
+        return host_bytes.view(ipc_extra["recons_dtype"]).reshape(
+            ipc_extra["recons_shape"]
         )
 
     def _warn_pool_full_once(self, nbytes: int):

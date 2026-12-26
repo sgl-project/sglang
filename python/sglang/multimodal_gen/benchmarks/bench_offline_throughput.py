@@ -52,11 +52,9 @@ from sglang.multimodal_gen.benchmarks.request_manifest import (
     load_request_manifest,
 )
 from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.test.test_utils import print_divider, print_value_formatted
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 

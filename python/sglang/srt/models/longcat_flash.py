@@ -51,6 +51,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import (
+    get_is_extend_in_batch,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.layer_boundary import (
@@ -74,6 +75,7 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
+    get_moe_ascend_ops_config,
 )
 from sglang.srt.layers.n_gram_embedding import NgramEmbedding
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -87,12 +89,15 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -100,7 +105,7 @@ from sglang.srt.model_loader.utils import (
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
-from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -109,22 +114,20 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     BumpAllocator,
     cpu_has_amx_support,
-    get_bool_env_var,
-    get_device_sm,
     is_cpu,
     is_cuda,
     is_hip,
     is_npu,
+    is_xpu,
 )
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
-_device_sm = get_device_sm()
 
 if _is_npu:
     from sgl_kernel_npu.operators.moe import (
@@ -255,6 +258,7 @@ class LongcatFlashMoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -317,6 +321,15 @@ class LongcatFlashMoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
         self.topk.bind_runner_backend(self.experts.runner_backend)
+        self.use_mc2_copy_experts = (
+            _is_npu
+            and self.zero_expert_type == "identity"
+            and self.zero_expert_num > 0
+            and self.moe_a2a_backend.is_ascend_ops()
+            and get_moe_ascend_ops_config().decode == "low_latency"
+        )
+        if self.use_mc2_copy_experts:
+            self.experts.dispatcher.copy_expert_num = self.zero_expert_num
 
     def forward(
         self, hidden_states: torch.Tensor
@@ -333,9 +346,19 @@ class LongcatFlashMoE(nn.Module):
         )
         if _is_npu:
             topk_weights = topk_weights * self.routed_scaling_factor
-        if self.zero_expert_type is not None and num_tokens > 0:
+        # MC2 combine consumes the original identity IDs and weights. Prefill
+        # and the other backends add their weighted identity on the source rank.
+        if (
+            self.zero_expert_type is not None
+            and num_tokens > 0
+            and (
+                not self.use_mc2_copy_experts
+                or get_is_extend_in_batch()
+                or is_in_prefill_graph_scope()
+            )
+        ):
             zero_expert_kwargs = (
-                {"identity_mask_value": -1 if get_moe_a2a_backend().is_deepep() else 0}
+                {"identity_mask_value": -1 if self.moe_a2a_backend.is_deepep() else 0}
                 if _is_npu
                 else {}
             )
@@ -793,7 +816,7 @@ class LongcatFlashForCausalLM(nn.Module):
                             weight_scale = self_attn.kv_b_proj.weight_scale_inv
 
                         if (
-                            _is_cuda
+                            (_is_cuda or _is_xpu)
                             and weight_block_size[0] == 128
                             and weight_block_size[1] == 128
                         ):
@@ -811,6 +834,16 @@ class LongcatFlashForCausalLM(nn.Module):
                                     weight_block_size,
                                     torch.bfloat16,
                                 )
+                        elif _is_npu:
+                            # NPU MLA BMMs consume unscaled BF16 weights. Dequantize
+                            # the derived weights without a tensor-FP8 round trip;
+                            # kv_b_proj itself retains its block-FP8 parameters.
+                            w = block_quant_dequant(
+                                weight,
+                                weight_scale,
+                                weight_block_size,
+                                torch.bfloat16,
+                            )
                         else:
                             w, scale = block_quant_to_tensor_quant(
                                 weight, weight_scale, weight_block_size
@@ -1159,13 +1192,7 @@ class LongcatFlashForCausalLM(nn.Module):
         )
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
-        if layer_ids is None:
-            self.capture_aux_hidden_states = True
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-        else:
-            self.capture_aux_hidden_states = True
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
 
 EntryClass = [LongcatFlashForCausalLM]

@@ -1,0 +1,239 @@
+# Weight Cache & Load-Diff Design (`#50943`)
+
+This package provides SGLang's unified weight snapshot loading interface (`#50943`) for the local weight-cache daemon, persistent snapshot stores, and peer-instance loaders (R-Fork).
+
+A **snapshot** captures the already post-processed state of one rank after raw checkpoint loading and quantization `process_weights_after_loading()`. A snapshot reader constructs the model skeleton on `meta` (`_build_skeleton()`), attaches the owner's storages without re-running weight loading or post-processing, and verifies the result.
+
+## Snapshot sources, publishers and transports
+
+[`SnapshotLoader`](snapshot_loader.py) tries snapshot sources in order and
+coordinates the choice across ranks. For example, given a peer source and
+a persistent backend that implements both source and publisher interfaces:
+
+```python
+loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
+model = loader.load_model(model_config=model_config, device_config=device_config)
+# Before any mutation, persist the validated weights if needed.
+manifest = loader.publish_snapshot()
+```
+
+Every source and publisher must return the same canonical `checkpoint_id()`
+for a request, even when used alone. Derive it locally from the request.
+The default uses the model path and revision. Use an immutable revision for
+mutable paths. A publisher-only load uses the publisher's ID, so a later
+store-only reader can find the publication. A mismatch aborts the load
+across ranks before lookup. All ranks agree on the ordered source IDs and
+which source, if any, is also the publisher.
+Use distinct, rank-independent `backend_id` values for multiple instances of
+the same backend.
+
+1. The leader calls `get_committed_version()` on the current source. Each
+   rank calls `lookup()` for its shard at that exact version. The manifest
+   and reader transport in `SnapshotLookupResult` stay local to the rank.
+   Ranks verify the version and exchange `LookupStatus(found=...)` before
+   any rank builds the model or fetches weights.
+2. A clean miss on any rank releases all partial hits. The rejected source's
+   `validate_fallback()` can veto the next source or raw checkpoint load.
+   `max_pending_wait` budgets retries on `Pending` separately for each marker
+   read and manifest lookup. An in-flight call may finish after the deadline.
+   Backends must set their own I/O timeouts. Errors stop the load on every rank.
+3. After a collective hit, ranks prepare the skeleton, fetch, install and
+   validate. If all sources miss, the configured raw checkpoint loader runs
+   its normal weight processing. A publisher with no sources starts there.
+   After either path, ranks exchange `LoadStatus(maps_shared=...)` so every
+   rank knows whether any rank has shared mappings.
+4. A hit from the publisher object itself needs no new publication. On a
+   hit elsewhere, `publish_snapshot()` reuses the validated bytes, load-diff
+   and attestation. The destination supplies its own transport metadata and
+   receives a fresh version. Each rank stages its manifest before the leader
+   commits. Each attempt needs a dedicated export transport to protect the
+   previous version's bytes. If the final collective fails after commit,
+   `discard()` restores the preceding valid version unless a newer commit
+   has superseded it. A discarded version cannot be committed later.
+
+Both raw exports and write-backs check the model's parameter and buffer
+storages. A registered buffer makes the entire underlying allocation private,
+even when its view is disjoint from a parameter. Write-back preserves private
+source storage. If a zero-copy source has already exposed a buffer through
+a read-only mapping, the loader rejects the snapshot.
+
+[`WeightTransport.fetch()`](transport.py) receives caller-owned
+`VmmWeightStorage`. Closing the reader session leaves installed mappings
+alive. [`VmmTransport`](vmm_transport.py) imports read-only shared CUDA
+allocations by file descriptor and receives private bytes separately.
+On the owner, `get_export_transport()` provides the transport that prepares
+the weights for later pulls. Drop the model before publishing when the
+export transport consumes and repacks its storages.
+
+## Core Load-Diff Pipeline (Part D1)
+
+`load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff.format.walk_model`) with no per-model code:
+
+```text
+Owner (raw load)                                  Reader (snapshot hit)
+────────────────                                  ─────────────────────
+1. _initialize_model()
+2. record_construction(model) -> Baseline
+   - structure_digest (modules + registrations)
+   - ordered child module keys & hook tables
+   - initial plain attributes & module-level ids
+3. DefaultModelLoader.load_weights() (incl. postprocess)
+4. export(model, constructed, spec)               1. _build_skeleton() on meta device
+   - walk_model() after post-processing           2. check_install(skeleton, manifest, spec)
+   - reject unsupported module edits, hook edits,    - decode & validate manifest format
+     global mutations, address keys, pointer         - check storage names/sizes & structure_digest
+     tables, scratch/tensor overlaps                 - dry-run reachability, writability & ref guards
+   - pack unique storages (preserving aliases,       - leaves skeleton & process state untouched
+     offsets, dtypes, shapes, strides)            3. transport.fetch() -> uint8 storages
+   - compute per-storage BLAKE3 digests           4. install(skeleton, manifest, storages, spec)
+   - emit msgpack Manifest (FORMAT_VERSION)          - rebuild tensor views & swap_tensors() when possible
+                                                     - update parameter/buffer registries
+                                                     - allocate zeroed reader-owned process-local tensors
+                                                     - replay attribute ops (set / fill / del)
+                                                     - _verify_install() self-check (views, ops, BLAKE3)
+```
+
+### Where to read the code
+
+Start with the four entry points in [`load_diff/`](load_diff/__init__.py).
+The [model walk and manifest format](load_diff/format.py) are shared by the owner and reader.
+
+- **Owner.** [`construction.py`](load_diff/construction.py) records the baseline.
+  [`exporter.py`](load_diff/exporter.py) builds the storage and tensor tables and
+  calls [`diff.py`](load_diff/diff.py) to encode Python state changes.
+- **Reader.** [`installer.py`](load_diff/installer.py) runs the
+  [compatibility checks](load_diff/checks.py) before fetch, then rebuilds tensor
+  views and registries after fetch. [`replay.py`](load_diff/replay.py) binds the
+  remaining paths and applies the operations. [`verify.py`](load_diff/verify.py)
+  checks the installed model against the manifest.
+- **Shared rules.** [`memory.py`](load_diff/memory.py) handles scratch storage
+  and process-specific pointers. [`guards.py`](load_diff/guards.py) checks
+  references and writes during both preflight and replay.
+
+### Key Design Invariants
+
+1. **Storage-level capture preserves aliases and strides.**
+   `build_storage_table()` groups all model tensors by underlying allocation (`untyped_storage`), exporting each non-empty allocation once as a contiguous `uint8` tensor and recording every tensor as `(sid, byte_offset, dtype, shape, stride, cls, requires_grad, home)`. Derived non-parameter attributes (e.g., MLA `w_kc` / `w_vc`) and tensor-attached flags (e.g., FP8 scale metadata) are captured automatically alongside registered parameters and buffers.
+2. **Identity preservation via `torch.utils.swap_tensors()` (best-effort).**
+   When a tensor already existed at its `home` path on the meta skeleton (and is not a non-registered module-level global), `_build_tensors()` attempts to swap its underlying data in place so existing Python references keep pointing at the same `Parameter` / `Tensor` object, logging a warning if a tensor must be replaced instead.
+3. **Process-local scratch tensors are never shipped.**
+   Fields declared via `_process_local_fields` (e.g., mutable kernel workspaces) contribute no storage bytes. `_localize()` rejects any overlap between scratch byte ranges and exported storages (including zero-element views, sliced storages, and distinct storage wrappers over overlapping bytes). Each reader allocates its own zeroed tensor of the recorded dtype/shape/device and binds all of its alias places.
+4. **Write and reference guards.**
+   - `_writable()` and `validate_manifest()` forbid modifying PyTorch bookkeeping (`_parameters`, `_buffers`, `_modules`, hook tables, reserved `MODULE_FIELDS` names), boundaries, or process-global module-level objects (`is_module_level_object`).
+   - `_valid_ref_path()` and `_protected_ids()` prevent `["ref", path]` operations from aliasing a protected bookkeeping dict or global object under a new attribute.
+   - `_address_keys()`, `_local_address_keys()`, and `_address_tensors()` reject raw pointer addresses stored as dict keys (including inside tuple keys) or 64-bit integer pointer tables.
+5. **Self-test vs. independent validation.**
+   `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
+
+## Coordinating weight loads (Part C)
+
+### Motivation
+
+If one rank maps cached weights while another starts a checkpoint load, the two
+can enter different collectives and hang. A barrier at the end of loading cannot
+prevent that split or tell a healthy rank which peer rejected a shard.
+
+[Part C of the weight snapshot roadmap](https://github.com/sgl-project/sglang/issues/50943)
+coordinates three decisions during startup.
+
+| When | What every rank must establish |
+| --- | --- |
+| Before loading | The ranks agree on the load settings. Snapshot readers check the shared part of the load spec and select one publication before fetching weights. |
+| After loading | All ranks finished loading and passed their checks. With startup overlap, readiness waits for the real weights to replace the capture sentinels. |
+| Before publication | Every owner successfully exported its shard. A snapshot becomes visible only after all owners have staged their manifests. A cache daemon also waits for its peers to release their loading communicators before serving. |
+
+### Failure and fallback
+
+Each call to `sync_ranks` uses the load group's CPU barrier and one object gather.
+The message contains a local error, a value that must agree, and an optional
+per-rank payload. All participants receive the same rank-ordered report on a
+disagreement. If a process never reaches the barrier, Gloo reports the missing
+ranks to the group leader.
+
+In IPC client mode, every rank must find the same daemon publication or every
+rank must miss. Only a unanimous miss permits a disk load. Daemon mode requires
+a hit. Multi-rank clients require daemons that advertise a publication ID and
+check that ID again on the fetch connection. Restart older daemons before
+attaching a multi-rank client.
+
+The load spec also pins the worker's multimodal layout (`skip_vision_tower`):
+a pure PD decode server (`--disaggregation-mode decode` without
+`--enable-pd-role-switch`) skips its vision tower, so its spec never matches a
+snapshot published under a prefill, unified, or role-switching configuration of
+the same VLM — and vice versa. Launch a standalone daemon with the same
+disaggregation role flags as the engines it serves; a spec mismatch is not a
+miss, so mismatched engines refuse to start rather than silently reloading
+from disk.
+
+A snapshot source can veto a raw fallback before any weight transfer. Once a
+fetch starts, a failure stops the load. Errors inside a raw loader or NCCL
+teardown propagate immediately because peers may already be waiting in those
+operations. The coordinator adds no collectives to inference.
+
+## Identifying the weights (`LoadSpec`)
+
+### Contract
+
+An engine attaches only when it and the daemon compute an equal `LoadSpec`
+(`schema.py`), built by `build_load_spec` (`config.py`). `LoadSpec` holds
+everything that decides the weights one rank loads. Equal specs must mean equal
+weights, and the engine and the daemon must compute the spec from the same
+state. When either fails:
+
+| What went wrong | Result |
+|---|---|
+| The two sides compute the spec from different configs | The engine rejects the daemon's snapshot |
+| An input that shapes the weights is missing from the spec | Specs are equal but the weights differ: wrong results, no error |
+| The model keeps state the cache does not carry | The engine attaches with incomplete weights |
+
+A spec mismatch stops startup. The other two failures can silently produce
+wrong results, so when in doubt, put the input in the spec.
+
+### Rules
+
+1. **Change the model config the same way on both sides.** If you write to
+   `model_config`, `hf_config` or `hf_text_config` before the model is built
+   (launch settings the model reads at construction, for example), do it in
+   `prepare_model_config_for_construction` (`load_model_utils.py`). The engine
+   and the daemon both call it before `build_load_spec`. Never change the
+   config inline in `load_model_with_memory_saver` or in the daemon alone.
+
+2. **Every input that shapes the weights goes in the spec.** The checkpoint ID,
+   the HF config and the fields of `LoadSpec` are all the cache compares. If
+   construction or loading reads anything else (a tokenizer, a side file, an
+   environment variable, a server arg), record it: add a `LoadSpec` field, or
+   write the value into the HF config in rule 1's helper so `hf_config_hash`
+   covers it. Normalize local paths with `os.path.realpath`, as
+   `path_checkpoint_id` does.
+
+3. **The IPC daemon shares device tensors only.** If the model keeps load-time
+   state outside its parameters and buffers (host or pinned memory, a file on
+   disk), the daemon must refuse that configuration at startup with an error
+   that names the flag to change. See `_builds_host_ple_table` in `daemon.py`.
+
+4. **Compute the spec before the model is built.** Construction and
+   `process_weights_after_loading` rewrite the HF and quantization configs.
+   Both sides call `build_load_spec` after the parallel groups, the GEMM
+   backends and the expert placement are set up, and before loading. Keep it
+   there.
+
+### Examples
+
+- Qwen4-Exp PLE offload (rule 1): the engine wrote `--ple-offload-*` into
+  `hf_text_config` before building the model and the daemon did not, so their
+  `hf_config_hash` never matched.
+- Engram tokenizer (rule 2): an Engram layer builds its token map from the
+  tokenizer, which neither the checkpoint ID nor the HF config names. The
+  tokenizer is now written into the HF config as `engram_tokenizer`.
+- Host-memory PLE table (rule 3): with `--ple-offload-embedding` (the default
+  for BF16 Qwen4-Exp on CUDA), the PLE table lives in host memory. The daemon
+  refuses; launch it with `--no-ple-offload-embedding`.
+
+### Tests
+
+CPU unit tests live in
+`test/registered/unit/model_loader/test_weight_cache_protocol.py`.
+`TestTheEngineAndTheDaemonComputeOneSpec` starts a daemon and an engine from
+the same server args and fetches over a real socket; it fails when the two
+specs differ. Add a case there when you add a config step under rule 1, and a
+case that changes the new input under rule 2 and expects a different spec.
