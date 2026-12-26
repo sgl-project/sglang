@@ -31,6 +31,13 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    _apply_pertensor_fp8_bmm,
+    _can_use_pertensor_fp8_bmm,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.models.parameter import (
     BasevLLMParameter,
     BlockQuantScaleParameter,
@@ -398,6 +405,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.register_parameter("input_scale", None)
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        layer.use_flashinfer_bmm = False
         if self.per_channel_serialized:
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
@@ -496,26 +504,28 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight_scale = Parameter(
                     layer.weight_scale.data, requires_grad=False
                 )
-                if (
-                    hasattr(self.quant_config, "activation_scheme")
-                    and self.quant_config.activation_scheme == "static"
-                ) or (
-                    hasattr(self.quant_config, "linear_activation_scheme")
-                    and self.quant_config.linear_activation_scheme == "static"
-                ):
+                is_static_activation = layer.input_scale is not None
+                if is_static_activation:
                     layer.input_scale = Parameter(
                         layer.input_scale.data, requires_grad=False
                     )
 
+                weight = layer.weight
+                if is_static_activation and not self.use_marlin and not _is_fp8_fnuz:
+                    layer.use_flashinfer_bmm = _can_use_pertensor_fp8_bmm(
+                        weight,
+                        layer.weight_scale,
+                        layer.input_scale,
+                        layer.logical_widths,
+                    )
+
                 # cutlass sgl-kernel and marlin only support per-channel scale
                 if self.cutlass_fp8_supported or self.use_marlin:
-                    weight = layer.weight
                     weight_scale = convert_to_channelwise(
                         layer.weight_scale, layer.logical_widths
                     )
                 else:
                     # Dequant -> Quant with max scale so we can run per tensor.
-                    weight = layer.weight
                     weight_scale = layer.weight_scale
                     # If ROCm, normalize the weights and scales to e4m3fnuz
                     if _is_fp8_fnuz:
@@ -537,16 +547,12 @@ class Fp8LinearMethod(LinearMethodBase):
                         logical_widths=layer.logical_widths,
                     )
 
+                if layer.use_flashinfer_bmm and not weight.is_contiguous():
+                    weight = weight.contiguous()
                 # Update layer with new values.
                 layer.weight = Parameter(weight.t(), requires_grad=False)
                 layer.weight_scale = Parameter(weight_scale, requires_grad=False)
-                if (
-                    hasattr(self.quant_config, "activation_scheme")
-                    and self.quant_config.activation_scheme == "static"
-                ) or (
-                    hasattr(self.quant_config, "linear_activation_scheme")
-                    and self.quant_config.linear_activation_scheme == "static"
-                ):
+                if is_static_activation:
                     layer.input_scale = Parameter(
                         layer.input_scale.max(), requires_grad=False
                     )
@@ -664,6 +670,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
             )
 
+        if layer.use_flashinfer_bmm and request_allows_lossless():
+            return _apply_pertensor_fp8_bmm(layer, x, bias)
+
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
@@ -672,6 +681,7 @@ class Fp8LinearMethod(LinearMethodBase):
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             use_per_token_if_dynamic=False,
+            pre_quant_output_dtype=layer.orig_dtype,
         )
 
 

@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_conf
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
     ModelOptFp8LinearMethod as StaticModelOptFp8LinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    _can_use_pertensor_fp8_bmm,
+)
 from sglang.multimodal_gen.runtime.models.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
@@ -599,6 +602,9 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             if input_scale is not None:
                 copy_or_rebind_param(layer, "input_scale", input_scale)
 
+        layer.use_flashinfer_bmm = _can_use_pertensor_fp8_bmm(
+            weight, layer.weight_scale, layer.input_scale, layer.logical_widths
+        )
         complete_shard_scales = (
             self.cutlass_fp8_supported
             and len(layer.logical_widths) > 1
@@ -624,6 +630,8 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 processed_weight_scale = convert_to_channelwise(
                     processed_weight_scale, layer.logical_widths
                 )
+        if layer.use_flashinfer_bmm and not quantized_weight.is_contiguous():
+            quantized_weight = quantized_weight.contiguous()
         # Preserve the parameter subclass metadata while rebinding to the
         # transposed FP8 view expected by the runtime.
         layer.weight.data = quantized_weight.t().detach()
