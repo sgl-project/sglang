@@ -678,7 +678,7 @@ class _NonIntrusiveDumper:
             pre_hook = self._make_forward_pre_hook(
                 module_name=module_name, is_root=is_root
             )
-            hook = self._make_forward_hook(module_name=module_name, is_root=is_root)
+            hook = self._make_forward_hook(module_name=module_name)
             self._handles += _register_forward_hook_or_replace_fn(
                 module,
                 pre_hook=pre_hook,
@@ -735,7 +735,7 @@ class _NonIntrusiveDumper:
 
         return _hook
 
-    def _make_forward_hook(self, *, module_name: str, is_root: bool):
+    def _make_forward_hook(self, *, module_name: str):
         def _hook(_module, input, output):
             if output is not None:
                 self._dump_value(module_name, output, sub_name="output", is_root=False)

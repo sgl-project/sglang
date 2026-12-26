@@ -198,7 +198,7 @@ pub struct ServerArgs {
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
     /// Needs prefill engines with --optimistic-prefill-attempts above 0 or
-    /// --disaggregation-decode-allocation-policy prefill_complete; others are refused.
+    /// --disaggregation-decode-allocation-policy set to prefill_complete or prefill_start.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
 
@@ -563,9 +563,21 @@ pub struct AffinityArgs {
     #[arg(long)]
     pub affinity_load_factor: Option<f64>,
 
-    /// Reorg balanced affinity: minimum load difference (default 1024 tokens or 4 requests).
+    /// Reorg balanced affinity: minimum load difference (default 1024 tokens, 4 requests or 1500 ms).
     #[arg(long)]
     pub affinity_load_gap: Option<u64>,
+
+    /// This router replica's 0-based position among --replica-count identical
+    /// replicas. Cold prefill dispatch then stripes across workers from an
+    /// offset of replica-index * pool / replica-count on Router-local load
+    /// alone, so independent replicas spread a cold burst deterministically
+    /// instead of colliding on the same workers.
+    #[arg(long, requires = "replica_count")]
+    pub replica_index: Option<usize>,
+
+    /// How many identical router replicas share this fleet; see --replica-index.
+    #[arg(long, requires = "replica_index")]
+    pub replica_count: Option<usize>,
 
     /// Session lookup mode (--policy session_aware). Defaults to bucket (search the target bucket).
     #[arg(long, value_enum)]
@@ -655,6 +667,11 @@ impl Cli {
                     && self.affinity.affinity_load_gap.is_none(),
                 "prefer, balanced, --affinity-balanced-by and --affinity-load-* are not \
                  available with --chat-routing legacy"
+            );
+            ensure!(
+                self.affinity.replica_index.is_none(),
+                "--replica-index/--replica-count stripe cold prefill in the default \
+                 routing and are not available with --chat-routing legacy"
             );
             ensure!(
                 self.routing.max_kv_usage.is_none()
@@ -1170,6 +1187,11 @@ impl AffinityArgs {
             "cache candidate tuning flags require --policy cache_aware"
         );
         ensure!(
+            self.replica_index.is_none() || policy == PolicyKind::CacheAware,
+            "--replica-index/--replica-count stripe cold prefill and require \
+             --policy cache_aware"
+        );
+        ensure!(
             affinity_policy
                 || (self.pressure_abs_threshold_tokens.is_none()
                     && self.pressure_abs_threshold_ms.is_none()
@@ -1180,6 +1202,12 @@ impl AffinityArgs {
             return Ok(None);
         }
         let defaults = AffinityConfig::default();
+        ensure!(
+            self.replica_index
+                .zip(self.replica_count)
+                .is_none_or(|(index, count)| index < count),
+            "--replica-index must be less than --replica-count"
+        );
         let load_factor = self.affinity_load_factor.unwrap_or(defaults.load_factor);
         let session_id_header = self
             .session_id_header
@@ -1278,6 +1306,8 @@ impl AffinityArgs {
                 .or(defaults.saturation_queue_floor),
             min_load_choices: cache.min_load_choices.unwrap_or(defaults.min_load_choices),
             route_by_uncached_tokens: self.route_by_uncached_tokens,
+            replica_index: self.replica_index,
+            replica_count: self.replica_count,
         }))
     }
 
@@ -1504,6 +1534,11 @@ mod tests {
             }
             for (metric, balanced_by, gap) in [
                 ("", BalancedBy::PrefillTokens, 1_024),
+                (
+                    "--affinity-balanced-by queue-ms",
+                    BalancedBy::QueueMs,
+                    1_500,
+                ),
                 (
                     "--affinity-balanced-by running-requests",
                     BalancedBy::RunningRequests,
@@ -3680,6 +3715,48 @@ mod tests {
                 l1_cache_mb: 4096,
             }
         );
+    }
+
+    #[test]
+    fn replica_coordinates_are_plumbed_and_validated() {
+        let affinity = cfg_of("--policy cache_aware --replica-index 1 --replica-count 3")
+            .unwrap()
+            .model
+            .affinity
+            .expect("cache-aware needs affinity config");
+        assert_eq!(affinity.replica_index, Some(1));
+        assert_eq!(affinity.replica_count, Some(3));
+
+        // Unset keeps the sampled fallback (unless peer discovery positions it).
+        let defaults = cfg_of("--policy cache_aware").unwrap();
+        let affinity = defaults.model.affinity.expect("default affinity config");
+        assert_eq!(affinity.replica_index, None);
+        assert_eq!(affinity.replica_count, None);
+
+        let err = cfg_of("--policy cache_aware --replica-index 3 --replica-count 3")
+            .expect_err("an index at the count has no stripe")
+            .to_string();
+        assert!(err.contains("--replica-index"), "got: {err}");
+
+        let err = cfg_of("--policy power_of_two --replica-index 0 --replica-count 2")
+            .expect_err("replica coordinates require cache_aware")
+            .to_string();
+        assert!(err.contains("--policy cache_aware"), "got: {err}");
+
+        // Either flag alone is refused by clap.
+        for flags in [
+            "--policy cache_aware --replica-index 0",
+            "--policy cache_aware --replica-count 3",
+        ] {
+            cfg_of(flags).expect_err("the flags require each other");
+        }
+
+        // Only the default (reorg) routing implements the stripe: legacy
+        // routing must refuse the flags rather than accept-and-ignore them.
+        let err = legacy_cfg_of("--policy cache_aware --replica-index 1 --replica-count 3")
+            .expect_err("legacy routing never reads the replica coordinates")
+            .to_string();
+        assert!(err.contains("--chat-routing legacy"), "got: {err}");
     }
 
     #[test]

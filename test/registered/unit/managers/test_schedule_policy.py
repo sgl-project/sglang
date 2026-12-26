@@ -673,6 +673,22 @@ class TestLpmWithPriority(_ServerArgsTestCase):
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_host_hits_do_not_deprioritize_cold_requests(self):
+        """A host-only hit must not take the cold group's first slot."""
+        planner = _make_planner("lpm")
+        cache = planner.tree_cache
+        match = cache.match_prefix
+        hits = {"host": 64, "cold": 0, "boundary": 32}
+        queue = [
+            _make_req(rid, "", list(range(32)) + [i] * 40) for i, rid in enumerate(hits)
+        ]
+
+        def host_match(params):
+            return match(params)._replace(host_hit_length=hits[params.req.rid])
+
+        with patch.object(cache, "match_prefix", side_effect=host_match):
+            self.assertEqual(planner._compute_prefix_matches(queue), {"boundary"})
+
     def test_differential_equivalence_against_simulated_radix_cache(self):
         rng = random.Random(2026)
         t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD

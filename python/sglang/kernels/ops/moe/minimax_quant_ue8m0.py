@@ -49,7 +49,7 @@ def per_token_quant_fp8_ue8m0_scatter(
     For each source token it computes the fp8 row + int32-packed UE8M0 scale once,
     then writes them to each of the token's ``topk`` destination rows:
       ``gateup_input``       fp8  ``[E, m_max, hidden]``      (row ``src2dst[token, i]``)
-      ``gateup_input_scale`` int32 ``[E, hidden//group//4, m_max]`` (MN-major; byte-scattered)
+      ``gateup_input_scale`` int32 ``[E, ceil(hidden//group/4), m_max]`` (MN-major; byte-scattered)
     Slots with ``src2dst[token, i] < 0`` are skipped. Byte-identical to the
     two-kernel path on every written row. ``topk_ids`` remains in the ABI for
     compatibility with already-compiled JIT modules.
@@ -61,7 +61,11 @@ def per_token_quant_fp8_ue8m0_scatter(
     num_tokens, hidden = x.shape
     assert hidden % group_size == 0
     num_groups = hidden // group_size
-    assert num_groups % 4 == 0, "num_groups must be a multiple of 4 for int32 packing"
+    expected_scale_g4 = (num_groups + 3) // 4
+    assert gateup_input_scale.shape[1] == expected_scale_g4, (
+        f"gateup_input_scale dim 1 must be ceil(num_groups / 4)={expected_scale_g4}, "
+        f"got {gateup_input_scale.shape[1]}"
+    )
     _jit_scatter_module(group_size, int(topk)).per_token_quant_ue8m0_scatter(
         x, gateup_input, gateup_input_scale, src2dst, topk_ids, int(topk), int(m_max)
     )
