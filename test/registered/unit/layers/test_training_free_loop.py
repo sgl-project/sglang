@@ -39,6 +39,7 @@ from sglang.srt.layers.utils.training_free_loop import (
     TrainingFreeLoop,
     anchored_euler,
     check_loop_placement,
+    loop_has_recurrent_state,
     parse_loop_config,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -859,6 +860,80 @@ class TestWindowState(CustomTestCase):
                     torch.testing.assert_close(result, expected)
                     torch.testing.assert_close(
                         batch.history, torch.tensor([9.0, past + source, 8.0])
+                    )
+
+    def test_recurrent_capture_depends_on_physical_window(self):
+        cfg = SimpleNamespace(
+            architectures=["NemotronHForCausalLM"], hybrid_override_pattern="ME*EM"
+        )
+        self.assertFalse(loop_has_recurrent_state('{"start":1,"end":4}', cfg))
+        self.assertTrue(loop_has_recurrent_state('{"start":1,"end":5}', cfg))
+        self.assertTrue(
+            loop_has_recurrent_state('{"start":0,"end":2,"mode":"layer"}', cfg)
+        )
+        self.assertFalse(loop_has_recurrent_state('{"start":0,"end":2,"k":1}', cfg))
+        cfg = SimpleNamespace(
+            architectures=["InklingForConditionalGeneration"],
+            text_config=SimpleNamespace(use_sconv=True),
+        )
+        self.assertTrue(loop_has_recurrent_state('{"start":1,"end":2}', cfg))
+        cfg.text_config.use_sconv = False
+        self.assertFalse(loop_has_recurrent_state('{"start":1,"end":2}', cfg))
+
+    def test_inkling_final_loop_reads_the_written_stream(self):
+        """A completed ShortConv window has no second operand for a fused read."""
+        from sglang.srt.layers.layer_boundary.residual.short_conv import (
+            ShortConvRead,
+            ShortConvUpdate,
+        )
+        from sglang.srt.models import inkling
+
+        class Last(nn.Module):
+            mlp_sconv = nn.Identity()
+
+            def forward(
+                self, hidden_states, positions, forward_batch, *, log_scaling_tau
+            ):
+                stream = residual_batch.stream_of(forward_batch)
+                stream.write(hidden_states)
+                update = ShortConvUpdate(lambda x, pos, batch: x, None, None)
+                return stream.record(
+                    torch.ones_like(hidden_states), update.bind(forward_batch)
+                )
+
+        batch = _batch()
+        batch.input_ids = batch.positions = torch.arange(2)
+        batch.global_num_token_non_padded_cpu = 2
+
+        class Decoder(nn.Module):
+            _eager_final_read = inkling.InklingCausalLLM._eager_final_read
+            forward = inkling.InklingCausalLLM.forward
+
+        decoder = Decoder()
+        decoder.config = SimpleNamespace(log_scaling_n_floor=None)
+        decoder._dflash_layers_to_capture = ()
+        decoder._final_read = ShortConvRead()
+        decoder.norm = nn.RMSNorm(4)
+        with (
+            patch.object(inkling, "is_in_prefill_graph_scope", return_value=True),
+            patch.object(inkling, "is_in_breakable_cuda_graph", return_value=True),
+            patch.object(inkling, "get_forward_batch", return_value=batch),
+        ):
+            for strategy in ("first", "last", "last_iteration"):
+                with self.subTest(strategy=strategy):
+                    decoder.layers = _layer_list(
+                        [Last()],
+                        loop=_loop(_config(start=0, end=1, cache_strategy=strategy)),
+                        num_hidden_layers=1,
+                        start_layer=0,
+                        end_layer=1,
+                    )
+                    x = torch.ones(2, 4)
+                    result = decoder(
+                        batch.input_ids, batch.positions, batch, input_embeds=x
+                    )
+                    torch.testing.assert_close(
+                        result, decoder.norm(torch.full_like(x, 2.0))
                     )
 
     def test_discrete_carry_restarts_at_each_pass(self):

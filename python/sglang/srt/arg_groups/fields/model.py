@@ -198,8 +198,10 @@ class Model(msgspec.Struct):
                 'prefill only) and cache_strategy (the K/V the cache keeps: "first"; '
                 '"last"; "last_iteration", default). Example: '
                 '\'{"start":12,"end":15,"k":2,"anchor_beta":0.35}\'. Supported '
-                "for GptOss, Llama, Qwen2, Qwen3 and Qwen3Moe causal LMs; other "
-                "models fail at startup. Default: off."
+                "for Beam, Ergo, GptOss, HYV4, Inkling v1, Llama, MiMo V2, "
+                "Muse Glimmer, Nemotron-H, Qwen2, Qwen3 and Qwen3Moe. "
+                "Recurrent windows use eager prefill with segmented graph backends. "
+                "Other models fail at startup. Default: off."
             )
         ),
     ] = None

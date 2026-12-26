@@ -852,6 +852,8 @@ class InklingCausalLLM(nn.Module):
                 and is_in_breakable_cuda_graph()
                 and forward_batch.forward_mode.is_extend_without_speculative()
                 and self.layers[-1].mlp_sconv is not None
+                # A loop ending here already applied the final convolution.
+                and residual_batch.stream_of(forward_batch).pending is not None
             ):
                 value, residual, incoming, written = (
                     residual_batch.export_replay_handoff(hidden_states, forward_batch)

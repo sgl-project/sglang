@@ -115,6 +115,21 @@ def parse_loop_config(raw: Optional[str]) -> Optional[LoopConfig]:
     return config if config.k > 1 else None
 
 
+def loop_has_recurrent_state(raw: str, hf_config) -> bool:
+    """Whether a replay reads state indexed by the current request rows."""
+    config = parse_loop_config(raw)
+    if config is None:
+        return False
+    architectures = hf_config.architectures or ()
+    if "NemotronHForCausalLM" in architectures:
+        from sglang.srt.configs.nemotron_h import MAMBA
+
+        return MAMBA in hf_config.hybrid_override_pattern[config.start : config.end]
+    if "InklingForConditionalGeneration" in architectures:
+        return hf_config.text_config.use_sconv
+    return False
+
+
 def check_loop_placement(
     config: LoopConfig, *, num_hidden_layers: int, pp_size: int
 ) -> None:
