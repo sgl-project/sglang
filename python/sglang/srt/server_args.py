@@ -543,7 +543,8 @@ class ServerArgs:
         return TokenizerManager
 
     def url(self, port: int | None = None):
-        scheme = "https" if self.ssl_certfile else "http"
+        # With --ssl-port the TLS listener is beside a plaintext --port.
+        scheme = "https" if self.ssl_certfile and self.ssl_port is None else "http"
         # When binding to all interfaces, use loopback for internal requests.
         host = self.host
         if not host or host == "0.0.0.0":

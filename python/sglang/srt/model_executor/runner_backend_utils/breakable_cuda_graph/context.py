@@ -51,6 +51,19 @@ def enable_breakable_cuda_graph():
         _in_breakable_cuda_graph = False
 
 
+@contextmanager
+def suspend_breakable_cuda_graph():
+    """Clear the BCG flag inside an eager graph break, so the enclosed calls
+    dispatch exactly as an eager forward would."""
+    global _in_breakable_cuda_graph
+    previous = _in_breakable_cuda_graph
+    _in_breakable_cuda_graph = False
+    try:
+        yield
+    finally:
+        _in_breakable_cuda_graph = previous
+
+
 BCG_FAILURE_HINT = (
     "1. disable the prefill CUDA graph by --cuda-graph-backend-prefill=disabled\n"
     "2. if it is an OOM problem, set --mem-fraction-static to a smaller value "
