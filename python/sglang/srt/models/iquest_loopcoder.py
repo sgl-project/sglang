@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.loop_gate_blend import fused_loop_gate_blend
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -29,6 +30,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_heads
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -115,6 +117,50 @@ class LoopGateProjection(nn.Module):
         gate = gate.reshape(num_tokens, num_heads * head_dim)
 
         return gate
+
+    def can_run_fused_blend(
+        self,
+        q: torch.Tensor,
+        global_attn_output: torch.Tensor,
+        local_attn_output: torch.Tensor,
+    ) -> bool:
+        proj = self.gate_proj
+        return (
+            q.is_cuda
+            and q.dtype == torch.bfloat16
+            and global_attn_output.dtype == torch.bfloat16
+            and local_attn_output.dtype == torch.bfloat16
+            and isinstance(proj.quant_method, UnquantizedLinearMethod)
+            and not hasattr(proj, "base_layer")
+            and proj.weight.dtype == torch.bfloat16
+            and proj.weight.is_cuda
+            and (proj.bias is None or proj.bias.dtype == torch.bfloat16)
+            and q.stride(-1) == 1
+            and global_attn_output.stride(-1) == 1
+            and local_attn_output.stride(-1) == 1
+            and proj.weight.stride(-1) == 1
+        )
+
+    def blend_attention(
+        self,
+        q: torch.Tensor,
+        global_attn_output: torch.Tensor,
+        local_attn_output: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.can_run_fused_blend(q, global_attn_output, local_attn_output):
+            return fused_loop_gate_blend(
+                q,
+                global_attn_output,
+                local_attn_output,
+                self.gate_proj.weight,
+                self.gate_proj.bias,
+                self.num_heads,
+                self.head_dim,
+            )
+        num_tokens = q.shape[0]
+        q_reshaped = q.view(num_tokens, self.num_heads, self.head_dim).transpose(0, 1)
+        gate = self.forward(q_reshaped)
+        return global_attn_output * gate + local_attn_output * (1 - gate)
 
 
 class LoopCoderAttention(nn.Module):
@@ -226,17 +272,12 @@ class LoopCoderAttention(nn.Module):
             # This focuses on recent tokens within the window
             local_attn_output = self.attn[loop_idx](q, k, v, forward_batch)
 
-            # Compute gating weights using query-dependent projection
+            # Compute gating weights using query-dependent projection and blend
+            # global and local attention outputs.
             assert gate_proj is not None, "gate_proj must be provided for loop_idx > 0"
-            num_tokens = q.shape[0]
-            q_reshaped = q.view(num_tokens, self.num_heads, self.head_dim).transpose(
-                0, 1
+            attn_output = gate_proj.blend_attention(
+                q, global_attn_output, local_attn_output
             )
-            gate = gate_proj(q_reshaped)
-
-            # Mix global and local attention outputs with learned gate
-            # gate controls the balance between global context and local focus
-            attn_output = global_attn_output * gate + local_attn_output * (1 - gate)
 
         output, _ = self.o_proj(attn_output)
         return output
@@ -444,12 +485,19 @@ class IQuestLoopCoderForCausalLM(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
 
-            # Handle gate_projections weights
-            if name.startswith("gate_projections."):
-                if name.endswith(".weight"):
-                    sglang_name = name.replace(".weight", ".gate_proj.weight")
-                elif name.endswith(".bias"):
-                    sglang_name = name.replace(".bias", ".gate_proj.bias")
+            # Handle gate_projections weights before stacked_params_mapping, since
+            # "gate_proj" is a substring of "gate_projections". HF checkpoints use
+            # "model.gate_projections.{i}.{weight,bias}".
+            if name.startswith(("model.gate_projections.", "gate_projections.")):
+                base_name = (
+                    name
+                    if name.startswith("model.gate_projections.")
+                    else f"model.{name}"
+                )
+                if base_name.endswith(".weight"):
+                    sglang_name = base_name[: -len(".weight")] + ".gate_proj.weight"
+                elif base_name.endswith(".bias"):
+                    sglang_name = base_name[: -len(".bias")] + ".gate_proj.bias"
                 else:
                     continue
 
