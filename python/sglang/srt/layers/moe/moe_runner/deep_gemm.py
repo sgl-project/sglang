@@ -215,8 +215,16 @@ def _estimate_masked_standard_layout_peak_bytes(
 _masked_activation_fallback_logged = False
 
 
-# Masked clamped/swizzled activation only exists as the DSV4 JIT kernel, which
-# requires D // 8 >= E and group 128 (silu_and_mul_masked_post_quant.cuh:245).
+def _masked_activation_width_supported(d: int, group_size: int) -> bool:
+    # Each thread handles 8 values and the prefix scan requires whole warps.
+    # Only packed UE8M0 stores four group scales per int32.
+    return (
+        d % 256 == 0
+        and d % group_size == 0
+        and (not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or d % (4 * group_size) == 0)
+    )
+
+
 def _masked_activation_unsupported_reason(
     runner_config: MoeRunnerConfig, quant_info: DeepGemmMoeQuantInfo
 ) -> Optional[str]:
@@ -233,8 +241,8 @@ def _masked_activation_unsupported_reason(
         return (
             f"masked activation group_size {group_size}, DSV4 JIT kernel requires 128"
         )
-    if d % (group_size * 4) != 0:
-        return f"D ({d}) not divisible by 4 * group_size"
+    if not _masked_activation_width_supported(d, group_size):
+        return f"D ({d}) not aligned for masked activation with group_size {group_size}"
     return None
 
 
@@ -1911,11 +1919,16 @@ def _varlen_deep_gemm_silu_mul_quant(
     # Only explicit precision requests opt additional callers into this kernel;
     # the generic fused quantizer rounds its SiLU intermediates to BF16.
     if swiglu_limit is not None or swizzle or silu_mul_keep_fp32:
-        assert N % 4 == 0 and G % 4 == 0 and D // 8 >= E, (
-            "DSV4 JIT activation requires N % 4 == 0, G % 4 == 0 and "
-            f"D // 8 >= num_experts, got N={N} G={G} D={D} E={E}"
-        )
         packed_ue8m0 = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        assert (
+            N % 4 == 0
+            and D // 8 >= E
+            and _masked_activation_width_supported(D, group_size)
+        ), (
+            "DSV4 JIT activation requires N % 4 == 0, D % 256 == 0, "
+            "D // 8 >= num_experts and whole groups (multiples of 4 for packed UE8M0), "
+            f"got N={N} G={G} D={D} E={E} group_size={group_size} packed={packed_ue8m0}"
+        )
         down_input = torch.empty(
             (E, N, D), device=hidden_states_device, dtype=torch.float8_e4m3fn
         )
