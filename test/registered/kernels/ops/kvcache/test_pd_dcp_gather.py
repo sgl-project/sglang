@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
+from sglang.srt.disaggregation.common.dcp.plan import dcp_pack_windows
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -18,6 +19,12 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
+
+
+def _make_dcp_manager(**attrs):
+    manager = MooncakeKVManager.__new__(MooncakeKVManager)
+    manager.__dict__.update(attrs)
+    return manager
 
 
 class TestPdDcpGather(CustomTestCase):
@@ -128,8 +135,7 @@ class TestPdDcpGather(CustomTestCase):
                     torch.cuda.synchronize()
                     return 0
 
-                manager = MooncakeKVManager.__new__(MooncakeKVManager)
-                manager.__dict__.update(
+                manager = _make_dcp_manager(
                     is_mla_backend=False,
                     kv_args=SimpleNamespace(
                         page_size=page,
@@ -180,6 +186,145 @@ class TestPdDcpGather(CustomTestCase):
                     torch.testing.assert_close(
                         destinations[entry], expected[entry], rtol=0, atol=0
                     )
+
+    def test_windowed_collapsed_draft_packs_into_reused_staging_buffer(self):
+        """Windowed collapsed draft must pack after target in a reused GPU staging buffer."""
+        page, dcp_size = 2, 4
+        offset, count = 1, 13
+        span = page * dcp_size
+        src_pages = np.array([5, 2, 6, 1, 7, 3, 4], dtype=np.int32)
+        dst_pages = np.array([3, 1], dtype=np.int32)
+        windows = dcp_pack_windows(offset, count, page_size=page, max_tokens=6)
+        self.assertEqual([n for _, _, n in windows], [6, 6, 1])
+        self.assertEqual([o for _, o, _ in windows], [1, 4, 7])
+
+        widths = (16, 24)
+        rows = torch.arange(8 * page, device="cuda")[:, None]
+        sources = [
+            ((rows * 17 + torch.arange(widths[0], device="cuda") * 5 + 1) % 251).to(
+                torch.uint8
+            ),
+            ((rows * 29 + torch.arange(widths[1], device="cuda") * 11 + 137) % 251).to(
+                torch.uint8
+            ),
+        ]
+        # Build the full logical reference from the original src_pages once,
+        # independently of the page slices returned by dcp_pack_windows.
+        start = offset * page
+        full_logical = []
+        for entry, w in enumerate(widths):
+            buf = torch.full(
+                (len(dst_pages) * span, w),
+                0xFF,
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            payload = sources[entry].reshape(-1, page, w)[src_pages]
+            buf[start : start + count] = payload.reshape(-1, w)[:count]
+            full_logical.append(buf)
+
+        for rank in range(dcp_size):
+            with self.subTest(rank=rank):
+                destinations = [
+                    torch.full((4 * page, w), 0xFF, dtype=torch.uint8, device="cuda")
+                    for w in widths
+                ]
+                pack = StagingBuffer(6 * sum(widths), "cuda:0", 0)
+                pack_start = pack.get_ptr()
+                pack_end = pack_start + pack.get_size()
+                draft_dst_start = destinations[1].data_ptr()
+                draft_dst_end = draft_dst_start + destinations[1].nbytes
+                buffers = sources + destinations + [pack.buffer]
+                window_blocks = []
+
+                def transfer(session, blocks):
+                    def view(ptr, size):
+                        for tensor in buffers:
+                            base = ptr - tensor.data_ptr()
+                            if 0 <= base and base + size <= tensor.numel():
+                                return tensor.flatten()[base : base + size]
+                        raise AssertionError(
+                            f"Transfer outside registered buffers: {ptr}, {size}"
+                        )
+
+                    window_blocks.extend(blocks)
+                    for src, dst, size in blocks:
+                        view(dst, size).copy_(view(src, size))
+                    torch.cuda.synchronize()
+                    return 0
+
+                manager = _make_dcp_manager(
+                    is_mla_backend=False,
+                    kv_args=SimpleNamespace(
+                        page_size=page,
+                        kv_layer_ids=[0, 1],
+                        kv_data_ptrs=[x.data_ptr() for x in sources],
+                        num_draft_entries=1,
+                        engine_rank=0,
+                    ),
+                    attn_tp_size=1,
+                    max_transfer_batch_indices=0,
+                    enable_custom_mem_pool=False,
+                    enable_deferred_decode_kv_release=False,
+                )
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(transfer),
+                    kv=[x.data_ptr() for x in sources],
+                    staging=[pack_start],
+                    peer_kv=[x.data_ptr() for x in destinations],
+                )
+
+                sent_tokens = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                    for win_idx, (pages, page_offset, tokens) in enumerate(windows):
+                        window_blocks.clear()
+                        result = MooncakeKVManager.send_kvcache_dcp(
+                            manager,
+                            "session",
+                            src_pages[pages],
+                            [x.data_ptr() for x in destinations],
+                            dst_pages,
+                            dcp_token_item_lens=list(widths),
+                            dst_dcp_size=dcp_size,
+                            dst_dcp_rank=rank,
+                            src_page_offset=page_offset,
+                            decode_prefix_len=span,
+                            num_kv_tokens=tokens,
+                            executor=executor,
+                            dst_layer_ids=[0, 1],
+                            pack_buffer=pack,
+                            dst_kv_item_lens=[page * w for w in widths],
+                            draft_rows_collapsed=True,
+                        )
+                        self.assertEqual(result, 0)
+
+                        for src_ptr, _, size in window_blocks:
+                            self.assertGreaterEqual(src_ptr, pack_start)
+                            self.assertLessEqual(src_ptr + size, pack_end)
+                        draft_blocks = [
+                            b
+                            for b in window_blocks
+                            if draft_dst_start <= b[1] < draft_dst_end
+                        ]
+                        if win_idx == len(windows) - 1 and rank != 2:
+                            self.assertEqual(window_blocks, [])
+                        else:
+                            self.assertGreater(len(draft_blocks), 0)
+
+                        sent_tokens += tokens
+                        for entry, w in enumerate(widths):
+                            prefix_logical = torch.full_like(full_logical[entry], 0xFF)
+                            prefix_logical[start : start + sent_tokens] = full_logical[
+                                entry
+                            ][start : start + sent_tokens]
+                            expected = torch.full_like(destinations[entry], 0xFF)
+                            expected.reshape(-1, page, w)[dst_pages] = prefix_logical[
+                                rank::dcp_size
+                            ].reshape(-1, page, w)
+                            torch.testing.assert_close(
+                                destinations[entry], expected, rtol=0, atol=0
+                            )
 
 
 if __name__ == "__main__":
