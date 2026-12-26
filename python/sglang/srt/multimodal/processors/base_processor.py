@@ -1874,9 +1874,13 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
                 Modality.IMAGE,
             )
             runs_per_image.append(len(local_offsets))
-            if len(local_offsets) == 1:
-                start, end = local_offsets[0]
-                token_counts.append(end - start + 1)
+            # only record num_image_tokens when the placeholder run spans the
+            # entire replacement; framed replacements carry mandatory delimiter
+            # tokens that _expand_input_ids would strip on pre-tokenized prompts
+            if len(local_offsets) == 1 and (
+                local_offsets[0][1] - local_offsets[0][0] + 1
+            ) == len(rep_ids):
+                token_counts.append(len(rep_ids))
             else:
                 token_counts.append(None)
 

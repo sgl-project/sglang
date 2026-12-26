@@ -18,20 +18,7 @@ import torch
 import transformers
 from PIL import ExifTags, Image
 from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import Glm4vImageProcessor as HfGlm4vImageProcessor
-from transformers import (
-    Glm4vProcessor,
-    Glm4vVideoProcessor,
-    Glm5NextImageProcessor,
-    Glm5NextProcessor,
-    Glm5NextVideoProcessor,
-    MiniMaxM3VLImageProcessor,
-)
-from transformers import MiniMaxM3VLProcessor as HfMiniMaxM3VLProcessor
-from transformers import (
-    MiniMaxM3VLVideoProcessor,
-    PreTrainedTokenizerFast,
-)
+from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache import (
@@ -56,6 +43,7 @@ from sglang.srt.multimodal.processors.embedding_gemma2 import (
     EmbeddingGemma2SGLangProcessor,
 )
 from sglang.srt.multimodal.processors.gemma3 import Gemma3SGLangImageProcessor
+from sglang.srt.multimodal.processors.gemma3n import Gemma3nSGLangProcessor
 from sglang.srt.multimodal.processors.gemma4 import Gemma4SGLangProcessor
 from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
 from sglang.srt.multimodal.processors.lfm2_vl import Lfm2VlImageProcessor
@@ -214,14 +202,13 @@ def _assert_outputs_bit_exact(test_case: unittest.TestCase, actual, expected) ->
     test_case.assertEqual(actual.input_ids, expected.input_ids)
     test_case.assertEqual(len(actual.mm_items), len(expected.mm_items))
     for item, want in zip(actual.mm_items, expected.mm_items):
-        test_case.assertEqual(item.modality, want.modality)
-        test_case.assertEqual(item.offsets, want.offsets)
-        test_case.assertEqual(item.feature.dtype, want.feature.dtype)
-        test_case.assertEqual(item.feature.shape, want.feature.shape)
+        test_case.assertEqual(
+            (item.modality, item.offsets, item.feature.dtype, item.feature.shape),
+            (want.modality, want.offsets, want.feature.dtype, want.feature.shape),
+        )
         test_case.assertTrue(torch.equal(item.feature, want.feature))
         test_case.assertEqual(
-            set(item.model_specific_data.keys()),
-            set(want.model_specific_data.keys()),
+            set(item.model_specific_data), set(want.model_specific_data)
         )
         for key, want_val in want.model_specific_data.items():
             got_val = item.model_specific_data[key]
@@ -240,19 +227,18 @@ def _assert_outputs_bit_exact(test_case: unittest.TestCase, actual, expected) ->
 def _assert_cache_detached(test_case: unittest.TestCase, cache) -> None:
     for entry in cache._entries.values():
         for item in entry.value.items:
-            _assert_detached_cpu_storage(test_case, item.feature)
-            _assert_detached_cpu_storage(test_case, item.model_specific_data)
+            _assert_detached_cpu_storage(
+                test_case, (item.feature, item.model_specific_data)
+            )
 
 
 def _assert_detached_cpu_storage(test_case: unittest.TestCase, value) -> None:
     if isinstance(value, torch.Tensor):
-        test_case.assertEqual(value.device.type, "cpu")
-        test_case.assertEqual(value.untyped_storage().nbytes(), value.nbytes)
-    elif isinstance(value, dict):
-        for child in value.values():
-            _assert_detached_cpu_storage(test_case, child)
-    elif isinstance(value, (list, tuple)):
-        for child in value:
+        test_case.assertEqual(
+            (value.device.type, value.untyped_storage().nbytes()), ("cpu", value.nbytes)
+        )
+    elif isinstance(value, (dict, list, tuple)):
+        for child in value.values() if isinstance(value, dict) else value:
             _assert_detached_cpu_storage(test_case, child)
 
 
@@ -294,15 +280,7 @@ def _build_gemma4_processor(
         mm_feature_transport=mm_feature_transport,
     )
     tok = _make_tokenizer(
-        [
-            "<|image>",
-            "<image|>",
-            "<|image|>",
-            "<|video|>",
-            "<|audio|>",
-            "<|audio>",
-            "<audio|>",
-        ]
+        "<|image> <image|> <|image|> <|video|> <|audio|> <|audio> <audio|>".split()
     )
     _bind_tok(
         tok,
@@ -355,27 +333,20 @@ class TestGlm4vPreprocessCache(_CacheTestCase):
             mm_process_config=mm_process_config,
         )
         tokenizer = _make_tokenizer(
-            [
-                "<|image|>",
-                "<|video|>",
-                "<|begin_of_image|>",
-                "<|end_of_image|>",
-                "<|begin_of_video|>",
-                "<|end_of_video|>",
-            ]
+            "<|image|> <|video|> <|begin_of_image|> <|end_of_image|> <|begin_of_video|> <|end_of_video|>".split()
         )
         if variant == "glm5_next":
-            hf_processor = Glm5NextProcessor(
-                image_processor=Glm5NextImageProcessor(),
+            hf_processor = transformers.Glm5NextProcessor(
+                image_processor=transformers.Glm5NextImageProcessor(),
                 tokenizer=tokenizer,
-                video_processor=Glm5NextVideoProcessor(),
+                video_processor=transformers.Glm5NextVideoProcessor(),
             )
             model_type = "glm5_next"
         else:
-            hf_processor = Glm4vProcessor(
-                image_processor=HfGlm4vImageProcessor(),
+            hf_processor = transformers.Glm4vProcessor(
+                image_processor=transformers.Glm4vImageProcessor(),
                 tokenizer=tokenizer,
-                video_processor=Glm4vVideoProcessor(),
+                video_processor=transformers.Glm4vVideoProcessor(),
             )
             model_type = "glm4v"
         config = _Config(
@@ -396,9 +367,11 @@ class TestGlm4vPreprocessCache(_CacheTestCase):
         return processor
 
     def test_glm4v_and_glm5_next_conversation_bit_exact_and_reuse_admission(self):
-        img_a = _png_bytes(112, 84, 1)
-        img_b = _png_bytes(140, 112, 2)
-        img_c = _png_bytes(84, 168, 3)
+        img_a, img_b, img_c = (
+            _png_bytes(112, 84, 1),
+            _png_bytes(140, 112, 2),
+            _png_bytes(84, 168, 3),
+        )
         img_tok = "<|begin_of_image|><|image|><|end_of_image|>"
 
         for variant, use_mrope in (("glm4v", True), ("glm5_next", False)):
@@ -421,19 +394,21 @@ class TestGlm4vPreprocessCache(_CacheTestCase):
                     return orig_preprocess(*args, **kwargs)
 
                 turns = [
-                    ([img_a], f"describe {img_tok}"),
-                    ([img_a, img_b], f"describe {img_tok} then {img_tok}"),
+                    ([img_a], f"describe {img_tok}", [1], 0),
+                    ([img_a, img_b], f"describe {img_tok} then {img_tok}", [2], 2),
                     (
                         [img_a, img_b, img_c],
                         f"describe {img_tok} then {img_tok} and {img_tok}",
+                        [1],
+                        3,
                     ),
                     (
                         [img_a, img_b, img_c],
                         f"compare {img_tok} and {img_tok} then {img_tok}",
+                        [],
+                        3,
                     ),
                 ]
-                expected_ip_counts = [[1], [2], [1], []]
-                expected_entries = [0, 2, 3, 3]
                 identities: dict[bytes, bytes] = {}
                 prev_output = None
 
@@ -442,19 +417,19 @@ class TestGlm4vPreprocessCache(_CacheTestCase):
                     "preprocess",
                     side_effect=counted_preprocess,
                 ):
-                    for images, prompt, want_calls, want_entries in zip(
-                        [t[0] for t in turns],
-                        [t[1] for t in turns],
-                        expected_ip_counts,
-                        expected_entries,
-                    ):
+                    for images, prompt, want_calls, want_entries in turns:
                         call_counts.clear()
-                        req = _NO_VIDEO
-                        want = _run(uncached.process_mm_data_async(images, prompt, req))
-                        got = _run(cached.process_mm_data_async(images, prompt, req))
+                        want = _run(
+                            uncached.process_mm_data_async(images, prompt, _NO_VIDEO)
+                        )
+                        got = _run(
+                            cached.process_mm_data_async(images, prompt, _NO_VIDEO)
+                        )
                         _assert_outputs_bit_exact(self, got, want)
-                        self.assertEqual(call_counts, want_calls)
-                        self.assertEqual(len(cached.mm_preprocess_cache), want_entries)
+                        self.assertEqual(
+                            (call_counts, len(cached.mm_preprocess_cache)),
+                            (want_calls, want_entries),
+                        )
                         for raw, item in zip(images, got.mm_items):
                             self.assertIsNotNone(item.identity)
                             self.assertIsNotNone(item.pad_value)
@@ -474,7 +449,6 @@ class TestGlm4vPreprocessCache(_CacheTestCase):
                     self.assertEqual(
                         prev_item.feature.data_ptr(), hit_item.feature.data_ptr()
                     )
-
                 _assert_cache_detached(self, cached.mm_preprocess_cache)
 
     def test_glm4v_pretokenized_prompt_and_dtype_refresh(self):
@@ -502,21 +476,22 @@ class TestGlm4vPreprocessCache(_CacheTestCase):
             "preprocess",
             side_effect=AssertionError("invalid prompt must not preprocess/admit"),
         ):
-            for bad_no_img in (
+            for bad in (
                 "describe screen",
                 uncached._encode_image_prompt("describe screen"),
             ):
                 with self.assertRaisesRegex(ValueError, "no <|image|> placeholder"):
-                    _run(cached.process_mm_data_async([img_unused], bad_no_img, req))
+                    _run(cached.process_mm_data_async([img_unused], bad, _NO_VIDEO))
         self.assertEqual(len(cached.mm_preprocess_cache), 0)
 
         # unmatched video markers with image-only inputs must be rejected, not left in ids
-        vid_tok = "<|begin_of_video|><|video|><|end_of_video|>"
-        mixed_str = f"describe {img_tok} and {vid_tok}"
+        mixed_str = (
+            f"describe {img_tok} and <|begin_of_video|><|video|><|end_of_video|>"
+        )
         for bad_prompt in (mixed_str, uncached._encode_image_prompt(mixed_str)):
             with self.subTest(prompt_type=type(bad_prompt).__name__):
                 with self.assertRaises(ValueError):
-                    _run(cached.process_mm_data_async([img_a], bad_prompt, req))
+                    _run(cached.process_mm_data_async([img_a], bad_prompt, _NO_VIDEO))
 
 
 class TestMiniMaxM3PreprocessCache(_CacheTestCase):
@@ -547,12 +522,12 @@ class TestMiniMaxM3PreprocessCache(_CacheTestCase):
         image_processor = (
             MiniMaxM31ImageProcessor(max_size=(672, 672))
             if m31
-            else MiniMaxM3VLImageProcessor()
+            else transformers.MiniMaxM3VLImageProcessor()
         )
-        hf_processor = HfMiniMaxM3VLProcessor(
+        hf_processor = transformers.MiniMaxM3VLProcessor(
             image_processor=image_processor,
             tokenizer=tokenizer,
-            video_processor=MiniMaxM3VLVideoProcessor(),
+            video_processor=transformers.MiniMaxM3VLVideoProcessor(),
         )
         config = _Config(
             model_type="minimax_m3_vl",
@@ -565,34 +540,29 @@ class TestMiniMaxM3PreprocessCache(_CacheTestCase):
         self.addCleanup(processor.shutdown)
         return processor
 
+    def _run_mm(self, proc, images, prompt):
+        return _run(proc.process_mm_data_async(images, None, prompt, _NO_VIDEO))
+
     def test_minimax_m3_and_m31_bit_exact_text_and_tokenized_prompts(self):
-        img_a = _png_bytes(320, 224, 11)
-        img_b = _png_bytes(448, 280, 12)
+        img_a, img_b = _png_bytes(320, 224, 11), _png_bytes(448, 280, 12)
         img_tok = "]<]image[>["
 
         for m31 in (False, True):
             with self.subTest(m31=m31):
                 uncached = self._build_minimax(m31=m31, cache_mb=0)
                 cached = self._build_minimax(m31=m31, cache_mb=64)
-                req = _NO_VIDEO
 
                 # Turn 1 (single image): reuse admission retains 0 entries
                 prompt1 = f"describe {img_tok}"
-                want1 = _run(
-                    uncached.process_mm_data_async([img_a], None, prompt1, req)
-                )
-                got1 = _run(cached.process_mm_data_async([img_a], None, prompt1, req))
+                want1 = self._run_mm(uncached, [img_a], prompt1)
+                got1 = self._run_mm(cached, [img_a], prompt1)
                 _assert_outputs_bit_exact(self, got1, want1)
                 self.assertEqual(len(cached.mm_preprocess_cache), 0)
 
                 # Turn 2 (resend img_a + new img_b): both admitted
                 prompt2 = f"describe {img_tok} then {img_tok}"
-                want2 = _run(
-                    uncached.process_mm_data_async([img_a, img_b], None, prompt2, req)
-                )
-                got2 = _run(
-                    cached.process_mm_data_async([img_a, img_b], None, prompt2, req)
-                )
+                want2 = self._run_mm(uncached, [img_a, img_b], prompt2)
+                got2 = self._run_mm(cached, [img_a, img_b], prompt2)
                 _assert_outputs_bit_exact(self, got2, want2)
                 self.assertEqual(len(cached.mm_preprocess_cache), 2)
 
@@ -605,47 +575,33 @@ class TestMiniMaxM3PreprocessCache(_CacheTestCase):
                         "cache hit must not call image_processor"
                     ),
                 ):
-                    got3_ids = _run(
-                        cached.process_mm_data_async(
-                            [img_a, img_b], None, prompt2_ids, req
-                        )
-                    )
-                    # already-expanded tokenized prompt also matches bit-for-bit
-                    got3_expanded = _run(
-                        cached.process_mm_data_async(
-                            [img_a, img_b], None, list(got3_ids.input_ids), req
-                        )
+                    got3_ids = self._run_mm(cached, [img_a, img_b], prompt2_ids)
+                    got3_expanded = self._run_mm(
+                        cached, [img_a, img_b], list(got3_ids.input_ids)
                     )
 
-                want3_ids = _run(
-                    uncached.process_mm_data_async(
-                        [img_a, img_b], None, prompt2_ids, req
-                    )
-                )
+                want3_ids = self._run_mm(uncached, [img_a, img_b], prompt2_ids)
                 _assert_outputs_bit_exact(self, got3_ids, want3_ids)
                 _assert_outputs_bit_exact(self, got3_expanded, want3_ids)
                 for prev_item, hit_item in zip(got2.mm_items, got3_ids.mm_items):
-                    self.assertEqual(prev_item.identity, hit_item.identity)
                     self.assertEqual(
-                        prev_item.feature.data_ptr(), hit_item.feature.data_ptr()
+                        (prev_item.identity, prev_item.feature.data_ptr()),
+                        (hit_item.identity, hit_item.feature.data_ptr()),
                     )
 
     def test_minimax_m3_per_item_max_long_side_pixel_key_isolation(self):
-        raw = _png_bytes(640, 448, 21)
-        img_tok = "]<]image[>["
+        raw, img_tok = _png_bytes(640, 448, 21), "]<]image[>["
         uncached = self._build_minimax(m31=True, cache_mb=0)
         cached = self._build_minimax(m31=True, cache_mb=64, admission=ADMIT_ALL)
-        req = _NO_VIDEO
-
-        item_small = ImageData(url=raw, max_long_side_pixel=252)
-        item_med = ImageData(url=raw, max_long_side_pixel=448)
-        item_default = ImageData(url=raw)
-
         prompt = f"describe {img_tok} then {img_tok} and {img_tok}"
-        images = [item_small, item_med, item_default]
-        want = _run(uncached.process_mm_data_async(images, None, prompt, req))
-        got_miss = _run(cached.process_mm_data_async(images, None, prompt, req))
-        got_hit = _run(cached.process_mm_data_async(images, None, prompt, req))
+        images = [
+            ImageData(url=raw, max_long_side_pixel=252),
+            ImageData(url=raw, max_long_side_pixel=448),
+            ImageData(url=raw),
+        ]
+        want = self._run_mm(uncached, images, prompt)
+        got_miss = self._run_mm(cached, images, prompt)
+        got_hit = self._run_mm(cached, images, prompt)
 
         _assert_outputs_bit_exact(self, got_miss, want)
         _assert_outputs_bit_exact(self, got_hit, want)
@@ -658,30 +614,21 @@ class TestMiniMaxM3PreprocessCache(_CacheTestCase):
 
         # invalid max_long_side_pixel must still raise ValueError
         with self.assertRaises(ValueError):
-            _run(
-                cached.process_mm_data_async(
-                    [ImageData(url=raw, max_long_side_pixel=0)],
-                    None,
-                    f"describe {img_tok}",
-                    req,
-                )
+            self._run_mm(
+                cached,
+                [ImageData(url=raw, max_long_side_pixel=0)],
+                f"describe {img_tok}",
             )
 
     def test_minimax_m3_rejects_unmatched_video_markers_and_honors_worker_limit(self):
-        img_a = _png_bytes(320, 224, 23)
-        img_b = _png_bytes(320, 224, 24)
-        img_tok = "]<]image[>["
-        vid_tok = "]<]video[>["
+        img_a, img_b = _png_bytes(320, 224, 23), _png_bytes(320, 224, 24)
+        img_tok, vid_tok = "]<]image[>[", "]<]video[>["
         cached = self._build_minimax(m31=False, cache_mb=64, admission=ADMIT_ALL)
         mixed_str = f"describe {img_tok} and {vid_tok}"
         for bad_prompt in (mixed_str, cached._tokenizer.encode(mixed_str)):
             with self.subTest(prompt_type=type(bad_prompt).__name__):
                 with self.assertRaises(ValueError):
-                    _run(
-                        cached.process_mm_data_async(
-                            [img_a], None, bad_prompt, _NO_VIDEO
-                        )
-                    )
+                    self._run_mm(cached, [img_a], bad_prompt)
 
         # with mm_processor_worker_num=1, concurrent misses must not overlap on io threads
         self.assertIsNone(cached.mm_processor_executor)
@@ -720,6 +667,44 @@ class TestMiniMaxM3PreprocessCache(_CacheTestCase):
 
 
 class TestGenericBaseProcessorImageCache(_CacheTestCase):
+    def _init_proc(self, cls, cfg, hf, cache_mb: int):
+        args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
+        proc = cls(cfg, args, hf, "default")
+        self.addCleanup(proc.shutdown)
+        return proc
+
+    def _assert_pretokenized_framed_parity(
+        self,
+        uncached: BaseMultimodalProcessor,
+        cached: BaseMultimodalProcessor,
+        img: bytes,
+        prompt: str,
+        framed_tokens: tuple[str, ...],
+        call_fn=None,
+    ):
+        call_fn = call_fn or (
+            lambda p, imgs, text: p.process_mm_data_async(imgs, text, _NO_VIDEO)
+        )
+        prompt_ids = uncached._tokenizer.encode(prompt, add_special_tokens=False)
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
+            want = _run(call_fn(uncached, [img], prompt_ids))
+            got_miss = _run(call_fn(cached, [img], prompt_ids))
+            with patch.object(
+                cached._processor,
+                "_process_images",
+                side_effect=AssertionError("cache hit must not call _process_images"),
+            ):
+                got_hit = _run(call_fn(cached, [img], prompt_ids))
+        for tok in framed_tokens:
+            self.assertIn(
+                uncached._tokenizer.convert_tokens_to_ids(tok), want.input_ids
+            )
+        self.assertEqual(
+            (len(got_miss.mm_items), len(got_miss.mm_items[0].offsets)), (1, 1)
+        )
+        _assert_outputs_bit_exact(self, got_miss, want)
+        _assert_outputs_bit_exact(self, got_hit, want)
+
     def _run_generic_parity(
         self,
         *,
@@ -790,18 +775,11 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
         self.assertIn("image_position_ids", got_miss.mm_items[0].model_specific_data)
 
     def test_cohere2_vision_multitile_bit_exact(self):
-        img1 = _png_bytes(1200, 800, 51)
-        img2 = _png_bytes(500, 1400, 52)
+        img1, img2 = _png_bytes(1200, 800, 51), _png_bytes(500, 1400, 52)
 
         def build(cache_mb):
-            args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
             tok = _make_tokenizer(
-                [
-                    "<|START_OF_IMG|>",
-                    "<|END_OF_IMG|>",
-                    "<|IMG_PATCH|>",
-                    "<|IMG_LINE_BREAK|>",
-                ]
+                "<|START_OF_IMG|> <|END_OF_IMG|> <|IMG_PATCH|> <|IMG_LINE_BREAK|>".split()
             )
             _bind_tok(
                 tok,
@@ -822,34 +800,31 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
                 model_type="cohere2_vision",
                 architectures=["Cohere2VisionForConditionalGeneration"],
             )
-            proc = Cohere2VisionSGLangImageProcessor(cfg, args, hf, "default")
-            self.addCleanup(proc.shutdown)
-            return proc
+            return self._init_proc(Cohere2VisionSGLangImageProcessor, cfg, hf, cache_mb)
 
+        uncached, cached = build(0), build(64)
         got_miss, _ = self._run_generic_parity(
-            uncached=build(0),
-            cached=build(64),
+            uncached=uncached,
+            cached=cached,
             images=[img1, img2],
             prompt="describe <|IMG_PATCH|> and <|IMG_PATCH|> click",
         )
         self.assertEqual(len(got_miss.mm_items), 11)
         self.assertEqual(len({item.identity for item in got_miss.mm_items}), 11)
+        self._assert_pretokenized_framed_parity(
+            uncached,
+            cached,
+            _png_bytes(224, 224, 53),
+            "describe <|IMG_PATCH|> click",
+            ("<|START_OF_IMG|>", "<|IMG_LINE_BREAK|>", "<|END_OF_IMG|>"),
+        )
 
     def test_mllama4_multitile_bit_exact(self):
-        img1 = _png_bytes(1200, 800, 61)
-        img2 = _png_bytes(500, 1400, 62)
+        img1, img2 = _png_bytes(1200, 800, 61), _png_bytes(500, 1400, 62)
 
         def build(cache_mb):
-            args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
             tok = _make_tokenizer(
-                [
-                    "<|image|>",
-                    "<|image_start|>",
-                    "<|image_end|>",
-                    "<|patch|>",
-                    "<|tile_x_separator|>",
-                    "<|tile_y_separator|>",
-                ]
+                "<|image|> <|image_start|> <|image_end|> <|patch|> <|tile_x_separator|> <|tile_y_separator|>".split()
             )
             hf = transformers.Llama4Processor(
                 image_processor=transformers.Llama4ImageProcessor(),
@@ -864,9 +839,7 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
                 eoi_token_index=tok.convert_tokens_to_ids("<|image_end|>"),
                 image_token_index=tok.convert_tokens_to_ids("<|patch|>"),
             )
-            proc = Mllama4ImageProcessor(cfg, args, hf, "default")
-            self.addCleanup(proc.shutdown)
-            return proc
+            return self._init_proc(Mllama4ImageProcessor, cfg, hf, cache_mb)
 
         got_miss, _ = self._run_generic_parity(
             uncached=build(0),
@@ -879,11 +852,9 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
         self.assertEqual(len({item.identity for item in got_miss.mm_items}), 24)
 
     def test_pixtral_unpadded_multi_row_offsets_bit_exact(self):
-        img1 = _png_bytes(1200, 800, 71)
-        img2 = _png_bytes(500, 1400, 72)
+        img1, img2 = _png_bytes(1200, 800, 71), _png_bytes(500, 1400, 72)
 
         def build(cache_mb):
-            args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
             tok = _make_tokenizer(["[IMG]", "[IMG_BREAK]", "[IMG_END]", "<pad>"])
             hf = transformers.PixtralProcessor(
                 image_processor=transformers.PixtralImageProcessor(),
@@ -899,13 +870,12 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
                     image_size=1024, patch_size=16, spatial_merge_size=1
                 ),
             )
-            proc = PixtralProcessor(cfg, args, hf, "default")
-            self.addCleanup(proc.shutdown)
-            return proc
+            return self._init_proc(PixtralProcessor, cfg, hf, cache_mb)
 
+        uncached, cached = build(0), build(64)
         got_miss, _ = self._run_generic_parity(
-            uncached=build(0),
-            cached=build(64),
+            uncached=uncached,
+            cached=cached,
             images=[img1, img2],
             prompt="describe [IMG] and [IMG] click",
         )
@@ -913,13 +883,19 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
         self.assertEqual(tuple(got_miss.mm_items[0].feature.shape), (1, 3, 688, 1024))
         self.assertEqual(tuple(got_miss.mm_items[1].feature.shape), (1, 3, 1024, 368))
         self.assertGreater(len(got_miss.mm_items[0].offsets), 1)
+        # 1-row image emits [IMG]*W[IMG_END]: pre-tokenized list[int] must keep [IMG_END]
+        self._assert_pretokenized_framed_parity(
+            uncached,
+            cached,
+            _png_bytes(64, 16, 73),
+            "describe [IMG] click",
+            ("[IMG_END]",),
+        )
 
     def test_lfm2_vl_naflex_multitile_bit_exact(self):
-        img1 = _png_bytes(1200, 800, 81)
-        img2 = _png_bytes(500, 1400, 82)
+        img1, img2 = _png_bytes(1200, 800, 81), _png_bytes(500, 1400, 82)
 
         def build(cache_mb):
-            args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
             specials = [
                 "<image>",
                 "<|image_start|>",
@@ -928,37 +904,43 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
             ] + [f"<|img_row_{r}_col_{c}|>" for r in range(1, 10) for c in range(1, 10)]
             tok = _make_tokenizer(specials)
             hf = transformers.Lfm2VlProcessor(
-                image_processor=transformers.Lfm2VlImageProcessor(),
-                tokenizer=tok,
+                image_processor=transformers.Lfm2VlImageProcessor(), tokenizer=tok
             )
             cfg = _Config(
                 model_type="lfm2_vl",
                 architectures=["Lfm2VlForConditionalGeneration"],
                 image_token_id=tok.convert_tokens_to_ids("<image>"),
             )
-            proc = Lfm2VlImageProcessor(cfg, args, hf, "default")
-            self.addCleanup(proc.shutdown)
-            return proc
+            return self._init_proc(Lfm2VlImageProcessor, cfg, hf, cache_mb)
 
+        uncached, cached = build(0), build(64)
+        lfm_call = lambda p, imgs, text: p.process_mm_data_async(
+            imgs, None, text, _NO_VIDEO
+        )
         got_miss, _ = self._run_generic_parity(
-            uncached=build(0),
-            cached=build(64),
+            uncached=uncached,
+            cached=cached,
             images=[img1, img2],
             prompt="describe <image> and <image> click",
-            call_fn=lambda p, imgs, text: p.process_mm_data_async(
-                imgs, None, text, _NO_VIDEO
-            ),
+            call_fn=lfm_call,
         )
         self.assertEqual(len(got_miss.mm_items), 11)
         self.assertIn("pixel_attention_mask", got_miss.mm_items[0].model_specific_data)
         self.assertIn("spatial_shapes", got_miss.mm_items[0].model_specific_data)
+        # 224x224 single-tile emits <|image_start|><image>*N<|image_end|>: keep framing
+        self._assert_pretokenized_framed_parity(
+            uncached,
+            cached,
+            _png_bytes(224, 224, 83),
+            "describe <image> click",
+            ("<|image_start|>", "<|image_end|>"),
+            call_fn=lfm_call,
+        )
 
     def test_lfm3_vl_dynamic_resolution_bit_exact(self):
-        img1 = _png_bytes(168, 112, 91)
-        img2 = _png_bytes(112, 224, 92)
+        img1, img2 = _png_bytes(168, 112, 91), _png_bytes(112, 224, 92)
 
         def build(cache_mb):
-            args = _publish_args(cache_mb=cache_mb, admission=ADMIT_ALL)
             tok = _make_tokenizer(["<|image|>", "<|video|>"])
             _bind_tok(
                 tok,
@@ -970,10 +952,7 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
                 tokenizer=tok,
                 video_processor=transformers.Qwen2VLVideoProcessor(),
             )
-            _bind_tok(
-                hf,
-                {"image_token": "<|image|>", "video_token": "<|video|>"},
-            )
+            _bind_tok(hf, {"image_token": "<|image|>", "video_token": "<|video|>"})
             hf.image_token_id, hf.video_token_id = (
                 tok.image_token_id,
                 tok.video_token_id,
@@ -981,12 +960,10 @@ class TestGenericBaseProcessorImageCache(_CacheTestCase):
             cfg = _Config(
                 model_type="lfm3_vl",
                 architectures=["Lfm3VlForConditionalGeneration"],
-                image_token_id=tok.convert_tokens_to_ids("<|image|>"),
-                video_token_id=tok.convert_tokens_to_ids("<|video|>"),
+                image_token_id=tok.image_token_id,
+                video_token_id=tok.video_token_id,
             )
-            proc = Lfm3VlImageProcessor(cfg, args, hf, "default")
-            self.addCleanup(proc.shutdown)
-            return proc
+            return self._init_proc(Lfm3VlImageProcessor, cfg, hf, cache_mb)
 
         cached_proc = build(64)
         self._run_generic_parity(
@@ -1189,7 +1166,10 @@ class TestGenericPreprocessCacheSafetyAndOomGates(_CacheTestCase):
             [i.offsets for i in partial.mm_items], [i.offsets for i in want.mm_items]
         )
         hit_item, miss_item = partial.mm_items
-        for t in (hit_item.feature, hit_item.model_specific_data["image_position_ids"]):
+        for t in (
+            hit_item.feature,
+            hit_item.model_specific_data["image_position_ids"],
+        ):
             self.assertEqual(t.device.type, "cpu")
         self.assertTrue(torch.equal(hit_item.feature, want.mm_items[0].feature))
         self.assertTrue(
@@ -1204,19 +1184,16 @@ class TestGenericPreprocessCacheSafetyAndOomGates(_CacheTestCase):
         ):
             self.assertEqual(t.device.type, "meta")
         self.assertEqual(wrapped_device_ids, [id(miss_item.feature)])
-        self.assertTrue(
-            torch.equal(
-                host_by_device_id[id(miss_item.feature)], want.mm_items[1].feature
-            )
-        )
-        self.assertTrue(
-            torch.equal(
+        for got_t, want_t in (
+            (host_by_device_id[id(miss_item.feature)], want.mm_items[1].feature),
+            (
                 host_by_device_id[
                     id(miss_item.model_specific_data["image_position_ids"])
                 ],
                 want.mm_items[1].model_specific_data["image_position_ids"],
-            )
-        )
+            ),
+        ):
+            self.assertTrue(torch.equal(got_t, want_t))
         _assert_cache_detached(self, cached.mm_preprocess_cache)
 
     def test_paired_shm_rebind_and_demote_updates_all_artifact_items(self):
@@ -1432,6 +1409,7 @@ class TestGenericPreprocessCacheSafetyAndOomGates(_CacheTestCase):
     def test_unaudited_and_custom_processors_keep_cache_disabled(self):
         for cls in (
             EmbeddingGemma2SGLangProcessor,
+            Gemma3nSGLangProcessor,
             Nemotron35RerankerProcessor,
             MllamaImageProcessor,
             WhisperProcessor,
