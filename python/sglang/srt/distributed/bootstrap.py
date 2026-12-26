@@ -187,7 +187,7 @@ def init_parallel_runtime(
         _prewarm_lm_head_all_to_all(
             get_tp_group(), flag="--enable-tp-lm-head-all-to-all"
         )
-    if device == "cuda" and lm_head_vp_spans_replicas():
+    if device in ("cuda", "npu") and lm_head_vp_spans_replicas():
         _prewarm_lm_head_all_to_all(parallel.lm_head_vp_group, flag="--lm-head-vp-size")
 
     # CUDA EPLB uses the default process group, not the TP/EP coordinators.
@@ -460,31 +460,37 @@ def _prewarm_eplb_p2p() -> None:
 
 
 def _prewarm_lm_head_all_to_all(group, *, flag: str) -> None:
-    """Materialize PyNCCL P2P resources before model-memory accounting."""
+    """Materialize all-to-all P2P resources before model-memory accounting."""
     warmup_start = time.perf_counter()
-    pynccl_comm = group.get_available_pynccl_comm()
-    if pynccl_comm is None:
-        raise RuntimeError(
-            f"{flag} requires an available PyNCCL communicator for CUDA graph capture."
-        )
-
     numel = group.world_size * _LM_HEAD_ALL_TO_ALL_WARMUP_BYTES_PER_PEER
     warmup_input = torch.empty(numel, dtype=torch.uint8, device=group.device)
     warmup_output = torch.empty_like(warmup_input)
 
-    # PyNCCL is disabled outside graph-capture contexts by default. Enable it
-    # explicitly so eager startup does not fall back to ProcessGroupNCCL and
-    # miss the P2P resources required by the captured all-to-all.
-    with pynccl_comm.change_state(enable=True):
-        pynccl_comm.all_to_all_single(warmup_output, warmup_input)
+    if group.device.type == "npu":
+        group.all_to_all_single(warmup_output, warmup_input)
+        backend_label = "HCCL"
+    else:
+        pynccl_comm = group.get_available_pynccl_comm()
+        if pynccl_comm is None:
+            raise RuntimeError(
+                f"{flag} requires an available PyNCCL communicator for CUDA graph capture."
+            )
+
+        # PyNCCL is disabled outside graph-capture contexts by default. Enable it
+        # explicitly so eager startup does not fall back to ProcessGroupNCCL and
+        # miss the P2P resources required by the captured all-to-all.
+        with pynccl_comm.change_state(enable=True):
+            pynccl_comm.all_to_all_single(warmup_output, warmup_input)
+        backend_label = "PyNCCL"
     current_platform.synchronize()
 
     del warmup_input, warmup_output
     current_platform.empty_cache()
     warmup_elapsed = time.perf_counter() - warmup_start
     logger.info(
-        "LM-head PyNCCL all-to-all warmup on %s completed in %.3fs "
+        "LM-head %s all-to-all warmup on %s completed in %.3fs "
         "(world_size=%d, bytes_per_peer=%d)",
+        backend_label,
         group.unique_name,
         warmup_elapsed,
         group.world_size,
