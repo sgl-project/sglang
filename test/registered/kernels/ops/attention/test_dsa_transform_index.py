@@ -168,6 +168,59 @@ class TestDSATransformIndex(CustomTestCase):
         torch.cuda.synchronize()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    def test_page_table_column_bounds(self):
+        """Invalid columns must not read a neighboring request's slots."""
+        table = self._make_page_table(3, 16)[:2, :8]
+        for width in (TOPK, KPOOL_TOPK):
+            indices = self._make_topk(2, 8, width)
+            indices[:, :3] = torch.tensor([-1, 8, 15], device=self.device)
+            expected = table.gather(1, indices.clamp(0, 7))
+            expected.masked_fill_((indices < 0) | (indices >= 8), -1)
+            torch.testing.assert_close(
+                transform_index_page_table_decode(table, indices), expected
+            )
+            torch.testing.assert_close(
+                transform_index_page_table_prefill(table, indices, [1, 1]), expected
+            )
+
+    def test_strided_topk_and_result(self):
+        """The 2048-column path must leave padding in the output view untouched."""
+        table = self._make_page_table(2, 64)[:, ::2]
+        indices = self._make_topk(2, 32, TOPK + 8)[:, :TOPK]
+        output = torch.full((2, TOPK * 2), -2, device=self.device, dtype=torch.int32)
+        transform_index_page_table_decode(table, indices, output[:, ::2])
+        expected = table.gather(1, indices.clamp_min(0)).masked_fill(indices < 0, -1)
+        torch.testing.assert_close(output[:, ::2], expected)
+        self.assertTrue((output[:, 1::2] == -2).all())
+
+    def test_large_prefill_grid(self):
+        """A 256K query needs more tiles than CUDA permits along grid.y."""
+        length = 262144
+        table = self._make_page_table(1, 2)
+        indices = torch.ones((length, 1), dtype=torch.int32, device=self.device)
+        result = transform_index_page_table_prefill(table, indices, [length])
+        torch.testing.assert_close(result, indices)
+
+    def test_large_row_offset(self):
+        """A row beyond INT32_MAX elements must read its own slot."""
+        if torch.cuda.mem_get_info()[0] < 18 << 30:
+            self.skipTest("Large strided table needs 16 GiB")
+        # A wrapped row offset of -64 stays within the guard allocation.
+        stride = (1 << 31) - 32
+        storage = torch.empty(1 + (1 << 32), dtype=torch.int32, device=self.device)
+        storage[0] = -2
+        table = storage.as_strided((3, 1), (stride, 1), 64)
+        table.fill_(42)
+        indices = torch.zeros((3, 1), dtype=torch.int32, device=self.device)
+        result = transform_index_page_table_decode(table, indices)
+        torch.testing.assert_close(result, torch.full_like(indices, 42))
+
+    def test_zero_width_metadata(self):
+        """Empty rows with no available dummy column have zero active tokens."""
+        table = torch.empty((4, 0), dtype=torch.int32, device=self.device)
+        lengths = transform_index_module.prepare_trtllm_nope_sparse_metadata(table)
+        torch.testing.assert_close(lengths, table.new_zeros(4))
+
     def test_prefill_uses_dedicated_kernel(self):
         extend_lens_cpu = [2, 1]
         context_length = 4096
