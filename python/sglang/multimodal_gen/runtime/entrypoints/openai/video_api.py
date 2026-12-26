@@ -12,6 +12,7 @@ from fastapi import (
     APIRouter,
     File,
     Form,
+    Header,
     HTTPException,
     Path,
     Query,
@@ -42,7 +43,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoResponse,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.storage import cloud_storage
-from sglang.multimodal_gen.runtime.entrypoints.openai.stores import VIDEO_STORE
+from sglang.multimodal_gen.runtime.entrypoints.openai.stores import (
+    VIDEO_STORE,
+    job_etag,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     DEFAULT_FPS,
     DEFAULT_VIDEO_SECONDS,
@@ -871,11 +875,37 @@ async def list_videos(
     )
 
 
+def _preferred_wait_s(prefer: Optional[str]) -> float:
+    """Seconds of an RFC 7240 `Prefer: wait=N`, capped at 60; 0 when absent."""
+    for token in (prefer or "").split(","):
+        name, _, value = token.strip().partition("=")
+        if name.strip().lower() == "wait":
+            try:
+                return max(0.0, min(60.0, float(value.strip().strip('"'))))
+            except ValueError:
+                return 0.0
+    return 0.0
+
+
 @router.get("/{video_id}", response_model=VideoResponse)
-async def retrieve_video(video_id: str = Path(...)):
-    job = await VIDEO_STORE.get(video_id)
+async def retrieve_video(
+    response: Response,
+    video_id: str = Path(...),
+    prefer: Optional[str] = Header(None),
+    if_none_match: Optional[str] = Header(None),
+):
+    wait_s = _preferred_wait_s(prefer)
+    if wait_s > 0 and if_none_match:
+        # Long-poll in headers, so the access line still names only the job.
+        job = await VIDEO_STORE.wait_for_change(
+            video_id, etag=if_none_match.strip(), timeout_s=wait_s
+        )
+        response.headers["Preference-Applied"] = f"wait={wait_s:g}"
+    else:
+        job = await VIDEO_STORE.get(video_id)
     if not job:
         raise HTTPException(status_code=404, detail="Video not found")
+    response.headers["ETag"] = job_etag(job)
     return VideoResponse(**job)
 
 

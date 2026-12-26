@@ -2,6 +2,12 @@ import asyncio
 from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
+
+def job_etag(item: Dict[str, Any]) -> str:
+    """Entity tag of a job's status and progress, for long-polling its status."""
+    return f'"{item.get("status")}-{item.get("progress")}"'
+
+
 # asyncio tasks spawned by a request inherit its scope; independent requests do not.
 media_tenant: ContextVar[str | None] = ContextVar("media_tenant", default=None)
 
@@ -17,6 +23,8 @@ class AsyncDictStore:
     def __init__(self) -> None:
         self._items: dict[str, tuple[str | None, dict[str, Any]]] = {}
         self._lock = asyncio.Lock()
+        # Wakes status long-polls; it shares the lock that guards the items.
+        self._changed = asyncio.Condition(self._lock)
 
     def _owned(self, key: str) -> Optional[Dict[str, Any]]:
         entry = self._items.get(key)
@@ -27,6 +35,7 @@ class AsyncDictStore:
             if key in self._items and self._owned(key) is None:
                 raise ValueError("Job ID already allocated")
             self._items[key] = (media_tenant.get(), value)
+            self._changed.notify_all()
 
     async def update_fields(
         self, key: str, updates: Dict[str, Any]
@@ -36,17 +45,36 @@ class AsyncDictStore:
             if item is None:
                 return None
             item.update(updates)
+            self._changed.notify_all()
             return item
 
     async def get(self, key: str) -> Optional[Dict[str, Any]]:
         async with self._lock:
             return self._owned(key)
 
+    async def wait_for_change(
+        self, key: str, *, etag: str, timeout_s: float
+    ) -> Optional[Dict[str, Any]]:
+        """The item once its job_etag differs from etag (or it is gone), else after timeout_s."""
+
+        def moved() -> bool:
+            item = self._owned(key)
+            return item is None or job_etag(item) != etag
+
+        async with self._changed:
+            try:
+                await asyncio.wait_for(self._changed.wait_for(moved), timeout_s)
+            except asyncio.TimeoutError:
+                pass
+            return self._owned(key)
+
     async def pop(self, key: str) -> Optional[Dict[str, Any]]:
         async with self._lock:
             if self._owned(key) is None:
                 return None
-            return self._items.pop(key)[1]
+            item = self._items.pop(key)[1]
+            self._changed.notify_all()
+            return item
 
     async def list_page(
         self,
@@ -148,8 +176,11 @@ class VideoJobStore(AsyncDictStore):
         async with self._lock:
             entry = self._items.get(job_id)
             if entry and (job := entry[1])["status"] in ("queued", "in_progress"):
+                before = job_etag(job)
                 job["status"] = "in_progress"
                 job["progress"] = max(job["progress"], min(progress, 99))
+                if job_etag(job) != before:
+                    self._changed.notify_all()
 
 
 VIDEO_STORE = VideoJobStore()

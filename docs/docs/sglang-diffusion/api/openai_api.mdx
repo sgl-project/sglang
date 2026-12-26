@@ -478,6 +478,23 @@ curl -sS -X GET "http://localhost:30010/v1/videos/<VIDEO_ID>" \
   -H "Authorization: Bearer sk-proj-1234567890"
 ```
 
+**Wait for a change (SGLang extension)**
+
+A reply for a job carries an `ETag` for its `status` and `progress`. To be told
+when the job moves instead of polling on a timer, send that tag back in
+`If-None-Match` together with `Prefer: wait=<seconds>` (RFC 7240, at most 60).
+The server holds the read until `status` or `progress` differs from the tag,
+the job is deleted (`404`), or the wait ends, whichever comes first, and the
+reply carries `Preference-Applied`. A held read answers `200` with the job and
+its current `ETag`, also when nothing changed. A read without both headers
+answers at once, as before, and the URL stays the plain status URL.
+
+```bash curl
+curl -sS -i "http://localhost:30010/v1/videos/<VIDEO_ID>" \
+  -H "Authorization: Bearer sk-proj-1234567890" \
+  -H 'Prefer: wait=30' -H 'If-None-Match: "in_progress-40"'
+```
+
 **Download video content**
 
 **Endpoint:** `GET /v1/videos/{video_id}/content`
