@@ -20,6 +20,11 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
 )
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    can_fold_upsample_conv,
+    folded_upsample_weight,
+    register_weight_fold,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -347,16 +352,83 @@ def _install_exact_encoder_norm_silu(
         )
 
 
+class FusedWanUpsample2xConv(nn.Sequential):
+    """``Resample.resample`` (nearest[-exact] 2x, conv3x3 p1) as one ConvTranspose2d(k4, s2, p1) under the gate.
+
+    Preserves child indices (``0`` upsample, ``1`` conv) so checkpoint parameter
+    names remain unchanged. Falls back to the original two-module chain when
+    the gate is off.
+    """
+
+    def __init__(self, resample: nn.Sequential, gate: VaeFastPathGate) -> None:
+        super().__init__(*resample.children())
+        self._sgl_gate = gate
+        register_weight_fold(self)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        conv = self[1]
+        if not self._sgl_gate.enabled or x.dim() != 4 or torch.compiler.is_compiling():
+            return super().forward(x)
+        _, c, h, w = x.shape
+        canonical = (h * w * c, 1, w * c, c)
+        if x.stride() != canonical and x.is_contiguous(
+            memory_format=torch.channels_last
+        ):
+            x = x.as_strided(x.shape, canonical)
+        elif not x.is_contiguous(memory_format=torch.channels_last):
+            x = x.contiguous(memory_format=torch.channels_last)
+        weight = folded_upsample_weight(self, conv)
+        if not weight.is_contiguous(memory_format=torch.channels_last):
+            weight = weight.contiguous(memory_format=torch.channels_last)
+        bias = conv.bias
+        defer_epilogue = bias is not None and _HAS_TRITON and x.dtype == torch.bfloat16
+        out = F.conv_transpose2d(
+            x,
+            weight,
+            None if defer_epilogue else bias,
+            stride=2,
+            padding=1,
+        )
+        if defer_epilogue:
+            if can_use_conv_bias_epilogue(out, bias):
+                return conv_bias_epilogue(out, bias)
+            return out + bias.to(out.dtype).view(1, -1, 1, 1)
+        return out
+
+
+def _install_fused_upsample2x_conv(
+    decoder: nn.Module, gate: VaeFastPathGate, upsample_cls: type
+) -> int:
+    count = 0
+    for m in decoder.modules():
+        seq = getattr(m, "resample", None)
+        if (
+            isinstance(seq, nn.Sequential)
+            and len(seq) == 2
+            and type(seq[0]) is upsample_cls
+            and seq[0].size is None
+            and seq[0].scale_factor in (2, 2.0, (2, 2), (2.0, 2.0))
+            and seq[0].mode in ("nearest", "nearest-exact")
+            and can_fold_upsample_conv(seq[1])
+        ):
+            seq[0] = GatedChannelsLastUpsample(seq[0], gate)
+            m.resample = FusedWanUpsample2xConv(seq, gate)
+            count += 1
+    return count
+
+
 def maybe_optimize_qwen_image_vae(vae: nn.Module) -> nn.Module:
     """Install the quality-gated CUDA Qwen-Image VAE decoder fast path.
 
     The Qwen-Image VAE is the Wan 2.1 VAE (same ``F.normalize``-based
     channel-first RMSNorm, same residual block layout), so it takes the same
-    ``RMSNorm -> SiLU`` fusion under the same gate.
+    ``RMSNorm -> SiLU`` fusion under the same gate, plus T=1 Conv3d->Conv2d
+    NHWC, fused 2x upsample conv, and tiled GEMM attention for head_dim=512.
     """
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage import (
         AutoencoderKLQwenImage,
         QwenImageAttentionBlock,
+        QwenImageCausalConv3d,
         QwenImageDecoder3d,
         QwenImageResidualBlock,
         QwenImageRMS_norm,
@@ -365,15 +437,32 @@ def maybe_optimize_qwen_image_vae(vae: nn.Module) -> nn.Module:
 
     if not isinstance(vae, AutoencoderKLQwenImage):
         return vae
-    return _maybe_optimize_wan_family_vae(
+    vae = _maybe_optimize_wan_family_vae(
         vae,
         decoder_cls=QwenImageDecoder3d,
         residual_block_cls=(QwenImageResidualBlock,),
         rms_norm_cls=QwenImageRMS_norm,
-        upsample_cls=QwenImageUpsample,
+        upsample_cls=None,
         gated_module_classes=(QwenImageAttentionBlock,),
         label="Qwen-Image VAE",
     )
+    gate = getattr(getattr(vae.decoder, "norm_out", None), "_sgl_gate", None)
+    if gate is None:
+        return vae
+    n_conv2d = 0
+    for mod in (vae.post_quant_conv, *vae.decoder.modules()):
+        if type(mod) is QwenImageCausalConv3d:
+            mod._sgl_gate = gate
+            register_weight_fold(mod)
+            n_conv2d += 1
+    n_fused_up = _install_fused_upsample2x_conv(vae.decoder, gate, QwenImageUpsample)
+    logger.info(
+        "Qwen-Image VAE: installed T=1 fast path (%d Conv3d->Conv2d sites, "
+        "%d fused 2x upsample convs).",
+        n_conv2d,
+        n_fused_up,
+    )
+    return vae
 
 
 def _maybe_optimize_wan_family_vae(
