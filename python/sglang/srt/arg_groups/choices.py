@@ -14,6 +14,7 @@ LOAD_FORMAT_CHOICES = [
     "dummy",
     "sharded_state",
     "presharded",
+    "snapshot_store",
     "gguf",
     # Experimental and intentionally narrow: expert_pack is validated only for
     # DeepSeek-V4-Flash-0731 MXFP4 GGUF (MXFP4 experts, FP8 dense weights)
