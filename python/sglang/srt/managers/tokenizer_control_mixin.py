@@ -5,11 +5,14 @@ import concurrent.futures
 import copy
 import hashlib
 import logging
+import secrets
 import time
 import uuid
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import fastapi
+import zmq
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
@@ -18,6 +21,8 @@ from sglang.srt.managers.io_struct import (
     TENSOR_LORA_PATH,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
+    AdvanceEpochReqInput,
+    AdvanceEpochReqOutput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
     BeginWeightUpdateReqInput,
@@ -104,6 +109,12 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.scheduler_components.request_groups import (
+    MAX_EPOCH,
+    MAX_MAX_INFLIGHT,
+    MIN_MAX_INFLIGHT,
+    RequestGroupParams,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -1245,6 +1256,140 @@ class TokenizerControlMixin:
             return await future
         finally:
             self.session_futures.pop(obj.session_id, None)
+
+    @staticmethod
+    def _advance_epoch_error(
+        *,
+        group_id: str,
+        max_inflight: int,
+        message: str,
+        status_code: HTTPStatus,
+        rid: str = "",
+    ) -> AdvanceEpochReqOutput:
+        return AdvanceEpochReqOutput(
+            rid=rid,
+            group_id=group_id,
+            floor_epoch=0,
+            max_inflight=max_inflight,
+            error=message,
+            status_code=int(status_code),
+        )
+
+    def _validate_advance_epoch(
+        self: TokenizerManager,
+        *,
+        group_id: Optional[str],
+        epoch: int,
+        max_inflight: int,
+        close: bool,
+        routed_dp_rank: Optional[int],
+    ) -> Tuple[Optional[str], bool, Optional[AdvanceEpochReqOutput]]:
+        raw_id = group_id if isinstance(group_id, str) else ""
+
+        def reject(
+            message: str, *, gid: str = raw_id, cap: int = 1
+        ) -> Tuple[None, bool, AdvanceEpochReqOutput]:
+            return (
+                None,
+                False,
+                self._advance_epoch_error(
+                    group_id=gid,
+                    max_inflight=cap,
+                    message=message,
+                    status_code=HTTPStatus.BAD_REQUEST,
+                ),
+            )
+
+        runtime_error = self._request_group_runtime_error(routed_dp_rank=routed_dp_rank)
+        if runtime_error is not None:
+            return reject(runtime_error)
+        if type(epoch) is not int or not 0 <= epoch <= MAX_EPOCH:
+            return reject(
+                f"Request group epoch must be an integer between 0 and {MAX_EPOCH}"
+            )
+        if (
+            type(max_inflight) is not int
+            or not MIN_MAX_INFLIGHT <= max_inflight <= MAX_MAX_INFLIGHT
+        ):
+            return reject(
+                f"max_inflight must be an integer between "
+                f"{MIN_MAX_INFLIGHT} and {MAX_MAX_INFLIGHT}"
+            )
+        if type(close) is not bool:
+            return reject("close must be a boolean", cap=max_inflight)
+        create = group_id is None
+        if create:
+            if close:
+                return reject(
+                    "Cannot create and close a request group together",
+                    gid="",
+                    cap=max_inflight,
+                )
+            return secrets.token_hex(16), True, None
+        try:
+            RequestGroupParams(id=group_id, epoch=epoch)
+        except ValueError as exc:
+            return reject(str(exc), cap=max_inflight)
+        return group_id, False, None
+
+    async def advance_epoch(
+        self: TokenizerManager,
+        *,
+        group_id: Optional[str] = None,
+        epoch: int = 0,
+        max_inflight: int = 1,
+        close: bool = False,
+        routed_dp_rank: Optional[int] = None,
+        timeout_s: float = 10.0,
+    ) -> AdvanceEpochReqOutput:
+        self.auto_create_handle_loop()
+        resolved_group_id, create, error_output = self._validate_advance_epoch(
+            group_id=group_id,
+            epoch=epoch,
+            max_inflight=max_inflight,
+            close=close,
+            routed_dp_rank=routed_dp_rank,
+        )
+        if error_output is not None:
+            return error_output
+
+        rid = uuid.uuid4().hex
+        req = AdvanceEpochReqInput(
+            rid=rid,
+            http_worker_ipc=self.tokenizer_ipc_name,
+            group_id=resolved_group_id,
+            epoch=epoch,
+            max_inflight=max_inflight,
+            create=create,
+            close=close,
+            routed_dp_rank=routed_dp_rank,
+        )
+        future: asyncio.Future[AdvanceEpochReqOutput] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self.advance_epoch_futures[rid] = future
+        try:
+            async with asyncio.timeout(timeout_s):
+                await self._async_dispatch_to_scheduler(req)
+                return await future
+        except asyncio.TimeoutError:
+            return self._advance_epoch_error(
+                rid=rid,
+                group_id=resolved_group_id,
+                max_inflight=max_inflight,
+                message="Timed out waiting for scheduler advance_epoch acknowledgement",
+                status_code=HTTPStatus.GATEWAY_TIMEOUT,
+            )
+        except (zmq.ZMQError, OSError, RuntimeError) as exc:
+            return self._advance_epoch_error(
+                rid=rid,
+                group_id=resolved_group_id,
+                max_inflight=max_inflight,
+                message=f"Failed to dispatch advance_epoch to scheduler: {exc}",
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+        finally:
+            self.advance_epoch_futures.pop(rid, None)
 
     async def close_session(
         self: TokenizerManager,

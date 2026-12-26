@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -172,6 +173,8 @@ from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
+    AdvanceEpochReqInput,
+    AdvanceEpochReqOutput,
     AttachHiCacheStorageReqInput,
     AttachHiCacheStorageReqOutput,
     BatchTokenizedEmbeddingReqInput,
@@ -369,6 +372,14 @@ from sglang.srt.managers.scheduler_components.profiler_manager import (
 )
 from sglang.srt.managers.scheduler_components.recv_skipper import (
     SchedulerRecvSkipper,
+)
+from sglang.srt.managers.scheduler_components.request_groups import (
+    AdmitGroupDecision,
+    AdvanceEpochDecision,
+    GroupMember,
+    RequestGroupTable,
+    build_superseded_reason,
+    request_group_runtime_error,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -834,6 +845,7 @@ class Scheduler(
 
         # Init running status
         self.init_running_status()
+        self.request_groups: RequestGroupTable | None = None
         self.init_pause_state()
 
         # Init chunked prefill
@@ -2353,6 +2365,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (AdvanceEpochReqInput, self.handle_advance_epoch),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -4005,6 +4018,214 @@ class Scheduler(
         """Extension point for request-local state, including session requests."""
         return Req(*args, **kwargs)
 
+    def maybe_init_request_groups(self) -> RequestGroupTable:
+        """Allocate the epoch table only for grouped traffic."""
+        if self.request_groups is None:
+            self.request_groups = RequestGroupTable()
+        return self.request_groups
+
+    def _request_group_error(
+        self, recv_req: AdvanceEpochReqInput | TokenizedGenerateReqInput
+    ) -> str | None:
+        parallel = get_parallel()
+        error = request_group_runtime_error(
+            disagg_enabled=self.disaggregation_mode != DisaggregationMode.NULL,
+            language_only=get_disagg().language_only,
+            dllm_enabled=self.dllm_config is not None,
+            spec_enabled=not self.spec_algorithm.is_none(),
+            elastic_ep_enabled=parallel.elastic_ep_initial_size is not None,
+            tokenizer_worker_num=get_serving().tokenizer_worker_num,
+            num_dp_ranks=parallel.num_dp_ranks,
+            routed_dp_rank=recv_req.routed_dp_rank,
+        )
+        if error is not None:
+            return error
+        if parallel.num_dp_ranks > 1 and recv_req.routed_dp_rank != parallel.dp_rank:
+            return (
+                f"Request group pinned to dp_rank {recv_req.routed_dp_rank}, "
+                f"received on dp_rank {parallel.dp_rank}"
+            )
+        if recv_req.group_tick is None or recv_req.group_timestamp_ns is None:
+            return "Request group operation missing scheduler ingress timestamp"
+        if isinstance(recv_req, TokenizedGenerateReqInput) and (
+            recv_req.session_params is not None
+            or BeamCoordinator.request_beam_width(recv_req) > 1
+        ):
+            return "Request groups do not support session_params or beam search"
+        return None
+
+    def _request_group_snapshot(
+        self, group_id: str
+    ) -> tuple[set[str], list[GroupMember], list[Req]]:
+        # Batch copies can still name a row in an owner list. Req hashes by identity.
+        # Finished rows (including rank-local deferred responses) stay out of
+        # replicated membership and TTL so all TP ranks make identical decisions.
+        requests = self.collect_inflight_reqs()
+        requests.update(chain.from_iterable(self.request_lists().values()))
+        active: set[str] = set()
+        members: list[GroupMember] = []
+        pending_unfenced: list[Req] = []
+        for req in requests:
+            if req.request_group_id is None or req.finished():
+                continue
+            active.add(req.request_group_id)
+            if req is self._pending_chunked_abort_req:
+                continue
+            if isinstance(req.to_finish, FINISH_ABORT):
+                # Already aborting via an ordinary abort: do not count toward
+                # max_inflight, but still fence its unsent output if superseded.
+                if req.request_group_id == group_id and not req.suppress_unsent_output:
+                    pending_unfenced.append(req)
+                continue
+            if req.request_group_id == group_id:
+                members.append(
+                    GroupMember(
+                        rid=req.rid,
+                        epoch=req.request_group_epoch,
+                        ordinal=req.request_group_ordinal,
+                    )
+                )
+        return active, members, pending_unfenced
+
+    def _abort_group_members(
+        self,
+        group_id: str,
+        decision: AdmitGroupDecision | AdvanceEpochDecision,
+        pending_unfenced: list[Req],
+    ) -> None:
+        closed = isinstance(decision, AdvanceEpochDecision) and decision.closed
+        for req in pending_unfenced:
+            if closed or req.request_group_epoch < decision.floor_epoch:
+                req.suppress_unsent_output = True
+                if isinstance(req.to_finish, FINISH_ABORT):
+                    req.request_discard(req.to_finish)
+        reason = build_superseded_reason(
+            floor_epoch=decision.floor_epoch,
+            timestamp_ns=decision.abort_timestamp_ns,
+            closed=closed,
+        )
+        for rid in decision.victim_rids:
+            self.abort_request(
+                AbortReq(
+                    rid=rid,
+                    exact_match=True,
+                    finished_reason=reason,
+                    abort_message=reason["message"],
+                )
+            )
+        if self.deferred_responses.has_pending():
+            # Rank-local deferred outputs are cancelled strictly after the
+            # replicated group decision so TP ranks cannot diverge on capacity.
+            for req in list(self.deferred_responses.held):
+                if req.request_group_id == group_id and (
+                    closed or req.request_group_epoch < decision.floor_epoch
+                ):
+                    self.deferred_responses.held.abort(
+                        AbortReq(
+                            rid=req.rid,
+                            exact_match=True,
+                            finished_reason=reason,
+                            abort_message=reason["message"],
+                        )
+                    )
+
+    def handle_advance_epoch(
+        self, recv_req: AdvanceEpochReqInput
+    ) -> AdvanceEpochReqOutput | None:
+        """Fence earlier group members before processing the next input."""
+        error = self._request_group_error(recv_req)
+        if error:
+            decision = AdvanceEpochDecision(
+                group_id=recv_req.group_id,
+                floor_epoch=0,
+                max_inflight=recv_req.max_inflight,
+                abort_timestamp_ns=recv_req.group_timestamp_ns or 0,
+                error=error,
+                status_code=400,
+            )
+        else:
+            active, members, pending_unfenced = self._request_group_snapshot(
+                recv_req.group_id
+            )
+            decision = self.maybe_init_request_groups().advance_epoch(
+                group_id=recv_req.group_id,
+                epoch=recv_req.epoch,
+                max_inflight=recv_req.max_inflight,
+                create=recv_req.create,
+                close=recv_req.close,
+                now_tick=recv_req.group_tick,
+                timestamp_ns=recv_req.group_timestamp_ns,
+                active_group_ids=active,
+                live_members=members,
+            )
+            if decision.error is None:
+                self._abort_group_members(recv_req.group_id, decision, pending_unfenced)
+        if not is_scheduler_io_rank():
+            return None
+        return AdvanceEpochReqOutput(
+            rid=recv_req.rid,
+            http_worker_ipc=recv_req.http_worker_ipc,
+            group_id=decision.group_id,
+            floor_epoch=decision.floor_epoch,
+            max_inflight=decision.max_inflight,
+            created=decision.created,
+            advanced=decision.advanced,
+            closed=decision.closed,
+            num_aborted=len(decision.victim_rids),
+            aborted_rids=list(decision.victim_rids),
+            abort_timestamp_ns=decision.abort_timestamp_ns,
+            error=decision.error,
+            status_code=decision.status_code,
+        )
+
+    def _admit_request_group(self, recv_req: TokenizedGenerateReqInput) -> int | None:
+        group = recv_req.request_group
+        error = self._request_group_error(recv_req)
+        if error:
+            reason = FINISH_ABORT(
+                error, HTTPStatus.BAD_REQUEST, "invalid_request_group"
+            )
+        else:
+            active, members, pending_unfenced = self._request_group_snapshot(group.id)
+            decision = self.maybe_init_request_groups().admit(
+                group=group,
+                rid=recv_req.rid,
+                now_tick=recv_req.group_tick,
+                timestamp_ns=recv_req.group_timestamp_ns,
+                active_group_ids=active,
+                live_members=members,
+            )
+            if decision.admitted:
+                self._abort_group_members(group.id, decision, pending_unfenced)
+                return decision.ordinal
+            reason = FINISH_ABORT(
+                message=decision.reject_message,
+                status_code=HTTPStatus(decision.reject_status_code),
+                err_type=decision.reject_err_type,
+                superseded_by_epoch=decision.floor_epoch
+                if decision.reject_err_type == "stale_epoch"
+                else None,
+                abort_timestamp_ns=decision.abort_timestamp_ns,
+            )
+
+        req = self._create_generation_req(
+            recv_req,
+            recv_req.rid,
+            recv_req.input_text,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
+            recv_req.sampling_params,
+            return_logprob=recv_req.return_logprob,
+            stream=recv_req.stream,
+            http_worker_ipc=recv_req.http_worker_ipc,
+            time_stats=recv_req.time_stats,
+            filler_seed=recv_req.filler_seed,
+        )
+        req.tokenizer = self.tokenizer
+        prepare_abort(req, reason.message, reason.status_code)
+        req.finish_outside_step(reason)
+        self.request_retirer.retire_unadmitted(req)
+        return None
+
     def handle_generate_request(
         self,
         recv_req: TokenizedGenerateReqInput,
@@ -4031,6 +4252,10 @@ class Scheduler(
         batch_ingress = self._can_batch_linker_ingress_request(recv_req)
         if not batch_ingress:
             self._flush_linker_ingress_batch()
+        if recv_req.request_group is not None:
+            group_ordinal = self._admit_request_group(recv_req)
+            if group_ordinal is None:
+                return
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -4103,6 +4328,10 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            if recv_req.request_group is not None:
+                req.request_group_id = recv_req.request_group.id
+                req.request_group_epoch = recv_req.request_group.epoch
+                req.request_group_ordinal = group_ordinal
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -4623,6 +4852,7 @@ class Scheduler(
         sampling = recv_req.sampling_params
         return not (
             is_health_check_generate_req(recv_req)
+            or recv_req.request_group is not None
             or recv_req.session_params is not None
             # Without the session radix cache, a valid top-level ID only tags
             # inserts and KV events. It does not change the prefix match.
@@ -5233,6 +5463,8 @@ class Scheduler(
         sent_reason = req.discard_output_reason or abort_reason
         reason = sent_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
+        if sent_reason is not None:
+            req.finish_outside_step(sent_reason)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.clear_requested_finish()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -7963,7 +8195,12 @@ class Scheduler(
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.
             self.request_retirer.abort(
-                req, finished_reason=recv_req.finished_reason, checkpoint=is_decode
+                req,
+                reason=self._abort_reason(recv_req)
+                if recv_req.rid == req.rid
+                else None,
+                finished_reason=recv_req.finished_reason,
+                checkpoint=is_decode,
             )
             logger.debug(f"Abort queued request. {req.rid=}")
 
@@ -7977,35 +8214,53 @@ class Scheduler(
                     # Matched by prefix only: the reason belongs to another
                     # request, so keep whatever this one already recorded.
                     return
-                reason = recv_req.finished_reason
-                self._pending_chunked_abort_reason = reason and FINISH_ABORT(
-                    message=reason.get("message"),
-                    status_code=reason.get("status_code"),
-                )
+                if self._pending_chunked_abort_reason is None:
+                    self._pending_chunked_abort_reason = self._abort_reason(recv_req)
+
+    @staticmethod
+    def _abort_reason(recv_req: AbortReq) -> FINISH_ABORT | None:
+        if recv_req.finished_reason is not None:
+            return FINISH_ABORT.from_json(recv_req.finished_reason)
+        if recv_req.abort_message:
+            return FINISH_ABORT(recv_req.abort_message, HTTPStatus.SERVICE_UNAVAILABLE)
+        return None
 
     def abort_request(self, recv_req: AbortReq):
         # Encoder waiters were already aborted in arrival order by
         # mm_receiver.process_waiting_requests; scanning them again here would
         # also hit requests that arrived after this AbortReq.
+        reason = self._abort_reason(recv_req) or FINISH_ABORT()
+        superseded = reason.is_superseded()
         for request_list in self.request_lists().values():
+            if superseded and request_list.kind == ListKind.GRAMMAR:
+                # Cancel the grammar future and retire directly without rewriting
+                # the prompt to the one-token error stub.
+                for req in [r for r in request_list if recv_req.matches(r.rid)]:
+                    self.grammar_manager.cancel_req_future(req)
+                    self.request_retirer.abort(
+                        req, reason=reason, finished_reason=recv_req.finished_reason
+                    )
+                continue
             request_list.abort(recv_req)
 
-        # Delete requests in the running batch
-        for req in self.collect_inflight_reqs():
-            if not req.finished() and recv_req.matches(req.rid):
-                # A running request is finished through `request_finish` and
-                # still runs one decode forward pass.
-                # Then we reuse all existing code to clean up the KV cache allocation.
-                logger.debug(f"Abort running request. {req.rid=}")
-                if recv_req.abort_message:
-                    # Timeout aborts carry an SLA message + 503 for the client.
-                    req.request_finish(
-                        FINISH_ABORT(
-                            recv_req.abort_message, HTTPStatus.SERVICE_UNAVAILABLE
-                        )
-                    )
-                else:
-                    req.request_finish(FINISH_ABORT())
+        inflight = self.collect_inflight_reqs()
+        if superseded:
+            inflight.update(self.prefill_launched_reqs)
+            inflight.update(self.running_reqs)
+        for req in inflight:
+            if req.finished() or not recv_req.matches(req.rid):
+                continue
+            if isinstance(req.to_finish, FINISH_ABORT):
+                if superseded and not req.suppress_unsent_output:
+                    req.suppress_unsent_output = True
+                    req.request_discard(req.to_finish)
+                continue
+            # In-flight rows must reach their normal release boundary.
+            logger.debug(f"Abort running request. {req.rid=}")
+            req.request_finish(reason)
+            if superseded:
+                req.request_discard(reason)
+                req.suppress_unsent_output = True
 
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")

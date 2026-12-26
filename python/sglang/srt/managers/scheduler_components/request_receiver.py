@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
+import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
@@ -23,6 +24,7 @@ from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     AbortReq,
+    AdvanceEpochReqInput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     CheckpointReqInput,
@@ -416,6 +418,7 @@ class SchedulerRequestReceiver:
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
                     AbortReq,
+                    AdvanceEpochReqInput,
                 ),
             ) or (
                 isinstance(req, (FlushCacheReqInput, CheckpointReqInput))
@@ -427,6 +430,14 @@ class SchedulerRequestReceiver:
         return work_reqs, control_reqs
 
 
+def _stamp_group_clock(
+    req: TokenizedGenerateReqInput | AdvanceEpochReqInput,
+) -> None:
+    # Every rank must make the same lease-expiry decision, including at the TTL boundary.
+    req.group_tick = time.monotonic()
+    req.group_timestamp_ns = time.monotonic_ns()
+
+
 def _draw_filler_seeds(recv_reqs: List) -> None:
     """Give each generate request a filler seed no client can predict or set."""
     for req in recv_reqs:
@@ -434,11 +445,16 @@ def _draw_filler_seeds(recv_reqs: List) -> None:
             tokenized_reqs = [req]
         elif isinstance(req, BatchTokenizedGenerateReqInput):
             tokenized_reqs = req.batch
+        elif isinstance(req, AdvanceEpochReqInput):
+            _stamp_group_clock(req)
+            continue
         else:
             continue
         for tokenized_req in tokenized_reqs:
             # The seeded samplers hash each seed as uint64; any int64 works.
             tokenized_req.filler_seed = secrets.randbits(63)
+            if tokenized_req.request_group is not None:
+                _stamp_group_clock(tokenized_req)
 
 
 def _broadcast_via_exchange(

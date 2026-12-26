@@ -38,6 +38,10 @@ class FakeReq(SimpleNamespace):
     session = None
     eviction_request = None
     to_finish = None
+    request_group_id = None
+    request_group_epoch = None
+    request_group_ordinal = None
+    suppress_unsent_output = False
     inflight_steps = 0
     media_prefix_identity = EMPTY_MEDIA_PREFIX
     spec_target_only_ct = 0

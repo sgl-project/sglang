@@ -42,6 +42,7 @@ def _request():
     return MagicMock(
         session_params=None,
         session_id=None,
+        request_group=None,
         input_embeds=None,
         bootstrap_port=1,
         pp_prefetch_ticketed=False,

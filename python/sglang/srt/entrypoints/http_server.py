@@ -73,7 +73,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, SkipValidation, ValidationError
+from pydantic import BaseModel, SkipValidation, StrictBool, StrictInt, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import (
@@ -1817,6 +1817,52 @@ async def abort_request(obj: Annotated[AbortRequest, Body()], request: Request):
             rid=obj.rid or "", abort_all=obj.abort_all
         )
         return Response(status_code=200)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+class AdvanceEpochRequest(BaseModel, extra="forbid"):
+    id: Optional[str] = None
+    epoch: StrictInt = 0
+    max_inflight: StrictInt = 1
+    close: StrictBool = False
+    routed_dp_rank: Optional[StrictInt] = None
+
+
+@app.post("/advance_epoch")
+async def advance_epoch(obj: Annotated[AdvanceEpochRequest, Body()], request: Request):
+    """Create, advance, or close a request-group epoch fence."""
+    try:
+        result = await _global_state.tokenizer_manager.advance_epoch(
+            group_id=obj.id,
+            epoch=obj.epoch,
+            max_inflight=obj.max_inflight,
+            close=obj.close,
+            routed_dp_rank=obj.routed_dp_rank,
+        )
+        if result.error is not None:
+            return ORJSONResponse(
+                {
+                    "error": result.error,
+                    "id": result.group_id,
+                    "epoch": result.floor_epoch,
+                },
+                status_code=result.status_code or HTTPStatus.BAD_REQUEST,
+            )
+        return ORJSONResponse(
+            {
+                "id": result.group_id,
+                "epoch": result.floor_epoch,
+                "max_inflight": result.max_inflight,
+                "created": result.created,
+                "advanced": result.advanced,
+                "closed": result.closed,
+                "num_aborted": result.num_aborted,
+                "aborted_rids": result.aborted_rids,
+                "abort_timestamp_ns": result.abort_timestamp_ns,
+            },
+            status_code=HTTPStatus.OK,
+        )
     except Exception as e:
         return _create_error_response(e)
 

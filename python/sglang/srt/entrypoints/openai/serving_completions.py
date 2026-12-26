@@ -114,6 +114,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
         # Resolve LoRA adapter from model parameter or explicit lora_path
         lora_path = self._resolve_lora_path(request.model, request.lora_path)
+        if request.request_group is not None and request.session_params is not None:
+            raise ValueError("request_group cannot be combined with session_params")
 
         adapted_request = GenerateReqInput(
             **prompt_kwargs,
@@ -135,6 +137,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
             return_prompt_token_ids=request.return_token_ids,
             rid=request.rid,
             session_id=request.session_id,
+            request_group=request.request_group,
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             priority=request.priority,

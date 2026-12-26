@@ -1540,15 +1540,20 @@ class SchedulerBatchResultProcessor:
             row_output_ids = output_ids[i]
 
             req.time_stats.set_last_decode_finish_time()
-            sampling_mask_finish_reason = None
-            if req.return_sampling_mask:
+            discard_finish_reason = (
+                req.to_finish
+                if isinstance(req.to_finish, FINISH_ABORT)
+                and (req.suppress_unsent_output or req.to_finish.is_superseded())
+                else None
+            )
+            if discard_finish_reason is None and req.return_sampling_mask:
                 statuses = logits_output.next_token_sampling_mask_status
                 status = None if statuses is None else statuses[i]
-                sampling_mask_finish_reason = self.get_sampling_mask_finish_reason(
+                discard_finish_reason = self.get_sampling_mask_finish_reason(
                     status=status
                 )
-            if sampling_mask_finish_reason is not None:
-                req.request_finish(sampling_mask_finish_reason)
+            if discard_finish_reason is not None:
+                req.request_finish(discard_finish_reason)
                 new_accept_len = 0
             else:
                 req.output_ids.extend(row_output_ids)
@@ -1559,7 +1564,7 @@ class SchedulerBatchResultProcessor:
             # A grammar-rejected non-spec row commits nothing: its KV is one slot
             # longer than its tokens under overlap, so no checkpoint.
             grammar_rejected = not is_spec and result.grammar_rejected_rows[i]
-            if sampling_mask_finish_reason is not None or grammar_rejected:
+            if discard_finish_reason is not None or grammar_rejected:
                 if grammar_rejected:
                     req.grammar.finished = req.finished()
                 num_uncommitted_tokens += (

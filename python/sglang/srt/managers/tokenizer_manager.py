@@ -120,6 +120,7 @@ from sglang.srt.managers.io_struct import (
     AbortConsumedReq,
     AbortReq,
     ActiveRanksOutput,
+    AdvanceEpochReqOutput,
     BaseBatchReq,
     BaseReq,
     BatchEmbeddingOutput,
@@ -175,6 +176,10 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
     get_request_return_hidden_states_mode,
+)
+from sglang.srt.managers.scheduler_components.request_groups import (
+    parse_request_group,
+    request_group_runtime_error,
 )
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
 from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
@@ -1211,6 +1216,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Session
         self.session_futures = {}  # session_id -> asyncio event
+        self.advance_epoch_futures: Dict[
+            str, asyncio.Future[AdvanceEpochReqOutput]
+        ] = {}
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
@@ -1396,6 +1404,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (AbortReq, self._handle_abort_req),
                 (AbortBroadcastReq, self._handle_abort_broadcast),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
+                (AdvanceEpochReqOutput, self._handle_advance_epoch_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
                     self._handle_update_weights_from_disk_req_output,
@@ -1467,6 +1476,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
         self._validate_routed_dp_rank(obj)
+        if isinstance(obj, GenerateReqInput) and obj.request_group is not None:
+            group_error = self._request_group_runtime_error(
+                routed_dp_rank=obj.routed_dp_rank
+            )
+            if group_error is not None:
+                raise ValueError(group_error)
 
         self._init_req_state(obj, request)
         request_states = {
@@ -2803,6 +2818,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )
+            request_group = (
+                parse_request_group(obj.request_group)
+                if obj.request_group is not None
+                else None
+            )
 
             bootstrap_room = obj.bootstrap_room
             # Neither has a decode that would look the room up.
@@ -2879,6 +2899,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                request_group=request_group,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -3793,6 +3814,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             out["meta_info"] = meta_info
         return out
 
+    def _request_group_runtime_error(
+        self, *, routed_dp_rank: Optional[int]
+    ) -> Optional[str]:
+        disagg = get_disagg()
+        parallel = get_parallel()
+        return request_group_runtime_error(
+            disagg_enabled=self.disaggregation_mode != DisaggregationMode.NULL,
+            language_only=disagg.language_only,
+            dllm_enabled=get_exec().dllm.dllm_algorithm is not None,
+            spec_enabled=bool(get_spec().speculative_algorithm),
+            elastic_ep_enabled=parallel.elastic_ep_initial_size is not None,
+            tokenizer_worker_num=get_serving().tokenizer_worker_num,
+            num_dp_ranks=parallel.num_dp_ranks,
+            routed_dp_rank=routed_dp_rank,
+            is_single_token_read=self.is_single_token_read,
+        )
+
+    @staticmethod
+    def _normalize_abort_status_code(finish_reason: Any) -> None:
+        # MsgPack decodes HTTPStatus to plain int; restore enum for OpenAI checks.
+        if not isinstance(finish_reason, dict) or finish_reason.get("type") != "abort":
+            return
+        status_code = finish_reason.get("status_code")
+        if type(status_code) is int:
+            try:
+                finish_reason["status_code"] = HTTPStatus(status_code)
+            except ValueError:
+                pass
+
     async def _handle_abort_finish_reason(
         self,
         out: dict,
@@ -3802,6 +3852,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Returns the output dict to yield (stream abort), None for normal flow;
         raises ValueError/HTTPException for non-stream aborts."""
         finish_reason = out["meta_info"]["finish_reason"]
+        self._normalize_abort_status_code(finish_reason)
 
         status_code = finish_reason.get("status_code")
         if (
@@ -4822,9 +4873,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Build meta_info and return value
+            finish_reason = recv_obj.finished_reasons[i]
+            self._normalize_abort_status_code(finish_reason)
             meta_info = {
                 "id": rid,
-                "finish_reason": recv_obj.finished_reasons[i],
+                "finish_reason": finish_reason,
                 "prompt_tokens": request_stats.prompt_tokens,
                 "weight_version": self.config_value("weight_version"),
                 "num_retractions": request_stats.retraction_count,
@@ -5954,7 +6007,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "message": abort_message,
         }
         if recv_obj.finished_reason:
-            finish_reason = recv_obj.finished_reason
+            finish_reason = dict(recv_obj.finished_reason)
+        self._normalize_abort_status_code(finish_reason)
         meta_info = {
             "id": recv_obj.rid,
             "finish_reason": finish_reason,
@@ -5963,6 +6017,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         }
         is_generate = isinstance(state.obj, GenerateReqInput)
         is_stream = is_generate and state.obj.stream
+        superseded_incremental = (
+            is_stream
+            and self.incremental_streaming_output
+            and finish_reason.get("err_type") in ("superseded", "group_closed")
+        )
         # The scheduler echoes an abort only for a request that holds no KV
         # (queued, retracted or mid-chunk), so the routed experts of the tokens
         # it produced are gone. A non-streaming reply then carries no output
@@ -6021,7 +6080,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     meta_info["output_token_sampling_mask_length"] = 0
         meta_info["completion_tokens"] = len(output_ids)
-        if is_stream and self.incremental_streaming_output:
+        if superseded_incremental:
+            _slice_streaming_output_meta_info(meta_info, state.last_output_offset)
+            text, output_ids = "", []
+        elif is_stream and self.incremental_streaming_output:
             output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
         out = {
             "text": text,
@@ -6326,6 +6388,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
         if not future.done():
             future.set_result(recv_obj.session_id if recv_obj.success else None)
+
+    def _handle_advance_epoch_req_output(self, recv_obj: AdvanceEpochReqOutput):
+        future = self.advance_epoch_futures.get(recv_obj.rid)
+        if future is None:
+            logger.warning(
+                "Advance epoch response arrived after waiter cleanup: %s",
+                recv_obj.rid,
+            )
+            return
+        if not future.done():
+            future.set_result(recv_obj)
 
     def _handle_update_weights_from_disk_req_output(self, recv_obj):
         if self.model_update_expected_workers == 1:

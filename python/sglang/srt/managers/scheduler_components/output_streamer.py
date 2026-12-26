@@ -630,6 +630,9 @@ class _GenerationStreamAccumulator:
         )
         # Exclude the tokens after stop condition
         output_ids_ = req.output_ids_through_stop
+        fenced_terminal = req.finished() and req.suppress_unsent_output
+        if fenced_terminal:
+            output_ids_ = output_ids_[:send_token_offset]
         self.output_ids_flat.extend(output_ids_[send_token_offset:])
         self.output_ids_offsets.append(len(self.output_ids_flat))
         req.send_token_offset = len(output_ids_)
@@ -795,7 +798,9 @@ class _GenerationStreamAccumulator:
 
             if req.return_logprob:
                 logprob_end = (
-                    len(output_ids_) if req.is_retracted else max(len(output_ids_), 1)
+                    len(output_ids_)
+                    if req.is_retracted or fenced_terminal
+                    else max(len(output_ids_), 1)
                 )
                 self.output_token_logprobs_val.append(
                     req.logprob.output_token_logprobs_val[
@@ -838,7 +843,10 @@ class _GenerationStreamAccumulator:
 
         if self.return_sampling_mask:
             if req.return_sampling_mask:
-                self.output_token_sampling_mask.append(req.sampling_mask_rows.take())
+                rows = req.sampling_mask_rows.take()
+                self.output_token_sampling_mask.append(
+                    None if fenced_terminal else rows
+                )
             else:
                 self.output_token_sampling_mask.append(None)
 
@@ -848,13 +856,17 @@ class _GenerationStreamAccumulator:
                     # Collection keeps this list bounded to the final valid
                     # accepted token, including speculative verify overshoot.
                     self.output_hidden_states.append(
-                        req.hidden_states[-1] if req.hidden_states else None
+                        None
+                        if fenced_terminal
+                        else (req.hidden_states[-1] if req.hidden_states else None)
                     )
                 else:
                     # Mirror output_ids_through_stop: spec verify steps can
                     # overshoot finished_len.
                     hs = req.hidden_states
-                    if req.finished_len is not None:
+                    if fenced_terminal:
+                        hs = hs[: len(output_ids_)]
+                    elif req.finished_len is not None:
                         hs = hs[: req.finished_len]
                     self.output_hidden_states.append(hs)
             else:

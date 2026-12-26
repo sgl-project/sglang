@@ -426,6 +426,11 @@ class Req(ReqDllmMixin):
     ):
         # Input and output info
         self.rid = rid
+        self.request_group_id: str | None = None
+        self.request_group_epoch: int | None = None
+        self.request_group_ordinal: int | None = None
+        # Limits terminal output serialization without shrinking owned_kv_len().
+        self.suppress_unsent_output: bool = False
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
@@ -1666,6 +1671,10 @@ class Req(ReqDllmMixin):
 
     def request_finish(self, reason: BaseFinishReason) -> None:
         """Finish with reason at the request's next commit."""
+        if isinstance(self.to_finish, FINISH_ABORT) and isinstance(
+            reason, FINISH_ABORT
+        ):
+            return
         self.to_finish = reason
 
     def request_discard(self, reason: FINISH_ABORT) -> None:

@@ -191,15 +191,19 @@ class GrammarManager:
             )
         return data
 
+    def cancel_req_future(self, req: Req) -> None:
+        if isinstance(req.grammar, futures.Future) and req.grammar:
+            self._resolved_futures.pop(req.grammar, None)
+            req.grammar.cancel()
+        req.grammar = None
+
     def _abort(self, recv_req: AbortReq) -> None:
         # An aborted request still runs one prefill pass, which
         # `set_finish_with_abort` cuts to one token.
         for req in self.grammar_queue:
             if recv_req.matches(req.rid):
                 logger.debug(f"Abort grammar queue request. {req.rid=}")
-                if isinstance(req.grammar, futures.Future) and req.grammar:
-                    self._resolved_futures.pop(req.grammar, None)
-                    req.grammar.cancel()
+                self.cancel_req_future(req)
                 req.set_finish_with_abort("Aborted by AbortReq.")
 
     def _get_request_thinking_budget(self, req: Req) -> int | None:

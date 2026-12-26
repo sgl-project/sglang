@@ -495,6 +495,7 @@ class Engine(EngineScoreMixin, EngineBase):
         session_params: Optional[Dict] = None,
         priority: Optional[int] = None,
         session_id: Optional[str] = None,
+        request_group: Optional[Dict[str, Any]] = None,
         *,
         cache_salt: Optional[Union[List[str], str]] = None,
     ) -> Union[Dict, Iterator[Dict]]:
@@ -536,6 +537,7 @@ class Engine(EngineScoreMixin, EngineBase):
             rid=rid,
             session_id=session_id,
             session_params=session_params,
+            request_group=request_group,
             priority=priority,
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
@@ -606,6 +608,7 @@ class Engine(EngineScoreMixin, EngineBase):
         session_params: Optional[Dict] = None,
         priority: Optional[int] = None,
         session_id: Optional[str] = None,
+        request_group: Optional[Dict[str, Any]] = None,
         *,
         cache_salt: Optional[Union[List[str], str]] = None,
     ) -> Union[Dict, AsyncIterator[Dict]]:
@@ -647,6 +650,7 @@ class Engine(EngineScoreMixin, EngineBase):
             rid=rid,
             session_id=session_id,
             session_params=session_params,
+            request_group=request_group,
             priority=priority,
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
@@ -1707,6 +1711,70 @@ class Engine(EngineScoreMixin, EngineBase):
         """
         obj = CloseSessionReqInput(session_id=session_id)
         self.loop.run_until_complete(self.tokenizer_manager.close_session(obj, None))
+
+    @staticmethod
+    def _format_advance_epoch_output(result) -> Dict[str, Any]:
+        if result.error is not None:
+            raise ValueError(result.error)
+        return {
+            "id": result.group_id,
+            "epoch": result.floor_epoch,
+            "max_inflight": result.max_inflight,
+            "created": result.created,
+            "advanced": result.advanced,
+            "closed": result.closed,
+            "num_aborted": result.num_aborted,
+            "aborted_rids": result.aborted_rids,
+            "abort_timestamp_ns": result.abort_timestamp_ns,
+        }
+
+    def advance_epoch(
+        self,
+        group_id: Optional[str] = None,
+        epoch: int = 0,
+        max_inflight: int = 1,
+        close: bool = False,
+        routed_dp_rank: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Create, advance, or close a request-group epoch fence."""
+        if self.tokenizer_manager is None:
+            raise NotImplementedError(
+                "advance_epoch is not supported with the embedded Rust server"
+            )
+        routed_dp_rank = self._resolve_routed_dp_rank(routed_dp_rank)
+        result = self.loop.run_until_complete(
+            self.tokenizer_manager.advance_epoch(
+                group_id=group_id,
+                epoch=epoch,
+                max_inflight=max_inflight,
+                close=close,
+                routed_dp_rank=routed_dp_rank,
+            )
+        )
+        return self._format_advance_epoch_output(result)
+
+    async def async_advance_epoch(
+        self,
+        group_id: Optional[str] = None,
+        epoch: int = 0,
+        max_inflight: int = 1,
+        close: bool = False,
+        routed_dp_rank: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Async version of `advance_epoch`."""
+        if self.tokenizer_manager is None:
+            raise NotImplementedError(
+                "advance_epoch is not supported with the embedded Rust server"
+            )
+        routed_dp_rank = self._resolve_routed_dp_rank(routed_dp_rank)
+        result = await self.tokenizer_manager.advance_epoch(
+            group_id=group_id,
+            epoch=epoch,
+            max_inflight=max_inflight,
+            close=close,
+            routed_dp_rank=routed_dp_rank,
+        )
+        return self._format_advance_epoch_output(result)
 
     def start_profile(self, **kwargs):
         req = ProfileReq(req_type=ProfileReqType.START_PROFILE, **kwargs)

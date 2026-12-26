@@ -395,6 +395,7 @@ class CompletionRequest(PDRoutingFields):
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
     session_id: Optional[str] = None
     session_params: Optional[Dict] = None
+    request_group: Optional[Dict[str, Any]] = None
     response_format: Optional[Union[ResponseFormat, StructuralTagResponseFormat]] = None
     custom_params: Optional[Dict] = None
     custom_logit_processor: Optional[str] = None
@@ -1153,6 +1154,7 @@ class ChatCompletionRequest(PDRoutingFields):
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
     session_id: Optional[str] = None
     session_params: Optional[Dict] = None
+    request_group: Optional[Dict[str, Any]] = None
     separate_reasoning: bool = True
     stream_reasoning: bool = True
     chat_template_kwargs: Optional[Dict] = None

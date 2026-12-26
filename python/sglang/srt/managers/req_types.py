@@ -12,6 +12,7 @@ import logging
 import math
 from array import array
 from functools import cached_property, lru_cache
+from http import HTTPStatus
 from typing import (
     Any,
     Callable,
@@ -773,19 +774,53 @@ class FINISH_LENGTH(BaseFinishReason):
 
 
 class FINISH_ABORT(BaseFinishReason):
-    def __init__(self, message=None, status_code=None, err_type=None):
+    def __init__(
+        self,
+        message=None,
+        status_code=None,
+        err_type=None,
+        *,
+        superseded_by_epoch: int | None = None,
+        abort_timestamp_ns: int | None = None,
+    ):
         super().__init__()
         self.message = message or "Aborted"
         self.status_code = status_code
         self.err_type = err_type
+        self.superseded_by_epoch = superseded_by_epoch
+        self.abort_timestamp_ns = abort_timestamp_ns
+
+    def is_superseded(self) -> bool:
+        return self.err_type in ("superseded", "group_closed")
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> FINISH_ABORT:
+        status_code = data.get("status_code")
+        if type(status_code) is int:
+            try:
+                status_code = HTTPStatus(status_code)
+            except ValueError:
+                pass
+        return cls(
+            message=data.get("message"),
+            status_code=status_code,
+            err_type=data.get("err_type"),
+            superseded_by_epoch=data.get("superseded_by_epoch"),
+            abort_timestamp_ns=data.get("abort_timestamp_ns"),
+        )
 
     def to_json(self):
-        return {
+        data = {
             "type": "abort",
             "message": self.message,
             "status_code": self.status_code,
             "err_type": self.err_type,
         }
+        if self.superseded_by_epoch is not None:
+            data["superseded_by_epoch"] = self.superseded_by_epoch
+        if self.abort_timestamp_ns is not None:
+            data["abort_timestamp_ns"] = self.abort_timestamp_ns
+        return data
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

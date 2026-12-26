@@ -65,6 +65,10 @@ from sglang.srt.managers.req_types import (
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
 )
+from sglang.srt.managers.scheduler_components.request_groups import (
+    RequestGroupParams,
+    parse_request_group,
+)
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.mm_utils import batch_single_media_input, has_valid_data
 from sglang.srt.multimodal.modality import Modality
@@ -260,6 +264,7 @@ class GenerateReqInput:
     # Stable identity shared by requests in the same session. Unlike
     # session_params, this does not alter or reconstruct the prompt.
     session_id: Optional[str] = field(default=None, kw_only=True)
+    request_group: dict[str, Any] | None = field(default=None, kw_only=True)
     # The input prompt. It can be a single prompt or a batch of prompts.
     text: Optional[Union[List[str], str]] = None
     # The token ids for text.
@@ -550,6 +555,18 @@ class GenerateReqInput:
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
+        if self.request_group is not None:
+            parse_request_group(self.request_group)
+            if self.session_params is not None:
+                raise ValueError("request_group cannot be combined with session_params")
+            if (
+                not self.is_single
+                or self.parallel_sample_num != 1
+                or self._sampling_params_beam_width() > 1
+            ):
+                raise ValueError(
+                    "request_group requires one prompt, n=1 and no beam search"
+                )
         if self.decision_layout is not None:
             if self.parallel_sample_num != 1:
                 raise ValueError("decision_layout does not support parallel sampling")
@@ -1436,6 +1453,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
+    request_group: RequestGroupParams | None = None
+    group_tick: float | None = None
+    group_timestamp_ns: int | None = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
@@ -2951,6 +2971,31 @@ class ConfigureLoggingReq(BaseReq, kw_only=True):
     dump_requests_threshold: Optional[int] = None
     crash_dump_folder: Optional[str] = None
     dump_requests_exclude_meta_keys: Optional[List[str]] = None
+
+
+class AdvanceEpochReqInput(BaseReq, kw_only=True):
+    group_id: str
+    epoch: int
+    max_inflight: int = 1
+    create: bool = False
+    close: bool = False
+    routed_dp_rank: int | None = None
+    group_tick: float | None = None
+    group_timestamp_ns: int | None = None
+
+
+class AdvanceEpochReqOutput(BaseReq, kw_only=True):
+    group_id: str
+    floor_epoch: int
+    max_inflight: int
+    created: bool = False
+    advanced: bool = False
+    closed: bool = False
+    num_aborted: int = 0
+    aborted_rids: list[str] = []
+    abort_timestamp_ns: int | None = None
+    error: str | None = None
+    status_code: int | None = None
 
 
 class OpenSessionReqInput(BaseReq, kw_only=True):
