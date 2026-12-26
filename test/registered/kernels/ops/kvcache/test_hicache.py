@@ -962,7 +962,10 @@ def test_hybrid_draft_restores_full_and_swa_layers():
         token_to_kv_pool_class=MHATokenToKVPool,
     )
     target_swa = SimpleNamespace(
-        size=POOL_SIZE // 2, page_size=PAGE_SIZE, layout="page_first"
+        size=POOL_SIZE // 2,
+        page_size=PAGE_SIZE,
+        layout="page_first",
+        bind_draft_swa_sidecar=lambda draft_swa_host_pool: None,
     )
     tree_cache = SimpleNamespace(
         cache_controller=SimpleNamespace(
