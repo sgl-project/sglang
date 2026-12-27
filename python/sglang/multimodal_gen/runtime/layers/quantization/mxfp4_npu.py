@@ -35,15 +35,30 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 _is_npu = current_platform.is_npu()
 
 if _is_npu:
+    import torch_npu
     from sgl_kernel_npu.operators import data_move as npu_data_move_ops
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
     from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 logger = init_logger(__name__)
+_FRACTAL_NZ = 29
+
+
+def _to_nz(weight: torch.Tensor) -> torch.Tensor:
+    packed = weight.view(torch.int8)
+    # Layerwise prefetch can return a contiguous slice with a nonzero offset.
+    # npu_format_cast carries that offset into its smaller output storage.
+    if packed.storage_offset() != 0:
+        packed = packed.clone()
+    return npu_data_move_ops.format_cast(
+        packed, _FRACTAL_NZ, customize_dtype=torch.int8
+    )
 
 
 class NPUMXFP4Config(QuantizationConfig):
     """Config for online MXFP4 quantization on NPU (Diffusion)."""
+
+    quantize_weights_on_load = True
 
     @classmethod
     def get_name(cls) -> str:
@@ -139,9 +154,7 @@ class NPUMXFP4DiffusionLinearMethod(LinearMethodBase):
         )
 
         # npu_dual_level_quant_matmul requires x2 (weight) in FRACTAL_NZ format.
-        qw = npu_data_move_ops.format_cast(
-            qw.view(torch.int8), 29, customize_dtype=torch.int8
-        )
+        qw = _to_nz(qw)
 
         # x2Level0Scale must be [in/level0_block_size, out] — transpose from
         # the [out, in/level0_block_size] shape returned by the quant op.
@@ -170,6 +183,12 @@ class NPUMXFP4DiffusionLinearMethod(LinearMethodBase):
         qx, act_l0_scale, act_l1_scale = npu_quant_ops.dynamic_dual_level_mx_quant(
             x_2d, smooth_scale=None
         )
+
+        # CPU offload preserves the packed bytes but loses FRACTAL_NZ.
+        # Keep the Parameter tracked by the offloader and reuse the converted
+        # storage until the next prefetch replaces it with an ND buffer.
+        if torch_npu.get_npu_format(layer.weight) != _FRACTAL_NZ:
+            layer.weight.data = _to_nz(layer.weight.data)
 
         # Dual-level MXFP4 matmul
         # Arg order: act_quant, weight_quant, act_l0_scale, weight_dual_scale,
