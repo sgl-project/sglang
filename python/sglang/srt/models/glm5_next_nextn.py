@@ -17,7 +17,9 @@ import logging
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils.aiter import aiter_moe_advertises_block_fp8_clamp
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +59,19 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         if not _is_gfx95:
             return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
-        return Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
+        reason = Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
             hf_config, quant_config
         )
+        if reason is not None:
+            return reason
+        # The target's gate skips the clamp check for Quark MXFP4, but that
+        # checkpoint keeps the draft layer's experts in block FP8.
+        if get_parallel().tp_size == 2 and not aiter_moe_advertises_block_fp8_clamp():
+            return (
+                "HIP shared experts fusion of the NextN draft at TP2 requires an "
+                "AITER build that advertises a block-FP8 clamp at swiglu_limit."
+            )
+        return None
 
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:

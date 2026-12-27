@@ -565,27 +565,55 @@ class TestGlm5NextNextNGate(_FusionGateCase):
     def _quant(self):
         return TestGlm5NextGate._fp8(self, can_fuse_shared_expert=lambda: True)
 
-    def _draft_reason(self, *, gfx950, tp_size=4):
+    def _draft_reason(self, *, gfx950, tp_size=4, quant=None, aiter_clamps=True):
         import sglang.srt.models.glm5_next as glm5_next
         import sglang.srt.models.glm5_next_nextn as glm5_next_nextn
 
         self._seed()
-        config = self._config(architectures=["Glm5NextForConditionalGeneration"])
+        config = self._config(
+            architectures=["Glm5NextForConditionalGeneration"], num_hidden_layers=45
+        )
+        probe = "aiter_moe_advertises_block_fp8_clamp"
         with (
             unittest.mock.patch.object(glm5_next, "_is_cuda", False),
             unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True),
+            unittest.mock.patch.object(glm5_next, probe, return_value=aiter_clamps),
             unittest.mock.patch.object(glm5_next_nextn, "_is_gfx95", gfx950),
+            unittest.mock.patch.object(
+                glm5_next_nextn, probe, return_value=aiter_clamps
+            ),
         ):
             return self._reason(
                 glm5_next_nextn.Glm5NextForConditionalGenerationNextN,
                 config,
-                self._quant(),
+                quant or self._quant(),
                 tp_size=tp_size,
             )
 
     def test_draft_fuses_on_gfx950_only_where_the_target_does(self):
         self.assertIsNone(self._draft_reason(gfx950=True, tp_size=4))
         self.assertIn("TP2, TP4 and TP8", self._draft_reason(gfx950=True, tp_size=1))
+
+    def test_draft_at_tp2_needs_an_advertised_aiter_clamp(self):
+        """The Quark MXFP4 checkpoint keeps the draft layer in block FP8, so at
+        TP2 the draft needs AITER's clamp where the MXFP4 target does not."""
+        quark = TestGlm5NextGate._quark(self)
+        for name, quant in {"block-fp8": self._quant(), "quark": quark}.items():
+            for tp_size in (2, 4, 8):
+                for aiter_clamps in (True, False):
+                    with self.subTest(
+                        format=name, tp_size=tp_size, aiter_clamps=aiter_clamps
+                    ):
+                        reason = self._draft_reason(
+                            gfx950=True,
+                            tp_size=tp_size,
+                            quant=quant,
+                            aiter_clamps=aiter_clamps,
+                        )
+                        if tp_size == 2 and not aiter_clamps:
+                            self.assertIn("swiglu_limit", reason or "")
+                        else:
+                            self.assertIsNone(reason)
 
     def test_draft_keeps_the_deepseek_gate_off_gfx950(self):
         self.assertIn(
