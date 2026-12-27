@@ -48,7 +48,6 @@ class TestAllValidKeyMask(unittest.TestCase):
         torch.manual_seed(0)
         obj = USPAttention.__new__(USPAttention)
         obj.causal = False
-        obj.is_cross_attention = False
         # sm100 default: the masked varlen fast path only serves FA
         obj.backend = AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
         obj.softmax_scale = 8**-0.5

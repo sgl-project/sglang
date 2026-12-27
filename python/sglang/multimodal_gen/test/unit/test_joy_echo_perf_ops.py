@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -129,7 +131,12 @@ def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
             DynamicCudnnSDPAImpl as VarlenImpl,
         )
 
-    impl = VarlenImpl(num_heads=8, head_size=64, causal=False, softmax_scale=64**-0.5)
+    layer = SimpleNamespace(
+        attn_impl=VarlenImpl(
+            num_heads=8, head_size=64, causal=False, softmax_scale=64**-0.5
+        ),
+        is_cross_attention=True,
+    )
 
     batch = Req(height=64, width=64)
     batch.extra["block_diag_varlen_masks"] = {(True, 1, mv + tv, ma + ta): a2v_spec}
@@ -138,13 +145,7 @@ def test_block_diag_varlen_dispatch_and_exact_gate() -> None:
         batch.sampling_params.quality = quality
         with set_forward_context(0, None, batch, quality=quality):
             return _maybe_forward_block_diag_varlen(
-                impl,
-                is_cross_attention=True,
-                q=q,
-                k=k,
-                v=v,
-                attn_mask=a2v_mask,
-                forward_context=get_forward_context(),
+                layer, q, k, v, a2v_mask, get_forward_context()
             )
 
     assert dispatch("exact") is None

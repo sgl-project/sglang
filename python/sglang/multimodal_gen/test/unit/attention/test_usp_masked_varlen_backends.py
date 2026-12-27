@@ -132,7 +132,6 @@ def _make_usp(
 ) -> tuple[USPAttention, _RecordingImpl]:
     obj = USPAttention.__new__(USPAttention)
     obj.causal = causal
-    obj.is_cross_attention = False
     obj.backend = backend
     obj.softmax_scale = head_dim**-0.5
     impl = _RecordingImpl(obj.softmax_scale)

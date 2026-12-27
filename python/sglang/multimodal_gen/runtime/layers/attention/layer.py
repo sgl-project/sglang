@@ -328,9 +328,7 @@ def _count_active_replicated_modes(
 
 
 def _maybe_forward_block_diag_varlen(
-    attn_impl: Any,
-    *,
-    is_cross_attention: bool,
+    layer: "LocalAttention | USPAttention",
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -349,16 +347,15 @@ def _maybe_forward_block_diag_varlen(
         or k.shape[:2] != v.shape[:2]
         or torch.compiler.is_compiling()
         or not request_allows_lossless()
-        or not getattr(attn_impl, "supports_asymmetric_varlen", False)
     ):
         return None
     batch = forward_context.forward_batch
     if batch is None:
         return None
     specs = batch.extra.get("block_diag_varlen_masks")
-    if not specs:
+    if not specs or not layer.attn_impl.supports_asymmetric_varlen:
         return None
-    spec = specs.get((is_cross_attention, q.shape[0], q.shape[1], k.shape[1]))
+    spec = specs.get((layer.is_cross_attention, q.shape[0], q.shape[1], k.shape[1]))
     if spec is None:
         return None
     total_q = q.shape[0] * q.shape[1]
@@ -373,7 +370,7 @@ def _maybe_forward_block_diag_varlen(
     q_3d = q.reshape(total_q, q.shape[2], q.shape[3])
     k_3d = k.reshape(total_k, k.shape[2], k.shape[3])
     v_3d = v.reshape(total_k, v.shape[2], v.shape[3])
-    out = attn_impl.forward_varlen(
+    out = layer.attn_impl.forward_varlen(
         q_3d,
         k_3d,
         v_3d,
@@ -1003,13 +1000,7 @@ class LocalAttention(nn.Module):
                     "Skip Softmax does not support LocalAttention masks."
                 )
             block_diag_out = _maybe_forward_block_diag_varlen(
-                self.attn_impl,
-                is_cross_attention=self.is_cross_attention,
-                q=q,
-                k=k,
-                v=v,
-                attn_mask=attn_mask,
-                forward_context=forward_context,
+                self, q, k, v, attn_mask, forward_context
             )
             if block_diag_out is not None:
                 return block_diag_out
@@ -1613,13 +1604,7 @@ class USPAttention(nn.Module):
                     return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
 
                 block_diag_out = _maybe_forward_block_diag_varlen(
-                    self.attn_impl,
-                    is_cross_attention=self.is_cross_attention,
-                    q=q,
-                    k=k,
-                    v=v,
-                    attn_mask=attn_mask,
-                    forward_context=forward_context,
+                    self, q, k, v, attn_mask, forward_context
                 )
                 if block_diag_out is not None:
                     return block_diag_out

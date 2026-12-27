@@ -143,7 +143,6 @@ class TestUSPAttentionMaskedReplicatedGuard(unittest.TestCase):
         obj.softmax_scale = 0.5
         obj.backend = AttentionBackendEnum.TORCH_SDPA
         obj.causal = False
-        obj.is_cross_attention = False
         obj.dropout_p = 0.0
         q = torch.randn(1, 6, 2, 4)
         mask = torch.ones(1, 6, dtype=torch.bool)
