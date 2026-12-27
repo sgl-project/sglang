@@ -41,3 +41,8 @@ register_op(
     spec.CUDA_ONLY,
     module="mean_pool",
 )
+register_op(
+    "embeddings.nvfp4_embedding",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+)

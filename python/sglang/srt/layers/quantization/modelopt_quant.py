@@ -13,6 +13,10 @@ import regex as re
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.embeddings.nvfp4_embedding import (
+    can_use_nvfp4_embedding_weights,
+    nvfp4_embedding,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import (
@@ -829,9 +833,49 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
             torch.tensor(_E2M1_LUT, dtype=torch.float32),
             persistent=False,
         )
+        layer._nvfp4_emb_key = None
+        layer._nvfp4_emb_ok = False
+
+    def _nvfp4_embedding_cache_key(self, layer: torch.nn.Module):
+        w = layer.weight
+        ws = layer.weight_scale
+        ws2 = layer.weight_scale_2
+        return (
+            w.data_ptr(),
+            ws.data_ptr(),
+            ws2.data_ptr(),
+            w.shape,
+            ws.shape,
+            ws2.shape,
+            w.stride(),
+            ws.stride(),
+            ws2.stride(),
+            w.device,
+            ws.device,
+            ws2.device,
+            w.dtype,
+            ws.dtype,
+            ws2.dtype,
+            self.params_dtype,
+            self.quant_config.group_size,
+        )
+
+    def _update_nvfp4_embedding_cache(self, layer: torch.nn.Module, key) -> bool:
+        ok = is_cuda() and can_use_nvfp4_embedding_weights(
+            layer.weight,
+            layer.weight_scale,
+            layer.weight_scale_2,
+            self.params_dtype,
+            group_size=self.quant_config.group_size,
+        )
+        layer._nvfp4_emb_key = key
+        layer._nvfp4_emb_ok = ok
+        return ok
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        pass
+        self._update_nvfp4_embedding_cache(
+            layer, self._nvfp4_embedding_cache_key(layer)
+        )
 
     def apply(self, *args, **kwargs):
         raise NotImplementedError(
@@ -841,6 +885,23 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
         )
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        if (
+            input_.is_cuda
+            and input_.dtype in (torch.int32, torch.int64)
+            and not torch.compiler.is_dynamo_compiling()
+        ):
+            key = self._nvfp4_embedding_cache_key(layer)
+            if layer._nvfp4_emb_key != key:
+                self._update_nvfp4_embedding_cache(layer, key)
+            if layer._nvfp4_emb_ok and input_.device == layer.weight.device:
+                return nvfp4_embedding(
+                    input_,
+                    layer.weight,
+                    layer.weight_scale,
+                    layer.weight_scale_2,
+                    out_dtype=self.params_dtype,
+                )
+
         index_shape = input_.shape
         flat = input_.reshape(-1)
         packed = layer.weight[flat]  # [T, H/2] uint8
