@@ -682,6 +682,7 @@ class TestBufferModeSidecar(unittest.TestCase):
         host_indices = torch.arange(4, dtype=torch.int64)
         operation = SimpleNamespace(
             id=23,
+            kv_fetch=None,
             pool_transfers=sidecars,
             storage_start=0,
             buffer_host_occupied_units=len(host_indices),

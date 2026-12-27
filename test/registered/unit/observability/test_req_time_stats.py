@@ -15,11 +15,14 @@ inside that call rather than by the caller.
 
 import pickle
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
 import msgspec
+from prometheus_client import CollectorRegistry, Histogram
 
+import sglang.srt.observability.metrics_collector as metrics
 import sglang.srt.observability.req_time_stats as rts
 from sglang.srt.observability.trace import SpanAttributes
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -434,6 +437,92 @@ class TestQueueTimeAcrossRetraction(CustomTestCase):
         stats.set_forward_entry_time(self.T0 + 1.20)
 
         self.assertAlmostEqual(stats.get_queueing_time(), 0.2)
+
+
+class TestKVFetchTiming(CustomTestCase):
+    def _stats(self, **kwargs):
+        return rts.SchedulerReqTimeStats(
+            enable_metrics=True, metrics_collector=mock.Mock(), **kwargs
+        )
+
+    def test_decode_uses_metadata_send_not_transfer_queue_entry(self):
+        registry = CollectorRegistry()
+
+        class Collector(metrics.SchedulerMetricsCollector):
+            _counter_cls = _gauge_cls = _summary_cls = mock.MagicMock()
+            _histogram_cls = partial(Histogram, registry=registry)
+
+        base_labels = {"model_name": "test", "moe_ep_rank": "0"}
+        with (
+            mock.patch.object(metrics, "GaugeHistogram"),
+            mock.patch.object(metrics, "get_schedule") as schedule,
+        ):
+            schedule.return_value.prefill_delayer_max_delay_passes = 10
+            collector = Collector(labels=base_labels, server_args=None)
+        stats = rts.SchedulerReqTimeStats(disagg_mode=rts.DisaggregationMode.DECODE)
+        stats.set_metrics_collector(collector)
+        stats.set_decode_prealloc_queue_entry_time(100.0)
+        stats.set_decode_transfer_queue_entry_time(101.0)
+        stats.set_decode_kv_fetch_start(103.0)
+        stats.set_wait_queue_entry_time(105.0)
+        with mock.patch.object(metrics, "is_scheduler_io_rank", return_value=True):
+            stats.set_forward_entry_time(112.0)
+        stats.set_forward_entry_time(113.0)
+        stats.set_wait_queue_entry_time(114.0)
+        stats.set_forward_entry_time(115.0)
+        with mock.patch.object(metrics, "is_scheduler_io_rank", return_value=False):
+            collector.observe_kv_fetch("pd", 3.0, 2.0, 7.0)
+
+        name = "sglang:kv_fetch_stage_duration_seconds"
+        for stage, duration in (
+            ("waiting_to_start", 3.0),
+            ("in_progress", 2.0),
+            ("completed_waiting", 7.0),
+        ):
+            labels = {**base_labels, "source": "pd", "stage": stage}
+            self.assertEqual(registry.get_sample_value(name + "_count", labels), 1)
+            self.assertEqual(registry.get_sample_value(name + "_sum", labels), duration)
+            self.assertEqual(
+                registry.get_sample_value(name + "_bucket", {**labels, "le": "+Inf"}), 1
+            )
+
+    def test_only_complete_fetch_before_first_admission_counts(self):
+        for scenario in ("local", "miss", "failed", "reset", "out_of_order"):
+            with self.subTest(scenario=scenario):
+                stats = self._stats()
+                if scenario != "local":
+                    fetch = stats.new_kv_fetch("hicache")
+                    if scenario != "miss":
+                        fetch.matched_at = 100.0
+                        fetch.started_at = 101.0
+                    if scenario == "reset":
+                        fetch.ready_at = 102.0
+                        stats.reset_prefill_retry_time()
+                    if scenario == "out_of_order":
+                        fetch.ready_at = 99.0
+                stats.set_wait_queue_entry_time(100.0)
+                stats.set_forward_entry_time(105.0)
+                stats.metrics_collector.observe_kv_fetch.assert_not_called()
+        self.assertIsNone(rts.SchedulerReqTimeStats().new_kv_fetch("hicache"))
+
+    def test_capacity_retry_preserves_hit_but_prefill_retry_cannot_report_twice(self):
+        stats = self._stats(disagg_mode=rts.DisaggregationMode.PREFILL)
+        stats.set_wait_queue_entry_time(99.0)
+        first = stats.new_kv_fetch("hicache")
+        first.matched_at = 100.0
+        retry = stats.new_kv_fetch("hicache", retry_hit=True)
+        retry.started_at = 104.0
+        retry.ready_at = 105.0
+        first.ready_at = 106.0
+        stats.set_forward_entry_time(108.0)
+        stats.reset_prefill_retry_time()
+        self.assertIsNone(stats.new_kv_fetch("hicache"))
+        stats.set_wait_queue_entry_time(109.0)
+        stats.set_forward_entry_time(110.0)
+        self.assertEqual(
+            stats.metrics_collector.observe_kv_fetch.call_args_list,
+            [mock.call("hicache", 4.0, 1.0, 3.0)],
+        )
 
 
 class TestStorageAdmissionWait(CustomTestCase):

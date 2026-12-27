@@ -688,6 +688,16 @@ def _finished_wait(
     return None if timer is not None and timer.running else wait_s
 
 
+@dataclass(slots=True)
+class KVFetchTiming:
+    """One remote read, timed on the consumer's monotonic clock."""
+
+    source: str
+    matched_at: float = 0.0
+    started_at: float = 0.0
+    ready_at: float = 0.0
+
+
 @dataclass
 class SchedulerReqTimeStats(ReqTimeStatsBase):
     """
@@ -744,6 +754,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     # Seconds spent in the waiting queue over every entry (a retracted request
     # re-enters it).
     queue_duration_s: float = 0.0
+    kv_fetch: Optional[KVFetchTiming] = None
+    # An optimistic PD prefill retry resets forward_entry_time on the same request.
+    _kv_fetch_reported: bool = False
 
     # Poll-observed waits; staging can include a re-prefetch and overlap prefetch.
     # None means unmeasured.
@@ -824,6 +837,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         self.last_prefill_finished_time = 0.0
         self.last_chunked_prefill_finish_time = 0.0
         self.queue_duration_s = 0.0
+        self.kv_fetch = None
         self.storage_prefetch_wait_s = None
         self.storage_staging_wait_s = None
         self._storage_prefetch_wait = None
@@ -845,6 +859,28 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             convert_time_to_realtime_ns(time.perf_counter()),
             {"reason": reason, **counts},
         )
+
+    def new_kv_fetch(
+        self, source: str, *, retry_hit: bool = False
+    ) -> Optional[KVFetchTiming]:
+        if (
+            not self.enable_metrics
+            or self.forward_entry_time
+            or self._kv_fetch_reported
+        ):
+            return None
+        # Reissuing a known hit after an allocation failure continues its wait.
+        previous = self.kv_fetch
+        self.kv_fetch = KVFetchTiming(source)
+        if retry_hit and previous is not None and not previous.started_at:
+            self.kv_fetch.matched_at = previous.matched_at
+        return self.kv_fetch
+
+    def set_decode_kv_fetch_start(self, ts: float):
+        fetch = self.new_kv_fetch("pd")
+        if fetch is not None:
+            fetch.matched_at = self.decode_prealloc_queue_entry_time
+            fetch.started_at = ts
 
     def observe_storage_prefetch_ready(self, ready: bool):
         """Accumulate first blocked poll to the subsequent ready poll, per episode."""
@@ -870,6 +906,8 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                 elif self.disagg_mode == DisaggregationMode.DECODE:
                     stage = RequestStage.DECODE_TRANSFERRED
                     slice_start_time = self.decode_transfer_queue_entry_time
+                    if self.kv_fetch is not None:
+                        self.kv_fetch.ready_at = ts
                 else:
                     stage = RequestStage.REQUEST_PROCESS
                     slice_start_time = self.scheduler_recv_time
@@ -893,6 +931,17 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                 self.metrics_collector.observe_queue_time(
                     ts - self.wait_queue_entry_time
                 )
+                fetch = self.kv_fetch
+                if fetch is not None and (
+                    0 < fetch.matched_at <= fetch.started_at <= fetch.ready_at <= ts
+                ):
+                    self.metrics_collector.observe_kv_fetch(
+                        fetch.source,
+                        fetch.started_at - fetch.matched_at,
+                        fetch.ready_at - fetch.started_at,
+                        ts - fetch.ready_at,
+                    )
+                    self._kv_fetch_reported = True
 
             if self.enable_metrics or self.trace_ctx.tracing_enable:
                 if self.disagg_mode == DisaggregationMode.DECODE:

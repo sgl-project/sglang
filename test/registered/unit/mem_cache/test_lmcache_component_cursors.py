@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
     IncLockRefResult,
     InsertResult,
     MatchPrefixParams,
@@ -25,6 +26,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     tree_slot_ids,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
 from sglang.test.ci.ci_register import register_cpu_ci
 
 # The window LMCache keeps (the tree's one window slot, as a one-window plan
@@ -97,6 +99,22 @@ def _cache_and_request(cache_class, *, swa_enabled, swa_cursor=0):
     if swa_enabled:
         req.kv.set_evicted_seqlen(FIRST, swa_cursor)
     return cache, req, flow
+
+
+def test_prefetch_accepts_scheduler_timing_without_recording_hicache(cache_class):
+    """A configured HiCache backend used to make LMCache reject the lookup."""
+    cache, _, _ = _cache_and_request(cache_class, swa_enabled=False)
+    cache.tree_core = SimpleNamespace(
+        page_size=2, is_eagle=False, prefetch_anchor_info=lambda node: (None, None)
+    )
+    cache.lmcache_connector = mock.Mock()
+    stats = SchedulerReqTimeStats(enable_metrics=True)
+    handle = CacheRequestHandle("lookup", 0)
+
+    cache.prefetch_from_storage(handle, 0, [1, 2, 3, 4], time_stats=stats)
+
+    assert handle.rid in cache._external_flows
+    assert stats.kv_fetch is None
 
 
 def test_retry_rearms_cow_without_losing_admission_scope(cache_class):
