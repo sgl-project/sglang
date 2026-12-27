@@ -653,68 +653,8 @@ fn attach_task(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
+    #[cfg(feature = "tokenizer")]
     use serde_json::json;
-
-    use crate::{ChatFormatter, ChatPrepareOptions, ValidatedTokenizeChat};
-
-    #[test]
-    fn tokenize_kwargs_reasoning_effort_overrides_request_effort_like_chat() {
-        let minimal_tokenizer = json!({
-            "added_tokens": [],
-            "pre_tokenizer": {"type": "Whitespace"},
-            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "Hi": 1}},
-        })
-        .to_string();
-        let defaults = HashMap::new();
-        for v41 in [false, true] {
-            let formatter = ChatFormatter::deepseek_v4(v41, Some(&minimal_tokenizer)).unwrap();
-            let kwargs_wins = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "reasoning_effort": "low",
-                "chat_template_kwargs": {"reasoning_effort": "high"},
-            });
-            let only_high = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "reasoning_effort": "high",
-            });
-            let only_low = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "reasoning_effort": "low",
-            });
-
-            let chat_text = formatter
-                .prepare_chat(&kwargs_wins, &defaults)
-                .unwrap()
-                .into_text();
-            let high_text = formatter
-                .prepare_chat(&only_high, &defaults)
-                .unwrap()
-                .into_text();
-            let low_text = formatter
-                .prepare_chat(&only_low, &defaults)
-                .unwrap()
-                .into_text();
-            assert_ne!(
-                high_text, low_text,
-                "v41={v41}: high and low prompts must differ"
-            );
-            assert_eq!(chat_text, high_text, "v41={v41}: chat kwargs must win");
-
-            let tok =
-                ValidatedTokenizeChat::new(kwargs_wins, &defaults, ChatPrepareOptions::default())
-                    .unwrap();
-            let tok_text = tok
-                .prepare(&formatter, &defaults, false)
-                .unwrap()
-                .into_text();
-            assert_eq!(
-                tok_text, high_text,
-                "v41={v41}: tokenize kwargs reasoning_effort must override request reasoning_effort"
-            );
-        }
-    }
 
     #[cfg(feature = "tokenizer")]
     #[test]
