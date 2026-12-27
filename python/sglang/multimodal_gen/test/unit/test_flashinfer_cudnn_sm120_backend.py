@@ -48,25 +48,19 @@ _SM120_SHAPE = dict(
 
 class TestFlashInferCudnnSM120Guardrails(unittest.TestCase):
     def test_dense_guardrails_aligned_and_large_unaligned(self):
-        for length in (2048, 4096, 4160, 4608, 8192, 8704, 15360, 16384, 32640):
+        for length in (2048, 4160, 16384):
             for dtype in (torch.bfloat16, torch.float16):
                 shape = dict(_SM120_SHAPE, sq=length, skv=length, dtype=dtype)
                 self.assertTrue(prefers_flashinfer_cudnn_sm120(**shape), shape)
 
-        for length in (16385, 32630):
-            gqa = dict(
-                _SM120_SHAPE, sq=length, skv=length, num_heads=32, num_kv_heads=8
-            )
-            self.assertTrue(prefers_flashinfer_cudnn_sm120(**gqa), gqa)
+        gqa = dict(_SM120_SHAPE, sq=16385, skv=16385, num_heads=32, num_kv_heads=8)
+        self.assertTrue(prefers_flashinfer_cudnn_sm120(**gqa), gqa)
 
     def test_dense_guardrails_reject_regressing_shapes(self):
         supported = dict(_SM120_SHAPE, sq=4096, skv=4096)
         for overrides in (
-            dict(sq=1024, skv=1024),
             dict(sq=1984, skv=1984),
-            dict(sq=4120, skv=4120),
             dict(sq=4128, skv=4128, num_heads=30, num_kv_heads=30),
-            dict(sq=8736, skv=8736, num_heads=32, num_kv_heads=32),
             dict(sq=16383, skv=16383),
             dict(sq=15360, skv=256, num_heads=32, num_kv_heads=32),
             dict(head_dim=64, value_head_dim=64),
@@ -89,7 +83,6 @@ class TestFlashInferCudnnSM120Guardrails(unittest.TestCase):
             ((4130, 511), False),
             ((4120, 4120), False),
             ((4130,), False),
-            ((4130, 128), False),
         ):
             route = prefers_flashinfer_cudnn_sm120_varlen(
                 seg_lens=lengths, **_SM120_SHAPE

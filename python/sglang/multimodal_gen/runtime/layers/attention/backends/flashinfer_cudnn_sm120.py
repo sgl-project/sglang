@@ -82,20 +82,15 @@ def _common_sm120_cudnn_eligible(
     device_type: str,
     causal: bool,
 ) -> bool:
-    if causal or device_type != "cuda":
-        return False
-    if dtype not in (torch.bfloat16, torch.float16):
-        return False
-    if head_dim != _SM120_CUDNN_HEAD_DIM or value_head_dim != _SM120_CUDNN_HEAD_DIM:
-        return False
-    if (
-        num_heads < _SM120_CUDNN_MIN_HEADS
-        or num_kv_heads <= 0
-        or num_heads < num_kv_heads
-        or num_heads % num_kv_heads != 0
-    ):
-        return False
-    return True
+    return (
+        not causal
+        and device_type == "cuda"
+        and dtype in (torch.bfloat16, torch.float16)
+        and head_dim == value_head_dim == _SM120_CUDNN_HEAD_DIM
+        and num_heads >= _SM120_CUDNN_MIN_HEADS
+        and 0 < num_kv_heads <= num_heads
+        and num_heads % num_kv_heads == 0
+    )
 
 
 def prefers_flashinfer_cudnn_sm120(
@@ -145,7 +140,7 @@ def prefers_flashinfer_cudnn_sm120_varlen(
     reshapes them to a dense [B, S, H, D] batch and routes through
     prefers_flashinfer_cudnn_sm120 (optimal for both aligned and unaligned S).
     """
-    if len(seg_lens) < 2 or len(set(seg_lens)) <= 1:
+    if len(set(seg_lens)) <= 1:
         return False
     if min(seg_lens) < _SM120_CUDNN_MIN_VARLEN_SEG:
         return False
