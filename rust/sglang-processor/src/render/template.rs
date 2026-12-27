@@ -362,7 +362,7 @@ mod tests {
         });
         let args = TemplateArgs::new(&body, &defaults);
         assert_eq!(
-            args.kwargs,
+            args.kwargs.unwrap(),
             HashMap::from([
                 ("reasoning_effort".to_owned(), json!("none")),
                 ("thinking".to_owned(), json!(true)),
@@ -370,5 +370,34 @@ mod tests {
                 ("other".to_owned(), json!(1)),
             ])
         );
+    }
+
+    #[test]
+    fn template_args_normalizes_off_effort_and_propagates_invalid_effort() {
+        let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
+        let none = HashMap::new();
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        let body = json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}});
+        assert_eq!(
+            formatter
+                .render_template(&request, &TemplateArgs::new(&body, &none))
+                .unwrap()
+                .0
+                .into_text(),
+            "none|False|False"
+        );
+        let invalid = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "bogus",
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        });
+        assert!(matches!(
+            formatter.render_template(&request, &TemplateArgs::new(&invalid, &none)),
+            Err(TemplateError::Renderer { ref message }) if message.contains("invalid reasoning effort")
+        ));
     }
 }
