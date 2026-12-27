@@ -1081,6 +1081,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             kv_size if swa_dtype is None else torch._utils._element_size(swa_dtype)
         )
         tp_size = get_parallel().attn_tp_size
+        dcp_size = get_parallel().attn_dcp_size
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
         self._swa_layers_num = len(kvc.layer_info.swa_attention_layer_ids)
@@ -1121,10 +1122,18 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
             self._swa_per_token = swa_kv_elements * kv_size
         else:
-            full_kv_elements = model_config.get_num_kv_heads(tp_size) * (
+            full_num_kv_heads = model_config.get_num_kv_heads(tp_size, dcp_size)
+            # _build_hybrid_swa_kv_pool passes swa_head_num only for
+            # is_hybrid_swa_compress; otherwise the SWA sub-pool uses head_num.
+            swa_num_kv_heads = (
+                model_config.get_swa_num_kv_heads(tp_size)
+                if kvc.is_hybrid_swa_compress or dcp_size == 1
+                else full_num_kv_heads
+            )
+            full_kv_elements = full_num_kv_heads * (
                 model_config.head_dim + model_config.v_head_dim
             )
-            swa_kv_elements = model_config.get_swa_num_kv_heads(tp_size) * (
+            swa_kv_elements = swa_num_kv_heads * (
                 model_config.swa_head_dim + model_config.swa_v_head_dim
             )
             # Full layer per-token memory (bytes)
@@ -1136,30 +1145,16 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         if self.kv_cache_dtype_str == "mxfp8":
             scale_block_size = 32
-            self._full_per_token += (
-                model_config.get_num_kv_heads(tp_size)
-                * (model_config.head_dim + model_config.v_head_dim)
-            ) // scale_block_size
-            self._swa_per_token += (
-                model_config.get_swa_num_kv_heads(tp_size)
-                * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-            ) // scale_block_size
+            self._full_per_token += full_kv_elements // scale_block_size
+            self._swa_per_token += swa_kv_elements // scale_block_size
         self._full_dequant_per_token = self._swa_dequant_per_token = 0
         if self.kv_cache_dtype_str == "mxfp8" and mxfp8_kv_via_bf16(
             platform=get_platform()
         ):
             bf16_size = torch._utils._element_size(torch.bfloat16)
             if self._full_layers_num:
-                self._full_dequant_per_token = (
-                    model_config.get_num_kv_heads(tp_size)
-                    * (model_config.head_dim + model_config.v_head_dim)
-                    * bf16_size
-                )
-            self._swa_dequant_per_token = (
-                model_config.get_swa_num_kv_heads(tp_size)
-                * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * bf16_size
-            )
+                self._full_dequant_per_token = full_kv_elements * bf16_size
+            self._swa_dequant_per_token = swa_kv_elements * bf16_size
 
         self._fused_full_entry = kvc.fused_entry_bytes("full")
         window = kvc.target_window_sub_pool()

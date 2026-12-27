@@ -120,6 +120,7 @@ def make_model_runner(
     num_layers=32,
     use_mla_backend=False,
     is_hybrid_swa=False,
+    is_hybrid_swa_compress=False,
     full_attention_layer_ids=None,
     swa_attention_layer_ids=None,
     swa_num_kv_heads=None,
@@ -163,6 +164,7 @@ def make_model_runner(
     mr.page_size = page_size
     mr.mambaish_config = mambaish_config
     mr.is_hybrid_swa = is_hybrid_swa
+    mr.is_hybrid_swa_compress = is_hybrid_swa_compress
     mr.sliding_window_size = sliding_window_size
 
     mc = SimpleNamespace()
@@ -176,6 +178,7 @@ def make_model_runner(
     mc.attention_arch = AttentionArch.MLA if use_mla_backend else AttentionArch.MHA
     mc.is_hybrid_swa = is_hybrid_swa
     mc.is_compressed_kv_arch = False
+    mc.is_hybrid_swa_compress = is_hybrid_swa_compress
     mc.full_attention_layer_ids = (
         full_attention_layer_ids
         if full_attention_layer_ids is not None

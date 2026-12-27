@@ -528,6 +528,250 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertEqual(config.swa_max_total_num_tokens, 110)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
+    def _make_dcp_swa_kvc(
+        self,
+        *,
+        total_kv_heads=8,
+        swa_total_kv_heads=8,
+        head_dim=64,
+        v_head_dim=64,
+        swa_head_dim=64,
+        swa_v_head_dim=64,
+        full_layers=4,
+        swa_layers=4,
+        ratio=0.8,
+        is_hybrid_swa_compress=False,
+    ):
+        import torch
+
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        runner = _make_model_runner(
+            self,
+            num_layers=full_layers + swa_layers,
+            is_hybrid_swa=True,
+            is_hybrid_swa_compress=is_hybrid_swa_compress,
+            full_attention_layer_ids=list(range(full_layers)),
+            swa_attention_layer_ids=list(range(full_layers, full_layers + swa_layers)),
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            swa_head_dim=swa_head_dim,
+            swa_v_head_dim=swa_v_head_dim,
+            swa_full_tokens_ratio=ratio,
+            page_size=1,
+        )
+        mc = runner.model_config
+        mc.hf_text_config = SimpleNamespace(swa_num_key_value_heads=swa_total_kv_heads)
+        mc.get_num_kv_heads = lambda tp_size, dcp_size=1: max(
+            1, total_kv_heads // (tp_size // dcp_size)
+        )
+        mc.get_swa_num_kv_heads = lambda tp_size: max(1, swa_total_kv_heads // tp_size)
+        return KVCacheConfigurator(
+            device="cpu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=runner.pp_group,
+            model=None,
+            model_config=mc,
+            server_args=get_server_args(),
+            kv_cache_dtype=torch.bfloat16,
+            model_dtype=torch.bfloat16,
+            page_size=1,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            post_capture_kv_active=False,
+            draft_parallel_layout=None,
+            is_hybrid_swa=True,
+            is_hybrid_swa_compress=is_hybrid_swa_compress,
+            use_mla_backend=False,
+            layer_info=runner.layer_info,
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
+
+    def test_dcp_sizing_matches_allocated_swa_kv_pool(self):
+        """Under DCP, HybridSWAPoolConfigurator must match the head counts
+        _build_hybrid_swa_kv_pool actually allocates for both sub-pools."""
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        available = 512 * 1024
+        cases = (
+            dict(
+                tp_size=4,
+                dcp_size=2,
+                is_hybrid_swa_compress=False,
+                expected_full_heads=4,
+                expected_swa_heads=4,
+            ),
+            dict(
+                tp_size=2,
+                dcp_size=2,
+                is_hybrid_swa_compress=False,
+                expected_full_heads=8,
+                expected_swa_heads=8,
+            ),
+            dict(
+                tp_size=4,
+                dcp_size=2,
+                is_hybrid_swa_compress=True,
+                expected_full_heads=4,
+                expected_swa_heads=2,
+            ),
+        )
+        for case in cases:
+            with self.subTest(**case):
+                kvc = self._make_dcp_swa_kvc(
+                    is_hybrid_swa_compress=case["is_hybrid_swa_compress"]
+                )
+                with get_parallel().override(
+                    tp_size=case["tp_size"],
+                    attn_tp_size=case["tp_size"],
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                    moe_ep_size=1,
+                    moe_dp_size=1,
+                    moe_tp_size=case["tp_size"],
+                    attn_dcp_size=case["dcp_size"],
+                ):
+                    cfg = _make_configurator(kvc)
+                    config = cfg.calculate_pool_sizes(available, page_size=1)
+                    pool = kvc._build_hybrid_swa_kv_pool(
+                        full_max_total_num_tokens=config.full_max_total_num_tokens,
+                        swa_max_total_num_tokens=config.swa_max_total_num_tokens,
+                        mha_pool_class=MHATokenToKVPool,
+                    )
+
+                self.assertEqual(
+                    pool.full_kv_pool.head_num, case["expected_full_heads"]
+                )
+                self.assertEqual(pool.swa_kv_pool.head_num, case["expected_swa_heads"])
+
+                # Subtract each sub-pool's single reserved page to compare token budgets.
+                allocated_k, allocated_v = pool.get_kv_size_bytes()
+                actual_full_per_token = (
+                    pool.full_kv_pool.head_num
+                    * (pool.full_kv_pool.head_dim + pool.full_kv_pool.v_head_dim)
+                    * KV_SIZE
+                )
+                actual_swa_per_token = (
+                    pool.swa_kv_pool.head_num
+                    * (pool.swa_kv_pool.head_dim + pool.swa_kv_pool.v_head_dim)
+                    * KV_SIZE
+                )
+                reserved_bytes = (
+                    actual_full_per_token * cfg._full_layers_num
+                    + actual_swa_per_token * cfg._swa_layers_num
+                )
+                token_bytes = allocated_k + allocated_v - reserved_bytes
+                sized_bytes = (
+                    config.full_max_total_num_tokens
+                    * cfg._full_per_token
+                    * cfg._full_layers_num
+                    + config.swa_max_total_num_tokens
+                    * cfg._swa_per_token
+                    * cfg._swa_layers_num
+                )
+                self.assertEqual(token_bytes, sized_bytes)
+                self.assertLessEqual(token_bytes, available)
+                self.assertGreater(token_bytes, available * 0.95)
+
+    def test_dcp_mxfp8_scale_and_dequant_terms_include_dcp_heads(self):
+        """MXFP8 scale and BF16 dequant sizing must use DCP-replicated heads."""
+        import torch
+
+        for is_compress, expected_swa_heads in ((False, 4), (True, 2)):
+            with self.subTest(is_hybrid_swa_compress=is_compress):
+                mr = _make_model_runner(
+                    self,
+                    is_hybrid_swa=True,
+                    is_hybrid_swa_compress=is_compress,
+                    full_attention_layer_ids=[0, 1],
+                    swa_attention_layer_ids=[2, 3],
+                    head_dim=64,
+                    v_head_dim=64,
+                    swa_head_dim=64,
+                    swa_v_head_dim=64,
+                )
+                mr.kv_cache_dtype = torch.float8_e4m3fn
+                mr.kv_cache_dtype_str = "mxfp8"
+                mr.model_dtype = torch.bfloat16
+                mr.model_config.get_num_kv_heads = lambda tp, dcp=1: max(
+                    1, 8 // (tp // dcp)
+                )
+                mr.model_config.get_swa_num_kv_heads = lambda tp: max(1, 8 // tp)
+
+                with (
+                    get_parallel().override(
+                        tp_size=4,
+                        attn_tp_size=4,
+                        attn_dp_size=1,
+                        attn_cp_size=1,
+                        moe_ep_size=1,
+                        moe_dp_size=1,
+                        moe_tp_size=4,
+                        attn_dcp_size=2,
+                    ),
+                    patch(
+                        "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing."
+                        "mxfp8_kv_via_bf16",
+                        return_value=True,
+                    ),
+                ):
+                    cfg = _make_configurator(mr)
+
+                full_elems = 4 * (64 + 64)
+                swa_elems = expected_swa_heads * (64 + 64)
+                self.assertEqual(cfg._full_per_token, full_elems + full_elems // 32)
+                self.assertEqual(cfg._swa_per_token, swa_elems + swa_elems // 32)
+                self.assertEqual(cfg._full_dequant_per_token, full_elems * 2)
+                self.assertEqual(cfg._swa_dequant_per_token, swa_elems * 2)
+
+    def test_swa_request_cap_accounts_for_dcp_heads(self):
+        """SWARequestCapPoolConfigurator inherits DCP per-token sizing."""
+        from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
+            SWARequestCapPoolConfigurator,
+        )
+
+        available = 4_000_000
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            is_hybrid_swa_compress=False,
+            full_attention_layer_ids=[0, 1],
+            swa_attention_layer_ids=[2, 3],
+            head_dim=64,
+            v_head_dim=64,
+            disable_radix_cache=True,
+            chunked_prefill_size=16,
+            sliding_window_size=8,
+            page_size=1,
+            max_running_requests=4,
+        )
+        mr.model_config.get_num_kv_heads = lambda tp, dcp=1: max(1, 8 // (tp // dcp))
+        mr.model_config.get_swa_num_kv_heads = lambda tp: max(1, 8 // tp)
+
+        with (
+            mock_cpu_env(tp_size=4),
+            get_parallel().override(attn_dcp_size=2),
+        ):
+            cfg = _make_configurator(mr)
+            config = cfg.calculate_pool_sizes(available, page_size=1)
+
+        self.assertIsInstance(cfg, SWARequestCapPoolConfigurator)
+        per_token_per_layer = 4 * (64 + 64) * KV_SIZE
+        used = (
+            config.full_max_total_num_tokens * per_token_per_layer * 2
+            + config.swa_max_total_num_tokens * per_token_per_layer * 2
+        )
+        self.assertLessEqual(used, available)
+        self.assertGreater(used, available * 0.99)
+
 
 class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
     """--kv-cache-dtype-skip-layers: FP8 full rows beside BF16 sliding-window rows."""
