@@ -2033,16 +2033,14 @@ class Qwen3_5ForCausalLM(nn.Module):
                 )
 
     def _set_layers_to_capture(self, layers_to_capture: list[int]) -> None:
-        for layer in self.layers:
-            if hasattr(layer, "_is_layer_to_capture"):
-                delattr(layer, "_is_layer_to_capture")
         self.layers_to_capture = list(layers_to_capture)
+        for layer in self.layers:
+            layer._is_layer_to_capture = False
         for layer_id in self.layers_to_capture:
-            setattr(self.layers[layer_id], "_is_layer_to_capture", True)
+            self.layers[layer_id]._is_layer_to_capture = True
         self._num_local_layers_to_capture = sum(
-            1
-            for layer_idx in range(self.start_layer, self.end_layer)
-            if getattr(self.layers[layer_idx], "_is_layer_to_capture", False)
+            self.layers[i]._is_layer_to_capture
+            for i in range(self.start_layer, self.end_layer)
         )
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
@@ -2105,13 +2103,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        num_captures = getattr(self, "_num_local_layers_to_capture", None)
-        if num_captures is None:
-            num_captures = sum(
-                1
-                for layer_idx in range(self.start_layer, self.end_layer)
-                if getattr(self.layers[layer_idx], "_is_layer_to_capture", False)
-            )
+        num_captures = self._num_local_layers_to_capture
         aux_hidden_states = (
             AuxHiddenStatePacker.for_batch(forward_batch, num_captures)
             if num_captures > 0
@@ -2128,7 +2120,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
                     captured_last_layer_outputs=aux_hidden_states
-                    if getattr(layer, "_is_layer_to_capture", False)
+                    if aux_hidden_states is not None and layer._is_layer_to_capture
                     else None,
                 )
 

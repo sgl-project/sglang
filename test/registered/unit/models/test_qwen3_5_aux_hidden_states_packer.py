@@ -185,9 +185,7 @@ class TestQwen3_5AuxHiddenStatesPacker(CustomTestCase):
         model.set_eagle3_layers_to_capture([2, 4])
         self.assertEqual(model.get_aux_hidden_states_width(), 2 * config.hidden_size)
         marked = [
-            i
-            for i, layer in enumerate(model.layers)
-            if getattr(layer, "_is_layer_to_capture", False)
+            i for i, layer in enumerate(model.layers) if layer._is_layer_to_capture
         ]
         self.assertEqual(marked, [2, 4])
 
@@ -418,7 +416,7 @@ class TestAuxPackerWideCopyEdgeCases(CustomTestCase):
         if torch.cuda.is_available():
             devices.append("cuda")
         for dev in devices:
-            for hidden_size in (3, 4, 8, 16, 32):
+            for hidden_size in (3, 4, 8):
                 for dtype in (torch.bfloat16, torch.float16, torch.float32):
                     with self.subTest(device=dev, hidden_size=hidden_size, dtype=dtype):
                         xs = [

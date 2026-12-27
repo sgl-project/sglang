@@ -1875,7 +1875,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def cuda_graph_preallocated_output_buffer(
         self, output: torch.Tensor
     ) -> Optional[torch.Tensor]:
-        buf = getattr(getattr(self, "buffers", None), "aux_hidden_states", None)
+        buf = self.buffers.aux_hidden_states
         if (
             buf is not None
             and output.data_ptr() == buf.data_ptr()
@@ -1981,10 +1981,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             global_num_tokens_gpu = None
             global_num_tokens_for_logprob_gpu = None
 
-        aux_buf = getattr(getattr(self, "buffers", None), "aux_hidden_states", None)
+        aux_buf = self.buffers.aux_hidden_states
         aux_hidden_states_buffer = (
             aux_buf[:num_tokens]
-            if aux_buf is not None and not getattr(self, "enable_cp_bcg_capture", False)
+            if aux_buf is not None and not self.enable_cp_bcg_capture
             else None
         )
 

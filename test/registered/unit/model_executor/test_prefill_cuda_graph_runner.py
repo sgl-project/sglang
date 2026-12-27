@@ -250,6 +250,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner.max_context_size = None
         runner.max_seq_len = None
         runner._capture_req_slots = capture_req_slots
+        runner.buffers = SimpleNamespace(aux_hidden_states=None)
         runner.max_bs = 4
         runner._prefill_static_buffers = None
         runner.buffer_registry = registry
