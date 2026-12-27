@@ -49,7 +49,10 @@ def _render(value: Any, indent: int = 0) -> str:
     if isinstance(value, (str, int, float, bool)):
         return str(value)
     if isinstance(value, list):
-        return "\n".join(f"{pad}- {_render(x, indent + 1).lstrip()}" for x in value)
+        return "\n".join(
+            f"{pad}- {x if isinstance(x, str) else _render(x, indent + 1).lstrip()}"
+            for x in value
+        )
     return "\n".join(
         (
             f"{pad}{key}:\n{_render(x, indent + 1)}"
