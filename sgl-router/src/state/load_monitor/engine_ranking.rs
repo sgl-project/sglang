@@ -787,5 +787,17 @@ mod tests {
         let s0b = skewed.decode_dispatch_guard_at(Some(0), t_dispatch);
         assert!(compare_decode_engines(&skewed, &steady, Some(&snap)).is_gt());
         drop((s0a, s0b));
+
+        table.set(&skewed.url, 0, stat(2), t0);
+        table.set(&skewed.url, 1, stat(0), t_rank1);
+        let inverse_snap = table.capture_snapshot(t_now);
+        let inv_u1 = skewed.timestamped_load_guard_at(t_dispatch);
+        let inv_u2 = skewed.timestamped_load_guard_at(t_dispatch);
+        assert!(compare_decode_engines(&skewed, &steady, Some(&inverse_snap)).is_gt());
+        let inverse_candidates = CandidateLoads::new(Some(&inverse_snap), [&skewed, &steady]);
+        assert!(inverse_candidates
+            .compare_decode_engines(&skewed, &steady)
+            .is_gt());
+        drop((inv_u1, inv_u2));
     }
 }

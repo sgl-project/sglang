@@ -274,19 +274,14 @@ impl SlotRegistry {
         let Some(oldest_at) = ranks.iter().map(|&(_, _, at)| at).min() else {
             return 0;
         };
-        let latest_at = ranks
-            .iter()
-            .map(|&(_, _, at)| at)
-            .max()
-            .unwrap_or(oldest_at);
         let unranked_cutoff = oldest_at.checked_sub(grace);
         let slots = self.slots.lock().unwrap();
         let mut rank_counts = vec![(0u64, 0u64); ranks.len()];
-        let mut unranked_sent = 0u64;
-        let mut unranked_grace = 0u64;
+        let mut pending_admission = 0u64;
+        let mut unranked = Vec::new();
         for claim in slots.values() {
             if !claim.dispatched {
-                unranked_sent += 1;
+                pending_admission += 1;
                 continue;
             }
             if let Some(idx) = claim
@@ -302,21 +297,44 @@ impl SlotRegistry {
                 {
                     rank_counts[idx].1 += 1;
                 }
-            } else if claim.at >= latest_at {
-                unranked_sent += 1;
             } else if unranked_cutoff.is_none_or(|start| claim.at >= start) {
-                unranked_grace += 1;
+                unranked.push(claim.at);
             }
         }
+        drop(slots);
+
         let mut rank_sum = 0u64;
-        let mut ranked_floor = 0u64;
-        for (&(_, reported, _), &(sent, in_grace)) in ranks.iter().zip(&rank_counts) {
+        let mut readings: Vec<(Instant, u64)> = Vec::with_capacity(ranks.len());
+        for (&(_, reported, at), &(sent, in_grace)) in ranks.iter().zip(&rank_counts) {
             rank_sum = rank_sum.saturating_add(reported.max(in_grace).saturating_add(sent));
-            ranked_floor = ranked_floor.saturating_add(in_grace.saturating_add(sent));
+            let spare = reported.saturating_sub(in_grace);
+            if spare > 0 {
+                readings.push((at, spare));
+            }
+        }
+        if unranked.is_empty() {
+            return rank_sum.saturating_add(pending_admission);
+        }
+        readings.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        unranked.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut reading_idx = 0;
+        let mut remaining_cover = 0u64;
+        let mut unmatched = 0u64;
+        for dispatch_at in unranked {
+            while reading_idx < readings.len() && readings[reading_idx].0 > dispatch_at {
+                remaining_cover = remaining_cover.saturating_add(readings[reading_idx].1);
+                reading_idx += 1;
+            }
+            if remaining_cover > 0 {
+                remaining_cover -= 1;
+            } else {
+                unmatched += 1;
+            }
         }
         rank_sum
-            .max(ranked_floor.saturating_add(unranked_grace))
-            .saturating_add(unranked_sent)
+            .saturating_add(unmatched)
+            .saturating_add(pending_admission)
     }
 
     /// Count of currently-claimed slots acquired at or after `since`. Used to
@@ -1134,5 +1152,61 @@ mod tests {
         assert_eq!(reg.released.lock().unwrap().len(), 1);
         assert_eq!(reg.count_released_since(since), 1);
         assert_eq!(reg.count_released_since(t0 + Duration::from_secs(4)), 0);
+    }
+
+    #[test]
+    fn reconcile_decode_matches_unranked_dispatches_only_against_later_readings() {
+        let grace = Duration::from_millis(500);
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let t10 = t0 + Duration::from_millis(10);
+        let t30 = t0 + Duration::from_millis(30);
+        let t40 = t0 + Duration::from_millis(40);
+
+        let w = test_worker();
+        let u1 = w.timestamped_load_guard_at(t10);
+        let u2 = w.timestamped_load_guard_at(t10);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 2, t0), (1, 0, t30)], grace),
+            4
+        );
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 0, t0), (1, 2, t30)], grace),
+            2
+        );
+        drop((u1, u2));
+
+        let d_mid = w.timestamped_load_guard_at(t10);
+        let d_post = w.timestamped_load_guard_at(t40);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 2, t0), (1, 1, t30)], grace),
+            4
+        );
+        drop((d_mid, d_post));
+
+        let old_drain = w.timestamped_load_guard_at(t0 - Duration::from_secs(2));
+        let pre1 = w.timestamped_load_guard_at(t0 - Duration::from_millis(10));
+        let pre2 = w.timestamped_load_guard_at(t0 - Duration::from_millis(5));
+        let pre3 = w.timestamped_load_guard_at(t0 - Duration::from_millis(1));
+        let eq = w.timestamped_load_guard_at(t0);
+        let post = w.timestamped_load_guard_at(t10);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 1, t0), (1, 1, t0)], grace),
+            5
+        );
+        drop((old_drain, pre1, pre2, pre3, eq, post));
+
+        let r1 = w.decode_dispatch_guard_at(Some(1), t10);
+        let ua = w.timestamped_load_guard_at(t10);
+        let ub = w.timestamped_load_guard_at(t10);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 0, t0), (1, 2, t30)], grace),
+            3
+        );
+        let pending = w.pending_decode_load_guard();
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 0, t0), (1, 2, t30)], grace),
+            4
+        );
+        drop((r1, ua, ub, pending));
     }
 }
