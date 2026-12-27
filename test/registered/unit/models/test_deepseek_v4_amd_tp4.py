@@ -89,6 +89,7 @@ def _layer(group):
     norm_weight = torch.ones(5120, device="cuda", dtype=torch.bfloat16)
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="deepseek_v41"),
+        boundary_reduction="rsv",
         dsa_enable_prefill_cp=False,
         hc_pre_from_prev_sublayer=False,
         hc_cfg=mhc.HcConfig(
@@ -235,6 +236,7 @@ def _moe_stub(rank, *, dual, shared_tp1):
         is_nextn=False,
         is_hash=False,
         _fuse_shared_experts_inside_sbo=False,
+        _ml4_sm100_fast_paths=False,
         num_fused_shared_experts=0,
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,

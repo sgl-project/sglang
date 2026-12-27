@@ -5,6 +5,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -44,8 +45,18 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
-    if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
-        _validate_prefill_complete(server_args)
+    if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
+        raise ValueError(
+            "--allow-auto-truncate is not supported with PD disaggregation: "
+            "prefill and decode truncate to their own KV capacity and never "
+            "cross-check the prompt length, so the decode KV would be wrong."
+        )
+
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        _validate_deferred_decode_allocation(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -161,11 +172,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
 
     elif cfg.disaggregation_mode == "prefill":
-        assert cfg.disaggregation_transfer_backend != "fake", (
-            "Prefill server does not support 'fake' as the transfer backend"
-        )
-
-        if envs.SGLANG_RUST_SERVER.get():
+        if cfg.disaggregation_transfer_backend == "fake":
+            if cfg.enable_pd_role_switch:
+                raise ValueError("Fake prefill does not support PD role switching.")
+        elif envs.SGLANG_RUST_SERVER.get():
             _alias_bootstrap_port_to_api_port(server_args)
 
     if cfg.disaggregation_mode in ("prefill", "decode"):
@@ -224,8 +234,9 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 )
 
 
-def _validate_prefill_complete(server_args: ServerArgs) -> None:
+def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    policy = cfg.disaggregation_decode_allocation_policy
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
@@ -247,10 +258,8 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         unsupported.append("decode host KV buffering")
-    if cfg.disaggregation_mode == "decode" and (
-        cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
-    ):
-        unsupported.append("decode radix cache or decode HiCache")
+    if cfg.disaggregation_mode == "decode" and cfg.enable_hierarchical_cache:
+        unsupported.append("decode HiCache")
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
@@ -266,7 +275,7 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("the Rust bootstrap registry")
     if unsupported:
         raise ValueError(
-            "--disaggregation-decode-allocation-policy prefill_complete does not "
+            f"--disaggregation-decode-allocation-policy {policy} does not "
             "yet support " + ", ".join(unsupported)
         )
 

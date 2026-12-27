@@ -28,10 +28,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.rowwise_fp8 import (
     RowwiseFp8Error,
     build_rowwise_fp8_config_from_metadata,
 )
-from sglang.multimodal_gen.runtime.models import parameter
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+from sglang.multimodal_gen.runtime.loader.quantization import (
     get_quant_config_from_safetensors_metadata,
 )
+from sglang.multimodal_gen.runtime.models import parameter
 
 FP8_E4M3_MAX = 448.0
 

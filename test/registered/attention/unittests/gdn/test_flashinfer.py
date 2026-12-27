@@ -11,6 +11,10 @@ from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import 
     GDNAttentionCase,
     build_gdn_attention_fixture,
     make_gdn_cases,
+    make_gdn_cuda_graph_cases,
+    make_gdn_layout_cases,
+    make_gdn_split_op_cases,
+    make_gdn_verify_cases,
     run_gdn_attention_case,
     run_gdn_fixture_eager,
 )
@@ -50,176 +54,10 @@ class TestFlashInferGDNBackendCorrectness(CustomTestCase):
     HEAD_V_DIM = 64
 
     CASES = make_gdn_cases("flashinfer")
-    CUDA_GRAPH_CASES = (
-        GDNAttentionCase(
-            name="runner_cuda_graph_gdn_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_k_heads=2,
-            num_v_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
-    SPLIT_OP_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_split_op_gdn_extend_ragged_page_boundary",
-                backend="flashinfer",
-                forward_mode=ForwardMode.EXTEND,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(0, 8, 16),
-                extend_lens=(15, 8, 1),
-            ),
-            32,
-        ),
-    )
-    EAGLE_VERIFY_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_eagle_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_eagle_verify_gdn_tree",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_frozen_kv_mtp_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_dflash_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_ngram_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
-    EAGLE_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_eagle_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_eagle_verify_gdn_tree",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_frozen_kv_mtp_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_dflash_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            GDNAttentionCase(
-                name="runner_cuda_graph_ngram_verify_gdn_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
+    CUDA_GRAPH_CASES = make_gdn_cuda_graph_cases("flashinfer")
+    SPLIT_OP_CASES = make_gdn_split_op_cases("flashinfer")
+    EAGLE_VERIFY_CASES = make_gdn_verify_cases("flashinfer")
+    EAGLE_VERIFY_CUDA_GRAPH_CASES = make_gdn_verify_cases("flashinfer", cuda_graph=True)
 
     def test_projected_gdn_attention_cases(self):
         for case in self.CASES:
@@ -232,27 +70,7 @@ class TestFlashInferGDNBackendCorrectness(CustomTestCase):
                 )
 
     # Layout-robustness. See dense/test_triton.py for the rationale.
-    LAYOUT_ROBUSTNESS_CASES = (
-        GDNAttentionCase(
-            name="layout_gdn_extend_two_request",
-            backend="flashinfer",
-            forward_mode=ForwardMode.EXTEND,
-            num_k_heads=4,
-            num_v_heads=4,
-            page_size=16,
-            prefix_lens=(0, 0),
-            extend_lens=(16, 16),
-        ),
-        GDNAttentionCase(
-            name="layout_gdn_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_k_heads=4,
-            num_v_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = make_gdn_layout_cases("flashinfer")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

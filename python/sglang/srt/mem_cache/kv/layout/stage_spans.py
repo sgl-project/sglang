@@ -95,7 +95,7 @@ def stage_entry_spans(
             f"but the stage names {list(stage_layer_ids)}"
         )
     first = _first_peer_layer(stage_layer_ids, peer_layer_ids)
-    if spec.draft_region is not None:
+    if spec.draft_part is not None:
         raise ValueError(
             f"sub-pool {spec.name!r} carries fused draft rows, which no stage "
             "layer owns"

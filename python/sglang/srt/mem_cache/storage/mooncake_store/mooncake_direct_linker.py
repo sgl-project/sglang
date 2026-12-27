@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
+    LookupCoverage,
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import (
@@ -305,7 +306,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object]
-            | tuple[Future[bool], list[PoolTransfer], object]
+            | tuple[Future[bool], list[PoolTransfer], object, int]
             | None
         ] = Queue()
         self.offload_queue: Queue[
@@ -313,6 +314,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.total_prefetch_tokens = 0
+        self.total_prefetch_busy_us = 0
+        self.total_prefetch_reqs = 0
         self.load_io_executor = ThreadPoolExecutor(
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
@@ -338,15 +342,39 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.start()
 
     def register_buffers(self) -> None:
+        from sglang.srt.mem_cache.memory_pool import KVCache
+
         seen = set()
+        total_bytes = 0
+        backed_spans: dict[KVCache, dict[int, int]] = {}
         for pool in self.pools.values():
-            for buffer in pool.get_hybrid_pool_buffer():
-                storage = buffer.untyped_storage()
-                allocation = (int(storage.data_ptr()), int(storage.nbytes()))
+            for buffer, owner in zip(
+                pool.get_hybrid_pool_buffer(), pool.buffer_owners, strict=True
+            ):
+                if isinstance(owner, KVCache) and owner.post_capture_active:
+                    if owner not in backed_spans:
+                        backed_spans[owner] = owner.get_post_capture_buffer_spans()
+                    ptr = buffer.data_ptr()
+                    span = backed_spans[owner].get(ptr)
+                    if span is None:
+                        raise RuntimeError(
+                            f"Missing post-capture buffer span for {pool.name} "
+                            f"owned by {type(owner).__name__}."
+                        )
+                    allocation = (ptr, span)
+                else:
+                    storage = buffer.untyped_storage()
+                    allocation = (int(storage.data_ptr()), int(storage.nbytes()))
                 if allocation in seen:
                     continue
                 seen.add(allocation)
+                total_bytes += allocation[1]
                 self._register_buffer(*allocation)
+        logger.info(
+            "Mooncake direct linker registered %d GPU KV buffers (%.2f GB).",
+            len(seen),
+            total_bytes / (1024**3),
+        )
         if self.staging is not None:
             self._register_buffer(self.staging.data_ptr(), self.staging.numel())
 
@@ -446,6 +474,50 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self._record_lookup(rid, restorable)
         return restorable
 
+    def lookup_coverage(
+        self,
+        transfers: list[PoolTransfer],
+        hashes: list[str],
+        rid: str = "",
+    ) -> LookupCoverage:
+        children = self.pool_group.resolve_transfers(transfers, allow_partial=True)
+        keys, pools = [], []
+        for child in children:
+            object_keys, width = self.storage._get_hybrid_page_component_keys(
+                hashes, child
+            )
+            pools.append((child, len(keys), width))
+            keys.extend(self.storage._tag_keys(object_keys))
+        exists = self.storage._batch_exist(keys) if keys else []
+        prefix_lengths = range(1, len(hashes) + 1)
+        available = set(prefix_lengths) if pools else set()
+        valid_ends = available.copy()
+        for child, offset, width in pools:
+            pages = {
+                page + 1
+                for page in range(len(hashes))
+                if all(
+                    exists[offset + page * width + part] == 1 for part in range(width)
+                )
+            }
+            if child.hit_policy == PoolHitPolicy.ALL_PAGES:
+                available &= pages
+            elif child.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                trailing = len(child.keys)
+                run = 0
+                for page in prefix_lengths:
+                    run = run + 1 if page in pages else 0
+                    if run < min(page, trailing):
+                        valid_ends.discard(page)
+            else:
+                raise ValueError(
+                    f"Unsupported mixed prefetch policy: {child.hit_policy}"
+                )
+        return LookupCoverage(
+            available_pages=sorted(available),
+            valid_end_pages=sorted(available & valid_ends),
+        )
+
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]
     ) -> Future[list[int]] | None:
@@ -477,10 +549,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         if not expanded:
             return None
+        kv_tokens = sum(
+            len(t.keys) * self.page_size for t in transfers if t.name == PoolName.KV
+        )
         self.freeze_gc_once()
         ready = self.record_transfer_ready()
         future = Future()
-        self.load_queue.put((future, expanded, ready))
+        self.load_queue.put((future, expanded, ready, kv_tokens))
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
@@ -609,14 +684,23 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             try:
                 if task is None:
                     return
-                completion, pending, ready = task
+                completion, pending, ready = task[:3]
                 prefetch = isinstance(completion, Future)
                 if prefetch and not completion.set_running_or_notify_cancel():
                     continue
                 try:
                     if prefetch:
                         ready.synchronize()
-                        completion.set_result(self.load_all_layers(pending))
+                        t0 = time.perf_counter()
+                        ok = self.load_all_layers(pending)
+                        kv_tokens = task[3]
+                        if ok and kv_tokens > 0:
+                            self.total_prefetch_tokens += kv_tokens
+                            self.total_prefetch_busy_us += max(
+                                1, int((time.perf_counter() - t0) * 1e6)
+                            )
+                            self.total_prefetch_reqs += 1
+                        completion.set_result(ok)
                     else:
                         self.load_layer_wise(completion, list(pending.values()), ready)
                 except BaseException as error:

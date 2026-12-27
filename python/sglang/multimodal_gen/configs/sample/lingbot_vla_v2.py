@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import normalize_quality
 
 
 def _float_tensor(
@@ -55,9 +56,13 @@ class LingBotVLA2SamplingParams(ActionSamplingParams):
     output_format: str = "list"
     return_timing: bool = True
     enable_cuda_graph: bool = True
+    quality: str = "lossless"
 
     def _validate(self) -> None:
         super()._validate()
+        if not isinstance(self.quality, str):
+            raise ValueError("quality must be a string")
+        self.quality = normalize_quality(self.quality)
         if isinstance(self.seed, list) or self.seed >= 2**64:
             raise ValueError("LingBot-VLA-2.0 needs one integer seed in [0, 2**64)")
         if self.num_outputs_per_prompt != 1:

@@ -17,15 +17,6 @@ constexpr int64_t kMXFP8GroupSize = 32;
 #if defined(CPU_CAPABILITY_AVX512)
 constexpr int64_t kFP8QuantVecSize = 16;
 
-template <typename scalar_t>
-inline __m512 load_fp32_vec16(const scalar_t* __restrict__ data) {
-  if constexpr (std::is_same_v<scalar_t, float>) {
-    return _mm512_loadu_ps(data);
-  } else {
-    return __m512(load_float_vec(data));
-  }
-}
-
 // NaN lanes become 0 so the vector absmax matches the scalar std::max path.
 inline __m512 abs_ordered_fp8_quant_avx512(__m512 value) {
   const __m512 sign_mask = _mm512_set1_ps(-0.0f);

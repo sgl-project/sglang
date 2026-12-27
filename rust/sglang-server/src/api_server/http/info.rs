@@ -464,7 +464,10 @@ async fn forward_control_req(
     // so only a request sent straight to this route carries their message;
     // refuse it too, or the peer route would bypass that refusal.
     if state.server_args.api_keys.admin_api_key.is_none()
-        && routes.iter().copied().any(super::auth::is_admin_force)
+        && routes
+            .iter()
+            .copied()
+            .any(|route| super::auth::is_admin_force(route, &state.server_args.api_keys))
     {
         return super::auth::admin_key_missing();
     }
@@ -688,8 +691,9 @@ async fn get_hicache_l3_cache_layout(State(state): State<Arc<AppState>>) -> Resp
     }
 }
 
-/// `GET|POST /configure_logging` — Python's empty 200; an unknown level is
-/// refused (Python's `setLevel` raises, which its route does not catch).
+/// `GET|POST /configure_logging` — Python's empty 200; a setting that cannot
+/// be applied is a 400 (Python's `setLevel` raises on an unknown level, which
+/// its route does not catch).
 async fn configure_logging(
     State(state): State<Arc<AppState>>,
     body: Result<Json<api::ConfigureLoggingRequest>, JsonRejection>,
@@ -1164,7 +1168,7 @@ mod tests {
                 metadata: CoreMetadata::from(server_args.as_ref())
                     .with_server_info_state_keys(server_info_state_keys),
                 metrics: None,
-                request_log: None,
+                request_log: Some(crate::api_server::core::RequestLogControl::off()),
                 generate_validator: None,
                 abort_hook: None,
             },
@@ -1178,6 +1182,7 @@ mod tests {
                 server_args,
                 chat_formatter: None,
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             }),
             intake_rx,
@@ -1287,10 +1292,18 @@ mod tests {
             "launch_command": "launch --tp-size 4",
             "instance_id": "stale-launch-instance-id",
         });
-        // Gathered in no particular order; published by rank.
+        // Gathered in no particular order; published by rank, with the TLS
+        // twin of a listener that has one.
         let listeners = ["http://10.0.0.1:30000", "http://[fd00::2]:30000"];
+        let rank1_tls = "https://[fd00::2]:31000";
         let rust_server_endpoints = match dp_rank {
-            Some(_) => vec![endpoint(1, listeners[1]), endpoint(0, listeners[0])],
+            Some(_) => vec![
+                RustServerEndpoint {
+                    tls_endpoint: Some(rank1_tls.to_owned()),
+                    ..endpoint(1, listeners[1])
+                },
+                endpoint(0, listeners[0]),
+            ],
             None => Vec::new(),
         };
         // An embedding package registers its own scheduler fields by name.
@@ -1508,7 +1521,7 @@ mod tests {
         let expected_dp_listeners = (dp_rank == Some(0)).then(|| {
             serde_json::json!([
                 {"dp_rank": 0, "url": listeners[0]},
-                {"dp_rank": 1, "url": listeners[1]},
+                {"dp_rank": 1, "url": listeners[1], "tls_url": rank1_tls},
             ])
         });
         assert_eq!(body.get("dp_listeners"), expected_dp_listeners.as_ref());
@@ -1519,6 +1532,7 @@ mod tests {
         RustServerEndpoint {
             dp_rank,
             endpoint: endpoint.to_owned(),
+            tls_endpoint: None,
             peer_token: Some(peer_token(dp_rank)),
         }
     }
@@ -2579,6 +2593,23 @@ mod tests {
         assert!(admission.try_accept());
         drop(request);
         let _ = response.await;
+
+        // An embedding package declared the profile routes optional: without
+        // an admin key, the relayed profile stop reaches the scheduler.
+        let mut args = rank0_args();
+        for route in ["/start_profile", "/stop_profile"] {
+            args.api_keys
+                .declared_levels
+                .insert(route.into(), crate::AuthLevel::AdminOptional);
+        }
+        let (state, intake_rx, _abort_rx) = test_state(args);
+        let response = tokio::spawn(post(state, &forced[3]));
+        let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap() else {
+            panic!("the profile stop must reach the scheduler");
+        };
+        assert!(admission.try_accept());
+        drop(request);
+        let _ = response.await;
     }
 
     #[test]
@@ -3166,8 +3197,8 @@ mod tests {
     }
 
     /// `/get_hicache_l3_cache_layout` answers the merged layout as the bare
-    /// object; `/configure_logging` is Python's empty 200 and refuses an
-    /// unknown level before any rank.
+    /// object; `/configure_logging` is Python's empty 200 and refuses a
+    /// setting it cannot apply before any rank.
     #[tokio::test]
     async fn l3_layout_and_configure_logging_routes_answer_python_shapes() {
         let (state, intake_rx, _abort_rx) = test_state(ServerArgs::default());
@@ -3210,9 +3241,14 @@ mod tests {
                 .unwrap()
             }
         };
-        let response = post(r#"{"log_level": "loud"}"#).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(intake_rx.try_recv().is_err());
+        for refused in [
+            r#"{"log_level": "loud"}"#,
+            r#"{"dump_requests_threshold": 0}"#,
+        ] {
+            let response = post(refused).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+            assert!(intake_rx.try_recv().is_err());
+        }
         let response = post(r#"{"dump_requests_threshold": 3}"#).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(to_bytes(response.into_body(), 16).await.unwrap().is_empty());
