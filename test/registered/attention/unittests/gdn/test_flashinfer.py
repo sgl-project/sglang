@@ -214,6 +214,45 @@ class TestFlashInferLinearGDNBackendCorrectness(CustomTestCase):
             flashinfer_tracked, triton_tracked, atol=3e-2, rtol=3e-2
         )
 
+    def test_decode_accepts_a_float16_dt_bias(self):
+        # The layers create dt_bias in the model dtype.
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            FlashInferGDNKernel,
+        )
+
+        def rand(*shape, dtype=torch.float16):
+            return torch.randn(shape, device="cuda", dtype=dtype)
+
+        torch.manual_seed(0)
+        batch, heads, dim = 2, 4, self.HEAD_DIM
+        q, k, v = (rand(1, batch, heads, dim) for _ in range(3))
+        a, b = rand(1, batch, heads), rand(1, batch, heads).sigmoid()
+        A_log = torch.zeros(heads, device="cuda")
+        dt_bias = rand(heads)
+        state_dtype = torch.float32 if _sm_major == 9 else torch.bfloat16
+        states = rand(batch, heads, dim, dim, dtype=state_dtype) * 0.1
+        kernel = FlashInferGDNKernel()
+
+        def decode(bias):
+            ssm_states = states.clone()
+            output = kernel.decode(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log=A_log,
+                dt_bias=bias,
+                ssm_states=ssm_states,
+                cache_indices=torch.arange(batch, dtype=torch.int32, device="cuda"),
+                query_start_loc=None,
+            )
+            return output.clone(), ssm_states
+
+        torch.testing.assert_close(
+            decode(dt_bias), decode(dt_bias.float()), atol=0, rtol=0
+        )
+
     def test_prewarm_leaves_no_prefill_variant_to_compile_while_serving(self):
         # Qwen3.5-like heads: FlashInfer runs one sequence on its
         # context-parallel kernel and three on its native kernel, on SM90 and
