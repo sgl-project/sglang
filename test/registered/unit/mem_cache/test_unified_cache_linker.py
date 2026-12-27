@@ -468,6 +468,7 @@ class TestStagedLoad(CustomTestCase):
         self.store = _StagedObjectStore(self.objects, linker.staging)
         linker.storage = SimpleNamespace(
             store=self.store,
+            start_get_sessions=self.store.batch_get_session_start,
             _get_hybrid_page_component_keys=lambda keys, transfer: (keys, None),
             _tag_keys=lambda keys: keys,
         )

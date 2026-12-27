@@ -11,6 +11,7 @@ Usage:
     python3 -m pytest test/registered/unit/mem_cache/test_mooncake_store_request_context_unit.py -v
 """
 
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -166,6 +167,26 @@ class TestRequestContextMechanism(unittest.TestCase):
 
 
 class TestMooncakeStoreReadPathWrapping(unittest.TestCase):
+    def test_split_calls_each_carry_the_request_context(self):
+        """The binding keeps the context per thread: a parallel call that does not
+        set it reaches the master without its request."""
+        binding = _SupportedBinding(exist=1)
+        contexts = threading.local()
+        binding.set_request_context = lambda **context: setattr(
+            contexts, "request_id", context["request_id"]
+        )
+        seen = []
+
+        def batch_is_exist(keys):
+            seen.append(getattr(contexts, "request_id", None))
+            return [1] * len(keys)
+
+        binding.batch_is_exist = batch_is_exist
+        store = _make_mooncake_store(binding)
+        with store.request_context(request_id="r-1"):
+            store._batch_exist([str(i) for i in range(2500)])
+        self.assertEqual(seen, ["r-1"] * 3)
+
     def test_batch_exists_sets_request_context_from_extra_info(self):
         binding = _SupportedBinding(exist=1)
         store = _make_mooncake_store(binding)

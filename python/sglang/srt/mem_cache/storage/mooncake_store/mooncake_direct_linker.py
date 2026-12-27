@@ -610,9 +610,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             }
             keys = [key for pool_keys, _ in batches.values() for key in pool_keys]
             # Ranged reads need a get session, like the layer-wise path.
-            if list(self.storage.store.batch_get_session_start(keys)) != [0] * len(
-                keys
-            ):
+            if self.storage.start_get_sessions(keys) != [0] * len(keys):
                 self.storage.store.batch_get_session_end(keys)
                 return False
             try:
@@ -847,8 +845,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             # Track every submitted key: a failed batch can still open some sessions.
             session_keys = [key for keys, _ in batches.values() for key in keys]
             if session_keys:
-                result = self.storage.store.batch_get_session_start(session_keys)
-                if list(result) != [0] * len(session_keys):
+                result = self.storage.start_get_sessions(session_keys)
+                if result != [0] * len(session_keys):
                     raise RuntimeError(
                         f"Mooncake get session start failed: keys={len(session_keys)}, "
                         f"results={result}"

@@ -6,6 +6,8 @@ import os
 import time
 import uuid
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, List, Mapping, Optional, Tuple
@@ -40,6 +42,13 @@ from sglang.srt.runtime_context import get_schedule
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
+# Keys per existence or session call, and how many such calls run at once.
+METADATA_KEYS_PER_CALL = 1024
+METADATA_EXECUTOR = ThreadPoolExecutor(16, thread_name_prefix="mooncake-metadata")
+# This thread's request context, for a call that finishes on other threads.
+_REQUEST_CONTEXT: ContextVar[Optional[dict]] = ContextVar(
+    "mooncake_request_context", default=None
+)
 
 logger = logging.getLogger(__name__)
 
@@ -579,14 +588,16 @@ class MooncakeBaseStore:
             return
         if not self._has_request_context_support:
             return
-        store.set_request_context(
-            request_id=request_id,
-            trace_id=trace_id,
-            span_id=span_id,
-            parent_span_id=parent_span_id,
-            caller_id=caller_id,
-            caller_role=caller_role,
-        )
+        context = {
+            "request_id": request_id,
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "parent_span_id": parent_span_id,
+            "caller_id": caller_id,
+            "caller_role": caller_role,
+        }
+        store.set_request_context(**context)
+        _REQUEST_CONTEXT.set(context)
 
     def clear_request_context(self):
         """Clear the per-request context on the calling thread."""
@@ -596,6 +607,7 @@ class MooncakeBaseStore:
         if not self._has_request_context_support:
             return
         store.clear_request_context()
+        _REQUEST_CONTEXT.set(None)
 
     @contextlib.contextmanager
     def request_context(
@@ -2298,7 +2310,33 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
-        return self.store.batch_is_exist(key_strs)
+        return self._split_metadata_call(self.store.batch_is_exist, key_strs)
+
+    def start_get_sessions(self, key_strs: List[str]) -> List[int]:
+        return self._split_metadata_call(self.store.batch_get_session_start, key_strs)
+
+    def _split_metadata_call(self, call, key_strs: List[str]) -> List[int]:
+        """``call(key_strs)`` as parallel calls of ``METADATA_KEYS_PER_CALL`` keys:
+        the master serves a call on one thread, a few us per stored object."""
+        if len(key_strs) <= METADATA_KEYS_PER_CALL:
+            return list(call(key_strs))
+        context = _REQUEST_CONTEXT.get()
+
+        def call_in_context(keys: List[str]) -> List[int]:
+            if context is None:
+                return call(keys)
+            with self.request_context(**context):
+                return call(keys)
+
+        futures = [
+            METADATA_EXECUTOR.submit(
+                call_in_context, key_strs[start : start + METADATA_KEYS_PER_CALL]
+            )
+            for start in range(0, len(key_strs), METADATA_KEYS_PER_CALL)
+        ]
+        # No call may outlive this one: a caller closes the sessions it opened.
+        wait(futures)
+        return [result for future in futures for result in future.result()]
 
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool

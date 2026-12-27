@@ -594,12 +594,12 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         linker.pools = group.entry_map
         linker.storage = SimpleNamespace(
             store=SimpleNamespace(
-                batch_get_session_start=lambda keys: [0] * len(keys),
                 batch_get_session_end=lambda keys: None,
                 batch_get_into_multi_buffer_ranges=get_ranges,
             ),
             _get_hybrid_page_component_keys=lambda keys, transfer: (keys, None),
             _tag_keys=lambda keys: keys,
+            start_get_sessions=lambda keys: [0] * len(keys),
         )
         linker.layer_done_counter = LayerWiseLoadCounter(group.num_layers)
         index = linker.layer_done_counter.update_producer()

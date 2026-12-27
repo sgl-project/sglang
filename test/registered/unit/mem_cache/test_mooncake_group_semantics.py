@@ -1,3 +1,4 @@
+import threading
 import types
 import unittest
 from dataclasses import replace
@@ -512,6 +513,36 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             _make_store(storage_config=cfg)[0].config_prefix for cfg in variants
         ]
         self.assertEqual(len(set(prefixes)), len(variants))
+
+    def test_split_metadata_calls_keep_key_order_and_outlive_no_call(self):
+        """The master serves a call on one thread, so a long key list goes out as
+        parallel calls. Answers out of key order would restore pages the store
+        does not hold; returning before every call ended would leave the late
+        call's sessions open."""
+        store, fake_store = _make_store()
+        never = threading.Event()
+        opened = []
+
+        def exist(keys):
+            if keys[0] == "0":
+                never.wait(0.2)
+            return [int(int(key) % 3 == 0) for key in keys]
+
+        def start(keys):
+            if keys[0] == "0":
+                raise RuntimeError("Injected session failure")
+            never.wait(0.2)
+            opened.extend(keys)
+            return [0] * len(keys)
+
+        fake_store.batch_is_exist, fake_store.batch_get_session_start = exist, start
+        keys = [str(i) for i in range(2500)]
+        self.assertEqual(
+            store._batch_exist(keys), [int(i % 3 == 0) for i in range(2500)]
+        )
+        with self.assertRaisesRegex(RuntimeError, "Injected session failure"):
+            store.start_get_sessions(keys)
+        self.assertCountEqual(opened, keys[1024:])
 
     def test_default_local_buffer_size_is_preserved(self):
         _, fake_store = _make_store()
