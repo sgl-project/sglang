@@ -1,6 +1,6 @@
 """Inkling2 prefill SP's setup choices (inkling2_sp_hip). It follows ROCM_QUICK_REDUCE_QUANTIZATION: INT4 / INT6 /
-INT8 as set, exact for NONE, unset or an unknown value; at the exact level the attention-input gather skips the FP8
-rows. It runs on custom all-reduce's terms only: not disabled, and the attention TP group on one node."""
+INT8 as set, unquantized (FP16 transport and sum, not exact) for NONE, unset or an unknown value; at that level the
+attention-input gather skips the FP8 rows and stays exact (BF16). It runs on custom all-reduce's terms only: not disabled, and the attention TP group on one node."""
 
 import os
 import unittest
@@ -33,12 +33,12 @@ class TestInkling2SpQuickReduceLevel(CustomTestCase):
             with mock.patch.dict(os.environ, {ENV: value}):
                 self.assertEqual(inkling2_sp_hip.quick_reduce_level(), level, value)
 
-    def test_unset_is_exact(self):
+    def test_unset_is_unquantized(self):
         env = {k: v for k, v in os.environ.items() if k != ENV}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(inkling2_sp_hip.quick_reduce_level(), FP)
 
-    def test_exact_level_gathers_without_fp8(self):
+    def test_unquantized_level_gathers_without_fp8(self):
         calls = []
 
         class _Layers:
