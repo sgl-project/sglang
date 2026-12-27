@@ -671,28 +671,36 @@ class FlashInferAttnBackend(AttentionBackend):
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
 
+    def _model_reads_kv_pool(self) -> bool:
+        text_config = getattr(self._model_config, "hf_text_config", None)
+        if text_config is None:
+            text_config = getattr(self._model_config, "hf_config", None)
+        if text_config is None:
+            return False
+        if getattr(text_config, "num_kv_shared_layers", 0) > 0:
+            return True
+        if getattr(text_config, "loop_config", None) is not None:
+            return True
+        if getattr(text_config, "model_type", None) == "ergo":
+            return True
+        dsa_config = getattr(text_config, "dsa_config", None)
+        return getattr(dsa_config, "kv_sharing_config", None) is not None
+
     def _supports_direct_mis_kv(self, dtype: torch.dtype) -> bool:
         # Only skip writes when no cache consumer can outlive this forward.
         parallel = get_parallel()
         return (
             type(self) is FlashInferAttnBackend
-            and self._model_config.hf_config.architectures
-            in (["Qwen3ForCausalLM"], ["Qwen3ForSequenceClassification"])
-            and self._model_config.head_dim == self._model_config.v_head_dim == 128
-            and self._model_config.quantization is None
-            and get_platform().is_sm90
+            and self._model_config.head_dim == self._model_config.v_head_dim
+            and not self._model_reads_kv_pool()
             and self.prefill_backend == "fa2"
             and self.dispatch_reason is None
             and self.page_size == 1
             and dtype == self.flashinfer_kv_cache_dtype
             and dtype in (torch.bfloat16, torch.float16)
             and not self.prefill_uses_dequant_workspace
-            and not self.enable_deterministic
-            and get_exec().deterministic.rl_on_policy_target is None
-            and parallel.attn_dp_size == 1
             and parallel.attn_cp_size == 1
             and parallel.attn_dcp_size == 1
-            and parallel.pp_size == 1
             and get_memory().disable_radix_cache
             and not get_memory().enable_session_radix_cache
             and not get_memory().enable_hierarchical_cache
@@ -1297,17 +1305,13 @@ class FlashInferAttnBackend(AttentionBackend):
             )
 
             direct_mis_kv = (
-                self.enable_mis
-                and self.allow_direct_mis_kv
+                self.allow_direct_mis_kv
                 and multi_item_params.is_enabled()
                 and forward_batch.forward_mode == ForwardMode.EXTEND
                 and forward_batch.is_prefill_only
-                and forward_batch.input_ids is not None
-                and forward_batch.input_embeds is None
                 and forward_batch.extend_prefix_lens_cpu is not None
                 and not any(forward_batch.extend_prefix_lens_cpu)
                 and forward_batch.seq_lens_sum == forward_batch.extend_num_tokens
-                and forward_batch.extend_num_tokens == forward_batch.input_ids.shape[0]
             )
             # Full prompts are packed in request order. With one token per
             # page, each logical page is the corresponding row of K and V.
@@ -1704,6 +1708,7 @@ class FlashInferAttnBackend(AttentionBackend):
         if self.forward_metadata.direct_mis_kv:
             # FA2 accepts the packed projection's row strides. Only add the
             # singleton page-size dimension; do not retain K/V across layers.
+            assert k is not None and v is not None
             kv_cache = (k.unsqueeze(1), v.unsqueeze(1))
             save_kv_cache = False
         elif self.prefill_uses_dequant_workspace:

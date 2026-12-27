@@ -9,7 +9,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_memory, get_platform
+from sglang.srt.runtime_context import get_exec, get_memory
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest import case_checks, dense_cases
@@ -91,28 +91,30 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
 
     def test_mis_packed_kv_and_pool_replanning(self):
         """Direct pages must ignore stale pool rows and not leak into generation."""
-        for architecture in ("Qwen3ForCausalLM", "Qwen3ForSequenceClassification"):
-            for dtype in (torch.bfloat16, torch.float16):
-                with self.subTest(architecture=architecture, dtype=dtype):
-                    self._check_mis_pages(architecture, dtype)
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                self._check_mis_pages(dtype)
 
-    def _check_mis_pages(self, architecture, dtype):
+    def _check_mis_pages(self, dtype):
         fixture = self._flashinfer_fixture(
             is_dllm=False, decode_graphs=False, dtype=dtype
         )
         batch = fixture.forward_batch
         layer = fixture.actual_module.attn
         with (
-            patch.object(
-                fixture.runner.model_config.hf_config,
-                "architectures",
-                [architecture],
-            ),
             get_exec().features.override(enable_mis=True),
             get_memory().override(disable_radix_cache=True),
         ):
             backend = FlashInferAttnBackend(fixture.runner)
+            self.assertTrue(backend.allow_direct_mis_kv)
             with get_memory().override(disable_radix_cache=False):
+                self.assertFalse(backend._supports_direct_mis_kv(dtype))
+            with patch.object(
+                fixture.runner.model_config.hf_text_config,
+                "num_kv_shared_layers",
+                2,
+                create=True,
+            ):
                 self.assertFalse(backend._supports_direct_mis_kv(dtype))
         batch.multi_item_delimiter_indices = [
             torch.tensor([i, 16, 31]) for i in (2, 3, 4, 5)
@@ -132,11 +134,18 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
             k_pool.zero_()
             v_pool.zero_()
             torch.testing.assert_close(run(keys, True), expected, rtol=0, atol=0)
-            if get_platform().is_sm90:
-                self.assertEqual(k_pool.count_nonzero().item(), 0)
-                self.assertEqual(v_pool.count_nonzero().item(), 0)
-            else:
-                torch.testing.assert_close(k_pool[batch.out_cache_loc].view_as(k), k)
+            self.assertEqual(k_pool.count_nonzero().item(), 0)
+            self.assertEqual(v_pool.count_nonzero().item(), 0)
+
+        # input_embeds batches also use direct KV without writing to the pool.
+        batch.input_embeds = torch.empty(128, 256, device="cuda", dtype=dtype)
+        k_pool.zero_()
+        v_pool.zero_()
+        torch.testing.assert_close(run(k, True), expected, rtol=0, atol=0)
+        self.assertEqual(k_pool.count_nonzero().item(), 0)
+        self.assertEqual(v_pool.count_nonzero().item(), 0)
+        batch.input_embeds = None
+
         k_pool.zero_()
         v_pool.zero_()
         torch.testing.assert_close(run(k, False), expected, rtol=0, atol=0)
