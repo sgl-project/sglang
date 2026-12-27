@@ -70,10 +70,12 @@ def _cudnn_fp4_available_on_sm100(device_index: int) -> bool:
     if torch.cuda.get_device_capability(device_index) != (10, 0):
         return False
     try:
-        import cudnn  # noqa: F401
-    except ImportError:
+        from cudnn import backend_version
+
+        # FlashInfer mm_fp4 requires cuDNN 9.10.2 or newer.
+        return backend_version() >= 91002
+    except (ImportError, OSError, RuntimeError):
         return False
-    return True
 
 
 def _select_sm100_fp4_gemm_backend(
