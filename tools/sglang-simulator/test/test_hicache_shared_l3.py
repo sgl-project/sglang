@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from sglang_simulator.dataset import GenericRequest
 from sglang_simulator.simulation.manager import ConfigManager, StateManager
 from sglang_simulator.simulation.sglang.cache_controller import C_HiCacheController
 from sglang_simulator.simulation.sglang.hicache_storage import (
@@ -83,6 +82,52 @@ def _make_storage_config(
     )
 
 
+def _make_folded_unified_configs(
+    tp_size: int, *, total_kv_heads: int = 8, head_group: int = 2
+) -> tuple[HiCacheStorageConfig, list[HiCacheStorageConfig]]:
+    local_heads = total_kv_heads // tp_size
+    layout = PageUnifiedLayout(
+        page_size=16,
+        layer_num=4,
+        head_num=local_heads,
+        head_group_num=local_heads // head_group,
+        head_dim=64,
+        itemsize=2,
+    )
+    lanes = []
+    for rank in range(tp_size):
+        plan = plan_unified_kv(
+            model_id="qwen3-8b",
+            dtype="bfloat16",
+            page_size=16,
+            rank_replicated=False,
+            local_kv_heads=local_heads,
+            attn_tp_rank=rank,
+            attn_tp_size=tp_size,
+            attn_cp_size=1,
+            start_layer=0,
+            end_layer=4,
+            is_final_stage=True,
+            head_group=head_group,
+        )
+        lanes.append(
+            _make_storage_config(
+                tp_rank=rank,
+                tp_size=tp_size,
+                unified_suffixes=plan.suffixes,
+                unified_chunk_spans=plan.chunk_spans(layout),
+            )
+        )
+    folded = _make_storage_config(
+        tp_rank=0,
+        tp_size=tp_size,
+        unified_suffixes=lanes[0].unified_suffixes,
+        unified_chunk_spans=lanes[0].unified_chunk_spans,
+    )
+    folded._sim_folded_configs = tuple(lanes)
+    return folded, lanes
+
+
 def _child_storage_worker(
     storage_path: str,
     cfg: HiCacheStorageConfig,
@@ -137,8 +182,7 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
     cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
 
     ctx = mp.get_context("fork")
-    cmd_q = ctx.Queue()
-    reply_q = ctx.Queue()
+    cmd_q, reply_q = ctx.Queue(), ctx.Queue()
     proc = ctx.Process(
         target=_child_storage_worker, args=(storage_path, cfg, cmd_q, reply_q)
     )
@@ -190,7 +234,7 @@ def test_backend_factory_supports_registered_backends_and_rejects_unknown(
         "SGLANG_SIMULATOR_HICACHE_STORAGE_KEYS_PATH",
         str(tmp_path / "factory_l3.db"),
     )
-    original_create = StorageBackendFactory.create_backend
+    original_do_create = StorageBackendFactory._do_create_backend
     C_StorageBackendFactory.hook(StorageBackendFactory)
     try:
         cfg = _make_storage_config(model_name="qwen3-8b-bf16")
@@ -211,15 +255,29 @@ def test_backend_factory_supports_registered_backends_and_rejects_unknown(
         with pytest.raises(ValueError, match="Unknown storage backend"):
             StorageBackendFactory.create_backend("nonexistent_backend", cfg, None)
     finally:
-        StorageBackendFactory.create_backend = original_create
+        StorageBackendFactory._do_create_backend = original_do_create
 
 
 def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
-    storage_path = str(tmp_path / "v2_policies.db")
-    cfg = _make_storage_config(model_name="hybrid-model-bf16")
-    store = MockHiCacheStorage(storage_config=cfg, storage_path=storage_path)
+    store = MockHiCacheStorage(
+        storage_config=_make_storage_config(model_name="hybrid-model-bf16"),
+        storage_path=str(tmp_path / "v2_policies.db"),
+    )
+    pages = [f"k{i}" for i in range(6)]
+    queries = [
+        PoolTransfer(
+            name=PoolName.SWA,
+            keys=["w0", "w1"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        ),
+        PoolTransfer(
+            name=PoolName.DEEPSEEK_V4_C128,
+            keys=["b0", "b1", "b2"],
+            hit_policy=PoolHitPolicy.BLOCK_GROUPS,
+            block_pages=2,
+        ),
+    ]
     try:
-        pages = [f"k{i}" for i in range(6)]
         store.batch_set_v2(
             [
                 PoolTransfer(name=PoolName.KV, keys=pages),
@@ -236,23 +294,7 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
                 ),
             ]
         )
-
-        res = store.batch_exists_v2(
-            pages,
-            [
-                PoolTransfer(
-                    name=PoolName.SWA,
-                    keys=["placeholder_0", "placeholder_1"],
-                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
-                ),
-                PoolTransfer(
-                    name=PoolName.DEEPSEEK_V4_C128,
-                    keys=["b0", "b1", "b2"],
-                    hit_policy=PoolHitPolicy.BLOCK_GROUPS,
-                    block_pages=2,
-                ),
-            ],
-        )
+        res = store.batch_exists_v2(pages, queries)
         assert res.kv_hit_pages == 6
         assert res.restorable_prefix_pages == [2, 6]
 
@@ -273,22 +315,7 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
                 ),
             ]
         )
-        res_capped = store.batch_exists_v2(
-            pages,
-            [
-                PoolTransfer(
-                    name=PoolName.SWA,
-                    keys=["w0", "w1"],
-                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
-                ),
-                PoolTransfer(
-                    name=PoolName.DEEPSEEK_V4_C128,
-                    keys=["b0", "b1", "b2"],
-                    hit_policy=PoolHitPolicy.BLOCK_GROUPS,
-                    block_pages=2,
-                ),
-            ],
-        )
+        res_capped = store.batch_exists_v2(pages, queries)
         assert res_capped.kv_hit_pages == 2
         assert res_capped.extra_pool_hit_pages[PoolName.DEEPSEEK_V4_C128] == 4
         assert res_capped.restorable_prefix_pages == [2]
@@ -298,32 +325,35 @@ def test_v2_all_pages_trailing_pages_and_block_groups(tmp_path: Path):
 
 def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
     storage_path = str(tmp_path / "scoping.db")
-
-    tp2_r0 = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-bf16")
-    tp2_r1 = _make_storage_config(tp_rank=1, tp_size=2, model_name="qwen3-8b-bf16")
-    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-bf16")
+    tp2_r0 = _make_storage_config(tp_rank=0, tp_size=2)
+    tp2_r1 = _make_storage_config(tp_rank=1, tp_size=2)
+    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2)
     tp2_folded._sim_folded_configs = (tp2_r0, tp2_r1)
 
-    fp8_cfg = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-fp8_e4m3")
-    pp_stage0 = _make_storage_config(
-        tp_rank=0, tp_size=2, pp_rank=0, pp_size=2, model_name="qwen3-8b-bf16"
-    )
-    pp_stage1 = _make_storage_config(
-        tp_rank=0, tp_size=2, pp_rank=1, pp_size=2, model_name="qwen3-8b-bf16"
-    )
-    tp4_r0 = _make_storage_config(tp_rank=0, tp_size=4, model_name="qwen3-8b-bf16")
-
-    folded_writer = MockHiCacheStorage(tp2_folded, storage_path=storage_path)
-    unfolded_r0 = MockHiCacheStorage(tp2_r0, storage_path=storage_path)
-    unfolded_r1 = MockHiCacheStorage(tp2_r1, storage_path=storage_path)
-    fp8_reader = MockHiCacheStorage(fp8_cfg, storage_path=storage_path)
-    pp0_store = MockHiCacheStorage(pp_stage0, storage_path=storage_path)
-    pp1_store = MockHiCacheStorage(pp_stage1, storage_path=storage_path)
-    tp4_reader = MockHiCacheStorage(tp4_r0, storage_path=storage_path)
+    stores = [
+        folded_writer := MockHiCacheStorage(tp2_folded, storage_path=storage_path),
+        unfolded_r0 := MockHiCacheStorage(tp2_r0, storage_path=storage_path),
+        unfolded_r1 := MockHiCacheStorage(tp2_r1, storage_path=storage_path),
+        fp8_reader := MockHiCacheStorage(
+            _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-fp8_e4m3"),
+            storage_path=storage_path,
+        ),
+        pp0_store := MockHiCacheStorage(
+            _make_storage_config(tp_rank=0, tp_size=2, pp_rank=0, pp_size=2),
+            storage_path=storage_path,
+        ),
+        pp1_store := MockHiCacheStorage(
+            _make_storage_config(tp_rank=0, tp_size=2, pp_rank=1, pp_size=2),
+            storage_path=storage_path,
+        ),
+        tp4_reader := MockHiCacheStorage(
+            _make_storage_config(tp_rank=0, tp_size=4),
+            storage_path=storage_path,
+        ),
+    ]
     try:
         assert folded_writer.set("page_a")
-        assert unfolded_r0.exists("page_a")
-        assert unfolded_r1.exists("page_a")
+        assert unfolded_r0.exists("page_a") and unfolded_r1.exists("page_a")
         assert not fp8_reader.exists("page_a")
         assert not tp4_reader.exists("page_a")
         assert not pp0_store.exists("page_a")
@@ -334,97 +364,16 @@ def test_rank_suffix_isolation_and_folded_tp_parity(tmp_path: Path):
         assert not folded_writer.exists("page_b")
 
         assert pp0_store.set("page_pp")
-        assert pp0_store.exists("page_pp")
-        assert not pp1_store.exists("page_pp")
+        assert pp0_store.exists("page_pp") and not pp1_store.exists("page_pp")
     finally:
-        for s in (
-            folded_writer,
-            unfolded_r0,
-            unfolded_r1,
-            fp8_reader,
-            pp0_store,
-            pp1_store,
-            tp4_reader,
-        ):
+        for s in stores:
             s.close()
 
 
 def test_unified_key_scheme_shares_across_heterogeneous_folded_tp(tmp_path: Path):
     storage_path = str(tmp_path / "unified_hetero_tp.db")
-    tp2_lanes = []
-    for rank in range(2):
-        layout = PageUnifiedLayout(
-            page_size=16,
-            layer_num=4,
-            head_num=4,
-            head_group_num=2,
-            head_dim=64,
-            itemsize=2,
-        )
-        plan = plan_unified_kv(
-            model_id="qwen3-8b",
-            dtype="bfloat16",
-            page_size=16,
-            rank_replicated=False,
-            local_kv_heads=4,
-            attn_tp_rank=rank,
-            attn_tp_size=2,
-            attn_cp_size=1,
-            start_layer=0,
-            end_layer=4,
-            is_final_stage=True,
-            head_group=2,
-        )
-        tp2_lanes.append(
-            _make_storage_config(
-                tp_rank=rank,
-                tp_size=2,
-                unified_suffixes=plan.suffixes,
-                unified_chunk_spans=plan.chunk_spans(layout),
-            )
-        )
-    tp2_folded = tp2_lanes[0]
-    tp2_folded._sim_folded_configs = tuple(tp2_lanes)
-
-    tp4_lanes = []
-    for rank in range(4):
-        layout = PageUnifiedLayout(
-            page_size=16,
-            layer_num=4,
-            head_num=2,
-            head_group_num=1,
-            head_dim=64,
-            itemsize=2,
-        )
-        plan = plan_unified_kv(
-            model_id="qwen3-8b",
-            dtype="bfloat16",
-            page_size=16,
-            rank_replicated=False,
-            local_kv_heads=2,
-            attn_tp_rank=rank,
-            attn_tp_size=4,
-            attn_cp_size=1,
-            start_layer=0,
-            end_layer=4,
-            is_final_stage=True,
-            head_group=2,
-        )
-        tp4_lanes.append(
-            _make_storage_config(
-                tp_rank=rank,
-                tp_size=4,
-                unified_suffixes=plan.suffixes,
-                unified_chunk_spans=plan.chunk_spans(layout),
-            )
-        )
-    tp4_folded = _make_storage_config(
-        tp_rank=0,
-        tp_size=4,
-        unified_suffixes=tp4_lanes[0].unified_suffixes,
-        unified_chunk_spans=tp4_lanes[0].unified_chunk_spans,
-    )
-    tp4_folded._sim_folded_configs = tuple(tp4_lanes)
+    tp2_folded, _ = _make_folded_unified_configs(2)
+    tp4_folded, tp4_lanes = _make_folded_unified_configs(4)
 
     writer_tp2 = MockHiCacheStorage(tp2_folded, storage_path=storage_path)
     reader_tp4_folded = MockHiCacheStorage(tp4_folded, storage_path=storage_path)
@@ -434,7 +383,6 @@ def test_unified_key_scheme_shares_across_heterogeneous_folded_tp(tmp_path: Path
     try:
         idx = torch.arange(32, dtype=torch.int64)
         assert writer_tp2.batch_set_v1(["u0", "u1"], idx) == [True, True]
-
         assert reader_tp4_folded.batch_exists(["u0", "u1", "u2"]) == 2
         for rank_reader in readers_tp4_ranks:
             assert rank_reader.batch_exists(["u0", "u1", "u2"]) == 2
@@ -464,7 +412,6 @@ def test_iter_folded_parallel_layouts_enumerates_replica_lanes():
         ep_join_rank_offset=0,
     )
     server_args = SimpleNamespace(_simulator_parallel=topology)
-    cpu_group = SimpleNamespace(world_size=2, ranks=[0, 1])
     seen = []
     with get_parallel().override(
         pp_size=1,
@@ -477,7 +424,7 @@ def test_iter_folded_parallel_layouts_enumerates_replica_lanes():
         attn_cp_rank=0,
         attn_tp_size=1,
         attn_tp_rank=0,
-        tp_group=cpu_group,
+        tp_group=SimpleNamespace(world_size=2, ranks=[0, 1]),
         attn_tp_group=SimpleNamespace(),
         attn_cp_group=SimpleNamespace(),
         moe_ep_group=SimpleNamespace(),
@@ -502,8 +449,6 @@ def test_platform_config_wires_and_validates_disk_and_memory_capacity(
                     "accelerator": {"name": "a100_sxm", "hbm_capacity_gb": 80},
                     "disk_capacity_gb": 2.5,
                     "memory_capacity_gb": 64.0,
-                    "disk_read_bandwidth_gb": 8,
-                    "disk_write_bandwidth_gb": 4,
                 }
             }
         ),
@@ -538,10 +483,11 @@ def test_shared_l3_global_lru_eviction_read_touch_and_oversized_rejection(
     tmp_path: Path,
 ):
     storage_path = str(tmp_path / "lru_shared.db")
-    tp2_r0 = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-bf16")
-    tp2_r1 = _make_storage_config(tp_rank=1, tp_size=2, model_name="qwen3-8b-bf16")
-    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2, model_name="qwen3-8b-bf16")
-    tp2_folded._sim_folded_configs = (tp2_r0, tp2_r1)
+    tp2_folded = _make_storage_config(tp_rank=0, tp_size=2)
+    tp2_folded._sim_folded_configs = (
+        _make_storage_config(tp_rank=0, tp_size=2),
+        _make_storage_config(tp_rank=1, tp_size=2),
+    )
 
     inst_a = MockHiCacheStorage(
         tp2_folded,
@@ -562,13 +508,10 @@ def test_shared_l3_global_lru_eviction_read_touch_and_oversized_rejection(
         assert inst_a.get_used_bytes() == 600
 
         assert inst_b.batch_get_v1(["p0"], idx) == [True]
-
         assert inst_a.batch_set_v1(["p3"], idx) == [True]
         assert inst_b.get_used_bytes() == 600
-        assert inst_b.exists("p0")
-        assert not inst_b.exists("p1")
-        assert inst_b.exists("p2")
-        assert inst_b.exists("p3")
+        assert inst_b.exists("p0") and not inst_b.exists("p1")
+        assert inst_b.exists("p2") and inst_b.exists("p3")
 
         oversized_val = torch.empty(350, dtype=torch.uint8, device="meta")
         assert not inst_a.set("too_big", oversized_val)
@@ -600,7 +543,7 @@ def test_serialized_l3_write_bandwidth_and_causal_ready_at_visibility(
     ConfigManager.reset_config_cache()
 
     storage_path = str(tmp_path / "write_timing.db")
-    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    cfg = _make_storage_config(tp_rank=0, tp_size=1)
     writer_store = MockHiCacheStorage(
         cfg, storage_path=storage_path, default_page_bytes=100
     )
@@ -616,14 +559,9 @@ def test_serialized_l3_write_bandwidth_and_causal_ready_at_visibility(
             self.backup_queue = Queue()
             self.ack_backup_queue = Queue()
 
-        def terminate_prefetch(self, op):
-            return 0, []
-
-        def _storage_hit_query(self, op):
-            return [], 0
-
-        def append_host_mem_release(self, host_indices):
-            pass
+        terminate_prefetch = lambda self, op: (0, [])  # noqa: E731
+        _storage_hit_query = lambda self, op: ([], 0)  # noqa: E731
+        append_host_mem_release = lambda self, host_indices: None  # noqa: E731
 
         def _page_backup_or_log(self, op):
             idx = torch.arange(len(op.hash_value), dtype=torch.int64)
@@ -647,14 +585,9 @@ def test_serialized_l3_write_bandwidth_and_causal_ready_at_visibility(
         controller.handle_backup_operation()
         assert controller.sim_disk_write_free_at == pytest.approx(1.30)
 
-        StateManager.set_global_clock(1.09)
-        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 0
-        StateManager.set_global_clock(1.10)
-        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 1
-        StateManager.set_global_clock(1.25)
-        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 2
-        StateManager.set_global_clock(1.30)
-        assert reader_store.batch_exists(["w0", "w1", "w2"]) == 3
+        for ts, expected in ((1.09, 0), (1.10, 1), (1.25, 2), (1.30, 3)):
+            StateManager.set_global_clock(ts)
+            assert reader_store.batch_exists(["w0", "w1", "w2"]) == expected
 
         with writer_store.scheduled_write(free_at=5.0, bandwidth=1000.0):
             writer_store.set("w0")
@@ -697,16 +630,30 @@ def test_offline_profile_flush_drains_final_batch_hicache_backups_before_reset(
         {"platform": {"accelerator": {"name": "a100_sxm"}}},
     )
 
-    storage_path = str(tmp_path / "profile_drain.db")
-    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
-    store = MockHiCacheStorage(cfg, storage_path=storage_path, default_page_bytes=100)
+    store = MockHiCacheStorage(
+        _make_storage_config(),
+        storage_path=str(tmp_path / "profile_drain.db"),
+        default_page_bytes=100,
+    )
 
     class ProfileReq:
         pass
 
+    def _noop(self, *a, **kw):
+        return None
+
     class _DummyScheduler:
         disaggregation_mode = None
         rust_server = None
+        init_request_dispatcher = _noop
+        _create_generation_req = _noop
+        init_req_max_new_tokens = _noop
+        process_batch_result = _noop
+        get_new_batch_prefill = _noop
+        get_new_prebuilt_batch = _noop
+        run_batch = _noop
+        _prefetch_kvcache = _noop
+        recv_requests = lambda self: []  # noqa: E731
 
         def __init__(self, server_args):
             self.server_args = server_args
@@ -718,38 +665,10 @@ def test_offline_profile_flush_drains_final_batch_hicache_backups_before_reset(
             )
             self.storage_clocks: list[float] = []
             self.controller = SimpleNamespace(
-                sim_disk_write_free_at=2.5,
-                storage_backend=store,
+                sim_disk_write_free_at=2.5, storage_backend=store
             )
             self.tree_cache = SimpleNamespace(cache_controller=self.controller)
             self._pending_key = "final_batch_page"
-
-        def init_request_dispatcher(self):
-            return None
-
-        def recv_requests(self):
-            return []
-
-        def _create_generation_req(self, *a, **kw):
-            return None
-
-        def init_req_max_new_tokens(self, *a, **kw):
-            return None
-
-        def process_batch_result(self, *a, **kw):
-            return None
-
-        def get_new_batch_prefill(self, *a, **kw):
-            return None
-
-        def get_new_prebuilt_batch(self, *a, **kw):
-            return None
-
-        def run_batch(self, *a, **kw):
-            return None
-
-        def _prefetch_kvcache(self, *a, **kw):
-            return None
 
         def _process_hicache_events(self, should_retry_storage_prefetch: bool = True):
             self.storage_clocks.append(StateManager.get_global_clock())
@@ -778,8 +697,7 @@ def test_offline_profile_flush_drains_final_batch_hicache_backups_before_reset(
         assert sched.storage_clocks == []
 
         StateManager.set_global_clock(3.75)
-        out = stop_handler(start_req)
-        assert out.success
+        assert stop_handler(start_req).success
         assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
         assert sched.storage_clocks == [3.75, 3.75]
         assert StateManager.get_global_clock() == 0.0
@@ -796,22 +714,18 @@ def test_shared_l3_snapshot_and_restore_preserves_entries_and_lru_order(
     tmp_path: Path,
 ):
     storage_path = str(tmp_path / "snapshot.db")
-    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
     store = MockHiCacheStorage(
-        cfg,
+        _make_storage_config(),
         storage_path=storage_path,
         max_capacity_bytes=200,
         default_page_bytes=100,
     )
     try:
-        assert store.set("warm_0")
-        assert store.set("warm_1")
+        assert store.set("warm_0") and store.set("warm_1")
         assert store.get("warm_0") is not None
-
         snapshot = MockHiCacheStorage.snapshot_state(storage_path)
 
-        assert store.set("trial_0")
-        assert store.set("trial_1")
+        assert store.set("trial_0") and store.set("trial_1")
         assert not store.exists("warm_0") and not store.exists("warm_1")
 
         MockHiCacheStorage.restore_state(storage_path, snapshot)
@@ -820,8 +734,7 @@ def test_shared_l3_snapshot_and_restore_preserves_entries_and_lru_order(
         assert store.get_used_bytes() == 200
 
         assert store.set("round1_new")
-        assert store.exists("warm_0")
-        assert not store.exists("warm_1")
+        assert store.exists("warm_0") and not store.exists("warm_1")
         assert store.exists("round1_new")
     finally:
         store.close()
@@ -832,7 +745,7 @@ def test_offline_pass_coordination_synchronizes_clocks_excludes_sleep_and_recove
 ):
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
     storage_path = str(tmp_path / "frontier_sync.db")
-    cfg = _make_storage_config(tp_rank=0, tp_size=1, model_name="qwen3-8b-bf16")
+    cfg = _make_storage_config()
     inst_writer = str(tmp_path / "inst_writer")
     inst_reader = str(tmp_path / "inst_reader")
     inst_dead = str(tmp_path / "inst_dead")
@@ -852,7 +765,6 @@ def test_offline_pass_coordination_synchronizes_clocks_excludes_sleep_and_recove
         ):
             dead_proc = subprocess.Popen(["true"])
             dead_proc.wait(timeout=5)
-            dead_pid = dead_proc.pid
 
             writer_proc.start()
             assert ready_ev.wait(timeout=10)
@@ -862,7 +774,7 @@ def test_offline_pass_coordination_synchronizes_clocks_excludes_sleep_and_recove
             )
             reader._conn().execute(
                 "UPDATE hicache_clock_frontier SET owner_pid = ? WHERE instance_id = ?",
-                (dead_pid, str(Path(inst_dead).resolve())),
+                (dead_proc.pid, str(Path(inst_dead).resolve())),
             )
 
             StateManager.set_global_clock(0.50)
