@@ -213,7 +213,7 @@ class TestDeepseekV41EncoderDisaggregationHook(CustomTestCase):
             )
 
 
-def _build_encoder_only_model(config=None):
+def _build_encoder_only_model(config=None, mm_enable_dp_encoder: bool = False):
     config = config or _make_v41_config(encoder_only=True)
     fake_vit = torch.nn.Sequential(torch.nn.Linear(16, 16, bias=False))
     fake_vit.patch_embed = torch.nn.Module()
@@ -233,6 +233,11 @@ def _build_encoder_only_model(config=None):
         with (
             patch.object(dsv4, "_is_hip", False),
             patch.object(dsv4, "get_parallel", return_value=_fake_parallel()),
+            patch.object(
+                dsv4,
+                "get_mm",
+                return_value=SimpleNamespace(mm_enable_dp_encoder=mm_enable_dp_encoder),
+            ),
             patch.object(dsv4, "get_num_fused_shared_experts", return_value=0),
             patch.object(dsv4, "ViT", return_value=fake_vit),
             patch.object(dsv4, "Aligner", return_value=fake_aligner),
@@ -248,13 +253,21 @@ def _build_encoder_only_model(config=None):
 
 
 class TestDeepseekV41ModelEPD(CustomTestCase):
-    def _build_encoder_only_model(self, config=None):
-        return _build_encoder_only_model(config)
+    def _build_encoder_only_model(
+        self, config=None, mm_enable_dp_encoder: bool = False
+    ):
+        return _build_encoder_only_model(
+            config, mm_enable_dp_encoder=mm_enable_dp_encoder
+        )
 
     def test_encoder_only_init_and_lifecycle_guards(self):
         model = self._build_encoder_only_model()
         self.assertIsNotNone(model.vision)
         self.assertIsNotNone(model.aligner)
+        self.assertFalse(model.use_data_parallel)
+        self.assertTrue(
+            self._build_encoder_only_model(mm_enable_dp_encoder=True).use_data_parallel
+        )
         self.assertIsNone(model.model)
         self.assertIsNone(model.lm_head)
         self.assertIsNone(model.logits_processor)
