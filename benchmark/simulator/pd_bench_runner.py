@@ -5,7 +5,7 @@ import math
 import random
 from dataclasses import asdict, replace
 from itertools import count
-from typing import Optional, Sequence, Union
+from typing import Iterable, Optional, Sequence, Union
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -74,6 +74,42 @@ def _prepare_workload_requests(
                 rid = f"{id_prefix}-{next(spare)}"
             req.extra_args["rid"] = rid
     return requests
+
+
+def _populate_synthetic_arrivals(
+    dataset: Iterable[GenericRequest], config: BenchmarkConfig
+) -> None:
+    if not config.ignore_request_timestamp:
+        return
+    arrival = 0.0
+    for req in dataset:
+        req.custom_params["created_time"] = arrival
+        arrival += np.random.exponential(1.0 / config.request_rate)
+
+
+def _rebase_stats_to_origin(stats: Sequence[RequestStats]) -> list[RequestStats]:
+    origin = min((stat.created_time for stat in stats), default=0.0)
+    return [
+        replace(
+            stat,
+            created_time=stat.created_time - origin,
+            queue_start=stat.queue_start - origin,
+            queue_end=stat.queue_end - origin,
+            last_event_time=stat.last_event_time - origin,
+        )
+        for stat in stats
+    ]
+
+
+def _shutdown_runners(runners: Sequence) -> None:
+    errors = []
+    for runner in reversed(runners):
+        try:
+            runner.shutdown()
+        except Exception as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
 
 
 def _run_instance_subsets(
@@ -493,13 +529,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def _benchmark_rounds(
         self, benchmark_config: BenchmarkConfig, dataset: BaseDataset
     ) -> dict:
-        if benchmark_config.ignore_request_timestamp:
-            # Generate arrivals once for the whole workload, as a single
-            # instance would, before they are split across instances.
-            arrival = 0.0
-            for req in dataset:
-                req.custom_params["created_time"] = arrival
-                arrival += np.random.exponential(1.0 / benchmark_config.request_rate)
+        _populate_synthetic_arrivals(dataset, benchmark_config)
         # Every pass replays created_time: generated arrivals above, then each
         # request's prefill end on the decode pass.
         config = replace(benchmark_config, ignore_request_timestamp=False)
@@ -575,16 +605,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 len(missing_decode),
             )
         self.request_stats = self.build_combined_request_stats(decode_dataset)
-        # Aggregate metrics start at the first arrival; the stats themselves keep
-        # the workload timeline that routing feedback reads.
-        origin = min((stat.created_time for stat in self.request_stats), default=0.0)
-        metric_stats = [
-            replace(
-                stat, **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS}
-            )
-            for stat in self.request_stats
-        ]
-        combined_metrics = calc_metrics(metric_stats)
+        combined_metrics = calc_metrics(_rebase_stats_to_origin(self.request_stats))
 
         return {
             **combined_metrics,
@@ -614,14 +635,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         if self._shutdown:
             return
         self._shutdown = True
-        errors = []
-        for runner in reversed(self.prefill_runners + self.decode_runners):
-            try:
-                runner.shutdown()
-            except Exception as error:
-                errors.append(error)
-        if errors:
-            raise errors[0]
+        _shutdown_runners(self.prefill_runners + self.decode_runners)
 
 
 def _as_list(server_args) -> list:

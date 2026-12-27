@@ -4,7 +4,6 @@ import math
 from dataclasses import asdict, replace
 from typing import Optional, Sequence, Union
 
-import numpy as np
 from sglang_simulator.dataset import BaseDataset, SimpleDataset
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.simulation.benchmark.routing_policy import (
@@ -21,10 +20,12 @@ from benchmark.simulator.bench_runner import (
     SGLangBenchmarkRunner,
 )
 from benchmark.simulator.pd_bench_runner import (
-    _STAT_TIME_KEYS,
     PDRouter,
+    _populate_synthetic_arrivals,
     _prepare_workload_requests,
+    _rebase_stats_to_origin,
     _run_instance_subsets,
+    _shutdown_runners,
 )
 from sglang.srt.server_args import ServerArgs
 
@@ -191,11 +192,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
         requests = _prepare_workload_requests(
             dataset, id_prefix="cluster", role_label="Cluster"
         )
-        if benchmark_config.ignore_request_timestamp:
-            arrival = 0.0
-            for req in requests:
-                req.custom_params["created_time"] = arrival
-                arrival += np.random.exponential(1.0 / benchmark_config.request_rate)
+        _populate_synthetic_arrivals(requests, benchmark_config)
 
         workload = SimpleDataset(reqs=requests)
         config = replace(benchmark_config, ignore_request_timestamp=False)
@@ -242,15 +239,8 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
             stat.prefill_instance = stat.decode_instance = self.routes[rid]
             self.request_stats.append(stat)
 
-        origin = min((stat.created_time for stat in self.request_stats), default=0.0)
-        metric_stats = [
-            replace(
-                stat, **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS}
-            )
-            for stat in self.request_stats
-        ]
         return {
-            **calc_metrics(metric_stats),
+            **calc_metrics(_rebase_stats_to_origin(self.request_stats)),
             "instances": instance_metrics,
         }
 
@@ -272,11 +262,4 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
         if self._shutdown:
             return
         self._shutdown = True
-        errors = []
-        for runner in reversed(self.runners):
-            try:
-                runner.shutdown()
-            except Exception as error:
-                errors.append(error)
-        if errors:
-            raise errors[0]
+        _shutdown_runners(self.runners)
