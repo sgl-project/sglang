@@ -131,6 +131,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     log_info_on_rank0,
 )
 
@@ -138,6 +139,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_npu = is_npu()
 _is_fp8_fnuz = is_fp8_fnuz()
 
 
@@ -159,7 +161,17 @@ def _get_awq_dequantize():
 
 
 def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[dict]]:
-    rope_parameters = config.rope_parameters
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if rope_parameters is None:
+        # transformers < 5.x stores rope_theta and rope_scaling separately.
+        rope_theta = getattr(config, "rope_theta", 600000)
+        rope_scaling = getattr(config, "rope_scaling", None)
+        if rope_scaling is None:
+            return rope_theta, None
+        rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+        if rope_type == "default" and "mrope_section" not in rope_scaling:
+            return rope_theta, None
+        return rope_theta, rope_scaling
     rope_theta = rope_parameters.get("rope_theta", 600000)
     rope_type = rope_parameters.get("rope_type")
     # VL uses default RoPE with additional multimodal position parameters.
@@ -169,6 +181,36 @@ def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[
         else None
     )
     return rope_theta, rope_scaling
+
+
+def should_quantize_output_gate(
+    config: PretrainedConfig,
+    quant_config: Optional[QuantizationConfig],
+    *,
+    is_nextn: bool,
+) -> bool:
+    """Whether the NextN MLA g_proj ships quantized in the checkpoint.
+
+    Some text-only Ling-3.1-flash checkpoints omit ``model.layers.{N}.attention.g_proj``
+    from ``modules_to_not_convert`` so layer N's g_proj carries FP8 weights and scales
+    while main MLA layers (7, 15, ..., 71) remain unquantized.
+    """
+    if not is_nextn:
+        return False
+    if getattr(config, "is_vl_nextn", False):
+        return True
+    if quant_config is None or quant_config.get_name() != "fp8":
+        return False
+    gate_name = f"model.layers.{config.num_hidden_layers}.attention.g_proj"
+    ignored = getattr(quant_config, "ignored_layers", None)
+    if ignored is None:
+        raw_qc = getattr(config, "quantization_config", None) or {}
+        ignored = raw_qc.get("modules_to_not_convert", ())
+    ignored_set = set(ignored)
+    return (
+        gate_name not in ignored_set
+        and gate_name.removeprefix("model.") not in ignored_set
+    )
 
 
 _YARN_SCALING_KEYS = (
@@ -245,7 +287,13 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         self.output_gate_tp_rank = (
             get_parallel().attn_tp_rank if quantize_output_gate else 0
         )
-        # gated_attn now not support NPU
+        # Ascend NPU MLA/MHA/DSA core paths accept the trailing gate argument.
+        if _is_npu and (
+            not hasattr(envs, "SGLANG_DISABLE_NPU_FUSED_SPLIT_QK_NORM")
+            or envs.SGLANG_DISABLE_NPU_FUSED_SPLIT_QK_NORM.get()
+        ):
+            # Avoid numerically divergent fused_split_qk_norm on Ascend until validated per model.
+            self._disable_npu_fused_split_qk_norm = True
         if quantize_output_gate:
             # The 32-row FP8 MTP gate cannot be split across 128-row scale blocks.
             self.g_proj = ReplicatedLinear(
@@ -1167,9 +1215,9 @@ class BailingMoE(nn.Module):
         quant_config: Optional[QuantizationConfig],
         tp_size: int,
     ) -> bool:
-        # EP deployments keep the padded shared MLP; only TP-only MoE
-        # requantizes the shared shard onto its local block grid.
-        if moe_ep_size != 1 or enable_a2a_moe:
+        # EP and Ascend NPU deployments keep the padded shared MLP; only CUDA
+        # TP-only MoE requantizes the shared shard onto its local block grid.
+        if moe_ep_size != 1 or enable_a2a_moe or _is_npu:
             return False
         return BailingMLP.validate_standalone_fp8_tail(
             hidden_size=hidden_size,
@@ -1710,7 +1758,7 @@ class BailingKDA(KimiDeltaAttention):
             kimi_linear_config,
             quant_config,
             prefix=prefix,
-            rms_norm_eps=1e-6,
+            rms_norm_eps=float(getattr(config, "rms_norm_eps", 1e-6)),
             no_kda_lora=config.no_kda_lora,
             safe_gate=config.kda_safe_gate,
             lower_bound=config.kda_lower_bound,
@@ -1828,8 +1876,9 @@ class BailingMoELinearDecoderLayer(nn.Module, MlaPrefillGraphBreakLayer):
                         getattr(config, "use_mla_nope", False)
                         or config.qk_rope_head_dim == 0
                     ),
-                    quantize_output_gate=is_nextn
-                    and getattr(config, "is_vl_nextn", False),
+                    quantize_output_gate=should_quantize_output_gate(
+                        config, quant_config, is_nextn=is_nextn
+                    ),
                 )
             else:
                 self.attention = BailingMoEAttention(
@@ -2557,6 +2606,15 @@ class BailingMoeV3ForCausalLM(nn.Module):
                                 weight_block_size,
                                 torch.bfloat16,
                             )
+                    elif _is_npu:
+                        # Ascend NPU aclnnBatchMatMul (A2/A3/A5) only supports FP32/FP16/BF16;
+                        # dequantize block-FP8 kv_b_proj to BF16 before splitting w_kc/w_vc.
+                        w = block_quant_dequant(
+                            weight,
+                            weight_scale,
+                            weight_block_size,
+                            torch.bfloat16,
+                        )
                     else:
                         w, scale = block_quant_to_tensor_quant(
                             weight, weight_scale, weight_block_size
@@ -3017,7 +3075,10 @@ class BailingMoeV3ForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.word_embeddings.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
+        if _is_npu:
+            torch.npu.empty_cache()
+        else:
+            torch.cuda.empty_cache()
 
 
 EntryClass = [

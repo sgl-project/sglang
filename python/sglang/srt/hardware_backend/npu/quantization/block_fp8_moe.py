@@ -89,11 +89,17 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
         if (
             moe_runner_config.gemm1_alpha is not None
             or moe_runner_config.gemm1_beta is not None
-            or moe_runner_config.gemm1_clamp_limit is not None
         ):
             raise NotImplementedError(
-                "Ascend block FP8 MoE does not support gemm1_alpha, "
-                "gemm1_beta or gemm1_clamp_limit; swiglu_limit is supported"
+                "Ascend block FP8 MoE does not support gemm1_alpha or gemm1_beta"
+            )
+        if moe_runner_config.gemm1_clamp_limit is not None and self.requant_block_fp8:
+            # MXFP8 fused GMM1 cannot apply clip-after-SiLU (gemm1_clamp_limit);
+            # Ling-3.1-flash layers 65..71 require native G-B block FP8 instead.
+            raise NotImplementedError(
+                "Ascend MXFP8-requantized block FP8 MoE does not support "
+                f"gemm1_clamp_limit (got {moe_runner_config.gemm1_clamp_limit}); "
+                "unset SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 to use native G-B"
             )
         if self.requant_block_fp8:
             w13_kernel = NPUMXFP8MoEMethod("w13")

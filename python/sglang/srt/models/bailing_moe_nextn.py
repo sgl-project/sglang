@@ -53,7 +53,7 @@ from sglang.srt.models.bailing_moe_v3 import (
     BailingMoeV3ForCausalLM,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils import BumpAllocator, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -299,8 +299,12 @@ class BailingMoeForCausalLMNextN(nn.Module):
         del self.lm_head.weight
         self.model.word_embeddings.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if is_npu():
+            torch.npu.empty_cache()
+            torch.npu.synchronize()
+        else:
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         self.base_load_weights_func(self, weights, is_nextn=True)

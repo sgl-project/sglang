@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -30,7 +31,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -681,6 +682,18 @@ class Fp8LinearMethod(LinearMethodBase):
             and getattr(self.quant_config, "scale_fmt", None) != "ue8m0"
             and not envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
         )
+        # Ascend A2/A3 (910B/910C) lacks native FP8 E4M3 Cube GEMMs; allow
+        # lossless load-time dequantization to BF16 (opt-out via env=0).
+        self.use_npu_block_fp8_dequant = (
+            _is_npu
+            and is_npu_arch22()
+            and not is_npu_arch35()
+            and self.quant_config.is_checkpoint_fp8_serialized
+            and not self.use_mxfp8
+            and not getattr(self.quant_config, "is_fp4_experts", False)
+            and self.weight_block_size == [128, 128]
+            and os.getenv("SGLANG_NPU_BLOCK_FP8_DEQUANT_BF16", "1") == "1"
+        )
         self.w8a8_block_fp8_linear = None
         self.w8a8_mxfp8_linear = None
         self.mxfp8_dense_backend = None
@@ -690,6 +703,9 @@ class Fp8LinearMethod(LinearMethodBase):
             from sglang.kernels.ops.gemm import npu_w8a8_block_fp8_linear
 
             self.w8a8_block_fp8_linear = npu_w8a8_block_fp8_linear
+        elif self.use_npu_block_fp8_dequant:
+            # Dequantized BF16 weights execute via F.linear without Triton FP8 kernels.
+            self.w8a8_block_fp8_linear = None
         elif self.use_mxfp8 and not self.convert_mxfp8_to_block:
             self.mxfp8_dense_backend = resolve_mxfp8_dense_gemm_backend()
             self.w8a8_mxfp8_linear = dispatch_w8a8_mxfp8_linear()
@@ -906,6 +922,33 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.small_m_w8a16 = False
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
+            return
+        if self.use_npu_block_fp8_dequant:
+            # Dequantize [128, 128] block-FP8 weights directly via block reshape
+            # (avoids repeat_interleave's 16384x intermediate scale tensor).
+            block_n, block_k = self.weight_block_size
+            w = layer.weight.data
+            if w.ndim != 2:
+                raise ValueError(
+                    f"Expected 2D block-FP8 weight for NPU A3 dequant, got shape {tuple(w.shape)}"
+                )
+            s = layer.weight_scale_inv.data.to(torch.float32)
+            rows, cols = w.shape
+            pad_r = (block_n - rows % block_n) % block_n
+            pad_c = (block_k - cols % block_k) % block_k
+            w_f32 = w.to(torch.float32)
+            if pad_r or pad_c:
+                w_f32 = torch.nn.functional.pad(w_f32, (0, pad_c, 0, pad_r))
+            rn = w_f32.shape[0] // block_n
+            ck = w_f32.shape[1] // block_k
+            dequant = (
+                w_f32.view(rn, block_n, ck, block_k) * s.view(rn, 1, ck, 1)
+            ).view(w_f32.shape[0], w_f32.shape[1])[:rows, :cols]
+            target_dtype = (
+                getattr(layer, "orig_dtype", torch.bfloat16) or torch.bfloat16
+            )
+            layer.weight.data = dequant.to(target_dtype).contiguous()
+            layer._npu_block_fp8_dequantized = True
             return
         use_deepgemm_runner = (
             getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
@@ -1783,6 +1826,10 @@ class Fp8LinearMethod(LinearMethodBase):
                     weight_scale=layer.weight_scale_inv,
                     bias=bias,
                 )
+            if self.use_npu_block_fp8_dequant and getattr(
+                layer, "_npu_block_fp8_dequantized", False
+            ):
+                return F.linear(x.to(layer.weight.dtype), layer.weight, bias)
 
             if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
                 small_m_out = fp8_small_m_linear(layer, x)
