@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -131,6 +132,11 @@ def _sglang_fp4_gemm_fake(
     return input.new_empty((M, N), dtype=out_dtype)
 
 
+# H131: SGLANG_OPT_H131_FP4LL=<max M> (0/unset = off) routes cute-dsl NVFP4 GEMMs with M <= max M to
+# cutedsl_low_latency (bitwise equal on the measured shapes).
+_H131_FP4LL_MAX_M = int(os.environ.get("SGLANG_OPT_H131_FP4LL", "0") or 0)
+
+
 @register_custom_op(fake_impl=_sglang_fp4_gemm_fake)
 def fp4_gemm(
     input: torch.Tensor,
@@ -163,6 +169,14 @@ def fp4_gemm(
     fp4_backend = get_fp4_gemm_runner_backend()
     # Use the remapping logic to convert SGLang backend names to FlashInfer API names
     backend = fp4_backend.get_flashinfer_backend()
+    # H131: small-M (decode/verify rows) dense NVFP4 GEMMs on FI's low-latency CuTe-DSL kernel. Bitwise equal to
+    # cute-dsl on the dense-MLP shapes (kb-h131 fp4b, M=1/6: 3072x4096 4.34->3.64 us, 4096x1536 3.03->2.19 us).
+    if (
+        backend == "cute-dsl"
+        and quant_mode == "w4a4"
+        and input.shape[0] <= _H131_FP4LL_MAX_M
+    ):
+        backend = "cutedsl_low_latency"
     if quant_mode == "w4a4":
         return flashinfer_fp4_gemm(
             input, weight, input_sf, weight_sf, alpha, out_dtype, backend=backend
