@@ -107,23 +107,36 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
     from sglang_simulator.simulation.manager import ConfigManager
 
     distribution = ConfigManager.get_correct_drafts_distribution(0)
+    algorithm = None
+    width = None
     if distribution.enabled:
         algorithm = (server_args.speculative_algorithm or "NEXTN").upper()
-        if algorithm not in ("NEXTN", "EAGLE", "DFLASH") or (
-            algorithm != "DFLASH"
+        is_block_verify = algorithm in ("DFLASH", "DSPARK")
+        if algorithm not in ("NEXTN", "EAGLE", "DFLASH", "DSPARK") or (
+            not is_block_verify
             and server_args.speculative_eagle_topk not in (None, 1)
         ):
             raise ValueError(
-                "spec_correct_drafts_histogram models a linear NEXTN/EAGLE/DFLASH draft chain"
+                "spec_correct_drafts_histogram models a linear NEXTN/EAGLE/DFLASH/DSPARK draft chain"
             )
         steps = server_args.speculative_num_steps
         width = server_args.speculative_num_draft_tokens
         if width is None:
-            width = (
-                steps + 1 if steps is not None else distribution.max_correct_drafts + 1
-            )
+            if algorithm == "DSPARK":
+                block = getattr(server_args, "speculative_dspark_block_size", None)
+                width = (
+                    block + 1
+                    if block is not None
+                    else distribution.max_correct_drafts + 1
+                )
+            else:
+                width = (
+                    steps + 1
+                    if steps is not None
+                    else distribution.max_correct_drafts + 1
+                )
         if width <= distribution.max_correct_drafts or (
-            algorithm != "DFLASH" and steps is not None and width != steps + 1
+            not is_block_verify and steps is not None and width != steps + 1
         ):
             raise ValueError(
                 "Speculative verify width must cover spec_correct_drafts_histogram and equal speculative_num_steps + 1 when steps are set"
@@ -133,11 +146,14 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
         server_args.speculative_draft_model_path = None
         server_args.speculative_num_draft_tokens = None
         server_args.speculative_num_steps = None
+        if hasattr(server_args, "speculative_dspark_block_size"):
+            server_args.speculative_dspark_block_size = None
         server_args.enable_mixed_chunk = False
 
     resolved = _simulation_parallel_args(server_args)
     if distribution.enabled:
         resolved._simulator_verify_width = width
+        resolved._simulator_spec_algorithm = algorithm
     return resolved
 
 

@@ -137,22 +137,34 @@ def _is_page_row_pool(pool) -> bool:
     return hasattr(pool, "row_bytes") and hasattr(pool, "page_bytes")
 
 
+def _dspark_swa_layer_scale(pool) -> float:
+    """Include packed DSpark draft SWA layers in HiCache H2D/D2H byte accounting."""
+    if getattr(pool, "pool_name", None) != "swa":
+        return 1.0
+    base_layers = int(getattr(pool, "layer_num", 0) or 0)
+    draft_layers = StateManager.get_dspark_draft_swa_layers()
+    if base_layers <= 0 or draft_layers <= 0:
+        return 1.0
+    return (base_layers + draft_layers) / base_layers
+
+
 def get_transfer_size_per_unit(
     pool, device_pool, indices, *, layer_id=None, page_indexed: bool = False
 ) -> float:
+    scale = _dspark_swa_layer_scale(pool)
     layers = getattr(pool, "layer_num", 1) if layer_id is None else 1
     if _is_partial_page(pool, indices):
-        return device_pool.get_bytes_per_token() * layers
+        return device_pool.get_bytes_per_token() * layers * scale
     if _is_unified_envelope_pool(pool):
-        return float(pool.item_bytes)
+        return float(pool.item_bytes) * scale
     if _is_page_row_pool(pool):
         # Packed quantized rows already include scales; avoid KV dtype scaling.
         unit_bytes = float(pool.page_bytes if layer_id is None else pool.row_bytes)
-        return unit_bytes if page_indexed else unit_bytes / pool.page_size
+        return (unit_bytes if page_indexed else unit_bytes / pool.page_size) * scale
     if hasattr(pool, "item_bytes") and hasattr(pool, "slot_page_size"):
-        return pool.item_bytes * layers
+        return pool.item_bytes * layers * scale
     if hasattr(pool, "state_page_bytes"):
-        return pool.state_page_bytes * layers
+        return pool.state_page_bytes * layers * scale
     if hasattr(pool, "num_mamba_layers"):
         size = pool.get_size_per_token()
         if layer_id is None:
@@ -164,7 +176,7 @@ def get_transfer_size_per_unit(
 
     size = get_refined_cache_size_per_token(pool)
     layer_num = max(int(getattr(pool, "layer_num", 1)), 1)
-    return size if layer_id is None else size / layer_num
+    return (size if layer_id is None else size / layer_num) * scale
 
 
 def _transport_estimator() -> HicacheTransportEstimator:

@@ -21,6 +21,7 @@ class StateManager:
     _last_real_time_ts: float = 0
     _prediction_time_since_tick: float = 0
     _last_flush_time_ts: float = 0
+    _dspark_draft_swa_layers: int = 0
 
     # In-flight KV cache transfers, keyed by request id, valued by the simulated
     # clock time the transfer completes. A decode instance waiting on these has
@@ -71,8 +72,17 @@ class StateManager:
         cls._hicache_l2_load_bytes = 0
         cls._last_real_time_ts = 0
         cls._prediction_time_since_tick = 0
+        cls._dspark_draft_swa_layers = 0
 
         cls._pending_transfer_completions.clear()
+
+    @classmethod
+    def set_dspark_draft_swa_layers(cls, count: int) -> None:
+        cls._dspark_draft_swa_layers = max(int(count), 0)
+
+    @classmethod
+    def get_dspark_draft_swa_layers(cls) -> int:
+        return cls._dspark_draft_swa_layers
 
     @classmethod
     def inc_iteration(cls) -> None:

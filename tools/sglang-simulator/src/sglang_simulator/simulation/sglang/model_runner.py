@@ -70,6 +70,51 @@ def _make_mock_model_loader(model_runner_type):
 
 
 @contextmanager
+def _dspark_swa_sizing_scope(server_args, model_config):
+    """Preserve DSPARK verify width during SWA pool sizing and record draft SWA layers."""
+    if getattr(server_args, "_simulator_spec_algorithm", None) != "DSPARK":
+        yield
+        return
+    width = getattr(server_args, "_simulator_verify_width", None)
+    if not width:
+        yield
+        return
+
+    hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
+        model_config, "hf_config", None
+    )
+    draft_layers = len(getattr(hf_cfg, "dspark_target_layer_ids", ()) or ())
+    if draft_layers > 0:
+        StateManager.set_dspark_draft_swa_layers(draft_layers)
+
+    import sglang.srt.model_executor.pool_configurator as pool_configurator
+    from sglang.srt.runtime_context import get_context
+
+    original_cap = pool_configurator.compute_swa_request_cap
+
+    def dspark_swa_request_cap(*cap_args, **cap_kwargs):
+        ctx = get_context()
+        ctx.override(
+            "sim_dspark_swa_cap",
+            speculative_algorithm="DSPARK",
+            speculative_num_draft_tokens=width,
+        )
+        try:
+            return original_cap(*cap_args, **cap_kwargs)
+        finally:
+            ctx.override(
+                "sim_dspark_swa_cap_restore",
+                speculative_algorithm=None,
+                speculative_num_draft_tokens=None,
+            )
+
+    with patch.object(
+        pool_configurator, "compute_swa_request_cap", dspark_swa_request_cap
+    ):
+        yield
+
+
+@contextmanager
 def _cpu_meta_quant_compat(device):
     """Allow Blackwell NVFP4/MXFP4 meta-weight construction on a CPU simulator host."""
     if str(device) != "cpu":
@@ -600,7 +645,10 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 return original_build_kv(self, *args, **kwargs)
 
         def configure(self, *args, **kwargs):
-            with model_parallel_layout(self.server_args):
+            with (
+                model_parallel_layout(self.server_args),
+                _dspark_swa_sizing_scope(self.server_args, getattr(self, "model_config", None)),
+            ):
                 return wrapped_configure(self, *args, **kwargs)
 
         target.config_from_budget = config_from_budget
