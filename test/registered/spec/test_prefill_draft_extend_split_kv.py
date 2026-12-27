@@ -136,7 +136,7 @@ def _build_runner(model_dir: str):
         nccl_port=port_args.nccl_port,
         server_args=server_args,
     )
-    from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
+    from sglang.srt.mem_cache.kv_cache_configurator import allocate_runner_memory_pool
 
     runner.bind_memory_pool(allocate_runner_memory_pool(runner))
     runner.init_attention_backends()
