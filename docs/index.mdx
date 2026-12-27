@@ -1,0 +1,463 @@
+---
+title: Welcome to SGLang
+description: High-performance serving framework for large language and multimodal models.
+keywords:
+  - sglang
+  - llm serving
+  - multimodal
+  - inference runtime
+mode: wide
+---
+
+import { popularModels } from "/src/snippets/configs/popular-models.jsx";
+import { PopularModels } from "/src/snippets/_popular_models.jsx";
+
+{/* One hero per model, rotating. The Cookbook landing page renders the same
+    list as a compact strip. Edit the list, not this page. */}
+<PopularModels models={popularModels} variant="hero" />
+
+<div className="not-prose sg-home-gh-row">
+  <a
+    className="sg-home-gh-btn"
+    href="https://github.com/sgl-project/sglang"
+    target="_blank"
+    rel="noopener noreferrer"
+    aria-label="Star sgl-project/sglang on GitHub"
+  >
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M7.53 2.72a.52.52 0 0 1 .94 0l1.36 2.8c.08.16.23.27.4.3l3.08.43c.44.06.62.6.3.91l-2.24 2.16a.53.53 0 0 0-.15.46l.54 3.06c.08.44-.38.77-.77.56l-2.75-1.45a.52.52 0 0 0-.48 0l-2.75 1.45c-.39.21-.85-.12-.77-.56l.54-3.06a.53.53 0 0 0-.15-.46L2.39 7.16a.53.53 0 0 1 .3-.91l3.08-.43a.52.52 0 0 0 .4-.3l1.36-2.8Z" />
+    </svg>
+    <span>Star on GitHub</span>
+  </a>
+  <a
+    className="sg-home-gh-btn"
+    href="https://github.com/sgl-project/sglang/fork"
+    target="_blank"
+    rel="noopener noreferrer"
+    aria-label="Fork sgl-project/sglang on GitHub"
+  >
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4.45 2.75a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 0 0 0-3.1ZM11.55 2.75a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 0 0 0-3.1ZM8 10.15a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 0 0 0-3.1ZM4.45 5.85v.4A1.75 1.75 0 0 0 6.2 8h3.6a1.75 1.75 0 0 0 1.75-1.75v-.4M8 8v2.15" />
+    </svg>
+    <span>Fork</span>
+  </a>
+</div>
+
+<CardGroup cols={2}>
+  <Card title="Performance & Runtime" icon="arrow-trend-up">
+    Designed for low-latency, high-throughput inference with RadixAttention, prefix caching, and multi-GPU parallelism.
+  </Card>
+
+<Card title="Models & Ecosystem" icon="hexagon-nodes">
+  Broad support for Llama, Qwen, DeepSeek, and more. Compatible with Hugging
+  Face and OpenAI APIs.
+</Card>
+
+<Card title="Extensive Hardware Support" icon="microchip">
+  Native support across <a href="./docs/hardware-platforms/overview">Hardware Platforms</a>
+  including NVIDIA, AMD, Intel Xeon, Google TPU, Ascend NPU, and Moore Threads MUSA accelerators.
+</Card>
+
+  <Card title="Community & Training" icon="users">
+    Open-source with widespread adoption, powering 400k+ GPUs and integrated with major RL frameworks.
+  </Card>
+</CardGroup>
+
+SGLang powers large-scale production deployments, generating trillions of tokens each day across more than 400,000 GPUs worldwide. It is hosted under the non-profit open-source organization [LMSYS](https://lmsys.org/about/).
+
+---
+
+## Get Started
+
+SGLang is an inference framework designed for production-grade serving.
+It is designed to deliver low-latency and high-throughput inference across a wide range of setups, from a single GPU to large distributed clusters.
+
+<CardGroup cols={2}>
+<Card title="Quickstart" icon="zap" href="./docs/get-started/quickstart">
+  Start a model server and send a request to verify it is running.
+</Card>
+
+<Card title="Examples" icon="code" href="/docs/get-started/examples">
+  Stream replies, request tool calls, and process multiple prompts from Python.
+</Card>
+</CardGroup>
+
+For environment setup and other installation methods, see the [Installation guide](/docs/get-started/install).
+
+For image, video, audio, and action generation, start with
+[SGLang Diffusion](/docs/sglang-diffusion). Robot action-policy recipes are listed under
+[Action](/cookbook/browse/by-modality#action) in the cookbook's By Modality page.
+
+## News and latest blogs
+
+{/* BEGIN_LMSYS_SGLANG_BLOG_CARDS */}
+<div className="not-prose">
+  <div
+    style={{
+      display: "grid",
+      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
+      gap: "1rem",
+      alignItems: "stretch",
+    }}
+  >
+    <a
+      href="https://lmsys.org/blog/2026-12-16-glm53-mxfp4-h200/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          noZoom
+          src="https://lmsys.org/images/blog/glm53-mxfp4-h200/cover.png"
+          alt="Efficient GLM-5.3-Flash-MXFP4 Serving on H200: Turning Memory Savings into Throughput"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"Efficient GLM-5.3-Flash-MXFP4 Serving on H200: Turning Memory Savings into Throughput"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.86,
+          }}
+        >
+          {"December 16, 2026"}
+        </p>
+      </div>
+    </a>
+    <a
+      href="https://lmsys.org/blog/2026-12-11-sglang-generative-retrieval/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          noZoom
+          src="https://lmsys.org/images/blog/sglang-generative-retrieval/fig1-gr-overview.png"
+          alt="Generative Retrieval in SGLang: Production-Scale Constrained Beam Search"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"Generative Retrieval in SGLang: Production-Scale Constrained Beam Search"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.86,
+          }}
+        >
+          {"December 11, 2026"}
+        </p>
+      </div>
+    </a>
+    <a
+      href="https://lmsys.org/blog/2026-12-08-qwen38-flash-next-mi355x/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          noZoom
+          src="https://lmsys.org/images/blog/qwen38-flash-next-mi355x/inferencex_qwen3.8_flash_next.png"
+          alt="Qwen3.8-Flash-Next on AMD Instinct\u2122 MI355X: Fast Serving and Optimization with SGLang"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"Qwen3.8-Flash-Next on AMD Instinct\u2122 MI355X: Fast Serving and Optimization with SGLang"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.86,
+          }}
+        >
+          {"December 8, 2026"}
+        </p>
+      </div>
+    </a>
+    <a
+      href="https://lmsys.org/blog/2026-12-04-sglang-v1/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          noZoom
+          src="https://lmsys.org/images/blog/sglang-v1/cover.png"
+          alt="Announcing SGLang v1.0"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"Announcing SGLang v1.0"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.86,
+          }}
+        >
+          {"December 4, 2026"}
+        </p>
+      </div>
+    </a>
+    <a
+      href="https://lmsys.org/blog/2026-12-02-paged-experts/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          noZoom
+          src="https://lmsys.org/images/blog/sglang-paged-experts/cover.png"
+          alt="Paged Experts: Serving MoE Models Larger Than Your GPU in SGLang"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"Paged Experts: Serving MoE Models Larger Than Your GPU in SGLang"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.86,
+          }}
+        >
+          {"December 2, 2026"}
+        </p>
+      </div>
+    </a>
+    <a
+      href="https://lmsys.org/blog/2026-12-01-amazon-ergo/"
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        border: "1px solid rgba(128, 128, 128, 0.3)",
+        borderRadius: "0.75rem",
+        overflow: "hidden",
+        textDecoration: "none",
+        color: "inherit",
+        height: "100%",
+      }}
+    >
+      <div
+        style={{
+          aspectRatio: "16 / 9",
+          overflow: "hidden",
+          background: "rgba(128, 128, 128, 0.15)",
+        }}
+      >
+        <img
+          noZoom
+          src="https://lmsys.org/images/blog/amazon-ergo/cover.png"
+          alt="SGLang and Miles Add Day-0 Support for Amazon Ergo"
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            objectPosition: "center",
+            display: "block",
+          }}
+        />
+      </div>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
+        <p
+          style={{
+            margin: 0,
+            fontWeight: 600,
+            lineHeight: 1.35,
+            fontSize: "0.98rem",
+          }}
+        >
+          {"SGLang and Miles Add Day-0 Support for Amazon Ergo"}
+        </p>
+        <p
+          style={{
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
+            fontSize: "0.85rem",
+            opacity: 0.86,
+          }}
+        >
+          {"December 1, 2026"}
+        </p>
+      </div>
+    </a>
+  </div>
+</div>
+{/* END_LMSYS_SGLANG_BLOG_CARDS */}
+
+---
+
+## Community and resources
+
+- [Slack](https://slack.sglang.io/): Technical questions and development discussions.
+- Events: [Meetups, workshops, and office hours](https://www.sglang.io/events) | [Developer meetings](https://meet.sglang.io/).
+- Updates: [X](https://x.com/lmsysorg) | [LinkedIn](https://www.linkedin.com/company/sgl-project/) | [LMSYS Blog](https://lmsys.org/blog/).
+- Contribute: [Contributor guide](/docs/developer_guide/contribution_guide) | [Roadmap](https://roadmap.sglang.io/).
+- [Release notes](https://github.com/sgl-project/sglang/releases): Changes in each release.

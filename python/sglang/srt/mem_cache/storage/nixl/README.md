@@ -206,7 +206,7 @@ Important details from this validation:
 
 - Use a real `.toml` file path with `--hicache-storage-backend-extra-config`.
 - For this validated path, the storage directory was provided through `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR`.
-- Use `--mamba-scheduler-strategy extra_buffer` to support page sizes larger than 1.
+- Use `--mamba-radix-cache-strategy extra_buffer` to support page sizes larger than 1.
 
 Example TOML file:
 
@@ -234,15 +234,15 @@ export SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR=/tmp/sglang_nixl_e2e_storage
   --hicache-storage-prefetch-policy wait_complete \
   --page-size 256 \
   --log-level info \
-  --disable-cuda-graph \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph \
   --hicache-storage-backend nixl \
   --hicache-storage-backend-extra-config @/tmp/nixl.config.toml \
-  --mamba-scheduler-strategy extra_buffer
+  --mamba-radix-cache-strategy extra_buffer
 ```
 
 Expected behavior for this validated setup:
 
-- the server starts with `Attached hybrid Mamba pool stack to HiMambaRadixCache: pools=KV + MAMBA`
+- the server starts with `Attached hybrid pool stack to UnifiedRadixCache: pools=KV + MAMBA`
 - NIXL logs show `Backend POSIX was instantiated`
 - the server logs `HiCacheNixl: registered hybrid host pool mamba zero_copy=...`
 - the storage directory contains KV files plus Mamba sidecar files such as `..._0_2_mamba_temporal` and `..._0_2_mamba_conv_0`
@@ -455,6 +455,10 @@ When `use_direct_io = true` with any file-based backend (POSIX, GDS, GDS_MT, 3FS
 * **Zero-copy mode** (`page_first` / `page_first_direct` layout): the host memory pool is always mmap-backed and therefore page-aligned. If the per-page stride is also a multiple of 4 KiB, zero-copy transfers are used as-is.
 * **Copy mode** (all other layouts, or if stride alignment cannot be satisfied): SGLang pre-allocates page-aligned bounce buffers via `mmap` and falls back to copy mode, logging a warning. No user action is required -- this is fully automatic.
 
+**Startup write check**
+
+With any file-based backend, and regardless of `use_direct_io`, SGLang checks at startup that every storage directory accepts a buffered write and that its bucket subdirectories are writable. Buffered I/O is the fallback when `O_DIRECT` is unusable, so a permission or read-only error (`EACCES`, `EPERM`, `EROFS`) stops startup with the offending directory in the message; other errors such as a full disk only log a warning.
+
 To disable `O_DIRECT` (e.g. for debugging or when the filesystem does not support it):
 
 ```toml
@@ -628,7 +632,7 @@ Configures the 3FS (third-party filesystem) backend.
 
 #### Description
 
-Configures an object storage backend compatible with S3 APIs (e.g., AWS S3, MinIO, Ceph).
+Configures an object storage backend compatible with S3 APIs (e.g., AWS S3, MinIO, Ceph). See the [NIXL OBJ plugin documentation](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/obj/README.md) for backend-specific options and behavior.
 
 
 #### Configuration Keys
@@ -637,6 +641,8 @@ Configures an object storage backend compatible with S3 APIs (e.g., AWS S3, MinI
 | ------------------------ | ------- | ------------ | ---------------------------------------------- |
 | `num_threads`            | integer | `4`          | Number of client worker threads.               |
 | `endpoint_override`      | string  | `""`         | Custom endpoint URL (for non-AWS S3 services). |
+| `crtMinLimit`            | integer | disabled      | Minimum object size in bytes for S3 CRT.       |
+| `throughput_target_gbps` | integer | `10`          | Whole-Gbps target for S3 CRT.                  |
 | `scheme`                 | string  | `"http"`     | Connection scheme (`http` or `https`).         |
 | `region`                 | string  | `""`         | Cloud region (if applicable).                  |
 | `req_checksum`           | string  | `"required"` | Request checksum behavior.                     |
@@ -647,6 +653,16 @@ Configures an object storage backend compatible with S3 APIs (e.g., AWS S3, MinI
 | `use_virtual_addressing` | string  | `"true"`     | Enables virtual-hosted-style addressing.       |
 | `bucket`                 | string  | `""`         | Default bucket name.                           |
 | `active`                 | boolean |      N/A     | Controls whether this plugin is eligible for backend selection.                                          |
+
+`throughput_target_gbps` only affects transfers routed through the S3 CRT client. Set `crtMinLimit` to enable the CRT path for objects at or above the chosen size. The throughput target must be a whole number. Values below the 5 MiB AWS S3 minimum multipart part size are accepted for `crtMinLimit`, but the AWS CRT SDK clamps the part size to 5 MiB.
+
+To saturate a high-bandwidth link with low tensor parallelism, set `SGLANG_AUTO_NUMA_BIND=false`. Disabling automatic NUMA pinning allows the CRT thread pool to use all available CPU cores for workers.
+
+For example, the following inline configuration uses the CRT client for objects of at least 5 MiB and targets 25 Gbps:
+
+```bash
+--hicache-storage-backend-extra-config '{"plugin":{"obj":{"active":true,"crtMinLimit":"5242880","throughput_target_gbps":"25"}}}'
+```
 
 ##### `req_checksum` Valid Values
 

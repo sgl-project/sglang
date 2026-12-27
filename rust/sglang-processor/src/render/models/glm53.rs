@@ -1,0 +1,219 @@
+//! GLM-5.3 prompts as SGLang's `serving_chat.py` renders them with the
+//! checkpoint's Jinja template, on Dynamo's template formatter.
+
+use std::collections::HashMap;
+
+use dynamo_renderer::PromptFormatter;
+use serde_json::{Value, json};
+
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
+use super::template_context::{
+    decline_reserved_kwargs, has_negative_zero, join_text_parts, prepare_model_jinja_args,
+    render_model_jinja, template_tools,
+};
+use crate::render::RenderError;
+
+/// `template_detection._is_glm53`: GLM-4.5's prompt and tool-call format, with a
+/// `Reasoning Effort:` header in place of the `enable_thinking` toggle.
+pub(crate) fn is_glm53(template: &str) -> bool {
+    [
+        "[gMASK]<sop>",
+        "Reasoning Effort:",
+        "<tool_call>",
+        "<arg_key>",
+        "<arg_value>",
+    ]
+    .iter()
+    .all(|text| template.contains(text))
+        && !template.contains("enable_thinking")
+}
+
+/// Render an SGLang chat request body. Returns the prompt and the
+/// `continue_final_message` prefix, which SGLang tokenizes separately.
+pub(crate) fn render(
+    formatter: &PromptFormatter,
+    message_context: &str,
+    mut request: Value,
+    defaults: &HashMap<String, Value>,
+) -> Result<(String, String), RenderError> {
+    let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
+    let tools = template_tools(&request, false)?;
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
+    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+        return Err("messages must be an array".into());
+    };
+    let mut messages = messages
+        .into_iter()
+        .map(template_message)
+        .collect::<Result<Vec<_>, _>>()?;
+    let prefix = split_continuation(&mut messages, continuing);
+    // `apply_chat_template` fails on an empty conversation.
+    if messages.is_empty() {
+        return Err("no messages to render".into());
+    }
+    messages.iter_mut().for_each(join_text_parts);
+    if messages
+        .iter()
+        .chain(tools.iter().flatten())
+        .any(has_negative_zero)
+    {
+        return Err(RenderError::Declined("-0".into()));
+    }
+    // The template strips assistant content, and Python also strips U+001C..U+001F;
+    // drop once dynamo-renderer includes ai-dynamo/frontend-crates#395.
+    if messages
+        .iter()
+        .any(|m| m["role"] == "assistant" && has_python_only_space(&m["content"]))
+    {
+        return Err(RenderError::Declined(
+            "U+001C..U+001F in assistant content".into(),
+        ));
+    }
+    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    Ok((prompt, prefix))
+}
+
+/// The message SGLang's Jinja path hands the template: the pydantic dump without
+/// null fields, string tool arguments parsed, and the content parts
+/// `process_content_for_template_format` keeps.
+fn template_message(message: Value) -> Result<Value, RenderError> {
+    let mut message = engine_message(message);
+    if let Some(fields) = message.as_object_mut() {
+        // Only request tools reach the template; Dynamo rejects message-level ones.
+        fields.remove("tools");
+    }
+    parse_tool_arguments(&mut message)?;
+    if let Some(parts) = message["content"].as_array() {
+        let parts = parts
+            .iter()
+            .filter(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+            .map(|part| match part["type"].as_str() {
+                Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
+                Some("tool_reference") => {
+                    Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                _ => Err(RenderError::Declined("GLM-5.3 media".into())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        message["content"] = parts.into();
+    }
+    normalize_tool_content(&mut message);
+    Ok(message)
+}
+
+/// `normalize_tool_content`: a tool result's text parts join with spaces.
+pub(crate) fn normalize_tool_content(message: &mut Value) {
+    if message["role"] == "tool"
+        && let Some(parts) = message["content"]
+            .as_array()
+            .filter(|parts| parts.iter().all(|part| part["type"] == "text"))
+    {
+        let texts: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        message["content"] = texts.join(" ").into();
+    }
+}
+
+/// Whether `value` holds a character Python counts as whitespace and Rust does not.
+fn has_python_only_space(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)),
+        Value::Array(items) => items.iter().any(has_python_only_space),
+        Value::Object(fields) => fields.values().any(has_python_only_space),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::render::ChatFormatter;
+
+    #[test]
+    fn tool_content_preserves_non_text_parts() {
+        for (content, expected) in [
+            (
+                json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+                json!("a b"),
+            ),
+            (json!([]), json!("")),
+            (json!("a b"), json!("a b")),
+            (json!(""), json!("")),
+        ] {
+            let mut message = json!({"role": "tool", "content": content});
+            super::normalize_tool_content(&mut message);
+            assert_eq!(message["content"], expected);
+        }
+        for message in [
+            json!({"role": "tool", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "tool_reference", "name": "foo"},
+                {"type": "image_url", "image_url": {"url": "image.png"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+            ]}),
+        ] {
+            let mut normalized = message.clone();
+            super::normalize_tool_content(&mut normalized);
+            assert_eq!(normalized, message);
+        }
+    }
+
+    /// The fallback binds the conversation after merging template kwargs.
+    #[test]
+    fn fallback_preserves_glm53_messages() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/parity/glm-5.3.json"))
+                .unwrap();
+        let mut config = fixture["config"].clone();
+        config["chat_template"] = fixture["chat_template"].clone();
+        let formatter = ChatFormatter::from_tokenizer_config(&config).unwrap();
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "developer")
+            .unwrap();
+        let request =
+            serde_json::from_value::<dynamo_protocols::types::CreateChatCompletionRequest>(
+                case["request"].clone(),
+            )
+            .unwrap();
+        let request = crate::render::TemplateArgsRequest {
+            request: &request,
+            args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
+            messages: None,
+            tools: None,
+        };
+        assert_eq!(
+            formatter.render_prompt(&request).unwrap().as_str(),
+            case["prompt"].as_str().unwrap()
+        );
+    }
+
+    /// GLM-5.3 is known by its template and always thinks; GLM-4.5's toggle is not GLM-5.3.
+    #[test]
+    fn template_selects_glm53() {
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>";
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": template}));
+        let formatter = formatter.unwrap();
+        assert!(matches!(formatter, ChatFormatter::Glm53 { .. }));
+        assert_eq!(
+            formatter.resolve_thinking(&mut None, false, false),
+            Some(true)
+        );
+        let glm45 = format!("{template}{{{{ enable_thinking }}}}");
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": glm45}));
+        assert!(matches!(
+            formatter.unwrap(),
+            ChatFormatter::HuggingFace { .. }
+        ));
+    }
+}

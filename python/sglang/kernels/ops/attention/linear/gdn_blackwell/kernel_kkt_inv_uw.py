@@ -18,6 +18,9 @@ from sglang.kernels.ops.attention.cute_utils import (
     mma_bf16,
     simple_tma_copy,
 )
+from sglang.kernels.ops.attention.linear.tma import (
+    make_chunk_tma_args,
+)
 
 
 class Sm100ChunkUWKernel:
@@ -51,33 +54,6 @@ class Sm100ChunkUWKernel:
         self.num_warps = 2 + 4 + 4
 
     @cute.jit
-    def _make_tma_args(
-        self,
-        tensor: cute.Tensor,
-        dim: cutlass.Constexpr[int],
-        num_stages: int,
-        op: cpasync.TmaCopyOp,
-    ):
-        # logical layout: [BT, dim]
-        # permute for TMA: [dim/64, BT, 64] with swizzling
-        swizzle_128B = cute.make_swizzle(3, 4, 3)
-        slayout = cute.make_layout(
-            (self.BT, 1, (64, dim // 64), num_stages),
-            stride=(64, 0, (1, self.BT * 64), self.BT * dim),
-        )
-        slayout = cute.make_composed_layout(swizzle_128B, 0, slayout)
-
-        # we need to convert gmem layout to (T, H, (64, D/64)) for make_tiled_tma_atom()
-        # to emit a single 4D TMA. otherwise, it will emit (D/64)x 3D TMA.
-        atom, tma_tensor = cpasync.make_tiled_tma_atom(
-            op,
-            cute.logical_divide(tensor, (None, None, 64)),
-            slayout,
-            cta_tiler=(self.BT, 1, dim),
-        )
-        return atom, tma_tensor, slayout
-
-    @cute.jit
     def __call__(
         self,
         K: cute.Tensor,
@@ -96,10 +72,10 @@ class Sm100ChunkUWKernel:
         tma_g2s = cpasync.CopyBulkTensorTileG2SOp()
         tma_s2g = cpasync.CopyBulkTensorTileS2GOp()
 
-        K_args = self._make_tma_args(K, self.K_dim, self.num_stages, tma_g2s)
-        V_args = self._make_tma_args(V, self.V_dim, self.num_stages, tma_g2s)
-        U_args = self._make_tma_args(U, self.V_dim, 1, tma_s2g)
-        W_args = self._make_tma_args(W, self.K_dim, 1, tma_s2g)
+        K_args = make_chunk_tma_args(K, self.K_dim, tma_g2s, self.num_stages, self.BT)
+        V_args = make_chunk_tma_args(V, self.V_dim, tma_g2s, self.num_stages, self.BT)
+        U_args = make_chunk_tma_args(U, self.V_dim, tma_s2g, 1, self.BT)
+        W_args = make_chunk_tma_args(W, self.K_dim, tma_s2g, 1, self.BT)
 
         grid = (num_sms // self.Hv, self.Hv, 1)
         block = (self.num_warps * 32, 1, 1)
@@ -467,73 +443,44 @@ class Sm100ChunkUWKernel:
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
                 ##### Phase 3: matrix inverse #####
-                # we use Newton-Schulz iterations to compute the inverse
-                # of the four 16x16 diagonal blocks.
-                #   Ai_new = 2 Ai - Ai @ M @ Ai
-                #   where M = I + A
-                #
-                # we do this with 2 MMAs:
-                # 1. -AiM = Ai @ (-M)
-                # 2. Ai_new = 2 Ai + (-AiM) @ Ai
+                # FP32 forward substitution for the 16x16 diagonal blocks;
+                # BF16-operand iterations cancel catastrophically on correlated keys.
                 zeros_f32 = cute.make_rmem_tensor(4, Float32)
                 zeros_f32.fill(0.0)
 
-                def set_diagonal(A: cute.Tensor, lane_id: Int32):
-                    "Set the diagonal to 1s"
-                    if lane_id % 9 == 0:
-                        A[0] = (A[0] & Uint32(0xFFFF0000)) | Uint32(0x00003F80)
-                        A[3] = (A[3] & Uint32(0xFFFF0000)) | Uint32(0x00003F80)
-                    elif lane_id % 9 == 4:
-                        A[0] = (A[0] & Uint32(0x0000FFFF)) | Uint32(0x3F800000)
-                        A[3] = (A[3] & Uint32(0x0000FFFF)) | Uint32(0x3F800000)
-
                 Ai_bf16 = cute.make_rmem_tensor(8, BFloat16)
                 mma_B_bf16 = cute.make_rmem_tensor(8, BFloat16)
-                M_bf16 = cute.make_rmem_tensor(8, BFloat16)
                 acc = cute.make_rmem_tensor((4, 2), Float32)
 
                 # share the same storage
                 Ai = cute.recast_tensor(Ai_bf16, Uint32)
                 mma_B = cute.logical_divide(cute.recast_tensor(mma_B_bf16, Uint32), 2)
-                M = cute.logical_divide(cute.recast_tensor(M_bf16, Uint32), 2)
 
-                # initial guess: Ai = I-A
-                cute.copy(ldsm_atom, sA_ldsm[warp_id_, None, warp_id_], Ai_bf16)
-                for i in cutlass.range_constexpr(4):
-                    Ai[i] ^= Uint32(0x80008000)  # negate A
-                set_diagonal(Ai, lane_id)
+                diag_base = warp_id_ * 16
+                col = lane_id % 16
+                ai_col = cute.make_rmem_tensor(16, Float32)
+                for r in cutlass.range_constexpr(16):
+                    ai_col[r] = Float32(1.0) if r == col else Float32(0.0)
 
-                # (4, 2)
-                Ai_f32 = cute.logical_divide(cvt.bf16x2_to_fp32x2(Ai), 4)
-
-                # M is holding -(I+A), stay constant throughout the iterations
-                cute.copy(ldsm_trans_atom, sA_ldsm[warp_id_, None, warp_id_], M_bf16)
-                set_diagonal(M, lane_id)
-                for i in cutlass.range_constexpr(4):
-                    M[i] ^= Uint32(0x80008000)
-
-                # 3 rounds of Newton-Schulz
-                for _ in cutlass.range_constexpr(3):
-                    # First MMA: -AiM = Ai @ (-M)
-                    cute.copy(stsm_atom, Ai_bf16, sA_ldsm[warp_id_, None, warp_id_])
-                    cute.arch.sync_warp()
-                    acc[None, 0] = mma_bf16(Ai, M[None, 0], zeros_f32)
-                    acc[None, 1] = mma_bf16(Ai, M[None, 1], zeros_f32)
-                    Ai_bf16.store(acc.load().to(BFloat16))
-
-                    # Second MMA: Ai_new = 2Ai + (-AiM) @ Ai
-                    for j in cutlass.range_constexpr(8):
-                        Ai_f32[j] *= 2.0
-                    cute.copy(
-                        ldsm_trans_atom,
-                        sA_ldsm[warp_id_, None, warp_id_],
-                        mma_B_bf16,
+                for i in cutlass.range_constexpr(1, 16):
+                    a_ik_mine = (
+                        Float32(sA[diag_base + i, diag_base + col])
+                        if col < i
+                        else Float32(0.0)
                     )
-                    Ai_f32[None, 0] = mma_bf16(Ai, mma_B[None, 0], Ai_f32[None, 0])
-                    Ai_f32[None, 1] = mma_bf16(Ai, mma_B[None, 1], Ai_f32[None, 1])
-                    Ai_bf16.store(Ai_f32.load().to(BFloat16))
+                    acc_val = Float32(0.0)
+                    for k in cutlass.range_constexpr(i):
+                        a_ik = cute.arch.shuffle_sync(a_ik_mine, k)
+                        acc_val = acc_val - a_ik * ai_col[k]
+                    if col < i:
+                        ai_col[i] = acc_val
 
-                cute.copy(stsm_atom, Ai_bf16, sAi_ldsm[warp_id_, None, warp_id_])
+                if lane_id < 16:
+                    for r in cutlass.range_constexpr(16):
+                        sAi[diag_base + r, diag_base + col] = BFloat16(ai_col[r])
+                cute.arch.sync_warp()
+                # Load the diagonal block back in ldmatrix layout for the off-diagonal MMAs.
+                cute.copy(ldsm_atom, sAi_ldsm[warp_id_, None, warp_id_], Ai_bf16)
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
                 # off-diagonal by 1

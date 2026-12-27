@@ -9,7 +9,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
-from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
+from sglang.srt.utils import is_cuda
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -39,13 +40,15 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_KDA: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
+    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int64)
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int64),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int64),
+        )
         all = T
         T = eos - bos
     else:
@@ -148,7 +151,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     else:
         final_state = None
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -209,7 +212,8 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -358,7 +362,19 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    # Single-token TP4 decode otherwise launches only 48 CTAs and uses over
+    # 200 registers per thread. Smaller value tiles expose 192 independent
+    # CTAs without changing the recurrence or its one-warp K reductions.
+    use_small_value_tile = (
+        is_cuda()
+        and B == 1
+        and qkv_dim == 2560
+        and mixed_qkv.dtype == torch.bfloat16
+        and initial_state.dtype == torch.float32
+        and (HV, V, K) == (12, 128, 128)
+        and torch.cuda.get_device_capability(mixed_qkv.device)[0] == 10
+    )
+    BV = min(triton.next_power_of_2(V), 8 if use_small_value_tile else 32)
     num_stages = 3
     num_warps = 1
 
@@ -370,7 +386,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     stride_indices_seq = ssm_state_indices.stride(0)
 
     NV = triton.cdiv(V, BV)
-    grid = (NV, B * HV)
+    grid = (B * HV, NV)
     fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
         mixed_qkv=mixed_qkv,
         a=a,
@@ -409,6 +425,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     b,
     A_log,
     dt_bias,
+    lower_bound,
     o,
     h0,
     ht,
@@ -428,12 +445,12 @@ def fused_recurrent_kda_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
 ):
     """KDA packed decode: same shape as the GDN packed decode kernel, but
     with a per-K gate (``a`` is ``[B, HV*K]`` and ``dt_bias`` is ``[HV*K]``),
     so the state decay is a per-K vector ``exp(g)`` rather than a scalar."""
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
-    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_h = i_hv // (HV // H)
 
     o_k = tl.arange(0, BK)
@@ -475,8 +492,14 @@ def fused_recurrent_kda_packed_decode_kernel(
     A_log_val = tl.load(A_log + i_hv).to(tl.float32)
 
     x = b_a + b_dt
-    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
-    b_g = -tl.exp(A_log_val) * softplus_x  # [BK]
+    if USE_LOWER_BOUND:
+        # KDA safe gate: lower_bound * sigmoid(exp(A_log) * (g + bias)),
+        # matching the chunked prefill kernel (kda.py) and FLA reference.
+        b_g = lower_bound * tl.sigmoid(tl.exp(A_log_val) * x)  # [BK]
+    else:
+        # Standard gate: -exp(A_log) * softplus(g + bias)
+        softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+        b_g = -tl.exp(A_log_val) * softplus_x  # [BK]
 
     b_val = tl.load(b + i_n * stride_b_tok + i_hv).to(tl.float32)
     # Keep beta in fp32 (no bf16 round-trip) to match the generic decode
@@ -497,6 +520,21 @@ def fused_recurrent_kda_packed_decode_kernel(
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+def _kda_packed_decode_value_tile(initial_state: torch.Tensor) -> int:
+    """V rows each program of the packed KDA decode updates."""
+    # With an FP32 state on SM90 and SM10x, 8-row tiles launch 4x the programs
+    # of BV = 32 and take 8-40% less kernel time on H20 and 1-25% on B300 at
+    # 8-64 heads, batch 1-256. Output and state are bit-identical to BV = 32.
+    # BF16 states keep BV = 32; not measured.
+    if (
+        is_cuda()
+        and initial_state.dtype == torch.float32
+        and torch.cuda.get_device_capability(initial_state.device)[0] in (9, 10)
+    ):
+        return 8
+    return 32
+
+
 def fused_recurrent_kda_packed_decode(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -508,6 +546,7 @@ def fused_recurrent_kda_packed_decode(
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
     use_qk_l2norm_in_kernel: bool = False,
+    lower_bound: Optional[float] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """KDA T=1 decode fast path. Mirrors ``fused_recurrent_gated_delta_rule_packed_decode``
     but the gate ``g`` is a per-K vector instead of a scalar.
@@ -524,6 +563,8 @@ def fused_recurrent_kda_packed_decode(
         out: ``[B, 1, HV, V]`` contiguous output buffer.
         ssm_state_indices: ``[B]`` per-request state slot indices (-1 = skip).
         use_qk_l2norm_in_kernel: apply per-head L2 norm to Q/K inside the kernel.
+        lower_bound: enable KDA safe gate when set, matching
+            ``fused_sigmoid_gating_delta_rule_update``.
     """
     if mixed_qkv.ndim != 2:
         raise ValueError(
@@ -612,12 +653,69 @@ def fused_recurrent_kda_packed_decode(
             f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
         )
 
+    if use_qk_l2norm_in_kernel:
+        from sglang.kernels.ops.attention.fla import kda_packed_decode_rowstream
+
+        if kda_packed_decode_rowstream.covered(
+            mixed_qkv, a, b, initial_state, out, ssm_state_indices
+        ):
+            kda_packed_decode_rowstream.kda_packed_decode_rowstream(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                scale,
+                initial_state,
+                out,
+                ssm_state_indices,
+                H,
+                lower_bound,
+            )
+            return out, initial_state
+
+    # Batched-decode CUDA fast path:
+    # row-streaming state update reaches the in-place R+W bandwidth of the
+    # part (~9.6 TB/s) where this triton kernel tops out at ~5 TB/s holding a
+    # [BV, K] register tile per warp. ULP-level output differences only
+    # (reduction order); small batches keep triton (launch-bound anyway).
+    # Safe-gate layers stay on triton: at GLM-5.3-Flash's 8-32 heads per rank it
+    # is faster than the row-streaming kernel at every batch on H200 and B200.
+    if use_qk_l2norm_in_kernel and lower_bound is None:
+        from sglang.kernels.ops.attention import kda_packed_decode as kda_decode_cuda
+
+        if kda_decode_cuda.covered(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            initial_state,
+            out,
+            ssm_state_indices,
+            H,
+        ):
+            kda_decode_cuda.kda_packed_decode(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                scale,
+                initial_state,
+                out,
+                ssm_state_indices,
+                H,
+                lower_bound,
+            )
+            return out, initial_state
+
     BK = triton.next_power_of_2(K)
     if triton.cdiv(K, BK) != 1:
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), _kda_packed_decode_value_tile(initial_state))
     num_stages = 3
     num_warps = 1
 
@@ -629,13 +727,14 @@ def fused_recurrent_kda_packed_decode(
     stride_indices_seq = ssm_state_indices.stride(0)
 
     NV = triton.cdiv(V, BV)
-    grid = (NV, B * HV)
+    grid = (NV, B, HV)
     fused_recurrent_kda_packed_decode_kernel[grid](
         mixed_qkv=mixed_qkv,
         a=a,
         b=b,
         A_log=A_log,
         dt_bias=dt_bias,
+        lower_bound=lower_bound,
         o=out,
         h0=initial_state,
         ht=initial_state,
@@ -655,6 +754,7 @@ def fused_recurrent_kda_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        USE_LOWER_BOUND=lower_bound is not None,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -662,7 +762,6 @@ def fused_recurrent_kda_packed_decode(
 
 
 class FusedRecurrentFunction(torch.autograd.Function):
-
     @staticmethod
     @input_guard
     def forward(
@@ -830,6 +929,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     o,
     h0_source,
     h0_indices,
+    stride_h0_source,
     cu_seqlens,
     scale,
     intermediate_states_buffer,
@@ -856,13 +956,15 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
+    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int64)
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int64),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int64),
+        )
         all = T
         T = eos - bos
     else:
@@ -897,22 +999,28 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
 
     b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if USE_INITIAL_STATE:
-        idx = tl.load(h0_indices + i_n)
+        # Slot stride comes from the caller (h0_source.stride(0)): the state pool
+        # may be an envelope-strided view (page-major / unified memory), where the
+        # per-slot pitch spans ALL layers' state, not HV*K*V. int64: envelope
+        # pitches overflow an int32 index product.
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         # Add bounds checking for idx
         if idx >= 0:  # Assuming negative indices are invalid
             p_h0 = (
                 h0_source
-                + idx * HV * K * V
+                + idx * stride_h0_source
                 + i_hv * K * V
                 + o_v[:, None] * K
                 + o_k[None, :]
             )
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
-    # Prepare intermediate state cache variables if enabled
+    # Prepare intermediate state cache variables if enabled. int64: the buffer
+    # is contiguous but `cache_idx * cache_steps * HV * K * V` can exceed int32
+    # for large slot counts.
     cache_idx = -1
     if CACHE_INTERMEDIATE_STATES:
-        cache_idx = tl.load(intermediate_state_indices + i_n)
+        cache_idx = tl.load(intermediate_state_indices + i_n).to(tl.int64)
 
     step_idx = 0
     for _ in range(0, T):
@@ -987,11 +1095,11 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     # Store final state back to h0_source with bounds checking
     # ssm states
     if not DISABLE_STATE_UPDATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:  # Add bounds checking
             p_h0 = (
                 h0_source
-                + idx * HV * K * V
+                + idx * stride_h0_source
                 + i_hv * K * V
                 + o_v[:, None] * K
                 + o_k[None, :]
@@ -1032,7 +1140,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     else:
         o = q.new_empty(NK, *v.shape)
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
 
     # prepare retrieve next token buffer strides if provided
     if retrieve_parent_token is not None:
@@ -1053,6 +1161,11 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         o=o,
         h0_source=initial_state_source,
         h0_indices=initial_state_indices,
+        # Envelope-strided state pools (page-major / unified memory) have a
+        # per-slot pitch != HV*K*V; contiguous pools pass exactly HV*K*V.
+        stride_h0_source=(
+            initial_state_source.stride(0) if initial_state_source is not None else 0
+        ),
         cu_seqlens=cu_seqlens,
         scale=scale,
         intermediate_states_buffer=intermediate_states_buffer,
@@ -1086,9 +1199,8 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
 
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
-
     @staticmethod
-    @input_guard
+    @input_guard(keep_strides=("initial_state_source",))
     def forward(
         ctx,
         q: torch.Tensor,
@@ -1169,7 +1281,11 @@ def fused_recurrent_gated_delta_rule_update(
                     f"The number of initial states is expected to be equal to the number of input sequences, "
                     f"i.e., {len(cu_seqlens) - 1} rather than {initial_state_indices.shape[0]}."
                 )
-            if initial_state_indices.shape[0] != intermediate_state_indices.shape[0]:
+            if (
+                intermediate_state_indices is not None
+                and initial_state_indices.shape[0]
+                != intermediate_state_indices.shape[0]
+            ):
                 raise ValueError(
                     f"The number of intermediate state indices is expected to be equal to the number of input sequences, "
                     f"i.e., {initial_state_indices.shape[0]} != {intermediate_state_indices.shape[0]}."
@@ -1180,6 +1296,21 @@ def fused_recurrent_gated_delta_rule_update(
         assert scale > 0, "scale must be positive"
     if beta is None:
         beta = torch.ones_like(q[..., 0])
+    if initial_state_source is not None and not has_packed_slots(initial_state_source):
+        if not disable_state_update:
+            raise ValueError(
+                "initial_state_source is updated in place, so each slot's state "
+                f"must be contiguous; got shape {tuple(initial_state_source.shape)} "
+                f"with strides {initial_state_source.stride()}."
+            )
+        initial_state_source = initial_state_source.contiguous()
+    if (
+        intermediate_states_buffer is not None
+        and not intermediate_states_buffer.is_contiguous()
+    ):
+        raise ValueError(
+            "intermediate_states_buffer is written in place and must be contiguous."
+        )
     o = FusedRecurrentUpdateFunction.apply(
         q,
         k,

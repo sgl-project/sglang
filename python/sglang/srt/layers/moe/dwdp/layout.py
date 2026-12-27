@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.layers.moe.dwdp.vmm import align_down, align_up
+from sglang.srt.utils.cuda_vmm_utils import align_down, align_up
 
 # one (start, end_capped) expert range per peer DWDP rank
 PeerRanges = List[Tuple[int, int]]
@@ -218,10 +218,6 @@ class PageAlignedLayout:
     @property
     def post_pages(self) -> int:
         return self.post_size // self.pool_granularity if self.pool_granularity else 0
-
-    @property
-    def remote_pages(self) -> int:
-        return self.pre_pages + self.post_pages
 
 
 class MnnvlHandleSet:

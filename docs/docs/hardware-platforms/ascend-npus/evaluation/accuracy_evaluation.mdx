@@ -1,0 +1,454 @@
+---
+title: "Accuracy Evaluation"
+metatags:
+  description: "Guide to evaluating SGLang model accuracy on Ascend NPU using sgl-eval and EvalScope for text and multimodal scenarios."
+---
+
+# Ascend NPU Accuracy Evaluation
+
+This document describes how to evaluate the accuracy of SGLang models running on Ascend NPU using two tools:
+
+- [**sgl-eval**](https://github.com/sgl-project/sgl-eval), an accuracy evaluation harness for SGLang
+- [**EvalScope**](https://github.com/modelscope/evalscope), an evaluation framework from ModelScope
+
+The following scenarios are covered:
+
+- **Online Testing**: Evaluate through the API after starting the SGLang server
+- **Text Models**: Using Qwen2.5-7B-Instruct as an example
+- **Multimodal Models**: Using Qwen2.5-VL-7B-Instruct as an example
+
+---
+
+## Environment Setup
+
+<Warning>
+Ensure sufficient disk space before proceeding. The Docker image requires at least **30GB** of free space. If you plan to
+download model weights, check their size on [ModelScope](https://www.modelscope.cn/models) and reserve enough space.
+</Warning>
+
+The commands below use the Hugging Face model IDs `Qwen/Qwen2.5-7B-Instruct` and
+`Qwen/Qwen2.5-VL-7B-Instruct`, so SGLang downloads the weights automatically.
+
+If the weights are already downloaded to a local directory on the host, mount that directory into the container by adding
+`--volume /path/to/weights:/path/to/weights` to the `docker run` command. Then replace the model ID with the corresponding
+local path in both `--model-path` (server) and `--model` (evaluation commands), for example
+`/path/to/weights/Qwen2.5-7B-Instruct` or `/path/to/weights/Qwen2.5-VL-7B-Instruct`.
+
+Choose the tab for your hardware series and run the command to start the SGLang container.
+
+The `docker run` commands require
+[Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
+on the host; the runtime selects all NPUs of the node through `ASCEND_VISIBLE_DEVICES`:
+
+<Tabs>
+  <Tab title="A3 Series">
+
+```shell Command
+export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
+    --env ASCEND_VISIBLE_DEVICES=0-15 \
+    --volume /usr/local/sbin:/usr/local/sbin \
+    --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    --volume /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    --volume /etc/ascend_install.info:/etc/ascend_install.info \
+    --volume ~/.cache/:/root/.cache/ \
+    --entrypoint=bash \
+    $IMAGE
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series">
+
+```shell Command
+export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+
+# ASCEND_USE_FIA=1 is required on the 950PR/DT Series
+docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
+    --env ASCEND_USE_FIA=1 \
+    --env ASCEND_VISIBLE_DEVICES=0-7 \
+    --volume /usr/local/sbin:/usr/local/sbin \
+    --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    --volume /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    --volume /etc/ascend_install.info:/etc/ascend_install.info \
+    --volume ~/.cache/:/root/.cache/ \
+    --entrypoint=bash \
+    $IMAGE
+```
+
+  </Tab>
+</Tabs>
+
+---
+
+## Evaluation Tools
+
+Two tools are available for accuracy evaluation: sgl-eval and EvalScope. The examples below cover both.
+
+<Tabs>
+  <Tab title="sgl-eval">
+
+```shell Command
+pip install sgl-eval==0.1.3
+```
+
+<Note>
+sgl-eval does not need SGLang or TorchNPU in the same environment; it sends inference requests to the running server
+through the OpenAI-compatible API.
+
+On first run it downloads the benchmark dataset and caches it locally.
+
+To keep the server environment unchanged, install it in an isolated virtual environment as described in
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv).
+</Note>
+
+  </Tab>
+  <Tab title="EvalScope">
+
+```shell Command
+# Create and activate an isolated virtual environment
+python3 -m venv .venv-evalscope
+source .venv-evalscope/bin/activate
+
+# Option 1: install EvalScope via pip
+pip install evalscope
+
+# Option 2: instead of pip, install EvalScope from source
+# git clone https://github.com/modelscope/evalscope.git
+# cd evalscope/
+# pip install -e .
+```
+
+<Note>
+For the online evaluations in this guide, EvalScope does not need SGLang or TorchNPU in the same environment; it sends
+requests to the running server through the OpenAI-compatible API.
+
+Activate the virtual environment in each new shell (`source .venv-evalscope/bin/activate`) before running `evalscope`
+commands.
+
+On first run it downloads benchmark datasets from ModelScope and caches them locally. See
+[Offline Evaluation](https://evalscope.readthedocs.io/en/latest/get_started/basic_usage.html#offline-evaluation) for
+how to load local datasets.
+</Note>
+
+  </Tab>
+</Tabs>
+
+## Online Text Model Testing
+
+This section covers online evaluation: start the SGLang server, then evaluate it through its OpenAI-compatible API.
+
+### Start SGLang Server
+
+```shell Command
+# Set Hugging Face mirror (if network access is restricted)
+export HF_ENDPOINT=https://hf-mirror.com
+
+# Start text model server
+sglang serve --model-path Qwen/Qwen2.5-7B-Instruct --attention-backend ascend --host 0.0.0.0 --port 30000 &
+```
+
+For more details, see the [Ascend NPU Quick Start](/docs/hardware-platforms/ascend-npus/getting-started/quick_start).
+
+### Execute Accuracy Evaluation
+
+Both tools evaluate the running server through its OpenAI-compatible API. `--model` must match the model name served by
+SGLang, which defaults to the `--model-path` value (`Qwen/Qwen2.5-7B-Instruct` here) unless you pass
+`--served-model-name`. For sgl-eval, `--model` is optional; when omitted, it uses the first entry reported by
+`/v1/models`.
+
+The two tools support partially overlapping benchmark sets. The examples below are grouped by tool.
+
+<Tabs>
+  <Tab title="sgl-eval">
+
+```shell Command
+# GSM8K
+sgl-eval run gsm8k \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --base-url http://localhost:30000/v1 \
+ --num-examples 10 --max-tokens 2048
+
+# MMLU
+sgl-eval run mmlu \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --base-url http://localhost:30000/v1 \
+ --num-examples 10 --max-tokens 2048
+```
+
+Each command runs 10 examples for a quick smoke test; omit `--num-examples` to run the full benchmark.
+
+Each run writes `metrics.json` and per-example predictions under
+`<out-dir>/sgl_eval_<benchmark>_<timestamp>/`; `--out-dir` defaults to `~/.sgl_eval`.
+
+Run `sgl-eval list` to print the registered benchmarks, and see the
+[sgl-eval documentation](https://github.com/sgl-project/sgl-eval) for details.
+
+  </Tab>
+  <Tab title="EvalScope">
+
+```shell Command
+# GSM8K
+evalscope eval \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets gsm8k \
+ --limit 10
+
+# MMLU
+evalscope eval \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets mmlu \
+ --limit 10
+
+# C-Eval (Chinese evaluation)
+evalscope eval \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets ceval \
+ --limit 10
+
+# MATH-500
+evalscope eval \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets math_500 \
+ --limit 10
+
+# HumanEval (code generation)
+evalscope eval \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets humaneval \
+ --limit 10
+```
+
+These examples use `--limit 10` as a quick smoke test. EvalScope applies `--limit` per subset, so a multi-subject
+benchmark such as MMLU evaluates 10 examples from each subject; omit `--limit` to run the full benchmark.
+
+Each run writes the predictions and the evaluation report under `./outputs/<timestamp>/`; change the root location with
+`--work-dir`.
+
+For the full list, see the
+[supported benchmarks](https://evalscope.readthedocs.io/en/latest/get_started/supported_dataset/index.html) in the
+EvalScope documentation.
+
+<Warning>
+EvalScope's `humaneval` benchmark executes model-generated Python code locally by default. Because the container in
+this guide runs with `--privileged`, use HumanEval only if you trust the model output or enable sandbox execution.
+See the [EvalScope sandbox guide](https://evalscope.readthedocs.io/en/latest/user_guides/sandbox.html) for details.
+</Warning>
+
+  </Tab>
+</Tabs>
+
+## Online Multimodal Model Testing
+
+### Start Multimodal Model Server
+
+```shell Command
+# Start multimodal model server (Qwen2.5-VL-7B-Instruct)
+# Multimodal models require both --attention-backend and --mm-attention-backend
+sglang serve --model-path Qwen/Qwen2.5-VL-7B-Instruct \
+    --attention-backend ascend \
+    --mm-attention-backend ascend_attn \
+    --host 0.0.0.0 --port 30000 &
+```
+
+### Execute Multimodal Accuracy Evaluation
+
+The two tools support partially overlapping multimodal benchmarks. The examples below are grouped by tool and use a
+different benchmark for each.
+
+<Tabs>
+  <Tab title="sgl-eval">
+
+```shell Command
+# MMMU-Pro (multimodal understanding)
+sgl-eval run mmmu_pro \
+ --model Qwen/Qwen2.5-VL-7B-Instruct \
+ --base-url http://localhost:30000/v1 \
+ --num-examples 10
+```
+
+This command runs 10 examples as a quick smoke test; omit `--num-examples` to run the full benchmark.
+
+Run `sgl-eval list` to print the registered benchmarks, and see the
+[sgl-eval documentation](https://github.com/sgl-project/sgl-eval) for details.
+
+  </Tab>
+  <Tab title="EvalScope">
+
+```shell Command
+# MMBench (multimodal evaluation)
+evalscope eval \
+ --model Qwen/Qwen2.5-VL-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets mm_bench \
+ --limit 10
+
+# MMMU (multimodal understanding)
+evalscope eval \
+ --model Qwen/Qwen2.5-VL-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets mmmu \
+ --limit 10
+
+# HallusionBench (hallucination evaluation)
+evalscope eval \
+ --model Qwen/Qwen2.5-VL-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets hallusion_bench \
+ --limit 10
+```
+
+These examples use `--limit 10` as a quick smoke test; EvalScope applies it per subset. Omit `--limit` to run the full
+benchmark.
+
+For the full list, see the
+[supported benchmarks](https://evalscope.readthedocs.io/en/latest/get_started/supported_dataset/index.html) in the
+EvalScope documentation.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Troubleshooting
+
+### SGLang Server Startup Failure
+
+1. Confirm the image tag, device mapping, and required environment match your hardware: A3 Series uses
+   `cann9.2.0-a3-B060` and `ASCEND_VISIBLE_DEVICES=0-15`; 950PR/DT Series uses `cann9.2.0-950-B060`,
+   `ASCEND_VISIBLE_DEVICES=0-7`, and `ASCEND_USE_FIA=1`
+2. Check NPU status with `npu-smi info`
+3. First run requires model download unless you mounted pre-downloaded weights; set `HF_ENDPOINT=https://hf-mirror.com` if
+   network access is restricted
+
+### Evaluation Client Connection Failure to Server
+
+1. Confirm that the SGLang server started successfully (look for `Application startup complete` in logs)
+2. Verify the endpoint URL points to the correct port (SGLang defaults to `30000`) and ends with `/v1`, for example
+   `http://localhost:30000/v1`
+3. For sgl-eval, test the endpoint with `sgl-eval ping --base-url http://localhost:30000/v1`; for EvalScope, check the
+   `--api-url` value in the command
+
+### SSL Certificate Verification Failed During Dataset Download
+
+On first run, EvalScope downloads the requested dataset from ModelScope automatically. In environments that use a
+TLS-intercepting proxy, this download may fail with an SSL certificate verification error:
+
+```text
+  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py", line 605, in get
+    return self.request("GET", url, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py", line 592, in request
+    resp = self.send(prep, **send_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py", line 706, in send
+    r = adapter.send(request, **kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/adapters.py", line 676, in send
+    raise SSLError(e, request=request)
+requests.exceptions.SSLError: HTTPSConnectionPool(host='www.modelscope.cn', port=443): Max retries exceeded with url: /api/v1/datasets/AI-ModelScope/ceval (Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain (_ssl.c:1016)')))
+[ERROR] 2026-05-13-02:20:01 (PID:876, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
+```
+
+**Solution:**
+
+This error is usually caused by a corporate TLS proxy injecting a self-signed certificate. Configure `requests` to trust
+the proxy's CA bundle:
+
+```shell Command
+# Obtain the CA certificate from your network administrator
+# Then set the environment variable:
+export REQUESTS_CA_BUNDLE=/path/to/your-proxy-ca-bundle.crt
+```
+
+`REQUESTS_CA_BUNDLE` covers EvalScope's `requests`-based dataset downloads.
+
+For sgl-eval, `gsm8k` uses `urllib` and `mmlu` uses `httpx` (`mmmu_pro` uses `datasets` / Hugging Face Hub); set
+`SSL_CERT_FILE` to the same CA bundle instead:
+
+```shell Command
+export SSL_CERT_FILE=/path/to/your-proxy-ca-bundle.crt
+```
+
+If `huggingface_hub` is older than 1.0, it downloads `mmmu_pro` via `requests`; in that case also set
+`REQUESTS_CA_BUNDLE` to the same CA bundle.
+
+<Note>
+This is a common workaround for corporate proxy environments. If it does not resolve your issue, consult your IT
+department — proxy configurations vary across organizations.
+</Note>
+
+If you cannot obtain the CA certificate, download the dataset on a machine that can reach the required source (ModelScope
+for EvalScope; GitHub or Hugging Face for sgl-eval) and copy it to the evaluation machine.
+
+For EvalScope, pass the local dataset directory with `--dataset-args`. See
+[Offline Evaluation](https://evalscope.readthedocs.io/en/latest/get_started/basic_usage.html#offline-evaluation) for
+details:
+
+```shell Command
+evalscope eval \
+ --model Qwen/Qwen2.5-7B-Instruct \
+ --api-url http://localhost:30000/v1 \
+ --api-key EMPTY \
+ --eval-type openai_api \
+ --datasets gsm8k \
+ --dataset-args '{"gsm8k": {"local_path": "/path/to/gsm8k"}}'
+```
+
+For sgl-eval text benchmarks that use the prepare loaders (such as `gsm8k` and `mmlu`), pass a local dataset file in
+NeMo-Skills JSONL format with `--from-dataset <path>` (see the
+[sgl-eval documentation](https://github.com/sgl-project/sgl-eval)), or copy the prepared dataset cache under
+`~/.cache/sgl_eval` to the evaluation machine. `mmmu_pro` loads from Hugging Face Hub through `datasets`, so mirror it
+into the Hugging Face cache (`HF_HOME`) on the evaluation machine instead.
+
+### EvalScope Request Retry Timeout
+
+If EvalScope keeps retrying requests with errors like:
+
+```text
+2026-06-22 03:09:03 - evalscope - WARNING: Attempt 4 / 5 failed: ....... Retrying...
+2026-06-22 03:09:14 - evalscope - INFO: Evaluating[gsm8k]   0%| 0/1319 [Elapsed: 02:00 < Remaining: ?, ?it/s]
+2026-06-22 03:09:19,557 - openai._base_client - INFO: Retrying request to /chat/completions in 0.447260 seconds
+2026-06-22 03:09:26,088 - openai._base_client - INFO: Retrying request to /chat/completions in 0.992551 seconds
+```
+
+This is usually caused by an HTTP proxy intercepting requests to the local SGLang server. Disable the proxy with:
+
+```shell Command
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+unset all_proxy
+unset ALL_PROXY
+```
+
+Alternatively, bypass the proxy only for local addresses:
+
+```shell Command
+export NO_PROXY=localhost,127.0.0.1
+export no_proxy=localhost,127.0.0.1
+```
+
+For more help, see [SGLang GitHub Issues](https://github.com/sgl-project/sglang/issues).

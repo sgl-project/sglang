@@ -3,8 +3,6 @@
 from dataclasses import dataclass, field
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig, DiTConfig
-from sglang.multimodal_gen.configs.models.fsdp import is_layer
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 
 @dataclass
@@ -39,13 +37,6 @@ class Ideogram4DiTArchConfig(DiTArchConfig):
             r"^(layers\.\d+\.attention)\.to_out\.0\.(.*)$": r"\1.o.\2",
         }
     )
-    _fsdp_shard_conditions: list = field(default_factory=lambda: [is_layer])
-    _supported_attention_backends: set[AttentionBackendEnum] = field(
-        default_factory=lambda: {
-            AttentionBackendEnum.FA,
-            AttentionBackendEnum.TORCH_SDPA,
-        }
-    )
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -62,8 +53,11 @@ class Ideogram4DiTConfig(DiTConfig):
     # dedicated weight-only FP8 linears. Distilled fal checkpoints instead
     # store floating-point weights and must use ordinary TP-aware linears.
     use_weight_only_fp8_linears: bool = True
+    # The official dual-DiT loader casts the rotary buffer with the model.
+    use_model_dtype_for_rope: bool = True
 
 
 @dataclass
 class Ideogram4DistilledDiTConfig(Ideogram4DiTConfig):
     use_weight_only_fp8_linears: bool = False
+    use_model_dtype_for_rope: bool = False

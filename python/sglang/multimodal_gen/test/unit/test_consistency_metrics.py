@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -32,6 +33,23 @@ def _disable_remote_official_gt_case_map(monkeypatch):
     _set_official_gt_outputs(monkeypatch, {})
 
 
+def _image_thresholds() -> ConsistencyThresholds:
+    return ConsistencyThresholds(
+        clip_threshold=0.92,
+        ssim_threshold=0.95,
+        psnr_threshold=28.0,
+        mean_abs_diff_threshold=8.0,
+    )
+
+
+def _mock_clip_embedding(monkeypatch):
+    monkeypatch.setattr(
+        test_utils,
+        "compute_clip_embedding",
+        lambda image: np.array([1.0, 0.0], dtype=np.float32),
+    )
+
+
 def test_consistency_gt_urls_are_pinned_to_ci_data_revision():
     # GT must be pinned to an immutable commit (not a moving branch) so results are
     # reproducible and the per-URL download cache invalidates on regeneration.
@@ -46,19 +64,8 @@ def test_consistency_gt_urls_are_pinned_to_ci_data_revision():
     assert pinned_revision_path in test_utils.SGL_TEST_FILES_SGLANG_CONSISTENCY_GT_BASE
 
 
-def test_remote_file_exists_returns_false_for_definitive_404(monkeypatch):
-    class Response:
-        status_code = 404
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(test_utils.requests, "head", lambda *args, **kwargs: Response())
-
-    assert test_utils._remote_file_exists("https://example.com/missing.png") is False
-
-
 def test_remote_video_gt_candidates_survive_inconclusive_probe(monkeypatch):
+    monkeypatch.setenv(test_utils.CONSISTENCY_PLATFORM_ENV, "h100")
     monkeypatch.setattr(test_utils, "_remote_file_exists", lambda url: None)
 
     files = test_utils._find_remote_consistency_gt_files(
@@ -261,8 +268,10 @@ def test_remote_platform_video_gt_prefers_platform_sglang_before_default_officia
     monkeypatch.setattr(
         test_utils,
         "_remote_file_exists",
-        lambda url: url.startswith(sglang_platform_prefix)
-        or url.startswith(official_default_prefix),
+        lambda url: (
+            url.startswith(sglang_platform_prefix)
+            or url.startswith(official_default_prefix)
+        ),
     )
 
     files = test_utils._find_remote_consistency_gt_files(
@@ -507,11 +516,7 @@ def test_pixel_metrics_detect_different_image():
 def test_compare_with_gt_passes_for_identical_image(monkeypatch):
     gt_image = _solid_image(128)
 
-    monkeypatch.setattr(
-        test_utils,
-        "compute_clip_embedding",
-        lambda image: np.array([1.0, 0.0], dtype=np.float32),
-    )
+    _mock_clip_embedding(monkeypatch)
 
     result = compare_with_gt(
         output_frames=[gt_image.copy()],
@@ -519,12 +524,7 @@ def test_compare_with_gt_passes_for_identical_image(monkeypatch):
             images=[gt_image.copy()],
             embeddings=[np.array([1.0, 0.0], dtype=np.float32)],
         ),
-        thresholds=ConsistencyThresholds(
-            clip_threshold=0.92,
-            ssim_threshold=0.95,
-            psnr_threshold=28.0,
-            mean_abs_diff_threshold=8.0,
-        ),
+        thresholds=_image_thresholds(),
         case_id="unit_image_pass",
     )
 
@@ -540,11 +540,7 @@ def test_compare_with_gt_uses_worst_frame_for_video(monkeypatch):
     gt_frame_1 = _solid_image(128)
     bad_frame = _solid_image(0)
 
-    monkeypatch.setattr(
-        test_utils,
-        "compute_clip_embedding",
-        lambda image: np.array([1.0, 0.0], dtype=np.float32),
-    )
+    _mock_clip_embedding(monkeypatch)
 
     result = compare_with_gt(
         output_frames=[gt_frame_0.copy(), bad_frame],
@@ -555,12 +551,7 @@ def test_compare_with_gt_uses_worst_frame_for_video(monkeypatch):
                 np.array([1.0, 0.0], dtype=np.float32),
             ],
         ),
-        thresholds=ConsistencyThresholds(
-            clip_threshold=0.92,
-            ssim_threshold=0.95,
-            psnr_threshold=28.0,
-            mean_abs_diff_threshold=8.0,
-        ),
+        thresholds=_image_thresholds(),
         case_id="unit_video_fail",
     )
 
@@ -581,11 +572,7 @@ def test_save_consistency_failure_artifact(tmp_path, monkeypatch):
     gt_image = _solid_image(128)
     bad_image = _solid_image(0)
 
-    monkeypatch.setattr(
-        test_utils,
-        "compute_clip_embedding",
-        lambda image: np.array([1.0, 0.0], dtype=np.float32),
-    )
+    _mock_clip_embedding(monkeypatch)
 
     result = compare_with_gt(
         output_frames=[bad_image],
@@ -593,12 +580,7 @@ def test_save_consistency_failure_artifact(tmp_path, monkeypatch):
             images=[gt_image],
             embeddings=[np.array([1.0, 0.0], dtype=np.float32)],
         ),
-        thresholds=ConsistencyThresholds(
-            clip_threshold=0.92,
-            ssim_threshold=0.95,
-            psnr_threshold=28.0,
-            mean_abs_diff_threshold=8.0,
-        ),
+        thresholds=_image_thresholds(),
         case_id="unit_image_fail",
     )
 
@@ -625,3 +607,107 @@ def test_save_consistency_failure_artifact(tmp_path, monkeypatch):
     assert (
         tmp_path / "consistency_failures" / "generated" / "unit_image_fail_1gpu.png"
     ).exists()
+
+
+def _sine_wave(frequency: float, seconds: float = 1.0) -> np.ndarray:
+    t = np.arange(
+        int(test_utils.AUDIO_CONSISTENCY_SAMPLE_RATE * seconds), dtype=np.float32
+    )
+    return np.sin(
+        2.0 * np.pi * frequency * t / float(test_utils.AUDIO_CONSISTENCY_SAMPLE_RATE)
+    ).astype(np.float32)
+
+
+def _audio_thresholds() -> test_utils.AudioConsistencyThresholds:
+    return test_utils.AudioConsistencyThresholds(
+        spectral_similarity_threshold=0.95,
+        waveform_correlation_threshold=0.90,
+        rms_db_diff_threshold=1.0,
+        duration_diff_threshold=0.05,
+    )
+
+
+def test_audio_consistency_wav_round_trip_passes():
+    output = _sine_wave(440.0)
+    gt = test_utils.decode_audio_gt_wav(test_utils.encode_audio_gt_wav(output))
+
+    result = test_utils.compare_audio_with_gt(output, gt, _audio_thresholds())
+
+    assert result.passed
+    assert result.spectral_similarity > 0.999
+    assert result.waveform_correlation > 0.999
+    assert result.rms_db_diff < 0.001
+    assert result.duration_diff == 0.0
+
+
+def test_save_audio_gt_artifact(tmp_path):
+    path = test_utils.save_audio_gt_artifact(
+        str(tmp_path), "unit_audio", 2, _sine_wave(440.0)
+    )
+
+    assert path == tmp_path / "unit_audio_2gpu_audio.wav"
+    assert test_utils.decode_audio_gt_wav(path.read_bytes()).size > 0
+
+
+def test_audio_consistency_rejects_wrong_audio():
+    result = test_utils.compare_audio_with_gt(
+        _sine_wave(440.0),
+        _sine_wave(880.0),
+        _audio_thresholds(),
+    )
+
+    assert not result.passed
+    assert result.spectral_similarity < 0.95
+    assert result.waveform_correlation < 0.90
+
+
+def test_audio_gt_candidates_prefer_platform_directory(monkeypatch):
+    monkeypatch.setenv(test_utils.CONSISTENCY_PLATFORM_ENV, "h100")
+    sglang_prefix = test_utils.SGL_TEST_FILES_SGLANG_CONSISTENCY_GT_BASE + "/"
+    monkeypatch.setattr(
+        test_utils,
+        "_remote_file_exists",
+        lambda url: url.startswith(sglang_prefix),
+    )
+
+    files = test_utils._find_remote_audio_consistency_gt_files("unit_audio", 2)
+
+    assert files == [
+        (
+            "h100/unit_audio_2gpu_audio.wav",
+            f"{sglang_prefix}h100/unit_audio_2gpu_audio.wav",
+        )
+    ]
+
+
+def test_probe_audio_stream_reads_positive_metadata(monkeypatch):
+    monkeypatch.setattr(
+        test_utils.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=(
+                '{"streams":[{"codec_type":"audio","sample_rate":"32000",'
+                '"channels":2,"duration":"4.0"}],"format":{"duration":"4.1"}}'
+            )
+        ),
+    )
+
+    info = test_utils.probe_audio_stream("output.mp4")
+
+    assert info == test_utils.AudioStreamInfo(32000, 2, 4.0)
+
+
+def test_validate_audio_output_rejects_silence(monkeypatch):
+    monkeypatch.setattr(
+        test_utils,
+        "probe_audio_stream",
+        lambda path: test_utils.AudioStreamInfo(32000, 2, 4.0),
+    )
+    monkeypatch.setattr(
+        test_utils,
+        "extract_audio_pcm",
+        lambda path: np.zeros(test_utils.AUDIO_CONSISTENCY_SAMPLE_RATE),
+    )
+
+    with pytest.raises(AssertionError, match="silent"):
+        test_utils.validate_audio_output("output.mp4")

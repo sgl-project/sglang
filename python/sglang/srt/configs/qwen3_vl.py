@@ -1,6 +1,18 @@
 from transformers import PretrainedConfig
 
 
+def init_qwen3_vl_sub_configs(config, vision_config, text_config) -> None:
+    if isinstance(vision_config, dict):
+        config.vision_config = config.sub_configs["vision_config"](**vision_config)
+    elif vision_config is None:
+        config.vision_config = config.sub_configs["vision_config"]()
+
+    if isinstance(text_config, dict):
+        config.text_config = config.sub_configs["text_config"](**text_config)
+    elif text_config is None:
+        config.text_config = config.sub_configs["text_config"]()
+
+
 class Qwen3VLVisionConfig(PretrainedConfig):
     model_type = "qwen3_vl"
     base_config_key = "vision_config"
@@ -247,15 +259,7 @@ class Qwen3VLConfig(PretrainedConfig):
         tie_word_embeddings=False,
         **kwargs,
     ):
-        if isinstance(vision_config, dict):
-            self.vision_config = self.sub_configs["vision_config"](**vision_config)
-        elif vision_config is None:
-            self.vision_config = self.sub_configs["vision_config"]()
-
-        if isinstance(text_config, dict):
-            self.text_config = self.sub_configs["text_config"](**text_config)
-        elif text_config is None:
-            self.text_config = self.sub_configs["text_config"]()
+        init_qwen3_vl_sub_configs(self, vision_config, text_config)
 
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id
@@ -477,6 +481,7 @@ class Qwen3VLMoeVisionConfig(PretrainedConfig):
         num_position_embeddings=2304,
         deepstack_visual_indexes=[8, 16, 24],
         initializer_range=0.02,
+        disable_merger_proj=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -494,6 +499,7 @@ class Qwen3VLMoeVisionConfig(PretrainedConfig):
         self.num_position_embeddings = num_position_embeddings
         self.initializer_range = initializer_range
         self.deepstack_visual_indexes = deepstack_visual_indexes
+        self.disable_merger_proj = disable_merger_proj
 
 
 class Qwen3VLMoeConfig(PretrainedConfig):
@@ -554,15 +560,7 @@ class Qwen3VLMoeConfig(PretrainedConfig):
         tie_word_embeddings=False,
         **kwargs,
     ):
-        if isinstance(vision_config, dict):
-            self.vision_config = self.sub_configs["vision_config"](**vision_config)
-        elif vision_config is None:
-            self.vision_config = self.sub_configs["vision_config"]()
-
-        if isinstance(text_config, dict):
-            self.text_config = self.sub_configs["text_config"](**text_config)
-        elif text_config is None:
-            self.text_config = self.sub_configs["text_config"]()
+        init_qwen3_vl_sub_configs(self, vision_config, text_config)
 
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id

@@ -2,13 +2,15 @@
 
 from typing import List, Union
 
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.points_v15_chat import POINTSV15ChatModel
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 
 class POINTSV15ChatProcessor(QwenVLImageProcessor):
     models = [POINTSV15ChatModel]
+    # process_mm_data_async below loads media without the preprocess cache.
+    uses_preprocess_cache = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # Compatible with POINTSV15Chat
@@ -32,7 +34,7 @@ class POINTSV15ChatProcessor(QwenVLImageProcessor):
             multimodal_tokens=self.mm_tokens,
         )
 
-        mm_items, input_ids, _ = self.process_and_combine_mm_data(
+        mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens
         )
 

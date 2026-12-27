@@ -48,6 +48,9 @@ import torch
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.utils import (
+    select_verify_intermediate_state_indices,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 if TYPE_CHECKING:
@@ -75,19 +78,32 @@ class ShortConvMetadata(NamedTuple):
     slot_ids_cpu: Optional[List[int]] = None
     # Host mirror of has_initial_state for extend host loops. None on decode.
     has_prefix_cpu: Optional[List[bool]] = None
+    # Verify scratch rows (int32) when they are pinned to request-table rows;
+    # None means the conv writes its scratch at batch positions.
+    verify_scratch_rows: Optional[torch.Tensor] = None
 
 
 class ShortConvAttnBackend(MambaAttnBackendBase):
     """Owns the short-conv per-request state plumbing (see module docstring)."""
+
+    supports_request_scratch: bool = True
 
     # State IO is index-driven; no host seq-lens plumbing required from the
     # runner. (The extend path reads ``extend_*_cpu`` off the batch, which is
     # always populated for extend regardless of this flag.)
     needs_cpu_seq_lens: bool = False
 
-    def __init__(self, model_runner: ModelRunner):
+    # int64 is canonical (the CUDA causal_conv1d narrows at its own boundary); a
+    # subclass whose kernels take int32 sets int32 to skip that per-layer cast.
+    cache_indices_dtype: torch.dtype = torch.int64
+    # The host mirrors below cost a device->host sync per extend step, so only
+    # models with a host extend loop (ZAYA1 v1) ask for them.
+    needs_extend_host_mirrors: bool = True
+
+    def __init__(self, model_runner: ModelRunner, *, torch_indexing: bool = False):
         super().__init__(model_runner)
-        mamba_cache = self.req_to_token_pool.mamba_pool.mamba_cache
+        self._torch_indexing = torch_indexing
+        mamba_cache = self.state_pool.mamba_cache
         # conv[0] == conv_state: [n_layers, n_slots, conv_dim, conv_kernel - 1]
         self.conv_states_shape = mamba_cache.conv[0].shape
 
@@ -107,19 +123,24 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
         self._has_prefix_cpu = None
 
     def _alloc_cache_indices_buf(self, max_bs: int):
-        # Persistent int64 index buffer, refilled in place per step so the
-        # captured (cuda or cpu) graph reads a stable address.
+        # Refilled in place per step so a captured graph reads a stable address.
+        # Grow-only, never reallocated at the same size: the cuda- and cpu-graph
+        # hooks can both run, in either order, after another phase captured.
+        buf = self._cache_indices_buf
+        if buf is not None and buf.shape[0] >= max_bs:
+            return
+        assert buf is None, (
+            f"cache-indices buffer must be sized before any graph capture: have "
+            f"{buf.shape[0]}, need {max_bs}"
+        )
         self._cache_indices_buf = torch.empty(
-            max_bs, dtype=torch.int64, device=self.device
+            max_bs, dtype=self.cache_indices_dtype, device=self.device
         )
 
     def _refresh_cache_indices(self):
-        # Resolve the int64 slot-index view ONCE per step, shared by every conv
-        # layer. When a graph index buffer is allocated and large enough, refill
-        # it IN PLACE and hand out a view -- the captured graph then reads a
-        # stable address that this (pre-replay) hook keeps current, so it is
-        # cuda- and cpu-graph safe. Otherwise (eager, or bs beyond the buffer)
-        # a fresh cast is fine.
+        # ONCE per step, shared by every conv layer. With a graph buffer, refill IN
+        # PLACE and hand out a view so the captured address stays current; otherwise
+        # (eager, or bs past the buffer) a fresh cast is fine.
         md = self.forward_metadata
         idx = md.mamba_cache_indices if md is not None else None
         buf = self._cache_indices_buf
@@ -130,7 +151,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
             buf[:n].copy_(idx)
             self._cache_indices = buf[:n]
         else:
-            self._cache_indices = idx.to(torch.long)
+            self._cache_indices = idx.to(self.cache_indices_dtype)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         super().init_cuda_graph_state(max_bs, max_num_tokens)
@@ -153,7 +174,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
             and not mode.is_draft_extend_v2()
         ):
             self._has_initial_state = forward_batch.extend_prefix_lens > 0
-            if self._cache_indices is not None:
+            if self.needs_extend_host_mirrors and self._cache_indices is not None:
                 self._slot_ids_cpu = self._cache_indices.tolist()
                 self._has_prefix_cpu = [
                     int(p) > 0 for p in forward_batch.extend_prefix_lens_cpu
@@ -166,6 +187,11 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
         super().init_forward_metadata_out_graph(forward_batch, in_capture)
         self._reset_step_state()
         self._refresh_cache_indices()
+        if self._torch_indexing and forward_batch.forward_mode.is_decode_or_idle():
+            # Torch index_select/index_copy cannot skip PAD_SLOT_ID (-1).
+            # Map padding to the reserved sink once per replay, on the private
+            # index buffer only. Verify still needs the original validity mask.
+            self._cache_indices.clamp_min_(0)
 
     def init_forward_metadata_capture_cpu_graph(self, *args, **kwargs):
         # Decode CPU-graph capture path. The base fills forward_metadata but not
@@ -184,11 +210,22 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
 
         The per-step fields are already resolved on ``self.forward_metadata`` /
         ``self._*`` (in ``init_forward_metadata`` / ``_out_graph``);
-        ``forward_batch`` is accepted for interface parity with the unit-test
-        mock and is not otherwise required here.
+        ``forward_batch`` supplies the request rows that verify scratch rows
+        come from.
         """
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
+        layer_cache = self.state_layer_cache(layer_id)
         md = self.forward_metadata
+        verify_scratch_rows = None
+        if forward_batch.forward_mode.is_target_verify():
+            # Built per layer call so a captured graph reads the replayed rows.
+            cache_indices = self._cache_indices
+            verify_scratch_rows = select_verify_intermediate_state_indices(
+                None,
+                forward_batch.req_pool_indices,
+                lambda: cache_indices >= 0,
+                self.req_to_token_pool.size,
+                md.verify_scratch_rows,
+            )
 
         # Slot indices are cached ONCE per step in init_forward_metadata /
         # init_forward_metadata_out_graph (int64). Hand back the cached view -- no
@@ -201,6 +238,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
             has_initial_state=self._has_initial_state,
             slot_ids_cpu=self._slot_ids_cpu,
             has_prefix_cpu=self._has_prefix_cpu,
+            verify_scratch_rows=verify_scratch_rows,
         )
 
     # The short-conv layers are invoked via conv_state_metadata + the model's own

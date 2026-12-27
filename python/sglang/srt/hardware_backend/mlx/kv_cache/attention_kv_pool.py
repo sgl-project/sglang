@@ -1,10 +1,10 @@
 """Flat attention KV pool for the MLX backend.
 
 Each layer buffer has shape ``(pool_size, n_kv_heads, head_dim)``.
-This v1 pool is intentionally uniform: every wrapped softmax-attention
-layer must share the same KV shape and full-context KV semantics.
-Heterogeneous KV shapes and sliding-window KV need per-layer/window-aware
-pools before they can use MLX radix reuse.
+The pool stores full-attention layers only and stays intentionally
+uniform: every stored layer must share the same KV shape and
+full-context KV semantics.  Sliding-window layers keep window-bounded
+per-request caches instead; heterogeneous KV shapes need per-layer pools.
 
 Slot 0 is reserved as padding (1-based indexing).
 """
@@ -60,12 +60,6 @@ class MlxAttentionKVPool:
     def get_kv(self, layer_id: int, slots: mx.array) -> tuple[mx.array, mx.array]:
         """Gather K/V from *slots* for one layer."""
         return self.k_buffer[layer_id][slots], self.v_buffer[layer_id][slots]
-
-    def get_kv_all_layers(self, slots: mx.array) -> tuple[mx.array, mx.array]:
-        """Gather K/V from *slots* across all layers."""
-        k_all = mx.stack([self.k_buffer[i][slots] for i in range(self.num_layers)])
-        v_all = mx.stack([self.v_buffer[i][slots] for i in range(self.num_layers)])
-        return k_all, v_all
 
     def set_kv_all_layers(
         self, slots: mx.array, k_all: mx.array, v_all: mx.array

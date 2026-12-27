@@ -13,6 +13,8 @@
 #include <limits>
 #include <type_traits>
 
+namespace sglang {
+
 template <typename T>
 struct DTypeTrait {};
 
@@ -82,6 +84,13 @@ struct DTypeTrait<fp32_t> {
   SGL_REGISTER_BINARY_FUNCTION(min, fminf);
   static constexpr float kFloatMax = std::numeric_limits<float>::max();
   static constexpr uint32_t kZeroBits = 0x00000000;
+};
+
+template <>
+struct DTypeTrait<double> {
+  SGL_REGISTER_PACKED(double, void);
+  SGL_REGISTER_UNPACK(double, 1);
+  SGL_REGISTER_FROM_DEFAULT();
 };
 
 template <>
@@ -277,10 +286,10 @@ SGL_DEVICE T reduce_recursive(const T& x, const T& y) {
   constexpr size_t kVecSize = DTypeTrait<T>::kVecSize;
   static_assert(kVecSize > 1, "unsupported scalar type for reduction");
   using Trait = ReductionTrait<Op, U>;
-  auto& x_unpacked = ::device::unpack(x);
-  auto& y_unpacked = ::device::unpack(y);
+  auto& x_unpacked = device::unpack(x);
+  auto& y_unpacked = device::unpack(y);
   T result{};
-  auto& z_unpacked = ::device::unpack(result);
+  auto& z_unpacked = device::unpack(result);
 #pragma unroll
   for (size_t i = 0; i < kVecSize; ++i) {
     z_unpacked[i] = Trait::reduce(x_unpacked[i], y_unpacked[i]);
@@ -352,3 +361,5 @@ inline constexpr float kFP8E4M3Max = 224.0f;
 inline constexpr float kFP8E4M3Max = 448.0f;
 #endif  // HIP_FP8_TYPE_FNUZ
 #endif  // USE_ROCM
+
+}  // namespace sglang
