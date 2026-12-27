@@ -27,17 +27,29 @@ _DECODE_SPLIT_MAX = 128
 
 
 def should_use_split_decode(
-    *, is_inkling2, is_gfx95, deterministic, dcp_size, kv_cache_dtype, model_dtype
+    *,
+    is_inkling2,
+    is_gfx95,
+    deterministic,
+    static_kv_splits,
+    split_tile_size,
+    dcp_size,
+    kv_cache_dtype,
+    model_dtype,
 ) -> bool:
     """Whether Inkling2's gated decode takes the split-KV kernel, on global and window
     layers at every batch size: per-call timing on gfx950 favours it or ties. Tuned on
     gfx950 only; it reads 16-bit keys without scales, in q's dtype (the model's);
-    deterministic mode, decode context parallelism and a KV dtype other than the
-    model's keep decode_attention_fwd."""
+    deterministic mode, an explicit split setting (a static split count or a split
+    tile size, which decode_attention_fwd honours and the split kernel's own plan
+    would not), decode context parallelism and a KV dtype other than the model's keep
+    decode_attention_fwd."""
     return (
         is_inkling2
         and is_gfx95
         and not deterministic
+        and not static_kv_splits
+        and split_tile_size is None
         and dcp_size == 1
         and kv_cache_dtype in (torch.bfloat16, torch.float16)
         and kv_cache_dtype == model_dtype
@@ -128,6 +140,8 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         is_inkling2=is_inkling2,
         is_gfx95=is_gfx95_supported(),
         deterministic=backend.enable_deterministic,
+        static_kv_splits=backend.static_kv_splits,
+        split_tile_size=backend.split_tile_size,
         dcp_size=backend.dcp_size,
         kv_cache_dtype=model_runner.kv_cache_dtype,
         model_dtype=model_runner.dtype,

@@ -1,6 +1,6 @@
 """When Inkling2's gated decode takes the ROCm split-KV kernel: the init-time
-switch (model, architecture, determinism, DCP, KV and model dtypes) and the per-call
-rule (gated decode only, at every batch size)."""
+switch (model, architecture, determinism, explicit KV split settings, DCP, KV and
+model dtypes) and the per-call rule (gated decode only, at every batch size)."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,6 +24,8 @@ def _enabled(**overrides):
         is_inkling2=True,
         is_gfx95=True,
         deterministic=False,
+        static_kv_splits=False,
+        split_tile_size=None,
         dcp_size=1,
         kv_cache_dtype=torch.bfloat16,
         model_dtype=torch.bfloat16,
@@ -39,6 +41,9 @@ def test_should_use_split_decode():
     assert _enabled(is_inkling2=False) is False
     assert _enabled(is_gfx95=False) is False
     assert _enabled(deterministic=True) is False
+    # an explicit split setting is decode_attention_fwd's to honour
+    assert _enabled(static_kv_splits=True) is False
+    assert _enabled(split_tile_size=256) is False
     assert _enabled(dcp_size=2) is False
     # no K / V descale in the kernel: an FP8 cache keeps decode_attention_fwd
     assert _enabled(kv_cache_dtype=torch.float8_e4m3fn) is False
@@ -51,11 +56,11 @@ def test_should_use_split_decode():
     assert _enabled(kv_cache_dtype=torch.float32, model_dtype=torch.float32) is False
 
 
-def _init_switch(arch, **runner_dtypes):
-    """use_split_decode as init_inkling2_state sets it on gfx950, for a runner of the
-    given architecture (with only the dtypes given) and a backend with the fields it
-    reads."""
-    backend = SimpleNamespace(
+def _init_backend(arch, backend_fields=None, **runner_dtypes):
+    """A backend with the fields init_inkling2_state reads (and backend_fields on top),
+    after init_inkling2_state on gfx950 for a runner of the given architecture with
+    only the dtypes given."""
+    fields = dict(
         use_mla=False,
         enable_deterministic=False,
         static_kv_splits=False,
@@ -64,6 +69,7 @@ def _init_switch(arch, **runner_dtypes):
         dcp_size=1,
         window_lengths={},
     )
+    backend = SimpleNamespace(**fields | (backend_fields or {}))
     runner = SimpleNamespace(
         is_draft_worker=False,
         model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch])),
@@ -71,7 +77,23 @@ def _init_switch(arch, **runner_dtypes):
     )
     with patch.object(triton_backend_hip, "is_gfx95_supported", return_value=True):
         triton_backend_hip.init_inkling2_state(backend, runner, max_bs=4)
-    return backend.use_split_decode
+    return backend
+
+
+def _init_switch(arch, **runner_dtypes):
+    """use_split_decode as init_inkling2_state sets it on gfx950."""
+    return _init_backend(arch, **runner_dtypes).use_split_decode
+
+
+_GATED_DECODE = dict(
+    layer=SimpleNamespace(k_scale=None, sliding_window_size=None),
+    forward_batch=SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True)),
+    rel_bias=object(),
+    gate_sink=(object(), object()),
+    return_lse=False,
+    logits_soft_cap=0.0,
+    sinks=None,
+)
 
 
 def test_init_switch_reads_the_dtypes_only_for_inkling2():
@@ -81,6 +103,26 @@ def test_init_switch_reads_the_dtypes_only_for_inkling2():
     bf16 = dict(kv_cache_dtype=torch.bfloat16, dtype=torch.bfloat16)
     assert _init_switch(INKLING2_ARCHS[0], **bf16) is True
     assert _init_switch(INKLING2_ARCHS[0], **bf16 | dict(dtype=torch.float16)) is False
+
+
+@pytest.mark.parametrize(
+    "explicit", [dict(static_kv_splits=True), dict(split_tile_size=256)]
+)
+def test_explicit_kv_splits_keep_decode_attention_fwd(explicit):
+    """SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS=1 with --triton-attention-num-kv-splits
+    8 (or a split tile size) keeps gated decode on decode_attention_fwd and its
+    requested split count: the split kernel would plan up to 128 splits of its own."""
+    bf16 = dict(kv_cache_dtype=torch.bfloat16, dtype=torch.bfloat16)
+    default = _init_backend(INKLING2_ARCHS[0], **bf16)
+    assert default.use_split_decode is True
+    assert takes_split_decode(default, **_GATED_DECODE)
+
+    backend = _init_backend(INKLING2_ARCHS[0], backend_fields=explicit, **bf16)
+    assert backend.use_split_decode is False
+    assert not takes_split_decode(backend, **_GATED_DECODE)
+    # nor does the Inkling2 split sizing raise the count or set a minimum length
+    assert backend.max_kv_splits == 8
+    assert getattr(backend, "decode_split_min_tokens", 0) == 0
 
 
 @pytest.mark.parametrize("window", [None, -1, 512])
