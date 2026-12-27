@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import contextlib
 import copy
 import dataclasses
 import gc
@@ -36,6 +35,7 @@ import threading
 import time
 import types
 from contextlib import ExitStack
+from itertools import product
 from typing import (
     Any,
     AsyncIterator,
@@ -749,7 +749,9 @@ class Engine(EngineScoreMixin, EngineBase):
         return ret
 
     @classmethod
-    def _launch_weight_cache_daemons(cls, server_args: ServerArgs):
+    def _launch_weight_cache_daemons(
+        cls, server_args: ServerArgs, *, waiting_schedulers=()
+    ):
         """Launch weight cache daemon processes for this node's PP×TP ranks.
 
         All daemon processes join the same NCCL distributed group so that
@@ -802,6 +804,7 @@ class Engine(EngineScoreMixin, EngineBase):
 
         # Validate and clean up stale .ready/.sock files from prior runs.
         # If a daemon is still alive at this GPU, raise instead of clobbering.
+        ranks = []
         for pp_rank in pp_rank_range:
             for tp_rank in tp_rank_range:
                 gpu_id = compute_local_gpu_id(
@@ -812,18 +815,24 @@ class Engine(EngineScoreMixin, EngineBase):
                     base_gpu_id=get_device().base_gpu_id,
                     gpu_id_step=get_device().gpu_id_step,
                 )
-                cleanup_stale_daemon_files(current_platform.get_device_uuid(gpu_id))
+                uuid = current_platform.get_device_uuid(gpu_id)
+                cleanup_stale_daemon_files(uuid)
+                ranks.append((pp_rank, tp_rank, gpu_id, get_ready_path(uuid)))
 
-        for pp_rank in pp_rank_range:
-            for tp_rank in tp_rank_range:
-                gpu_id = compute_local_gpu_id(
-                    pp_rank,
-                    tp_rank,
-                    pp_size_per_node,
-                    tp_size_per_node,
-                    base_gpu_id=get_device().base_gpu_id,
-                    gpu_id_step=get_device().gpu_id_step,
-                )
+        def check_children():
+            for p in daemon_procs:
+                if not p.is_alive():
+                    raise RuntimeError(
+                        f"Weight cache daemon (pid={p.pid}) exited prematurely "
+                        f"with code {p.exitcode}"
+                    )
+            for i, proc in enumerate(waiting_schedulers):
+                if not proc.is_alive():
+                    raise _scheduler_died_error(i, proc)
+
+        timeout = get_model().weight_cache_timeout
+        try:
+            for pp_rank, tp_rank, gpu_id, _ in ranks:
                 proc = spawn_weight_cache_daemon(
                     server_args,
                     gpu_id=gpu_id,
@@ -831,49 +840,25 @@ class Engine(EngineScoreMixin, EngineBase):
                     pp_rank=pp_rank,
                     dist_init_method=dist_init_method,
                 )
-
                 daemon_procs.append(proc)
 
-        # Wait for all daemons to be ready (ready file exists). On any failure
-        # (readiness timeout or a daemon exiting early) terminate the siblings
-        # we already spawned before propagating, so a partial launch does not
-        # leak GPU-resident daemons.
-        timeout = get_model().weight_cache_timeout
-        check_interval = 2
-        start_time = time.time()
-        try:
-            for pp_rank in pp_rank_range:
-                for tp_rank in tp_rank_range:
-                    gpu_id = compute_local_gpu_id(
-                        pp_rank,
-                        tp_rank,
-                        pp_size_per_node,
-                        tp_size_per_node,
-                        base_gpu_id=get_device().base_gpu_id,
-                        gpu_id_step=get_device().gpu_id_step,
-                    )
-                    ready_path = get_ready_path(
-                        current_platform.get_device_uuid(gpu_id)
-                    )
-                    while not os.path.exists(ready_path):
-                        time.sleep(check_interval)
-                        if time.time() - start_time > timeout:
-                            raise TimeoutError(
-                                f"Weight cache daemon for pp_rank={pp_rank} "
-                                f"tp_rank={tp_rank} did not become ready "
-                                f"within {timeout}s"
-                            )
-                        # Check if daemon process is still alive
-                        for p in daemon_procs:
-                            if not p.is_alive():
-                                raise RuntimeError(
-                                    f"Weight cache daemon (pid={p.pid}) exited prematurely "
-                                    f"with code {p.exitcode}"
-                                )
-                    logger.info(
-                        f"Weight cache daemon for pp_rank={pp_rank} "
-                        f"tp_rank={tp_rank} is ready"
-                    )
+            check_interval = 2
+            start_time = time.monotonic()
+            for pp_rank, tp_rank, _, ready_path in ranks:
+                while not os.path.exists(ready_path):
+                    time.sleep(check_interval)
+                    if time.monotonic() - start_time > timeout:
+                        raise TimeoutError(
+                            f"Weight cache daemon for pp_rank={pp_rank} "
+                            f"tp_rank={tp_rank} did not become ready "
+                            f"within {timeout}s"
+                        )
+                    check_children()
+                logger.info(
+                    f"Weight cache daemon for pp_rank={pp_rank} "
+                    f"tp_rank={tp_rank} is ready"
+                )
+            check_children()
         except BaseException:
             cls._terminate_weight_cache_daemons(daemon_procs)
             raise
@@ -919,6 +904,7 @@ class Engine(EngineScoreMixin, EngineBase):
         run_scheduler_process_func: Callable,
         *,
         placement_group=None,
+        weight_cache_daemons: Optional[List] = None,
     ) -> Tuple[SchedulerInitResult, Optional[List]]:
         """Launch scheduler processes using multiprocessing.
         Override in subclasses for different backends (e.g. Ray).
@@ -956,9 +942,11 @@ class Engine(EngineScoreMixin, EngineBase):
             )
 
             scheduler_inits = []
-            for pp_rank in pp_rank_range:
-                for tp_rank in tp_rank_range:
+            endpoints = []
+            try:
+                for pp_rank, tp_rank in product(pp_rank_range, tp_rank_range):
                     reader, writer = mp.Pipe(duplex=True)
+                    endpoints.extend((reader, writer))
                     gpu_id = compute_local_gpu_id(
                         pp_rank,
                         tp_rank,
@@ -982,15 +970,18 @@ class Engine(EngineScoreMixin, EngineBase):
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
                             proc.start()
+                            scheduler_procs.append(proc)
                     writer.close()
 
-                    scheduler_procs.append(proc)
                     if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
                         pp_rank, tp_rank
                     ):
                         rust_listener_procs.append(proc)
                     if prelaunch_dp_schedulers:
-                        prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
+                        prelaunched_schedulers[pp_rank, tp_rank] = (
+                            proc.pid,
+                            reader,
+                        )
                     else:
                         scheduler_args = (
                             server_args,
@@ -1003,9 +994,33 @@ class Engine(EngineScoreMixin, EngineBase):
                         scheduler_inits.append((reader, scheduler_args))
                         scheduler_pipe_readers.append(reader)
 
-            _send_scheduler_args(
-                scheduler_inits=scheduler_inits, scheduler_procs=scheduler_procs
-            )
+                # Spawn imports the scheduler before recv(). Hold every rank at
+                # that pipe until the weight producers have published their shards.
+                if weight_cache_daemons is not None:
+                    weight_cache_daemons.extend(
+                        cls._launch_weight_cache_daemons(
+                            server_args, waiting_schedulers=scheduler_procs
+                        )
+                    )
+                for i, (reader, scheduler_args) in enumerate(scheduler_inits):
+                    try:
+                        reader.send((scheduler_args, ()))
+                    except BrokenPipeError as exc:
+                        # Other launchers report dead ranks in the ready wait.
+                        if weight_cache_daemons is None:
+                            continue
+                        proc = scheduler_procs[i]
+                        if not proc.is_alive():
+                            raise _scheduler_died_error(i, proc) from exc
+                        raise
+            except BaseException:
+                for pipe in endpoints:
+                    pipe.close()
+                _abort_worker_startup(scheduler_procs)
+                if weight_cache_daemons:
+                    cls._terminate_weight_cache_daemons(weight_cache_daemons)
+                    weight_cache_daemons.clear()
+                raise
 
         local_scheduler_procs = list(scheduler_procs)
         if use_dp_controller:
@@ -1324,16 +1339,30 @@ class Engine(EngineScoreMixin, EngineBase):
             # Launch daemons (daemon mode only). The handles travel back to the
             # Engine that spawned them; shutdown() reaps from there.
             weight_cache_daemon_procs: List = []
+            overlap = False
             if get_model().weight_cache_mode == "daemon":
-                weight_cache_daemon_procs = cls._launch_weight_cache_daemons(
-                    server_args
+                overlap = (
+                    cls is Engine
+                    and current_platform.is_cuda()
+                    and not envs.SGLANG_RUST_SERVER.get()
+                    and placement_group is None
+                    and run_scheduler_process_func is run_scheduler_process
+                    and get_parallel().nnodes == 1
+                    and get_parallel().num_dp_ranks == 1
+                    and not get_exec().moe.is_ep_offset_joiner
+                    and get_exec().graph.cuda_graph_persistence is None
                 )
+                if not overlap:
+                    weight_cache_daemon_procs = cls._launch_weight_cache_daemons(
+                        server_args
+                    )
         except BaseException:
             if reserved_metrics_socket is not None:
                 reserved_metrics_socket.close()
             restore_context(context_before_publish)
             raise
 
+        scheduler_procs = detoken_procs = ()
         try:
             # Launch scheduler processes
             # Passed only when there is one: this hook is an override point, and a
@@ -1343,6 +1372,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if placement_group is not None
                 else {}
             )
+            if overlap:
+                launch_kwargs["weight_cache_daemons"] = weight_cache_daemon_procs
             scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
                 server_args, port_args, run_scheduler_process_func, **launch_kwargs
             )
@@ -1530,6 +1561,11 @@ class Engine(EngineScoreMixin, EngineBase):
         except BaseException:
             if reserved_metrics_socket is not None:
                 reserved_metrics_socket.close()
+            if weight_cache_daemon_procs:
+                _abort_worker_startup([*(scheduler_procs or ()), *detoken_procs])
+                cls._terminate_weight_cache_daemons(weight_cache_daemon_procs)
+            elif overlap:
+                restore_context(context_before_publish)
             raise
 
     @staticmethod
@@ -2185,22 +2221,12 @@ def _scheduler_died_error(rank: int, proc) -> RuntimeError:
     )
 
 
-def _send_scheduler_args(scheduler_inits: List, scheduler_procs: List) -> None:
-    try:
-        for reader, scheduler_args in scheduler_inits:
-            # A rank that died before reading is reported by the ready wait.
-            with contextlib.suppress(BrokenPipeError):
-                reader.send((scheduler_args, ()))
-    except BaseException:
-        # Ranks still in recv() wait for as long as anything holds their reader,
-        # such as a caller that keeps the traceback.
-        for reader, _ in scheduler_inits:
-            reader.close()
-        for proc in scheduler_procs:
+def _abort_worker_startup(procs) -> None:
+    for proc in procs:
+        if proc.is_alive():
             proc.kill()
-        for proc in scheduler_procs:
-            proc.join()
-        raise
+    for proc in procs:
+        proc.join()
 
 
 def _wait_for_scheduler_ready(
