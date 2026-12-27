@@ -3,11 +3,11 @@ import inspect
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
-from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
-from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
     get_diffusers_component_config,
 )
+from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -50,9 +50,9 @@ class SchedulerLoader(ComponentLoader):
             getattr(server_args.pipeline_config, "scheduler_class_override", None)
             or checkpoint_class_name
         )
-        assert (
-            class_name is not None
-        ), "Model config does not contain a _class_name attribute. Only diffusers format is supported."
+        assert class_name is not None, (
+            "Model config does not contain a _class_name attribute. Only diffusers format is supported."
+        )
 
         if checkpoint_class_name is not None and class_name != checkpoint_class_name:
             logger.info(

@@ -12,10 +12,11 @@ from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import mori.umbp  # noqa: F401
+import torch
 
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=30, suite="stage-a-test-1-gpu-small-amd")
+register_amd_ci(est_time=30, suite="base-a-test-1-gpu-small-amd")
 
 
 @dataclass
@@ -25,6 +26,14 @@ class MockStorageConfig:
     pp_rank: int = 0
     pp_size: int = 1
     is_mla_model: bool = False
+    rank_replicated: Optional[bool] = None
+
+    @property
+    def is_rank_replicated(self):
+        return (
+            self.is_mla_model if self.rank_replicated is None else self.rank_replicated
+        )
+
     is_page_first_layout: bool = True
     model_name: str = "test-model"
     tp_lcm_size: Optional[int] = None
@@ -35,6 +44,8 @@ class MockStorageConfig:
 class MockHostKVCache:
     """Mock HostKVCache that simulates page_first layout with real buffers."""
 
+    stores_page_envelope = False
+
     def __init__(self, num_pages=4, page_size=1, element_size=1024):
         self.layout = "page_first"
         self.page_size = page_size
@@ -43,8 +54,9 @@ class MockHostKVCache:
         total_bytes = num_pages * 2 * element_size  # K+V for each page
         self._buffer = (ctypes.c_char * total_bytes)()
         self._buffer_ptr = ctypes.addressof(self._buffer)
-        self.kv_buffer = MagicMock()
-        self.kv_buffer.data_ptr.return_value = self._buffer_ptr
+        self.kv_buffer = torch.frombuffer(
+            self._buffer, dtype=torch.uint8, count=total_bytes
+        )
 
     def get_page_buffer_meta(self, indices):
         """Return (ptr_list, element_size_list) for MHA page_first layout.
@@ -89,6 +101,7 @@ class MockLogicalHostPool:
     layout = "page_first"
     page_size = 1
     kv_buffer = None
+    stores_page_envelope = False
 
 
 class MockHybridSidePool:
@@ -119,6 +132,55 @@ def make_indices(indices):
 
 
 class TestUMBPStore(unittest.TestCase):
+    def test_standalone_process_configuration(self):
+        from sglang.srt.mem_cache.storage.umbp import umbp_store
+
+        imported = list(umbp_store._import_umbp_client())
+        captured = []
+
+        def make_client(config):
+            captured.append(config)
+            client = MagicMock()
+            client.flush.return_value = True
+            return client
+
+        imported[0] = make_client
+        config = MockStorageConfig(
+            extra_config={
+                "standalone_address": "unix:///tmp/umbp-test.sock",
+                "standalone_auto_start": False,
+                "standalone_startup_timeout_ms": 1234,
+                "ssd_enabled": False,
+                "extra_backend_tag": "tenant-a",
+            }
+        )
+        with patch.object(
+            umbp_store, "_import_umbp_client", return_value=tuple(imported)
+        ):
+            store = umbp_store.UMBPStore(config, mem_pool_host=None)
+
+        self.assertEqual(len(captured), 1)
+        self.assertIsNone(captured[0].distributed)
+        self.assertEqual(
+            captured[0].standalone_process.address, "unix:///tmp/umbp-test.sock"
+        )
+        self.assertFalse(captured[0].standalone_process.auto_start)
+        self.assertEqual(captured[0].standalone_process.startup_timeout_ms, 1234)
+        self.assertEqual(store.config_prefix, "tenant-a_test-model")
+        store.close()
+
+    def test_standalone_and_distributed_addresses_are_mutually_exclusive(self):
+        from sglang.srt.mem_cache.storage.umbp import umbp_store
+
+        config = MockStorageConfig(
+            extra_config={
+                "master_address": "127.0.0.1:1234",
+                "standalone_address": "unix:///tmp/umbp-test.sock",
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            umbp_store.UMBPStore(config, mem_pool_host=None)
+
     def test_basic_set_get(self):
         from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
 
@@ -258,9 +320,106 @@ class TestUMBPStore(unittest.TestCase):
         mem_pool.fill_page(0, ord("C"), ord("D"))
         store.batch_set_v1(["clear_key"], make_indices([0]))
 
-        self.assertTrue(store.exists("clear_key_0_k"))
+        self.assertTrue(store.exists("test-model_clear_key_0_k"))
         store.clear()
-        self.assertFalse(store.exists("clear_key_0_k"))
+        self.assertFalse(store.exists("test-model_clear_key_0_k"))
+
+    def test_long_prefix_rejected_at_init_for_standalone_auto_start_spdk(self):
+        umbp_module = import_umbp_store_module()
+
+        class FakeUMBPConfig:
+            def __init__(self):
+                self.role = None
+                self.dram = SimpleNamespace(capacity_bytes=0)
+                self.ssd = SimpleNamespace(
+                    enabled=False,
+                    storage_dir="/tmp",
+                    capacity_bytes=0,
+                    ssd_backend="file",
+                    spdk_proxy_tenant_id=0,
+                    spdk_proxy_tenant_quota_bytes=0,
+                )
+                self.distributed = None
+                self.standalone_process = None
+
+            @classmethod
+            def from_environment(cls):
+                return cls()
+
+        built_clients = []
+
+        class FakeUMBPClient:
+            def __init__(self, _config):
+                built_clients.append(_config)
+
+        fake_role = SimpleNamespace(
+            Standalone="standalone",
+            SharedSSDLeader="leader",
+            SharedSSDFollower="follower",
+        )
+        real = umbp_module._import_umbp_client()
+        imported = (FakeUMBPClient, FakeUMBPConfig, fake_role, *real[3:])
+        long_model = "m" * 200
+        embedded_spdk = MockStorageConfig(
+            model_name=long_model,
+            extra_config={
+                "dram_capacity_bytes": 1024,
+                "ssd_enabled": True,
+                "ssd_backend": "spdk",
+            },
+        )
+        standalone_spdk = MockStorageConfig(
+            model_name=long_model,
+            extra_config={
+                **embedded_spdk.extra_config,
+                "standalone_address": "unix:///tmp/umbp-test.sock",
+                "standalone_auto_start": True,
+            },
+        )
+        standalone_external_spdk = MockStorageConfig(
+            model_name=long_model,
+            extra_config={
+                **standalone_spdk.extra_config,
+                "standalone_auto_start": False,
+            },
+        )
+        dram = MockStorageConfig(
+            model_name=long_model,
+            extra_config={"dram_capacity_bytes": 1024, "ssd_enabled": False},
+        )
+
+        with patch.object(umbp_module, "_import_umbp_client", return_value=imported):
+            umbp_module.UMBPStore(standalone_external_spdk).close()
+            clients_before = len(built_clients)
+            with self.assertRaisesRegex(ValueError, "longest anchor key"):
+                umbp_module.UMBPStore(standalone_spdk)
+            self.assertEqual(len(built_clients), clients_before)
+            umbp_module.UMBPStore(dram).close()
+            umbp_module.UMBPStore(embedded_spdk).close()
+
+            boundary_model = "m" * 186  # Anchor keys are exactly 255 bytes.
+            boundary_spdk = MockStorageConfig(
+                model_name=boundary_model, extra_config=standalone_spdk.extra_config
+            )
+            store = umbp_module.UMBPStore(boundary_spdk)
+            self.assertIsInstance(store, umbp_module.UMBPStore)
+            store.close()
+
+            pool_name = umbp_module.PoolName.DEEPSEEK_V4_C4
+            store = umbp_module.UMBPStore(boundary_spdk)
+            with self.assertRaisesRegex(ValueError, "hybrid pool"):
+                store.register_mem_host_pool_v2(MockHybridSidePool(), pool_name)
+            self.assertNotIn(pool_name, store.registered_pools)
+            store.close()
+
+            boundary_dram = MockStorageConfig(
+                model_name=boundary_model, extra_config=dram.extra_config
+            )
+            store = umbp_module.UMBPStore(boundary_dram)
+            pool = MockHybridSidePool()
+            store.register_mem_host_pool_v2(pool, pool_name)
+            self.assertIs(store.registered_pools[pool_name], pool)
+            store.close()
 
     def test_legacy_interface(self):
         from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
@@ -324,8 +483,9 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
         store.registered_pools = {}
         store._kv_anchor_is_logical = True
         store.is_mla_backend = True
-        store.mla_suffix = ""
+        store.kv_rank_suffix = ""
         store.mha_suffix = "0"
+        store.config_prefix = None
         store.register_mem_host_pool_v2(MockHybridSidePool(), PoolName.DEEPSEEK_V4_C4)
         return store
 
@@ -345,6 +505,7 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
                     spdk_proxy_tenant_quota_bytes=0,
                 )
                 self.distributed = None
+                self.standalone_process = None
 
             @classmethod
             def from_environment(cls):
@@ -363,6 +524,8 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
             FakeUMBPClient,
             FakeUMBPConfig,
             fake_role,
+            None,
+            None,
             None,
             None,
             None,

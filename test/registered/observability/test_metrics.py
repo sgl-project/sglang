@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from typing import Dict, List
+from unittest.mock import patch
 
 import requests
 from prometheus_client.parser import text_string_to_metric_families
@@ -15,6 +16,9 @@ from sglang.srt.observability.metrics_collector import (
     SchedulerMetricsCollector,
     compute_routing_key_stats,
 )
+from sglang.srt.observability.scheduler_stage_metrics import (
+    FORWARD_OVERLAP_CATEGORIES,
+)
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
@@ -25,8 +29,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=74, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=32, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=146, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=32, suite="base-b-test-1-gpu-small-amd")
 
 _MODEL_NAME = "Qwen/Qwen3-0.6B"
 _GRAPH_PHASES = {
@@ -74,6 +78,13 @@ class TestEnableMetrics(CustomTestCase):
                     "sglang:dp_cooperation_realtime_tokens_total",
                     {"mode": "decode"},
                 ),
+                ("sglang:dp_attention_tokens_total", {"kind": "scheduled"}),
+                ("sglang:dp_attention_pairs_total", {"kind": "scheduled"}),
+                ("sglang:dp_attention_steps_total", {"rank_state": "active"}),
+                # Only the attention-rank-0 scheduler observes the ratio; the
+                # other rank's pre-seeded empty histogram must not be picked.
+                ("sglang:dp_attention_token_imbalance_ratio_count", {"tp_rank": "0"}),
+                ("sglang:dp_attention_sync_wait_seconds_count", {}),
             ]
             _check_metrics_positive(self, metrics, metrics_to_check)
 
@@ -85,7 +96,7 @@ class TestEnableMetrics(CustomTestCase):
             self.assertIn("1", num_prefill_ranks_values)
 
         self._execute_core(
-            other_args=["--tp", "2", "--dp", "2", "--enable-dp-attention"],
+            other_args=["--tp", "2", "--attn-dp-size", "2"],
             verify_metrics_extra=_verify_metrics_extra,
             expect_mfu_metrics=True,
             enable_mfu_metrics=True,
@@ -147,7 +158,7 @@ class TestEnableMetrics(CustomTestCase):
                         "text": "Hello, " * 100,
                         "sampling_params": {"temperature": 0, "max_new_tokens": 5},
                     },
-                    headers={"x-smg-routing-key": "test-key"},
+                    headers={"x-sgl-routing-key": "test-key"},
                 )
                 self.assertEqual(response.status_code, 200)
 
@@ -193,6 +204,9 @@ class TestEnableMetrics(CustomTestCase):
             "sglang:startup_available_gpu_memory_gb",
             "sglang:startup_time_seconds",
             "sglang:startup_cuda_graph_time_seconds",
+            "sglang:scheduler_idle_seconds_total",
+            "sglang:scheduler_process_cpu_seconds_total",
+            "sglang:scheduler_stage_seconds_total",
         ]
         mfu_metrics = [
             "sglang:estimated_flops_per_gpu_total",
@@ -229,6 +243,7 @@ class TestEnableMetrics(CustomTestCase):
             ("sglang:realtime_tokens_total", {"mode": "decode"}),
             ("sglang:forward_execution_seconds_total", {"category": "extend"}),
             ("sglang:forward_execution_seconds_total", {"category": "decode"}),
+            ("sglang:scheduler_process_cpu_seconds_total", {}),
             ("sglang:process_cpu_seconds_total", {"component": "tokenizer"}),
             ("sglang:weight_memory_usage_gb", {"model_name": _MODEL_NAME}),
             ("sglang:kv_cache_memory_usage_gb", {"model_name": _MODEL_NAME}),
@@ -241,9 +256,29 @@ class TestEnableMetrics(CustomTestCase):
             ("sglang:startup_time_seconds", {"phase": "scheduler_e2e"}),
             ("sglang:startup_time_seconds", {"phase": "tokenizer_e2e"}),
             ("sglang:startup_cuda_graph_time_seconds", {"phase": "decode"}),
+            (
+                "sglang:request_time_per_output_token_seconds_count",
+                {"is_streaming": "true"},
+            ),
         ]
         _check_metrics_positive(self, metrics, metrics_to_check)
 
+        # Reuse this serving fixture; the overlap mix depends on the workload.
+        stage_samples = metrics["sglang:scheduler_stage_seconds_total"]
+        self.assertTrue(
+            all(
+                sample.labels.get("forward_overlap") in FORWARD_OVERLAP_CATEGORIES
+                for sample in stage_samples
+            )
+        )
+        self.assertGreater(
+            sum(
+                sample.value
+                for sample in stage_samples
+                if sample.labels["category"] == "other"
+            ),
+            0,
+        )
         for metric_name in (
             "sglang:graph_memory_usage_gb",
             "sglang:startup_cuda_graph_time_seconds",
@@ -334,13 +369,8 @@ class _MarkingSchedulerCollector(SchedulerMetricsCollector):
         super().__init__(*args, **kwargs)
 
 
-# Path to the cross-process marker file for the FakeRayMetric-style recording
-# variant below. Distinct from ``_DI_MARKER_PATH`` so the two scheduler
-# collector subclasses (instantiation-marker vs. emission-recording) cannot
-# stomp on each other when both tests run in the same CI shard.
-_DI_RECORDING_MARKER_PATH = os.path.join(
-    tempfile.gettempdir(), "sglang_stat_loggers_di_marker.jsonl"
-)
+# pass the per-attempt path to the spawned scheduler
+_DI_RECORDING_MARKER_ENV = "TEST_STAT_LOGGERS_DI_MARKER"
 
 
 class _FileRecordingMetric:
@@ -353,7 +383,7 @@ class _FileRecordingMetric:
 
     Defined at module level so the scheduler subprocess can unpickle the
     ``_RecordingSchedulerCollector`` reference. Recordings are appended as
-    JSON lines to ``_DI_RECORDING_MARKER_PATH`` so the test runner can read
+    JSON lines to the per-attempt marker so the test runner can read
     them across the process boundary.
     """
 
@@ -384,7 +414,7 @@ class _FileRecordingMetricBound:
     def _record(self, op: str, value):
         self._parent.calls.append((op, value, dict(self._tags)))
         try:
-            with open(_DI_RECORDING_MARKER_PATH, "a") as f:
+            with open(os.environ[_DI_RECORDING_MARKER_ENV], "a") as f:
                 f.write(
                     json.dumps(
                         {
@@ -421,7 +451,7 @@ class _RecordingSchedulerCollector(SchedulerMetricsCollector):
        picked the injected subclass inside the scheduler subprocess
        (the marker file exists).
     2. Each emission lands on the ``_FileRecordingMetric`` double, which
-       writes a JSON line. The test reads the file after shutdown and
+       writes a JSON line. The test reads the file after generation and
        asserts that a few representative metrics received positive values.
 
     Defined at module level so the scheduler subprocess can unpickle it.
@@ -500,64 +530,38 @@ class TestStatLoggersDIRecording(CustomTestCase):
     representative metrics rather than enumerate all of them.
     """
 
-    def setUp(self) -> None:
-        # Avoid stale PROMETHEUS_MULTIPROC_DIR from prior in-process Engine boots.
-        os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
-        _clear_sglang_metrics_from_default_registry()
-        try:
-            os.unlink(_DI_RECORDING_MARKER_PATH)
-        except FileNotFoundError:
-            pass
-
-    def tearDown(self) -> None:
-        try:
-            os.unlink(_DI_RECORDING_MARKER_PATH)
-        except FileNotFoundError:
-            pass
-
-    def _read_marker(self):
-        """Return all recorded emissions as a list of dicts.
-
-        Each entry has keys ``name`` (str), ``op`` (one of ``inc``/``set``/
-        ``observe``), ``value`` (numeric) and ``tags`` (dict).
-        """
-        entries = []
-        with open(_DI_RECORDING_MARKER_PATH) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                entries.append(json.loads(line))
-        return entries
+    def _read_marker(self, path):
+        # the scheduler can still be appending the last line
+        with open(path, "rb") as f:
+            return [json.loads(line) for line in f.read().split(b"\n")[:-1]]
 
     def test_engine_custom_scheduler_collector_emits_through_fake_metric(self):
         import sglang as sgl
 
-        engine = sgl.Engine(
-            model_path=_MODEL_NAME,
-            enable_metrics=True,
-            stat_loggers={
-                STAT_LOGGER_ROLE_SCHEDULER: _RecordingSchedulerCollector,
-            },
-        )
-        try:
-            # One small generation triggers scheduler init (which is where
-            # resolve_collector_class picks the injected subclass) and is
-            # enough to produce gauge ``.set()`` emissions on the basic
-            # queue-state metrics.
-            engine.generate("Hello", {"max_new_tokens": 4})
-        finally:
-            engine.shutdown()
+        # CustomTestCase retries the method without rerunning setUp
+        os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+        _clear_sglang_metrics_from_default_registry()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = os.path.join(tmpdir, "emissions.jsonl")
+            with patch.dict(os.environ, {_DI_RECORDING_MARKER_ENV: marker}):
+                engine = sgl.Engine(
+                    model_path=_MODEL_NAME,
+                    enable_metrics=True,
+                    stat_loggers={
+                        STAT_LOGGER_ROLE_SCHEDULER: _RecordingSchedulerCollector,
+                    },
+                )
+                try:
+                    engine.generate("Hello", {"max_new_tokens": 4})
+                    self.assertTrue(
+                        os.path.exists(marker),
+                        "Custom SchedulerMetricsCollector was not instantiated; "
+                        "stat_loggers DI did not take effect.",
+                    )
+                    entries = self._read_marker(marker)
+                finally:
+                    engine.shutdown()
 
-        # Discrimination: the marker file exists, proving the custom
-        # subclass was instantiated inside the scheduler subprocess.
-        self.assertTrue(
-            os.path.exists(_DI_RECORDING_MARKER_PATH),
-            "Custom SchedulerMetricsCollector was not instantiated; "
-            "stat_loggers DI did not take effect.",
-        )
-
-        entries = self._read_marker()
         self.assertGreater(
             len(entries),
             0,

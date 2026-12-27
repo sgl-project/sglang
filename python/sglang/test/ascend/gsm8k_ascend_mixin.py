@@ -24,7 +24,8 @@ class GSM8KAscendMixin(ABC):
         "0.8",
         "--attention-backend",
         "ascend",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--disable-prefill-cuda-graph",
     ]
     server_cmd = ""
     gsm8k_num_shots = 5
@@ -37,10 +38,8 @@ class GSM8KAscendMixin(ABC):
         "ASCEND_MF_STORE_URL": "tcp://127.0.0.1:24666",
         "HCCL_BUFFSIZE": "200",
         "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "24",
-        "USE_VLLM_CUSTOM_ALLREDUCE": "1",
         "HCCL_EXEC_TIMEOUT": "200",
         "STREAMS_PER_DEVICE": "32",
-        "SGLANG_ENBLE_TORCH_COMILE": "1",
         "AUTO_USE_UC_MEMORY": "0",
         "P2P_HCCL_BUFFSIZE": "20",
     }
@@ -102,12 +101,12 @@ class GSM8KAscendMixin(ABC):
             self.assertGreaterEqual(
                 metrics["score"],
                 accuracy_threshold,
-                f'Accuracy of {self.model} is {str(metrics["score"])}, is lower than {accuracy_threshold}',
+                f"Accuracy of {self.model} is {str(metrics['score'])}, is lower than {accuracy_threshold}",
             )
             self.assertGreaterEqual(
                 metrics["output_throughput"],
                 output_throughput_threshold,
-                f'Output throughput of {self.model} is {str(metrics["output_throughput"])}, is lower than {output_throughput_threshold}',
+                f"Output throughput of {self.model} is {str(metrics['output_throughput'])}, is lower than {output_throughput_threshold}",
             )
         except Exception as e:
             model_metrics["error"] = e

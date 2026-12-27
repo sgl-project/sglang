@@ -12,9 +12,10 @@ from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from enum import IntEnum
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import aiohttp
+import msgspec
 import numpy as np
 import torch
 import uvicorn
@@ -22,26 +23,45 @@ import zmq
 import zmq.asyncio
 from aiohttp import ClientSession, ClientTimeout
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse, Response
+from fastapi.responses import Response
 from transformers import PretrainedConfig
 
-from sglang.srt.distributed.parallel_state import (
-    GroupCoordinator,
-    get_mooncake_transfer_engine,
+from sglang.srt.disaggregation.encoder.wire import (
+    decode_embedding_metadata,
+    encode_embedding_metadata,
 )
+from sglang.srt.disaggregation.utils import prepare_abort
+from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import GenerateReqInput, TokenizedGenerateReqInput
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
-from sglang.srt.managers.schedule_batch import Modality, Req
-from sglang.srt.multimodal.cache import media_preprocess_kwargs
-from sglang.srt.runtime_context import get_disagg, get_exec, get_serving
-from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import ImageData
-from sglang.srt.utils.common import safe_pickle_loads
-from sglang.srt.utils.hf_transformers_utils import (
-    get_processor,
-    resolve_image_processor_backend,
+from sglang.srt.hf_transformers import get_processor
+from sglang.srt.managers.io_struct import (
+    AbortReq,
+    EncoderDispatchErrorReq,
+    GenerateReqInput,
+    TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.mem_cache.events import attach_mm_routing_labels
+from sglang.srt.multimodal.cache import media_preprocess_kwargs
+from sglang.srt.multimodal.media_io import ImageData, VideoData
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.token_space_mm_process.registry import (
+    register_token_space_models,
+)
+from sglang.srt.multimodal.transport import determine_tensor_transport_mode
+from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
+from sglang.srt.runtime_context import (
+    get_device,
+    get_disagg,
+    get_exec,
+    get_mm,
+    get_model,
+    get_parallel,
+    get_serving,
+)
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.media_collectives import gather_errors
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -52,6 +72,29 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
+
+
+def is_epd_accelerator(device: torch.device | str) -> bool:
+    """Whether EPD copies tensors on ``device`` to CPU and syncs its stream."""
+    # Not an allowlist: on NPU, torch_npu's transfer_to_npu made the old is_cuda
+    # checks true as well, so naming devices would drop NPU's syncs.
+    return torch.device(device).type != "cpu"
+
+
+class _ReceiveRegistrationRunner:
+    """Run encoder receive-URL registration off the scheduler thread."""
+
+    def __init__(self, name: str):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, daemon=True, name=name)
+        self.thread.start()
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def submit(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
 
 
 def _mark_keep_device_embedding(mm_inputs) -> None:
@@ -93,7 +136,6 @@ class EncoderBootstrapServer:
         health_check_timeout: Optional[float] = None,
         evicted_ttl: Optional[float] = None,
     ):
-
         self.host = host
         self.port = port
         self._urls: List[str] = urls if urls is not None else []
@@ -138,7 +180,9 @@ class EncoderBootstrapServer:
                     except (asyncio.CancelledError, Exception):
                         pass
 
-        self.app = FastAPI(lifespan=lifespan, openapi_url=None)
+        self.app = FastAPI(
+            lifespan=lifespan, openapi_url=None, **fastapi_telemetry_disabled_kwargs()
+        )
 
         @self.app.get("/health")
         async def _health() -> Response:
@@ -302,7 +346,6 @@ class EncoderBootstrapServer:
     # Lifecycle                                                          #
     # ------------------------------------------------------------------ #
     def _run_server(self):
-
         config = uvicorn.Config(
             self.app,
             host=self.host,
@@ -348,16 +391,17 @@ def _normalize_embedding_ports(embedding_port):
     return [embedding_port]
 
 
-def _grpc_scheduler_receive_url(target, req_id, receive_url, receive_count):
+async def _grpc_scheduler_receive_url(target, req_id, receive_url, receive_count):
     import grpc
-    from smg_grpc_proto import sglang_encoder_pb2, sglang_encoder_pb2_grpc
+
+    from sglang.encoder.v1 import encoder_pb2, encoder_pb2_grpc
 
     timeout_secs = envs.SGLANG_ENCODER_GRPC_TIMEOUT_SECS.get()
-    channel = grpc.insecure_channel(target)
-    stub = sglang_encoder_pb2_grpc.SglangEncoderStub(channel)
+    channel = grpc.aio.insecure_channel(target)
+    stub = encoder_pb2_grpc.SglangEncoderStub(channel)
     try:
-        stub.SchedulerReceiveUrl(
-            sglang_encoder_pb2.SchedulerReceiveUrlRequest(
+        await stub.SchedulerReceiveUrl(
+            encoder_pb2.SchedulerReceiveUrlRequest(
                 req_id=req_id,
                 receive_url=receive_url,
                 receive_count=receive_count,
@@ -365,19 +409,20 @@ def _grpc_scheduler_receive_url(target, req_id, receive_url, receive_count):
             timeout=timeout_secs,
         )
     finally:
-        channel.close()
+        await channel.close()
 
 
 def _grpc_encode_request(target, encode_request):
     import grpc
-    from smg_grpc_proto import sglang_encoder_pb2, sglang_encoder_pb2_grpc
+
+    from sglang.encoder.v1 import encoder_pb2, encoder_pb2_grpc
 
     timeout_secs = envs.SGLANG_ENCODER_GRPC_TIMEOUT_SECS.get()
     channel = grpc.insecure_channel(target)
-    stub = sglang_encoder_pb2_grpc.SglangEncoderStub(channel)
+    stub = encoder_pb2_grpc.SglangEncoderStub(channel)
     try:
         response = stub.Encode(
-            sglang_encoder_pb2.EncodeRequest(
+            encoder_pb2.EncodeRequest(
                 mm_items=encode_request["mm_items"],
                 req_id=encode_request["req_id"],
                 num_parts=encode_request["num_parts"],
@@ -392,6 +437,24 @@ def _grpc_encode_request(target, encode_request):
         return response
     finally:
         channel.close()
+
+
+async def _gather_blocking_grpc_calls(calls):
+    """Wait for synchronous gRPC threads to stop before propagating cancellation."""
+    future = asyncio.gather(*calls, return_exceptions=True)
+    try:
+        results = await asyncio.shield(future)
+    except asyncio.CancelledError:
+        results = await asyncio.shield(future)
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error("gRPC call failed while draining cancellation: %s", result)
+        raise
+
+    for result in results:
+        if isinstance(result, Exception):
+            raise result
+    return results
 
 
 class EmbeddingData:
@@ -420,12 +483,9 @@ class EmbeddingData:
             self.shape = embedding_shape
         else:
             self.shape = list(embedding.shape) if embedding is not None else None
-        # Encoder-side mooncake MR for `embedding`. Underscored so
-        # copy_without_embedding drops this process-local address.
+        # encoder-side Mooncake registration stays local
         self._mr_ptr: Optional[int] = None
         self.error_msg = error_msg
-        # Coerce to plain int: this object crosses process boundaries via
-        # safe_pickle_loads, whose allowlist blocks http.HTTPStatus.
         self.error_code = int(error_code) if error_code is not None else None
         # Store additional metadata (e.g., video_timestamps for qwen3_vl)
         for key, value in kwargs.items():
@@ -441,23 +501,29 @@ class EmbeddingData:
     def __repr__(self):
         return f"EmbeddingData(req_id={self.req_id}, num_parts={self.num_parts}, part_idx={self.part_idx}) error_msg={self.error_msg}"
 
-    def copy_without_embedding(self):
-        new_data = EmbeddingData(
-            req_id=self.req_id,
-            num_parts=self.num_parts,
-            part_idx=self.part_idx,
-            grid_dim=self.grid_dim,
-            modality=self.modality,
-            embedding=None,
-            embedding_shape=self.shape,
-            error_msg=self.error_msg,
-            error_code=self.error_code,
+    def encode_metadata(self) -> bytes:
+        return encode_embedding_metadata(vars(self))
+
+    @classmethod
+    def decode_metadata(cls, payload):
+        metadata = decode_embedding_metadata(payload)
+        fields = msgspec.structs.asdict(metadata)
+        return cls(embedding_shape=fields.pop("shape"), **fields)
+
+    @property
+    def embedding_nbytes(self):
+        return self.shape[0] * self.shape[1] * self.dtype.itemsize
+
+    def load_zmq_embedding(self, parts) -> None:
+        if len(parts) != 2:
+            raise ValueError("Expected metadata and one embedding frame")
+        buffer = memoryview(parts[1])
+        if buffer.nbytes != self.embedding_nbytes:
+            raise ValueError("Embedding size does not match metadata")
+        # the result must outlive the ZMQ frame
+        self.embedding = (
+            torch.frombuffer(buffer, dtype=self.dtype).reshape(self.shape).clone()
         )
-        for key, value in self.__dict__.items():
-            if key.startswith("_") or key == "embedding":
-                continue
-            setattr(new_data, key, value)
-        return new_data
 
 
 # Modality -> (list attr name, whether to flatten grid for that list)
@@ -497,7 +563,7 @@ def _cat_grid(dims, flatten_items=False):
 
     def _to_tensor(g):
         if isinstance(g, torch.Tensor):
-            return g.cpu() if g.is_cuda else g
+            return g.cpu() if is_epd_accelerator(g.device) else g
         if isinstance(g, np.ndarray):
             return torch.from_numpy(g)
         return torch.as_tensor(g)
@@ -602,6 +668,7 @@ class MultiModalEmbeddingData(EmbeddingData):
         model_type: Optional[str] = None,
     ):
         """Create MultiModalEmbeddingData from an EmbeddingData instance."""
+        _validate_embedding_part(embedding_data)
         # Only forward known optional attrs (e.g. video metadata) so they land on the instance
         extra = {}
         for attr in video_meta_attrs_for(model_type):
@@ -612,6 +679,8 @@ class MultiModalEmbeddingData(EmbeddingData):
             val = getattr(embedding_data, attr, None)
             if val is not None:
                 extra[attr] = val
+        if embedding_data.dtype is not None:
+            extra["dtype"] = embedding_data.dtype
         mm_data = cls(
             part_idx=embedding_data.part_idx,
             num_parts=embedding_data.num_parts,
@@ -669,13 +738,7 @@ class MultiModalEmbeddingData(EmbeddingData):
         return kwargs
 
     def add(self, embedding_data: EmbeddingData):
-        if self.req_id != embedding_data.req_id:
-            logger.warning(
-                f"Dropping embedding data with mismatched req_id: "
-                f"expected {self.req_id}, got {embedding_data.req_id}"
-            )
-            return False
-        assert not self.ready_list[embedding_data.part_idx]
+        _validate_embedding_part(embedding_data, current=self)
         pid = embedding_data.part_idx
         self.ready_list[pid] = True
         self.modality_list[pid] = embedding_data.modality
@@ -686,6 +749,44 @@ class MultiModalEmbeddingData(EmbeddingData):
             self._set_video_meta_for_part(pid, embedding_data)
         if embedding_data.modality == Modality.IMAGE:
             self._set_image_meta_for_part(pid, embedding_data)
+
+
+def _validate_embedding_part(
+    embedding_data: EmbeddingData,
+    current: Optional[MultiModalEmbeddingData] = None,
+) -> None:
+    """Reject malformed part metadata before indexing aggregation buffers."""
+    if not isinstance(embedding_data, EmbeddingData):
+        raise ValueError(f"expected EmbeddingData, got {type(embedding_data).__name__}")
+    if (
+        not isinstance(embedding_data.num_parts, int)
+        or isinstance(embedding_data.num_parts, bool)
+        or embedding_data.num_parts <= 0
+    ):
+        raise ValueError("num_parts must be a positive integer")
+    if (
+        not isinstance(embedding_data.part_idx, int)
+        or isinstance(embedding_data.part_idx, bool)
+        or embedding_data.part_idx < 0
+        or embedding_data.part_idx >= embedding_data.num_parts
+    ):
+        raise ValueError(
+            f"part_idx must be in [0, {embedding_data.num_parts}), "
+            f"got {embedding_data.part_idx}"
+        )
+    if current is None:
+        return
+    if current.req_id != embedding_data.req_id:
+        raise ValueError(
+            f"embedding req_id mismatch: expected {current.req_id}, "
+            f"got {embedding_data.req_id}"
+        )
+    if current.num_parts != embedding_data.num_parts:
+        raise ValueError(
+            f"num_parts changed from {current.num_parts} to {embedding_data.num_parts}"
+        )
+    if current.ready_list[embedding_data.part_idx]:
+        raise ValueError(f"duplicate embedding part {embedding_data.part_idx}")
 
 
 def _aggregate_embedding_part(current, recv_obj, model_type):
@@ -707,9 +808,12 @@ class WaitingMMRequestStatus(IntEnum):
 
 def _select_mm_processor_prompt(recv_req, mm_processor):
     """Mirror tokenizer-side prompt selection for scheduler-side EPD rebuilds."""
-    if mm_processor.prefer_tokenized_input and recv_req.input_ids is not None:
-        return list(recv_req.input_ids)
-    return recv_req.input_text or recv_req.input_ids
+    # The scheduler holds input_ids as array("q"); processors accept str or
+    # list[int], not array.
+    input_ids = None if recv_req.input_ids is None else list(recv_req.input_ids)
+    if mm_processor.prefer_tokenized_input and input_ids is not None:
+        return input_ids
+    return recv_req.input_text or input_ids
 
 
 def create_part_req_id(original_req_id: str, part_idx: int) -> str:
@@ -722,6 +826,41 @@ def extract_original_req_id(part_req_id: str) -> str:
     if "_local_part_" in part_req_id:
         return part_req_id.rsplit("_local_part_", 1)[0]
     return part_req_id
+
+
+def _resolve_embedding_part_request_id(
+    embedding_data: object, expected_req_id: Optional[str] = None
+) -> Optional[str]:
+    """Validate and normalize an embedding part ID for safe routing."""
+    expected = (
+        f" for expected rid={expected_req_id}" if expected_req_id is not None else ""
+    )
+    if not isinstance(embedding_data, EmbeddingData):
+        logger.warning("Dropping non-embedding data%s", expected)
+        return None
+    if not isinstance(embedding_data.req_id, str):
+        logger.warning("Dropping embedding data with a non-string req_id%s", expected)
+        return None
+    original_req_id = extract_original_req_id(embedding_data.req_id)
+    if expected_req_id is not None and original_req_id != expected_req_id:
+        logger.warning(
+            "Dropping stale embedding data: expected rid=%s, got rid=%s "
+            "(likely from ZMQ port reuse)",
+            expected_req_id,
+            embedding_data.req_id,
+        )
+        return None
+    embedding_data.req_id = original_req_id
+    return original_req_id
+
+
+def _embedding_part_matches_request(
+    embedding_data: object, expected_req_id: str
+) -> bool:
+    """Normalize a matching part ID; reject stale data from a reused socket."""
+    return (
+        _resolve_embedding_part_request_id(embedding_data, expected_req_id) is not None
+    )
 
 
 def _encoder_media_item(mm_item: dict):
@@ -776,12 +915,10 @@ class WaitingMMRequestBase(ABC):
         embedding_pool: Optional["EmbeddingPool"] = None,
         zmq_context=None,
         embedding_port=None,
+        registration_runner: Optional[_ReceiveRegistrationRunner] = None,
     ):
         self.rid = rid
         self.recv_req = recv_req
-        self.mm_inputs = None
-        self.error = None
-        self.thread = None
         self.mm_processor = mm_processor
         self.encoder_urls = encoder_urls
         self.model_type = model_type
@@ -812,6 +949,10 @@ class WaitingMMRequestBase(ABC):
         # Success-path finalizer handle so abort can release the slot early.
         self._mm_finalizer: Optional[weakref.finalize] = None
         self._pool_full_warned = False
+        self.registration_runner = registration_runner
+        self.registration_future = None
+        self.registration_error = None
+        self.registration_lock = threading.Lock()
 
     @abstractmethod
     def send_encode_request(self) -> None:
@@ -819,6 +960,15 @@ class WaitingMMRequestBase(ABC):
 
     def _try_recv_mm_data(self):
         if self.status != WaitingMMRequestStatus.PENDING:
+            return
+
+        with self.registration_lock:
+            registration_error, self.registration_error = (
+                self.registration_error,
+                None,
+            )
+        if registration_error is not None:
+            self._fail_and_release(*registration_error)
             return
 
         # A complete request can remain pending while the GPU pool is full.
@@ -845,21 +995,23 @@ class WaitingMMRequestBase(ABC):
             if self.status != WaitingMMRequestStatus.PENDING:
                 return
 
-    def consume_parts(self, parts) -> None:
+    def consume_parts(self, parts, *, recv_obj: Optional[EmbeddingData] = None) -> None:
         """Consume one message from either a per-request or shared ZMQ socket."""
         if self.status != WaitingMMRequestStatus.PENDING:
             return
 
         try:
-            recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
-            if getattr(recv_obj, "error_msg", None) is not None:
+            # shared sockets already decoded the header and normalized the part ID
+            if recv_obj is None:
+                recv_obj = EmbeddingData.decode_metadata(parts[0])
+                if not self._is_valid_embedding_part(recv_obj):
+                    return
+            if recv_obj.error_msg is not None:
                 logger.warning(
                     f"Received error signal from encoder for {self.rid}: "
                     f"{recv_obj.error_msg} {recv_obj.error_code = }"
                 )
                 self._fail_and_release(recv_obj.error_msg, recv_obj.error_code)
-                return
-            if not self._is_valid_embedding_part(recv_obj):
                 return
             # ZMQ materializes frame 1; RDMA already wrote the registered buffer.
             self._extract_embedding_from_buffer(recv_obj, parts)
@@ -888,29 +1040,12 @@ class WaitingMMRequestBase(ABC):
         self.error_msg = error_msg
         self.error_code = error_code
         self.status = WaitingMMRequestStatus.FAIL
-        self._cleanup_gpu_buffer()
+        self.release_resources()
         self.close_recv_socket()
-
-    async def _check_encoder_responses(self, responses, endpoint: str) -> bool:
-        """Validate gathered encoder responses; on the first error, FAIL the
-        request and release its resources. Returns True if all succeeded."""
-        msg = await _extract_encoder_error(responses, endpoint, f"rid={self.rid}")
-        if msg is None:
-            return True
-        self._fail_and_release(msg)
-        return False
 
     def _is_valid_embedding_part(self, recv_obj) -> bool:
         """Check for and drop stale or out-of-sync payloads; normalize the part req_id to the original rid."""
-        original_req_id = extract_original_req_id(recv_obj.req_id)
-        if original_req_id != self.recv_req.rid:
-            logger.warning(
-                f"Dropping stale embedding data: expected rid={self.recv_req.rid}, "
-                f"got rid={recv_obj.req_id} (likely from ZMQ port reuse)"
-            )
-            return False
-        recv_obj.req_id = original_req_id
-        return True
+        return _embedding_part_matches_request(recv_obj, self.recv_req.rid)
 
     @abstractmethod
     def _extract_embedding_from_buffer(self, recv_obj, parts) -> None:
@@ -956,11 +1091,27 @@ class WaitingMMRequestBase(ABC):
         return True
 
     def _finish_assemble(self, recv_embedding) -> None:
-        """get_mm_data → bind pool slot → publish onto recv_req → SUCCESS."""
-        mm_inputs = self.mm_processor.get_mm_data(
+        """Build validated mm data, bind its pool slot, then publish it."""
+        mm_inputs = self.mm_processor.get_validated_mm_data(
             _select_mm_processor_prompt(self.recv_req, self.mm_processor),
             recv_embedding,
             **self.recv_embedding_data.get_mm_extra_meta(),
+        )
+        indices = self.recv_req.token_indices_to_pool
+        if indices is not None:
+            seq_len = len(mm_inputs.input_ids)
+            if (
+                not isinstance(indices, list)
+                or not indices
+                or any(type(i) is not int or not 0 <= i < seq_len for i in indices)
+            ):
+                raise ValueError(
+                    "token_indices_to_pool must be a non-empty list of prompt "
+                    f"positions in [0, {seq_len}), got {indices!r}."
+                )
+        attach_mm_routing_labels(
+            mm_inputs.mm_items,
+            self.recv_req.mm_routing_labels,
         )
         self._bind_pool_slot_to_mm_inputs(mm_inputs)
         self.recv_req.mm_inputs = mm_inputs
@@ -972,19 +1123,28 @@ class WaitingMMRequestBase(ABC):
         self._fail_and_release(f"Failed to assemble multimodal inputs: {e}")
 
     def _bind_pool_slot_to_mm_inputs(self, mm_inputs) -> bool:
-        """Bind pool-slot release to mm_inputs GC. Returns True if bound."""
+        """Bind pool-slot release to the lifetime of mm_inputs and its items. Returns True if bound."""
         if (
             mm_inputs is None
             or self._pool_slot_id is None
             or self.embedding_pool is None
         ):
             return False
-        # Keep the handle so abort can release the slot immediately.
-        self._mm_finalizer = self.embedding_pool.release_on_gc(
-            mm_inputs, self._pool_slot_id
-        )
+        lease = self.embedding_pool.acquire_lease(self._pool_slot_id)
+        # Keep the lease alive across MultimodalInputs.from_processor_output(),
+        # Req.extend_image_inputs()/merge(), and chunked-prefill splits by attaching
+        # it to both the wrapper (covers empty mm_items) and every item holding views.
+        mm_inputs.__dict__["_embedding_pool_lease"] = lease
+        for item in mm_inputs.mm_items:
+            if hasattr(item, "set_embedding_pool_lease"):
+                item.set_embedding_pool_lease(lease)
+            else:
+                item.__dict__["_embedding_pool_lease"] = lease
+        # Non-owning finalizer handle so abort/fail/timeout can release immediately
+        # without pinning `lease` past WaitingMMRequestBase handoff.
+        self._mm_finalizer = lease._finalizer
         _mark_keep_device_embedding(mm_inputs)
-        # Detach so _cleanup_gpu_buffer no-ops; finalize now owns release.
+        # Detach so _cleanup_gpu_buffer no-ops; lease finalizer now owns release.
         self._pool_slot_id = None
         self.embeddings_buffer = None
         return True
@@ -997,6 +1157,12 @@ class WaitingMMRequestBase(ABC):
 
     def release_resources(self):
         """Free pool/GPU resources on abort/fail/timeout. Idempotent."""
+        registration_future, self.registration_future = (
+            self.registration_future,
+            None,
+        )
+        if registration_future is not None and not registration_future.done():
+            registration_future.cancel()
         self._cleanup_gpu_buffer()
         finalizer, self._mm_finalizer = self._mm_finalizer, None
         if finalizer is not None:
@@ -1006,8 +1172,37 @@ class WaitingMMRequestBase(ABC):
 # For zmq_to_scheduler: embedding parts arrive as ZMQ payload frames and
 # are optionally staged into the GPU EmbeddingPool.
 class WaitingZmqRequest(WaitingMMRequestBase):
-    def send_encode_request(self):
+    def _start_registration(self, coroutine) -> None:
+        if self.registration_runner is None:
+            coroutine.close()
+            self._fail_and_release(
+                "Encoder receive registration runner is unavailable",
+                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+            )
+            return
 
+        self.registration_future = self.registration_runner.submit(coroutine)
+        self.registration_future.add_done_callback(self._on_registration_done)
+
+    def _on_registration_done(self, future) -> None:
+        if future.cancelled():
+            return
+        error = future.exception()
+        if error is None:
+            return
+        logger.error(
+            "Failed to register encoder receive URL for rid=%s: %s",
+            self.rid,
+            error,
+            exc_info=error,
+        )
+        with self.registration_lock:
+            self.registration_error = (
+                f"Failed to register receive URL with encoder: {error}",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+
+    def send_encode_request(self):
         async def _send_single_request(session, url, payload):
             try:
                 async with session.post(url, json=payload) as response:
@@ -1045,7 +1240,7 @@ class WaitingZmqRequest(WaitingMMRequestBase):
                         encoder_url = self.encoder_urls[idx]
                         target_url = f"{encoder_url}/scheduler_receive_url"
                         payload = {
-                            "req_id": part_req_id,  # use part_req_id to match encode request
+                            "req_id": part_req_id,
                             "receive_count": receive_count,
                             "receive_url": NetworkAddress(
                                 host_name, embedding_port
@@ -1083,15 +1278,9 @@ class WaitingZmqRequest(WaitingMMRequestBase):
                         logger.debug(f"Request {i} succeeded.")
                 failed = [r for r in results if isinstance(r, BaseException)]
                 if failed:
-                    # A rank without a registered receive URL can never be
-                    # pushed to; fail via the normal completion path now
-                    # instead of pending until the embedding wait times out.
-                    self._fail_and_release(
-                        f"Failed to register receive URL with encoder: {failed[0]!r}",
-                        int(HTTPStatus.BAD_GATEWAY),
-                    )
+                    raise failed[0]
 
-        asyncio.run(
+        self._start_registration(
             send_embedding_port(
                 self.recv_req.rid,
                 self.receive_count,
@@ -1101,14 +1290,7 @@ class WaitingZmqRequest(WaitingMMRequestBase):
         )
 
     def _extract_embedding_from_buffer(self, recv_obj, parts) -> None:
-        """ZMQ transport carries the embedding bytes as frame 1. Clone so we
-        don't depend on the ZMQ buffer after the next recv."""
-        buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
-        recv_obj.embedding = (
-            torch.frombuffer(buffer, dtype=recv_obj.dtype)
-            .reshape(recv_obj.shape)
-            .clone()
-        )
+        recv_obj.load_zmq_embedding(parts)
 
     def _prepare_embedding_buffer(self) -> bool:
         """Stage the CPU parts into the GPU pool when one is configured;
@@ -1168,12 +1350,13 @@ class WaitingZmqRequestGrpc(WaitingZmqRequest):
                 if assigned_num == 0:
                     continue
                 encoder_url = self.encoder_urls[idx]
-                receive_url = f"{host_name}:{embedding_port}"
+                receive_url = NetworkAddress(
+                    host_name, embedding_port
+                ).to_host_port_str()
                 target_url = f"{encoder_url}/SchedulerReceiveUrl"
                 logger.info(f"Preparing to send to {target_url}")
                 tasks.append(
-                    asyncio.to_thread(
-                        _grpc_scheduler_receive_url,
+                    _grpc_scheduler_receive_url(
                         _grpc_target(encoder_url),
                         req_id,
                         receive_url,
@@ -1192,8 +1375,11 @@ class WaitingZmqRequestGrpc(WaitingZmqRequest):
                     logger.error(f"Request {i} failed: {result}")
                 else:
                     logger.debug(f"Request {i} succeeded.")
+            failed = [r for r in results if isinstance(r, BaseException)]
+            if failed:
+                raise failed[0]
 
-        asyncio.run(
+        self._start_registration(
             send_embedding_port(
                 self.recv_req.rid,
                 self.receive_count,
@@ -1215,6 +1401,8 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         zmq_context,
         embeddings_engine,
         dtype,
+        *,
+        device_type: str,
         gpu_id=0,
         model_type: Optional[str] = None,
         embedding_pool=None,
@@ -1234,6 +1422,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         )
         self.embeddings_engine = embeddings_engine
         self.dtype = dtype
+        self.device_type = device_type
         self.gpu_id = gpu_id
         # The receive thread owns the buffer while _receive_running; once
         # _terminal latches, it releases the buffer itself on exit so the
@@ -1241,6 +1430,9 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         self._buffer_lock = threading.Lock()
         self._terminal = False
         self._receive_running = False
+        self._receive_error = None
+        self._receive_error_lock = threading.Lock()
+        self._part_layouts = []
 
     def send_encode_request(self):
         # Base-class hook. The tokenizer owns /encode, so this rank only pulls
@@ -1253,12 +1445,33 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             asyncio.run(self._pull_meta_and_receive_embedding())
         except Exception as e:
             logger.error(f"RDMA receive failed for rid={self.rid}: {e}")
-            self._fail_and_release(str(e))
+            self._record_receive_error(str(e))
         finally:
             with self._buffer_lock:
                 self._receive_running = False
                 if self._terminal:
                     self._release_buffer_locked()
+
+    def _record_receive_error(self, error_msg, error_code=None) -> None:
+        """Pass a worker-thread failure to the scheduler thread."""
+        with self._receive_error_lock:
+            self._receive_error = (error_msg, error_code)
+
+    def _try_recv_mm_data(self):
+        with self._receive_error_lock:
+            receive_error, self._receive_error = self._receive_error, None
+        if receive_error is not None:
+            self._fail_and_release(*receive_error)
+            return
+        super()._try_recv_mm_data()
+
+    async def _check_encoder_responses(self, responses, endpoint: str) -> bool:
+        """Record network failures for the scheduler thread to consume."""
+        error = await _extract_encoder_error(responses, endpoint, f"rid={self.rid}")
+        if error is None:
+            return True
+        self._record_receive_error(*error)
+        return False
 
     async def _pull_meta_and_receive_embedding(self):
         """Pull per-part sizes, allocate the landing buffer, then drive /send.
@@ -1316,6 +1529,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
                 )
             )
 
+            # keep the layout used for allocation until each completion arrives
+            self._part_layouts = [
+                (part["embedding_len"], part["embedding_dim"], part["embedding_size"])
+                for part in response_sorted
+            ]
+
             # Phase 2: Pre-allocate GPU landing buffer.
             # Prefer the pre-registered persistent pool when available; this avoids
             # per-request register/deregister and keeps the encoder's openSegment
@@ -1326,7 +1545,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
                     )
                     if alloc_result is None:
                         # Oversize or alloc timeout — fatal for this request.
-                        self._fail_and_release(
+                        self._record_receive_error(
                             f"EmbeddingPool could not allocate "
                             f"{total_bytes // (1024 * 1024)}MB (oversize or "
                             f"timeout). Raise SGLANG_EMBEDDING_POOL_SIZE_MB."
@@ -1343,7 +1562,9 @@ class WaitingRDMARequest(WaitingMMRequestBase):
                     )
                 else:
                     gpu_buffer = torch.empty(
-                        total_bytes, dtype=torch.uint8, device=f"cuda:{self.gpu_id}"
+                        total_bytes,
+                        dtype=torch.uint8,
+                        device=f"{self.device_type}:{self.gpu_id}",
                     )
                     self.embeddings_engine.register(
                         gpu_buffer.data_ptr(), gpu_buffer.nbytes
@@ -1400,10 +1621,12 @@ class WaitingRDMARequest(WaitingMMRequestBase):
             logger.info(f"RDMA transfers completed for rid={self.rid}")
 
     def _extract_embedding_from_buffer(self, recv_obj, parts) -> None:
-        # The embedding already landed in the pre-registered GPU buffer via
-        # RDMA; the completion message carries no payload, so
-        # recv_obj.embedding stays None.
-        pass
+        # the bytes are already in the landing buffer, ordered by part index
+        if len(parts) != 1 or recv_obj.num_parts != len(self._part_layouts):
+            raise ValueError("Unexpected Mooncake embedding acknowledgement")
+        expected = self._part_layouts[recv_obj.part_idx]
+        if (*recv_obj.shape, recv_obj.embedding_nbytes) != expected:
+            raise ValueError("Mooncake embedding layout changed after allocation")
 
     def _prepare_embedding_buffer(self) -> bool:
         # The receive thread already landed the embedding via RDMA (or left
@@ -1411,9 +1634,10 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         return True
 
     def _view_dtype(self):
-        # Parts carry no payload (aggregate dtype is None); use the model
-        # dtype the receiver was constructed with.
-        return self.dtype
+        # The encoder wrote its own dtype into the buffer; the model dtype is
+        # only a fallback for parts that carry none.
+        wire_dtype = self.recv_embedding_data.dtype
+        return self.dtype if wire_dtype is None else wire_dtype
 
     def _cleanup_gpu_buffer(self):
         """Latch _terminal and release the GPU buffer. While the receive
@@ -1441,7 +1665,7 @@ class WaitingRDMARequest(WaitingMMRequestBase):
 
 
 async def _extract_encoder_error(responses, endpoint, context, encode_requests=None):
-    """Return the first error among gathered encoder responses, or None.
+    """Return the first ``(message, status)`` error, or None.
 
     Pure check — logs each error but has no other side effects; the caller
     decides how to react. ``encode_requests`` optionally enriches each log
@@ -1457,16 +1681,18 @@ async def _extract_encoder_error(responses, endpoint, context, encode_requests=N
         if isinstance(resp, asyncio.TimeoutError):
             timeout_val = envs.SGLANG_ENCODER_HTTP_TIMEOUT.get()
             logger.error(
-                f"Encoder {endpoint} timeout ({timeout_val}s) for {ctx} "
-                f"(request {i})"
+                f"Encoder {endpoint} timeout ({timeout_val}s) for {ctx} (request {i})"
             )
-            return f"Encoder {endpoint} timeout ({timeout_val}s)"
+            return (
+                f"Encoder {endpoint} timeout ({timeout_val}s)",
+                int(HTTPStatus.GATEWAY_TIMEOUT),
+            )
         if isinstance(resp, Exception):
             logger.error(
                 f"Encoder {endpoint} failed for {ctx} (request {i}): {resp}",
                 exc_info=resp,
             )
-            return str(resp)
+            return str(resp), int(HTTPStatus.BAD_GATEWAY)
         if resp.status != 200:
             try:
                 err = await resp.json()
@@ -1474,7 +1700,7 @@ async def _extract_encoder_error(responses, endpoint, context, encode_requests=N
             except Exception:
                 msg = await resp.text()
             logger.error(f"Encoder {endpoint} returned error {resp.status}: {msg}")
-            return msg
+            return msg, int(resp.status)
     return None
 
 
@@ -1490,6 +1716,50 @@ def _sort_responses_and_compute_total_bytes(response_json_list, total_num_parts)
     return embedding_sizes, response_sorted, total_bytes
 
 
+class _PoolSlotLease:
+    """Refcounted ownership handle for one EmbeddingPool slot.
+
+    Shared across the MultimodalProcessorOutput wrapper and every MultimodalDataItem
+    viewing that slot. Also tracks consuming device streams via lightweight events so
+    EmbeddingPool defers segment recycling until device reads finish.
+    """
+
+    def __init__(self, pool: "EmbeddingPool", slot_id: int):
+        self._slot_id = slot_id
+        self._device_type = pool.device_type
+        self._use_events: List[Tuple[Any, Any]] = []
+        self._lock = threading.Lock()
+        # Pass `(_lock, _use_events)` (not `self`) so the finalizer never creates a ref cycle.
+        self._finalizer = weakref.finalize(
+            self, pool.release, slot_id, self._use_events, self._lock
+        )
+
+    def record_use(self, stream: Any, *, event: Any = None) -> None:
+        """Record a completion event on the device stream reading this slot's views."""
+        if stream is None and event is None:
+            return
+        with self._lock:
+            if not self._finalizer.alive:
+                return
+            if event is None:
+                device_mod = torch.get_device_module(self._device_type)
+                event = device_mod.Event()
+                event.record(stream)
+            stream_key = getattr(stream, "cuda_stream", None)
+            if stream_key is None:
+                stream_key = getattr(stream, "stream_id", None)
+            if stream_key is not None:
+                for idx, (key, _) in enumerate(self._use_events):
+                    if key == stream_key:
+                        self._use_events[idx] = (stream_key, event)
+                        return
+            self._use_events.append((stream_key, event))
+
+    def release_now(self) -> None:
+        """Release the underlying slot immediately (at-most-once)."""
+        self._finalizer()
+
+
 class EmbeddingPool:
     """Persistent GPU buffer pool for received multimodal embeddings.
 
@@ -1503,12 +1773,14 @@ class EmbeddingPool:
     """
 
     _ALIGN = 256
+    _PENDING_POLL_INTERVAL_S = 0.002
 
-    def __init__(self, gpu_id: int, size_bytes: int, engine=None):
+    def __init__(self, *, device_type: str, gpu_id: int, size_bytes: int, engine=None):
+        self.device_type = device_type
         self.gpu_id = gpu_id
         self.size_bytes = size_bytes
         self.buffer = torch.empty(
-            size_bytes, dtype=torch.uint8, device=f"cuda:{gpu_id}"
+            size_bytes, dtype=torch.uint8, device=f"{device_type}:{gpu_id}"
         )
         self.base = self.buffer.data_ptr()
         self.engine = engine
@@ -1516,6 +1788,7 @@ class EmbeddingPool:
             engine.register(self.base, self.buffer.nbytes)
         self._segments_free: List[Tuple[int, int]] = [(0, size_bytes)]
         self._inflight: Dict[int, Tuple[int, int]] = {}
+        self._pending_free: List[Tuple[List[Any], int, int]] = []
         self._next_slot_id = 0
         self._total_inflight = 0
         self._lock = threading.Lock()
@@ -1553,6 +1826,10 @@ class EmbeddingPool:
             offset += nbytes
         return slot_view, slot_id
 
+    def acquire_lease(self, slot_id: int) -> _PoolSlotLease:
+        """Create a refcounted lease that releases ``slot_id`` once all holders drop it."""
+        return _PoolSlotLease(self, slot_id)
+
     def release_on_gc(self, obj, slot_id: int) -> weakref.finalize:
         """Release ``slot_id`` when ``obj`` is GC'd; the returned finalizer
         can be called early to release now (at-most-once either way)."""
@@ -1584,12 +1861,13 @@ class EmbeddingPool:
         aligned = (nbytes + self._ALIGN - 1) & ~(self._ALIGN - 1)
         deadline = time.monotonic() + timeout
         warned = False
+        waited_for_pending = False
         with self._cond:
             while True:
                 slot = self._try_alloc_locked(nbytes, aligned)
                 if slot is not None:
                     return slot
-                if not warned:
+                if not warned and (not self._pending_free or waited_for_pending):
                     inflight_mb = self._total_inflight // (1024 * 1024)
                     cap_mb = self.size_bytes // (1024 * 1024)
                     logger.warning(
@@ -1607,11 +1885,49 @@ class EmbeddingPool:
                         f"{timeout}s waiting for {nbytes // (1024 * 1024)}MB."
                     )
                     return None
-                self._cond.wait(timeout=remaining)
+                if self._pending_free:
+                    waited_for_pending = True
+                    wait_timeout = min(remaining, self._PENDING_POLL_INTERVAL_S)
+                else:
+                    wait_timeout = remaining
+                self._cond.wait(timeout=wait_timeout)
+
+    def _is_event_complete(self, event: Any) -> bool:
+        """Query an event safely across threads without corrupting pool state on device error."""
+        if self.device_type != "cpu":
+            device_mod = torch.get_device_module(self.device_type)
+            event_cls = getattr(device_mod, "Event", None)
+            if event_cls is not None and isinstance(event, event_cls):
+                with device_mod.device(self.gpu_id):
+                    return bool(event.query())
+        return bool(event.query())
+
+    def _reclaim_pending_locked(self) -> bool:
+        """Reclaim deferred segments whose recorded GPU stream events have completed."""
+        if not self._pending_free:
+            return False
+        reclaimed = False
+        still_pending: List[Tuple[List[Any], int, int]] = []
+        for idx, (events, off, aligned) in enumerate(self._pending_free):
+            try:
+                unfinished = [ev for ev in events if not self._is_event_complete(ev)]
+            except Exception:
+                # Preserve remaining segments in _pending_free rather than dropping or leaking them.
+                still_pending.extend(self._pending_free[idx:])
+                self._pending_free = still_pending
+                raise
+            if not unfinished:
+                self._coalesce_free_locked(off, aligned)
+                reclaimed = True
+            else:
+                still_pending.append((unfinished, off, aligned))
+        self._pending_free = still_pending
+        return reclaimed
 
     def _try_alloc_locked(
         self, nbytes: int, aligned: int
     ) -> Optional[Tuple[torch.Tensor, int, int]]:
+        self._reclaim_pending_locked()
         for i, (off, length) in enumerate(self._segments_free):
             if length >= aligned:
                 if length == aligned:
@@ -1626,17 +1942,37 @@ class EmbeddingPool:
                 return view, self.base + off, slot_id
         return None
 
-    def release(self, slot_id: int) -> None:
-        """Return a previously-allocated slot to the free list and wake any
-        blocked alloc() waiters."""
+    def release(
+        self,
+        slot_id: int,
+        use_events: Optional[List[Tuple[Any, Any]]] = None,
+        events_lock: Optional[threading.Lock] = None,
+    ) -> None:
+        """Return a previously-allocated slot to the free list (or defer until
+        recorded GPU events complete) and wake any blocked alloc() waiters."""
+        if use_events is not None:
+            if events_lock is not None:
+                with events_lock:
+                    snapshot = list(use_events)
+            else:
+                snapshot = list(use_events)
+        else:
+            snapshot = []
         with self._cond:
             seg = self._inflight.pop(slot_id, None)
             if seg is None:
                 return
             off, aligned = seg
             self._total_inflight -= aligned
-            self._coalesce_free_locked(off, aligned)
-            self._cond.notify_all()
+            events = [ev for _, ev in snapshot if ev is not None]
+            if events:
+                self._pending_free.append((events, off, aligned))
+            else:
+                self._coalesce_free_locked(off, aligned)
+            try:
+                self._reclaim_pending_locked()
+            finally:
+                self._cond.notify_all()
 
     def _coalesce_free_locked(self, off: int, length: int) -> None:
         self._segments_free.append((off, length))
@@ -1684,9 +2020,9 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
         if info is None:
             mod_info[mod] = [start, end, shape[0], shape[1]]
         else:
-            assert (
-                info[3] == shape[1]
-            ), f"hidden_dim mismatch in modality {mod}: {info[3]} vs {shape[1]}"
+            assert info[3] == shape[1], (
+                f"hidden_dim mismatch in modality {mod}: {info[3]} vs {shape[1]}"
+            )
             assert info[1] == start, f"non-contiguous parts in modality {mod}"
             info[1] = end
             info[2] += shape[0]
@@ -1696,25 +2032,12 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
     }
 
 
-def _determine_tensor_transport_mode(server_args):
-    is_cross_node = server_args.dist_init_addr
-
-    if is_cross_node:
-        # Fallback to default CPU transport for multi-node
-        return "default"
-    else:
-        return "cuda_ipc"
-
-
 class MMReceiverBase(ABC):
     def __init__(
         self,
         server_args: ServerArgs,
         dtype: Optional[torch.dtype] = None,
         hf_config: Optional[PretrainedConfig] = None,
-        pp_rank: Optional[int] = None,
-        tp_rank: Optional[int] = None,
-        tp_group: Optional[GroupCoordinator] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
     ):
@@ -1730,24 +2053,29 @@ class MMReceiverBase(ABC):
         # When None (e.g. in a scheduler subprocess that has no in-process
         # bootstrap), fall back to a snapshot of the static --encoder-urls.
         self.encode_urls: List[str] = (
-            encode_urls if encode_urls is not None else list(server_args.encoder_urls)
+            encode_urls if encode_urls is not None else list(get_disagg().encoder_urls)
         )
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
-        self.host = get_local_ip_auto(server_args.host)
-        self.pp_rank = pp_rank
-        self.tp_rank = tp_rank
-        self.tp_size = server_args.tp_size
-        self.tp_group = tp_group
-        self.nnodes = server_args.nnodes
+        self.host = get_local_ip_auto(get_serving().host)
+        # A scheduler-side receiver works across its TP group; the tokenizer
+        # side has no placement.
+        parallel = get_parallel()
+        self.tp_rank = parallel.tp_rank if scheduler is not None else None
+        self.tp_size = parallel.tp_size
+        self.tp_group = parallel.tp_group if scheduler is not None else None
         self.hostname = get_local_ip_auto()
         self.waiting_list: List[WaitingMMRequestBase] = []
         self.waiting_by_rid: Dict[str, WaitingMMRequestBase] = {}
+        self.registration_runner = None
         self.scheduler_embedding_port = None
         self.scheduler_recv_socket = None
         if (
             self.encoder_transfer_backend == "zmq_to_scheduler"
             and scheduler is not None
         ):
+            self.registration_runner = _ReceiveRegistrationRunner(
+                f"encoder-receive-registration-{self.tp_rank}"
+            )
             (
                 self.scheduler_embedding_port,
                 self.scheduler_recv_socket,
@@ -1760,8 +2088,8 @@ class MMReceiverBase(ABC):
                 self.scheduler_embedding_port,
             )
         self.scheduler = scheduler
-        self.gpu_id = scheduler.ps.gpu_id if scheduler is not None else 0
-        self.wait_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
+        self.device_type = torch.device(get_device().device).type
+        self.gpu_id = get_device().gpu_id if scheduler is not None else 0
         self.embedding_pool = None
 
         self.model_type = (
@@ -1788,8 +2116,9 @@ class MMReceiverBase(ABC):
             if pool_mb and pool_mb > 0 and scheduler is not None:
                 try:
                     self.embedding_pool = EmbeddingPool(
-                        self.gpu_id,
-                        pool_mb * 1024 * 1024,
+                        device_type=self.device_type,
+                        gpu_id=self.gpu_id,
+                        size_bytes=pool_mb * 1024 * 1024,
                         engine=self.embeddings_engine,
                     )
                 except Exception:
@@ -1809,7 +2138,9 @@ class MMReceiverBase(ABC):
                 if pool_mb and pool_mb > 0:
                     try:
                         self.embedding_pool = EmbeddingPool(
-                            self.gpu_id, pool_mb * 1024 * 1024
+                            device_type=self.device_type,
+                            gpu_id=self.gpu_id,
+                            size_bytes=pool_mb * 1024 * 1024,
                         )
                     except Exception:
                         logger.exception(
@@ -1835,24 +2166,25 @@ class MMReceiverBase(ABC):
         model_config=None,
     ):
         """Load processor and initialize mm_processor, shared by all backends."""
-        transport_mode = _determine_tensor_transport_mode(server_args)
+        transport_mode = determine_tensor_transport_mode()
         import_processors("sglang.srt.multimodal.processors")
+        register_token_space_models()
 
         extra_kwargs = {}
-        if getattr(server_args, "tokenizer_backend", None) is not None:
-            extra_kwargs["tokenizer_backend"] = server_args.tokenizer_backend
+        if get_serving().tokenizer_backend is not None:
+            extra_kwargs["tokenizer_backend"] = get_serving().tokenizer_backend
 
         _processor = get_processor(
             get_serving().tokenizer_path,
-            tokenizer_mode=server_args.tokenizer_mode,
-            trust_remote_code=server_args.trust_remote_code,
-            revision=server_args.revision,
-            image_processor_backend=resolve_image_processor_backend(server_args),
+            tokenizer_mode=get_serving().tokenizer_mode,
+            trust_remote_code=get_model().trust_remote_code,
+            revision=get_model().revision,
+            image_processor_backend=get_mm().image_processor_backend,
             **extra_kwargs,
         )
 
         enable_adaptive_dispatch_to_encoder = (
-            server_args.enable_adaptive_dispatch_to_encoder
+            get_disagg().enable_adaptive_dispatch_to_encoder
         )
         mm_processor_kwargs = {}
         if model_config is not None:
@@ -1876,7 +2208,7 @@ class MMReceiverBase(ABC):
         existing FAIL channel. AbortReq is broadcast, so every TP rank does
         this and the status all-reduce stays consistent."""
         for waiting_req in self.waiting_list:
-            if not (recv_req.abort_all or waiting_req.rid.startswith(recv_req.rid)):
+            if not recv_req.matches(waiting_req.rid):
                 continue
             if waiting_req.status in (
                 WaitingMMRequestStatus.PENDING,
@@ -1890,6 +2222,10 @@ class MMReceiverBase(ABC):
         self, request_obj, mm_processor, prompt, need_wait_for_mm_inputs=True
     ):
         req_id = None
+        recv_socket = None
+        encode_task = None
+        recv_task = None
+        send_time = time.monotonic()
         try:
             # ``self.encode_urls`` is shared by reference with the bootstrap
             # server (when running) so it always reflects the current set.
@@ -1934,13 +2270,13 @@ class MMReceiverBase(ABC):
                 done
                 and recv_task not in done
                 and (
-                    encode_task.exception() is not None or encode_task.result() is False
+                    encode_task.exception() is not None
+                    or encode_task.result() is not None
                 )
             ):
                 logger.warning(
                     f"[{req_id}] Encoder dispatch failed; skipping embedding wait"
                 )
-                recv_task.cancel()
                 return None
             result = await asyncio.wait_for(
                 recv_task,
@@ -1953,6 +2289,15 @@ class MMReceiverBase(ABC):
             elapsed = time.monotonic() - send_time
             logger.warning(f"[{req_id}] Embedding recv timeout after {elapsed:.3f}s")
             return None
+        finally:
+            tasks = [task for task in (encode_task, recv_task) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if recv_socket is not None:
+                recv_socket.close(linger=0)
 
     async def _recv_mm_data(self, req_id, recv_socket, mm_processor, prompt):
         """zmq_to_tokenizer receive: embedding parts arrive as 2-frame ZMQ
@@ -1968,46 +2313,38 @@ class MMReceiverBase(ABC):
                 parts = await recv_socket.recv_multipart(copy=False)
                 if not parts:
                     continue
-                recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
-                if getattr(recv_obj, "error_msg", None) is not None:
+                recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
+                if not _embedding_part_matches_request(recv_obj, req_id):
+                    continue
+                if recv_obj.error_msg is not None:
                     logger.warning(
                         f"Encoder error for req_id={req_id}: {recv_obj.error_msg} "
-                        f"error_code={getattr(recv_obj, 'error_code', None)}"
+                        f"error_code={recv_obj.error_code}"
                     )
                     return None
                 logger.debug("recv_obj=%s", recv_obj)
-                # Normalize the part req_id to the original for aggregation.
-                recv_obj.req_id = extract_original_req_id(recv_obj.req_id)
-                if len(parts) < 2:
-                    logger.error(
-                        "zmq_to_tokenizer expected 2-part message, got %d parts",
-                        len(parts),
-                    )
-                    return None
-                buffer = parts[1].buffer if hasattr(parts[1], "buffer") else parts[1]
-                # Clone so we don't depend on ZMQ buffer after next recv.
-                recv_obj.embedding = (
-                    torch.frombuffer(buffer, dtype=recv_obj.dtype)
-                    .reshape(recv_obj.shape)
-                    .clone()
-                )
+                recv_obj.load_zmq_embedding(parts)
                 recv_embedding_data = _aggregate_embedding_part(
                     recv_embedding_data, recv_obj, self.model_type
                 )
 
             recv_embedding = recv_embedding_data.get_embedding(is_concat=True)
-            return mm_processor.get_mm_data(
+            return mm_processor.get_validated_mm_data(
                 prompt,
                 recv_embedding,
                 **recv_embedding_data.get_mm_extra_meta(),
             )
+        except Exception:
+            logger.exception(
+                "Failed to receive encoder embeddings for req_id=%s", req_id
+            )
+            return None
         finally:
             recv_socket.close()
 
-    def send_encode_request(self, obj, time_stats_json=None):
-        self._send_encode_request(obj, time_stats_json=time_stats_json)
-
-    def _send_encode_request(self, obj, time_stats_json=None):
+    def send_encode_request(
+        self, obj, time_stats_json=None, on_dispatch_error=None
+    ) -> Optional[threading.Event]:
         mm_data = self._extract_url_data(obj)
         if obj.rid is None:
             obj.rid = uuid.uuid4().hex
@@ -2031,6 +2368,7 @@ class MMReceiverBase(ABC):
             # Freeze the encoder URL snapshot onto obj so the scheduler
             # subprocess uses the same list when indexing encoder_idx.
             obj.encoder_urls = encode_urls
+            scheduler_dispatch_ready = threading.Event()
 
             encode_thread = threading.Thread(
                 target=self._run_encode_in_thread,
@@ -2041,10 +2379,13 @@ class MMReceiverBase(ABC):
                     num_items_assigned,
                     encode_urls,
                     time_stats_json,
+                    scheduler_dispatch_ready,
+                    on_dispatch_error,
                 ),
                 daemon=True,
             )
             encode_thread.start()
+            return scheduler_dispatch_ready
         else:
             # No encoder URLs available (bootstrap may not have any registered yet);
             # reset the flag so the scheduler does not wait for embeddings that will
@@ -2056,6 +2397,7 @@ class MMReceiverBase(ABC):
                     "processing without encoder disaggregation."
                 )
             obj.need_wait_for_mm_inputs = False
+            return None
 
     def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
         """Share encoder error fields across TP ranks before abort.
@@ -2069,8 +2411,8 @@ class MMReceiverBase(ABC):
         if self.tp_size <= 1 or self.tp_group is None:
             return
 
-        gathered = self.tp_group.all_gather_object(
-            (waiting_req.error_msg, waiting_req.error_code)
+        gathered = gather_errors(
+            self.tp_group, (waiting_req.error_msg, waiting_req.error_code)
         )
         best_msg = waiting_req.error_msg
         best_code = waiting_req.error_code
@@ -2095,19 +2437,58 @@ class MMReceiverBase(ABC):
             except zmq.Again:
                 return
 
-            recv_obj: EmbeddingData = safe_pickle_loads(parts[0])
-            rid = extract_original_req_id(recv_obj.req_id)
+            try:
+                recv_obj: EmbeddingData = EmbeddingData.decode_metadata(parts[0])
+            except Exception as error:
+                logger.warning(
+                    "Dropping malformed embedding data from the shared "
+                    "scheduler socket: %s",
+                    error,
+                )
+                continue
+            rid = _resolve_embedding_part_request_id(recv_obj)
+            if rid is None:
+                continue
             waiting_req = self.waiting_by_rid.get(rid)
             if waiting_req is None:
                 logger.warning(
                     "Dropping embedding data for inactive request %s", recv_obj.req_id
                 )
                 continue
-            waiting_req.consume_parts(parts)
+            waiting_req.consume_parts(parts, recv_obj=recv_obj)
+
+    def _retire_aborted_request(self, recv_req, error_msg, error_code) -> None:
+        req = self.create_req(recv_req)
+        if error_code is None:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+        elif isinstance(error_code, HTTPStatus):
+            status_code = error_code
+        else:
+            status_code = HTTPStatus(int(error_code))
+        prepare_abort(req, error_msg, status_code=status_code)
+        self.scheduler.request_retirer.retire_unadmitted(req)
 
     def _process_waiting_requests(self, recv_reqs, waiting_cls, **extra_kwargs):
         new_recv_reqs = []
         for recv_req in recv_reqs:
+            if isinstance(recv_req, EncoderDispatchErrorReq):
+                waiting_req = self.waiting_by_rid.get(recv_req.rid)
+                if waiting_req is None:
+                    logger.debug(
+                        "Ignoring encoder dispatch error for inactive request %s",
+                        recv_req.rid,
+                    )
+                else:
+                    waiting_req._fail_and_release(
+                        recv_req.error_msg, recv_req.error_code
+                    )
+                continue
+
+            if isinstance(recv_req, AbortReq):
+                self.abort_waiting_requests(recv_req)
+                new_recv_reqs.append(recv_req)
+                continue
+
             if (
                 isinstance(recv_req, TokenizedGenerateReqInput)
                 and recv_req.need_wait_for_mm_inputs is True
@@ -2119,31 +2500,79 @@ class MMReceiverBase(ABC):
                 # tokenizer never set encoder_urls (legacy / static path).
                 encode_urls = recv_req.encoder_urls or list(self.encode_urls)
 
-                waiting_req = waiting_cls(
-                    rid=recv_req.rid,
-                    recv_req=recv_req,
-                    mm_processor=self.mm_processor,
-                    encoder_urls=encode_urls,
-                    model_type=self.model_type,
-                    host_name=self.hostname,
-                    receive_count=self.tp_size,
-                    zmq_context=(
-                        None
-                        if self.scheduler_recv_socket is not None
-                        else self.scheduler_context
-                    ),
-                    embedding_port=self.scheduler_embedding_port,
-                    **extra_kwargs,
-                )
-                if self.scheduler_recv_socket is not None:
+                waiting_req = None
+                local_error = None
+                try:
+                    waiting_req = waiting_cls(
+                        rid=recv_req.rid,
+                        recv_req=recv_req,
+                        mm_processor=self.mm_processor,
+                        encoder_urls=encode_urls,
+                        model_type=self.model_type,
+                        host_name=self.hostname,
+                        receive_count=self.tp_size,
+                        zmq_context=(
+                            None
+                            if self.scheduler_recv_socket is not None
+                            else self.scheduler_context
+                        ),
+                        embedding_port=self.scheduler_embedding_port,
+                        **extra_kwargs,
+                    )
                     self.waiting_by_rid[waiting_req.rid] = waiting_req
-                waiting_req.send_encode_request()
+                    waiting_req.send_encode_request()
+                except Exception as error:
+                    local_error = f"{type(error).__name__}: {error}"
+                    logger.exception(
+                        "Failed to start multimodal receive for rid=%s", recv_req.rid
+                    )
+
+                # The status all-reduce below requires every TP rank to append
+                # exactly the same requests. Agree on startup before appending.
+                rank_errors = (
+                    [local_error]
+                    if self.tp_size <= 1
+                    else gather_errors(self.tp_group, local_error)
+                )
+                failed_ranks = [
+                    rank for rank, error in enumerate(rank_errors) if error is not None
+                ]
+                if failed_ranks:
+                    details = "; ".join(
+                        f"rank {rank}: {rank_errors[rank]}" for rank in failed_ranks
+                    )
+                    error_msg = f"Failed to start multimodal receive ({details})"
+                    logger.error(error_msg)
+                    if waiting_req is not None:
+                        try:
+                            waiting_req.release_resources()
+                        except Exception:
+                            logger.exception(
+                                "Failed to release multimodal receive resources "
+                                "for rid=%s",
+                                waiting_req.rid,
+                            )
+                        try:
+                            waiting_req.close_recv_socket()
+                        except Exception:
+                            logger.exception(
+                                "Failed to close multimodal receive socket for rid=%s",
+                                waiting_req.rid,
+                            )
+                        self.waiting_by_rid.pop(waiting_req.rid, None)
+                    self._retire_aborted_request(
+                        recv_req,
+                        error_msg,
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    continue
+
                 self.waiting_list.append(waiting_req)
             else:
                 new_recv_reqs.append(recv_req)
 
         if len(self.waiting_list) == 0:
-            return new_recv_reqs, []
+            return new_recv_reqs
 
         self._drain_scheduler_embeddings()
         current_time = time.time()
@@ -2152,7 +2581,10 @@ class MMReceiverBase(ABC):
             # Per-request sockets receive here; shared-socket requests use this
             # tick to retry pool staging after _drain_scheduler_embeddings().
             waiting_req._try_recv_mm_data()
-            if current_time - waiting_req.start_time > self.wait_timeout:
+            if (
+                waiting_req.status == WaitingMMRequestStatus.PENDING
+                and current_time - waiting_req.start_time > self.recv_timeout
+            ):
                 waiting_req.status = WaitingMMRequestStatus.TIMEOUT
                 waiting_req.release_resources()
                 waiting_req.close_recv_socket()
@@ -2167,10 +2599,12 @@ class MMReceiverBase(ABC):
         )
 
         new_waiting = []
-        abort_reqs = []
         for i, waiting_req in enumerate(self.waiting_list):
             status_value = local_status[i].item()
             if status_value == WaitingMMRequestStatus.SUCCESS:
+                # Ownership has transferred to the scheduler; revoke early release on waiting_req.
+                if hasattr(waiting_req, "_mm_finalizer"):
+                    waiting_req._mm_finalizer = None
                 new_recv_reqs.append(waiting_req.recv_req)
             elif status_value == WaitingMMRequestStatus.FAIL:
                 self._sync_fail_info_across_tp(waiting_req)
@@ -2180,32 +2614,29 @@ class MMReceiverBase(ABC):
                 # A peer's FAIL can force-abort this locally PENDING/SUCCESS
                 # rank, so release any buffer/slot it still holds.
                 waiting_req.release_resources()
-                abort_reqs.append(
-                    (
-                        self.create_req(waiting_req.recv_req),
-                        waiting_req.error_msg,
-                        waiting_req.error_code,
-                    )
+                self._retire_aborted_request(
+                    waiting_req.recv_req,
+                    waiting_req.error_msg,
+                    waiting_req.error_code,
                 )
             elif status_value == WaitingMMRequestStatus.TIMEOUT:
                 logger.error(
                     f"Timed out waiting for image embeddings for request {waiting_req.rid}"
                 )
                 waiting_req.release_resources()
-                abort_reqs.append(
-                    (
-                        self.create_req(waiting_req.recv_req),
-                        f"Timeout waiting for image embedding after {self.wait_timeout}s",
-                        HTTPStatus.REQUEST_TIMEOUT,
-                    )
+                self._retire_aborted_request(
+                    waiting_req.recv_req,
+                    f"Timeout waiting for image embedding after {self.recv_timeout}s",
+                    HTTPStatus.REQUEST_TIMEOUT,
                 )
             else:  # status_value == WaitingMMRequestStatus.PENDING
                 new_waiting.append(waiting_req)
                 continue
+            waiting_req.close_recv_socket()
             self.waiting_by_rid.pop(waiting_req.rid, None)
 
         self.waiting_list = new_waiting
-        return new_recv_reqs, abort_reqs
+        return new_recv_reqs
 
     def _run_encode_in_thread(
         self,
@@ -2215,12 +2646,14 @@ class MMReceiverBase(ABC):
         num_items_assigned,
         encode_urls=None,
         time_stats_json=None,
+        scheduler_dispatch_ready=None,
+        on_dispatch_error=None,
     ):
         # ``embedding_port`` is always None on this path: zmq_to_scheduler /
         # mooncake ranks register their receive ports with the encoder later
         # via /scheduler_receive_url, so the dispatch itself carries no port.
         try:
-            asyncio.run(
+            dispatch_error = asyncio.run(
                 self.encode(
                     req_id=req_id,
                     mm_data=mm_data,
@@ -2233,12 +2666,23 @@ class MMReceiverBase(ABC):
             )
         except Exception as e:
             logger.error(f"Encode failed for request {req_id}: {e}", exc_info=True)
+            dispatch_error = EncoderDispatchErrorReq(
+                rid=req_id,
+                error_msg=str(e),
+                error_code=int(HTTPStatus.BAD_GATEWAY),
+            )
+
+        if dispatch_error is not None and on_dispatch_error is not None:
+            scheduler_dispatch_ready.wait()
+            on_dispatch_error(dispatch_error)
 
     def create_req(self, recv_req: TokenizedGenerateReqInput):
+        from sglang.srt.managers.req import Req
+
         req = Req(
             recv_req.rid,
             recv_req.input_text,
-            recv_req.input_ids,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
             recv_req.sampling_params,
             return_logprob=recv_req.return_logprob,
             top_logprobs_num=recv_req.top_logprobs_num,
@@ -2248,6 +2692,7 @@ class MMReceiverBase(ABC):
             input_embeds=recv_req.input_embeds,
             custom_logit_processor=recv_req.custom_logit_processor,
             require_reasoning=recv_req.require_reasoning,
+            initial_reasoning_state=recv_req.initial_reasoning_state,
             return_hidden_states=recv_req.return_hidden_states,
             return_routed_experts=recv_req.return_routed_experts,
             routed_experts_start_len=recv_req.routed_experts_start_len,
@@ -2258,7 +2703,7 @@ class MMReceiverBase(ABC):
             disagg_mode=self.scheduler.disaggregation_mode,
             routed_dp_rank=recv_req.routed_dp_rank,
             disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
-            vocab_size=self.scheduler.model_config.vocab_size,
+            vocab_size=self.scheduler.model_config.token_id_vocab_size,
             priority=recv_req.priority,
             metrics_collector=(
                 self.scheduler.metrics_collector
@@ -2333,7 +2778,7 @@ class MMReceiverBase(ABC):
             return flat
 
         def to_raw_url(mm_item):
-            if isinstance(mm_item, ImageData):
+            if isinstance(mm_item, (ImageData, VideoData)):
                 return mm_item.url
             if isinstance(mm_item, dict):
                 # tolerate {"url": ...} shaped payloads
@@ -2391,28 +2836,6 @@ class MMReceiverBase(ABC):
 
 
 class MMReceiverHTTP(MMReceiverBase):
-    def __init__(
-        self,
-        server_args: ServerArgs,
-        dtype: Optional[torch.dtype] = None,
-        hf_config: Optional[PretrainedConfig] = None,
-        pp_rank: Optional[int] = None,
-        tp_rank: Optional[int] = None,
-        tp_group: Optional[GroupCoordinator] = None,
-        scheduler: Optional["Scheduler"] = None,
-        encode_urls: Optional[List[str]] = None,
-    ):
-        super().__init__(
-            server_args,
-            dtype=dtype,
-            hf_config=hf_config,
-            pp_rank=pp_rank,
-            tp_rank=tp_rank,
-            tp_group=tp_group,
-            scheduler=scheduler,
-            encode_urls=encode_urls,
-        )
-
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):
         if self.encoder_transfer_backend == "mooncake":
@@ -2421,11 +2844,15 @@ class MMReceiverHTTP(MMReceiverBase):
                 WaitingRDMARequest,
                 embeddings_engine=self.embeddings_engine,
                 dtype=self.dtype,
+                device_type=self.device_type,
                 gpu_id=self.gpu_id,
                 embedding_pool=self.embedding_pool,
             )
         return self._process_waiting_requests(
-            recv_reqs, WaitingZmqRequest, embedding_pool=self.embedding_pool
+            recv_reqs,
+            WaitingZmqRequest,
+            embedding_pool=self.embedding_pool,
+            registration_runner=self.registration_runner,
         )
 
     async def encode(
@@ -2514,11 +2941,15 @@ class MMReceiverHTTP(MMReceiverBase):
             # zmq_to_tokenizer is pushed to our PULL socket during /encode,
             # zmq_to_scheduler to the ports its ranks registered, and mooncake
             # by RDMA once those ranks have pulled sizes and driven /send.
-            return (
-                await _extract_encoder_error(
-                    responses, "HTTP request", f"req_id={req_id}", encode_requests
-                )
-                is None
+            error = await _extract_encoder_error(
+                responses, "HTTP request", f"req_id={req_id}", encode_requests
+            )
+            if error is None:
+                return None
+            return EncoderDispatchErrorReq(
+                rid=req_id,
+                error_msg=error[0],
+                error_code=error[1],
             )
 
 
@@ -2528,9 +2959,6 @@ class MMReceiverGrpc(MMReceiverBase):
         server_args: ServerArgs,
         dtype: Optional[torch.dtype] = None,
         hf_config: Optional[PretrainedConfig] = None,
-        pp_rank: Optional[int] = None,
-        tp_rank: Optional[int] = None,
-        tp_group: Optional[GroupCoordinator] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
     ):
@@ -2545,16 +2973,17 @@ class MMReceiverGrpc(MMReceiverBase):
             server_args,
             dtype=dtype,
             hf_config=hf_config,
-            pp_rank=pp_rank,
-            tp_rank=tp_rank,
-            tp_group=tp_group,
             scheduler=scheduler,
             encode_urls=encode_urls,
         )
 
     # For zmq_to_scheduler
     def process_waiting_requests(self, recv_reqs):
-        return self._process_waiting_requests(recv_reqs, WaitingZmqRequestGrpc)
+        return self._process_waiting_requests(
+            recv_reqs,
+            WaitingZmqRequestGrpc,
+            registration_runner=self.registration_runner,
+        )
 
     async def encode(
         self,
@@ -2564,7 +2993,9 @@ class MMReceiverGrpc(MMReceiverBase):
         endpoint_encode,
         num_items_assigned=None,
         encode_urls=None,
+        time_stats_json=None,
     ):
+        # time_stats_json is not sent: the gRPC EncodeRequest has no field for it.
         if not mm_data:
             return
 
@@ -2624,7 +3055,7 @@ class MMReceiverGrpc(MMReceiverBase):
             )
             for encode_request in encode_requests
         ]
-        await asyncio.gather(*grpc_tasks)
+        await _gather_blocking_grpc_calls(grpc_tasks)
 
 
 def _validate_transport_mode(transport_mode: str, encoder_urls):
@@ -2657,9 +3088,6 @@ def create_mm_receiver(
     server_args: ServerArgs,
     dtype: Optional[torch.dtype] = None,
     hf_config: Optional[PretrainedConfig] = None,
-    pp_rank: Optional[int] = None,
-    tp_rank: Optional[int] = None,
-    tp_group: Optional[GroupCoordinator] = None,
     scheduler: Optional["Scheduler"] = None,
     transport_mode: Optional[str] = None,
     encode_urls: Optional[List[str]] = None,
@@ -2668,7 +3096,7 @@ def create_mm_receiver(
         transport_mode = envs.SGLANG_ENCODER_MM_RECEIVER_MODE.get()
         logger.debug(f"MMReceiver transport_mode from env: {transport_mode}")
 
-    _validate_transport_mode(transport_mode, encode_urls or server_args.encoder_urls)
+    _validate_transport_mode(transport_mode, encode_urls or get_disagg().encoder_urls)
     logger.info(f"EPD MMReceiver: using transport_mode={transport_mode}")
 
     receiver_cls = _MM_RECEIVER_BY_MODE.get(transport_mode)
@@ -2678,9 +3106,6 @@ def create_mm_receiver(
         server_args,
         dtype=dtype,
         hf_config=hf_config,
-        pp_rank=pp_rank,
-        tp_rank=tp_rank,
-        tp_group=tp_group,
         scheduler=scheduler,
         encode_urls=encode_urls,
     )

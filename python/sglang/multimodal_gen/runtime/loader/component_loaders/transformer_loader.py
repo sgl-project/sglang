@@ -1,51 +1,93 @@
 import copy
 import logging
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
-    ComponentLoader,
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
+    comfy_legacy_fp8_weights,
 )
-from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
-from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_weights_iterator
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+    ConvRotInt8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    quant_sub_configs,
+)
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     comfy_quant_key_filter,
     inspect_minimax_h3_safetensors,
     resolve_minimax_h3_checkpoint_quantization,
     validate_minimax_h3_checkpoint_variant,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    OnlineQuantizationComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
+from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
+    replicated_load_group,
+)
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     TransformerQuantLoadSpec,
+    resolve_transformer_checkpoint_files,
     resolve_transformer_gguf_to_load,
     resolve_transformer_quant_load_spec,
-    resolve_transformer_safetensors_to_load,
 )
-from sglang.multimodal_gen.runtime.loader.utils import _normalize_component_type
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    get_diffusers_component_config,
+)
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
+    validate_native_adaln_weights,
+)
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import get_log_level, init_logger
-from sglang.srt.utils import is_npu
-
-_is_npu = is_npu()
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _class_param_names_mapping(model_cls, mapping: dict | None):
+    """Load with ``mapping``; weight loading reads it off the model class."""
+    if mapping is None:
+        yield
+        return
+    original = model_cls.param_names_mapping
+    model_cls.param_names_mapping = mapping
+    try:
+        yield
+    finally:
+        model_cls.param_names_mapping = original
+
+
+def _checkpoint_weights_iterator(quant_spec, safetensors_list, key_filter):
+    """Iterator for checkpoints the generic safetensors reader cannot pass as-is."""
+    if quant_spec.gguf_layout is not None:
+        return gguf_runtime_weights(
+            quant_spec.gguf_layout,
+            quant_spec.quant_config.selected,
+            key_filter=key_filter,
+        )
+    if getattr(quant_spec.quant_config, "legacy_runtime_prefixes", None):
+        return comfy_legacy_fp8_weights(
+            safetensors_list, quant_spec.quant_config, key_filter=key_filter
+        )
+    return None
 
 
 def _resolve_checkpoint_load_device(
@@ -62,8 +104,112 @@ def _resolve_checkpoint_load_device(
     return runtime_device
 
 
+def _validate_fsdp_quantization(quant_spec: TransformerQuantLoadSpec) -> None:
+    """Refuse quantization that FSDP cannot shard, and pin the ConvRot backend."""
+    if not getattr(quant_spec.quant_config, "supports_fsdp", True):
+        raise ValueError(
+            f"{quant_spec.quant_config.get_name()} does not support FSDP; "
+            "use TP and/or Ulysses SP"
+        )
+    if quant_spec.uses_comfy_layer_markers:
+        raise ValueError(
+            "Comfy quantized checkpoints do not support FSDP "
+            "inference; use TP and/or sequence parallelism instead"
+        )
+    if (
+        quant_spec.quant_config is not None
+        and quant_spec.quant_config.get_name() == "auto-round"
+    ):
+        raise ValueError(
+            "AutoRound checkpoints do not support diffusion FSDP inference; "
+            "use TP and/or sequence parallelism instead"
+        )
+    for config in quant_sub_configs(quant_spec.quant_config):
+        if (
+            isinstance(config, ConvRotInt8Config)
+            and not config.is_checkpoint_int8_serialized
+        ):
+            # Only the comfy_kitchen backend has run under FSDP.
+            config.require_comfy_kitchen(
+                "has not been validated with diffusion FSDP inference"
+            )
+
+
 def _minimax_h3_adaln_cache_key_filter(name: str) -> bool:
     return ".adaln_proj.linear." not in name
+
+
+def _check_minimax_h3_online_adaln_compat(
+    *,
+    is_minimax_h3: bool,
+    adaln_cache_path: str | None,
+    lora_path: str | None,
+    adaln_online_auto: bool,
+    arch_config: Any,
+    quant_spec: TransformerQuantLoadSpec,
+    safetensors_list: list[str],
+) -> tuple[str | None, str]:
+    """Return ``(incompatibility_reason, explicit_error_message)`` for online AdaLN.
+
+    Returns ``(None, "")`` when online AdaLN is compatible with this checkpoint.
+    """
+    if not is_minimax_h3:
+        return (
+            "non-MiniMax-H3 transformer",
+            "--minimax-h3-adaln-online is only supported by MiniMax H3",
+        )
+    if adaln_cache_path is not None:
+        return (
+            "explicit AdaLN sidecar path",
+            "--minimax-h3-adaln-online and --minimax-h3-adaln-cache-path "
+            "are mutually exclusive",
+        )
+    if lora_path is not None and adaln_online_auto:
+        return ("LoRA adapter active", "")
+    if quant_spec.gguf_file is not None:
+        return (
+            "GGUF checkpoint",
+            "--minimax-h3-adaln-online rebuilds AdaLN outputs from the "
+            "safetensors checkpoint and cannot read a GGUF transformer.",
+        )
+    if arch_config.adaln_curve_grid is not None:
+        return (
+            "pruned AdaLN curve checkpoint",
+            "MiniMax-H3 pruned curve checkpoints cannot use a separate AdaLN "
+            "cache or online AdaLN rebuild",
+        )
+    if arch_config.checkpoint_uses_diffusers_layout:
+        return (
+            "Diffusers-layout checkpoint",
+            "--minimax-h3-adaln-online requires the native-layout "
+            "MiniMax H3 checkpoint (FL2VA/transformer or "
+            "Ref2VA/transformer), not the Diffusers-layout one",
+        )
+    runtime_quant_config = quant_spec.runtime_quant_config
+    if runtime_quant_config is not None and not all(
+        sub_cfg.get_name() in ("fp8", "mxfp8")
+        and not getattr(sub_cfg, "is_checkpoint_fp8_serialized", True)
+        for sub_cfg in quant_sub_configs(runtime_quant_config)
+    ):
+        return (
+            f"incompatible quantization {type(runtime_quant_config).__name__}",
+            "MiniMax H3 AdaLN cache requires unquantized weights or online "
+            "FP8 with AdaLN rebuilt from native checkpoint weights",
+        )
+    adaln_err = validate_native_adaln_weights(
+        safetensors_list,
+        num_layers=arch_config.num_layers,
+        hidden_size=arch_config.hidden_size,
+        time_embed_dim=arch_config.time_embed_dim,
+    )
+    if adaln_err is not None:
+        return (
+            f"checkpoint lacks complete native adaln_proj tensors ({adaln_err})",
+            f"--minimax-h3-adaln-online requires complete unquantized native "
+            f"adaln_proj tensors in the transformer safetensors checkpoint "
+            f"({adaln_err})",
+        )
+    return None, ""
 
 
 def _default_quantized_attention_backend(
@@ -96,12 +242,44 @@ def _warn_if_expected_param_dtype_missing(
 
 
 def _server_args_for_transformer_component(
-    server_args: ServerArgs, component_name: str
+    server_args: ServerArgs,
+    component_name: str,
+    structural_component_name: str | None = None,
 ) -> ServerArgs:
     """Mask global quantized override flags for secondary transformer components."""
+    structural_component_name = structural_component_name or component_name
+    _, separator, suffix = structural_component_name.rpartition("_")
+    is_secondary = structural_component_name == "unconditional_transformer" or (
+        bool(separator) and suffix.isdigit() and int(suffix) >= 2
+    )
     component_weights_path = server_args.component_weights_paths.get(component_name)
+    component_quantization = server_args.component_quantizations.get(component_name)
+    component_ignored_layers = server_args.component_quantization_ignored_layers.get(
+        component_name
+    )
+    has_exact_override = (
+        component_weights_path is not None
+        or component_quantization is not None
+        or component_ignored_layers is not None
+    )
+    has_global_weights = (
+        server_args.transformer_weights_path is not None
+        or server_args.nunchaku_config is not None
+    )
+    if not has_exact_override and not (is_secondary and has_global_weights):
+        return server_args
+
+    component_server_args = copy.copy(server_args)
+    if is_secondary:
+        component_server_args.transformer_weights_path = None
+        component_server_args.nunchaku_config = None
+        if has_global_weights:
+            logger.info(
+                "Ignoring global transformer weight overrides for %s; keep them "
+                "on the primary component unless an exact override is provided.",
+                component_name,
+            )
     if component_weights_path is not None:
-        component_server_args = copy.copy(server_args)
         component_server_args.transformer_weights_path = component_weights_path
         component_server_args.nunchaku_config = None
         logger.info(
@@ -109,32 +287,20 @@ def _server_args_for_transformer_component(
             component_name,
             component_weights_path,
         )
-        return component_server_args
-
-    if component_name not in ("transformer_2", "unconditional_transformer"):
-        return server_args
-
-    if (
-        server_args.transformer_weights_path is None
-        and server_args.nunchaku_config is None
-    ):
-        return server_args
-
-    component_server_args = copy.copy(server_args)
-    component_server_args.transformer_weights_path = None
-    component_server_args.nunchaku_config = None
-    logger.info(
-        "Ignoring global transformer_weights_path for %s; keep it on the base "
-        "checkpoint unless a per-component override path is provided.",
-        component_name,
-    )
+    if component_quantization is not None:
+        component_server_args.quantization = component_quantization
+        logger.info(
+            "Using quantization override %s for %s",
+            component_quantization,
+            component_name,
+        )
+    if component_ignored_layers is not None:
+        component_server_args.quantization_ignored_layers = component_ignored_layers
     return component_server_args
 
 
-class TransformerLoader(ComponentLoader):
+class TransformerLoader(OnlineQuantizationComponentLoader):
     """Shared loader for (video/audio) DiT transformers."""
-
-    allow_global_attention_backend_fallback = False
 
     component_names = [
         "transformer",
@@ -143,27 +309,16 @@ class TransformerLoader(ComponentLoader):
         "video_dit",
     ]
     expected_library = "diffusers"
-
-    def customized_load_kwargs_for_component(
-        self, server_args: ServerArgs, component_name: str
-    ) -> dict[str, bool]:
-        if (
-            current_platform.is_mps()
-            and server_args.should_configure_layerwise_offload_for_lazy_component(
-                component_name
-            )
-        ):
-            logger.info(
-                "Loading %s on CPU first for MPS layerwise offload", component_name
-            )
-            return {"cpu_offload_flag": True}
-        return {}
+    allow_global_backend_fallback = False
+    cpu_first_for_mps_layerwise_offload = True
 
     def should_raise_customized_load_error(
         self, server_args: ServerArgs, component_name: str
     ) -> bool:
         component_server_args = _server_args_for_transformer_component(
-            server_args, component_name
+            server_args,
+            component_name,
+            self.structural_component_name(component_name),
         )
         # Don't let a quantized load quietly fall back to the unquantized native
         # model. That would drop the requested precision and bury the real error.
@@ -172,6 +327,42 @@ class TransformerLoader(ComponentLoader):
             or component_server_args.transformer_weights_path is not None
             or component_server_args.quantization is not None
         )
+
+    def validate_native_fallback(
+        self, server_args: ServerArgs, component_name: str
+    ) -> None:
+        super().validate_native_fallback(server_args, component_name)
+        requested_distributed_execution = []
+        if server_args.tp_size is not None and server_args.tp_size > 1:
+            requested_distributed_execution.append(f"tp_size={server_args.tp_size}")
+        if server_args.sp_degree is not None and server_args.sp_degree > 1:
+            requested_distributed_execution.append(f"sp_degree={server_args.sp_degree}")
+        if server_args.ulysses_degree is not None and server_args.ulysses_degree > 1:
+            requested_distributed_execution.append(
+                f"ulysses_degree={server_args.ulysses_degree}"
+            )
+        if server_args.ring_degree is not None and server_args.ring_degree > 1:
+            requested_distributed_execution.append(
+                f"ring_degree={server_args.ring_degree}"
+            )
+        if (
+            server_args.kv_gather_degree is not None
+            and server_args.kv_gather_degree > 1
+        ):
+            requested_distributed_execution.append(
+                f"kv_gather_degree={server_args.kv_gather_degree}"
+            )
+        if server_args.should_use_fsdp_for_component(component_name):
+            requested_distributed_execution.append("FSDP")
+        if requested_distributed_execution:
+            raise RuntimeError(
+                f"Native Diffusers fallback for transformer component "
+                f"{component_name!r} cannot honor requested distributed execution: "
+                f"{', '.join(requested_distributed_execution)}. Use an SGLang-native "
+                "transformer implementation or set tp_size, sp_degree, "
+                "ulysses_degree, ring_degree, and kv_gather_degree to 1 without "
+                "FSDP."
+            )
 
     def load_customized(
         self,
@@ -182,7 +373,9 @@ class TransformerLoader(ComponentLoader):
     ):
         """Load the transformer based on the model path, and inference args."""
         component_server_args = _server_args_for_transformer_component(
-            server_args, component_name
+            server_args,
+            component_name,
+            self.structural_component_name(component_name),
         )
 
         # 1. hf config
@@ -195,14 +388,17 @@ class TransformerLoader(ComponentLoader):
             # A GGUF file holds the whole transformer; the remaining components
             # still load from the base model path.
             safetensors_list = []
+            transformer_override_config_path = None
         else:
-            safetensors_list = resolve_transformer_safetensors_to_load(
+            checkpoint_files = resolve_transformer_checkpoint_files(
                 component_server_args, component_model_path
             )
+            safetensors_list = list(checkpoint_files.safetensors)
+            transformer_override_config_path = checkpoint_files.config_path
 
         # 2. dit config
         # Config from Diffusers supersedes sgl_diffusion's model config
-        component_type = _normalize_component_type(component_name)
+        component_type = self.structural_component_type(component_name)
         server_args.model_paths[component_name] = component_model_path
         if component_type in (
             "transformer",
@@ -218,12 +414,46 @@ class TransformerLoader(ComponentLoader):
         dit_config.update_model_arch(config)
 
         cls_name = config.pop("_class_name")
+        override_cls_name = server_args.pipeline_config.transformer_class_override
+        if override_cls_name is not None and override_cls_name != cls_name:
+            logger.info(
+                "Overriding transformer class from %s to %s",
+                cls_name,
+                override_cls_name,
+            )
+            cls_name = override_cls_name
         model_cls, _ = ModelRegistry.resolve_model_cls(cls_name)
         is_minimax_h3 = model_cls.__name__ == "MiniMaxH3DiTModel"
         if is_minimax_h3:
             dit_config.arch_config.checkpoint_uses_diffusers_layout = (
-                cls_name == "MiniMaxH3Transformer3DModel"
+                cls_name != model_cls.__name__
             )
+
+        adaln_online_auto = bool(
+            isinstance(component_server_args, ServerArgs)
+            and component_server_args.minimax_h3_adaln_online_auto
+        )
+        use_online_adaln = bool(
+            getattr(component_server_args, "minimax_h3_adaln_online", None)
+        )
+
+        def _fallback_auto_online_adaln(reason: str) -> None:
+            nonlocal use_online_adaln
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN for %s (%s); "
+                "keeping resident AdaLN weights.",
+                component_name,
+                reason,
+            )
+            use_online_adaln = False
+            component_server_args.minimax_h3_adaln_online = False
+            component_server_args.minimax_h3_adaln_online_auto = False
+            if (
+                server_args is not component_server_args
+                and component_name == "transformer"
+            ):
+                server_args.minimax_h3_adaln_online = False
+                server_args.minimax_h3_adaln_online_auto = False
 
         checkpoint_quant_config = None
         if is_minimax_h3:
@@ -234,11 +464,21 @@ class TransformerLoader(ComponentLoader):
                 validate_minimax_h3_checkpoint_variant(
                     safetensors_list, selected_variant
                 )
+                from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.minimax_h3 import (
+                    use_comfyui_qkv_layout_for_override,
+                )
+
+                use_comfyui_qkv_layout_for_override(
+                    dit_config.arch_config, safetensors_list
+                )
                 adaln_curve_shape, layer_markers = inspect_minimax_h3_safetensors(
                     safetensors_list
                 )
                 checkpoint_quant_config = resolve_minimax_h3_checkpoint_quantization(
-                    layer_markers
+                    layer_markers,
+                    safetensors_list,
+                    dit_config.arch_config.param_names_mapping,
+                    dit_config.arch_config.reverse_param_names_mapping,
                 )
                 if adaln_curve_shape is not None:
                     (
@@ -246,13 +486,29 @@ class TransformerLoader(ComponentLoader):
                         dit_config.arch_config.time_embed_dim,
                     ) = adaln_curve_shape
                     if (
-                        component_server_args.minimax_h3_adaln_cache_path is not None
-                        or component_server_args.minimax_h3_adaln_online
+                        getattr(
+                            component_server_args, "minimax_h3_adaln_cache_path", None
+                        )
+                        is not None
                     ):
                         raise ValueError(
                             "MiniMax-H3 pruned curve checkpoints cannot use a "
                             "separate AdaLN cache or online AdaLN rebuild"
                         )
+                    if use_online_adaln:
+                        if adaln_online_auto:
+                            _fallback_auto_online_adaln("pruned AdaLN curve checkpoint")
+                        else:
+                            raise ValueError(
+                                "MiniMax-H3 pruned curve checkpoints cannot use a "
+                                "separate AdaLN cache or online AdaLN rebuild"
+                            )
+
+        resolve_checkpoint_quantization = getattr(
+            model_cls, "resolve_checkpoint_quantization", None
+        )
+        if resolve_checkpoint_quantization is not None:
+            checkpoint_quant_config = resolve_checkpoint_quantization(safetensors_list)
 
         quant_spec = resolve_transformer_quant_load_spec(
             hf_config=config,
@@ -264,6 +520,8 @@ class TransformerLoader(ComponentLoader):
             component_name=component_name,
             gguf_file=gguf_file,
             checkpoint_quant_config=checkpoint_quant_config,
+            transformer_override_config_path=transformer_override_config_path,
+            arch_config=dit_config.arch_config,
         )
         if quant_spec.gguf_file is not None and is_minimax_h3:
             assert quant_spec.quant_config is not None
@@ -285,20 +543,8 @@ class TransformerLoader(ComponentLoader):
             or cpu_offload_flag
         )
         use_fsdp = server_args.should_use_fsdp_for_component(component_name)
-        if quant_spec.uses_comfy_layer_markers and use_fsdp:
-            raise ValueError(
-                "Comfy quantized checkpoints do not support FSDP "
-                "inference; use TP and/or sequence parallelism instead"
-            )
-        if (
-            use_fsdp
-            and quant_spec.quant_config is not None
-            and quant_spec.quant_config.get_name() == "auto-round"
-        ):
-            raise ValueError(
-                "AutoRound checkpoints do not support diffusion FSDP inference; "
-                "use TP and/or sequence parallelism instead"
-            )
+        if use_fsdp:
+            _validate_fsdp_quantization(quant_spec)
 
         if quant_spec.gguf_file is not None:
             logger.info(
@@ -324,7 +570,9 @@ class TransformerLoader(ComponentLoader):
         checkpoint_key_filter: Callable[[str], bool] | None = (
             comfy_quant_key_filter if quant_spec.uses_comfy_layer_markers else None
         )
-        adaln_cache_path = component_server_args.minimax_h3_adaln_cache_path
+        adaln_cache_path = getattr(
+            component_server_args, "minimax_h3_adaln_cache_path", None
+        )
         if adaln_cache_path is not None:
             if not is_minimax_h3:
                 raise ValueError(
@@ -339,21 +587,43 @@ class TransformerLoader(ComponentLoader):
                 component_server_args.model_variant
             )
             checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
-        if component_server_args.minimax_h3_adaln_online:
-            if not is_minimax_h3:
-                raise ValueError(
-                    "--minimax-h3-adaln-online is only supported by MiniMax H3"
-                )
-            if adaln_cache_path is not None:
-                raise ValueError(
-                    "--minimax-h3-adaln-online and --minimax-h3-adaln-cache-path "
-                    "are mutually exclusive"
-                )
+        if use_online_adaln:
+            incompat_reason, explicit_error = _check_minimax_h3_online_adaln_compat(
+                is_minimax_h3=is_minimax_h3,
+                adaln_cache_path=adaln_cache_path,
+                lora_path=getattr(component_server_args, "lora_path", None),
+                adaln_online_auto=adaln_online_auto,
+                arch_config=dit_config.arch_config,
+                quant_spec=quant_spec,
+                safetensors_list=safetensors_list,
+            )
+            if incompat_reason is not None:
+                if adaln_online_auto:
+                    _fallback_auto_online_adaln(incompat_reason)
+                else:
+                    raise ValueError(explicit_error)
+        if use_online_adaln:
             # Keep the weights off-device; the model rebuilds the AdaLN
             # outputs from the checkpoint for each request's timestep plan.
             init_params["adaln_weight_files"] = safetensors_list
             init_params["adaln_plan_width"] = (
                 component_server_args.minimax_h3_adaln_plan_width
+                if component_server_args.minimax_h3_adaln_plan_width is not None
+                else MINIMAX_H3_ADALN_MAX_PLAN_WIDTH
+            )
+            init_params["adaln_max_plans"] = (
+                envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
+            )
+            init_params["adaln_host_cache_bytes"] = int(
+                (
+                    component_server_args.minimax_h3_adaln_host_cache_gb
+                    if component_server_args.minimax_h3_adaln_host_cache_gb is not None
+                    else 8.0
+                )
+                * 1e9
+            )
+            init_params["adaln_precision"] = (
+                "fp32" if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32 else "match"
             )
             checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
 
@@ -369,6 +639,19 @@ class TransformerLoader(ComponentLoader):
             )
 
         local_torch_device = get_local_torch_device()
+        layerwise_postprocess_device = None
+        if (
+            component_starts_on_cpu
+            and not use_fsdp
+            and local_torch_device.type == "cuda"
+            and runtime_quant_config is not None
+            and all(
+                config.get_name() in ("fp8", "mxfp8")
+                and not config.is_checkpoint_fp8_serialized
+                for config in quant_sub_configs(runtime_quant_config)
+            )
+        ):
+            layerwise_postprocess_device = local_torch_device
         checkpoint_load_device = (
             torch.device("cpu")
             if cpu_offload_flag
@@ -378,8 +661,12 @@ class TransformerLoader(ComponentLoader):
                 runtime_quant_config=quant_spec.runtime_quant_config,
                 quantized_cpu_load_supported=(
                     quant_spec.gguf_file is not None
-                    or quant_spec.is_serialized_kitchen_int8
+                    or getattr(
+                        quant_spec.quant_config, "supports_quantized_cpu_load", False
+                    )
+                    or quant_spec.is_convrot_int8
                     or quant_spec.is_serialized_kitchen_w4a8
+                    or layerwise_postprocess_device is not None
                 ),
             )
         )
@@ -394,6 +681,7 @@ class TransformerLoader(ComponentLoader):
             checkpoint_load_device=checkpoint_load_device,
             needs_device_weight_postprocess=quant_spec.needs_device_weight_postprocess,
             component_starts_on_cpu=component_starts_on_cpu,
+            layerwise_postprocess_device=layerwise_postprocess_device,
             load_full_state_dict_on_device=direct_gpu_weight_loading,
             mps_layerwise_cpu_staging=bool(
                 cpu_offload_flag and current_platform.is_mps()
@@ -401,11 +689,26 @@ class TransformerLoader(ComponentLoader):
         )
         if direct_gpu_weight_loading:
             logger.warning(
-                "Direct GPU weight loading is enabled for %s; the complete checkpoint "
-                "state dict and materialized model weights may coexist on GPU during startup",
+                "Direct GPU weight loading is enabled for %s; compatible checkpoint "
+                "tensors become model storage, while transformed tensors may still "
+                "require temporary GPU allocations",
                 component_name,
             )
 
+        # every rank loads this DiT whole from the same safetensors files; a direct-GPU
+        # load uses the group only to split reads with parallel_safetensors
+        replicated_group = (
+            None
+            if use_fsdp
+            or quant_spec.gguf_file is not None
+            or (
+                direct_gpu_weight_loading
+                and not envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+            )
+            else replicated_load_group(
+                component_server_args, weight_load_plan.checkpoint_load_device
+            )
+        )
         quantized_attn_backend = _default_quantized_attention_backend(
             quant_spec, component_server_args
         )
@@ -424,32 +727,24 @@ class TransformerLoader(ComponentLoader):
 
         # Model construction resolves attention implementations, so apply the
         # quantization-specific default around FSDP initialization and loading.
-        with attn_backend_context:
-            model = maybe_load_fsdp_model(
+        with (
+            attn_backend_context,
+            _class_param_names_mapping(model_cls, quant_spec.gguf_param_names_mapping),
+        ):
+            model = self.load_state_dict_model(
                 model_cls=model_cls,
                 init_params=init_params,
-                weight_dir_list=safetensors_list,
-                device=local_torch_device,
-                hsdp_replicate_dim=server_args.hsdp_replicate_dim,
-                hsdp_shard_dim=server_args.hsdp_shard_dim,
+                weight_files=safetensors_list,
+                server_args=component_server_args,
+                component_name=component_name,
                 component_starts_on_cpu=component_starts_on_cpu,
-                pin_cpu_memory=component_server_args.pin_cpu_memory,
-                fsdp_inference=use_fsdp,
-                param_dtype=quant_spec.param_dtype,
-                reduce_dtype=torch.float32,
-                output_dtype=None,
-                strict=False,
+                dtype=quant_spec.param_dtype,
                 weight_load_plan=weight_load_plan,
                 checkpoint_key_filter=checkpoint_key_filter,
-                weights_iterator=(
-                    gguf_weights_iterator(
-                        quant_spec.gguf_file,
-                        quant_spec.quant_config.tensor_meta,
-                        key_filter=checkpoint_key_filter,
-                    )
-                    if quant_spec.gguf_file is not None
-                    else None
+                weights_iterator=_checkpoint_weights_iterator(
+                    quant_spec, safetensors_list, checkpoint_key_filter
                 ),
+                replicated_group=replicated_group,
             )
 
         # post-hooks (e.g., patch scales (nunchaku))
@@ -457,5 +752,9 @@ class TransformerLoader(ComponentLoader):
             post_load_hook(model)
 
         _warn_if_expected_param_dtype_missing(model, quant_spec.param_dtype)
+        if isinstance(quant_spec.runtime_quant_config, MixedPrecisionConfig):
+            quant_spec.runtime_quant_config.log_resolved_plan()
 
+        if component_server_args.pp_size > 1 and not hasattr(model, "_pp_owned"):
+            raise ValueError(f"{type(model).__name__} does not support --pp-size > 1")
         return model

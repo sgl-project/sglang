@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -34,10 +35,14 @@ class GenerateSession:
         self.request: RealtimeVideoGenerationsRequest | None = None
         self.input_temp_dir: str | None = None
         self.generate_chunk_cnt = 0
+        # Chunks handed to the scheduler; ahead of generate_chunk_cnt when an
+        # adapter keeps more than one chunk in flight.
+        self.submitted_chunk_cnt = 0
         self.current_chunk: RealtimeChunkContext | None = None
         self.realtime_session = RealtimeSession()
         self.adapter: BaseRealtimeModelAdapter | None = None
         self.adapter_state: Any = None
+        self.output_lock = asyncio.Lock()
         self.output_pace_next_send_at: float | None = None
         self.output_pace_last_event_id: int | None = None
 
@@ -54,6 +59,7 @@ class GenerateSession:
         self.request = None
         self.input_temp_dir = None
         self.generate_chunk_cnt = 0
+        self.submitted_chunk_cnt = 0
         self.current_chunk = None
         self.adapter = None
         self.adapter_state = None
@@ -71,6 +77,23 @@ class GenerateSession:
         )
         self.current_chunk = chunk
         return chunk
+
+    def new_pipelined_chunk(self) -> RealtimeChunkContext:
+        """Open the next chunk while earlier chunks may still be in flight."""
+        chunk = RealtimeChunkContext(
+            session_id=self.id,
+            index=self.submitted_chunk_cnt,
+            request_id=f"{self.id}_{uuid4().hex}",
+        )
+        self.submitted_chunk_cnt += 1
+        return chunk
+
+    def submitted_max_chunks(self) -> bool:
+        return (
+            self.request is not None
+            and self.request.max_chunks is not None
+            and self.submitted_chunk_cnt >= self.request.max_chunks
+        )
 
     def generate_chunk_completed(self):
         self.generate_chunk_cnt += 1

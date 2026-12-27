@@ -40,6 +40,9 @@
 
 #include <concepts>
 #include <cstddef>
+#if defined(USE_MUSA)
+#include <iterator>
+#endif
 #include <ostream>
 #include <ranges>
 #include <sstream>
@@ -163,39 +166,89 @@ inline auto dtype_bytes(DLDataType dtype) -> std::size_t {
 
 namespace stdr = std::ranges;
 namespace stdv = stdr::views;
+#if defined(USE_MUSA)
+template <std::integral T>
+class IotaRange {
+ public:
+  class iterator {
+   public:
+    using difference_type = std::ptrdiff_t;
+    using value_type = T;
+    using pointer = void;
+    using reference = T;
+    using iterator_category = std::input_iterator_tag;
+
+    constexpr explicit iterator(T value) : value_(value) {}
+
+    constexpr T operator*() const {
+      return value_;
+    }
+    constexpr iterator& operator++() {
+      ++value_;
+      return *this;
+    }
+    constexpr iterator operator++(int) {
+      auto previous = *this;
+      ++(*this);
+      return previous;
+    }
+    friend constexpr bool operator==(const iterator& lhs, const iterator& rhs) {
+      return lhs.value_ == rhs.value_;
+    }
+
+   private:
+    T value_;
+  };
+
+  constexpr IotaRange(T first, T last) : first_(first), last_(last) {}
+  constexpr iterator begin() const {
+    return iterator(first_);
+  }
+  constexpr iterator end() const {
+    return iterator(last_);
+  }
+
+ private:
+  T first_;
+  T last_;
+};
+
+template <std::integral T>
+inline auto make_iota_range(T first, T last) {
+  return IotaRange<T>(first, last);
+}
+#else
+template <std::integral T>
+inline auto make_iota_range(T first, T last) {
+  return stdv::iota(first, last);
+}
+#endif
 
 /// \brief Python-style integer range: `irange(n)` -> `[0, n)`.
 template <std::integral T>
 inline auto irange(T end) {
-  return stdv::iota(static_cast<T>(0), end);
+  return make_iota_range(static_cast<T>(0), end);
 }
 
 /// \brief Python-style integer range: `irange(start, end)` -> `[start, end)`.
 template <std::integral T>
 inline auto irange(T start, T end) {
-  return stdv::iota(start, end);
+  return make_iota_range(start, end);
 }
 
 /** \brief Error class for stream-style error logging. */
 struct Error {
-  Error(DebugInfo location = {}) {
-    m_oss << "Failed at " << location.file_name() << ":" << location.line() << ": ";
+  std::ostringstream stream;
+  explicit Error(DebugInfo location = {}) {
+    stream << "Failed at " << location.file_name() << ":" << location.line() << ": ";
   }
-
-  template <typename T>
-  Error& operator<<(T&& arg) {
-    m_oss << std::forward<T>(arg);
-    return *this;
-  }
-
   [[noreturn]]
   ~Error() noexcept(false) {
-    throw PanicError(std::move(m_oss).str());
+    throw PanicError(std::move(stream).str());
   }
-
- private:
-  std::ostringstream m_oss;
 };
+
+#define SGL_PANIC ::sglang::host::Error().stream
 
 /**
  * \brief 0-overhead CHECK macro for host code. This can avoid unnecessary
@@ -203,12 +256,10 @@ struct Error {
  *
  * Usage: CHECK_HOST(ptr != nullptr) << "Pointer must not be null";
  */
-// The empty-true-branch if/else form keeps a trailing `else` in user code
-// bound to the user's `if`, not to the macro's.
 #define CHECK_HOST(COND) \
   if (COND) [[likely]] { \
   } else                 \
-    host::Error()
+    SGL_PANIC
 
 }  // namespace host
 

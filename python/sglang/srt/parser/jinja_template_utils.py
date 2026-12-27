@@ -5,13 +5,17 @@ including content format detection and message processing.
 """
 
 import logging
+from typing import Optional
 
 import jinja2
+import jinja2.meta
 import transformers.utils.chat_template_utils as hf_chat_utils
 
-from sglang.srt.utils import ImageData
+from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
 
 logger = logging.getLogger(__name__)
+
+MEDIA_URL_PART_TYPES = ("image_url", "input_image", "video_url", "audio_url")
 
 # ============================================================================
 # JINJA TEMPLATE CONTENT FORMAT DETECTION
@@ -120,6 +124,187 @@ def detect_jinja_template_content_format(chat_template: str) -> str:
         return "string"
 
 
+def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
+    """Detect templates that associate tool results with tool_calls by tool_call_id.
+
+    Such templates may emit media placeholders in tool_calls order rather than
+    request message order. Templates that sort/group by the tool_call_id string
+    value are intentionally excluded: their order cannot be reproduced from
+    message order alone.
+
+    This is an over-approximation: templates that merely print or validate
+    tool_call_id while rendering in message order (e.g. Mistral) also match.
+    That is safe because canonicalization keeps extraction and rendering
+    consistent for those templates too; it only reorders prompts the client
+    had already sent out of tool_calls order.
+    """
+    if not isinstance(chat_template, str):
+        return False
+
+    jinja_ast = _try_extract_ast(chat_template)
+    if jinja_ast is None:
+        return False
+
+    def is_tool_call_id(node: jinja2.nodes.Node) -> bool:
+        return isinstance(node, jinja2.nodes.Const) and node.value == "tool_call_id"
+
+    if any(
+        node.attr == "tool_call_id" for node in jinja_ast.find_all(jinja2.nodes.Getattr)
+    ):
+        return True
+
+    if any(
+        is_tool_call_id(node.arg) for node in jinja_ast.find_all(jinja2.nodes.Getitem)
+    ):
+        return True
+
+    for call in jinja_ast.find_all(jinja2.nodes.Call):
+        if (
+            isinstance(call.node, jinja2.nodes.Getattr)
+            and call.node.attr == "get"
+            and call.args
+            and is_tool_call_id(call.args[0])
+        ):
+            return True
+
+    attribute_filters = {"map", "rejectattr", "selectattr"}
+    for filter_node in jinja_ast.find_all(jinja2.nodes.Filter):
+        if filter_node.name not in attribute_filters:
+            continue
+        if filter_node.args and is_tool_call_id(filter_node.args[0]):
+            return True
+        if any(
+            keyword.key == "attribute" and is_tool_call_id(keyword.value)
+            for keyword in filter_node.kwargs
+        ):
+            return True
+
+    return False
+
+
+def _append_image_data(chunk: dict, image_data: list, modalities: list) -> None:
+    image_obj = chunk.get("image_url") or {}
+    if isinstance(image_obj, str):
+        image_obj = {"url": image_obj, "detail": chunk.get("detail")}
+    mdp = image_obj.get("max_dynamic_patch", None)
+    image_data.append(
+        ImageData(
+            url=image_obj["url"],
+            detail=image_obj.get("detail") or "auto",
+            max_dynamic_patch=mdp,
+            content_hash=image_obj.get("content_hash"),
+            max_long_side_pixel=image_obj.get("max_long_side_pixel"),
+        )
+    )
+    if chunk.get("modalities"):
+        modalities.append(chunk.get("modalities"))
+
+
+def _append_video_data(chunk: dict, video_data: list, modalities: list) -> None:
+    video_obj = chunk.get("video_url") or {}
+    mdp = video_obj.get("max_dynamic_patch", None)
+    preprocess_kwargs = {
+        key: video_obj[key]
+        for key in GLM_MEDIA_CONFIG_KEYS
+        if video_obj.get(key) is not None
+    }
+    if mdp is not None:
+        preprocess_kwargs["max_dynamic_patch"] = mdp
+    max_long_side_pixel = video_obj.get("max_long_side_pixel")
+    if not preprocess_kwargs and max_long_side_pixel is None:
+        video_data.append(chunk["video_url"]["url"])
+    else:
+        # VideoData survives load_video on every processor; a
+        # plain dict only the GLM consumer understands.
+        video_data.append(
+            VideoData(
+                url=video_obj["url"],
+                preprocess_kwargs=preprocess_kwargs or None,
+                max_long_side_pixel=max_long_side_pixel,
+            )
+        )
+    if chunk.get("modalities"):
+        modalities.append(chunk.get("modalities"))
+
+
+def _flatten_content_with_media_placeholders(
+    content: list,
+    media_placeholders: dict[str, str],
+    image_data: list,
+    video_data: list,
+    audio_data: list,
+    modalities: list,
+) -> str:
+    parts = []
+    previous_is_text = False
+    for chunk in content:
+        if not isinstance(chunk, dict):
+            continue
+        chunk_type = chunk.get("type")
+        if chunk_type in ("text", "input_text"):
+            if previous_is_text:
+                parts.append(" ")
+            parts.append(chunk["text"])
+            previous_is_text = True
+            continue
+        if chunk_type in ("image_url", "input_image"):
+            _append_image_data(chunk, image_data, modalities)
+            modality = "image"
+        elif chunk_type == "video_url":
+            _append_video_data(chunk, video_data, modalities)
+            modality = "video"
+        elif chunk_type == "audio_url":
+            audio_data.append(chunk["audio_url"]["url"])
+            modality = "audio"
+        else:
+            continue
+        parts.append(media_placeholders.get(modality, ""))
+        previous_is_text = False
+    return "".join(parts)
+
+
+def jinja_template_reads_variable(chat_template: str, name: str) -> bool:
+    """Whether the template reads the top-level render variable ``name``."""
+    if not isinstance(chat_template, str):
+        return False
+    jinja_ast = _try_extract_ast(chat_template)
+    return jinja_ast is not None and name in jinja2.meta.find_undeclared_variables(
+        jinja_ast
+    )
+
+
+def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
+    if not isinstance(chat_template, str):
+        return False
+
+    jinja_ast = _try_extract_ast(chat_template)
+    if jinja_ast is None:
+        return False
+
+    def is_reasoning_content(node: jinja2.nodes.Node) -> bool:
+        return (
+            isinstance(node, jinja2.nodes.Const) and node.value == "reasoning_content"
+        )
+
+    return (
+        any(
+            node.attr == "reasoning_content"
+            for node in jinja_ast.find_all(jinja2.nodes.Getattr)
+        )
+        or any(
+            is_reasoning_content(node.arg)
+            for node in jinja_ast.find_all(jinja2.nodes.Getitem)
+        )
+        or any(
+            isinstance(call.node, jinja2.nodes.Getattr)
+            and call.node.attr == "get"
+            and call.args
+            and is_reasoning_content(call.args[0])
+            for call in jinja_ast.find_all(jinja2.nodes.Call)
+        )
+    )
+
+
 def process_content_for_template_format(
     msg_dict: dict,
     content_format: str,
@@ -128,6 +313,7 @@ def process_content_for_template_format(
     audio_data: list,
     modalities: list,
     use_dpsk_v32_encoding: bool = False,
+    media_placeholders: Optional[dict[str, str]] = None,
 ) -> dict:
     """
     Process message content based on detected template format.
@@ -140,6 +326,8 @@ def process_content_for_template_format(
         audio_data: List to append extracted audio URLs
         modalities: List to append modalities
         use_dpsk_v32_encoding: If True, extract multimodal data and convert content to string (for DeepSeek-V3.2 encoding)
+        media_placeholders: For 'string' format, modality -> placeholder text. When set,
+            media parts are kept and replaced by their placeholder in content order.
 
     Returns:
         Processed message dictionary
@@ -147,6 +335,21 @@ def process_content_for_template_format(
     if not isinstance(msg_dict.get("content"), list):
         # Already a string or None, no processing needed
         return {k: v for k, v in msg_dict.items() if v is not None}
+
+    # Templates read prior-turn reasoning from reasoning_content, not from content
+    # parts, so fold assistant thinking parts into it unless it is set, even to "".
+    if (
+        msg_dict.get("role") == "assistant"
+        and msg_dict.get("reasoning_content") is None
+    ):
+        thinking = [
+            chunk["thinking"] if chunk.get("thinking") is not None else chunk["text"]
+            for chunk in msg_dict["content"]
+            if isinstance(chunk, dict)
+            and chunk.get("type") in ("thinking", "reasoning")
+        ]
+        if thinking:
+            msg_dict = {**msg_dict, "reasoning_content": "".join(thinking)}
 
     if content_format == "openai" or use_dpsk_v32_encoding:
         # OpenAI format: preserve structured content list, normalize types
@@ -158,39 +361,11 @@ def process_content_for_template_format(
                 chunk_type = chunk.get("type")
 
                 if chunk_type in ("image_url", "input_image"):
-                    image_obj = chunk.get("image_url") or {}
-                    if isinstance(image_obj, str):
-                        image_obj = {"url": image_obj, "detail": chunk.get("detail")}
-                    mdp = image_obj.get("max_dynamic_patch", None)
-                    # Also allow flat style: chunk["max_dynamic_patch"]
-                    image_data.append(
-                        ImageData(
-                            url=image_obj["url"],
-                            detail=image_obj.get("detail") or "auto",
-                            max_dynamic_patch=mdp,
-                            content_hash=image_obj.get("content_hash"),
-                        )
-                    )
-
-                    if chunk.get("modalities"):
-                        modalities.append(chunk.get("modalities"))
+                    _append_image_data(chunk, image_data, modalities)
                     # Normalize to simple 'image' type for template compatibility
                     processed_content_parts.append({"type": "image"})
                 elif chunk_type == "video_url":
-                    video_obj = chunk.get("video_url") or {}
-                    mdp = video_obj.get("max_dynamic_patch", None)
-                    if mdp is None:
-                        video_data.append(chunk["video_url"]["url"])
-                    else:
-                        # Keep structured info for backend, but template only sees {"type":"video"}
-                        video_data.append(
-                            {
-                                "url": video_obj["url"],
-                                "max_dynamic_patch": mdp,
-                            }
-                        )
-                    if chunk.get("modalities"):
-                        modalities.append(chunk.get("modalities"))
+                    _append_video_data(chunk, video_data, modalities)
                     # Normalize to simple 'video' type for template compatibility
                     processed_content_parts.append({"type": "video"})
                 elif chunk_type == "audio_url":
@@ -207,9 +382,7 @@ def process_content_for_template_format(
                             {"type": "text", "text": chunk["text"]}
                         )
                 elif chunk_type == "tool_reference":
-                    # GLM-specific extension: pass through so the chat template
-                    # can match tool_reference.name against tools[*].function.name
-                    # and render the referenced tool schemas inline.
+                    # Preserve this extension because GLM templates resolve referenced tool schemas by function name.
                     processed_content_parts.append(chunk)
 
         new_msg = {
@@ -219,6 +392,18 @@ def process_content_for_template_format(
             new_msg["content"] = " ".join(text_parts) if text_parts else ""
         else:
             new_msg["content"] = processed_content_parts
+        return new_msg
+
+    elif content_format == "string" and media_placeholders is not None:
+        new_msg = {k: v for k, v in msg_dict.items() if v is not None}
+        new_msg["content"] = _flatten_content_with_media_placeholders(
+            msg_dict["content"],
+            media_placeholders,
+            image_data,
+            video_data,
+            audio_data,
+            modalities,
+        )
         return new_msg
 
     elif content_format == "string":

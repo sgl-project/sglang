@@ -10,7 +10,7 @@ Validates the SM120-specific FlashMLA implementation that replaces the upstream
 - ``flash_mla_sparse_decode_triton``: tiled Triton kernel.
 - ``_apply_attn_sink`` / ``_merge_partial_attn``: post-processing helpers.
 - ``flash_mla_with_kvcache_sm120``: entry-point dispatch on
-  ``SGLANG_SM120_TRITON_FLASHMLA`` selects torch/triton paths and both yield
+  ``SGLANG_SM120_FLASHMLA_BACKEND`` selects torch/triton paths and both yield
   matching output.
 
 DSv4 cache layout (per page):
@@ -43,6 +43,7 @@ from sglang.kernels.ops.attention.flash_mla_sm120 import (
     _sm120_sparse_decode_fwd,
     _split_kv_pages_to_64,
     flash_mla_with_kvcache_sm120,
+    flashinfer_dsv4_decode_supports_num_heads,
 )
 from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
     _apply_attn_sink,
@@ -53,7 +54,7 @@ from sglang.srt.runtime_context import get_resources
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-small")
 
 
 # Per-token byte layout
@@ -152,9 +153,7 @@ def _build_kvcache(
     nope_dequant = (
         nope_fp8.view(num_pages, page_size, _NUM_TILES, _TILE_SIZE)
         * scale_e8m0.view(num_pages, page_size, _NUM_TILES, 1)
-    ).view(
-        num_pages, page_size, _NOPE_DIM
-    )  # float32
+    ).view(num_pages, page_size, _NOPE_DIM)  # float32
     ref_per_token = torch.cat(
         [nope_dequant.to(torch.bfloat16), rope_bf16_vals], dim=-1
     )  # (num_pages, page_size, 512) bf16
@@ -188,13 +187,22 @@ def _build_q_indices(
 
 
 @unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
-class TestGatherAndDequant(CustomTestCase):
+class _SM120TestCase(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         if not torch.cuda.is_available():
             raise unittest.SkipTest("CUDA required")
         cls.device = torch.device("cuda")
 
+
+def _assert_decode_close(actual, expected):
+    # Online base-2 vs base-e softmax and bf16 rounding accumulate across topk.
+    torch.testing.assert_close(
+        actual.to(torch.float32), expected.to(torch.float32), atol=5e-2, rtol=5e-2
+    )
+
+
+class TestGatherAndDequant(_SM120TestCase):
     def test_basic_dequant_matches_manual(self):
         """Per-token output equals nope_fp8 * scale concatenated with rope_bf16."""
         num_pages, page_size = 3, 64
@@ -237,14 +245,7 @@ class TestGatherAndDequant(CustomTestCase):
         )
 
 
-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
-class TestSparseDecodeTritonVsTorch(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = torch.device("cuda")
-
+class TestSparseDecodeTritonVsTorch(_SM120TestCase):
     def _run(
         self,
         batch_size: int = 2,
@@ -278,42 +279,12 @@ class TestSparseDecodeTritonVsTorch(CustomTestCase):
             attn_sink = torch.full(
                 (num_heads,), -1.5, dtype=torch.float32, device=self.device
             )
-        softmax_scale = _D ** (-0.5)
-        # Production passes config.v_head_dim == _D (512). Both impls return
-        # (B, 1, H, _D); the Triton kernel always computes the full nope+rope.
-        head_dim_v = _D
-
-        # PyTorch reference
-        ref_out, ref_lse = _sm120_sparse_decode_fwd(
-            q,
-            k_cache,
-            indices,
-            topk_length,
-            attn_sink,
-            head_dim_v=head_dim_v,
-            softmax_scale=softmax_scale,
-        )
-
-        # Triton
-        tri_out, tri_lse = flash_mla_sparse_decode_triton(
-            q,
-            k_cache,
-            indices,
-            topk_length,
-            attn_sink,
-            head_dim_v=head_dim_v,
-            softmax_scale=softmax_scale,
-        )
-
-        # Outputs both bf16, allow drift from online softmax base-2 vs base-e
-        # math + bf16 mantissa precision (~7 bits).  5e-2 abs/rel is generous
-        # but accounts for accumulated rounding across topk tokens.
-        torch.testing.assert_close(
-            tri_out.to(torch.float32),
-            ref_out.to(torch.float32),
-            atol=5e-2,
-            rtol=5e-2,
-        )
+        # Production uses the full nope+rope dimension for both implementations.
+        args = (q, k_cache, indices, topk_length, attn_sink)
+        kwargs = dict(head_dim_v=_D, softmax_scale=_D**-0.5)
+        ref_out, ref_lse = _sm120_sparse_decode_fwd(*args, **kwargs)
+        tri_out, tri_lse = flash_mla_sparse_decode_triton(*args, **kwargs)
+        _assert_decode_close(tri_out, ref_out)
         return ref_out, tri_out, ref_lse, tri_lse
 
     def test_triton_vs_torch_basic(self):
@@ -342,22 +313,10 @@ class TestSparseDecodeTritonVsTorch(CustomTestCase):
         tri_out, _ = flash_mla_sparse_decode_triton(
             q, k_cache, indices, topk_length, None, _D, _D**-0.5
         )
-        torch.testing.assert_close(
-            tri_out.to(torch.float32),
-            ref_out.to(torch.float32),
-            atol=5e-2,
-            rtol=5e-2,
-        )
+        _assert_decode_close(tri_out, ref_out)
 
 
-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
-class TestApplyAttnSink(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = torch.device("cuda")
-
+class TestApplyAttnSink(_SM120TestCase):
     def test_sink_zero_means_full_dampen_to_half(self):
         """attn_sink == lse implies sink contributes equal weight: output halves."""
         B, H, D = 1, 2, 8
@@ -393,14 +352,7 @@ class TestApplyAttnSink(CustomTestCase):
         )
 
 
-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
-class TestMergePartialAttn(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = torch.device("cuda")
-
+class TestMergePartialAttn(_SM120TestCase):
     def test_equal_lse_arithmetic_mean(self):
         """lse1 == lse2 -> merged output is the arithmetic mean of out1, out2."""
         B, H, D = 1, 2, 4
@@ -435,16 +387,8 @@ class TestMergePartialAttn(CustomTestCase):
         torch.testing.assert_close(merged_lse, lse1, atol=1e-5, rtol=1e-5)
 
 
-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
-class TestEntryPointDispatch(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = torch.device("cuda")
-
-    def test_torch_backend_matches_triton_backend(self):
-        """SGLANG_SM120_TRITON_FLASHMLA toggles backend; both return matching out."""
+class TestEntryPointDispatch(_SM120TestCase):
+    def _make_decode(self):
         k_cache, _ = _build_kvcache(4, 64, device=self.device, seed=5)
         q, indices = _build_q_indices(1, 4, 32, 4, 64, device=self.device, seed=13)
         topk_length = torch.tensor([32], dtype=torch.int32, device=self.device)
@@ -459,17 +403,17 @@ class TestEntryPointDispatch(CustomTestCase):
             softmax_scale=_D**-0.5,
         )
 
-        with mock.patch.object(fmod, "_sm120_default_backend", "torch"):
-            out_torch, _ = flash_mla_with_kvcache_sm120(**kwargs)
-        with mock.patch.object(fmod, "_sm120_default_backend", "triton"):
-            out_triton, _ = flash_mla_with_kvcache_sm120(**kwargs)
+        def decode(backend):
+            with mock.patch.object(fmod, "_sm120_default_backend", backend):
+                out, _ = flash_mla_with_kvcache_sm120(**kwargs)
+            return out
 
-        torch.testing.assert_close(
-            out_torch.to(torch.float32),
-            out_triton.to(torch.float32),
-            atol=5e-2,
-            rtol=5e-2,
-        )
+        return decode
+
+    def test_torch_backend_matches_triton_backend(self):
+        """SGLANG_SM120_FLASHMLA_BACKEND toggles backend; both return matching out."""
+        decode = self._make_decode()
+        _assert_decode_close(decode("torch"), decode("triton"))
 
     def test_flashinfer_backend_matches_triton(self):
         """FlashInfer SM120 sparse MLA decode matches Triton reference."""
@@ -478,35 +422,93 @@ class TestEntryPointDispatch(CustomTestCase):
         if importlib.util.find_spec("flashinfer.sparse_mla_sm120") is None:
             self.skipTest("FlashInfer SM120 sparse MLA not available")
 
-        k_cache, _ = _build_kvcache(4, 64, device=self.device, seed=5)
-        q, indices = _build_q_indices(1, 4, 32, 4, 64, device=self.device, seed=13)
-        topk_length = torch.tensor([32], dtype=torch.int32, device=self.device)
+        decode = self._make_decode()
+        out_triton = decode("triton")
+        _assert_decode_close(decode("flashinfer"), out_triton)
 
-        kwargs = dict(
-            q=q,
-            k_cache=k_cache,
-            indices=indices,
-            topk_length=topk_length,
-            attn_sink=None,
-            head_dim_v=_D,
-            softmax_scale=_D**-0.5,
+    def test_flashinfer_exact_heads_match_padded_64_heads(self):
+        """Native TP4/TP8 heads agree with padding across the prefill boundary."""
+        num_pages, page_size, topk = 2, 64, 128
+        k_cache, _ = _build_kvcache(num_pages, page_size, device=self.device, seed=17)
+        extra_cache, _ = _build_kvcache(
+            num_pages, page_size, device=self.device, seed=23
         )
+        for num_heads in (8, 16):
+            with self.subTest(heads=num_heads):
+                if not flashinfer_dsv4_decode_supports_num_heads(num_heads, 1):
+                    self.skipTest(
+                        f"FlashInfer has no {num_heads}-head DSV4 decode specialization"
+                    )
+                self.assertTrue(
+                    flashinfer_dsv4_decode_supports_num_heads(num_heads, 64)
+                )
+                self.assertFalse(
+                    flashinfer_dsv4_decode_supports_num_heads(num_heads, 65)
+                )
+                for num_tokens in (1, 64, 65):
+                    for dual_cache in (False, True):
+                        with self.subTest(tokens=num_tokens, dual_cache=dual_cache):
+                            q, indices = _build_q_indices(
+                                num_tokens,
+                                num_heads,
+                                topk,
+                                num_pages,
+                                page_size,
+                                device=self.device,
+                                seed=29,
+                            )
+                            topk_length = torch.full(
+                                (num_tokens,),
+                                topk,
+                                dtype=torch.int32,
+                                device=self.device,
+                            )
+                            sink = torch.linspace(
+                                -1.0,
+                                1.0,
+                                num_heads,
+                                dtype=torch.float32,
+                                device=self.device,
+                            )
+                            q_padded = q.new_zeros(num_tokens, 1, 64, _D)
+                            q_padded[:, :, :num_heads].copy_(q)
+                            sink_padded = sink.new_zeros(64)
+                            sink_padded[:num_heads].copy_(sink)
 
-        with mock.patch.object(fmod, "_sm120_default_backend", "triton"):
-            out_triton, _ = flash_mla_with_kvcache_sm120(**kwargs)
-        with mock.patch.object(fmod, "_sm120_default_backend", "flashinfer"):
-            out_fi, _ = flash_mla_with_kvcache_sm120(**kwargs)
+                            common = dict(
+                                k_cache=k_cache,
+                                indices=indices,
+                                topk_length=topk_length,
+                                head_dim_v=_D,
+                                softmax_scale=_D**-0.5,
+                                extra_k_cache=extra_cache if dual_cache else None,
+                                extra_indices_in_kvcache=indices
+                                if dual_cache
+                                else None,
+                                extra_topk_length=topk_length if dual_cache else None,
+                            )
+                            with mock.patch.object(
+                                fmod, "_sm120_default_backend", "flashinfer"
+                            ):
+                                out_exact, _ = flash_mla_with_kvcache_sm120(
+                                    q=q, attn_sink=sink, **common
+                                )
+                                out_padded, _ = flash_mla_with_kvcache_sm120(
+                                    q=q_padded, attn_sink=sink_padded, **common
+                                )
 
-        torch.testing.assert_close(
-            out_fi.to(torch.float32),
-            out_triton.to(torch.float32),
-            atol=5e-2,
-            rtol=5e-2,
-        )
+                            self.assertEqual(
+                                out_exact.shape, (num_tokens, 1, num_heads, _D)
+                            )
+                            torch.testing.assert_close(
+                                out_exact.float(),
+                                out_padded[:, :, :num_heads].float(),
+                                atol=5e-2,
+                                rtol=5e-2,
+                            )
 
 
-@unittest.skipUnless(_IS_SM120, "SM120 (compute capability 12.0) required")
-class TestTouchedPageSplit(CustomTestCase):
+class TestTouchedPageSplit(_SM120TestCase):
     """The pbs=256 -> pbs=64 split must rewrite only referenced source pages.
 
     The destination buffer is persistent across decode steps, so the masked
@@ -516,12 +518,6 @@ class TestTouchedPageSplit(CustomTestCase):
     page. A widened copy or a dropped mask check violates the persistent-buffer
     contract, which checking only the copied regions would not catch.
     """
-
-    @classmethod
-    def setUpClass(cls):
-        if not torch.cuda.is_available():
-            raise unittest.SkipTest("CUDA required")
-        cls.device = torch.device("cuda")
 
     def test_only_marked_pages_are_split(self):
         num_pages = 3

@@ -21,7 +21,6 @@ from sglang.kernels.ops.moe.gate_topk import (
 from sglang.kernels.ops.moe.inkling_gate_topk_renorm import (
     inkling_gate_topk_renorm_v2,
 )
-from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -71,7 +70,9 @@ def _sigmoid_gate_topk_renorm_kernel(
     ).to(tl.float32)
     sel = tl.sigmoid(raw)
     sel += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
-    sel = tl.where(mask_n[None, :], sel, float("-inf"))  # out-of-range cols never win
+    # out-of-range cols never win; a negative NaN (inf - inf) keys below -inf, so it is -inf
+    is_nan = (sel.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+    sel = tl.where(mask_n[None, :] & ~is_nan, sel, float("-inf"))
     key = fpval_to_key(sel.to(tl.uint32, bitcast=True))
     x = (key.to(tl.uint64) << 16) | indx_to_key(offs_n, N_PAD)[None, :]
     acc = tl.topk(x, K_POW2, dim=1)
@@ -87,6 +88,9 @@ def _sigmoid_gate_topk_renorm_kernel(
         ).to(tl.float32)
         sel = tl.sigmoid(raw)
         sel += tl.load(bias_ptr + offs_n).to(tl.float32)[None, :]
+        # same here: a negative NaN would lose to the first tile's -inf padding
+        is_nan = (sel.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+        sel = tl.where(~is_nan, sel, float("-inf"))
         key = fpval_to_key(sel.to(tl.uint32, bitcast=True))
         x = (key.to(tl.uint64) << 16) | indx_to_key(offs_n, N_PAD)[None, :]
         acc = tl.maximum(acc, tl.topk(x, K_POW2, dim=1))
@@ -159,21 +163,23 @@ def sigmoid_gate_topk_renorm(
     `logits` is [tokens, n_routed + n_shared]; the last `n_shared_experts`
     columns are the shared experts. Selection score is sigmoid(routed logit)
     plus `bias` (per routed expert, fp32). Returns
-    (routed_weights[t,k], shared_weights[t,s], topk_indices[t,k] int32).
+    (routed_weights[t,k], topk_indices[t,k] int32, shared_weights[t,s],
+    packed_topk[t,k] int32); `return_packed_topk` fills the last and leaves the
+    first two None, otherwise the last is None.
     """
     # Only column-stride-1 is required (the kernel reads rows via stride_lm). In
     # InklingGate the gate logits are a [t,258] slice of a padded [t,264] tensor, so
     # they are NOT contiguous but are column-contiguous -- no copy needed.
-    assert (
-        logits.ndim == 2 and logits.stride(1) == 1
-    ), f"{logits.shape=} {logits.stride()=}"
-    assert (
-        logits.shape[0] * logits.stride(0) <= 2**31
-    ), f"assumes int32 indexing: {logits.stride()=}"
+    assert logits.ndim == 2 and logits.stride(1) == 1, (
+        f"{logits.shape=} {logits.stride()=}"
+    )
+    assert logits.shape[0] * logits.stride(0) <= 2**31, (
+        f"assumes int32 indexing: {logits.stride()=}"
+    )
     assert k <= 32, f"topk kernels only support k <= 32: {k=}"
-    assert (
-        n_shared_experts >= 0
-    ), f"expected non-negative shared experts: {n_shared_experts=}"
+    assert n_shared_experts >= 0, (
+        f"expected non-negative shared experts: {n_shared_experts=}"
+    )
     M, G = logits.shape
     N = G - n_shared_experts
     A = k + n_shared_experts
@@ -187,7 +193,6 @@ def sigmoid_gate_topk_renorm(
         and logits.stride(0) % 8 == 0
         and logits.data_ptr() % 32 == 0
         and torch.version.hip is None
-        and envs.SGLANG_OPT_USE_GATE_TOPK_JIT.get()
     ):
         return inkling_gate_topk_renorm_v2(
             logits,

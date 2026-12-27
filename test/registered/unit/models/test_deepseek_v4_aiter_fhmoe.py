@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import sglang.srt.layers.quantization.fp8 as fp8
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.aiter import (
     AiterMoeQuantInfo,
@@ -36,7 +37,7 @@ def test_dsv4_topk_appends_semantic_shared_expert_384():
                 top_k=7,
                 correction_bias=torch.zeros(384, device="cuda", dtype=torch.float32),
                 scoring_func="sqrtsoftplus",
-                num_fused_shared_experts=1,
+                shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
                 routed_scaling_factor=2.5,
                 apply_routed_scaling_factor_on_output=True,
             ),
@@ -105,6 +106,7 @@ def test_fused_moe_loader_keeps_only_native_fp8_tp_shard():
     layer.quant_config = SimpleNamespace(is_fp4_experts=True)
     layer.use_aiter_fhmoe = True
     layer.moe_tp_size = 8
+    layer.moe_tp_rank = 3
     layer.use_presharded_weights = False
     layer._pending_fp8_shared_weights = {}
     layer._pending_fp8_shared_scales = {}
@@ -123,7 +125,7 @@ def test_fused_moe_loader_keeps_only_native_fp8_tp_shard():
     weight = torch.zeros((16, 8), dtype=torch.float8_e4m3fn)
     scale = torch.ones((8, 1), dtype=torch.uint8)
     assert layer._maybe_load_fp8_shared_expert_as_fp4(
-        layer.w13_weight, weight, "weight", "w1", 384, 0, 3
+        layer.w13_weight, weight, "weight", "w1", 384, 0
     )
     assert layer._maybe_load_fp8_shared_expert_as_fp4(
         layer.w13_weight_scale_inv,
@@ -132,7 +134,6 @@ def test_fused_moe_loader_keeps_only_native_fp8_tp_shard():
         "w1",
         384,
         0,
-        3,
     )
 
     assert layer._fhmoe_native_weights["w1"].shape == (2, 8)
@@ -148,6 +149,7 @@ def test_fhmoe_hot_reload_refreshes_derived_shared_tensors():
     layer.quant_config = SimpleNamespace(is_fp4_experts=True)
     layer.use_aiter_fhmoe = True
     layer.moe_tp_size = 1
+    layer.moe_tp_rank = 0
     layer.use_presharded_weights = True
     layer._pending_fp8_shared_weights = {}
     layer._pending_fp8_shared_scales = {}
@@ -171,7 +173,7 @@ def test_fhmoe_hot_reload_refreshes_derived_shared_tensors():
         "sglang.srt.layers.quantization.fp8._prepare_aiter_fhmoe_shared_expert"
     ) as prepare:
         layer._maybe_load_fp8_shared_expert_as_fp4(
-            layer.w13_weight, new_weight, "weight", "w1", 384, 0, 0
+            layer.w13_weight, new_weight, "weight", "w1", 384, 0
         )
         layer._maybe_load_fp8_shared_expert_as_fp4(
             layer.w13_weight_scale_inv,
@@ -179,7 +181,6 @@ def test_fhmoe_hot_reload_refreshes_derived_shared_tensors():
             "weight_scale_inv",
             "w1",
             384,
-            0,
             0,
         )
 

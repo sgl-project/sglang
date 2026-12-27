@@ -11,20 +11,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""SM90 FP8 Mega-MoE forward path and expert-weight prep."""
+"""SM90 MegaMoE with FP8 activations and FP8 or MXFP4 experts."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.models.deepseek_common.utils import _device_sm
+from sglang.srt.utils import get_device_sm
+
+_device_sm = get_device_sm()
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
-
-    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
 
 def is_sm90_fp8_mega_moe_available(experts) -> bool:
@@ -42,20 +42,20 @@ def is_sm90_fp8_mega_moe_available(experts) -> bool:
 
 
 def run_sm90_mega_routed(
-    moe: DeepseekV2MoE,
+    experts,
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     buf: SymmBuffer,
     num_tokens: int,
+    *,
+    hidden_size: int,
+    activation_clamp: Optional[float] = None,
+    routed_scaling_factor: float = 1.0,
 ) -> torch.Tensor:
     import deep_gemm
 
-    if moe.experts.should_fuse_routed_scaling_factor_in_topk:
-        routed_scaling_factor = 1.0
-    else:
-        routed_scaling_factor = float(moe.routed_scaling_factor)
-
+    mxfp4 = experts._mega_moe_sm90_mxfp4
     deep_gemm.mega_moe_pre_dispatch_sm90(
         hidden_states,
         topk_ids,
@@ -70,18 +70,19 @@ def run_sm90_mega_routed(
     )
 
     y = torch.empty(
-        (max(num_tokens, 1), moe.config.hidden_size),
+        (max(num_tokens, 1), hidden_size),
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    deep_gemm.fp8_mega_moe(
+    kernel = deep_gemm.fp8_mxfp4_mega_moe if mxfp4 else deep_gemm.fp8_mega_moe
+    kernel(
         y,
-        moe.experts.mega_l1_weights,
-        moe.experts.mega_l2_weights,
+        experts.mega_l1_weights,
+        experts.mega_l2_weights,
         buf,
-        recipe=(128, 128, 128),
+        recipe=(1, 1, 32) if mxfp4 else (128, 128, 128),
         activation="swiglu",
-        activation_clamp=getattr(moe.config, "swiglu_limit", None),
+        activation_clamp=activation_clamp,
         fast_math=True,
     )
     y = y[:num_tokens]
@@ -114,8 +115,7 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
     scale_group_mn, scale_group_k = 128, 128
 
     assert k1 % scale_group_k == 0 and k2 % scale_group_k == 0, (
-        f"invalid SM90 mega-moe K/group_size: k1={k1}, k2={k2}, "
-        f"group_k={scale_group_k}"
+        f"invalid SM90 mega-moe K/group_size: k1={k1}, k2={k2}, group_k={scale_group_k}"
     )
     expected_n_groups_1 = (n1 + scale_group_mn - 1) // scale_group_mn
     expected_n_groups_2 = (n2 + scale_group_mn - 1) // scale_group_mn
@@ -150,4 +150,29 @@ def build_sm90_mega_moe_experts_weights(experts) -> None:
     )
 
     experts._mega_moe_sm90_fp8_weights = True
+    experts._mega_moe_weights_built = True
+
+
+def build_sm90_mxfp4_mega_moe_experts_weights(experts) -> None:
+    try:
+        from deep_gemm import transform_weights_for_fp8_mxfp4_mega_moe_sm90
+    except ImportError as exc:
+        raise RuntimeError(
+            "SM90 MXFP4 MegaMoE requires an sgl-deep-gemm build with "
+            "fp8_mxfp4_mega_moe (sgl-project/DeepGEMM#176)."
+        ) from exc
+
+    l1, l2 = transform_weights_for_fp8_mxfp4_mega_moe_sm90(
+        (experts.w13_weight.data, experts.w13_weight_scale_inv.data),
+        (experts.w2_weight.data, experts.w2_weight_scale_inv.data),
+        layout="tiled",
+    )
+    # EPLB must move each expert's secondary scale with its packed weights.
+    experts.w13_weight.data, experts.w13_weight_scale_inv.data, scale1 = l1
+    experts.w2_weight.data, experts.w2_weight_scale_inv.data, scale2 = l2
+    experts.mega_w13_weight_scale_2 = torch.nn.Parameter(scale1, requires_grad=False)
+    experts.mega_w2_weight_scale_2 = torch.nn.Parameter(scale2, requires_grad=False)
+    experts.mega_l1_weights = l1
+    experts.mega_l2_weights = l2
+    experts._mega_moe_sm90_mxfp4 = True
     experts._mega_moe_weights_built = True
