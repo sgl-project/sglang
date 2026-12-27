@@ -215,14 +215,17 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
 
 
 class TestFailedInputIsReportedWithoutWaiting(CustomTestCase):
-    """An invalid input fails the request without waiting for a slow one."""
+    """A failed load skips queued inputs without waiting for running images."""
 
     def _load(self, load_mm_data):
         release = threading.Event()
+        queued_started = threading.Event()
 
         def load_single_item(cls, data, modality, *args, **kwargs):
             if data == "bad":
                 raise ValueError("bad image")
+            if data == "queued":
+                queued_started.set()
             release.wait(30)
             return Image.new("RGB", (8, 8))
 
@@ -233,9 +236,9 @@ class TestFailedInputIsReportedWithoutWaiting(CustomTestCase):
             return await asyncio.wait_for(
                 load_mm_data(
                     processor,
-                    prompt="a <img> b <img> c",
+                    prompt="<img> <img> <img> <img>",
                     multimodal_tokens=tokens,
-                    image_data=["bad", "slow"],
+                    image_data=["bad", "slow", "slow", "queued"],
                 ),
                 timeout=5,
             )
@@ -246,12 +249,13 @@ class TestFailedInputIsReportedWithoutWaiting(CustomTestCase):
             ),
             ThreadPoolExecutor(max_workers=2) as processor.io_executor,
         ):
-            # Release the slow worker before the pool joins it.
+            # Both workers must pass a blocked load before reaching "queued".
             try:
                 with self.assertRaisesRegex(ValueError, "bad image"):
                     asyncio.run(load())
             finally:
                 release.set()
+        self.assertFalse(queued_started.is_set())
 
     def test_placeholder_scanning_loader(self):
         self._load(_LoaderStub.legacy_load_mm_data)
