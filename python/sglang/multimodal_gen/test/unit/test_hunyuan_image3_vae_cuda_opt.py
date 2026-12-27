@@ -1,5 +1,3 @@
-"""Unit tests for HunyuanImage-3.0 AutoencoderKLConv3D CUDA/Triton NDHWC fast path."""
-
 import math
 
 import pytest
@@ -20,14 +18,14 @@ from sglang.multimodal_gen.runtime.models.vaes.hunyuan_image3_vae_cuda_opt impor
     winograd_conv3d_sympad,
 )
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("apply_silu", [True, False])
 @pytest.mark.parametrize("shape", [(1, 128, 4, 64, 64), (2, 256, 2, 33, 47)])
 @torch.inference_mode()
 def test_triton_ndhwc_group_norm_silu_parity(dtype, apply_silu, shape):
-    """Coalesced NDHWC GroupNorm (+SiLU) matches FP32 reference and preserves channels_last_3d."""
     torch.manual_seed(7)
     b, c, t, h, w = shape
     x = torch.randn(shape, device="cuda", dtype=dtype).to(
@@ -49,7 +47,6 @@ def test_triton_ndhwc_group_norm_silu_parity(dtype, apply_silu, shape):
     assert (out.float() - ref).abs().max().item() < tol
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "shape",
     [
@@ -61,7 +58,6 @@ def test_triton_ndhwc_group_norm_silu_parity(dtype, apply_silu, shape):
 @pytest.mark.parametrize("with_residual", [False, True])
 @torch.inference_mode()
 def test_winograd_conv3d_sympad_parity(shape, with_residual):
-    """Zero-copy symmetric-pad BF16 Winograd F(4,3)/F(2,3) matches F.conv3d with bias and residual."""
     torch.manual_seed(19)
     b, c, d, h, w = shape
     x = (
@@ -96,7 +92,6 @@ def test_winograd_conv3d_sympad_parity(shape, with_residual):
     assert (out.float() - ref).abs().max().item() < 0.15
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_winograd_conv3d_sympad_high_magnitude_no_overflow():
     """BF16 Winograd domain does not overflow on >10k activation spikes where FP16 overflows."""
@@ -119,7 +114,6 @@ def test_winograd_conv3d_sympad_high_magnitude_no_overflow():
     assert rel_rms.item() < 4e-2
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "c_in,c_out,add_temp",
     [
@@ -131,7 +125,6 @@ def test_winograd_conv3d_sympad_high_magnitude_no_overflow():
 )
 @torch.inference_mode()
 def test_upsample_dcae_ndhwc_parity(c_in, c_out, add_temp):
-    """Fused Triton NDHWC UpsampleDCAE matches UpsampleDCAE.forward bit-closely."""
     torch.manual_seed(31)
     up = (
         UpsampleDCAE(c_in, c_out, add_temporal_upsample=add_temp)
@@ -152,10 +145,8 @@ def test_upsample_dcae_ndhwc_parity(c_in, c_out, add_temp):
     assert (out.float() - ref.float()).abs().max().item() < 2e-2
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_autoencoder_kl_conv3d_quality_gate_and_decode_parity():
-    """quality='exact' is bitwise identical to reference; quality='lossless' matches with high PSNR."""
     torch.manual_seed(55)
     vae = (
         AutoencoderKLConv3D(
