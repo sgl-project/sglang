@@ -17,7 +17,7 @@ _NUM_WARPS = 4
 # One Triton lane group in the selector walk; the config refuses a wider head.
 MAX_FUSED_CANDIDATE_TOPK = 16
 
-_NEG = -3.0e38
+_NEG_INF = float("-inf")
 
 
 @triton.jit
@@ -34,7 +34,7 @@ def _tiled_scan(
     TILE: tl.constexpr,
     TPP: tl.constexpr,
 ):
-    neg = -3.0e38
+    neg = float("-inf")
     row = tl.program_id(0)
     grp = tl.program_id(1)
 
@@ -50,7 +50,9 @@ def _tiled_scan(
     tl.store(tmax + row * stride_tmax_n + tile_off, tm, mask=tile_off < T)
 
     m = tl.max(tm, axis=0)
-    s = tl.sum(tl.exp(x - m), axis=0)
+    # All-masked tiles have m == -inf; (-inf) - (-inf) is NaN, so skip the exp-sum.
+    contrib = tl.where(mask & (m > neg), tl.exp(x - m), 0.0)
+    s = tl.sum(contrib, axis=0)
     s = tl.sum(s, axis=0)
     tl.store(pm + row * stride_p_n + grp, m)
     tl.store(ps + row * stride_p_n + grp, s)
@@ -72,7 +74,7 @@ def _tiled_select(
     K: tl.constexpr,
     NSEL: tl.constexpr,
 ):
-    neg = -3.0e38
+    neg = float("-inf")
     row = tl.program_id(0)
 
     tid = tl.load(tids + row * stride_tid_n + tl.arange(0, KT))
@@ -83,29 +85,41 @@ def _tiled_select(
     x = tl.reshape(x2.to(tl.float32), (NSEL,))
     ids = tl.reshape(offs2, (NSEL,))
     lane = tl.arange(0, NSEL)
+    # Padding lanes (offs >= V) stay dead for the whole selection.
+    alive = ids < V
 
     for j in range(K):
-        mv = tl.max(x, axis=0)
-        mp = tl.argmax(x, axis=0)
+        cand = tl.where(alive, x, neg)
+        mv = tl.max(cand, axis=0)
+        # Dead and remaining -inf lanes both score -inf, so argmax(cand) can
+        # pick a retired or OOB lane. When nothing finite remains, take the
+        # first still-alive in-vocab lane instead.
+        mp_val = tl.argmax(cand, axis=0)
+        mp_alive = tl.argmax(alive.to(tl.int32), axis=0)
+        mp = tl.where(mv > neg, mp_val, mp_alive)
         mid = tl.sum(tl.where(lane == mp, ids, 0), axis=0)
         tl.store(ov + row * stride_ov_n + j, mv)
         tl.store(oi + row * stride_oi_n + j, mid)
-        x = tl.where(lane == mp, neg, x)
+        alive = alive & (lane != mp)
 
 
 def _combine_lse(pm: torch.Tensor, ps: torch.Tensor) -> torch.Tensor:
     gm = pm.max(dim=-1, keepdim=True).values
-    s = (ps * (pm - gm).exp()).sum(dim=-1)
-    return gm.squeeze(-1) + s.log()
+    # All-masked rows have gm == -inf; (pm - gm) is NaN there. -inf tiles
+    # contribute 0 once gm is finite because exp(-inf - gm) == 0.
+    all_masked = gm == _NEG_INF
+    weights = torch.where(all_masked, torch.zeros_like(pm), (pm - gm).exp())
+    s = (ps * weights).sum(dim=-1)
+    lse = gm.squeeze(-1) + s.log()
+    return torch.where(all_masked.squeeze(-1), gm.squeeze(-1), lse)
 
 
 def _topk_lse_torch(
     logits: torch.Tensor, k: int
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     vals, ids = torch.topk(logits, k, dim=-1)
-    rowmax = vals[:, 0:1]  # topk is sorted descending
-    sumexp = (logits - rowmax).exp().sum(dim=-1, dtype=torch.float32)
-    lse = rowmax.squeeze(-1).to(torch.float32) + sumexp.log()
+    # logsumexp stays -inf on fully masked rows; (x - max) is NaN there.
+    lse = torch.logsumexp(logits.float(), dim=-1)
     return vals.float(), ids.to(torch.int64), lse
 
 
@@ -126,8 +140,8 @@ def lilicorr_topk_lse(
     P = (T + _TILES_PER_PROGRAM - 1) // _TILES_PER_PROGRAM
     device = logits.device
 
-    tmax = torch.full((n, T), _NEG, dtype=torch.float32, device=device)
-    pm = torch.full((n, P), _NEG, dtype=torch.float32, device=device)
+    tmax = torch.full((n, T), _NEG_INF, dtype=torch.float32, device=device)
+    pm = torch.full((n, P), _NEG_INF, dtype=torch.float32, device=device)
     ps = torch.zeros((n, P), dtype=torch.float32, device=device)
     _tiled_scan[(n, P)](
         logits,
