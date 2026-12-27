@@ -518,7 +518,10 @@ class TritonAttnBackend(AttentionBackend):
         )
 
         _, _, _, block_m, _, _ = _get_block_sizes_for_extend_attention(
-            Lq=head_dim, Lv=head_dim
+            Lq=head_dim,
+            Lv=head_dim,
+            dtype=getattr(model_runner, "dtype", None)
+            or getattr(model_runner.model_config, "dtype", None),
         )
         self.extend_attention_block_m = block_m
         if dllm_fa4:

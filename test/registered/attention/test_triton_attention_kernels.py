@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.extend_attention import (
     _compact_extend_q_tiles_per_head,
     align_window_kv_to_tiles,
     build_unified_kv_indices,
+    dense_prefill_attention_fwd,
     extend_attention_fwd,
     extend_attention_fwd_unified,
 )
@@ -353,6 +354,191 @@ class TestTritonAttention(CustomTestCase):
                 ea._get_block_sizes_for_extend_attention(576, 512)[3:],
                 (64, 64, 4),
             )
+
+    def test_extend_attention_block_sizes_respect_dtype_smem(self):
+        """Tile selection must keep float32 tiles within hardware opt-in shared memory
+        without changing float16/bfloat16 defaults."""
+        from types import SimpleNamespace
+
+        from sglang.kernels.arch._cuda import CudaArch
+        from sglang.kernels.ops.attention import extend_attention as ea
+
+        class _FakeCudaArch(CudaArch):
+            def __init__(self, major: int, minor: int, smem_optin: int):
+                self._props = SimpleNamespace(
+                    name=f"sm_{major}{minor}",
+                    major=major,
+                    minor=minor,
+                    shared_memory_per_block_optin=smem_optin,
+                )
+
+            @property
+            def props(self):
+                return self._props
+
+        cases = [
+            (8, 6, 101376),
+            (8, 9, 101376),
+            (12, 0, 101376),
+            (8, 0, 166912),
+            (9, 0, 232448),
+        ]
+        shapes = [
+            (64, 64),
+            (80, 80),
+            (128, 128),
+            (192, 128),
+            (192, 192),
+            (256, 256),
+            (512, 512),
+            (576, 512),
+        ]
+        with patch.object(ea, "_is_hip", False):
+            for major, minor, smem_limit in cases:
+                fake_arch = _FakeCudaArch(major, minor, smem_limit)
+                with patch.object(ea, "current_arch", return_value=fake_arch):
+                    for lq, lv in shapes:
+                        default_cfg = ea._get_block_sizes_for_extend_attention(lq, lv)
+                        for fp16_dtype in (torch.float16, torch.bfloat16):
+                            self.assertEqual(
+                                ea._get_block_sizes_for_extend_attention(
+                                    lq, lv, dtype=fp16_dtype
+                                ),
+                                default_cfg,
+                            )
+                        bd, bdpe, bdv, bm, bn, _ = (
+                            ea._get_block_sizes_for_extend_attention(
+                                lq, lv, dtype=torch.float32
+                            )
+                        )
+                        self.assertGreaterEqual(bm, 16)
+                        self.assertGreaterEqual(bn, 16)
+                        est_smem = (
+                            bm * (bd + bdpe) + bn * max(bd, bdv) + bm * bn
+                        ) * torch.float32.itemsize
+                        self.assertLessEqual(
+                            est_smem,
+                            smem_limit,
+                            msg=f"sm_{major}{minor} Lq={lq} Lv={lv} tile=({bm},{bn})",
+                        )
+
+    def test_extend_attention_float32_smem_fit(self):
+        """All extend-attention kernels must launch and match reference in float32
+        across head dimensions that exceed 100 KB smem under fp16/bf16 tile sizes."""
+        device = get_device()
+        dtype = torch.float32
+        B, H_Q, H_KV = 2, 4, 2
+        prefix_len, ext_len = 16, 32
+        total_len = B * (prefix_len + ext_len)
+        n_ext = B * ext_len
+
+        qo_indptr = torch.tensor(
+            [0, ext_len, 2 * ext_len], dtype=torch.int32, device=device
+        )
+        kv_indptr = torch.tensor(
+            [0, prefix_len, 2 * prefix_len], dtype=torch.int32, device=device
+        )
+        seq_len = prefix_len + ext_len
+        kv_indices = torch.cat(
+            [
+                torch.arange(
+                    i * seq_len,
+                    i * seq_len + prefix_len,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                for i in range(B)
+            ]
+        )
+        u_kv_indptr = torch.tensor(
+            [0, seq_len, 2 * seq_len], dtype=torch.int32, device=device
+        )
+        u_kv_indices = torch.arange(total_len, dtype=torch.int32, device=device)
+        prefix_lens = torch.tensor(
+            [prefix_len, prefix_len], dtype=torch.int32, device=device
+        )
+
+        for lq, lv in (
+            (80, 80),
+            (128, 128),
+            (192, 192),
+            (256, 256),
+            (512, 512),
+            (576, 512),
+        ):
+            k_buf = torch.randn((total_len, H_KV, lq), dtype=dtype, device=device) * 0.2
+            v_buf = torch.randn((total_len, H_KV, lv), dtype=dtype, device=device) * 0.2
+            q_ext = torch.randn((n_ext, H_Q, lq), dtype=dtype, device=device) * 0.2
+            k_ext = torch.cat(
+                [k_buf[i * seq_len + prefix_len : (i + 1) * seq_len] for i in range(B)],
+                dim=0,
+            )
+            v_ext = torch.cat(
+                [v_buf[i * seq_len + prefix_len : (i + 1) * seq_len] for i in range(B)],
+                dim=0,
+            )
+
+            o_ref = torch.empty((n_ext, H_Q, lv), dtype=dtype, device=device)
+            extend_attention_fwd_torch(
+                q_ext,
+                k_ext,
+                v_ext,
+                o_ref,
+                k_buf,
+                v_buf,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                -1,
+            )
+
+            o_ext = torch.empty_like(o_ref)
+            extend_attention_fwd(
+                q_ext,
+                k_ext,
+                v_ext,
+                o_ext,
+                k_buf,
+                v_buf,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                None,
+                True,
+                None,
+                ext_len,
+                1.0,
+                1.0,
+            )
+            torch.testing.assert_close(o_ext, o_ref, rtol=1e-3, atol=1e-3)
+
+            o_uni = torch.empty_like(o_ref)
+            extend_attention_fwd_unified(
+                q_ext,
+                o_uni,
+                k_buf,
+                v_buf,
+                1.0,
+                1.0,
+                qo_indptr,
+                u_kv_indptr,
+                u_kv_indices,
+                prefix_lens,
+                ext_len,
+            )
+            torch.testing.assert_close(o_uni, o_ref, rtol=1e-3, atol=1e-3)
+
+            o_dense = torch.empty_like(o_ref)
+            dense_prefill_attention_fwd(
+                q_ext,
+                k_buf,
+                v_buf,
+                o_dense,
+                qo_indptr,
+                u_kv_indptr,
+                ext_len,
+            )
+            torch.testing.assert_close(o_dense, o_ref, rtol=1e-3, atol=1e-3)
 
     def test_extend_attention_triton37_lq576_n32(self):
         from sglang.kernels.ops.attention import extend_attention as ea

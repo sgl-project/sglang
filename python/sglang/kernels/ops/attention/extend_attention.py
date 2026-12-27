@@ -49,13 +49,17 @@ except (AttributeError, ValueError):
 _is_triton_ge_37 = _triton_version_parts >= (3, 7)
 
 
-def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
+def _get_block_sizes_for_extend_attention(
+    Lq: int, Lv: int, dtype: torch.dtype | None = None
+):
     """
     Get block sizes and configuration for extend attention kernels.
 
     Args:
         Lq: Query head dimension
         Lv: Value head dimension
+        dtype: Optional tensor dtype used to bound tile shared memory for
+            wider dtypes such as float32.
 
     Returns:
         tuple: (BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps)
@@ -141,6 +145,23 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
         else:
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
+
+        # Wider dtypes (e.g., float32) double tile shared memory relative to the
+        # fp16/bf16 defaults above. Halve the larger tile dimension until Q (+ Qpe),
+        # K/V, and the score tile fit within the device's opt-in shared memory limit
+        # (down to Triton's 16x16 tl.dot minimum).
+        if dtype is not None and dtype.itemsize > 2:
+            smem_limit = arch.smem_per_block_optin
+            elem_bytes = dtype.itemsize
+            while (
+                BLOCK_M * (BLOCK_DMODEL + BLOCK_DPE)
+                + BLOCK_N * max(BLOCK_DMODEL, BLOCK_DV)
+                + BLOCK_M * BLOCK_N
+            ) * elem_bytes > smem_limit and (BLOCK_M > 16 or BLOCK_N > 16):
+                if BLOCK_N >= BLOCK_M and BLOCK_N > 16:
+                    BLOCK_N //= 2
+                else:
+                    BLOCK_M //= 2
 
         num_warps = 4 if Lq <= 64 else 8
 
@@ -1121,7 +1142,7 @@ def extend_attention_fwd(
 
     # Get block sizes and configuration for the generic fallback.
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
+        _get_block_sizes_for_extend_attention(Lq, Lv, dtype=q_extend.dtype)
     )
 
     USE_CUSTOM_MASK = custom_mask is not None
@@ -1682,7 +1703,7 @@ def extend_attention_fwd_unified(
 
     # Get block sizes and configuration
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
+        _get_block_sizes_for_extend_attention(Lq, Lv, dtype=q.dtype)
     )
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
@@ -2207,7 +2228,7 @@ def dense_prefill_attention_fwd(
     # Shares the extend-attention tables: same head dims, same archs, and the
     # 192/128 K3 entry is the shape this path exists to serve.
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
-        _get_block_sizes_for_extend_attention(Lq, Lv)
+        _get_block_sizes_for_extend_attention(Lq, Lv, dtype=q.dtype)
     )
     assert BLOCK_DMODEL + BLOCK_DPE >= Lq, (
         f"tile {BLOCK_DMODEL}+{BLOCK_DPE} cannot cover head dim {Lq}"
