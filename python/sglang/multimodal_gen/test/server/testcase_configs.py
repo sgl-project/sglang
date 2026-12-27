@@ -34,8 +34,8 @@ from sglang.multimodal_gen.registry import (
     get_model_info,
     get_pipeline_config_classes,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.test_utils import (
     SGL_TEST_FILES_CI_DATA_REPO,
     SGL_TEST_FILES_CI_DATA_REVISION,
@@ -781,6 +781,9 @@ COSMOS3_NANO_CI_sampling_params = DiffusionSamplingParams(
         "num_inference_steps": 35,
         "seed": 0,
         "max_sequence_length": 128,
+        # Exercise the default lossless serving path (ragged batched CFG matches
+        # the golden at >46 dB PSNR / >0.9999 SSIM).
+        "quality": "lossless",
         "extra_args": {
             "guardrails": False,
             "use_resolution_template": False,

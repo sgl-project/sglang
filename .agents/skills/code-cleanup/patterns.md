@@ -395,8 +395,9 @@ Not this pattern: a path later architectures support, verified against the libra
 kept FlashInfer KDA at `>= 10`); a `not is_blackwell()` site whose `is_sm(9)` rewrite would
 change HIP or MUSA (#48399 left `single_batch_overlap.py`); `is_cuda()`, which is also true
 on CUDA-compatible out-of-tree platforms (RFC #42173); SM count, a runtime query.
-Proof: write the gate as a pure function of the capability tuple and unit-test it on CPU
-across families (#35361); patch `current_arch` in tests (#48399).
+Proof: keep the gate as a pure function of the capability tuple and verify it across
+families with existing tests or a local probe (add a new CPU unit test only if it meets
+`unit-test-admission.md`, never single-hardware gates in `base-a-test-cpu`).
 Examples: #45112, #48399, #48366, #35361, #18750, #28486, #47782.
 
 **D2. A gate decides whether a kernel applies; a contract violation raises.**

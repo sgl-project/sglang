@@ -108,22 +108,6 @@ class ExaClient(SearchClient):
             payload["contents"] = {"highlights": True}
         return payload
 
-    def _search_payload(
-        self,
-        query: str,
-        *,
-        num_results: int | None = None,
-        domains: list[str] | None = None,
-        exclude_domains: list[str] | None = None,
-    ) -> dict[str, Any] | None:
-        filters = resolve_domain_filters(domains, exclude_domains)
-        if filters is None:
-            return None
-        allowed, excluded = filters
-        return self._build_search_payload(
-            query, num_results=num_results, allowed=allowed, excluded=excluded
-        )
-
     def _contents_payload(self, urls: list[str]) -> dict[str, Any]:
         payload: dict[str, Any] = {"urls": urls, "text": True}
         if self.config.include_highlights:

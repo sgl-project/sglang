@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
 from sglang.srt.managers.utils import make_abort_req
@@ -13,6 +15,7 @@ from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
     evict_from_tree_cache,
+    holds_kv_resources,
     release_kv_cache,
 )
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -24,7 +27,6 @@ if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
-    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
@@ -89,7 +91,6 @@ class RequestRetirer:
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.update_finish_state()
         self.release(req, checkpoint=False)
-        # Like `find_active_slot`, the detached request also leaves its session.
         if req.session is not None and req.session.streaming:
             req.session = None
         self.stream_output([req], req.return_logprob)
@@ -103,6 +104,10 @@ class RequestRetirer:
         self.sampling_params_pool.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
+            if req.session is not None and req.session.streaming:
+                # Returning a failed loan detaches its slot. A subsequent tree
+                # insert would bypass the session's history sharing policy.
+                checkpoint = False
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
             if not checkpoint:
                 self.tree_cache.finish(
@@ -114,13 +119,38 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
+        # The terminal outcome belongs to the append even when it has no row.
+        # Returning a row for a retry never passes this boundary.
+        if req.session is not None and req.session.streaming:
+            if isinstance(req.finished_reason, FINISH_ABORT):
+                req.session.abort_req(req)
+            elif req.finished_reason is not None:
+                req.session.finish_req(req)
+
     def retract(self, req: Req, *, evict_for_req_count: int, offload_kv: bool) -> bool:
-        """Free a retracted request's memory without a checkpoint and reset it
-        for re-admission; return whether it can resume. Also evicts tree cache
-        for `evict_for_req_count` requests' next decode steps."""
+        """Release the row, make room for pending decode steps and report resumability."""
+        self._prepare_retraction(req)
+        action = self._prepare_resume(req=req, offload_kv=offload_kv)
+        self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
+        if action is RetractionAction.RESTART_GENERATION:
+            req.discard_unsent_output()
+        req.reset_for_retract()
+        return action is not RetractionAction.ABORT
+
+    def retract_to_abort(
+        self, req: Req, *, reason: FINISH_ABORT, evict_for_req_count: int
+    ) -> None:
+        # The caller sends the abort after filtering the batch. No backup is needed.
+        if not isinstance(req.to_finish, FINISH_ABORT):
+            req.request_finish(reason)
+        self._prepare_retraction(req)
+        self._release_for_retraction(req, evict_for_req_count=evict_for_req_count)
+        req.reset_for_retract()
+
+    def _prepare_retraction(self, req: Req) -> None:
         if req.beam_group is not None:
             # Before the leader's release: the member rows are found through its
             # lockstep allocated length.
@@ -134,38 +164,70 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
-        # PD decode backs the KV up to host to restore it without recompute; a caller
-        # that will rebootstrap passes offload_kv=False to skip the copy.
-        if get_disagg().disaggregation_mode != "decode":
-            resumable = req.resumable_by_reprefill
-        elif offload_kv:
+        if req.eviction_request is not None and not isinstance(
+            req.finished_reason, FINISH_ABORT
+        ):
+            # Attention-eviction sessions cannot replay evicted history after retract;
+            # mark finished_reason as FINISH_ABORT without clearing a pending
+            # req.to_finish abort reason set by retract_to_abort during OOM handling.
+            abort_reason = (
+                req.to_finish
+                if isinstance(req.to_finish, FINISH_ABORT)
+                else FINISH_ABORT(
+                    "Attention-eviction sessions cannot replay shortened history after "
+                    "retraction. Close this episode and reduce admitted concurrency.",
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            )
+            req.finish_outside_step(abort_reason)
+
+    def _prepare_resume(self, *, req: Req, offload_kv: bool) -> RetractionAction:
+        # A cancellation can arrive just before memory pressure forces a
+        # retraction. It must not start another prefill or a host backup.
+        if isinstance(req.to_finish, FINISH_ABORT):
+            return RetractionAction.ABORT
+        disagg = get_disagg()
+        if disagg.disaggregation_mode != "decode":
+            action = req.reprefill_action()
+            if (
+                action is RetractionAction.RESTART_GENERATION
+                and not req.try_restore_grammar()
+            ):
+                return RetractionAction.ABORT
+            return action
+
+        # Both restore paths need the last output as the next decode input.
+        if offload_kv:
             resumable = backup_kv_cache(
                 req,
                 self.tree_cache,
                 self.tree_cache.req_to_token_pool,
                 self.tree_cache.token_to_kv_pool_allocator,
-                get_disagg().disaggregation_decode_retraction_backup,
+                disagg.disaggregation_decode_retraction_backup,
             )
         else:
             resumable = req.resumable_by_rebootstrap
+        return RetractionAction.KEEP_OUTPUT if resumable else RetractionAction.ABORT
+
+    def _release_for_retraction(self, req: Req, *, evict_for_req_count: int) -> None:
+        if req.eviction_request is not None and req.session is not None:
+            req.session.abort_eviction(req)
         # TODO (csy): for preempted requests, we may want to insert into the tree
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
 
-        req.reset_for_retract()
-        return resumable
-
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
-        """Abort a retracted request that will not be requeued. Not finished in place:
-        a step launched before the retraction may still carry it and report it again."""
+        """Send the abort without finishing a row that an in-flight step still holds."""
         _leave_owner_list(req)
         record_exit(req, "abort_retracted")
         # retract kept the penalty index for the re-admission.
         self.sampling_params_pool.release(req)
         self._detach(req)
+        if req.session is not None and req.session.streaming:
+            req.session.abort_req(req)
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         self.beam_coordinator.retire_group(req)
@@ -202,7 +264,8 @@ class RequestRetirer:
         req.release_mm_inputs_on_abort()
         if req.session is not None:
             if req.session.streaming:
-                req.session.abort_req()
+                if req.eviction_request is not None:
+                    req.session.abort_eviction(req)
             elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
                 req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
