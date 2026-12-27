@@ -564,13 +564,26 @@ class ErgoOutputParser:
         self._consume(ids, segs)
         self._finish(segs)
         if is_str and segs and segs[-1][0] in ("reasoning", "content"):
-            k, txt = segs[-1]
-            cut = txt.find(m, max(0, len(txt) - (tail + len(m) - 1)))
-            if cut != -1:
-                cut += len(m) if keep_matched_stop else 0
-                segs[-1:] = [(k, txt[:cut])] if cut else []
-                sp = self._spans[-1]
-                self._spans[-1:] = [[x for x in sp if x[0] < cut]] if cut else []
+            # The scheduler decodes over invisible reasoning boundaries.
+            remaining = tail + len(m) - 1
+            suffix = []
+            for kind, text in reversed(segs):
+                if kind == "tool_call" or not remaining:
+                    break
+                suffix.append(text[-remaining:])
+                remaining -= len(suffix[-1])
+            text = "".join(reversed(suffix))
+            hit = text.find(m)
+            if hit != -1:
+                trim = len(text) - hit - (len(m) if keep_matched_stop else 0)
+                while trim and len(segs[-1][1]) <= trim:
+                    trim -= len(segs.pop()[1])
+                    self._spans.pop()
+                if trim:
+                    k, txt = segs[-1]
+                    cut = len(txt) - trim
+                    segs[-1] = (k, txt[:cut])
+                    self._spans[-1] = [x for x in self._spans[-1] if x[0] < cut]
         return _build_delta(segs)
 
     def _release_pending(self) -> list[int]:
