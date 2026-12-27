@@ -109,6 +109,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    PREFILL_TOKENS = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -197,11 +198,6 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
         }
-        self.dispatching = dispatch_lookup[self.load_balance_method]
-        self.refresh_load_budget_on_dispatch = self.load_balance_method in (
-            LoadBalanceMethod.TOTAL_REQUESTS,
-            LoadBalanceMethod.TOTAL_TOKENS,
-        )
 
         parallel = get_parallel()
         self.launch_dp_size: int = parallel.num_dp_ranks
@@ -226,11 +222,21 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
         )
+        if self.load_balance_method == LoadBalanceMethod.PREFILL_TOKENS:
+            from sglang.srt.managers.prefill_tokens_lb import bind_controller
+
+            bind_controller(self)
+        else:
+            self.dp_budget = DPBudget(self.launch_dp_size)
+            self.dispatching = dispatch_lookup[self.load_balance_method]
+            self.refresh_load_budget_on_dispatch = self.load_balance_method in (
+                LoadBalanceMethod.TOTAL_REQUESTS,
+                LoadBalanceMethod.TOTAL_TOKENS,
+            )
         self._last_refresh_time = 0.0
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
