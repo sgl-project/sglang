@@ -19,6 +19,7 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -38,18 +39,6 @@ def _forward_batch(*, contains_mm_inputs, input_ids):
         replace_positions=torch.tensor([1, 3]),
         contains_mm_inputs=Mock(return_value=contains_mm_inputs),
     )
-
-
-def _qwen3_vl(language_model):
-    model = object.__new__(Qwen3VLForConditionalGeneration)
-    model.__dict__.update(
-        is_mrope_enabled=False,
-        language_model_only=False,
-        model=language_model,
-        capture_aux_hidden_states=False,
-        pp_group=SimpleNamespace(is_last_rank=False),
-    )
-    return model
 
 
 def _runner(*, first_rank=True, **model_flags):
@@ -76,21 +65,36 @@ class TestVLMEmbedOverrides(CustomTestCase):
         self.assertEqual(runner._extend_forward_kwargs(batch, None), {})
 
     def test_text_only_input_embeds_reach_language_model(self):
-        language_model = Mock(return_value="hidden")
-        model = _qwen3_vl(language_model)
-        forward_batch = _forward_batch(contains_mm_inputs=False, input_ids=None)
-        input_embeds = torch.zeros(4, HIDDEN)
+        for model_cls in (
+            Qwen3VLForConditionalGeneration,
+            Qwen4ExpForConditionalGeneration,
+        ):
+            with self.subTest(model_cls=model_cls.__name__):
+                language_model = Mock(return_value="hidden")
+                language_model.last_hc_hidden_states = None
+                model = object.__new__(model_cls)
+                model.__dict__.update(
+                    is_mrope_enabled=False,
+                    language_model_only=False,
+                    model=language_model,
+                    capture_aux_hidden_states=False,
+                    pp_group=SimpleNamespace(is_last_rank=False),
+                )
+                forward_batch = _forward_batch(contains_mm_inputs=False, input_ids=None)
+                input_embeds = torch.zeros(4, HIDDEN)
 
-        out = model.forward(
-            input_ids=torch.arange(4),
-            positions=torch.arange(4),
-            forward_batch=forward_batch,
-            input_embeds=input_embeds,
-        )
+                out = model.forward(
+                    input_ids=torch.arange(4),
+                    positions=torch.arange(4),
+                    forward_batch=forward_batch,
+                    input_embeds=input_embeds,
+                )
 
-        self.assertEqual(out, "hidden")
-        self.assertIs(language_model.call_args.kwargs["input_embeds"], input_embeds)
-        forward_batch.contains_mm_inputs.assert_not_called()
+                self.assertEqual(out, "hidden")
+                self.assertIs(
+                    language_model.call_args.kwargs["input_embeds"], input_embeds
+                )
+                forward_batch.contains_mm_inputs.assert_not_called()
 
     def test_request_with_both_input_embeds_and_media_is_rejected(self):
         manager = TokenizerManager.__new__(TokenizerManager)

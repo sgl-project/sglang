@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -19,6 +20,7 @@ from sglang.srt.utils.network import NetworkAddress
 logger = logging.getLogger(__name__)
 
 _MAX_PENDING_PREFLIGHTS = 64
+_PENDING_PREFLIGHT_TTL_SECONDS = 300.0
 
 
 @dataclass(slots=True, kw_only=True)
@@ -29,7 +31,7 @@ class WeightExporter:
     get_model_path: Callable[[], str]
     get_model: Callable[[], Any]
     _weights_send_group: dict = field(default_factory=dict)
-    _weight_layout_preflights: dict[tuple[str, str, int, int, str, str], None] = field(
+    _weight_layout_preflights: dict[tuple[str, str, int, int, str, str], float] = field(
         default_factory=dict
     )
 
@@ -71,23 +73,37 @@ class WeightExporter:
             or not group_name
             or group_rank != 0
             or world_size != 2
-            or backend != "nccl"
+            or backend not in ("nccl", "hccl")
         ):
             return False, "Invalid NCCL transfer group for weight layout preflight."
         key = (master_address, ports, group_rank, world_size, group_name, backend)
         self._weight_layout_preflights.pop(key, None)
         local_digest = ordered_weight_layout_digest(self.get_model())
-        actual = parallel.tp_group.all_gather_object(local_digest)
+        gathered = parallel.tp_group.all_gather_object((local_digest, time.monotonic()))
+        actual = [digest for digest, _ in gathered]
         if actual != expected:
             return False, (
                 "Seed and receiver have different ordered NCCL weight layouts. "
                 "Start a seed with matching model weights and SGLang code."
             )
+        # Use rank 0's monotonic timestamp so every TP rank prunes identically.
+        now = gathered[0][1]
         pending = self._weight_layout_preflights
-        # A rank-local deadline could expire on only some TP ranks.
+        expired = [
+            pending_key
+            for pending_key, created_at in pending.items()
+            if now - created_at >= _PENDING_PREFLIGHT_TTL_SECONDS
+        ]
+        for pending_key in expired:
+            del pending[pending_key]
+        # Reject new preflights at capacity rather than evicting an already-
+        # approved receiver that may be entering build_group().
         if len(pending) >= _MAX_PENDING_PREFLIGHTS:
-            del pending[next(iter(pending))]
-        pending[key] = None
+            return (
+                False,
+                "Too many pending NCCL weight layout preflights; retry later.",
+            )
+        pending[key] = now
         return True, "NCCL weight layouts match."
 
     def init_weights_send_group_for_remote_instance(

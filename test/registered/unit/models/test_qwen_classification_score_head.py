@@ -101,6 +101,7 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                         model_path="original",
                         revision=None,
                         quantization=None,
+                        hf_config=model.config,
                     ),
                     custom_weight_loaders={},
                     get_model=lambda: model,
@@ -139,6 +140,25 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                         "checkpoint", "auto"
                     )
                     self.assertTrue(success, message)
+                    with (
+                        get_parallel().override(pp_rank=0, tp_rank=0),
+                        patch(
+                            "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+                        ),
+                    ):
+                        success, message = updater.update_weights_from_tensor(
+                            [("score.bias", self.bias)], load_format="direct"
+                        )
+                    self.assertTrue(success, message)
+                    torch.testing.assert_close(model.score.bias, self.bias)
+
+                    # A failed full reload restores the original bias-free disk
+                    # checkpoint, not the live online tensor update.
+                    success, message = updater.update_weights_from_disk(
+                        "broken", "auto"
+                    )
+                    self.assertFalse(success)
+                    self.assertIn("Rolled back to original weights", message)
                 self.assertIs(model.score.bias, bias_param)
                 torch.testing.assert_close(
                     model.score(self.hidden), fresh.score(self.hidden)
@@ -159,6 +179,7 @@ class TestQwenClassificationScoreHead(CustomTestCase):
             ({"score.weight": weight_info, "score.bias": None}, False),
         ):
             with self.subTest(metadata=metadata):
+                model.load_weights([("score.bias", self.bias)])
                 transfer_engine = Mock()
                 transfer_engine.batch_transfer_sync_read.return_value = 0
                 with patch(
@@ -183,6 +204,7 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                     )
                 else:
                     transfer_engine.batch_transfer_sync_read.assert_not_called()
+                    torch.testing.assert_close(model.score.bias, self.bias)
 
     def test_legacy_nccl_seed_is_rejected_before_group_build(self):
         model = _build(*_CASES[0])
@@ -247,6 +269,65 @@ class TestQwenClassificationScoreHead(CustomTestCase):
             save_file({"score.bias": self.bias}, shard)
             with self.assertRaisesRegex(ValueError, "score.weight"):
                 loader._load_sharded_state_files(model, config, directory, {})
+
+    def test_sharded_rollback_preserves_live_bias_on_failed_filtered_reload(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch(
+                "sglang.srt.model_loader.loader._checkpoint_shard_rank", return_value=0
+            ),
+        ):
+            shard = Path(directory) / "model-rank-0-part-0.safetensors"
+            save_file({"score.weight": self.weight}, shard)
+            model = _build(*_CASES[0])
+            model._sharded_padded_weights = {}
+            model.load_weights(
+                [("score.weight", self.weight), ("score.bias", self.bias)]
+            )
+            updater = WeightUpdater(
+                tp_rank=0,
+                device="cpu",
+                gpu_id=0,
+                model_config=SimpleNamespace(
+                    dtype=torch.float32,
+                    model_path=directory,
+                    revision=None,
+                    quantization=None,
+                    hf_config=model.config,
+                    is_lm_only=False,
+                ),
+                custom_weight_loaders={},
+                get_model=lambda: model,
+                update_model_fields=lambda *args, **kwargs: None,
+                recapture_cuda_graph=lambda: None,
+                get_model_runner=lambda: SimpleNamespace(
+                    load_config=LoadConfig(load_format="sharded_state")
+                ),
+            )
+            with (
+                get_context().override_server_args(),
+                patch(
+                    "sglang.srt.model_executor.model_runner_components.weight_updater.get_available_gpu_memory",
+                    return_value=0,
+                ),
+                patch.object(
+                    DefaultModelLoader,
+                    "_get_weights_iterator",
+                    return_value=iter(
+                        [
+                            ("score.bias", -self.bias),
+                            ("score.weight", self.weight[:, :1]),
+                        ]
+                    ),
+                ),
+            ):
+                success, message = updater.update_weights_from_disk(
+                    "broken", "auto", weight_name_filter=lambda _: True
+                )
+            self.assertFalse(success)
+            self.assertIn("Rolled back to original weights", message)
+            torch.testing.assert_close(model.score.bias, self.bias)
+            torch.testing.assert_close(model.score.weight, self.weight)
 
 
 if __name__ == "__main__":

@@ -2792,6 +2792,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         forward_batch: ForwardBatch,
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        input_embeds: Optional[torch.Tensor] = None,
     ):
         output = super().forward(
             input_ids=input_ids,
@@ -2799,6 +2800,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             forward_batch=forward_batch,
             get_embedding=get_embedding,
             pp_proxy_tensors=pp_proxy_tensors,
+            input_embeds=input_embeds,
         )
         hc_hidden_states = self.model.last_hc_hidden_states
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):

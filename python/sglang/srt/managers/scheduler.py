@@ -4486,7 +4486,7 @@ class Scheduler(
             )
             if draft_config is not None and any(
                 arch in ("Qwen3_5ForCausalLMMTP", "Qwen4ExpForCausalLMMTP")
-                for arch in draft_config.hf_config.architectures
+                for arch in (draft_config.hf_config.architectures or ())
             ):
                 self._reject_bad_request(
                     req,

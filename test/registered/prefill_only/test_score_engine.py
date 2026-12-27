@@ -28,10 +28,11 @@ from sglang.srt.entrypoints.engine import Engine
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST, CustomTestCase
 
-register_cuda_ci(est_time=113, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=153, stage="extra-a", runner_config="1-gpu-small")
 
 _CAUSAL_LM_MODEL = os.environ.get("TEST_MODEL_NAME", DEFAULT_SMALL_MODEL_NAME_FOR_TEST)
 _SEQCLS_MODEL = os.environ.get("TEST_CLASSIFICATION_BASE_MODEL", "Qwen/Qwen3-0.6B")
+_QWEN35_MODEL = os.environ.get("TEST_QWEN35_MODEL", "Qwen/Qwen3.5-0.8B")
 _PLACEHOLDER = 50
 
 
@@ -317,8 +318,12 @@ class TestCausalLMScoring(CustomTestCase):
 
 
 class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
-    MODEL = "Qwen/Qwen3.5-0.8B"
-    REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+    MODEL = _QWEN35_MODEL
+    REVISION = (
+        None
+        if os.path.isdir(_QWEN35_MODEL)
+        else "2fc06364715b967f1860aea9cf38778875588b17"
+    )
 
     @classmethod
     def setUpClass(cls):
@@ -330,7 +335,9 @@ class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
             disable_cuda_graph=True,
             disable_prefill_cuda_graph=True,
             context_length=1024,
+            mem_fraction_static=0.2,
         )
+        cls.addClassCleanup(torch.cuda.empty_cache)
         cls.addClassCleanup(cls.engine.shutdown)
 
     def test_token_embedding_override_matches_replacement_prompt(self):
@@ -344,12 +351,16 @@ class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
         (replacement,) = ids(" Germany")
         (paris,) = ids(" Paris")
         (berlin,) = ids(" Berlin")
-        shard = hf_hub_download(
-            self.MODEL,
-            "model.safetensors-00001-of-00001.safetensors",
-            revision=self.REVISION,
-            local_files_only=True,
-        )
+        shard_name = "model.safetensors-00001-of-00001.safetensors"
+        if os.path.isdir(self.MODEL):
+            shard = os.path.join(self.MODEL, shard_name)
+        else:
+            shard = hf_hub_download(
+                self.MODEL,
+                shard_name,
+                revision=self.REVISION,
+                local_files_only=True,
+            )
         with safe_open(shard, framework="pt", device="cpu") as checkpoint:
             embedding = checkpoint.get_slice(
                 "model.language_model.embed_tokens.weight"

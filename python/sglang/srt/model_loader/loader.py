@@ -3890,9 +3890,13 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         client_ptr_list = []
         client_len_list = []
         optional_keys = getattr(model, "optional_state_dict_keys", ())
+        zero_missing_keys = set(getattr(model, "zero_missing_disk_weights", ()))
+        missing_zero_tensors = []
         for name, tensor in model.named_parameters():
             if name not in seed_transfer_engine_weight_info:
                 if name in optional_keys:
+                    if name in zero_missing_keys:
+                        missing_zero_tensors.append(tensor)
                     continue
                 logger.error(f"Cannot find weight info for {name}.")
                 return False
@@ -3936,6 +3940,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         if ret < 0:
             logger.error(f"batch transfer failed, error: {ret}")
             return False
+
+        with torch.no_grad():
+            for tensor in missing_zero_tensors:
+                tensor.zero_()
 
         post_load_weights(model)
 
@@ -4030,6 +4038,10 @@ class RemoteModelLoader(BaseModelLoader):
             param_data.copy_(tensor)
             state_dict.pop(key)
         _raise_on_missing_state_keys(model, state_dict)
+        with torch.no_grad():
+            for name in getattr(model, "zero_missing_disk_weights", ()):
+                if name in state_dict:
+                    state_dict[name].zero_()
 
         post_load_weights(model)
 

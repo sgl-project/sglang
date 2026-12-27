@@ -245,7 +245,11 @@ class WeightUpdater:
         weight_name_filter: Optional[Callable[[str], bool]] = None,
         recapture_cuda_graph: bool = False,
     ) -> tuple[bool, str]:
-        """Update engine weights in-place from the disk."""
+        """Update engine weights in-place from the disk.
+
+        A failed full reload restores the previous disk checkpoint, not a
+        snapshot of live weights modified by online updates.
+        """
         assert_weight_cache_inactive("update_weights_from_disk")
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
@@ -358,11 +362,6 @@ class WeightUpdater:
                             rollback_loader,
                         )
                         if weight_name_filter is not None:
-                            # The original checkpoint may omit a bias that the
-                            # failed update already overwrote.
-                            with torch.no_grad():
-                                for name, weight in optional_weights.items():
-                                    model.get_parameter(name).copy_(weight)
                             # a partial restore cannot repair an earlier invalid load
                             model._weights_invalid_error = previous_error
                     else:
@@ -370,6 +369,12 @@ class WeightUpdater:
                             False,
                             f"{message} Original loader has no disk rollback image.",
                         )
+                    if weight_name_filter is not None:
+                        # The original checkpoint may omit a bias that the
+                        # failed update already overwrote or rollback zeroed.
+                        with torch.no_grad():
+                            for name, weight in optional_weights.items():
+                                model.get_parameter(name).copy_(weight)
                 except Exception as rollback_error:
                     message = f"{message} Rollback failed: {rollback_error}."
                     model._weights_invalid_error = message

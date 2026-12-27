@@ -32,7 +32,7 @@ class TestSendWeightsToRemoteInstance(CustomTestCase):
         )
         peer_digest = ordered_weight_layout_digest(peer)
         group = SimpleNamespace(
-            all_gather_object=lambda value: [value, peer_digest],
+            all_gather_object=lambda value: [value, (peer_digest, 0.0)],
         )
         local_digest = ordered_weight_layout_digest(model)
         transfer = dict(
@@ -108,6 +108,57 @@ class TestSendWeightsToRemoteInstance(CustomTestCase):
             success, _ = init(**transfer)
             self.assertFalse(success)
             open_group.assert_called_once()
+
+    def test_nccl_preflight_rejects_when_pending_table_is_full(self):
+        model = torch.nn.Linear(2, 1)
+        model.optional_state_dict_keys = ("bias",)
+        exporter = WeightExporter(
+            tp_rank=0,
+            tp_size=1,
+            gpu_id=0,
+            get_model_path=lambda: "",
+            get_model=lambda: model,
+        )
+        digest = [ordered_weight_layout_digest(model)]
+        base = dict(
+            master_address="127.0.0.1",
+            ports="29500",
+            group_rank=0,
+            world_size=2,
+            backend="nccl",
+        )
+        now = [100.0]
+        module = "sglang.srt.model_executor.model_runner_components.weight_exporter"
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(
+                tp_group=SimpleNamespace(all_gather_object=lambda value: [value])
+            ),
+            patch(f"{module}.time.monotonic", side_effect=lambda: now[0]),
+        ):
+            for idx in range(64):
+                ok, msg = exporter.check_remote_weight_layout(
+                    digest, group_name=f"g{idx}", **base
+                )
+                self.assertTrue(ok, msg)
+            ok, msg = exporter.check_remote_weight_layout(
+                digest, group_name="g64", **base
+            )
+            self.assertFalse(ok)
+            self.assertIn("Too many pending", msg)
+            self.assertIn(
+                ("127.0.0.1", "29500", 0, 2, "g0", "nccl"),
+                exporter._weight_layout_preflights,
+            )
+            now[0] += 300.0
+            ok, msg = exporter.check_remote_weight_layout(
+                digest, group_name="g64", **base
+            )
+            self.assertTrue(ok, msg)
+            self.assertEqual(
+                list(exporter._weight_layout_preflights),
+                [("127.0.0.1", "29500", 0, 2, "g64", "nccl")],
+            )
 
     def test_send_before_group_init_reports_failure(self):
         """Sending weights for a group that was never initialized must return a

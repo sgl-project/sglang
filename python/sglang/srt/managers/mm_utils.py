@@ -929,7 +929,10 @@ def prepare_mm_inputs(
 
             # The model runner leaves token embedding overrides of multimodal
             # batches here for models with applies_embed_overrides_in_mm_embedding.
-            if forward_batch.replace_embeds is not None:
+            if (
+                forward_batch.replace_embeds is not None
+                and forward_batch.replace_positions is not None
+            ):
                 input_embeds[forward_batch.replace_positions] = (
                     forward_batch.replace_embeds.to(input_embeds.dtype)
                 )

@@ -298,6 +298,7 @@ def _case_embed_overrides_co_batched_with_images():
         forward_mode=ForwardMode.EXTEND,
         contains_mm_inputs=lambda: True,
         mm_inputs=[mm, None],
+        rids=None,
         extend_prefix_lens_cpu=[0, 0],
         extend_seq_lens_cpu=[SEQ_LEN, SEQ_LEN],
         spec_algorithm=None,
