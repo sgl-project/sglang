@@ -1,7 +1,7 @@
 ---
 title: "Quantized KV Cache"
 metatags:
-    description: "SGLang quantized KV cache: FP8 E4M3/E5M2, FP4 E2M1 and Ascend INT8 formats, memory savings up to 3.56x, scaling factors, accuracy benchmarks."
+    description: "SGLang quantized KV cache: FP8 E4M3/E5M2, FP4 E2M1 and Ascend/Cambricon INT8 formats, memory savings up to 3.56x, scaling factors, accuracy benchmarks."
 ---
 Quantized KV cache reduces the memory footprint of key-value cache storage by using lower-precision data types (FP8, FP4 or INT8) instead of the default model precision in BF16. During autoregressive generation, LLMs cache previously computed key-value pairs to avoid redundant calculations. The KV cache typically consumes a significant portion of GPU memory, especially for long sequences.
 
@@ -52,7 +52,7 @@ needs dynamic INT8 QKV-A and Q-B projection weights, so a draft model with BF16
 weights needs `--speculative-draft-kv-cache-dtype bf16`. A draft that is not a
 DSA model cannot read the record and keeps its KV cache in the compute dtype.
 
-`--kv-cache-dtype int8` is rejected at startup on other platforms, for non-DSA
+`--kv-cache-dtype int8` is rejected at startup for non-DSA
 models and on arch35 NPUs (use `fp8_e4m3` there). The kernel reading the record
 takes a 64-wide RoPE, and the record keeps its RoPE in BF16 next to a BF16
 query, so a DSA model with another `qk_rope_head_dim` and a `--dtype` other
@@ -61,6 +61,15 @@ It is also rejected
 with `--dcp-size` above 1 (the DCP read of the packed record is wired for
 `fp8_e4m3` on arch35 only), with `--enable-dsa-cache-layer-split` and, like
 `fp8_e4m3` on arch35, with sparse KV offload, which has no packed-record path.
+
+### INT8 Format (Cambricon MLU)
+
+Use `--attention-backend mlu --kv-cache-dtype int8` with FP16 or BF16 models.
+
+- **MHA/GQA** requires matching K and V head dimensions. Each token stores one
+  FP32 scale per local KV head for K and another for V.
+- **Dense MLA** stores the compressed KV vector and its RoPE component together
+  with one FP32 scale per token.
 
 ### Platform-registered formats
 
@@ -74,27 +83,27 @@ To enable quantized KV cache, use the `--kv-cache-dtype` argument when launching
 
 ```bash Command
 # Enable FP8 E5M2 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-R1-0528 \
     --kv-cache-dtype fp8_e5m2 \
 
 # Enable FP8 E4M3 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-R1-0528 \
     --kv-cache-dtype fp8_e4m3 \
 
 # Enable NVFP4 FP4 E2M1 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path nvidia/DeepSeek-R1-0528-NVFP4 \
     --kv-cache-dtype nvfp4 \
 
 # Enable block-size-16 FP4 E2M1 KV cache
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path deepseek-ai/DeepSeek-R1-0528 \
     --kv-cache-dtype fp4_mx_block16 \
 
 # Enable INT8 KV cache for a DSA model on an Ascend A2 NPU
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path zai-org/GLM-5.2 \
     --kv-cache-dtype int8 \
 ```
@@ -106,7 +115,7 @@ On SM100, prefill can either consume packed NVFP4 directly or dequantize it into
 For native NVFP4 prefill and decode:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3.5-35B-A3B-FP8 \
     --tp-size 1 \
     --kv-cache-dtype nvfp4 \
@@ -117,7 +126,7 @@ python3 -m sglang.launch_server \
 For FP8 prefill backed by a temporary dequantization workspace, with native NVFP4 decode:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3.5-35B-A3B-FP8 \
     --tp-size 1 \
     --kv-cache-dtype nvfp4 \

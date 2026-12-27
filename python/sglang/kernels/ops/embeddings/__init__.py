@@ -35,3 +35,9 @@ register_op(
     spec.CUDA_ONLY,
     module="qwen4_ngram",
 )
+register_op(
+    "embeddings.packed_mean_pool",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="mean_pool",
+)

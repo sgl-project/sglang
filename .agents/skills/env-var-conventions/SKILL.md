@@ -1,6 +1,6 @@
 ---
 name: env-var-conventions
-description: Define, access, rename, consolidate or retire SGLang environment variables. Use for SGLANG_* keys, legacy SGL_* aliases, SRT descriptors in srt/environ.py, and preserving parser behavior in multimodal_gen/envs.py.
+description: Define, rename, or retire SGLANG_* env vars, SGL_* aliases, srt/environ.py, multimodal_gen/envs.py.
 ---
 
 # Environment Variables — Conventions

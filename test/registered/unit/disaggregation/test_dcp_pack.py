@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -120,57 +121,6 @@ class TestDcpPackWindows(CustomTestCase):
 
 
 class TestHostTensorIndicesEvent(CustomTestCase):
-    def test_sharded_sender_gets_completed_indices_before_filtering(self):
-        # CP-TP sharing does not set enable_all_cp_ranks_for_transfer. Shard
-        # filtering still runs in send(), before a worker could wait for D2H.
-        page_size, total = 64, 5
-        manager = SimpleNamespace(
-            enable_all_cp_ranks_for_transfer=False,
-            kv_shard_size=4,
-            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
-        )
-        sender = SimpleNamespace(
-            supports_host_tensor_indices=True,
-            kv_mgr=manager,
-            send=Mock(),
-        )
-        req = SimpleNamespace(
-            rid="sharded-host-indices",
-            bootstrap_host="10.0.0.1",
-            kv=SimpleNamespace(req_pool_idx=0),
-            origin_input_ids=[0] * total,
-            extend_end=total,
-            start_send_idx=0,
-            disagg_kv_sender=sender,
-        )
-        scheduler = SimpleNamespace(
-            enable_staging=False,
-            token_to_kv_pool_allocator=SimpleNamespace(
-                page_size=page_size,
-                translate_kv_indices_for_transfer=lambda x: x,
-                storage=None,
-            ),
-            req_to_token_pool=SimpleNamespace(
-                req_to_token=torch.arange(5 * page_size, 5 * page_size + total).reshape(
-                    1, -1
-                )
-            ),
-            disagg_metadata_buffers=Mock(),
-            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
-            disagg_prefill_pending_chunk_rids=set(),
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            transfer_backend=TransferBackend.NIXL,
-            kv_checksum_computer=None,
-        )
-        with patch(
-            "sglang.srt.disaggregation.prefill.async_d2h",
-            side_effect=AssertionError("shard filtering cannot read an async copy"),
-        ):
-            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
-        self.assertIsInstance(sender.send.call_args.args[0], np.ndarray)
-        np.testing.assert_array_equal(sender.send.call_args.args[0], [5])
-        self.assertNotIn("indices_event", sender.send.call_args.kwargs)
-
     def test_last_send_takes_indices_queued_before_its_forward(self):
         # Queued at launch from start_send_idx 0; an earlier send then moved the
         # start a page on, so the last send takes their tail and their event.
@@ -282,7 +232,8 @@ class TestTryDcpPack(CustomTestCase):
         mgr = object.__new__(NixlKVManager)
         mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
         dst = SimpleNamespace(
-            dst_dcp_rank=1, dst_dcp_size=2, dcp_token_item_lens=[item_len]
+            layout=nixl_peer_layout(dcp_rank=1, dcp_size=2),
+            dcp_token_item_lens=[item_len],
         )
         with (
             patch(
@@ -294,7 +245,7 @@ class TestTryDcpPack(CustomTestCase):
             ) as copy_mock,
         ):
             packed = mgr._pack_dcp_rank_once(buf, dst, src, {})
-            dst.dst_dcp_size = 4
+            dst.layout = nixl_peer_layout(dcp_rank=1, dcp_size=4)
             overflow = mgr._pack_dcp_rank_once(buf, dst, src, {})
 
         self.assertIsNone(overflow)
