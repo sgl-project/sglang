@@ -187,6 +187,30 @@ def test_other_launches_keep_their_split_counts(
     assert not split.get("T2") and not combine.get("T2")
 
 
+@pytest.mark.parametrize("lstages, lmin", [(0, 64), (4, 64), (3, 48)])
+@pytest.mark.parametrize(
+    "context_len, splits", [(None, 128), (131_072, 32), (500_000, 64)]
+)
+def test_load_pipeline_knobs_go_with_the_capped_splits(
+    monkeypatch, context_len, splits, lstages, lmin
+):
+    """The load-pipeline depth and its minimum of far tiles reach the split launch next
+    to the capped split count and do not change it; depth 0 passes neither."""
+    with (
+        envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.override(lstages),
+        envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN.override(lmin),
+    ):
+        (grid, split), (_, combine) = _verify_launches(
+            monkeypatch, 6, long_kv=True, context_len=context_len
+        )
+    assert grid == (6, HKV, splits)
+    assert split["SPLITS"] == combine["SPLITS"] == splits and split["T2"] is True
+    if lstages:
+        assert split["LSTAGES"] == lstages and split["LMIN"] == lmin
+    else:
+        assert "LSTAGES" not in split and "LMIN" not in split
+
+
 def test_backend_state_holds_the_context_length():
     model_runner = SimpleNamespace(
         is_draft_worker=False,

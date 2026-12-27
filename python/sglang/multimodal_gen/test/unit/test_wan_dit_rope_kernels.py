@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     set_forward_context,
 )
 from sglang.multimodal_gen.runtime.models.dits import wanvideo
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 def test_zero_scalar_reuses_singleton():
@@ -235,8 +236,8 @@ def test_qk_head_tables_support_arbitrary_head_groupings(group_sizes):
     ],
 )
 def test_rmsnorm_interleaved_rope_into_head_blocks_bit_exact_cuda(group_sizes):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+    if not (torch.cuda.is_available() and current_platform.is_cuda()):
+        pytest.skip("NVIDIA CUDA not available")
     from sglang.kernels.ops.diffusion import (
         fused_rmsnorm_interleaved_rope_,
         fused_rmsnorm_interleaved_rope_into_head_blocks,

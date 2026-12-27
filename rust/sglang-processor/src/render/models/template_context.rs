@@ -224,19 +224,21 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
-/// Decline when normalized `messages` or `tools` contain `-0` or an `f64`
-/// outside `i64::MIN..=u64::MAX` (`serde_json` coerces >64-bit JSON integers to
-/// floats, while Python keeps exact `int`). Run after message normalization and
-/// continuation splitting so ignored fields never trigger false declines.
-pub(super) fn decline_unrepresentable_numbers(
-    messages: &[Value],
-    tools: Option<&[Value]>,
-) -> Result<(), RenderError> {
-    if messages
+/// Whether messages or tools contain `-0` or `>64-bit` JSON numbers that
+/// `serde_json` cannot match with Python.
+pub(super) fn has_unrepresentable_raw_numbers(messages: &[Value], tools: Option<&[Value]>) -> bool {
+    messages
         .iter()
         .chain(tools.into_iter().flatten())
         .any(has_negative_zero_or_huge_int_float)
-    {
+}
+
+/// Decline when raw numbers or parsed tool-argument `-0` values cannot match Python.
+pub(super) fn decline_unrepresentable_numbers(
+    had_raw: bool,
+    messages: &[Value],
+) -> Result<(), RenderError> {
+    if had_raw || messages.iter().any(has_negative_zero) {
         return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     Ok(())
