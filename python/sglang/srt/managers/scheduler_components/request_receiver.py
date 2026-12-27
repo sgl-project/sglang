@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
+import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
@@ -33,7 +34,6 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     num_input_tokens,
-    request_batch_wire,
     sock_recv,
     tokenized_requests,
 )
@@ -44,10 +44,17 @@ from sglang.srt.managers.mm_utils import (
     unwrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
-from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
-    ShmTagExchange,
-    get_shm_exchange,
+from sglang.srt.managers.scheduler_components.request_frame import (
+    EMPTY_HEADER,
+    RequestHeader,
+    broadcast_req_frame,
+    is_shard_leader,
+    pp_peer_rank,
+    pp_recv_req_frame,
+    pp_send_req_frame,
+    req_broadcast_groups,
 )
+from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,
@@ -60,13 +67,11 @@ from sglang.srt.runtime_context import (
     is_control_broadcast_local,
     uses_multimodal_ipc,
 )
-from sglang.srt.utils import (
-    broadcast_pyobj,
-    point_to_point_pyobj,
-)
+from sglang.srt.utils import broadcast_pyobj
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.distributed.parallel_state import P2PWork
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -115,6 +120,24 @@ class SchedulerRequestReceiver:
     use_multimodal_ipc: bool = field(default_factory=lambda: uses_multimodal_ipc())
     batch_wire: Any = field(init=False)
     _broadcast_wire: dict[str, Any] = field(init=False)
+    last_header: Optional[RequestHeader] = field(default=None, init=False)
+
+    def send_pp_reqs(self, reqs: List) -> List[P2PWork]:
+        """Relay a stage's requests and frame header to the next PP stage."""
+        parallel = get_parallel()
+        if not is_shard_leader(parallel):
+            return []
+        header = self.last_header
+        assert header is not None, (
+            "last_header must be set by recv_requests before PP relay"
+        )
+        return pp_send_req_frame(
+            reqs,
+            header,
+            dst=pp_peer_rank(parallel, stage_delta=1),
+            group=parallel.world_group.cpu_group,
+            codec=RequestBatchWire if self.use_multimodal_ipc else pickle,
+        )
 
     def __post_init__(self) -> None:
         if self.use_multimodal_ipc:
@@ -166,7 +189,7 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
-        recv_reqs = self._pull_raw_reqs()
+        recv_reqs, header = self._pull_raw_reqs()
         if recv_reqs and not self.rust_server_mode:
             self._count_received(recv_reqs)
         # Drawn on the first stage's leader, before any other rank sees the requests.
@@ -181,55 +204,44 @@ class SchedulerRequestReceiver:
         if recv_reqs and self.mm_receiver is None:
             _drop_tokenized_input_text(recv_reqs)
 
-        recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+        recv_reqs = self._broadcast_reqs_across_ranks(
+            recv_reqs, local_reqs, header=header
+        )
 
         if get_parallel().pp_rank == 0 or self.use_multimodal_ipc:
             self.unwrap_pickle_wrapper(recv_reqs)
 
         return self._apply_mm_receiver(recv_reqs)
 
-    def _pull_raw_reqs(self) -> Optional[List]:
-        if get_parallel().pp_rank == 0:
-            if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
-                recv_reqs = []
+    def _pull_raw_reqs(self) -> tuple[Optional[List], RequestHeader]:
+        parallel = get_parallel()
+        if not is_shard_leader(parallel):
+            return None, EMPTY_HEADER
+        if parallel.pp_rank == 0:
+            recv_reqs = []
 
-                # Rust ringbuffer backend: drain the in-process ring fed by the
-                # embedded Rust TokenizerManager instead of a zmq socket. Same
-                # non-blocking, msgpack-decoded contract as the zmq path below.
-                if self.rust_server_mode:
-                    recv_reqs.extend(
-                        self.recv_from_tokenizer.drain(self.max_recv_per_poll)
-                    )
-                    return recv_reqs
+            # Rust ringbuffer backend: drain the in-process ring fed by the
+            # embedded Rust TokenizerManager instead of a zmq socket. Same
+            # non-blocking, msgpack-decoded contract as the zmq path below.
+            if self.rust_server_mode:
+                recv_reqs.extend(self.recv_from_tokenizer.drain(self.max_recv_per_poll))
+                return recv_reqs, RequestHeader(clock_ns=time.monotonic_ns())
 
-                while True:
-                    try:
-                        if self.recv_limit_reached(len(recv_reqs)):
-                            break
-                        recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
-                    except zmq.ZMQError:
+            while True:
+                try:
+                    if self.recv_limit_reached(len(recv_reqs)):
                         break
-                    recv_reqs.append(recv_req)
-            else:
-                recv_reqs = None
-        else:
-            if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
-                dp_offset = (
-                    get_parallel().attn_dp_rank
-                    * get_parallel().attn_cp_size
-                    * get_parallel().attn_tp_size
-                )
-                recv_reqs = point_to_point_pyobj(
-                    [],
-                    get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
-                    get_parallel().world_group.cpu_group,
-                    (get_parallel().pp_rank - 1) * get_parallel().tp_size + dp_offset,
-                    get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
-                    codec=self.batch_wire,
-                )
-            else:
-                recv_reqs = None
-        return recv_reqs
+                    recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    break
+                recv_reqs.append(recv_req)
+            return recv_reqs, RequestHeader(clock_ns=time.monotonic_ns())
+
+        return pp_recv_req_frame(
+            src=pp_peer_rank(parallel, stage_delta=-1),
+            group=parallel.world_group.cpu_group,
+            codec=self.batch_wire,
+        )
 
     def _count_received(self, recv_reqs: List) -> None:
         """Count the generation requests from a TokenizerManager that it
@@ -243,23 +255,30 @@ class SchedulerRequestReceiver:
                     self.received.add(num_input_tokens(req))
 
     def _broadcast_reqs_across_ranks(
-        self, recv_reqs: Optional[List], local_reqs: Optional[List] = None
+        self,
+        recv_reqs: Optional[List],
+        local_reqs: Optional[List] = None,
+        header: RequestHeader = EMPTY_HEADER,
     ) -> List:
         """local_reqs ride the work channel, which is scoped to the ranks
         sharing one waiting queue; the control channel fans out from global
         rank 0 and would overwrite every DP group's aborts but the first.
         """
         local_reqs = local_reqs or []
-        if get_parallel().attn_dp_enabled:
+        parallel = get_parallel()
+        groups = req_broadcast_groups(parallel)
+        if parallel.attn_dp_enabled:
             wire = self._broadcast_wire
-            if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+            if is_shard_leader(parallel):
                 work_reqs, control_reqs = self._split_work_and_control_reqs(recv_reqs)
                 work_reqs.extend(local_reqs)
             else:
                 work_reqs = None
                 control_reqs = None
 
-            work_reqs = attn_cp_tp_broadcast_pyobj(work_reqs, **wire)
+            work_reqs, header = broadcast_req_frame(
+                work_reqs, header, groups=groups, codec=self.batch_wire
+            )
 
             # When dp_attention_local_control_broadcast is enabled, each DP
             # group leader already receives control messages from the DP
@@ -268,8 +287,8 @@ class SchedulerRequestReceiver:
             # all-ranks gloo sync.
             if is_control_broadcast_local():
                 control_reqs = attn_cp_tp_broadcast_pyobj(control_reqs, **wire)
-            elif get_parallel().tp_size != 1:
-                tp_group = get_parallel().tp_group
+            elif parallel.tp_size != 1:
+                tp_group = parallel.tp_group
                 control_reqs = broadcast_pyobj(
                     control_reqs,
                     tp_group.rank,
@@ -281,28 +300,20 @@ class SchedulerRequestReceiver:
         else:
             if recv_reqs is not None:
                 recv_reqs = [*recv_reqs, *local_reqs]
-            if get_parallel().tp_size != 1:
-                tp_group = get_parallel().tp_group
+            if groups:
                 exchange = get_shm_exchange(
-                    group=tp_group.cpu_group,
+                    group=groups[0].cpu_group,
                     kind="recv",
                     multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
                 )
-                if exchange is not None:
-                    recv_reqs = _broadcast_via_exchange(
-                        recv_reqs,
-                        exchange=exchange,
-                        tp_group=tp_group,
-                        codec=self.batch_wire,
-                    )
-                else:
-                    recv_reqs = broadcast_pyobj(
-                        recv_reqs,
-                        tp_group.rank,
-                        tp_group.cpu_group,
-                        src=tp_group.ranks[0],
-                        **self._broadcast_wire,
-                    )
+                recv_reqs, header = broadcast_req_frame(
+                    recv_reqs,
+                    header,
+                    groups=groups,
+                    codec=self.batch_wire,
+                    exchange=exchange,
+                )
+        object.__setattr__(self, "last_header", header)
         return recv_reqs
 
     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:
@@ -439,28 +450,6 @@ def _draw_filler_seeds(recv_reqs: List) -> None:
         for tokenized_req in tokenized_reqs:
             # The seeded samplers hash each seed as uint64; any int64 works.
             tokenized_req.filler_seed = secrets.randbits(63)
-
-
-def _broadcast_via_exchange(
-    recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group, codec=None
-) -> List:
-    """Same result as broadcast_pyobj for a request list; the size travels through
-    shared memory and only a non-empty payload goes over the cpu group."""
-    wire = codec if codec is not None else request_batch_wire()
-    is_src = tp_group.rank == tp_group.ranks[0]
-    payload = wire.dumps(recv_reqs) if is_src and recv_reqs else b""
-    size = exchange.allgather([len(payload)])[0][0]
-    if size == 0:
-        return recv_reqs if is_src else []
-    if is_src:
-        data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
-        torch.distributed.broadcast(
-            data, src=tp_group.ranks[0], group=tp_group.cpu_group
-        )
-        return recv_reqs
-    data = torch.empty(size, dtype=torch.uint8)
-    torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return wire.loads(data.numpy())
 
 
 def _drop_tokenized_input_text(recv_reqs: List) -> None:

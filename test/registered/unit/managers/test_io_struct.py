@@ -373,6 +373,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
     def test_request_receiver_resolves_wire_codec_once_at_init(self):
         from types import SimpleNamespace
 
+        from sglang.srt.managers.scheduler_components import request_frame as rf
         from sglang.srt.managers.scheduler_components import request_receiver as rr
         from sglang.srt.runtime_context import get_context
 
@@ -383,7 +384,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             patch.object(
                 rr, "uses_multimodal_ipc", wraps=rr.uses_multimodal_ipc
             ) as mock_uses,
-            patch.object(rr, "request_batch_wire", side_effect=AssertionError),
+            patch.object(rf, "request_batch_wire", side_effect=AssertionError),
         ):
             py_receiver = rr.SchedulerRequestReceiver(
                 recv_from_tokenizer=None,
@@ -430,9 +431,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=None),
                 patch.object(
                     rr,
-                    "broadcast_pyobj",
-                    side_effect=lambda reqs, *a, codec=None, **kw: (
-                        seen_codecs.append(codec) or reqs
+                    "broadcast_req_frame",
+                    side_effect=lambda reqs, header, *, groups, codec=None, exchange=None: (
+                        seen_codecs.append((codec, exchange is not None))
+                        or (reqs, header)
                     ),
                 ),
             ):
@@ -440,7 +442,10 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 rust_receiver._broadcast_reqs_across_ranks([])
             self.assertEqual(
                 seen_codecs,
-                [io_struct.PreparedRequestBatchWire, io_struct.RequestBatchWire],
+                [
+                    (io_struct.PreparedRequestBatchWire, False),
+                    (io_struct.RequestBatchWire, False),
+                ],
             )
             seen_codecs.clear()
             with (
@@ -448,14 +453,15 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 patch.object(rr, "get_shm_exchange", return_value=object()),
                 patch.object(
                     rr,
-                    "_broadcast_via_exchange",
-                    side_effect=lambda reqs, *, exchange, tp_group, codec=None: (
-                        seen_codecs.append(codec) or reqs
+                    "broadcast_req_frame",
+                    side_effect=lambda reqs, header, *, groups, codec=None, exchange=None: (
+                        seen_codecs.append((codec, exchange is not None))
+                        or (reqs, header)
                     ),
                 ),
             ):
                 py_receiver._broadcast_reqs_across_ranks([])
-            self.assertEqual(seen_codecs, [io_struct.PreparedRequestBatchWire])
+            self.assertEqual(seen_codecs, [(io_struct.PreparedRequestBatchWire, True)])
             self.assertEqual(mock_uses.call_count, 2)
 
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):

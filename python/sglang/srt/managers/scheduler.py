@@ -578,19 +578,6 @@ def _order_stream_after(dst_stream, src_stream, ev) -> None:
     dst_stream.wait_event(ev)
 
 
-def _consensus_monotonic_time(
-    groups: Sequence[Optional[torch.distributed.ProcessGroup]],
-) -> float:
-    now = torch.tensor([time.monotonic()], dtype=torch.float64)
-    for group in groups:
-        if group is not None and torch.distributed.get_world_size(group) > 1:
-            # Collective: every rank in the attention group must enter in the same pass.
-            torch.distributed.all_reduce(
-                now, op=torch.distributed.ReduceOp.MAX, group=group
-            )
-    return float(now.item())
-
-
 def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
@@ -1651,6 +1638,23 @@ class Scheduler(
             ),
         )
 
+    def _combined_graph_memory_usage(self) -> dict[str, float]:
+        return combine_graph_memory_usage(
+            self.tp_worker.graph_memory_usage,
+            (
+                None
+                if self.draft_worker is None
+                else self.draft_worker.graph_memory_usage
+            ),
+        )
+
+    def emit_graph_memory_usage(self) -> None:
+        if not get_observability().enable_metrics:
+            return
+        self.metrics_collector.emit_graph_memory_usage(
+            self._combined_graph_memory_usage()
+        )
+
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
             return
@@ -1663,14 +1667,7 @@ class Scheduler(
             kv_cache_memory_usage_gb=(
                 self.token_to_kv_pool_allocator.get_kvcache().mem_usage
             ),
-            graph_memory_usage_gb=combine_graph_memory_usage(
-                self.tp_worker.graph_memory_usage,
-                (
-                    None
-                    if self.draft_worker is None
-                    else self.draft_worker.graph_memory_usage
-                ),
-            ),
+            graph_memory_usage_gb=self._combined_graph_memory_usage(),
             page_size=self.page_size,
             num_pages=self.max_total_num_tokens
             // self.token_to_kv_pool_allocator.page_size,
@@ -1972,6 +1969,7 @@ class Scheduler(
             model_runner = getattr(self.tp_worker, "model_runner", None)
             if model_runner is not None:
                 model_runner.elastic_park_hook = self.park_retired_rank
+                model_runner.elastic_graph_recapture_hook = self.emit_graph_memory_usage
 
         # Init memory saver, profiler and metric stats
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -3717,6 +3715,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             spec_algorithm=self.spec_algorithm,
             get_running_batch=lambda: self.running_batch,
@@ -5920,8 +5919,10 @@ class Scheduler(
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
         consensus_now = (
-            _consensus_monotonic_time((self.attn_tp_cpu_group, self.attn_cp_cpu_group))
-            if self.schedule_planner.needs_consensus_clock and self.waiting_queue
+            header.clock_s
+            if self.schedule_planner.needs_consensus_clock
+            and self.waiting_queue
+            and (header := self.request_receiver.last_header) is not None
             else None
         )
         self.waiting_queue.reorder(
