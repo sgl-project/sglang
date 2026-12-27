@@ -3372,8 +3372,8 @@ class OpenAIServingChat(OpenAIServingBase):
                             True if enable_thinking is None else bool(enable_thinking)
                         )
                     else:
-                        # For forced GLM parameter-level calls replacing a full-turn
-                        # grammar, keep the stop tokens masked during reasoning too.
+                        # Any strict tool switches GLM away from the full-turn
+                        # grammar, even if a different tool is named.
                         cover_reasoning = (
                             self.tool_call_parser == "glm47"
                             and self.reasoning_parser == "glm45"
@@ -3384,10 +3384,10 @@ class OpenAIServingChat(OpenAIServingBase):
                             )
                             and self.tokenizer_manager.config_value("grammar_backend")
                             == "xgrammar"
-                            and parser.tool_strict_level >= ToolStrictLevel.PARAMETER
                             and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
-                            and not any(
-                                tool.function.strict for tool in effective_tools
+                            and (
+                                parser.tool_strict_level >= ToolStrictLevel.PARAMETER
+                                or any(tool.function.strict for tool in effective_tools)
                             )
                             and parser.detector.supports_structural_tag()
                         )

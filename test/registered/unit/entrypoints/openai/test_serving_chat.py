@@ -2257,7 +2257,18 @@ class ServingChatTestCase(CustomTestCase):
         }
         named = ToolChoice(function=ToolChoiceFuncName(name="weather"))
         call = "<tool_call>weather<arg_key>city</arg_key><arg_value>London</arg_value></tool_call>"
-        with envs.SGLANG_TOOL_STRICT_LEVEL.override(2):
+        explicit = copy.deepcopy(tool)
+        explicit["function"]["strict"] = True
+        explicit["function"]["parameters"]["additionalProperties"] = False
+        relaxed = copy.deepcopy(tool)
+        relaxed["function"]["strict"] = False
+        other = copy.deepcopy(explicit)
+        other["function"]["name"] = "timezone"
+        for level, tools, empty_ok in (
+            (2, [tool], False),
+            (0, [explicit], False),
+            (0, [other, relaxed], True),
+        ):
             for choice, thinking in (
                 ("required", True),
                 (named, True),
@@ -2265,10 +2276,15 @@ class ServingChatTestCase(CustomTestCase):
                 ("auto", True),
                 ("required", True),
             ):
-                with self.subTest(choice=choice, thinking=thinking):
+                with (
+                    self.subTest(
+                        level=level, choice=choice, thinking=thinking, empty_ok=empty_ok
+                    ),
+                    envs.SGLANG_TOOL_STRICT_LEVEL.override(level),
+                ):
                     req = _user_request(
                         input_ids=[1, 2, 3],
-                        tools=[tool],
+                        tools=tools,
                         tool_choice=choice,
                         chat_template_kwargs={"enable_thinking": thinking},
                     )
@@ -2285,10 +2301,11 @@ class ServingChatTestCase(CustomTestCase):
                         tag = Grammar.from_structural_tag(params["structural_tag"])
                         prefix = "plan</think>" if thinking else ""
                         self.assertTrue(_is_grammar_accept_string(tag, prefix + call))
-                        self.assertFalse(
+                        self.assertEqual(
                             _is_grammar_accept_string(
                                 tag, prefix + "<tool_call>weather</tool_call>"
-                            )
+                            ),
+                            empty_ok,
                         )
                         if thinking:
                             self.assertFalse(_is_grammar_accept_string(tag, "plan"))
