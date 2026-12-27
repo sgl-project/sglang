@@ -16,8 +16,8 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.gemm import fp8_scaled_mm
+from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
-from sglang.srt.layers.quantization.fp8_utils import sglang_per_token_quant_fp8
 from sglang.srt.speculative.draft_lm_head_nvfp4 import (
     DERIVED_WEIGHT_COPY,
     derived_weights_region,
@@ -40,7 +40,6 @@ _MIN_FREE_HEADROOM_BYTES = 2 * 1024 * 1024 * 1024
 
 def fp8_draft_lm_head_applies(head: nn.Module) -> bool:
     """Dense BF16 ParallelLMHead on CUDA SM >= 8.9 (when NVFP4 draft head is unused)."""
-    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
     from sglang.srt.runtime_context import get_exec
 
@@ -50,6 +49,22 @@ def fp8_draft_lm_head_applies(head: nn.Module) -> bool:
         return False
     if not isinstance(head, ParallelLMHead):
         return False
+    eligible = _fp8_shard_fits(head)
+    group = head.tp_group
+    if group is None or group.world_size == 1:
+        return eligible
+
+    # Vote once at initialization. Free memory can differ after KV allocation.
+    vote = torch.tensor(int(eligible), device="cpu", dtype=torch.int32)
+    torch.distributed.all_reduce(
+        vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    return bool(vote.item())
+
+
+def _fp8_shard_fits(head: nn.Module) -> bool:
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+
     weight = getattr(head, "weight", None)
     if (
         weight is None
@@ -58,21 +73,18 @@ def fp8_draft_lm_head_applies(head: nn.Module) -> bool:
         or weight.dim() != 2
     ):
         return False
-    if getattr(head, "bias", None) is not None:
+    if head.bias is not None:
         return False
-    if should_apply_lm_head_quant_method(head, getattr(head, "quant_method", None)):
+    if should_apply_lm_head_quant_method(head, head.quant_method):
         return False
-    major, minor = torch.cuda.get_device_capability(weight.device)
-    if (major, minor) < (8, 9):
+    if torch.cuda.get_device_capability(weight.device) < (8, 9):
         return False
     n, k = weight.shape
     if n % 16 != 0 or k % 16 != 0 or n * k < _MIN_HEAD_ELEMENTS:
         return False
     free_bytes, _ = torch.cuda.mem_get_info(weight.device)
     fp8_bytes = n * k + n * 4
-    if free_bytes < fp8_bytes + _MIN_FREE_HEADROOM_BYTES:
-        return False
-    return True
+    return free_bytes >= fp8_bytes + _MIN_FREE_HEADROOM_BYTES
 
 
 @torch.no_grad()

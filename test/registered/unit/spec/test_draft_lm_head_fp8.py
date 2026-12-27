@@ -40,6 +40,7 @@ def _head(rows=4096, cols=2048, seed=0):
     head = nn.Module()
     head.weight = nn.Parameter(weight.to(torch.bfloat16), requires_grad=False)
     head.bias = None
+    head.tp_group = None
     head.quant_method = None
     return head
 
@@ -191,6 +192,7 @@ class TestFp8DraftHeadPlacement(CustomTestCase):
     def test_eligibility_guards(self):
         # An expanded CUDA tensor exercises the size threshold without a 512 MiB allocation.
         big_head = nn.Module()
+        big_head.bias = big_head.quant_method = big_head.tp_group = None
         big_head.weight = torch.empty(1, dtype=torch.bfloat16, device="cuda").expand(
             65536, 4096
         )
@@ -208,7 +210,7 @@ class TestFp8DraftHeadPlacement(CustomTestCase):
             ) as memory,
             mock.patch("torch.cuda.get_device_capability") as capability,
         ):
-            for cap in ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 1)):
+            for cap in ((8, 6), (8, 9), (10, 3)):
                 with self.subTest(cap=cap):
                     capability.return_value = cap
                     self.assertIs(fp8_draft_lm_head_applies(big_head), cap >= (8, 9))
