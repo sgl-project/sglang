@@ -445,6 +445,24 @@ class TestValidatorMembers(CustomTestCase):
         with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(owner, reader)
 
+    def test_unregistered_packing_helpers_refused(self):
+        from sglang.srt.layers.amx_utils import PackWeightMethod
+
+        class Derived(PackWeightMethod):
+            pass
+
+        spoof = type(
+            "PackWeightMethod", (), {"__module__": PackWeightMethod.__module__}
+        )
+        model = nn.Module()
+        for helper in (spoof(), Derived(weight_names=["weight"])):
+            with self.subTest(helper=type(helper)):
+                model.quant_method = helper
+                with self.assertRaisesRegex(
+                    validator.ValidationError, r"model\.quant_method"
+                ):
+                    validator.attest(model=model, spec=SPEC)
+
     def test_instance_field_order(self):
         owner, reader = _OrderedOps(), _OrderedOps()
         self.check(owner, reader)
@@ -568,29 +586,43 @@ class TestValidatorMembers(CustomTestCase):
             self.check(a, b)
 
     def test_group_logical_identity(self):
-        class Group:
-            def __init__(self, name):
-                self.unique_name = name
-                self.ranks = [1, 3]
-                self.rank = 1
-                self.rank_in_group = 0
-                self.world_size = 2
-                self.device = torch.device("cuda")
-                self.device_group = object()
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        def group(name):
+            g = GroupCoordinator.__new__(GroupCoordinator)
+            g.unique_name = name
+            g.ranks = [1, 3]
+            g.rank = 1
+            g.rank_in_group = 0
+            g.world_size = 2
+            g.device = torch.device("cuda")
+            return g
 
         a, b = nn.Module(), nn.Module()
-        a.group = Group("tp:0")
-        b.group = Group("tp:5")
-        kind = f"{Group.__module__}.{Group.__qualname__}"
-        with mock.patch.object(validator, "_GROUP", kind):
+        a.group = group("tp:0")
+        b.group = group("tp:5")
+        self.check(a, b)
+        b.group.unique_name = "pp:5"
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
             self.check(a, b)
-            b.group.unique_name = "pp:5"
-            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
-                self.check(a, b)
-            b.group.unique_name = "tp:5"
-            b.group.ranks = [1, 2]
-            with self.assertRaisesRegex(validator.ValidationError, "Python state"):
-                self.check(a, b)
+        b.group.unique_name = "tp:5"
+        b.group.ranks = [1, 2]
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
+
+    def test_multimem_gatherer_uninitialized_vs_disabled(self):
+        from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+            MultimemAllGatherer,
+        )
+
+        a, b = nn.Module(), nn.Module()
+        for model in (a, b):
+            model.gatherer = MultimemAllGatherer.__new__(MultimemAllGatherer)
+            model.gatherer._state = MultimemAllGatherer._UNINIT
+        self.check(a, b)
+        b.gatherer._state = None
+        with self.assertRaisesRegex(validator.ValidationError, "Python state"):
+            self.check(a, b)
 
     def test_lock_must_be_quiescent(self):
         import threading

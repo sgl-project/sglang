@@ -17,7 +17,7 @@ from _thread import LockType
 from collections import OrderedDict, defaultdict
 from dataclasses import is_dataclass
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from types import FunctionType, MethodType, SimpleNamespace
 
 import blake3
@@ -31,30 +31,6 @@ from sglang.srt.weight_cache.schema import LoadSpec
 _HEADER = b"SGV\x04"
 _PARTS = ("Python state", "tensor layout", "storage bytes")
 _SIZE = 32
-# These helpers only hold ordinary Python fields. Other native/opaque holders
-# need an explicit policy before publication.
-_GROUP = "sglang.srt.distributed.parallel_state.GroupCoordinator"
-_GATHERER = (
-    "sglang.srt.distributed.device_communicators.triton_symm_mem_ag.MultimemAllGatherer"
-)
-_PLAIN_HOLDERS = {
-    _GATHERER,
-    "sglang.srt.layers.amx_utils.PackWeightMethod",
-    "sglang.srt.layers.dual_gemm.DualGemm",
-    "sglang.srt.layers.layer_boundary.construction.StagePlan",
-    "sglang.srt.layers.layer_boundary.residual.add_norm.PlainAdd",
-    "sglang.srt.layers.layer_boundary.stage.StageBoundary",
-    "sglang.srt.layers.logprob_processor.InputLogprobProcessor",
-    "sglang.srt.layers.moe.moe_runner.runner.MoeRunner",
-    "sglang.srt.layers.moe.moe_runner.triton.TritonRunnerCore",
-    "sglang.srt.layers.moe.token_dispatcher.standard.StandardDispatcher",
-    "sglang.srt.layers.quantization.fp8_activation.DenseSiluAndMulQuant",
-    "sglang.srt.multimodal.vision_geometry_cache.BoundedVisionGeometryCache",
-    "sglang.srt.multimodal.vit_cuda_graph_runner.ViTCudaGraphRunner",
-    "sglang.srt.utils.common.LazyValue",
-    "sglang.srt.layers.quantization.unquant.UnquantizedLinearMethod",
-    "sglang.srt.layers.quantization.unquant.UnquantizedEmbeddingMethod",
-}
 
 
 class ValidationError(RuntimeError):
@@ -132,12 +108,13 @@ def _local_fields(cls):
 class _Walk:
     """Fingerprint the live object graph in first-visit order.
 
-    Add immutable values to _value, exact types with special state to _HANDLERS,
-    and audited helpers fully described by vars() to _PLAIN_HOLDERS. Always
-    recurse through visit so all handlers share the same alias and cycle checks.
+    Immutable values compare by content. All other objects go through the
+    same reference checks before dispatch. Handlers recurse through visit
+    so aliases and cycles work across different types.
     """
 
     def __init__(self, model):
+        self.handlers = self._HANDLERS | _qwen3_handlers()
         self.state = blake3.blake3()
         self.seen = {}
         self.tensors = []
@@ -168,15 +145,25 @@ class _Walk:
         self.seen[key] = len(self.seen)
         self.emit("object", cls.__module__, cls.__qualname__)
 
-        handler = self._HANDLERS.get(cls)
+        if scratch:
+            self.local.add(key)
+        handler = self._resolve_handler(obj, path)
+        handler(self, obj, path, depth)
+
+    def _resolve_handler(self, obj, path):
+        # Exact matches only. A subclass can have state its base handler misses.
+        handler = self.handlers.get(type(obj))
         if handler is not None:
-            handler(self, obj, path, depth)
-        elif isinstance(obj, msgspec.Struct):
-            self._struct(obj, path, depth)
-        elif f"{cls.__module__}.{cls.__qualname__}" == _GROUP:
-            self._group(obj)
-        else:
-            self._instance(obj, path, depth, scratch)
+            return handler
+
+        # These families define a common field layout across concrete classes.
+        if isinstance(obj, msgspec.Struct):
+            return _Walk._struct
+        if isinstance(obj, nn.Module) or (
+            not isinstance(obj, type) and is_dataclass(obj)
+        ):
+            return _Walk._fields
+        raise ValidationError(f"{path}: unsupported {type(obj).__qualname__}")
 
     def _value(self, obj, path, depth) -> bool:
         """Compare immutable values by content. Interning can differ by process."""
@@ -279,7 +266,7 @@ class _Walk:
         ):
             self.visit(cell.cell_contents, f"{path}.{name}", depth + 1)
 
-    def _group(self, obj):
+    def _group(self, obj, path, depth):
         # Communicators are rebuilt locally. Ignore the local instance counter.
         self.emit(
             "group",
@@ -300,42 +287,20 @@ class _Walk:
         if obj.locked():
             raise ValidationError(f"{path}: lock held during snapshot")
 
-    # Match exact types. A subclass may carry extra state its base handler
-    # cannot see. Unrecognized objects must pass the field checks below.
-    _HANDLERS = {
-        list: _list,
-        dict: _mapping,
-        OrderedDict: _mapping,
-        set: _set,
-        frozenset: _set,
-        partial: _partial,
-        MethodType: _method,
-        FunctionType: _function,
-        torch.cuda.Stream: _stream,
-        LockType: _lock,
-    }
+    def _tensor(self, obj, path, depth):
+        # The layout pass handles storage. Tensor attributes still matter.
+        self.emit("tensor", len(self.tensors))
+        self.tensors.append((path, obj))
+        self._fields(obj, path, depth)
 
-    def _instance(self, obj, path, depth, scratch):
-        cls = type(obj)
-        kind = f"{cls.__module__}.{cls.__qualname__}"
-        if cls in (torch.Tensor, nn.Parameter):
-            if scratch:
-                self.local.add(id(obj))
-            self.emit("tensor", len(self.tensors))
-            self.tensors.append((path, obj))
-            # Continue into attributes, e.g. FP8 scale.format_ue8m0.
-        elif isinstance(obj, type) or not (
-            isinstance(obj, nn.Module)
-            or cls is SimpleNamespace
-            or is_dataclass(obj)
-            or kind in _PLAIN_HOLDERS
-        ):
-            raise ValidationError(f"{path}: unsupported {cls.__qualname__}")
-        if any(vars(base).get("__slots__") for base in cls.__mro__):
+    def _gatherer(self, obj, path, depth):
+        # CUDA uses a process-local sentinel for lazy setup and None for disabled.
+        uninitialized = "_state" if obj._state is obj._UNINIT else None
+        self._fields(obj, path, depth, uninitialized=uninitialized)
+
+    def _fields(self, obj, path, depth, *, uninitialized=None):
+        if any(vars(base).get("__slots__") for base in type(obj).__mro__):
             raise ValidationError(f"{path}: unsupported slots")
-        self._fields(obj, kind, path, depth)
-
-    def _fields(self, obj, kind, path, depth):
         fields = vars(obj)
         if isinstance(obj, PretrainedConfig):
             # Match LoadSpec's HF policy. Keep the reader's local paths and
@@ -362,10 +327,64 @@ class _Walk:
                 if type(value) is not torch.Tensor:
                     raise ValidationError(f"{where}: expected a scratch tensor")
                 self.visit(value, where, depth + 1, scratch=True)
-            elif kind == _GATHERER and name == "_state" and value is type(obj)._UNINIT:
+            elif uninitialized is not None and name == uninitialized:
                 self.emit("uninitialized")
             else:
                 self.visit(value, where, depth + 1)
+
+    _HANDLERS = {
+        torch.Tensor: _tensor,
+        nn.Parameter: _tensor,
+        SimpleNamespace: _fields,
+        list: _list,
+        dict: _mapping,
+        OrderedDict: _mapping,
+        set: _set,
+        frozenset: _set,
+        partial: _partial,
+        MethodType: _method,
+        FunctionType: _function,
+        torch.cuda.Stream: _stream,
+        LockType: _lock,
+    }
+
+
+@cache
+def _qwen3_handlers():
+    """Import Qwen3 dependencies only when validating a model.
+
+    Use _fields only for helpers fully described by vars(). Runtime handles
+    need a dedicated handler for the state that can be compared across ranks.
+    """
+    from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+        MultimemAllGatherer,
+    )
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.layers.amx_utils import PackWeightMethod
+    from sglang.srt.layers.dual_gemm import DualGemm
+    from sglang.srt.layers.layer_boundary.construction import StagePlan
+    from sglang.srt.layers.layer_boundary.residual.add_norm import PlainAdd
+    from sglang.srt.layers.layer_boundary.stage import StageBoundary
+    from sglang.srt.layers.logprob_processor import InputLogprobProcessor
+    from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedEmbeddingMethod,
+        UnquantizedLinearMethod,
+    )
+
+    return {
+        GroupCoordinator: _Walk._group,
+        MultimemAllGatherer: _Walk._gatherer,
+        PackWeightMethod: _Walk._fields,
+        DualGemm: _Walk._fields,
+        StagePlan: _Walk._fields,
+        PlainAdd: _Walk._fields,
+        StageBoundary: _Walk._fields,
+        InputLogprobProcessor: _Walk._fields,
+        DenseSiluAndMulQuant: _Walk._fields,
+        UnquantizedEmbeddingMethod: _Walk._fields,
+        UnquantizedLinearMethod: _Walk._fields,
+    }
 
 
 def _groups(tensors):

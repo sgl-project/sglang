@@ -172,10 +172,13 @@ The HF config follows the same rules as the load specification. Local
 checkpoint paths and the top-level serving limit (`context_len`) stay local
 to the reader. Derived fields on model layers still participate in validation.
 
-When extending `_Walk`, use `_value` for immutable values whose identity is
-irrelevant. Add a type to `_PLAIN_HOLDERS` only when all of its state lives
-in `vars(obj)`. For other types, register an exact type in `_HANDLERS` and
-call `visit` on its children so aliases and cycles are tracked consistently.
+`_Walk.visit` compares immutable values by content before tracking references.
+The dispatcher combines `_HANDLERS` with the lazily imported Qwen3 types in
+`_qwen3_handlers()`. Register an exact class with `_fields` when all its state
+lives in `vars(obj)`. Otherwise give it a dedicated handler and call `visit`
+on its children to preserve aliases and cycles. Only modules, dataclasses and
+`msgspec.Struct` records have generic object handlers. Unknown types raise
+`ValidationError` with the field path.
 
 Transformers can set `_is_hf_initialized` on modules during ordinary
 construction and leave it absent on meta. The exporter replays the owner's
