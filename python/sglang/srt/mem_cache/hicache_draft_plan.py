@@ -141,6 +141,13 @@ def build_hicache_draft_plan(
     ):
         return HiCacheDraftPlan()
 
+    target_pool = target_model_runner.token_to_kv_pool
+    draft_runners = tuple(
+        runner
+        for runner in draft_runners
+        if runner.token_to_kv_pool is not None
+        and runner.token_to_kv_pool is not target_pool
+    )
     if not draft_runners:
         return HiCacheDraftPlan()
     draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)

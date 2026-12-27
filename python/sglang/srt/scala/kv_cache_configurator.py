@@ -213,6 +213,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
         sizes,
         req_to_token_pool,
         token_to_kv_pool_allocator,
+        token_to_kv_pool=None,
         sparse_kv_hbm_sizing=None,
     ):
         check_scala_prefill_graph_extend(self.model_config.hf_config)
@@ -223,6 +224,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            token_to_kv_pool=token_to_kv_pool,
         )
         if not self.is_draft_worker:
             self._attach_scala_ledger(

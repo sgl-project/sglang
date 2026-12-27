@@ -296,6 +296,7 @@ class TestScalaPoolSelection(CustomTestCase):
             sizes=object(),
             req_to_token_pool=None,
             token_to_kv_pool_allocator=None,
+            token_to_kv_pool=None,
             sparse_kv_hbm_sizing=object(),
         )
         memory = SimpleNamespace(enable_unified_memory=False)
