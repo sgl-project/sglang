@@ -556,37 +556,20 @@ def resample_forward(self, x):
                 x = x[:, :, 1:]
     t = x.shape[2]
     x = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h, w)
+    gate = getattr(self, "_sgl_gate", None)
     if (
         type(self) is WanResample
-        and getattr(self, "_sgl_gate", None) is not None
-        and self._sgl_gate.high
+        and gate is not None
+        and gate.high
         and self.mode in ("upsample2d", "upsample3d")
         and b == 1
         and t == 4
-        # Skip the 384-channel upsampler. Its folded 2x2 convolution
-        # takes a slower cuDNN algorithm than the original 3x3.
+        # The 384-channel folded convolution uses a slower cuDNN algorithm.
         and c in (192, 512, 1024)
         and h * w >= 14400
-        and _blackwell_volume(x)
-        and isinstance(self.resample, nn.Sequential)
-        and len(self.resample) == 2
-        and type(self.resample[1]) is nn.Conv2d
-        and not self.resample[1]._forward_pre_hooks
-        and not self.resample[1]._forward_hooks
-        and not getattr(self.resample[1].weight, "_sglang_layerwise_offloaded", False)
-        and self.resample[1].bias is not None
-        and self.resample[1].bias.is_contiguous()
-        and not isinstance(self.resample[1].weight, DTensor)
-        and self.resample[1].weight.dtype == x.dtype
-        and self.resample[1].weight.device == x.device
-        and self.resample[1].bias.device == x.device
-        and self.resample[1].padding == (1, 1)
-        and self.resample[1].dilation == (1, 1)
-        and self.resample[1].out_channels <= c
-        and self.resample[1].kernel_size == (3, 3)
-        and self.resample[1].stride == (1, 1)
-        and self.resample[1].groups == 1
         and t * (h + 1) * (w + 1) * 4 * c < 2**31
+        and _blackwell_volume(x)
+        and _can_use_polyphase(self.resample[1], x)
     ):
         x = _polyphase(x, self.resample[1])
     else:
@@ -626,6 +609,24 @@ def _blackwell_volume(x: torch.Tensor) -> bool:
         and not isinstance(x, DTensor)
         and torch.cuda.get_device_capability(x.device) in ((10, 0), (10, 3))
         and x.dtype == torch.bfloat16
+    )
+
+
+def _can_use_polyphase(conv, x: torch.Tensor) -> bool:
+    if type(conv) is not nn.Conv2d or conv._forward_pre_hooks or conv._forward_hooks:
+        return False
+    weight, bias = conv.weight, conv.bias
+    return (
+        not isinstance(weight, DTensor)
+        and not getattr(weight, "_sglang_layerwise_offloaded", False)
+        and weight.dtype == x.dtype
+        and bias is not None
+        and bias.is_contiguous()
+        and weight.device == bias.device == x.device
+        and conv.out_channels <= x.shape[1]
+        and conv.kernel_size == (3, 3)
+        and conv.stride == conv.padding == conv.dilation == (1, 1)
+        and conv.groups == 1
     )
 
 
@@ -1967,7 +1968,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return (lambda name: not name.startswith(skipped)) if skipped else None
 
     def clear_cache(self) -> None:
-
         def _count_conv3d(model) -> int:
             count = 0
             for m in model.modules():
