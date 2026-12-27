@@ -518,6 +518,110 @@ def _build_mm_aux_data(mm_inputs, model_type=None):
     return aux
 
 
+def _build_model_mm_items(
+    mm_feature,
+    preprocess_result: EncoderPreprocessResult,
+    indices: List[int],
+    modality: Modality,
+    *,
+    model_type: str,
+    cache_namespace: str,
+    get_num_patches,
+) -> List[MultimodalDataItem]:
+    """Build the model-facing items selected for one encoder forward.
+
+    Model preprocessors can preserve an item-wise representation with
+    ``EncoderPreprocessOutput``. This avoids concatenating and re-slicing
+    features before encoder-DP knows which rank owns each item. Legacy
+    processor outputs retain their aggregate tensor behavior.
+    """
+    mm_inputs = preprocess_result.mm_inputs
+    grid_thw = preprocess_result.grid_thw
+    preprocessed_items = get_encoder_preprocessed_items(mm_inputs)
+    if preprocessed_items is not None:
+        if len(preprocessed_items) != len(grid_thw):
+            raise ValueError(
+                "Encoder preprocess item/grid mismatch: "
+                f"{len(preprocessed_items)} items != {len(grid_thw)} grids"
+            )
+        selected = [preprocessed_items[index] for index in indices]
+        if any(item.modality != modality for item in selected):
+            raise ValueError("Encoder preprocess output contains wrong modality")
+        for item in selected:
+            item.bind_processor_fingerprint(cache_namespace)
+        return selected
+
+    split_kimi_k3_images = model_type == "kimi_k3" and modality == Modality.IMAGE
+
+    local_video_grid_thw = (
+        mm_inputs.get("local_video_grid_thw") if modality == Modality.VIDEO else None
+    )
+    feature_grid_thw = (
+        _convert(local_video_grid_thw) if local_video_grid_thw is not None else grid_thw
+    )
+
+    if modality == Modality.AUDIO:
+        if isinstance(mm_feature, list):
+            sub_feature = [mm_feature[i] for i in indices]
+        else:
+            sub_feature = mm_feature[list(indices)]
+    else:
+        feature_slices = []
+        offsets = [0]
+        curr = 0
+        for grid in feature_grid_thw:
+            curr += get_num_patches(grid, modality)
+            offsets.append(curr)
+        for idx in indices:
+            feature_slices.append(mm_feature[offsets[idx] : offsets[idx + 1]])
+        if not split_kimi_k3_images:
+            sub_feature = (
+                feature_slices[0]
+                if len(feature_slices) == 1
+                else torch.cat(feature_slices, dim=0)
+            )
+
+    if split_kimi_k3_images:
+        mm_items = [
+            MultimodalDataItem.from_dict(
+                {"modality": modality, "feature": _convert(feature)}
+            )
+            for feature in feature_slices
+        ]
+    else:
+        mm_items = [
+            MultimodalDataItem.from_dict(
+                {
+                    "modality": modality,
+                    "feature": (
+                        sub_feature
+                        if isinstance(sub_feature, list)
+                        else _convert(sub_feature)
+                    ),
+                }
+            )
+        ]
+
+    for key, value in mm_inputs.items():
+        if key in _mm_feature_attrs.get(modality, []) or key == "local_video_grid_thw":
+            continue
+        if key == "video_grid_thw" and local_video_grid_thw is not None:
+            value = local_video_grid_thw
+        value = _convert(value)
+        if key in _mm_grid_attrs.get(modality, []):
+            if split_kimi_k3_images:
+                for mm_item, idx in zip(mm_items, indices):
+                    mm_item.set(key, value[idx : idx + 1])
+            else:
+                mm_items[0].set(key, value[indices])
+        else:
+            for mm_item in mm_items:
+                mm_item.set(key, value)
+    for item in mm_items:
+        item.bind_processor_fingerprint(cache_namespace)
+    return mm_items
+
+
 class MMEncoder:
     def __init__(
         self,
@@ -1029,107 +1133,15 @@ class MMEncoder:
         indices: List[int],
         modality: Modality,
     ) -> List[MultimodalDataItem]:
-        """Build the model-facing items selected for one encoder forward.
-
-        Model preprocessors can preserve an item-wise representation with
-        ``EncoderPreprocessOutput``. This avoids concatenating and re-slicing
-        features before encoder-DP knows which rank owns each item. Legacy
-        processor outputs retain their aggregate tensor behavior.
-        """
-        mm_inputs = preprocess_result.mm_inputs
-        grid_thw = preprocess_result.grid_thw
-        preprocessed_items = get_encoder_preprocessed_items(mm_inputs)
-        if preprocessed_items is not None:
-            if len(preprocessed_items) != len(grid_thw):
-                raise ValueError(
-                    "Encoder preprocess item/grid mismatch: "
-                    f"{len(preprocessed_items)} items != {len(grid_thw)} grids"
-                )
-            selected = [preprocessed_items[index] for index in indices]
-            if any(item.modality != modality for item in selected):
-                raise ValueError("Encoder preprocess output contains wrong modality")
-            for item in selected:
-                item.bind_processor_fingerprint(self.cache_namespace)
-            return selected
-
-        split_kimi_k3_images = (
-            self.model_type == "kimi_k3" and modality == Modality.IMAGE
+        return _build_model_mm_items(
+            mm_feature,
+            preprocess_result,
+            indices,
+            modality,
+            model_type=self.model_type,
+            cache_namespace=self.cache_namespace,
+            get_num_patches=self.preprocessor.get_num_patches,
         )
-
-        local_video_grid_thw = (
-            mm_inputs.get("local_video_grid_thw")
-            if modality == Modality.VIDEO
-            else None
-        )
-        feature_grid_thw = (
-            _convert(local_video_grid_thw)
-            if local_video_grid_thw is not None
-            else grid_thw
-        )
-
-        if modality == Modality.AUDIO:
-            if isinstance(mm_feature, list):
-                sub_feature = [mm_feature[i] for i in indices]
-            else:
-                sub_feature = mm_feature[list(indices)]
-        else:
-            feature_slices = []
-            offsets = [0]
-            curr = 0
-            for grid in feature_grid_thw:
-                curr += self.preprocessor.get_num_patches(grid, modality)
-                offsets.append(curr)
-            for idx in indices:
-                feature_slices.append(mm_feature[offsets[idx] : offsets[idx + 1]])
-            if not split_kimi_k3_images:
-                sub_feature = (
-                    feature_slices[0]
-                    if len(feature_slices) == 1
-                    else torch.cat(feature_slices, dim=0)
-                )
-
-        if split_kimi_k3_images:
-            mm_items = [
-                MultimodalDataItem.from_dict(
-                    {"modality": modality, "feature": _convert(feature)}
-                )
-                for feature in feature_slices
-            ]
-        else:
-            mm_items = [
-                MultimodalDataItem.from_dict(
-                    {
-                        "modality": modality,
-                        "feature": (
-                            sub_feature
-                            if isinstance(sub_feature, list)
-                            else _convert(sub_feature)
-                        ),
-                    }
-                )
-            ]
-
-        for key, value in mm_inputs.items():
-            if (
-                key in _mm_feature_attrs.get(modality, [])
-                or key == "local_video_grid_thw"
-            ):
-                continue
-            if key == "video_grid_thw" and local_video_grid_thw is not None:
-                value = local_video_grid_thw
-            value = _convert(value)
-            if key in _mm_grid_attrs.get(modality, []):
-                if split_kimi_k3_images:
-                    for mm_item, idx in zip(mm_items, indices):
-                        mm_item.set(key, value[idx : idx + 1])
-                else:
-                    mm_items[0].set(key, value[indices])
-            else:
-                for mm_item in mm_items:
-                    mm_item.set(key, value)
-        for item in mm_items:
-            item.bind_processor_fingerprint(self.cache_namespace)
-        return mm_items
 
     async def _prepare_encode_context(
         self,

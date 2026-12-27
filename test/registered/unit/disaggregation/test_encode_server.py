@@ -1,5 +1,5 @@
 import asyncio
-import concurrent.futures
+import contextlib
 import threading
 import unittest
 from types import SimpleNamespace
@@ -619,7 +619,58 @@ class TestMooncakeTransferShutdown(CustomTestCase):
 
 class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
     @staticmethod
+    @contextlib.contextmanager
+    def _make_glm_preprocessor(video_processor, *, vision_video_config=None):
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        mm_process_config = (
+            {"vision_config": {"video": dict(vision_video_config)}}
+            if vision_video_config
+            else None
+        )
+        override = get_context().override_server_args(
+            mm_process_config=mm_process_config,
+            image_processor_backend="pil",
+        )
+        override.install()
+        preprocessor = None
+        try:
+            with (
+                patch(
+                    "transformers.AutoImageProcessor.from_pretrained",
+                    return_value=SimpleNamespace(merge_size=2),
+                ),
+                patch(
+                    "transformers.AutoVideoProcessor.from_pretrained",
+                    return_value=video_processor,
+                ),
+                patch(
+                    "sglang.srt.disaggregation.encoder.preprocessor.AutoProcessor.from_pretrained",
+                    return_value=SimpleNamespace(),
+                ),
+            ):
+                preprocessor = EncoderPreprocessor(
+                    server_args=SimpleNamespace(mm_enable_dp_encoder=True),
+                    model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(model_type="glm5_next")
+                    ),
+                    encoder_media_processor_config=EncoderMediaProcessorConfig(
+                        audio_sample_rate=16000
+                    ),
+                )
+            yield preprocessor
+        finally:
+            if preprocessor is not None:
+                preprocessor.preproc_executor.shutdown(wait=True)
+                preprocessor.io_executor.shutdown(wait=True)
+            override.restore()
+
+    @classmethod
     def _run_rank_preprocess(
+        cls,
         tp_rank: int,
         tp_size: int,
         num_sampled_frames: int,
@@ -661,12 +712,6 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
                     "video_grid_thw": torch.tensor([[local_t, 4, 4]], dtype=torch.long),
                 }
 
-        class _ImmediateExecutor:
-            def submit(self, fn, *args, **kwargs):
-                fut = concurrent.futures.Future()
-                fut.set_result(fn(*args, **kwargs))
-                return fut
-
         def _fake_decode(vr, indices, cfg, **kw):
             decoded_indices_log.append(list(indices))
             decoded_budget_counts.append(kw.get("budget_frame_count"))
@@ -677,16 +722,6 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
             return torch.from_numpy(arr) if return_tensor else arr
 
         async def _run():
-            preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-            preprocessor.model_type = "glm5_next"
-            preprocessor.server_args = SimpleNamespace(mm_enable_dp_encoder=True)
-            preprocessor.vision_config = {"video": {}}
-            preprocessor.video_processor = _FakeVideoProcessor(temporal_patch_size)
-            preprocessor.image_processor = SimpleNamespace(merge_size=2)
-            preprocessor._model_preprocessor = None
-            preprocessor.io_executor = _ImmediateExecutor()
-            preprocessor.preproc_executor = None
-
             sampled = [idx * 12 for idx in range(num_sampled_frames)]
             cpu_group = object()
             fake_parallel = SimpleNamespace(
@@ -696,6 +731,9 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
             )
 
             with (
+                cls._make_glm_preprocessor(
+                    _FakeVideoProcessor(temporal_patch_size)
+                ) as preprocessor,
                 patch(
                     "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
                     return_value=fake_parallel,
@@ -754,27 +792,26 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
         self.assertEqual(rank1.token_counts, [64])
 
         # Model-facing MultimodalDataItem keeps each rank's local shard grid & features.
-        encoder = MMEncoder.__new__(MMEncoder)
-        encoder.model_type = "glm5_next"
-        encoder.cache_namespace = "sha256:" + "ab" * 32
-        encoder.preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        encoder.preprocessor.model_type = "glm5_next"
-        for rank_res in (rank0, rank1):
-            items = encoder._build_model_mm_items(
-                rank_res.mm_inputs["pixel_values_videos"],
-                rank_res,
-                [0],
-                Modality.VIDEO,
-            )
-            self.assertEqual(len(items), 1)
-            self.assertTrue(items[0].dp_decode_sharded)
-            self.assertTrue(
-                torch.equal(
-                    items[0].video_grid_thw,
-                    torch.tensor([[8, 4, 4]], dtype=torch.long),
+        with self._make_glm_preprocessor(None) as preprocessor:
+            for rank_res in (rank0, rank1):
+                items = encoder_server._build_model_mm_items(
+                    rank_res.mm_inputs["pixel_values_videos"],
+                    rank_res,
+                    [0],
+                    Modality.VIDEO,
+                    model_type="glm5_next",
+                    cache_namespace="sha256:" + "ab" * 32,
+                    get_num_patches=preprocessor.get_num_patches,
                 )
-            )
-            self.assertEqual(tuple(items[0].feature.shape), (8 * 16, 3))
+                self.assertEqual(len(items), 1)
+                self.assertTrue(items[0].dp_decode_sharded)
+                self.assertTrue(
+                    torch.equal(
+                        items[0].video_grid_thw,
+                        torch.tensor([[8, 4, 4]], dtype=torch.long),
+                    )
+                )
+                self.assertEqual(tuple(items[0].feature.shape), (8 * 16, 3))
 
     def test_dp_sharded_video_uneven_ranks_agree_on_global_layout(self):
         rank0 = self._run_rank_preprocess(tp_rank=0, tp_size=2, num_sampled_frames=34)
@@ -909,12 +946,6 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
             glm_processor_video_config,
         )
 
-        class _ImmediateExecutor:
-            def submit(self, fn, *args, **kwargs):
-                fut = concurrent.futures.Future()
-                fut.set_result(fn(*args, **kwargs))
-                return fut
-
         class _SyntheticVideoReader:
             avg_fps = 24.0
 
@@ -1012,28 +1043,15 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
             with self.subTest(case=label):
                 results = []
                 for tp_rank in (0, 1):
-                    preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-                    preprocessor.model_type = "glm5_next"
-                    preprocessor.server_args = SimpleNamespace(
-                        mm_enable_dp_encoder=True
-                    )
-                    preprocessor.vision_config = {"video": {}}
-                    preprocessor.video_processor = vp
-                    preprocessor.image_processor = SimpleNamespace(merge_size=2)
-                    preprocessor._model_preprocessor = None
-                    preprocessor.io_executor = _ImmediateExecutor()
-                    preprocessor.preproc_executor = None
-
                     fake_parallel = SimpleNamespace(
                         attn_tp_rank=tp_rank,
                         attn_tp_size=2,
                         attn_tp_group=SimpleNamespace(cpu_group=object()),
                     )
 
-                    async def _run(
-                        prep=preprocessor, par=fake_parallel, h=height, w=width
-                    ):
+                    async def _run(video_proc=vp, par=fake_parallel, h=height, w=width):
                         with (
+                            self._make_glm_preprocessor(video_proc) as prep,
                             patch(
                                 "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
                                 return_value=par,
@@ -1121,12 +1139,6 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
         """Regression: a server max_tokens_per_frame cap (e.g. 512) must not bypass
         the clip max_image_tokens / size budget when DP sharding sets do_resize=False."""
 
-        class _ImmediateExecutor:
-            def submit(self, fn, *args, **kwargs):
-                fut = concurrent.futures.Future()
-                fut.set_result(fn(*args, **kwargs))
-                return fut
-
         class _SyntheticVideoReader:
             avg_fps = 24.0
             frame_shape = (448, 672)
@@ -1206,28 +1218,18 @@ class TestGlmDPShardedVideoPreprocessor(CustomTestCase):
             with self.subTest(case=label):
                 results = []
                 for tp_rank in (0, 1):
-                    preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-                    preprocessor.model_type = "glm5_next"
-                    preprocessor.server_args = SimpleNamespace(
-                        mm_enable_dp_encoder=True
-                    )
-                    preprocessor.vision_config = {
-                        "video": {"max_tokens_per_frame": server_cap}
-                    }
-                    preprocessor.video_processor = vp
-                    preprocessor.image_processor = SimpleNamespace(merge_size=2)
-                    preprocessor._model_preprocessor = None
-                    preprocessor.io_executor = _ImmediateExecutor()
-                    preprocessor.preproc_executor = None
-
                     fake_parallel = SimpleNamespace(
                         attn_tp_rank=tp_rank,
                         attn_tp_size=2,
                         attn_tp_group=SimpleNamespace(cpu_group=object()),
                     )
 
-                    async def _run(prep=preprocessor, par=fake_parallel):
+                    async def _run(video_proc=vp, cap=server_cap, par=fake_parallel):
                         with (
+                            self._make_glm_preprocessor(
+                                video_proc,
+                                vision_video_config={"max_tokens_per_frame": cap},
+                            ) as prep,
                             patch(
                                 "sglang.srt.disaggregation.encoder.preprocessor.get_parallel",
                                 return_value=par,
