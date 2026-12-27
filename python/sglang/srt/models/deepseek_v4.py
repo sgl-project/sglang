@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import itertools
 import logging
 import time
 from array import array
@@ -231,13 +232,16 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     PACKED_PATCHES_KEY,
     image_token_types,
     materialize_image_gpu,
+    num_image_tokens,
     unpack_patches,
 )
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
     get_lora,
+    get_mm,
     get_parallel,
     get_platform,
     should_skip_vision_tower,
@@ -416,6 +420,8 @@ _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+# Store the verify kv from the strided qkv_a slice. TODO: try gfx950/gfx942.
+_VERIFY_KV_STRIDED = _is_gfx1250_supported
 
 
 if _use_aiter:
@@ -782,13 +788,11 @@ if TYPE_CHECKING:
         Fp8GridActivation,
         Mxfp8Activation,
     )
-    from sglang.srt.layers.attention.deepseek_v4_backend import (
-        DeepseekV4AttnBackend,
-        LateLayerTail,
-    )
+    from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
     from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
         DeepseekV4HipRadixBackend,
     )
+    from sglang.srt.layers.attention.dsv4.late_layer_tail import LateLayerTail
     from sglang.srt.layers.quantization import QuantizationConfig
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -2145,6 +2149,24 @@ class MQALayer(MqaAttentionBase):
             current_stream.wait_stream(stream_sources)
         return q
 
+    def _can_use_npu_multi_stream(
+        self, num_rows: int, forward_batch: ForwardBatch, attn_backend
+    ) -> bool:
+        if self.alt_streams is None or not envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+            return False
+        mode = forward_batch.forward_mode
+        if not self.is_dsv41:
+            return (
+                num_rows <= self._multi_stream_bs_limit
+                and not mode.is_extend_or_draft_extend_or_mixed()
+            )
+        return (
+            self.compress_ratio in (1, 2)
+            and mode.is_target_verify()
+            and not is_cp_active(forward_batch)
+            and not _low_ratio_sources_break(attn_backend, forward_batch)
+        )
+
     def _forward_prepare_multi_stream_npu(
         self,
         x: torch.Tensor,
@@ -2154,16 +2176,17 @@ class MQALayer(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
         x_quant=None,
     ) -> torch.Tensor:
-        # NPU multi-stream: KV on stream_kv, Q on stream_q, overlapped with
-        # indexer/compressor on current. rope is split; the kv-only call passes
-        # kv.unsqueeze(1) as q_rope so the op sees [T,1,1,head_dim] like the
-        # fused path.
+        # V4.1 source layers fork from x before the Q projection. They keep
+        # Q on current and use the auxiliary stream for compression and indexing.
         assert self.alt_streams is not None
+        low_ratio_sources = self.compress_ratio in (1, 2) and (
+            self.compressor is not None or self.indexer is not None
+        )
         current_stream = torch.npu.current_stream()
         stream_kv = self.alt_streams[0]
-        stream_q = self.alt_streams[1]
+        stream_aux = self.alt_streams[1]
         stream_kv.wait_stream(current_stream)
-        stream_q.wait_stream(current_stream)
+        stream_aux.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
         qkv_a: Optional[torch.Tensor] = None
@@ -2203,12 +2226,24 @@ class MQALayer(MqaAttentionBase):
                 forward_batch=forward_batch,
             )
 
-        # Q block on stream_q (needs only q_lora).
-        with torch.npu.stream(stream_q):
-            stream_q.wait_event(q_lora_ready)
+        if low_ratio_sources:
+            with torch.npu.stream(stream_aux):
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    q_lora_ready=q_lora_ready,
+                )
+
+        with nullcontext() if low_ratio_sources else torch.npu.stream(stream_aux):
+            if not low_ratio_sources:
+                stream_aux.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            if self.q_head_norm:
+                q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2221,17 +2256,18 @@ class MQALayer(MqaAttentionBase):
             )
             if q_out is not None:
                 q_out.copy_(q)
-            q.record_stream(stream_q)
+            if not low_ratio_sources:
+                q.record_stream(stream_aux)
 
-        # Indexer + compressor: serial on current.
-        if self.indexer is not None:
+        # V4's independent indexer and compressor stay on current.
+        if not low_ratio_sources and self.indexer is not None:
             self.indexer(
                 x=x,
                 q_lora=q_lora,
                 forward_batch=forward_batch,
                 attn_backend=attn_backend,
             )
-        if self.compressor is not None:
+        if not low_ratio_sources and self.compressor is not None:
             attn_backend.forward_core_compressor(
                 x,
                 forward_batch,
@@ -2239,9 +2275,8 @@ class MQALayer(MqaAttentionBase):
                 self.compressor,
             )
 
-        # Join stream_kv + stream_q before downstream attention.
         current_stream.wait_stream(stream_kv)
-        current_stream.wait_stream(stream_q)
+        current_stream.wait_stream(stream_aux)
         del qkv_a
         return q
 
@@ -2473,16 +2508,15 @@ class MQALayer(MqaAttentionBase):
                 # store run unchanged; we fuse just the norm+RoPE. swa_loc is not
                 # computed -- it only addresses the kernel store this path drops.
                 #
-                # kv is a strided slice of qkv_a and the ring store requires a
-                # contiguous buffer, so materialise it before the kernel norms
-                # it in place. The unfused path pays the same copy inside
-                # _compute_kv_bf16.
+                # kv stays the strided slice of qkv_a when the ring store takes
+                # the row stride: the kernel norms it in place.
                 #
                 # Under fp8, verify takes the decode arm below instead: the ring
                 # rows are per token (swa_loc is built for verify too) and are
                 # written before attention either way, so the kernel stores them
                 # itself, off the strided kv.
-                kv = kv.contiguous()
+                if not _VERIFY_KV_STRIDED:
+                    kv = kv.contiguous()
                 swa_cache, swa_loc = None, None
                 swa_page_size, bf16_store = 1, True
             elif unified and fuse_prefill:
@@ -2851,13 +2885,7 @@ class MQALayer(MqaAttentionBase):
             and self.compress_ratio not in (1, 2)
         ) or (
             _is_npu
-            and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-            and self.alt_streams is not None
-            and x.shape[0] <= self._multi_stream_bs_limit
-            and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
-            # V4.1 runs the compressor + indexer as one ordered call, which the
-            # NPU multi-stream split does not model.
-            and not self.is_dsv41
+            and self._can_use_npu_multi_stream(x.shape[0], forward_batch, attn_backend)
         )
 
         low_ratio_multi_stream = (
@@ -4459,7 +4487,7 @@ class DeepseekV4Model(nn.Module):
             late_dp_counts = late_layer_dp_counts(
                 forward_batch,
                 (
-                    tail.token_indices.shape[0]
+                    tail.token_indices.shape[0] + (tail.pad_rows if _is_npu else 0)
                     if tail is not None
                     else hidden_states.shape[0]
                 ),
@@ -4623,6 +4651,10 @@ class DeepseekV4Model(nn.Module):
                 return residual, pre, None
             if late_dp_counts is not None and i == self.late_layer_start:
                 saved_dp = enter_late_layer_dp(forward_batch, late_dp_counts)
+                if _is_npu and forward_batch.global_num_token_non_padded is not None:
+                    forward_batch.set_local_num_token_non_padded(
+                        sharded=forward_batch.attn_tp_sequence_sharded
+                    )
                 if self.moe_a2a_backend.is_none():
                     # Full-prefill IDs are not indexed by this rank's tail rows.
                     input_ids_global = (
@@ -5223,6 +5255,9 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        self.use_data_parallel = (
+            self.vision is not None and get_mm().mm_enable_dp_encoder
+        )
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5339,7 +5374,46 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
+        # Attention TP ranks see the same items, so all of them enter the all-gather.
+        if (
+            self.use_data_parallel
+            and len(items) > 1
+            and get_parallel().attn_tp_size > 1
+        ):
+            return self._get_image_feature_dp(items)
+        return self._encode_spans(items)
 
+    def _get_image_feature_dp(self, items):
+        parallel = get_parallel()
+        r = self.config.vision_downsample_ratio
+        grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
+        lengths = [
+            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
+        ]
+        order, counts, _ = get_dp_encoder_lb_assignment(
+            sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
+        )
+        bounds = [0, *itertools.accumulate(counts)]
+        shards = [order[a:b] for a, b in itertools.pairwise(bounds)]
+        capacity = max(sum(lengths[i] for i in shard) for shard in shards)
+        local = self.image_start.new_empty((capacity, self.config.hidden_size))
+        row = 0
+        for span in self._encode_spans(
+            [items[i] for i in shards[parallel.attn_tp_rank]]
+        ):
+            local[row : row + len(span)] = span
+            row += len(span)
+        gathered = parallel.attn_tp_group.all_gather(local, dim=0)
+        # The embedding cache clones what it keeps, so views are enough here.
+        spans = [None] * len(items)
+        for owner, shard in enumerate(shards):
+            row = owner * capacity
+            for i in shard:
+                spans[i] = gathered[row : row + lengths[i]]
+                row += lengths[i]
+        return spans
+
+    def _encode_spans(self, items):
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
         for item in items:

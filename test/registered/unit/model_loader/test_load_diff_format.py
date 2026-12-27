@@ -403,6 +403,18 @@ class TestValidateManifest(CustomTestCase):
 
 
 class TestManifestBytes(CustomTestCase):
+    def test_v1_local_wire_layout(self):
+        root = ["uint8", [8], "cpu", [["a", [["a", "workspace"]]]]]
+        alias = ["uint8", [8], "cpu", [["a", [["a", "offsets"]]]], 0]
+        for local in ([root], [root, alias]):
+            with self.subTest(local=local):
+                data = msgspec.msgpack.encode(manifest(version=1, local=local))
+                decoded = decode_manifest(data)
+                self.assertIsNone(decoded.local[0].same_as)
+                if len(local) == 2:
+                    self.assertEqual(decoded.local[1].same_as, 0)
+                self.assertEqual(encode_manifest(decoded), data)
+
     def test_round_trip(self):
         m = manifest(
             ops=[
