@@ -117,8 +117,7 @@ def can_use_rmsnorm_4096_bitexact(
         and x.is_contiguous()
         and x.ndim >= 2
         and x.shape[-1] == 4096
-        and 16 <= x.numel() // 4096
-        and x.numel() < 2**29
+        and 16 * 4096 <= x.numel() < 2**29
         and weight.device == x.device
         and weight.dtype == torch.bfloat16
         and weight.shape == (4096,)
@@ -126,14 +125,12 @@ def can_use_rmsnorm_4096_bitexact(
         and eps in (1e-6, 1e-5)
     ):
         return False
-    if delta is not None and not (
+    return delta is None or (
         delta.device == x.device
-        and delta.dtype == torch.bfloat16
+        and delta.dtype == x.dtype
         and delta.shape == x.shape
         and delta.is_contiguous()
-    ):
-        return False
-    return True
+    )
 
 
 def _fake_rmsnorm_4096(x, weight, eps=1e-6):
