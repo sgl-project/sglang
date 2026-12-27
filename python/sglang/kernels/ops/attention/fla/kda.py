@@ -21,9 +21,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import layer_norm_gated_fw
 from sglang.kernels.ops.attention.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule_fwd_kernel,
 )
-from sglang.kernels.ops.attention.fla.index import (
-    prepare_chunk_indices,
-)
+from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.op import exp, exp2, log
 from sglang.kernels.ops.attention.fla.utils import (
@@ -1132,7 +1130,9 @@ def chunk_kda_fwd(
     # FUSE_RECOMPUTE (also fold w/u/kg recompute) save kernel launches and HBM
     # round-trips, but cost register footprint per CTA. Wins at small grid
     # where launch overhead dominates; loses at large grid where the extra
-    # register pressure spills. Gate both on the same grid heuristic.
+    # register pressure spills. FUSE_DIAGONAL also factors exp2(g_i - g_j)
+    # through the subchunk anchor g_n, so it requires a bounded gate whose
+    # 15-step log2 cumulative decay stays within [-126, 0].
     # Total CTAs in inter_solve_fused = NT * B * H_per_rank. For varlen,
     # chunks don't cross sequence boundaries, so per-sequence ceil-divs sum to
     # more than cdiv(total_tokens, chunk_size); use chunk_indices.shape[0] which
@@ -1145,6 +1145,9 @@ def chunk_kda_fwd(
     _H_pr = q.shape[-2]
     _B = q.shape[0]
     _small_grid = _is_small_kda_grid(_B * _NT_pr * _H_pr)
+    _safe_gate = lower_bound is not None and (
+        -126.0 <= 15.0 * lower_bound * RCP_LN2 <= 0.0
+    )
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
@@ -1155,8 +1158,8 @@ def chunk_kda_fwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
-        safe_gate=lower_bound is not None,
-        fuse_diagonal=_small_grid,
+        safe_gate=_safe_gate,
+        fuse_diagonal=_small_grid and _safe_gate,
         fuse_recompute=_small_grid,
     )
 
