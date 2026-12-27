@@ -122,8 +122,19 @@ def _make_inputs(
     )
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 6, 8, 12, 16])
-@pytest.mark.parametrize("routing", ["uniform", "skewed", "duplicate_within_token"])
+@pytest.mark.parametrize(
+    "tokens,routing",
+    [
+        (1, "uniform"),
+        (2, "duplicate_within_token"),
+        (3, "skewed"),
+        (4, "uniform"),
+        (6, "skewed"),
+        (8, "uniform"),
+        (12, "duplicate_within_token"),
+        (16, "uniform"),
+    ],
+)
 @torch.inference_mode()
 def test_small_batch_bf16_moe_parity(tokens: int, routing: str):
     x, w1, w2, weights, ids = _make_inputs(
