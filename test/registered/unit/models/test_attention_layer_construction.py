@@ -5,13 +5,19 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers import Gemma2Config, GPT2Config
+from transformers import Gemma2Config, GPT2Config, Starcoder2Config
 
+from sglang.srt.layers.attention.torch_native_backend import TorchNativeAttnBackend
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+    resolve_sliding_layer_window_size,
+    resolve_sliding_window_size,
+)
 from sglang.srt.models.gemma2 import Gemma2Model
 from sglang.srt.models.gpt2 import GPT2Attention
+from sglang.srt.models.starcoder2 import Starcoder2Attention, Starcoder2ForCausalLM
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -129,6 +135,88 @@ class TestGpt2KvHeadsUnderTp(_ContextTestCase):
                 attn = GPT2Attention(layer_id=0, config=config)
                 self.assertEqual(attn.attn.tp_k_head_num, attn.c_attn.num_kv_heads)
                 self.assertEqual(attn.attn.tp_v_head_num, attn.c_attn.num_kv_heads)
+
+
+class TestStarcoder2SlidingWindow(_ContextTestCase):
+    def setUp(self):
+        super().setUp()
+        get_parallel().override_permanently(
+            pp_group=SimpleNamespace(
+                is_first_rank=True,
+                is_last_rank=True,
+                rank=0,
+                rank_in_group=0,
+                world_size=1,
+            )
+        )
+
+    @staticmethod
+    def _make_config(sliding_window, max_position_embeddings=32):
+        return Starcoder2Config(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=64,
+            max_position_embeddings=max_position_embeddings,
+            sliding_window=sliding_window,
+            bos_token_id=1,
+            eos_token_id=2,
+        )
+
+    def test_attention_and_window_rules_honor_sliding_window(self):
+        """Starcoder2 converts inclusive HF sliding_window to exclusive left context
+        consistently across attention layers and pre-/post-load window lookups."""
+        for sliding_window, expected_rule, expected_attn in (
+            (3, 2, 2),
+            (None, None, -1),
+            (32, None, -1),
+        ):
+            with self.subTest(sliding_window=sliding_window):
+                config = self._make_config(sliding_window=sliding_window)
+                attn = Starcoder2Attention(config=config, layer_id=0)
+                model = Starcoder2ForCausalLM(config=config)
+                model_config = SimpleNamespace(
+                    hf_config=config,
+                    is_hybrid_swa=False,
+                    sliding_window_size=sliding_window,
+                    attention_chunk_size=None,
+                )
+                self.assertEqual(attn.attn.sliding_window_size, expected_attn)
+                self.assertEqual(
+                    resolve_sliding_layer_window_size(
+                        Starcoder2ForCausalLM, model_config
+                    ),
+                    expected_rule,
+                )
+                self.assertEqual(
+                    resolve_sliding_window_size(model, model_config), expected_rule
+                )
+                if expected_attn > 0:
+                    mask = TorchNativeAttnBackend._make_sliding_window_mask(
+                        q_len=4,
+                        kv_len=4,
+                        sliding_window_size=attn.attn.sliding_window_size,
+                        device=torch.device("cpu"),
+                    )
+                    self.assertEqual(mask[3].tolist(), [False, True, True, True])
+
+    def test_sliding_window_one_is_rejected(self):
+        """Starcoder2 rejects sliding_window=1 instead of falling back to full attention."""
+        config = self._make_config(sliding_window=1)
+        with self.assertRaises(ValueError):
+            Starcoder2Attention(config=config, layer_id=0)
+        with self.assertRaises(ValueError):
+            resolve_sliding_layer_window_size(
+                Starcoder2ForCausalLM,
+                SimpleNamespace(
+                    hf_config=config,
+                    is_hybrid_swa=False,
+                    sliding_window_size=1,
+                    attention_chunk_size=None,
+                ),
+            )
 
 
 if __name__ == "__main__":

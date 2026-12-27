@@ -52,6 +52,21 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
 
 
+def get_attention_sliding_window_size(config: Starcoder2Config) -> Optional[int]:
+    # HF counts the current token; RadixAttention takes exclusive left context
+    # and maps 0 to -1 (unrestricted).
+    sliding_window = config.sliding_window
+    if sliding_window is None or sliding_window <= 0:
+        return None
+    if sliding_window == 1:
+        raise ValueError(
+            "Starcoder2 sliding_window=1 cannot be represented in RadixAttention."
+        )
+    if sliding_window >= config.max_position_embeddings:
+        return None
+    return sliding_window - 1
+
+
 class Starcoder2Attention(nn.Module):
     def __init__(
         self,
@@ -109,12 +124,16 @@ class Starcoder2Attention(nn.Module):
             base=int(self.rope_theta),
             is_neox_style=True,
         )
+        sliding_window_size = get_attention_sliding_window_size(config)
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
             self.scaling,
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
+            sliding_window_size=(
+                sliding_window_size if sliding_window_size is not None else -1
+            ),
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
@@ -316,6 +335,13 @@ class Starcoder2ForCausalLM(nn.Module):
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
+
+    @staticmethod
+    def sliding_layer_window_size(config: Starcoder2Config) -> Optional[int]:
+        return get_attention_sliding_window_size(config)
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return self.sliding_layer_window_size(self.config)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = STANDARD_QKV_MAPPING.mappings
