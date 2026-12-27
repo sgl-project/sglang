@@ -1,5 +1,3 @@
-"""Exercise the thinker's encoder construction with checkpoint exclusion lists."""
-
 import sys
 from types import SimpleNamespace
 
@@ -74,7 +72,8 @@ def test_encoder_exclusions(scheme):
     try:
         publish(ServerArgs(model_path="dummy"), role="test")
         pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
-        with get_parallel().override(pp_group=pp_group), torch.device("cuda"):
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        with get_parallel().override(pp_group=pp_group), device:
             quant = (
                 Fp8Config(
                     is_checkpoint_fp8_serialized=True, ignored_layers=ignore.copy()
