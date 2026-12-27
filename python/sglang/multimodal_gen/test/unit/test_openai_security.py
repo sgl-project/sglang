@@ -874,6 +874,54 @@ def test_image_download_within_limit_is_saved(monkeypatch, tmp_path):
     assert list(target.parent.iterdir()) == [target]
 
 
+@pytest.mark.parametrize(
+    ("request_path", "location", "content_type", "expected_ext"),
+    [
+        ("/short", "https://x.test/photo.png", "", ".png"),
+        ("/photo.jpg", "https://x.test/photo.png", "application/octet-stream", ".png"),
+        ("/photo.jpg", "https://x.test/final", "image/png", ".png"),
+        ("/photo.png", "https://x.test/final", "application/octet-stream", ".png"),
+    ],
+    ids=[
+        "final-url",
+        "final-url-over-octet-stream",
+        "content-type-over-original-url",
+        "original-url-fallback",
+    ],
+)
+def test_image_download_extension_follows_redirect(
+    monkeypatch,
+    tmp_path,
+    request_path,
+    location,
+    content_type,
+    expected_ext,
+):
+    """A redirect can change the image format; the saved suffix must come from
+    the final response, not the request URL that redirected."""
+
+    def handler(request):
+        if request.url.path == request_path:
+            return httpx.Response(302, headers={"Location": location})
+        return httpx.Response(
+            200,
+            content=b"image bytes",
+            headers={"content-type": content_type} if content_type else {},
+        )
+
+    part_dir = _patch_download(monkeypatch, tmp_path, handler)
+    target = tmp_path / "in" / "image"
+    saved = asyncio.run(
+        media_input._save_url_image_to_path(
+            f"https://x.test{request_path}", str(target)
+        )
+    )
+
+    assert saved == f"{target}{expected_ext}"
+    assert Path(saved).read_bytes() == b"image bytes"
+    assert not any(part_dir.iterdir())
+
+
 def test_cancelled_image_download_leaves_no_partial_file(monkeypatch, tmp_path):
     """Executor congestion must not orphan a fully downloaded temporary file."""
     target = tmp_path / "in" / "image.png"

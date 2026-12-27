@@ -9,7 +9,7 @@ import re
 import tempfile
 from contextlib import asynccontextmanager, suppress
 from typing import Any, List, Union
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from requests.utils import get_environ_proxies, select_proxy
@@ -156,6 +156,29 @@ _MAX_IMAGE_DOWNLOAD_REDIRECTS = 5
 
 _IMAGE_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 
+_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
+_IMAGE_CONTENT_TYPE_EXTENSIONS = (
+    ("jpeg", ".jpg"),
+    ("jpg", ".jpg"),
+    ("png", ".png"),
+    ("webp", ".webp"),
+)
+
+
+def _image_extension_from_url(url: str) -> str | None:
+    _, ext = os.path.splitext(urlparse(url).path)
+    ext = ext.lower()
+    if ext not in _IMAGE_EXTENSIONS:
+        return None
+    return ".jpg" if ext == ".jpeg" else ext
+
+
+def _image_extension_from_content_type(content_type: str) -> str | None:
+    for marker, ext in _IMAGE_CONTENT_TYPE_EXTENSIONS:
+        if marker in content_type:
+            return ext
+    return None
+
 
 async def _download_capped_to_temp_file(
     response: httpx.Response, directory: str
@@ -289,41 +312,28 @@ async def _save_url_image_to_path(
                                 response, os.path.dirname(target_path)
                             )
 
-                            # Determine file extension from content type or URL after downloading
+                            # Determine file extension from the final URL,
+                            # response content type, or the original URL.
                             if not os.path.splitext(target_path)[1]:
                                 content_type = response.headers.get(
                                     "content-type", ""
                                 ).lower()
 
-                                url_path = image_url.split("?")[0]
-                                _, url_ext = os.path.splitext(url_path)
-                                url_ext = url_ext.lower()
-
-                                if url_ext in {
-                                    ".jpg",
-                                    ".jpeg",
-                                    ".png",
-                                    ".webp",
-                                    ".gif",
-                                    ".bmp",
-                                }:
-                                    ext = ".jpg" if url_ext == ".jpeg" else url_ext
-                                elif content_type.startswith("image/"):
-                                    if "jpeg" in content_type or "jpg" in content_type:
-                                        ext = ".jpg"
-                                    elif "png" in content_type:
-                                        ext = ".png"
-                                    elif "webp" in content_type:
-                                        ext = ".webp"
-                                    else:
-                                        ext = ".jpg"  # Default to jpg
-                                elif content_type == "application/octet-stream":
-                                    # for octet-stream, if we couldn't get it from URL, default to jpg
-                                    ext = ".jpg"
-                                else:
-                                    raise ValueError(
-                                        f"URL does not point to an image. Content-Type: {content_type}"
+                                ext = _image_extension_from_url(current_url)
+                                if ext is None and content_type.startswith("image/"):
+                                    ext = (
+                                        _image_extension_from_content_type(content_type)
+                                        or _image_extension_from_url(image_url)
+                                        or ".jpg"
                                     )
+                                if ext is None:
+                                    ext = _image_extension_from_url(image_url)
+                                if ext is None:
+                                    if content_type != "application/octet-stream":
+                                        raise ValueError(
+                                            f"URL does not point to an image. Content-Type: {content_type}"
+                                        )
+                                    ext = ".jpg"
                                 target_path = f"{target_path}{ext}"
 
                             if uploads_root is not None:
