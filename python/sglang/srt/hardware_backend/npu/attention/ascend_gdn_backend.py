@@ -51,21 +51,23 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         if not metadata.has_mamba_track_mask:
             return
 
-        # Prefill metadata already selects these rows for the convolution inputs.
-        track_rows = metadata.mamba_track_mask_indices if use_host_metadata else None
+        device_mask = forward_batch.mamba_track_mask
+        track_rows = None
+        if use_host_metadata:
+            # Prefill metadata already selects these rows for the convolution inputs.
+            track_rows = metadata.mamba_track_mask_indices
+            if track_rows is None:
+                mask = forward_batch.mamba_prefill_track_mask_cpu
+                if (
+                    mask is not None
+                    and len(mask) == device_mask.numel()
+                    and forward_batch.tbo_parent_token_range is None
+                ):
+                    rows = [position for position, track in enumerate(mask) if track]
+                    track_rows = self._track_indices_to_device(rows)
+
         if track_rows is None:
-            mask = forward_batch.mamba_prefill_track_mask_cpu
-            device_mask = forward_batch.mamba_track_mask
-            if (
-                use_host_metadata
-                and mask is not None
-                and len(mask) == device_mask.numel()
-                and forward_batch.tbo_parent_token_range is None
-            ):
-                rows = [position for position, track in enumerate(mask) if track]
-                track_rows = self._track_indices_to_device(rows)
-            else:
-                track_rows = device_mask.nonzero(as_tuple=True)[0]
+            track_rows = device_mask.nonzero(as_tuple=True)[0]
         track_slots = forward_batch.mamba_track_indices
         metadata.conv_states_mask_indices = track_slots.index_select(0, track_rows)
 
