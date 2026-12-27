@@ -362,6 +362,7 @@ if TYPE_CHECKING:
         BudgetPlan,
         SparseKVHBMSizing,
     )
+    from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -5093,3 +5094,35 @@ def allocate_runner_memory_pool(
     if expert_slots is not None:
         expert_slots.size(result.max_total_num_tokens)
     return result
+
+
+def allocate_target_memory_pool(
+    *, tp_worker: BaseTpWorker, draft_worker=None
+) -> Optional[KVCacheConfigurator]:
+    runner = tp_worker.model_runner
+    post_capture_configurator: Optional[KVCacheConfigurator] = None
+    pools_ready = (
+        runner.req_to_token_pool is not None
+        and runner.token_to_kv_pool_allocator is not None
+        and (
+            runner.memory_pool_config is not None or runner.token_to_kv_pool is not None
+        )
+    )
+    if not pools_ready:
+        preloaded_weights_bytes = tp_worker.preloaded_weights_bytes
+        if draft_worker is not None:
+            preloaded_weights_bytes += draft_worker.preloaded_weights_bytes
+        runner.account_preloaded_weights(preloaded_weights_bytes)
+        configurator = build_kv_cache_configurator(
+            runner,
+            draft_parallel_layout=(
+                draft_worker.draft_parallel_layout if draft_worker is not None else None
+            ),
+        )
+        runner.bind_memory_pool(
+            allocate_runner_memory_pool(runner, configurator=configurator)
+        )
+        if configurator.post_capture_kv_active:
+            post_capture_configurator = configurator
+    tp_worker.assert_memory_pool_capacity()
+    return post_capture_configurator

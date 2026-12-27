@@ -431,11 +431,10 @@ from sglang.srt.mem_cache.kv_cache_builder import (
 )
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
-    allocate_runner_memory_pool,
-    build_kv_cache_configurator,
+    allocate_target_memory_pool,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
-from sglang.srt.mem_cache.post_capture_kv_resize import compute_post_capture_kv_resize
+from sglang.srt.mem_cache.post_capture_kv_resize import finalize_post_capture_kv
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
@@ -1314,35 +1313,10 @@ class Scheduler(
 
     def init_memory_pools(self) -> Optional[KVCacheConfigurator]:
         """Allocate KV cache pools for target and draft workers."""
-        runner = self.tp_worker.model_runner
-        post_capture_configurator = None
-        pools_ready = (
-            runner.req_to_token_pool is not None
-            and runner.token_to_kv_pool_allocator is not None
-            and (
-                runner.memory_pool_config is not None
-                or runner.token_to_kv_pool is not None
-            )
+        post_capture_configurator = allocate_target_memory_pool(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
         )
-        if not pools_ready:
-            preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
-            if self.draft_worker is not None:
-                preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
-            runner.account_preloaded_weights(preloaded_weights_bytes)
-            configurator = build_kv_cache_configurator(
-                runner,
-                draft_parallel_layout=(
-                    self.draft_worker.draft_parallel_layout
-                    if self.draft_worker is not None
-                    else None
-                ),
-            )
-            runner.bind_memory_pool(
-                allocate_runner_memory_pool(runner, configurator=configurator)
-            )
-            if configurator.post_capture_kv_active:
-                post_capture_configurator = configurator
-        self.tp_worker.assert_memory_pool_capacity()
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         resolve_decode_retraction_backup(tp_worker=self.tp_worker)
@@ -1468,19 +1442,11 @@ class Scheduler(
                 self.draft_worker.prewarm_sampling()
             if model_runner.token_to_kv_pool.post_capture_active:
                 measure_post_capture_transient(self)
-        if model_runner.token_to_kv_pool.post_capture_active:
-            tic = time.perf_counter()
-            resize = compute_post_capture_kv_resize(
-                model_runner,
-                kv_cache_configurator=post_capture_configurator,
-                draft_runners=(
-                    self.draft_worker.draft_model_runners()
-                    if self.draft_worker is not None
-                    else ()
-                ),
-            )
-            model_runner.apply_post_capture_kv_resize(resize)
-            self.kv_cache_allocation_time += time.perf_counter() - tic
+        self.kv_cache_allocation_time += finalize_post_capture_kv(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+            post_capture_configurator=post_capture_configurator,
+        )
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
     def init_all_attention_backends(self):
