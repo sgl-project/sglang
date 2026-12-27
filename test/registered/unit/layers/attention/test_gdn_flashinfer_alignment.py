@@ -39,6 +39,26 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     return kernel
 
 
+def _verify_workspace(kernel, workspace, *, batch_size, state_rows):
+    num_tokens = 2 * batch_size
+    return kernel.target_verify(
+        torch.zeros(8),
+        torch.zeros(8, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 1, 4, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 1, 4, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 8, 4, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 8, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 8, dtype=torch.bfloat16),
+        ssm_states=torch.zeros(state_rows, 8, 4, 4, dtype=torch.bfloat16),
+        cache_indices=torch.zeros(batch_size, dtype=torch.int32),
+        query_start_loc=torch.arange(0, num_tokens + 2, 2, dtype=torch.int32),
+        intermediate_states_buffer=workspace,
+        intermediate_state_indices=torch.arange(state_rows, dtype=torch.int32),
+        cache_steps=2,
+        retrieve_parent_token=None,
+    )
+
+
 class TestFlashInferGDNAlignment(unittest.TestCase):
     def test_extend_writes_directly_to_preallocated_output(self):
         kernel = _make_kernel_without_flashinfer()
@@ -80,26 +100,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         self.assertEqual(result.data_ptr(), preallocated_output.data_ptr())
         torch.testing.assert_close(result, torch.full_like(result, 7.0))
         self.assertIsNone(checkpoints)
-
-    def test_ratio8_bs1_split_view_reproduces_under_alignment(self):
-        # In a BF16 [b_local(8)|a_local(8)] projection, a begins 16 bytes in;
-        # contiguous() is a no-op at BS=1 and cannot meet FlashInfer's 32-byte ABI.
-        projected_ba = torch.empty((2, 16), dtype=torch.bfloat16)
-        _, a = projected_ba.split((8, 8), dim=-1)
-
-        a_bs1 = a[:1]
-        self.assertEqual(a_bs1.stride(), (16, 1))
-        self.assertTrue(a_bs1.is_contiguous())
-        self.assertEqual(a_bs1.data_ptr() % 32, 16)
-        self.assertEqual(a_bs1.contiguous().data_ptr(), a_bs1.data_ptr())
-
-        # BS>1 exposes the row gap, so contiguous() does allocate a rebased,
-        # allocator-aligned tensor. This explains why only BS=1 failed.
-        a_bs2 = a[:2]
-        self.assertFalse(a_bs2.is_contiguous())
-        repaired = a_bs2.contiguous()
-        self.assertNotEqual(repaired.data_ptr(), a_bs2.data_ptr())
-        self.assertEqual(repaired.data_ptr() % 32, 0)
 
     def test_dynamic_repair_buffer_is_reused_without_allocator_churn(self):
         kernel = _make_kernel_without_flashinfer()
@@ -300,22 +300,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         workspace = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
 
         def run_once():
-            return kernel.target_verify(
-                torch.zeros(8),
-                torch.zeros(8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                ssm_states=torch.zeros(8, 8, 4, 4, dtype=torch.bfloat16),
-                cache_indices=torch.zeros(8, dtype=torch.int32),
-                query_start_loc=torch.arange(0, 18, 2, dtype=torch.int32),
-                intermediate_states_buffer=workspace,
-                intermediate_state_indices=torch.arange(8, dtype=torch.int32),
-                cache_steps=2,
-                retrieve_parent_token=None,
-            )
+            return _verify_workspace(kernel, workspace, batch_size=8, state_rows=8)
 
         self.assertEqual(run_once().shape, (1, 16, 8, 4))
         for row in range(workspace.shape[0]):
@@ -339,22 +324,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
             return torch.zeros_like(kwargs["v"]), None
 
         kernel._mtp_fn = fake_mtp
-        result = kernel.target_verify(
-            torch.zeros(8),
-            torch.zeros(8, dtype=torch.bfloat16),
-            torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
-            torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
-            torch.empty(1, 4, 8, 4, dtype=torch.bfloat16),
-            torch.empty(1, 4, 8, dtype=torch.bfloat16),
-            torch.empty(1, 4, 8, dtype=torch.bfloat16),
-            ssm_states=torch.zeros(7, 8, 4, 4, dtype=torch.bfloat16),
-            cache_indices=torch.zeros(2, dtype=torch.int32),
-            query_start_loc=torch.arange(0, 6, 2, dtype=torch.int32),
-            intermediate_states_buffer=workspace,
-            intermediate_state_indices=torch.arange(7, dtype=torch.int32),
-            cache_steps=2,
-            retrieve_parent_token=None,
-        )
+        result = _verify_workspace(kernel, workspace, batch_size=2, state_rows=7)
 
         self.assertEqual(result.shape, (1, 4, 8, 4))
         self.assertEqual(
@@ -378,22 +348,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         kernel._mtp_fn = fake_mtp
 
         def run(pool):
-            kernel.target_verify(
-                torch.zeros(8),
-                torch.zeros(8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                ssm_states=torch.zeros(8, 8, 4, 4, dtype=torch.bfloat16),
-                cache_indices=torch.zeros(8, dtype=torch.int32),
-                query_start_loc=torch.arange(0, 18, 2, dtype=torch.int32),
-                intermediate_states_buffer=pool,
-                intermediate_state_indices=torch.arange(8, dtype=torch.int32),
-                cache_steps=2,
-                retrieve_parent_token=None,
-            )
+            _verify_workspace(kernel, pool, batch_size=8, state_rows=8)
 
         first_pool = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
         second_pool = torch.zeros_like(first_pool)

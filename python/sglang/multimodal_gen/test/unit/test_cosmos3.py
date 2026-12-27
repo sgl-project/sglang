@@ -91,7 +91,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_guardrails import (
     is_cosmos_guardrail_available,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 from sglang.srt.environ import envs
 from sglang.test.test_utils import CustomTestCase
 
@@ -707,7 +707,7 @@ class TestCosmos3RequestSizeAlignment(unittest.TestCase):
     def test_warmup_resolution_aligns_to_the_latent_grid(self):
         server_args = _cosmos3_size_server_args()
         with mock.patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Cosmos3SamplingParams(),
         ):
             reqs = build_warmup_reqs(
@@ -1467,7 +1467,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open",
                 return_value=encoder,
             ),
         ):
@@ -1516,8 +1516,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3_audio.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
-                "supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
                 return_value=False,
             ) as supports,
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
@@ -1549,8 +1548,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
         with (
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
-                "supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
                 return_value=True,
             ),
             mock.patch(
@@ -1561,7 +1559,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 f"{_COSMOS3_STAGES}.EncodeWhileDecoding", side_effect=open_stream
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder."
                 "_maybe_mux_audio_into_mp4"
             ) as mux,
         ):
@@ -1583,7 +1581,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3_audio.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder."
                 "_maybe_mux_audio_into_mp4"
             ) as cpu_mux,
         ):
@@ -1614,11 +1612,11 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
         with (
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc."
                 "NvencVideoEncoder.open"
             ) as nvenc_open,
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open"
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open"
             ) as cpu_open,
         ):
             frames = torch.zeros(3, 1, 6, 8)
@@ -2925,6 +2923,487 @@ class TestCosmos3VideoPreprocess(CustomTestCase):
             stage.vae.use_tiling = True
             self.assertTrue(torch.equal(stage._vae_encode(video), video * 2))
             self.assertEqual(stage.vae.calls, 3)
+
+
+class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
+    """Ragged-prefix B=2 CFG batches unequal prompt lengths without padding."""
+
+    @staticmethod
+    def _tiny_transformer():
+        from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
+            Cosmos3VideoConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
+            Cosmos3OmniTransformer,
+        )
+        from sglang.multimodal_gen.runtime.server_args import (
+            ServerArgs,
+            set_global_server_args,
+        )
+
+        class _LocalSDPAImpl:
+            supports_asymmetric_varlen = False
+
+            def forward(self, q, k, v, attn_metadata=None):
+                del attn_metadata
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    enable_gqa=True,
+                ).transpose(1, 2)
+
+        class _LocalUSPAttention(torch.nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.attn_impl = _LocalSDPAImpl()
+
+            def forward(self, q, k, v, attn_metadata=None):
+                return self.attn_impl.forward(q, k, v, attn_metadata)
+
+            def forward_with_replicated_kv_prefix(
+                self, q, k_prefix, v_prefix, k_suffix, v_suffix
+            ):
+                return self.attn_impl.forward(
+                    q,
+                    torch.cat((k_prefix, k_suffix), dim=1),
+                    torch.cat((v_prefix, v_suffix), dim=1),
+                )
+
+        set_global_server_args(ServerArgs(model_path="nvidia/Cosmos3-Nano"))
+        cfg = Cosmos3VideoConfig()
+        arch = cfg.arch_config
+        arch.hidden_size = 64
+        arch.num_attention_heads = 4
+        arch.num_key_value_heads = 2
+        arch.head_dim = 16
+        arch.intermediate_size = 128
+        arch.num_hidden_layers = 2
+        arch.vocab_size = 64
+        arch.latent_channel = 4
+        arch.latent_patch_size = 2
+        arch.mrope_section = (2, 3, 3)
+
+        fake_tp_group = types.SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            all_reduce=lambda x: x,
+            all_gather=lambda x, dim=-1: x,
+        )
+        torch.manual_seed(7)
+        with (
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_tp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_sp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.USPAttention",
+                _LocalUSPAttention,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
+                return_value=fake_tp_group,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding.get_tp_group",
+                return_value=fake_tp_group,
+            ),
+        ):
+            model = Cosmos3OmniTransformer(cfg, hf_config={}).to(torch.float32).eval()
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if "norm" in name:
+                    continue
+                if p.ndim >= 2:
+                    torch.nn.init.normal_(p, std=0.05)
+                else:
+                    torch.nn.init.zeros_(p)
+        return model
+
+    def test_ragged_batched_cfg_matches_serial_and_reuses_cond_cache(self):
+        """Ragged B=2 forward matches serial B=1 forwards and warms the 'cond' cache."""
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = self._tiny_transformer().to(device)
+        self.assertTrue(model.supports_ragged_cfg_batching)
+
+        torch.manual_seed(11)
+        latents = torch.randn(1, 4, 1, 4, 4, device=device)
+        timestep = torch.tensor([500.0], device=device)
+        # Deliberately include trailing padding past the real lengths to prove
+        # ragged CFG trims each branch at its native length.
+        u_ids = torch.randint(1, 60, (1, 9), device=device)
+        u_mask = torch.tensor(
+            [[1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long, device=device
+        )
+        c_ids = torch.randint(1, 60, (1, 9), device=device)
+        c_mask = torch.tensor(
+            [[1, 1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long, device=device
+        )
+
+        with (
+            torch.no_grad(),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_sp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_tp_world_size",
+                return_value=1,
+            ),
+        ):
+            model.reset_cache()
+            ref_u = model(
+                latents,
+                None,
+                timestep,
+                text_ids=u_ids,
+                text_mask=u_mask,
+                fps=24.0,
+                cache_key="uncond",
+                max_text_seq_len=4,
+            )
+            ref_c = model(
+                latents,
+                None,
+                timestep,
+                text_ids=c_ids,
+                text_mask=c_mask,
+                fps=24.0,
+                cache_key="cond",
+                max_text_seq_len=7,
+            )
+
+            model.reset_cache()
+            lm_calls = 0
+            orig_lm = model.language_model.forward
+
+            def counting_lm(*args, **kwargs):
+                nonlocal lm_calls
+                lm_calls += 1
+                return orig_lm(*args, **kwargs)
+
+            with mock.patch.object(
+                model.language_model, "forward", side_effect=counting_lm
+            ):
+                batched = model(
+                    torch.cat([latents, latents], dim=0),
+                    None,
+                    torch.cat([timestep, timestep], dim=0),
+                    text_ids=None,
+                    text_mask=None,
+                    fps=24.0,
+                    cache_key="cfg_batched_ragged",
+                    cfg_text_branches=(
+                        ("uncond", u_ids, u_mask, 4),
+                        ("cond", c_ids, c_mask, 7),
+                    ),
+                )
+                self.assertEqual(lm_calls, 2)
+                # Subsequent non-CFG step with cache_key="cond" reuses the warm cache.
+                tail_c = model(
+                    latents,
+                    None,
+                    timestep,
+                    text_ids=c_ids,
+                    text_mask=c_mask,
+                    fps=24.0,
+                    cache_key="cond",
+                    max_text_seq_len=7,
+                )
+                self.assertEqual(lm_calls, 2)
+
+            torch.testing.assert_close(batched[0:1], ref_u, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(batched[1:2], ref_c, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(tail_c, ref_c, rtol=1e-5, atol=1e-5)
+
+            # Resetting a single branch also clears derived combined ragged RoPE.
+            self.assertIn("__ragged__:uncond:cond", model.cached_gen_rope_inputs)
+            model.reset_cache("cond")
+            self.assertNotIn("cond", model.cached_kv)
+            self.assertNotIn("__ragged__:uncond:cond", model.cached_gen_rope_inputs)
+            self.assertIn("uncond", model.cached_kv)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_ragged_varlen_dispatch_matches_serial_bf16_gqa(self):
+        """Real asymmetric varlen backend matches two serial BF16 GQA attention calls."""
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            get_attn_backend,
+        )
+
+        num_heads, num_kv_heads, head_dim = 4, 2, 128
+        model = self._tiny_transformer().to("cuda")
+        backend_cls = get_attn_backend(
+            head_size=head_dim,
+            dtype=torch.bfloat16,
+            supported_attention_backends=model._supported_attention_backends,
+        )
+        impl = backend_cls.get_impl_cls()(
+            num_heads=num_heads,
+            head_size=head_dim,
+            causal=False,
+            softmax_scale=head_dim**-0.5,
+            num_kv_heads=num_kv_heads,
+        )
+        if not getattr(impl, "supports_asymmetric_varlen", False):
+            self.skipTest("asymmetric varlen backend unavailable on this GPU")
+
+        cross_attn = model.gen_layers[0].cross_attention
+        cross_attn.local_num_attention_heads = num_heads
+        cross_attn.head_dim = head_dim
+        serial_impl = cross_attn.attn.attn_impl
+
+        torch.manual_seed(17)
+        for branch_batch in (1, 2):
+            batch_size = 2 * branch_batch
+            q = torch.randn(
+                batch_size, 17, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+            )
+            k = torch.randn(
+                batch_size,
+                17,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            v = torch.randn(
+                batch_size,
+                17,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            k_u = torch.randn(
+                branch_batch,
+                13,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            v_u = torch.randn(
+                branch_batch,
+                13,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            k_c = torch.randn(
+                branch_batch,
+                29,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            v_c = torch.randn(
+                branch_batch,
+                29,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+
+            # Serial two-branch reference via _LocalUSPAttention (SDPA GQA).
+            cross_attn.attn.attn_impl = serial_impl
+            ref = cross_attn._forward_ragged_prefix_attention(
+                q, k, v, (k_u, k_c), (v_u, v_c)
+            )
+            # Packed asymmetric varlen execution via the real FlashAttentionImpl.
+            cross_attn.attn.attn_impl = impl
+            got = cross_attn._forward_ragged_prefix_attention(
+                q, k, v, (k_u, k_c), (v_u, v_c)
+            )
+            torch.testing.assert_close(got, ref, rtol=1e-2, atol=2e-2)
+
+    def test_denoising_stage_batches_ragged_cfg_branches(self):
+        """_predict_noise_cfg_batched passes cfg_text_branches when branch lengths differ."""
+        stage = Cosmos3DenoisingStage(
+            transformer=types.SimpleNamespace(supports_ragged_cfg_batching=True),
+            scheduler=types.SimpleNamespace(),
+        )
+        captured = {}
+
+        def fake_run(**kw):
+            captured.update(kw)
+            return torch.tensor([2.0, 20.0])
+
+        stage._run_transformer = fake_run
+        out = stage._predict_noise_cfg_batched(
+            latents=torch.zeros(1),
+            timestep=torch.zeros(1),
+            cond_text_ids=torch.ones(1, 10, dtype=torch.long),
+            cond_text_mask=torch.ones(1, 10, dtype=torch.long),
+            uncond_text_ids=torch.zeros(1, 6, dtype=torch.long),
+            uncond_text_mask=torch.ones(1, 6, dtype=torch.long),
+            video_shape=(1, 1, 1),
+            fps=24.0,
+            guidance_scale=3.0,
+            cond_text_seq_len=10,
+            uncond_text_seq_len=6,
+        )
+        self.assertTrue(torch.allclose(out, torch.full((1,), 56.0)))
+        self.assertIsNone(captured["text_ids"])
+        self.assertIsNone(captured["text_mask"])
+        self.assertEqual(captured["cache_key"], "cfg_batched_ragged")
+        branches = captured["cfg_text_branches"]
+        self.assertEqual([b[0] for b in branches], ["uncond", "cond"])
+        self.assertEqual([b[3] for b in branches], [6, 10])
+
+    def test_ragged_cfg_gate_respects_quality_parallelism_and_vram_budget(self):
+        """Ragged CFG batching stays serial for quality='exact', multi-rank FSDP/TP, or tight VRAM."""
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+            cosmos3 as cosmos3_stage,
+        )
+
+        transformer = types.SimpleNamespace(
+            supports_ragged_cfg_batching=True,
+            latent_patch_size=2,
+            hidden_size=4096,
+            intermediate_size=12288,
+            num_hidden_layers=36,
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            head_dim=128,
+            cached_kv={},
+        )
+        stage = Cosmos3DenoisingStage(
+            transformer=transformer,
+            scheduler=types.SimpleNamespace(),
+        )
+        stage._extra_transformer_kwargs = {}
+
+        def _make_batch(quality: str) -> types.SimpleNamespace:
+            return types.SimpleNamespace(
+                sampling_params=types.SimpleNamespace(quality=quality)
+            )
+
+        server_args = types.SimpleNamespace(use_fsdp_inference=False)
+
+        def _run_gate(
+            *,
+            quality: str = "lossless",
+            video_shape: tuple[int, int, int] = (1, 30, 52),
+            free_gb: float = 20.0,
+            use_fsdp: bool = False,
+            world_size: int = 1,
+            cond_text_seq_len: int = 21,
+            uncond_text_seq_len: int = 10,
+            device=None,
+        ) -> bool:
+            server_args.use_fsdp_inference = use_fsdp
+            fake_latents = types.SimpleNamespace(
+                shape=(1, 48, 1, 30, 52),
+                dtype=torch.bfloat16,
+                device=device or torch.device("cuda", 0),
+            )
+            cuda_alloc_kwargs = (
+                {"return_value": 0}
+                if fake_latents.device.type == "cuda"
+                else {
+                    "side_effect": AssertionError("CUDA allocator queried on non-CUDA")
+                }
+            )
+            with (
+                mock.patch.object(
+                    cosmos3_stage.current_platform,
+                    "get_available_gpu_memory",
+                    return_value=free_gb,
+                ),
+                mock.patch.object(torch.cuda, "memory_reserved", **cuda_alloc_kwargs),
+                mock.patch.object(torch.cuda, "memory_allocated", **cuda_alloc_kwargs),
+                mock.patch.object(
+                    cosmos3_stage, "get_world_size", return_value=world_size
+                ),
+            ):
+                return stage._can_batch_ragged_text_cfg(
+                    batch=_make_batch(quality),
+                    server_args=server_args,
+                    video_shape=video_shape,
+                    sound_latents=None,
+                    action_latents=None,
+                    latents=fake_latents,
+                    cond_text_seq_len=cond_text_seq_len,
+                    uncond_text_seq_len=uncond_text_seq_len,
+                )
+
+        # quality="exact" stays serial even when VRAM is plentiful.
+        self.assertFalse(_run_gate(quality="exact", free_gb=80.0))
+        # Short T2I sequence (390 GEN tokens) batches under default "lossless".
+        self.assertTrue(
+            _run_gate(quality="lossless", video_shape=(1, 30, 52), free_gb=20.0)
+        )
+        # Long 1280x720 189f I2V sequence (44,160 GEN tokens -> ~8.76 GiB + 1 GiB margin)
+        # stays serial when VRAM is tight, and batches when VRAM is plentiful.
+        self.assertFalse(
+            _run_gate(quality="lossless", video_shape=(48, 45, 80), free_gb=6.0)
+        )
+        self.assertTrue(
+            _run_gate(quality="lossless", video_shape=(48, 45, 80), free_gb=12.0)
+        )
+        # Non-CUDA accelerator devices (e.g. Ascend NPU) also enforce the memory gate
+        # via current_platform.get_available_gpu_memory without calling CUDA allocator APIs.
+        npu_device = types.SimpleNamespace(type="npu", index=0)
+        self.assertFalse(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=6.0,
+                device=npu_device,
+            )
+        )
+        self.assertTrue(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=12.0,
+                device=npu_device,
+            )
+        )
+        # Uncached long text branches (4096 vs 4095 -> +3.94 GiB retained UND
+        # QKV+K_gen storage -> ~13.70 GiB with margin) reject 9.9 and 11.5 GiB
+        # free while allowing 14.0 GiB free.
+        self.assertFalse(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=9.9,
+                cond_text_seq_len=4096,
+                uncond_text_seq_len=4095,
+            )
+        )
+        self.assertFalse(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=11.5,
+                cond_text_seq_len=4096,
+                uncond_text_seq_len=4095,
+            )
+        )
+        self.assertTrue(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=14.0,
+                cond_text_seq_len=4096,
+                uncond_text_seq_len=4095,
+            )
+        )
+        # Multi-rank FSDP stays serial so ranks cannot diverge on free VRAM.
+        self.assertFalse(_run_gate(use_fsdp=True, world_size=2, free_gb=80.0))
+        # Transformer disables ragged batching when tp_size > 1.
+        model = self._tiny_transformer()
+        self.assertTrue(model.supports_ragged_cfg_batching)
+        model.tp_size = 2
+        self.assertFalse(model.supports_ragged_cfg_batching)
 
 
 if __name__ == "__main__":
