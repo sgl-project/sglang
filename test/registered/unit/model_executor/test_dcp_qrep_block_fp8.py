@@ -70,14 +70,11 @@ class TestDcpQrepBlockFp8(CustomTestCase):
         self.assertFalse(_is_block_fp8(_layer(n=136, k=512, preshuffled=True)))
         self.assertFalse(_is_block_fp8(_layer(n=256, k=528, preshuffled=True)))
         self.assertFalse(_is_block_fp8(_layer(preshuffled=True, marlin=True)))
-
-    def test_preshuffled_q_b_proj_needs_an_fp32_scale(self):
         # gfx1250 preshuffles with an e8m0 scale the replica cannot re-prepare.
-        e8m0 = _layer(preshuffled=True, scale_dtype=torch.float8_e8m0fnu)
-        self.assertFalse(_is_block_fp8(e8m0))
+        self.assertFalse(
+            _is_block_fp8(_layer(preshuffled=True, scale_dtype=torch.float8_e8m0fnu))
+        )
 
-
-class TestDcpQrepRejectsOnlineUpdates(CustomTestCase):
     def test_the_model_itself_carries_the_rejection(self):
         """It is set on the model, not on the prepared layers: a PP stage that
         replicates no layer has to refuse the same update."""

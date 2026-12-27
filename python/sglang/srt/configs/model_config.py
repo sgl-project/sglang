@@ -2674,11 +2674,10 @@ class ModelConfig:
     def _is_online_mxfp4_moe_draft(
         self, checkpoint_quant_method: str, quant_cfg: Optional[dict]
     ) -> bool:
-        """An explicit mxfp4 draft over a quark checkpoint whose MTP layer ships
-        BF16 experts (GLM-5.2 MXFP4): Mxfp4Config quantizes the draft's FusedMoE
-        experts online and keeps every linear layer BF16 on HIP. A checkpoint that
-        already quantizes them (GLM-5.3 MXFP4) keeps its quark draft. Only gfx95
-        registers mxfp4 on ROCm, so other archs keep the quark draft too."""
+        """An explicit mxfp4 draft over a quark checkpoint whose MTP layer is
+        wholly BF16 (GLM-5.2 MXFP4): Mxfp4Config then quantizes its FusedMoE
+        experts online and keeps every linear BF16. A checkpoint that quantized
+        any of them (GLM-5.3 MXFP4), or an arch without mxfp4, keeps quark."""
         if not (
             self.is_draft_model
             and self.is_draft_quantization_explicit
@@ -2710,9 +2709,8 @@ class ModelConfig:
         )
 
         def names_a_draft_layer(pattern: str) -> bool:
-            # layer_quant_config keys may be fnmatch patterns. Compare the text
-            # before the first wildcard: a pattern can only reach a draft layer
-            # when that text and a draft prefix are prefixes of each other.
+            # Keys may be fnmatch patterns: the text before the first wildcard
+            # reaches a draft layer only if it and a prefix share one.
             literal = pattern
             for wildcard in "*?[":
                 literal = literal.split(wildcard, 1)[0]
@@ -2735,11 +2733,9 @@ class ModelConfig:
             )
         else:
             logger.info_once(
-                f"Draft mxfp4 over quark: the exclude entries under {draft_prefixes} "
-                f"cover the MoE experts: {bool(bf16_experts)}, the Q projection: "
-                f"{bf16_q_b_proj}; a quark layer_quant_config entry names the "
-                f"draft: {quark_draft_module}. The draft keeps the checkpoint's "
-                "quark schemes unless its whole layer is BF16."
+                f"Draft mxfp4 over quark: {draft_prefixes} is not wholly BF16 "
+                f"(experts {bool(bf16_experts)}, q_b_proj {bf16_q_b_proj}, quark "
+                f"layer_quant_config {quark_draft_module}); keeping its quark schemes."
             )
         return bool(bf16_experts and bf16_q_b_proj and not quark_draft_module)
 
@@ -2915,11 +2911,7 @@ class ModelConfig:
                     )
                     self.quantization = quant_method
                 elif self._is_online_mxfp4_moe_draft(quant_method, quant_cfg):
-                    logger.info(
-                        "Draft model: quantizing its BF16 MoE experts to MXFP4 online "
-                        f"(--speculative-draft-model-quantization mxfp4 over a "
-                        f"{quant_method} checkpoint); dense layers stay BF16."
-                    )
+                    pass  # Keep mxfp4; the check above logged why.
                 elif self.quantization in REQUANTIZATION_METHODS:
                     logger.info_once(
                         f"Requantizing from quant_method='{quant_method}' to the requested online quantization='{self.quantization}'. Beware that requantization may incur a loss in accuracy, the requantized model should be re-validated/re-evaluated. More details at https://docs.sglang.io/advanced_features/quantization.html#online-quantization."

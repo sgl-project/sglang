@@ -1564,14 +1564,13 @@ class ModelRunner:
                 w.transpose(1, 2).contiguous(), dim=0
             ).transpose(1, 2)
 
-        # Replicas are gathered once here and read by decode and the captured
-        # graphs, so an in-place loader write would serve startup weights. Set
-        # before the loop: a PP stage that prepares none must refuse too.
+        # Decode and the captured graphs read the replicas gathered below, which
+        # an in-place loader write would not refresh. Set before the loop: a PP
+        # stage that replicates nothing has to refuse the same update.
         self.model._derived_weight_cache_error = (
             "Online weight updates are not supported with --dcp-replicate-q-proj: "
-            "the full-head Q and absorb weights are gathered once at startup and "
-            "captured CUDA graphs retain them. Restart without "
-            "--dcp-replicate-q-proj to update weights."
+            "the replicated Q and absorb weights are gathered once at startup. "
+            "Restart without it to update weights."
         )
         n_prepared = 0
         for m in self.model.modules():

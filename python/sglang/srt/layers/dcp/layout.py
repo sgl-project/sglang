@@ -48,8 +48,7 @@ def dcp_projects_before_merge(
 ) -> bool:
     """Whether the owned MLA DCP route V-projects every group head before its
     a2a, so the wire carries v_head_dim per head instead of kv_lora_rank.
-    o_proj_takes_bf16: o_proj reads the merged bf16 projection as is (BF16, or
-    block-FP8 that quantizes its own activations)."""
+    o_proj_takes_bf16: o_proj consumes the merged bf16 projection as is."""
     return (
         get_parallel().dcp_comm_backend == "a2a"
         and w_vc_replicated
