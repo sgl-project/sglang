@@ -117,7 +117,6 @@ __all__ = [
     "is_gfx95_supported",
     "is_gfx942_supported",
     "is_gfx115_supported",
-    "use_gfx115_kernels",
     "is_gfx1250_supported",
     "get_hip_version",
     "get_nvidia_driver_version",
@@ -488,7 +487,23 @@ def get_available_gpu_memory(
             # memory metric instead.
             free_gpu_memory = psutil.virtual_memory().available
         else:
-            free_gpu_memory, _ = torch.cuda.mem_get_info(gpu_id)
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
+            if is_hip():
+                # ROCm/KFD accounting can be corrupted so that mem_get_info()
+                # reports MORE free than physically exists: registering the same
+                # GPU buffer as an RDMA MR (ibv_reg_mr / PeerDirect) across
+                # multiple NICs makes KFD under-count used memory by one buffer
+                # per extra NIC, inflating "free" (and underflowing "used").
+                # Downstream KV-pool sizing then over-allocates and OOMs.
+                # Cap free at a physically-sound upper bound: total minus what
+                # this process has actually allocated via torch. This clamps the
+                # inflated value without affecting a healthy driver, where
+                # free <= total - allocated already holds.
+                used_memory = float(torch.cuda.memory_allocated(gpu_id))
+                free_gpu_memory = min(
+                    float(free_gpu_memory),
+                    max(0.0, float(total_gpu_memory) - used_memory),
+                )
 
     elif device == "mlu":
         num_gpus = torch.mlu.device_count()
@@ -1503,15 +1518,6 @@ def is_gfx115_supported():
         return gcn_arch.startswith("gfx115")
     else:
         return False
-
-
-@lru_cache(maxsize=1)
-def use_gfx115_kernels() -> bool:
-    """gfx115x and the gfx115x kernels not turned off (``SGLANG_DISABLE_GFX115_KERNELS``);
-    read once."""
-    from sglang.srt.environ import envs
-
-    return is_gfx115_supported() and not envs.SGLANG_DISABLE_GFX115_KERNELS.get()
 
 
 @lru_cache(maxsize=1)
