@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for SANA-Video fused Triton DiT kernels and quality-gated integration."""
 
 from __future__ import annotations
 
@@ -29,6 +28,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _check_rms(fused, eager, oracle):
+    fused_rms = (fused.double() - oracle).square().mean().sqrt()
+    eager_rms = (eager.double() - oracle).square().mean().sqrt()
+    assert fused_rms <= eager_rms * 1.05
+
+
 @pytest.mark.parametrize("seq_len,num_heads,head_dim", [(192, 4, 32), (512, 20, 112)])
 @torch.no_grad()
 def test_sana_video_fused_linear_attention_vs_fp64_oracle(
@@ -51,14 +56,9 @@ def test_sana_video_fused_linear_attention_vs_fp64_oracle(
     assert can_use_sana_video_linear_attn_fused(
         qkv, wq, wk, cos_32, sin_32, num_heads, head_dim
     )
-    got = sana_video_fused_linear_attention(
-        qkv, wq, wk, cos_32, sin_32, 1e-5, num_heads, head_dim
-    )
-    # Deterministic across repeated calls
-    got2 = sana_video_fused_linear_attention(
-        qkv, wq, wk, cos_32, sin_32, 1e-5, num_heads, head_dim
-    )
-    assert torch.equal(got, got2)
+    args = (qkv, wq, wk, cos_32, sin_32, 1e-5, num_heads, head_dim)
+    got = sana_video_fused_linear_attention(*args)
+    assert torch.equal(got, sana_video_fused_linear_attention(*args))
 
     # Eager BF16 reference
     q_raw, k_raw, v_raw = qkv.split(d, dim=-1)
@@ -90,16 +90,14 @@ def test_sana_video_fused_linear_attention_vs_fp64_oracle(
 
     # FP64 oracle
     q64, k64, v64 = qkv.double().split(d, dim=-1)
-    q64 = F.relu(
-        (
-            q64 * torch.rsqrt(q64.pow(2).mean(-1, keepdim=True) + 1e-5) * wq.double()
-        ).view(b, seq_len, num_heads, head_dim)
-    )
-    k64 = F.relu(
-        (
-            k64 * torch.rsqrt(k64.pow(2).mean(-1, keepdim=True) + 1e-5) * wk.double()
-        ).view(b, seq_len, num_heads, head_dim)
-    )
+
+    def norm_relu(x, w):
+        normalized = (
+            x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5) * w.double()
+        )
+        return F.relu(normalized.view(b, seq_len, num_heads, head_dim))
+
+    q64, k64 = norm_relu(q64, wq), norm_relu(k64, wk)
     v64 = v64.view(b, seq_len, num_heads, head_dim)
     qr64 = _rope(q64, cos_64, sin_64).permute(0, 2, 3, 1)
     kr64 = _rope(k64, cos_64, sin_64).permute(0, 2, 3, 1)
@@ -111,9 +109,7 @@ def test_sana_video_fused_linear_attention_vs_fp64_oracle(
         ((vp64 @ kr64.transpose(-1, -2)) @ qr64 * nm64).flatten(1, 2).transpose(1, 2)
     )
 
-    got_rms = (got.double() - oracle).pow(2).mean().sqrt().item()
-    ref_rms = (ref.double() - oracle).pow(2).mean().sqrt().item()
-    assert got_rms <= ref_rms * 1.05
+    _check_rms(got, ref, oracle)
 
 
 @pytest.mark.parametrize("n,h,w,c_half", [(3, 7, 11, 128), (4, 15, 26, 384)])
@@ -145,9 +141,7 @@ def test_sana_video_silu_dw3x3_glu_vs_fp64_oracle(n: int, h: int, w: int, c_half
     a64, g64 = y64.chunk(2, dim=1)
     oracle = (a64 * F.silu(g64)).permute(0, 2, 3, 1)
 
-    got_rms = (got.double() - oracle).pow(2).mean().sqrt().item()
-    ref_rms = (ref.double() - oracle).pow(2).mean().sqrt().item()
-    assert got_rms <= ref_rms * 1.05
+    _check_rms(got, ref, oracle)
 
 
 @pytest.mark.parametrize("mode", ["norm_only", "ungated_res", "gated_res"])
@@ -195,14 +189,10 @@ def test_sana_video_res_gate_ln_modulate_vs_fp64_oracle(mode: str):
         + shift.double()
     )
 
-    got_rms = (got_n.double() - oracle_n).pow(2).mean().sqrt().item()
-    ref_rms = (ref_n.double() - oracle_n).pow(2).mean().sqrt().item()
-    assert got_rms <= ref_rms * 1.05
+    _check_rms(got_n, ref_n, oracle_n)
     if upd is not None:
         assert got_r is not None
-        got_r_rms = (got_r.double() - res_64).pow(2).mean().sqrt().item()
-        ref_r_rms = (res_e.double() - res_64).pow(2).mean().sqrt().item()
-        assert got_r_rms <= ref_r_rms * 1.05
+        _check_rms(got_r, res_e, res_64)
 
 
 @torch.no_grad()
@@ -233,59 +223,43 @@ def test_sana_video_block_quality_toggle_and_cfg_prefix(
     rot64 = rope(lat)
     rot32 = rope.get_fp32_cos_sin(lat)
 
-    # Exact mode must keep SANA_VIDEO_FUSED_OPS disabled and stay bit-exact
-    toggle_quality_fusions([block], "exact")
-    assert not SANA_VIDEO_FUSED_OPS.is_enabled(block)
-    assert not SANA_VIDEO_FUSED_OPS.is_enabled(block.attn1)
-    assert not SANA_VIDEO_FUSED_OPS.is_enabled(block.ff)
-    y_ex1 = block(x, enc, mask, ts, f, h, w, rot64)
-    y_ex2 = block(x, enc, mask, ts, f, h, w, rot64)
-    assert torch.equal(y_ex1, y_ex2)
+    def set_quality(quality):
+        toggle_quality_fusions([block], quality)
+        for module in (block, block.attn1, block.ff):
+            assert SANA_VIDEO_FUSED_OPS.is_enabled(module) == (quality == "lossless")
 
-    # Lossless mode enables SANA_VIDEO_FUSED_OPS across all sites
-    toggle_quality_fusions([block], "lossless")
-    assert SANA_VIDEO_FUSED_OPS.is_enabled(block)
-    assert SANA_VIDEO_FUSED_OPS.is_enabled(block.attn1)
-    assert SANA_VIDEO_FUSED_OPS.is_enabled(block.ff)
+    set_quality("exact")
+    exact = block(x, enc, mask, ts, f, h, w, rot64)
+    set_quality("lossless")
+    valid = enc[:, :10].contiguous()
+    kv = block.attn2.project_kv(valid)
 
-    enc_val = enc[:, :10, :].contiguous()
-    kv_val = block.attn2.project_kv(enc_val)
-    y_fused, _ = block.forward_fused(
-        x, enc_val, None, ts, f, h, w, rot64, fp32_rotary_emb=rot32, cached_kv=kv_val
+    def fused(prefix=None):
+        out, _ = block.forward_fused(
+            x,
+            valid,
+            None,
+            ts,
+            f,
+            h,
+            w,
+            rot64,
+            cfg_prefix=prefix,
+            fp32_rotary_emb=rot32,
+            cached_kv=kv,
+        )
+        return out
+
+    baseline = fused()
+    assert (
+        F.cosine_similarity(baseline.float().flatten(), exact.float().flatten(), dim=0)
+        > 0.999
     )
-    cos = F.cosine_similarity(
-        y_fused.float().flatten(), y_ex1.float().flatten(), dim=0
-    ).item()
-    assert cos > 0.999
-
-    # CFG prefix handoff works identically through forward_fused
-    handoff: list[torch.Tensor] = []
-    y_cond, _ = block.forward_fused(
-        x,
-        enc_val,
-        None,
-        ts,
-        f,
-        h,
-        w,
-        rot64,
-        cfg_prefix=handoff,
-        fp32_rotary_emb=rot32,
-        cached_kv=kv_val,
-    )
+    handoff = []
+    assert torch.equal(fused(handoff), baseline)
     assert len(handoff) == 1
-    y_uncond, _ = block.forward_fused(
-        x,
-        enc_val,
-        None,
-        ts,
-        f,
-        h,
-        w,
-        rot64,
-        cfg_prefix=handoff,
-        fp32_rotary_emb=rot32,
-        cached_kv=kv_val,
-    )
-    assert len(handoff) == 0
-    assert torch.equal(y_cond, y_uncond)
+    assert torch.equal(fused(handoff), baseline)
+    assert not handoff
+
+    set_quality("exact")
+    assert torch.equal(block(x, enc, mask, ts, f, h, w, rot64), exact)
