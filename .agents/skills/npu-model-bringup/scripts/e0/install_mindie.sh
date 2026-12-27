@@ -34,8 +34,17 @@ install_client() {
     else
         installer=("$cli" install)
     fi
-    "${installer[@]}" "${args[@]}" --dry-run > "$scratch/plan.json"
-    "${installer[@]}" "${args[@]}" > "$scratch/installed.json"
+    local rc
+    "${installer[@]}" "${args[@]}" --dry-run > "$scratch/plan.json" || {
+        rc=$?
+        printf 'MindIE plan failed; check coordinator install and client config permissions\n' >&2
+        return "$rc"
+    }
+    "${installer[@]}" "${args[@]}" > "$scratch/installed.json" || {
+        rc=$?
+        printf 'MindIE install failed; check coordinator install and client config permissions\n' >&2
+        return "$rc"
+    }
 }
 
 check_client() {

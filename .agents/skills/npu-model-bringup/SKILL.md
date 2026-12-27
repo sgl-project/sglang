@@ -35,7 +35,7 @@ Give each worker **one objective**, its guide section by absolute path, relevant
 
 ### E0 ENVIRONMENT
 
-First dispatch **one environment worker** with [E0 instructions](references/environment.md), intake, setup vs inspection, run ID and coordinator directory. It owns configuration, execution, recovery and environment handoff. Wait; do not launch a second worker. For a plan only, report `planned` and stop. For completed setup or inspection, set `$SKILL` to this skill directory and `$RECEIPT_SHA256` to the returned hash. PM verifies locally from the assigned directory:
+First dispatch **one environment worker** with [E0 instructions](references/environment.md), intake, setup vs inspection, run ID and coordinator directory. The worker owns configuration, execution, recovery and environment handoff. Keep artifacts private, but include authorized MindIE-Agent installation and selected client configuration paths in the setup scope. Wait; do not launch a second worker. For a plan only, report `planned` and stop. For completed setup or inspection, set `$SKILL` to this skill directory and `$RECEIPT_SHA256` to the returned hash. PM verifies locally from the assigned directory:
 
 ```bash
 python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --handoff "$RECEIPT_SHA256" --json

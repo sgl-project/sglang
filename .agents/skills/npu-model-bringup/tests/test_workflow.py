@@ -3,6 +3,7 @@
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -349,6 +350,23 @@ class WorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "approval"):
                 mod["validate"](cfg)
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("ssh"), "requires OpenSSH")
+    def test_long_scratch_preserves_ssh_route_without_oversized_socket(self):
+        """A deep TMPDIR must not break SSH inventory before authentication."""
+        config = self.root / "client.conf"
+        config.write_text("Host test\n    HostName target.invalid\n    ProxyCommand false\n")
+        target = dict(alias="test", ssh_config=str(config))
+        scratch = self.root / ("run-" * 28)
+        scratch.mkdir()
+        route = runpy.run_path(str(BOOTSTRAP))["ssh_route"](target, scratch)
+        result = subprocess.check_output(["ssh", "-G", "-T", *route[1:]], text=True)
+        self.assertIn("hostname target.invalid\n", result)
+        self.assertIn("proxycommand false\n", result)
+        self.assertIn("stricthostkeychecking true\n", result)
+        self.assertIn("forwardagent no\n", result)
+        self.assertIn("controlmaster false\n", result)
+        self.assertNotIn("controlpath /", result)
+
     def test_direct_host_uses_only_ssh_and_native_inventory(self):
         mod = runpy.run_path(str(BOOTSTRAP))
         target = dict(alias="test", machine_type="A5", host="test", user="tester", port=22)
@@ -414,6 +432,29 @@ esac
             result = mod["local"](dict(client="codex", bin=str(cli)), "check", self.root)
         self.assertEqual(result["cli"], str(cli))
         self.assertTrue(result["doctor_ok"])
+
+    def test_local_install_identifies_failed_step_without_dumping_installer_json(self):
+        """A JSON-only installer failure must identify the failed phase without exposing its output."""
+        local = runpy.run_path(str(BOOTSTRAP))["local"]
+        cli = self.root / "mindie"
+        cli.write_text("""#!/bin/bash
+if [[ $1 == doctor ]]; then
+    printf '%s\\n' '{"hosts": []}'
+    exit 0
+fi
+printf '%s\\n' '{"detail": "private payload"}'
+[[ $* == *--dry-run* && $FAIL_AT == install ]] || exit 7
+""")
+        cli.chmod(0o755)
+        (self.root / "ssh").symlink_to("/bin/false")
+        for step in ("plan", "install"):
+            with self.subTest(step=step), patch.dict(
+                os.environ, FAIL_AT=step, PATH=f"{self.root}:{os.environ['PATH']}"
+            ):
+                with self.assertRaisesRegex(RuntimeError, f"MindIE {step} failed") as error:
+                    local(dict(client="codex", bin=str(cli)), "apply", self.root)
+                self.assertNotIn("private payload", str(error.exception))
+                self.assertIn("exit 7", str(error.exception))
 
     def test_image_hal_order(self):
         """Only override a shadowed driver; preserve the remaining image search path."""

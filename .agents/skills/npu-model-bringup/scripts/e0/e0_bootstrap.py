@@ -141,11 +141,17 @@ def ssh_route(t, scratch):
     if original.is_file():
         config = scratch / "ssh_config"
         include = str(original).replace("\\", "\\\\").replace('"', '\\"')
-        mux = (
-            ""
-            if os.name == "nt"
-            else f'    ControlMaster auto\n    ControlPersist 30\n    ControlPath "{scratch}/ssh-%C"\n'
-        )
+        mux = ""
+        if os.name != "nt":
+            # OpenSSH expands %C to 40 bytes and appends a 17-byte temporary suffix.
+            # Leave room for the NUL on Unix systems with a 104-byte sun_path.
+            if len(os.fsencode(scratch / "ssh-")) + 40 + 17 < 104 and "%" not in str(scratch):
+                mux = (
+                    "    ControlMaster auto\n    ControlPersist 30\n"
+                    f'    ControlPath "{scratch}/ssh-%C"\n'
+                )
+            else:
+                mux = "    ControlMaster no\n    ControlPath none\n"
         config.write_text(
             "Host *\n    BatchMode yes\n    StrictHostKeyChecking yes\n"
             "    GSSAPIAuthentication no\n    ForwardAgent no\n"

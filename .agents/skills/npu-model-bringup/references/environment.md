@@ -6,7 +6,7 @@ This is one standalone assignment. Do not delegate, read the PM skill, inspect i
 
 1. Locate `$SKILL` as the parent of this guide's `references/` directory. In the assigned private coordinator directory, use `assets/config/e0.example.json` to fill `e0.json`. Keep credentials out. Use the supplied SSH alias, platform and `target.npu_mode` (default `static-only`), dedicated container work root and exact read-only model directory. Codex auto-detects its client; otherwise provide `mindie.client` (e.g. `cc`).
 2. For an approved existing container, set `container.name` instead of `image` and `privileged`. For creation require the explicitly approved trusted image, privileged mode, host network and IPC. Never mount a home, parent weights folder or host workspace. Do not invent a container name, replace an existing one or change other tasks. If a required input or permission is missing, report it to PM.
-3. Run the command below once for setup. For inspection **omit `--apply`** and do not write on target. For a requested plan use `--dry-run` **instead of** `--apply`; this is not execution. Optional inputs: [bootstrap options](../assets/README.md#bootstrap).
+3. Run the command below directly once for setup. Keep the existing sandbox and SSH route. If the authorized installer cannot write its coordinator data or selected client config, report the conflicting scope to the PM before retrying; do not bypass restrictions or add a second sandbox. For inspection **omit `--apply`** and do not write on target. For a requested plan use `--dry-run` **instead of** `--apply`; this is not execution. Optional inputs: [bootstrap options](../assets/README.md#bootstrap).
 
 ```bash
 python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --apply --json
