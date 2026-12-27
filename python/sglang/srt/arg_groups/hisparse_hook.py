@@ -148,8 +148,17 @@ def validate_hisparse(server_args: ServerArgs) -> None:
     )
     validate_hisparse_feature_combos(server_args)
 
+    from sglang.srt.mem_cache.sparsity.factory import parse_sparse_config_str
+
+    hisparse_cfg = parse_sparse_config_str(cfg.hisparse_config)
+
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() != "NONE":
+        if hisparse_cfg.retrieve_stride > 1:
+            raise ValueError(
+                "--enable-hisparse with retrieve_stride > 1 does not support "
+                "speculative decoding yet."
+            )
         if algorithm.upper() not in HISPARSE_VALIDATED_SPEC_ALGORITHMS:
             raise ValueError(
                 f"--enable-hisparse has not validated speculative algorithm "

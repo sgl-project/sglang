@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import weakref
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
@@ -70,6 +70,12 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
         mapped_pool.register_mapping(
             weakref.proxy(self.full_to_hisparse_device_index_mapping)
         )
+        self._eviction_listener: Optional[Callable[[torch.Tensor], None]] = None
+
+    def register_eviction_listener(
+        self, listener: Optional[Callable[[torch.Tensor], None]]
+    ) -> None:
+        self._eviction_listener = listener
 
     def _compressed_lens(self, lens: torch.Tensor) -> torch.Tensor:
         return lens
@@ -206,9 +212,12 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
 
     def free_hisparse_indices(self, buffer_indices: torch.Tensor):
         # Page zero is the padding sink and is never owned by a request.
-        self.hisparse_attn_allocator.free(
-            buffer_indices[buffer_indices >= self.hisparse_page_size]
-        )
+        valid = buffer_indices[buffer_indices >= self.hisparse_page_size]
+        if valid.numel() == 0:
+            return
+        if self._eviction_listener is not None:
+            self._eviction_listener(valid)
+        self.hisparse_attn_allocator.free(valid)
 
     def clear(self):
         self.logical_attn_allocator.clear()
@@ -544,9 +553,7 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
                 surplus_pages = torch.unique(surplus // self.hisparse_page_size)
                 pure_surplus = surplus_pages[~torch.isin(surplus_pages, buffer_pages)]
                 if pure_surplus.numel() > 0:
-                    self.hisparse_attn_allocator.free(
-                        pure_surplus * self.hisparse_page_size
-                    )
+                    self.free_hisparse_indices(pure_surplus * self.hisparse_page_size)
         else:
             buffer_indices = self._extend_device_buffer(hisparse_indices, need_size)
         return buffer_indices

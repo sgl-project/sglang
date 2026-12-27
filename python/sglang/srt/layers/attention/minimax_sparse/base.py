@@ -18,9 +18,14 @@ from sglang.srt.configs.model_config import (
     uses_minimax_m3_nvfp4_native_stack,
 )
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.graph_variants import (
+    AttentionGraphVariants,
+    StrideKVGraphVariants,
+)
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 from sglang.srt.utils import is_hip, is_npu
 
@@ -107,8 +112,18 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
             ) // self.block_size_k + 1
         self.topk_blocks = sparse_cfg["sparse_topk_blocks"]
 
+        self._enable_stridekv = bool(
+            self.hisparse_coordinator is not None
+            and self.hisparse_coordinator.enable_stridekv
+        )
+        self._hisparse_max_topk_blocks = self.topk_blocks
         if self.hisparse_coordinator is not None:
-            selected_tokens = self.topk_blocks * self.block_size_k
+            attn_tp_size = get_parallel().attn_tp_size
+            total_idx_heads = sparse_cfg["sparse_num_index_heads"]
+            num_idx_heads = total_idx_heads // min(attn_tp_size, total_idx_heads)
+            idx_group_size = max(num_idx_heads // self.kv_pool.main_pool.head_num, 1)
+            self._hisparse_max_topk_blocks = idx_group_size * self.topk_blocks
+            selected_tokens = self._hisparse_max_topk_blocks * self.block_size_k
             assert selected_tokens <= self.hisparse_coordinator.device_buffer_size, (
                 f"MiniMax M3 selects {selected_tokens} sparse-attention tokens, "
                 "but the HiSparse device buffer holds only "
@@ -117,6 +132,11 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
             self._loc_mapping = (
                 self.kv_pool.main_pool.full_to_hisparse_device_index_mapping
             )
+            if self._enable_stridekv:
+                self.hisparse_coordinator.configure_m3_stridekv(
+                    sparse_block_size=self.block_size_k,
+                    max_topk_blocks=self._hisparse_max_topk_blocks,
+                )
         else:
             self._loc_mapping = None
 
@@ -133,13 +153,33 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
 
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[AttentionGraphVariants]:
+        if (
+            self._enable_stridekv
+            and capture_forward_mode == ForwardMode.DECODE
+            and captured_req_width == 1
+        ):
+            return StrideKVGraphVariants()
+        return None
+
     def _hisparse_swap_in_blocks(
         self,
         forward_batch: ForwardBatch,
         topk_idx: torch.Tensor,
         layer_id: int,
+        *,
+        is_pure_reuse: bool = False,
     ) -> torch.Tensor:
         assert topk_idx.size(0) == 1
+        if is_pure_reuse:
+            top_k_device_locs = self.hisparse_coordinator.gather_reuse_selected_blocks(
+                req_pool_indices=forward_batch.req_pool_indices,
+                layer_id=layer_id,
+                num_selected_tokens=topk_idx.size(2) * self.block_size_k,
+            )
+            return top_k_device_locs.unsqueeze(0)
         top_k_device_locs = self.hisparse_coordinator.swap_in_selected_blocks(
             req_pool_indices=forward_batch.req_pool_indices,
             seq_lens=forward_batch.seq_lens,

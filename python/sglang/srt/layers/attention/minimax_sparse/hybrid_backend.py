@@ -65,6 +65,13 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return self.sparse.get_cuda_graph_seq_len_fill_value()
 
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        return self.sparse.get_decode_graph_variants(
+            capture_forward_mode, captured_req_width
+        )
+
     def get_verify_buffers_to_fill_after_draft(self):
         # EAGLE3 verify buffer interface: the dense (ascend) backend owns the
         # tree-mask/position buffers consumed by the verify forward. The base

@@ -718,6 +718,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     reuse_dsa_topk_indices: Optional[bool] = False
 
     minimax_m3_precached_sparse_layers: Optional[Set[int]] = None
+    stridekv_step_plan: Optional[Any] = None
 
     # === Forward-derived (built in init_new on the forward stream; FB-owned) ===
     # Position information
@@ -1218,6 +1219,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
             input_ids_from_graph=input_ids_from_graph,
+            stridekv_step_plan=(
+                batch.stridekv_step_plan if batch.forward_mode.is_decode() else None
+            ),
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),

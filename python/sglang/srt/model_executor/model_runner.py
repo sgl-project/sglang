@@ -1245,6 +1245,7 @@ class ModelRunner:
                 if self.spec_algorithm.is_none()
                 else get_spec().speculative_num_draft_tokens or 0
             ),
+            retrieve_stride=hisparse_cfg.retrieve_stride,
         )
 
     def replay_post_capture_shape(
@@ -2447,8 +2448,9 @@ class ModelRunner:
                 and self.hisparse_coordinator is not None
             ):
                 forward_batch.hisparse_coordinator = self.hisparse_coordinator
-                self.hisparse_coordinator.wait_for_pending_backup()
-                self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
+                self.hisparse_coordinator.prepare_decode_forward(
+                    forward_batch, replays_graph=can_run_graph
+                )
 
             if self.uocr_greedy_graph is not None:
                 self.uocr_greedy_graph.before_forward(

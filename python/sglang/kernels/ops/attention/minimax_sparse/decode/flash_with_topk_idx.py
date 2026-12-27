@@ -1125,6 +1125,7 @@ def flash_decode_with_topk_idx(
     q_scale: Optional[float] = None,
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
+    skip_topk: bool = False,
 ) -> torch.Tensor:
     assert score_type in (
         "max",
@@ -1351,7 +1352,8 @@ def flash_decode_with_topk_idx(
         # fall through to the idx_o (index value) merge, then return
         _skip_block_topk = True
     else:
-        _skip_block_topk = False
+        _skip_block_topk = skip_topk
+        topk_idx = None
 
     if not _skip_block_topk:
         topk_idx = select_decode_topk(

@@ -247,6 +247,7 @@ class HiSparseHiCacheBuffer:
         buffer_tokens: int,
         block_size: int,
         device: str,
+        retrieve_stride: int = 1,
     ):
         self.pool = token_to_kv_pool
         self.req_to_token = req_to_token_pool.req_to_token
@@ -255,6 +256,8 @@ class HiSparseHiCacheBuffer:
         self.buffer_tokens = buffer_tokens
         self.block_size = block_size
         self.device = device
+        self.retrieve_stride = retrieve_stride
+        self.enable_stridekv = retrieve_stride > 1
         self.reserved_buffer_tokens = buffer_tokens
         buffer_columns = buffer_tokens + 1
         rows, context = self.req_to_token.shape
@@ -294,6 +297,11 @@ class HiSparseHiCacheBuffer:
         # HiCache attaches after decode graphs are captured.
         self.host_bindings = torch.zeros((layers, 2), dtype=torch.int64, device=device)
         self.host_pool = None
+        self.req_cache_valid = (
+            torch.zeros(rows, dtype=torch.bool, device="cpu")
+            if self.enable_stridekv
+            else None
+        )
 
     def attach_host_pool(self, host_pool, *, layer_offset: int = 0) -> None:
         if self.base_pages + host_pool.size // self.page_size > self.index_pages:
@@ -336,12 +344,18 @@ class HiSparseHiCacheBuffer:
         for buffer in self.index_buffers:
             buffer[destination] = buffer[source]
 
+    def invalidate_requests_on_demote(self, req_ids) -> None:
+        if self.req_cache_valid is not None:
+            self.req_cache_valid[req_ids] = False
+
     def release(self, req_id: int) -> None:
         self.protected_lens[req_id] = 0
         self.host_locs[req_id].fill_(-1)
         self.temp_locs[:, req_id].fill_(-1)
         self.residency[:, req_id].fill_(-1)
         self.lru[:, req_id].copy_(self._lru_init)
+        if self.req_cache_valid is not None:
+            self.req_cache_valid[req_id] = False
 
     def indexer_page_table(
         self, *, req_pool_indices: torch.Tensor, num_pages: int
