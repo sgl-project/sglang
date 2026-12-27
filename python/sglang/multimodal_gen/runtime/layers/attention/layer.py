@@ -578,7 +578,6 @@ class UlyssesAttention(nn.Module):
             supported_attention_backends=supported_attention_backends,
             selected_attention_backend=required_attention_backend,
             is_cross_attention=is_cross_attention,
-            quant_config=extra_impl_args.get("quant_config"),
         )
         impl_cls = attn_backend.get_impl_cls()
 
@@ -880,7 +879,6 @@ class LocalAttention(nn.Module):
             selected_attention_backend=required_attention_backend,
             default_attention_backend=default_attention_backend,
             is_cross_attention=is_cross_attention,
-            quant_config=extra_impl_args.get("quant_config"),
         )
         impl_cls = attn_backend.get_impl_cls()
         self.allow_cudnn_sdp = bool(extra_impl_args.get("allow_cudnn_sdp", False))
@@ -1058,7 +1056,6 @@ class USPAttention(nn.Module):
             selected_attention_backend=required_attention_backend,
             default_attention_backend=default_attention_backend,
             is_cross_attention=is_cross_attention,
-            quant_config=extra_impl_args.get("quant_config"),
         )
         if not skip_sequence_parallel and get_ring_parallel_world_size() > 1:
             if not attn_backend.supports_ring_rotation():
@@ -3104,10 +3101,19 @@ def _safe_sequence_parallel_world_size() -> int:
 
 
 def _captures_cudnn_attention(
-    layer, q, k, v, attn_mask=None, num_replicated_prefix=0, *other_args, **options
+    layer,
+    q,
+    k,
+    v,
+    attn_mask=None,
+    num_replicated_prefix=0,
+    *other_args,
+    num_replicated_suffix=0,
+    skip_sequence_parallel_override=False,
+    **options,
 ):
-    # FLUX.2 passes the text prefix length even on one rank. Additional USP
-    # layouts (including positional mask metadata) retain their eager break.
+    # FLUX.2 passes its text prefix and Z-Image its caption suffix even on
+    # one rank. Neither replication nor the SP override affects local SDPA.
     if (
         attn_mask is not None
         or other_args

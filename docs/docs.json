@@ -924,19 +924,18 @@
     "dark": "#9e3908"
   },
   "background": {
-    "decoration": "grid",
     "color": {
       "dark": "#1d1d1d",
-      "light": "#fffcfb"
+      "light": "#ffffff"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Inter",
+      "family": "Plus Jakarta Sans",
       "weight": 600
     },
     "body": {
-      "family": "Inter",
+      "family": "Hanken Grotesk",
       "weight": 400
     }
   },
@@ -1436,6 +1435,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.3-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
