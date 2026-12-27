@@ -20,7 +20,6 @@ from typing import NamedTuple, Optional
 import torch
 
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils.device import is_gfx95_supported
 
 # NOTE(yhyang201): under DCP, Kimi-K3.1 shards the DSA index-K cache by token like
 # the MLA KV instead of replicating it; the indexer merges per-rank top-k exactly.
@@ -53,16 +52,11 @@ def dsa_shards_index_k_local_draft_extend() -> bool:
     partials, instead of attending over the all-gathered KV.
 
     Both the model (which unpacks the partials, is_dcp_mla_decode_phase) and the
-    backend (which produces them) ask this, so they must never disagree. A draft
-    extend runs on the decode impl, and the one that returns (o, natural-log lse)
-    is triton, through the gfx950 forward_triton_dcp_partial. The index kpool,
-    whose tail can re-resolve the impl per batch, cannot be combined with a
-    sharded index-K.
+    backend (which produces them) ask this, so they must never disagree. The
+    caller of set_dsa_shards_index_k owns which layouts qualify; a draft extend
+    gets partials back only on the gfx950 triton path it admits.
     """
-    if not (_dsa_shards_index_k_local_draft_extend and dsa_shards_index_k()):
-        return False
-    impl = get_exec().kernel.dsa_decode_backend
-    return impl == "triton" and is_gfx95_supported()
+    return _dsa_shards_index_k_local_draft_extend and dsa_shards_index_k()
 
 
 def is_mla_dcp_lse_base_on_e(attention_backend: Optional[str]) -> bool:
