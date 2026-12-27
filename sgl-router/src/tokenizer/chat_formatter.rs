@@ -141,23 +141,9 @@ impl ChatFormatter {
         Ok(Some(Self::new(formatter, &cfg)))
     }
 
-    /// Whether the template always reasons, which SGLang's OpenAI layer reads.
-    pub fn always_thinks(&self) -> bool {
-        self.processor.always_thinks()
-    }
-
-    /// The template's reasoning toggle kwarg and default, which SGLang's OpenAI layer reads.
-    pub fn reasoning_toggle(&self) -> Option<(&'static str, bool)> {
-        self.processor.reasoning_toggle()
-    }
-
     /// Native recipes may forward any text request the shared preparation accepts.
     pub fn forwarding_scope(&self) -> super::ForwardingScope {
-        match self.processor.forwarding_scope() {
-            sglang_processor::ChatForwardingScope::Never => super::ForwardingScope::Never,
-            sglang_processor::ChatForwardingScope::Guarded => super::ForwardingScope::Guarded,
-            sglang_processor::ChatForwardingScope::AllText => super::ForwardingScope::AllText,
-        }
+        self.processor.forwarding_scope()
     }
 
     pub(super) fn compatible(&self, settings: &sglang_processor::openai::OpenAiSettings) -> bool {
@@ -166,12 +152,6 @@ impl ChatFormatter {
             settings.tool_call_parser.as_deref(),
             self.prompt_affixes.is_some(),
         )
-    }
-
-    /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
-    /// (`chat_encoding_spec`).
-    pub fn is_kimi_k3(&self) -> bool {
-        self.processor.is_kimi_k3()
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
@@ -1125,7 +1105,6 @@ mod tests {
             );
         }
         let enc_k31 = native(ProcessorFormatter::KimiK31);
-        assert!(enc_k31.is_kimi_k3());
         assert!(matches!(enc_k31.processor(), ProcessorFormatter::KimiK31));
     }
 

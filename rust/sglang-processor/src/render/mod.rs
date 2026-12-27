@@ -857,11 +857,6 @@ impl ChatFormatter {
         matches!(self, Self::DeepSeekV4(Some(_)) | Self::DeepSeekV41(Some(_)))
     }
 
-    /// Whether this formatter is Kimi-K3 or Kimi-K3.1.
-    pub fn is_kimi_k3(&self) -> bool {
-        matches!(self, Self::KimiK3 | Self::KimiK31)
-    }
-
     /// Whether this formatter is MiniMax-M3.1 (always-adaptive thinking, no
     /// `thinking_mode` switch in the selected template).
     pub fn is_minimax_m31(&self) -> bool {
@@ -904,6 +899,10 @@ impl ChatFormatter {
 
     /// Whether this formatter's prompt encoding is compatible with a worker's
     /// configured reasoning and tool-call parsers.
+    ///
+    /// Fail-closed: only parsers verified not to mutate request rendering or
+    /// inspect rendered prompt text are admitted; unknown parsers return
+    /// `false` so hosts safely forward raw `messages` to workers.
     pub fn compatible_with_parsers(
         &self,
         reasoning_parser: Option<&str>,
@@ -918,31 +917,36 @@ impl ChatFormatter {
         if !has_prompt_affixes && !self.owns_tokenizer() {
             return false;
         }
+        let is_kimi_k3 = matches!(self, Self::KimiK3 | Self::KimiK31);
         let reasoning = reasoning_parser.map(str::to_ascii_lowercase);
         if matches!(self, Self::Legacy(_)) && reasoning.is_some() {
             return false;
         }
-        // Parsers that require worker-side request normalization (`qwen4`, `hunyuan`),
-        // custom Python-only encoders (`ergo`, `ernie55`, `inkling`), or worker-rendered
-        // prompt text to determine initial reasoning state (`beam`, `response_template`,
-        // `gemma4`, `minimax-m3`).
-        match reasoning.as_deref() {
+        let reasoning_ok = match reasoning.as_deref() {
+            None => true,
+            Some("deepseek-v4") => matches!(self, Self::DeepSeekV4(Some(_))),
+            Some("deepseek-v41") => matches!(self, Self::DeepSeekV41(Some(_))),
+            Some("kimi_k3") => is_kimi_k3,
             Some(
-                "hunyuan" | "beam" | "response_template" | "qwen4" | "gemma4" | "minimax-m3"
-                | "ergo" | "ernie55" | "inkling",
-            ) => return false,
-            Some("deepseek-v4") if !matches!(self, Self::DeepSeekV4(Some(_))) => return false,
-            Some("deepseek-v41") if !matches!(self, Self::DeepSeekV41(Some(_))) => return false,
-            Some("kimi_k3") if !self.is_kimi_k3() => return false,
-            _ => {}
+                "deepseek-r1" | "deepseek-v3" | "glm45" | "qwen3" | "qwen3-thinking" | "step3"
+                | "step3p5",
+            ) => true,
+            Some(_) => false,
+        };
+        if !reasoning_ok {
+            return false;
         }
         let tool_parser = tool_call_parser.map(str::to_ascii_lowercase);
         match tool_parser.as_deref() {
+            None => true,
             Some("deepseekv4") => matches!(self, Self::DeepSeekV4(Some(_))),
             Some("deepseekv41") => matches!(self, Self::DeepSeekV41(Some(_))),
-            Some("kimi_k3") => self.is_kimi_k3(),
-            Some("deepseekv32" | "ergo" | "ernie55") => false,
-            _ => true,
+            Some("kimi_k3") => is_kimi_k3,
+            Some(
+                "qwen25" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm45" | "glm47"
+                | "hermes" | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "minimax-m2",
+            ) => true,
+            Some(_) => false,
         }
     }
 
@@ -2031,15 +2035,11 @@ mod tests {
         for blocked in [
             "hunyuan",
             "beam",
-            "response_template",
-            "qwen4",
             "gemma4",
             "minimax-m3",
-            "ergo",
-            "ernie55",
-            "inkling",
             "deepseek-v4",
             "kimi_k3",
+            "future_custom_reasoning_parser",
         ] {
             assert!(
                 !jinja.compatible_with_parsers(Some(blocked), None, true),
@@ -2051,8 +2051,7 @@ mod tests {
             "deepseekv41",
             "kimi_k3",
             "deepseekv32",
-            "ergo",
-            "ernie55",
+            "future_custom_tool_parser",
         ] {
             assert!(
                 !jinja.compatible_with_parsers(None, Some(blocked), true),
@@ -2084,7 +2083,6 @@ mod tests {
             (ChatForwardingScope::AllText, false, true)
         );
 
-        assert!(ChatFormatter::KimiK3.is_kimi_k3() && ChatFormatter::KimiK31.is_kimi_k3());
         assert_eq!(
             ChatFormatter::KimiK3.forwarding_scope(),
             ChatForwardingScope::AllText

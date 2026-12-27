@@ -17,14 +17,7 @@ use std::sync::Arc;
 
 /// Which chats may carry router-rendered `input_ids`, by how well the model's
 /// renderer is verified against SGLang.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForwardingScope {
-    Never,
-    /// Only request shapes the per-shape guard allows.
-    Guarded,
-    /// Every non-multimodal chat.
-    AllText,
-}
+pub use sglang_processor::ChatForwardingScope as ForwardingScope;
 
 /// Whether a chat request can forward rendered `input_ids` to the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
