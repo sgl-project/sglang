@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from typing import (
     TYPE_CHECKING,
@@ -52,6 +53,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A16Mxfp4,
     CompressedTensorsW4A16Mxfp4MoE,
     CompressedTensorsW4A16Nvfp4MoE,
+    CompressedTensorsW4AFP8,
     CompressedTensorsW4AFP8MoE,
     CompressedTensorsW8A8Fp8,
     CompressedTensorsW8A8Fp8MoE,
@@ -122,6 +124,31 @@ _EXPERT_PROBE_TAILS = tuple(
     for expert in ("experts.0", *_SHARED_EXPERT_NAMES)
     for proj in _EXPERT_PROJS
 )
+
+
+def _iter_config_groups(groups: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Visit parents before their children. Group names are local to each parent."""
+    for group in groups.values():
+        if not isinstance(group, Mapping):
+            continue
+        if "targets" in group:
+            yield group
+        yield from _iter_config_groups(group)
+
+
+def _lm_head_supports_block_quant(layer: torch.nn.Module, block_n: int) -> bool:
+    """Whether ``layer`` is a ParallelLMHead whose vocab shards align to ``block_n``."""
+    org_vocab_size = getattr(layer, "org_vocab_size", None)
+    num_embeddings = getattr(layer, "num_embeddings", None)
+    num_embeddings_padded = getattr(layer, "num_embeddings_padded", None)
+    tp_size = getattr(layer, "tp_size", None)
+    if None in (org_vocab_size, num_embeddings, num_embeddings_padded, tp_size):
+        return False
+    if num_embeddings != org_vocab_size or num_embeddings_padded != org_vocab_size:
+        return False
+    if num_embeddings_padded % tp_size != 0:
+        return False
+    return (num_embeddings_padded // tp_size) % block_n == 0
 
 
 class CompressedTensorsConfig(QuantizationConfig):
@@ -230,14 +257,43 @@ class CompressedTensorsConfig(QuantizationConfig):
         return True
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
-        self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
-        self.ignore = hf_to_sglang_mapper.apply_list(self.ignore)
-        self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(
-            self.sparsity_scheme_map
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        non_path_mapper = WeightsMapper(
+            orig_to_new_substr=hf_to_sglang_mapper.orig_to_new_substr,
+            orig_to_new_prefix={
+                k: v for k, v in hf_to_sglang_mapper.orig_to_new_prefix.items() if k
+            },
+            orig_to_new_suffix=hf_to_sglang_mapper.orig_to_new_suffix,
         )
-        self.sparsity_ignore_list = hf_to_sglang_mapper.apply_list(
-            self.sparsity_ignore_list
-        )
+
+        def map_target(name: str) -> Optional[str]:
+            mapper = (
+                hf_to_sglang_mapper
+                if "." in name and not name.startswith("re:")
+                else non_path_mapper
+            )
+            mapped = mapper.apply_list([name])
+            return mapped[0] if mapped else None
+
+        self.target_scheme_map = {
+            new: value
+            for name, value in self.target_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.ignore = [
+            new for name in self.ignore if (new := map_target(name)) is not None
+        ]
+        self.sparsity_scheme_map = {
+            new: value
+            for name, value in self.sparsity_scheme_map.items()
+            if (new := map_target(name)) is not None
+        }
+        self.sparsity_ignore_list = [
+            new
+            for name in self.sparsity_ignore_list
+            if (new := map_target(name)) is not None
+        ]
         # kv_cache_scheme is deliberately not remapped: it holds schema fields
         # (type/num_bits/strategy), never module names, and apply_dict drops
         # keys a mapper deletion rule happens to match.
@@ -461,8 +517,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # pydantic model, which is used to verify the structure of the
         # quant_config and also store the details for later use.
 
-        config_groups = config.get("config_groups", dict())
-        for _, quant_config in config_groups.items():
+        for quant_config in _iter_config_groups(config.get("config_groups", {})):
             targets = quant_config.get("targets")
             for target in targets:
                 target_scheme_map[target] = {}
@@ -553,12 +608,20 @@ class CompressedTensorsConfig(QuantizationConfig):
             and is_dynamic
         )
 
-    def _is_wint4afp8(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
+    def _is_wint4afp8(
+        self,
+        weight_quant: BaseModel,
+        input_quant: BaseModel,
+        quant_format: Optional[str] = None,
+    ) -> bool:
         """Detect W4AFP8: packed INT4 weights + 8-bit dynamic per-token activations."""
         if weight_quant is None or input_quant is None:
             return False
+        effective_format = (
+            quant_format if quant_format is not None else self.quant_format
+        )
         return (
-            self.quant_format == CompressionFormat.pack_quantized.value
+            effective_format == CompressionFormat.pack_quantized.value
             and weight_quant.num_bits == 4
             and weight_quant.type == QuantizationType.INT
             and weight_quant.symmetric
@@ -568,12 +631,20 @@ class CompressedTensorsConfig(QuantizationConfig):
             and input_quant.dynamic  # currently not support static input scales
         )
 
-    def _is_wint4abf16(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
+    def _is_wint4abf16(
+        self,
+        weight_quant: BaseModel,
+        input_quant: BaseModel,
+        quant_format: Optional[str] = None,
+    ) -> bool:
         """Detect W4A16: packed INT4 weights with no activation quantization (activations stay BF16)."""
         if weight_quant is None or input_quant is not None:
             return False
+        effective_format = (
+            quant_format if quant_format is not None else self.quant_format
+        )
         return (
-            self.quant_format == CompressionFormat.pack_quantized.value
+            effective_format == CompressionFormat.pack_quantized.value
             and weight_quant.num_bits == 4
             and weight_quant.type == QuantizationType.INT
             and weight_quant.symmetric
@@ -913,6 +984,17 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
 
         if is_activation_quantization_format(quant_format):
+            if (
+                self._is_wint4afp8(weight_quant, input_quant, quant_format)
+                and input_quant.type == QuantizationType.FLOAT
+                and not _is_npu
+                and not _is_xpu
+            ):
+                return CompressedTensorsW4AFP8(
+                    weight_quant=weight_quant,
+                    input_quant=input_quant,
+                )
+
             if self._is_fp4a16_nvfp4(weight_quant, input_quant):
                 return CompressedTensorsW4A16Fp4()
 
@@ -1102,6 +1184,7 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         weight_quant = scheme_dict.get("weights")
         input_quant = scheme_dict.get("input_activations")
+        scheme_format = scheme_dict.get("format")
 
         # MXFP4 MoE on NPU is served by NPUCompressedTensorsW4A8mxfp4MoE. Detect
         # it before the WNA16 branch: MXFP4 weights are FP4 (float) group-32 so
@@ -1150,7 +1233,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                         )
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (ROCm)")
                     return CompressedTensorsWNA16TritonMoE(
-                        self, weight_quant=weight_quant
+                        self, weight_quant=weight_quant, scheme_format=scheme_format
                     )
                 else:
                     moe_backend = get_moe_runner_backend()
@@ -1176,7 +1259,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                             f"Using CompressedTensorsWNA16TritonMoE ({reason})"
                         )
                         return CompressedTensorsWNA16TritonMoE(
-                            self, weight_quant=weight_quant
+                            self,
+                            weight_quant=weight_quant,
+                            scheme_format=scheme_format,
                         )
                     if (
                         _is_sail
@@ -1192,7 +1277,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                                 "(moe_runner_backend=deep_gemm)"
                             )
                             return CompressedTensorsWNA16DeepGemmMoE(
-                                self, weight_quant=weight_quant
+                                self,
+                                weight_quant=weight_quant,
+                                scheme_format=scheme_format,
                             )
                         # The DeepGEMM W4A16 kernel receives only the packed
                         # weights and scales: asymmetric zero points and the
@@ -1204,7 +1291,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                             "Marlin."
                         )
                     logger.info_once("Using CompressedTensorsWNA16MarlinMoEMethod")
-                    return CompressedTensorsWNA16MoE(self, weight_quant=weight_quant)
+                    return CompressedTensorsWNA16MoE(
+                        self, weight_quant=weight_quant, scheme_format=scheme_format
+                    )
             else:
                 if (
                     self._is_dynamic_token_w4(weight_quant, input_quant)
@@ -1254,13 +1343,17 @@ class CompressedTensorsConfig(QuantizationConfig):
                     "The W8A8Int8 Fused MoE scheme is implemented only for "
                     "NPU and SAIL for now."
                 )
-        elif self._is_wint4afp8(weight_quant, input_quant):
+        elif self._is_wint4afp8(weight_quant, input_quant, scheme_format) and (
+            _is_npu or input_quant.type == QuantizationType.FLOAT
+        ):
             # On NPU prefer the dedicated NPU W4A8Int8 path when activations are INT8.
             if _is_npu and self._is_dynamic_token_w4a8(weight_quant, input_quant):
                 logger.info_once("Using NPUCompressedTensorsW4A8Int8DynamicMoE")
                 return NPUCompressedTensorsW4A8Int8DynamicMoE(self)
             logger.info_once("Using CompressedTensorsW4AFP8MoE")
-            return CompressedTensorsW4AFP8MoE(self, weight_quant, input_quant)
+            return CompressedTensorsW4AFP8MoE(
+                self, weight_quant, input_quant, scheme_format=scheme_format
+            )
         elif self._is_dynamic_token_w4a8(weight_quant, input_quant):
             if _is_npu:
                 logger.info_once("Using NPUCompressedTensorsW4A8Int8DynamicMoE")
@@ -1400,13 +1493,17 @@ class CompressedTensorsConfig(QuantizationConfig):
         if matched_target is None:
             return None
         weights = self.target_scheme_map[matched_target].get("weights")
-        if weights is not None and weights.block_structure:
-            # The vocab-parallel weight loader shards output_dim=0 params by
-            # vocab index; a block weight_scale's first dim is vocab/block_n,
-            # which that loader cannot shard or even load at TP=1.
+        if (
+            weights is not None
+            and weights.block_structure
+            and not _lm_head_supports_block_quant(layer, weights.block_structure[0])
+        ):
+            # The vocab-parallel weight loader can only shard a block
+            # weight_scale when every TP rank's vocab slice aligns to block_n.
             raise NotImplementedError(
-                "Block-quantized lm_head is not supported; use channel or "
-                "tensor weight scales for the head."
+                "Block-quantized lm_head requires unpadded vocab shards aligned "
+                "to the weight block size; otherwise use channel or tensor "
+                "weight scales for the head."
             )
         return self.get_linear_scheme(
             layer=layer, layer_name=layer_name, matched_target=matched_target
@@ -1658,7 +1755,9 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
         self.fuse_routed_scaling_factor_in_topk = getattr(
             layer.scheme, "fuse_routed_scaling_factor_in_topk", False
         )
-        return layer.scheme.create_moe_runner(layer, moe_runner_config)
+        result = layer.scheme.create_moe_runner(layer, moe_runner_config)
+        self.runner = layer.scheme.runner
+        return result
 
     def get_moe_runner_backend(self, layer):
         return layer.scheme.get_moe_runner_backend(layer)

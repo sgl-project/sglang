@@ -420,6 +420,7 @@ class StagingBuffer:
     ):
         self.size_bytes = size_bytes
         self.high_priority_gather = high_priority_gather
+        self.nixl_poisoned = False
         if isinstance(device, str):
             device = torch.device(device)
 
