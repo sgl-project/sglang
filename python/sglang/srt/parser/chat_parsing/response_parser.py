@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from typing import Any
 
 import regex as re
@@ -62,11 +63,42 @@ def _json_valued(field: ResponseTemplateField) -> bool:
     return field.content == "json" or value_parser.get("name") == "json"
 
 
+def _finite_json_loads(raw: str) -> Any:
+    """``json.loads`` without the non-standard NaN/Infinity constants or an
+    overflowing float, since callers serialize the result as JSON."""
+
+    def finite_float(text: str) -> float:
+        number = float(text)
+        if not math.isfinite(number):
+            raise ValueError(f"JSON number {text!r} is not finite")
+        return number
+
+    def reject_constant(constant: str) -> Any:
+        raise ValueError(f"JSON constant {constant!r} is not valid JSON")
+
+    return json.loads(raw, parse_float=finite_float, parse_constant=reject_constant)
+
+
+def _reject_non_finite_numbers(value: Any, path: str = "") -> None:
+    """Raise ``ValueError`` when a parsed response field holds a non-finite number."""
+    if isinstance(value, float) and not math.isfinite(value):
+        where = f" at {path}" if path else ""
+        raise ValueError(f"non-finite number {value!r}{where} is not valid JSON")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, float) and not math.isfinite(key):
+                raise ValueError(f"non-finite number key {key!r} is not valid JSON")
+            _reject_non_finite_numbers(item, f"{path}.{key}" if path else str(key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_non_finite_numbers(item, f"{path}[{index}]" if path else f"[{index}]")
+
+
 def _coerce(raw: str, types: tuple[str, ...]) -> Any:
     if "string" in types and set(types) != {"string"}:
         # Any text is a valid string, so only text that is exactly the JSON of another declared type is cast.
         try:
-            decoded = json.loads(raw)
+            decoded = _finite_json_loads(raw)
         except (ValueError, RecursionError):
             return raw
         if raw != raw.strip():
@@ -98,7 +130,7 @@ def _coerce(raw: str, types: tuple[str, ...]) -> Any:
             if type_name == "null" and raw.strip() in ("null", "None"):
                 return None
             if type_name in ("object", "array"):
-                decoded = json.loads(raw)
+                decoded = _finite_json_loads(raw)
                 if isinstance(decoded, dict if type_name == "object" else list):
                     return decoded
         except (ValueError, RecursionError):
@@ -498,6 +530,7 @@ class ResponseParser:
             value = process_field(self._body, field, self._captures, self._json_keys(field))
             if self._tool_params:
                 value = self._coerce_tool_calls(value, json_values=_json_valued(field))
+            _reject_non_finite_numbers(value)
             if field.join is not None and not isinstance(value, str):
                 raise ValueError(
                     f"Field '{field.name}': 'join' requires each match to parse to a string, "
