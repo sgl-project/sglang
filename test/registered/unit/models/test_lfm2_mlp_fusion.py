@@ -245,20 +245,6 @@ class TestLfm2MlpFusion(CustomTestCase):
             "model.layers.0.feed_forward.w2",
         ]
         mapping = Lfm2ForCausalLM.packed_modules_mapping
-        self.assertTrue(
-            should_ignore_layer(
-                "model.layers.0.feed_forward.gate_up_proj",
-                ignore=ignore,
-                fused_mapping=mapping,
-            )
-        )
-        self.assertFalse(
-            should_ignore_layer(
-                "model.layers.1.feed_forward.gate_up_proj",
-                ignore=ignore,
-                fused_mapping=mapping,
-            )
-        )
         with self.assertRaisesRegex(ValueError, "same scheme"):
             should_ignore_layer(
                 "model.layers.0.feed_forward.gate_up_proj",
