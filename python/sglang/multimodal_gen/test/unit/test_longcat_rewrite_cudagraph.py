@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Hopper SM90 FA3 + prefix-cache CUDA Graph prompt rewrite."""
 
 import types
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -54,6 +54,11 @@ class _TinyRotary(nn.Module):
         self.register_buffer("cos_sin_cache", cache, persistent=False)
 
 
+def _rotate(x, cos, sin):
+    left, right = x.chunk(2, dim=-1)
+    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
+
+
 class _TinyAttn(nn.Module):
     def __init__(
         self,
@@ -93,20 +98,7 @@ class _TinyAttn(nn.Module):
         cache = self.rotary_emb.cos_sin_cache[:slen].to(device=x.device, dtype=x.dtype)
         cos = cache[:, :half].view(1, slen, 1, half)
         sin = cache[:, half:].view(1, slen, 1, half)
-        q = torch.cat(
-            (
-                q[..., :half] * cos - q[..., half:] * sin,
-                q[..., half:] * cos + q[..., :half] * sin,
-            ),
-            dim=-1,
-        )
-        k = torch.cat(
-            (
-                k[..., :half] * cos - k[..., half:] * sin,
-                k[..., half:] * cos + k[..., :half] * sin,
-            ),
-            dim=-1,
-        )
+        q, k = _rotate(q, cos, sin), _rotate(k, cos, sin)
         q = q.transpose(1, 2)
         k = k.transpose(1, 2).repeat_interleave(
             self.num_heads // self.num_key_value_heads, dim=1
@@ -210,114 +202,65 @@ def test_gcfg_get_handles_dict_object_and_none():
     assert _gcfg_get(obj, "missing", "x") == "x"
 
 
-def test_can_use_rejects_cpu_and_nondeterministic_sampling():
-    model = _TinyQwen25VL()
-    assert not _can_use_qwen25vl_rewrite_cuda_graph(model, torch.device("cpu"))
-    if _is_sm90_fa3_available():
-        dev = torch.device("cuda", torch.cuda.current_device())
-        model_gpu = _TinyQwen25VL().to(dev)
-        assert _can_use_qwen25vl_rewrite_cuda_graph(model_gpu, dev)
-        model_gpu.generation_config["top_k"] = 50
-        assert not _can_use_qwen25vl_rewrite_cuda_graph(model_gpu, dev)
-        model_gpu.generation_config["top_k"] = 1
-        model_gpu.generation_config["num_beams"] = 4
-        assert not _can_use_qwen25vl_rewrite_cuda_graph(model_gpu, dev)
+def test_rewrite_graph_rejects_cpu():
+    assert not _can_use_qwen25vl_rewrite_cuda_graph(
+        _TinyQwen25VL(), torch.device("cpu")
+    )
 
 
 @pytest.mark.skipif(
     not _is_sm90_fa3_available(),
     reason="Requires NVIDIA Hopper SM90 GPU with sgl_fa3 and sgl_kernel",
 )
+@torch.no_grad()
 def test_qwen25vl_rewrite_decoder_parity_prefix_cache_and_zero_copy_views():
     torch.manual_seed(0)
     dev = torch.device("cuda", torch.cuda.current_device())
     model = _TinyQwen25VL().to(dev).eval()
 
-    shared_prefix = torch.randint(0, 200, (1, 140), device=dev, dtype=torch.long)
-    ids1 = torch.cat(
-        (shared_prefix, torch.randint(0, 200, (1, 12), device=dev, dtype=torch.long)),
-        dim=1,
-    )
-    ids2 = torch.cat(
-        (shared_prefix, torch.randint(0, 200, (1, 15), device=dev, dtype=torch.long)),
-        dim=1,
-    )
+    assert _can_use_qwen25vl_rewrite_cuda_graph(model, dev)
+    for key, value in (("top_k", 50), ("num_beams", 4)):
+        with patch.dict(model.generation_config, {key: value}):
+            assert not _can_use_qwen25vl_rewrite_cuda_graph(model, dev)
 
-    with torch.no_grad():
-        ref_logits_before = model.forward_ref(ids1).clone()
-
+    shared_prefix = torch.randint(0, 200, (1, 140), device=dev)
+    ids1, ids2 = [
+        torch.cat((shared_prefix, torch.randint(0, 200, (1, n), device=dev)), dim=1)
+        for n in (12, 15)
+    ]
+    before = model.forward_ref(ids1).clone()
     decoder = _Qwen25VLRewriteCUDAGraphDecoder(model, dev, max_cache_len=256)
+    assert torch.equal(model.forward_ref(ids1), before)
 
-    # Zero-copy weight merge must preserve the encoder forward pass bit-for-bit.
-    with torch.no_grad():
-        ref_logits_after = model.forward_ref(ids1)
-        assert torch.equal(ref_logits_before, ref_logits_after)
-
-        # Prompt 1: cold prefill + populate prefix cache, verify per-step logit parity
-        out1 = decoder.generate(
-            ids1,
+    def generate(ids, *, prefix="en", penalty=1.05, eos=None):
+        return decoder.generate(
+            ids,
             max_new_tokens=16,
-            repetition_penalty=1.05,
-            eos_token_ids=set(),
-            prefix_key="en",
+            repetition_penalty=penalty,
+            eos_token_ids=set() if eos is None else {eos},
+            prefix_key=prefix,
         )
-        assert len(out1) == 16
-        assert "en" in decoder._prefix_cache
 
-        # Check greedy + repetition_penalty reference on ids1
-        seq_ref = ids1.clone()
-        ref_tokens = []
-        for _ in range(16):
-            scores = model.forward_ref(seq_ref)[:, -1, :].float()
-            seen = torch.zeros_like(scores, dtype=torch.bool)
-            seen[0].index_fill_(0, seq_ref[0], True)
-            pen = torch.where(scores < 0, scores * 1.05, scores / 1.05)
-            scores = torch.where(seen, pen, scores)
-            nxt = scores.argmax(dim=-1, keepdim=True)
-            ref_tokens.append(int(nxt.item()))
-            seq_ref = torch.cat((seq_ref, nxt), dim=1)
-        assert out1 == ref_tokens
+    out1 = generate(ids1)
+    assert "en" in decoder._prefix_cache
+    seq_ref = ids1.clone()
+    ref_tokens = []
+    for _ in range(16):
+        scores = model.forward_ref(seq_ref)[:, -1, :].float()
+        seen = torch.zeros_like(scores, dtype=torch.bool)
+        seen[0].index_fill_(0, seq_ref[0], True)
+        pen = torch.where(scores < 0, scores * 1.05, scores / 1.05)
+        scores = torch.where(seen, pen, scores)
+        nxt = scores.argmax(dim=-1, keepdim=True)
+        ref_tokens.append(int(nxt.item()))
+        seq_ref = torch.cat((seq_ref, nxt), dim=1)
+    assert out1 == ref_tokens
 
-        # Prompt 2: prefix-cache HIT must match full prefill logits closely & produce identical tokens
-        l_pref_hit = decoder._prefill_into_static_cache(ids2, prefix_key="en").float()
-        l_full_ref = model.forward_ref(ids2)[:, -1, :].float()
-        cos = F.cosine_similarity(
-            l_pref_hit.view(-1), l_full_ref.view(-1), dim=0
-        ).item()
-        assert cos > 0.9995, f"Prefix-cache logit cosine similarity too low: {cos}"
+    cached = decoder._prefill_into_static_cache(ids2, prefix_key="en").float()
+    full = model.forward_ref(ids2)[:, -1, :].float()
+    assert F.cosine_similarity(cached.flatten(), full.flatten(), dim=0) > 0.9995
+    assert generate(ids2) == generate(ids2, prefix=None)
 
-        out2_hit = decoder.generate(
-            ids2,
-            max_new_tokens=16,
-            repetition_penalty=1.05,
-            eos_token_ids=set(),
-            prefix_key="en",
-        )
-        out2_cold = decoder.generate(
-            ids2,
-            max_new_tokens=16,
-            repetition_penalty=1.05,
-            eos_token_ids=set(),
-            prefix_key=None,
-        )
-        assert out2_hit == out2_cold
-
-        # EOS early stop must truncate cleanly at the first occurrence of the EOS token
-        out2_diverse = decoder.generate(
-            ids2,
-            max_new_tokens=16,
-            repetition_penalty=10.0,
-            eos_token_ids=set(),
-            prefix_key="en",
-        )
-        eos_tok = out2_diverse[5]
-        first_idx = out2_diverse.index(eos_tok)
-        assert first_idx > 0
-        out2_eos = decoder.generate(
-            ids2,
-            max_new_tokens=16,
-            repetition_penalty=10.0,
-            eos_token_ids={eos_tok},
-            prefix_key="en",
-        )
-        assert out2_eos == out2_diverse[: first_idx + 1]
+    tokens = generate(ids2, penalty=10.0)
+    eos = tokens[5]
+    assert generate(ids2, penalty=10.0, eos=eos) == tokens[: tokens.index(eos) + 1]
