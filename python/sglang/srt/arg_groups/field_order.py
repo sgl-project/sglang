@@ -641,5 +641,7 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
+    "lmcache_min_retrieve_tokens",
+    "lmcache_load_cost_profile",
 )
 # fmt: on

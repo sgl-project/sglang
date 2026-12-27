@@ -228,6 +228,39 @@ class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
         self.assertIs(router.read(4, STATE_PART), router.layer(4, STATE_PART))
         counter.wait_until.assert_called_once_with(0)
 
+    def test_lmcache_unified_radix_cache_when_enable_lmcache(self):
+        ctx = _make_ctx(self, enable_lmcache=True)
+        enter_override(
+            self,
+            get_context().override_server_args(
+                enable_lmcache=True,
+                lmcache_min_retrieve_tokens=512,
+                lmcache_load_cost_profile="costs.json",
+            ),
+        )
+        fake_module = MagicMock()
+        fake_components = MagicMock()
+        with patch.dict(
+            "sys.modules",
+            {
+                "sglang.srt.mem_cache.storage.lmcache.lmcache_unified_radix_cache": fake_module,
+                "sglang.srt.mem_cache.unified_cache.components": fake_components,
+            },
+        ):
+            result = default_radix_cache_factory(ctx)
+            fake_module.LMCacheUnifiedRadixCache.assert_called_once_with(
+                ctx.params,
+                model_config=ctx.model_config,
+                tp_size=ctx.tp_size,
+                tp_rank=ctx.tp_rank,
+                lmcache_config_file=None,
+                min_retrieve_tokens=512,
+                load_cost_profile="costs.json",
+                forward_stream=ctx.tp_worker.model_runner.forward_stream,
+            )
+            self.assertEqual(_slots(ctx), [("FULL", "token")])
+            self.assertIs(result, fake_module.LMCacheUnifiedRadixCache.return_value)
+
     def test_lmcache_supports_hybrid_swa_components(self):
         ctx = _make_ctx(self, enable_lmcache=True, is_hybrid_swa=True)
         fake_module = MagicMock()
