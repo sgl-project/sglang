@@ -18,11 +18,11 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
 )
 
-requires_sm100_cuda = pytest.mark.skipif(
+requires_sm90_cuda = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or not current_arch().is_sm_at_least(10),
-    reason="Requires NVIDIA SM100+ CUDA GPU",
+    or not current_arch().is_sm_at_least(9),
+    reason="Requires NVIDIA SM90+ CUDA GPU",
 )
 
 
@@ -42,7 +42,7 @@ def _count_tiled_attention():
         vae_attn_mod.try_flux2_vae_attention = orig
 
 
-@requires_sm100_cuda
+@requires_sm90_cuda
 @pytest.mark.parametrize(
     ("batch", "tokens"),
     [
@@ -87,7 +87,7 @@ def test_try_flux2_vae_attention_fp64_oracle(batch: int, tokens: int) -> None:
         assert abs(err_fast.mean().item()) < 1e-4
 
 
-@requires_sm100_cuda
+@requires_sm90_cuda
 @torch.no_grad()
 def test_try_flux2_vae_attention_guards_and_nan() -> None:
     device = torch.device("cuda")
@@ -115,7 +115,7 @@ def test_try_flux2_vae_attention_guards_and_nan() -> None:
     assert torch.isfinite(out[0, 1]).all()
 
 
-@requires_sm100_cuda
+@requires_sm90_cuda
 @torch.no_grad()
 def test_kl_vae_mid_block_attention_activates_and_respects_exact_mode() -> None:
     from diffusers.models.autoencoders.vae import Decoder
@@ -168,3 +168,13 @@ def test_kl_vae_mid_block_attention_activates_and_respects_exact_mode() -> None:
     y_orig = vae_orig.decode(z)
     assert exact_calls["count"] == 0
     assert torch.equal(y_exact.view(torch.int16), y_orig.view(torch.int16))
+
+
+@requires_sm90_cuda
+def test_select_tile_shape_hopper_and_fallback() -> None:
+    if current_arch().is_sm(9, 0):
+        assert vae_attn_mod._select_tile_shape(4096) == (4096, 4096)
+        assert vae_attn_mod._select_tile_shape(16384) == (8192, 8192)
+        assert vae_attn_mod._select_tile_shape(65536) == (8192, 8192)
+    else:
+        assert vae_attn_mod._select_tile_shape(16384) == (4096, 4096)

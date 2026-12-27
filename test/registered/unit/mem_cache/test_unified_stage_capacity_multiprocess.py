@@ -297,6 +297,7 @@ def _loop_worker(rank, path, level, drift_round):
             self.enable_unified_cache_external_linker = False
             self.recv_skipper = None
             self.uocr_runtime = None
+            self.mm_feature_receive_budget = None
             self.device = "cpu"
             self.spec_algorithm = NS(is_none=lambda: True)
             self.pp_group = NS(
@@ -310,7 +311,12 @@ def _loop_worker(rank, path, level, drift_round):
                 take_inputs=lambda reqs, stop_at_pause: list(reqs),
                 may_launch=lambda: True,
             )
-            self.request_receiver = NS(recv_requests=self._recv_requests)
+            self.request_receiver = NS(
+                recv_requests=self._recv_requests,
+                send_pp_reqs=lambda reqs: self._pp_send_pyobj_to_next_stage(
+                    reqs, async_send=True
+                ),
+            )
             self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
             self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
