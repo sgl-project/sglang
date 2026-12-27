@@ -383,10 +383,8 @@ class TestGDNMISMetadata(CustomTestCase):
                 )
                 fake_capture = SimpleNamespace(
                     eager_runner=MagicMock(),
-                    prefill=SimpleNamespace(runner=prefill_runner),
-                    decode=SimpleNamespace(runner=None),
-                    memory_usage={"prefill": 0.0},
-                    time_usage={"prefill": 0.0},
+                    prefill_runner=prefill_runner,
+                    decode_runner=None,
                 )
                 fake_exec = SimpleNamespace(
                     moe=SimpleNamespace(is_ep_offset_joiner=False),
@@ -409,8 +407,6 @@ class TestGDNMISMetadata(CustomTestCase):
                     runner.init_cuda_graphs(capture_decode_cuda_graph=False)
                 if expect_called:
                     linear_backend.precapture_mis_subgraphs.assert_called_once()
-                    self.assertAlmostEqual(runner.graph_memory_usage["prefill"], 0.38)
-                    self.assertAlmostEqual(runner.graph_time_usage["prefill"], 0.11)
                 else:
                     linear_backend.precapture_mis_subgraphs.assert_not_called()
 
