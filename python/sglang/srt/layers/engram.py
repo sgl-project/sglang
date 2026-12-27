@@ -1065,12 +1065,10 @@ class _HostTable:
 def _resolve_peer_cols_per_rank(
     column_bounds: Optional[tuple[int, ...]],
     shards: list[tuple[int, int]],
-    *,
-    is_direct_peer: bool = True,
 ) -> tuple[int, int]:
     """Return (cols_per_rank, expected_cols) when every shard owns whole
     contiguous hash columns, or (0, 0) to fall back to row binary search."""
-    if not is_direct_peer or column_bounds is None or len(column_bounds) <= 1:
+    if column_bounds is None or len(column_bounds) <= 1:
         return 0, 0
     world = len(shards)
     n_cols = len(column_bounds) - 1
@@ -1223,7 +1221,6 @@ class _PeerShards:
         self._cols_per_rank, self._expected_cols = _resolve_peer_cols_per_rank(
             self._column_bounds,
             shards,
-            is_direct_peer=type(self) is _PeerShards,
         )
         torch.cuda.synchronize()
 

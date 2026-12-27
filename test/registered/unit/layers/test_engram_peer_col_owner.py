@@ -104,9 +104,7 @@ class TestEngramPeerColOwner(CustomTestCase):
 
     def test_binary_search_fallbacks(self):
         bounds, shards = _column_shards([37] * 24)
-        self.assertEqual(
-            _resolve_peer_cols_per_rank(bounds, shards, is_direct_peer=False), (0, 0)
-        )
+        self.assertEqual(_resolve_peer_cols_per_rank(None, shards), (0, 0))
         total = bounds[-1]
         uneven = [
             (total * r // 5, total * (r + 1) // 5 - total * r // 5) for r in range(5)
