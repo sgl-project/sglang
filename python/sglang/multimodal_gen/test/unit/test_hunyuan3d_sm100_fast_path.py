@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import torch
@@ -25,7 +27,7 @@ from sglang.multimodal_gen.runtime.models.vaes.hunyuan3d_vae import (
     MCSurfaceExtractor,
     VanillaVolumeDecoder,
     hunyuan3d_sm100_fast_path,
-    is_hunyuan3d_sm100_fast_path_enabled,
+    is_sm100_or_sm103_device,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -201,32 +203,23 @@ def test_vanilla_volume_decoder_sm100_fused_matches_eager() -> None:
     latents = torch.randn((1, 64, 256), device="cuda", dtype=torch.float16)
     decoder = VanillaVolumeDecoder()
 
+    options = dict(
+        bounds=1.01, octree_resolution=24, num_chunks=2048, enable_pbar=False
+    )
     with (
         torch.inference_mode(),
         set_forward_context(current_timestep=0, attn_metadata=None),
     ):
         with hunyuan3d_sm100_fast_path(False):
-            ref = decoder(
-                latents,
-                geo_decoder,
-                bounds=1.01,
-                octree_resolution=24,
-                num_chunks=2048,
-                enable_pbar=False,
-            )
-            assert not is_hunyuan3d_sm100_fast_path_enabled()
-
-        # Call fused helper directly so the test validates math on any CUDA SM
-        x_1d = torch.linspace(-1.01, 1.01, 25, device="cuda", dtype=torch.float32)
-        fused = decoder._call_sm100_fused(
-            latents=latents,
-            geo_decoder=geo_decoder,
-            x_1d=x_1d,
-            y_1d=x_1d,
-            z_1d=x_1d,
-            grid_size=[25, 25, 25],
-            num_chunks=2048,
-        )
+            ref = decoder(latents, geo_decoder, **options)
+        with (
+            hunyuan3d_sm100_fast_path(True),
+            patch.object(
+                decoder, "_call_sm100_fused", wraps=decoder._call_sm100_fused
+            ) as fast,
+        ):
+            fused = decoder(latents, geo_decoder, **options)
+            assert fast.called == is_sm100_or_sm103_device(latents.device)
 
     assert fused.shape == ref.shape
     assert fused.dtype == ref.dtype
