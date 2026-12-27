@@ -238,9 +238,7 @@ def lmhead_umma_topk(
     block_n = _UMMA_TOPK_BLOCK_N
     num_stages = _get_umma_num_stages(block_m, block_n)
     num_tiles = (w_rows + block_n - 1) // block_n
-    grid_ctas = min(
-        num_tiles, current_arch().num_sms, _UMMA_TOPK_MERGE_CAPACITY // k
-    )
+    grid_ctas = min(num_tiles, current_arch().num_sms, _UMMA_TOPK_MERGE_CAPACITY // k)
     tmp_vals = torch.empty((n, grid_ctas * k), dtype=torch.float32, device=x.device)
     tmp_ids = torch.empty((n, grid_ctas * k), dtype=torch.int32, device=x.device)
     out_vals = torch.empty((n, k), dtype=torch.bfloat16, device=x.device)
