@@ -35,12 +35,6 @@ from tabulate import tabulate
 from transformers import AutoProcessor, PreTrainedTokenizer
 
 from sglang.benchmark.datasets import DATASET_MAPPING, DatasetRow
-from sglang.benchmark.datasets.generated_shared_prefix import (
-    GeneratedSharedPrefixDataset,
-)
-from sglang.benchmark.datasets.longbench_v2 import LongBenchV2Dataset
-from sglang.benchmark.datasets.mmmu import MMMUDataset
-from sglang.benchmark.datasets.random import RandomDataset
 from sglang.benchmark.endpoint import DEFAULT_TIMEOUT, acquire_endpoint
 from sglang.benchmark.options import (
     BatchRunArgs,
@@ -628,7 +622,7 @@ def _load_dataset_rows(
     """One batch of --dataset-name rows."""
     dataset_name = bench_args.dataset_name
     if dataset_name in ("random", "random-ids"):
-        dataset = RandomDataset(
+        dataset = DATASET_MAPPING[dataset_name](
             input_len=input_len,
             output_len=output_len,
             num_requests=batch_size,
@@ -638,12 +632,12 @@ def _load_dataset_rows(
             random_sample=dataset_name == "random",
         )
     elif dataset_name == "mmmu":
-        dataset = MMMUDataset(
+        dataset = DATASET_MAPPING["mmmu"](
             num_requests=batch_size, backend="sglang", fixed_output_len=output_len
         )
     elif dataset_name == "generated-shared-prefix":
         num_groups = min(bench_args.gsp_num_groups, batch_size)
-        dataset = GeneratedSharedPrefixDataset(
+        dataset = DATASET_MAPPING["generated-shared-prefix"](
             num_groups=num_groups,
             prompts_per_group=(batch_size + num_groups - 1) // num_groups,
             system_prompt_len=bench_args.gsp_system_prompt_len,
@@ -657,7 +651,7 @@ def _load_dataset_rows(
             ordered=False,
         )
     elif dataset_name == "longbench_v2":
-        dataset = LongBenchV2Dataset(
+        dataset = DATASET_MAPPING["longbench_v2"](
             dataset_path=bench_args.dataset_path,
             num_requests=batch_size,
             fixed_output_len=None,

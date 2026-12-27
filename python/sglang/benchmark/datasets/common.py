@@ -7,8 +7,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from sglang.benchmark.utils import remove_suffix
-
 ASSISTANT_SUFFIX = "Assistant:"
 SHAREGPT_REPO_ID = "anon8231489123/ShareGPT_Vicuna_unfiltered"
 SHAREGPT_FILENAME = "ShareGPT_V3_unfiltered_cleaned_split.json"
@@ -145,9 +143,7 @@ def tokenize_and_filter_turn_pairs(
         prompt = dataset[i][0]
         if prompt_suffix:
             prompt = (
-                remove_suffix(prompt, ASSISTANT_SUFFIX)
-                + prompt_suffix
-                + ASSISTANT_SUFFIX
+                prompt.removesuffix(ASSISTANT_SUFFIX) + prompt_suffix + ASSISTANT_SUFFIX
             )
 
         if apply_chat_template:

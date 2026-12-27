@@ -1614,6 +1614,39 @@ class TestDatasetSpecificResultArgs(unittest.TestCase):
                 dataset_specific_args(self._args(dataset_name)), {}, dataset_name
             )
 
+    def test_benchmark_datasets_import_defers_heavy_dependencies(self):
+        """Importing benchmark.datasets and benchmark.utils, inspecting
+        DATASET_MAPPING, and resolving a lightweight dataset must not eagerly
+        import HuggingFace datasets, transformers, torch, or PIL; traffic_args
+        must likewise avoid pulling in datasets, transformers, or PIL."""
+        script = (
+            "import sys\n"
+            "import sglang.benchmark.datasets as ds\n"
+            "import sglang.benchmark.utils\n"
+            "assert 'mmmu' in ds.DATASET_MAPPING\n"
+            "assert 'random' in set(ds.DATASET_MAPPING.keys())\n"
+            "assert len(ds.DATASET_MAPPING) >= 12\n"
+            "heavy = ('datasets', 'pyarrow', 'pandas', 'PIL', 'transformers', 'torch')\n"
+            "loaded = [m for m in heavy if m in sys.modules]\n"
+            "assert not loaded, f'eagerly imported on datasets/utils load: {loaded}'\n"
+            "assert 'sglang.benchmark.datasets.mmmu' not in sys.modules\n"
+            "import sglang.benchmark.traffic_args\n"
+            "heavy_args = ('datasets', 'pyarrow', 'pandas', 'PIL', 'transformers')\n"
+            "loaded_args = [m for m in heavy_args if m in sys.modules]\n"
+            "assert not loaded_args, f'eagerly imported on traffic_args load: {loaded_args}'\n"
+            "random_cls = ds.DATASET_MAPPING['random']\n"
+            "assert random_cls is ds.DATASET_MAPPING['random-ids']\n"
+            "assert 'sglang.benchmark.datasets.mmmu' not in sys.modules\n"
+            "assert 'datasets' not in sys.modules\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
