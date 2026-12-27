@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pickle
+import secrets
 import signal
 import sys
 import tempfile
@@ -34,7 +35,9 @@ from sglang.srt.observability.request_dump import (  # noqa: E402
 )
 from sglang.srt.runtime_context import create_context, use_context  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
+from sglang.srt.rust_server import shutdown as shutdown_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
+from sglang.srt.rust_server.shutdown import RustServerSigtermDrain  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.srt.utils.serialization import safe_pickle_load  # noqa: E402
 from sglang.srt.utils.watchdog import WatchdogRaw  # noqa: E402
@@ -515,6 +518,147 @@ class TestCrashDumpGrace(CustomTestCase):
             grace.handle_sigquit(signal.SIGQUIT, None)
         previous.assert_called_once_with(signal.SIGQUIT, None)
         self.assertEqual(waits, [1])
+
+    def test_after_wait_runs_without_folder_and_resignals_on_failure(self):
+        """With no crash dump folder, CrashDumpGrace still runs before_wait
+        and after_wait in order and re-signals SIGQUIT even if after_wait raises."""
+        for failure in (None, RuntimeError("diag failed"), _Panic("diag failed")):
+            with self.subTest(failure=type(failure).__name__):
+                events = []
+                resignalled = threading.Event()
+
+                def before_wait():
+                    events.append("before")
+
+                def after_wait():
+                    events.append("after")
+                    if failure is not None:
+                        raise failure
+
+                def record_kill(pid, sig):
+                    events.append(("kill", pid, sig))
+                    resignalled.set()
+
+                grace = CrashDumpGrace(
+                    None,
+                    [],
+                    previous=lambda *_: events.append("previous"),
+                    before_wait=before_wait,
+                    after_wait=after_wait,
+                )
+                with patch.object(
+                    crash_dump_module.os, "kill", side_effect=record_kill
+                ):
+                    grace.handle_sigquit(signal.SIGQUIT, None)
+                    self.assertTrue(resignalled.wait(10))
+                    for thread in threading.enumerate():
+                        if thread.name == "crash-dump-grace":
+                            thread.join(timeout=5)
+                self.assertEqual(
+                    events, ["before", "after", ("kill", os.getpid(), signal.SIGQUIT)]
+                )
+
+    def test_sigterm_drain_waits_for_active_crash_dump_grace(self):
+        """RustServerSigtermDrain must not SIGKILL surviving schedulers or
+        return early on TP=1 while an installed CrashDumpGrace is running."""
+        for tp_size in (2, 1):
+            with self.subTest(tp_size=tp_size):
+                after_wait_entered = threading.Event()
+                release_after_wait = threading.Event()
+                drain_returned = threading.Event()
+                killed = []
+                resignalled = threading.Event()
+                previous_handler = signal.getsignal(signal.SIGQUIT)
+
+                crashed = SimpleNamespace(
+                    pid=101,
+                    exitcode=1,
+                    is_alive=lambda: False,
+                    kill=lambda: killed.append(101),
+                )
+                procs = [crashed]
+                read_fd = write_fd = None
+                sibling_alive = True
+
+                def sibling_kill():
+                    nonlocal sibling_alive, write_fd
+                    killed.append(102)
+                    sibling_alive = False
+                    if write_fd is not None:
+                        os.close(write_fd)
+                        write_fd = None
+
+                if tp_size == 2:
+                    read_fd, write_fd = os.pipe()
+                    sibling = SimpleNamespace(
+                        pid=102,
+                        exitcode=None,
+                        sentinel=read_fd,
+                        is_alive=lambda: sibling_alive,
+                        kill=sibling_kill,
+                    )
+                    procs.append(sibling)
+
+                grace = CrashDumpGrace(
+                    None,
+                    [],
+                    previous=lambda *_: None,
+                    after_wait=lambda: (
+                        after_wait_entered.set(),
+                        release_after_wait.wait(10),
+                    ),
+                )
+                drain = RustServerSigtermDrain(
+                    scheduler_procs=procs,
+                    listener_procs=[],
+                    subprocess_watchdog=None,
+                    notify_name=f"test-drain-grace-{os.getpid()}-{secrets.token_hex(4)}",
+                )
+                try:
+                    with (
+                        patch.object(
+                            shutdown_module, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0.02
+                        ),
+                        patch.object(shutdown_module, "_POLL_SECS", 0.02),
+                        patch.object(
+                            crash_dump_module.os,
+                            "kill",
+                            side_effect=lambda *_: resignalled.set(),
+                        ),
+                    ):
+                        signal.signal(signal.SIGQUIT, grace.handle_sigquit)
+                        grace.handle_sigquit(signal.SIGQUIT, None)
+                        self.assertTrue(after_wait_entered.wait(5))
+
+                        waiter = threading.Thread(
+                            target=lambda: (drain.wait(), drain_returned.set()),
+                            daemon=True,
+                        )
+                        waiter.start()
+
+                        # Longer than _SCHEDULER_EXIT_TIMEOUT_SECS: drain must stay blocked.
+                        self.assertFalse(drain_returned.wait(0.15))
+                        self.assertEqual(killed, [])
+
+                        release_after_wait.set()
+                        if tp_size == 2:
+                            sibling_alive = False
+                            os.close(write_fd)
+                            write_fd = None
+                        self.assertTrue(resignalled.wait(5))
+                        self.assertTrue(drain_returned.wait(5))
+                        waiter.join(timeout=5)
+                        for thread in threading.enumerate():
+                            if thread.name == "crash-dump-grace":
+                                thread.join(timeout=5)
+                finally:
+                    signal.signal(signal.SIGQUIT, previous_handler)
+                    drain._notify.close()
+                    if write_fd is not None:
+                        os.close(write_fd)
+                    if read_fd is not None:
+                        os.close(read_fd)
+                self.assertEqual(killed, [])
 
 
 if __name__ == "__main__":

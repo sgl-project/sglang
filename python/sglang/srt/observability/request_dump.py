@@ -19,6 +19,7 @@ import socket
 import sys
 import threading
 import time
+import types
 from contextlib import contextmanager
 from datetime import datetime
 from types import SimpleNamespace
@@ -316,15 +317,15 @@ def wait_for_crash_dumps(
 
 class CrashDumpGrace:
     """The Rust-mode main process's ``SIGQUIT`` handler with
-    ``--crash-dump-folder`` set. A child reports a failure with ``SIGQUIT``;
-    the requests live in the schedulers that embed the Rust server
-    (``writer_pids``), which dump on their own exception or watchdog timeout.
-    Killing the process tree at once would cut a dump in progress short, so
-    the first ``SIGQUIT`` waits for the dumps under way (see
-    ``wait_for_crash_dumps``) off the main thread, then signals the process
-    again; that ``SIGQUIT`` runs the handler this one replaced
-    (``previous``), which kills the tree on the main thread as before. Other
-    ``SIGQUIT``s while waiting belong to the same failure.
+    ``--crash-dump-folder`` or crash diagnostics enabled. A child reports a
+    failure with ``SIGQUIT``; the requests live in the schedulers that embed
+    the Rust server (``writer_pids``), which dump on their own exception or
+    watchdog timeout. Killing the process tree at once would cut a dump in
+    progress short, so the first ``SIGQUIT`` waits for the dumps under way
+    (see ``wait_for_crash_dumps``) and runs ``after_wait`` off the main
+    thread, then signals the process again; that ``SIGQUIT`` runs the handler
+    this one replaced (``previous``), which kills the tree on the main thread
+    as before. Other ``SIGQUIT``s while waiting belong to the same failure.
 
     With no known writer (a DP-controller layout reports none) it does not
     wait. TODO: take the writers from ``SchedulerInitResult.rust_listener_procs``
@@ -332,19 +333,33 @@ class CrashDumpGrace:
 
     def __init__(
         self,
-        folder: str,
+        folder: Optional[str],
         writer_pids: Sequence[int],
         previous: Callable[[int, Any], None],
         before_wait: Callable[[], None] = lambda: None,
+        after_wait: Callable[[], None] = lambda: None,
         timeout: float = CRASH_DUMP_GRACE_SECS,
     ):
         self.folder = folder
         self.writer_pids = list(writer_pids)
         self.previous = previous
         self.before_wait = before_wait
+        self.after_wait = after_wait
         self.timeout = timeout
         self._started = threading.Event()
         self._waited = threading.Event()
+
+    def is_started(self) -> bool:
+        return self._started.is_set()
+
+    def is_in_progress(self) -> bool:
+        return self._started.is_set() and not self._waited.is_set()
+
+    def wait_until_started(self, timeout: float) -> bool:
+        return self._started.wait(timeout)
+
+    def wait_until_done(self, timeout: Optional[float] = None) -> bool:
+        return self._waited.wait(timeout)
 
     def handle_sigquit(self, signum=None, frame=None) -> None:
         if self._waited.is_set():
@@ -363,13 +378,31 @@ class CrashDumpGrace:
     def _wait_then_signal(self) -> None:
         try:
             self.before_wait()
-            reason = wait_for_crash_dumps(
-                self.folder,
-                crash_dump_hostname(),
-                self.writer_pids,
-                timeout=self.timeout,
-            )
-            logger.error(f"Crash dump wait ended ({reason}); killing the process tree.")
+            if self.folder:
+                reason = wait_for_crash_dumps(
+                    self.folder,
+                    crash_dump_hostname(),
+                    self.writer_pids,
+                    timeout=self.timeout,
+                )
+                logger.error(
+                    f"Crash dump wait ended ({reason}); killing the process tree."
+                )
+            try:
+                self.after_wait()
+            except BaseException:
+                logger.exception(
+                    "Crash diagnostics failed before killing the process tree"
+                )
         finally:
             self._waited.set()
             os.kill(os.getpid(), signal.SIGQUIT)
+
+
+def get_installed_crash_dump_grace() -> Optional[CrashDumpGrace]:
+    handler = signal.getsignal(signal.SIGQUIT)
+    if isinstance(handler, types.MethodType) and isinstance(
+        handler.__self__, CrashDumpGrace
+    ):
+        return handler.__self__
+    return None

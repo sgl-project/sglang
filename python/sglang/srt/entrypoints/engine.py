@@ -1078,13 +1078,17 @@ class Engine(EngineScoreMixin, EngineBase):
         scheduler_init_result: SchedulerInitResult,
         subprocess_watchdog: SubprocessWatchdog,
     ) -> None:
-        """With ``--crash-dump-folder`` set, give the schedulers that embed the
-        Rust server time to write their crash dumps before a child's
-        ``SIGQUIT`` kills the process tree (see ``CrashDumpGrace``), which
-        the launch-phase handler then does as before."""
+        """With ``--crash-dump-folder`` or crash diagnostics enabled, wait for
+        scheduler crash dumps and dump launcher diagnostics before a child's
+        ``SIGQUIT`` kills the process tree (see ``CrashDumpGrace``)."""
+        from sglang.srt.rust_server.server import (
+            dump_crash_diagnostics_from_launcher,
+            should_dump_crash_diagnostics,
+        )
+
         folder = get_observability().crash_dump_folder
         if (
-            not folder
+            not (folder or should_dump_crash_diagnostics())
             or resolving_view(server_args).custom_sigquit_handler is not None
             or threading.current_thread() is not threading.main_thread()
         ):
@@ -1102,6 +1106,7 @@ class Engine(EngineScoreMixin, EngineBase):
             ],
             previous=previous,
             before_wait=subprocess_watchdog.stop,
+            after_wait=dump_crash_diagnostics_from_launcher,
         )
         signal.signal(signal.SIGQUIT, grace.handle_sigquit)
 

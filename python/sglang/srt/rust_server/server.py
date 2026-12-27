@@ -48,6 +48,7 @@ from sglang.srt.observability.request_dump import (
     write_rust_request_dump,
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -80,6 +81,11 @@ from sglang.srt.rust_server.warmups import (
     start_rust_server_warmups,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.utils.cudacore_pyspy_dump_utils import (
+    collect_scheduler_processes,
+    pyspy_dump_schedulers,
+    trigger_cuda_user_coredump,
+)
 from sglang.srt.utils.flatten import (
     FlatPairColumns,
     NestedRowColumns,
@@ -211,6 +217,48 @@ def drain_notify_name(instance_id: str) -> str:
     """The abstract Unix socket on which the launching process hears that the
     rank-0 listener's drain ended (``Server.drain_signal_fd``'s ``notify``)."""
     return f"sglang-rust-drain-{instance_id}"
+
+
+def should_dump_crash_diagnostics() -> bool:
+    return bool(
+        envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.get()
+        or (envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get() and current_platform.is_cuda())
+    )
+
+
+def dump_crash_diagnostics_from_launcher() -> None:
+    # Must run in the launcher: collect_scheduler_processes() inspects its children.
+    should_dump_pyspy = envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.get()
+    should_dump_cuda_coredump = (
+        envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get() and current_platform.is_cuda()
+    )
+    if not (should_dump_pyspy or should_dump_cuda_coredump):
+        return
+
+    logger.info(
+        "Sleeping 5 seconds before crash diagnostics to let GPU activity settle."
+    )
+    time.sleep(5)
+
+    scheduler_procs = collect_scheduler_processes()
+    if not scheduler_procs:
+        logger.error(
+            "No live scheduler processes found; skipping py-spy and CUDA coredump."
+        )
+        return
+
+    if should_dump_pyspy:
+        pyspy_dump_schedulers(scheduler_only=True)
+
+    if should_dump_cuda_coredump:
+        trigger_cuda_user_coredump(scheduler_only=True)
+        cuda_coredump_wait_secs = envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.get()
+        if cuda_coredump_wait_secs > 0:
+            logger.info(
+                "Waiting %.1f seconds for CUDA coredumps before exiting.",
+                cuda_coredump_wait_secs,
+            )
+            time.sleep(cuda_coredump_wait_secs)
 
 
 def claim_sigterm_before_compiles() -> None:

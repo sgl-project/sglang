@@ -57,6 +57,7 @@ import time
 from typing import Any, List, Optional
 
 from sglang.srt.managers.tokenizer_manager import _SCHEDULER_EXIT_TIMEOUT_SECS
+from sglang.srt.observability.request_dump import get_installed_crash_dump_grace
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,7 @@ class RustServerSigtermDrain:
         procs = self._scheduler_procs
         exit_deadline = None
         announced = False
+        grace_deferred = False
         while alive := [proc for proc in procs if proc.is_alive()]:
             self._poll_notify()
             if self._sigterm_received and not announced:
@@ -167,7 +169,30 @@ class RustServerSigtermDrain:
                     "Scheduler crashed; bounding the others by "
                     f"{_SCHEDULER_EXIT_TIMEOUT_SECS}s"
                 )
+            if grace_deferred:
+                grace = get_installed_crash_dump_grace()
+                if (
+                    self._sigterm_received
+                    or grace is None
+                    or not grace.is_in_progress()
+                ):
+                    grace_deferred = False
+                    exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
             if exit_deadline is not None and time.monotonic() >= exit_deadline:
+                grace = get_installed_crash_dump_grace()
+                if (
+                    not self._sigterm_received
+                    and grace is not None
+                    and grace.is_in_progress()
+                ):
+                    # Defer SIGKILL while CrashDumpGrace dumps/diagnoses, then grant a fresh bound.
+                    grace_deferred = True
+                    exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
+                    multiprocessing.connection.wait(
+                        [proc.sentinel for proc in alive] + [self._notify],
+                        timeout=_POLL_SECS,
+                    )
+                    continue
                 elapsed = (
                     _SCHEDULER_EXIT_TIMEOUT_SECS + time.monotonic() - exit_deadline
                 )
@@ -197,6 +222,17 @@ class RustServerSigtermDrain:
                 [proc.sentinel for proc in alive] + [self._notify],
                 timeout=_POLL_SECS,
             )
+        if (
+            not self._sigterm_received
+            and any(proc.exitcode not in (None, 0) for proc in procs)
+            and (grace := get_installed_crash_dump_grace()) is not None
+        ):
+            if not grace.is_started() and self._subprocess_watchdog is not None:
+                grace.wait_until_started(
+                    timeout=self._subprocess_watchdog._interval * 2
+                )
+            if grace.is_started():
+                grace.wait_until_done()
         log = logger.info if self._sigterm_received else logger.error
         for proc in procs:
             log(f"Scheduler {proc.pid} terminated with {proc.exitcode}")
