@@ -19,6 +19,10 @@ from sglang.multimodal_gen.configs.sample.minimax_h3_image import (
     MiniMaxH3ImageSamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    maybe_download_model,
+    verify_model_config_and_directory,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -49,10 +53,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    maybe_download_model,
-    verify_model_config_and_directory,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -168,6 +168,14 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             self.server_args.model_subfolder = semantic_subfolder
         model_index = super()._load_config()
         self.release_metadata = MiniMaxH3ReleaseMetadata.from_model_index(model_index)
+        if (
+            self.release_metadata.video_output == "dwd"
+            and self.server_args.pipeline_config.light_decoder_path
+        ):
+            raise ValueError(
+                "Light decoders are not supported for PI-H3 DWD: "
+                "the model produces video pixels directly and bypasses VAE decoding."
+            )
         if self.release_metadata.is_image == self.is_video_pipeline:
             raise ValueError(
                 f"{self.pipeline_name} cannot serve the "
@@ -189,6 +197,23 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 self.release_metadata,
                 partition="hybrid",
                 tasks=tuple(MINIMAX_H3_TASK_PARTITIONS),
+            )
+        pipeline_config = getattr(self.server_args, "pipeline_config", None)
+        zero_shot = tuple(
+            task
+            for task in (
+                pipeline_config.zero_shot_tasks(self.server_args)
+                if pipeline_config is not None
+                else ()
+            )
+            if task not in self.release_metadata.tasks
+        )
+        if zero_shot:
+            # one transformer serves tasks across partitions, as with hybrid
+            self.release_metadata = replace(
+                self.release_metadata,
+                partition="hybrid",
+                tasks=self.release_metadata.tasks + zero_shot,
             )
         if (
             model_variant is not None
@@ -448,7 +473,7 @@ class FastH3Pipeline(MiniMaxH3Pipeline):
     FastH3 Omni Ref2VA PDD student.
 
     The flat single-partition repo is materialized into the base-H3 layout by
-    its registered model overlay (see runtime/utils/model_overlay.py), so every stage, loader,
+    its registered model overlay (see runtime/loader/weights/overlay.py), so every stage, loader,
     and admission path below is exactly the MiniMax-H3 one. There is no
     FL2VA/Ref2VA partition layout to default into.
     """
