@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import print_info_once
 
@@ -61,6 +62,10 @@ def reduce_scatter_as_all_reduce(
 def attn_tp_all_gather(output: torch.Tensor, input: torch.Tensor):
     parallel = get_parallel()
     group = parallel.attn_tp_group
+
+    # An explicit budget delegates to GroupCoordinator so only one layer chunks.
+    if envs.SGLANG_NPU_ALLGATHER_MAX_BYTES.get() or 0:
+        return group.all_gather_into_tensor(output, input)
 
     if parallel.moe_ep_size <= 1:
         return group.all_gather_into_tensor(output, input)
