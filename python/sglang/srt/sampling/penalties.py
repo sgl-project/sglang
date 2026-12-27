@@ -87,6 +87,7 @@ def _default_params(capacity: int, device) -> torch.Tensor:
 class PenaltyTables(NamedTuple):
     """One row, or one `params` column, per penalty index."""
 
+    # [0, vocab] until a counted penalty or speculative verify needs the table.
     counts: torch.Tensor  # [capacity, vocab] int32 output-token counts
     lens: torch.Tensor  # [capacity] int32 output lengths
     params: torch.Tensor  # [4, capacity] int32
@@ -195,7 +196,7 @@ class PenaltyStatePool:
             self.kinds.clear()
             self.tables = self._empty_tables()
 
-    def _flush(self) -> None:
+    def _flush(self, *, require_counts: bool) -> None:
         capacity, stop_width = self.tables.stop_token_ids.shape
         if capacity < self.num_indices:
             new_capacity = max(self.num_indices, 2 * capacity)
@@ -207,10 +208,23 @@ class PenaltyStatePool:
             params = _default_params(new_capacity, self.device)
             params[:, :capacity] = tables.params
             self.tables = PenaltyTables(
-                counts=grown(tables.counts, 0),
+                counts=grown(tables.counts, 0)
+                if tables.counts.numel()
+                else tables.counts,
                 lens=grown(tables.lens, 0),
                 params=params,
                 stop_token_ids=grown(tables.stop_token_ids, self.vocab_size),
+            )
+        # Existing length-only rows never read counts. Allocate before replaying
+        # the first counted history, even if it reuses an index without growing.
+        if not self.tables.counts.numel() and (
+            require_counts
+            or any(self.kinds[i] != _MIN_NEW_TOKENS for i in self.pending_params)
+        ):
+            self.tables = self.tables._replace(
+                counts=self.tables.counts.new_zeros(
+                    (self.tables.lens.numel(), self.vocab_size)
+                )
             )
         needed_stop_width = max(
             (len(p.stop_token_ids) for p in self.pending_params.values()), default=0
@@ -234,7 +248,7 @@ class PenaltyStatePool:
         params = list(self.pending_params.values())
         histories = list(self.pending_init.values())
         lens_cpu = [len(h) for h in histories]
-        num_replays = sum(lens_cpu)
+        num_replays = sum(lens_cpu) if tables.counts.numel() else 0
         values_cpu = np.empty((4, len(params)), dtype=np.int32)
         floats_cpu = values_cpu.view(np.float32)
         floats_cpu[_FREQUENCY_ROW] = [p.frequency for p in params]
@@ -253,7 +267,9 @@ class PenaltyStatePool:
             stop_token_ids_cpu,
             history_indices_cpu,
             np.asarray(lens_cpu, dtype=np.int64),
-            np.repeat(history_indices_cpu, lens_cpu),
+            np.repeat(history_indices_cpu, lens_cpu)
+            if num_replays
+            else history_indices_cpu[:0],
             np.fromiter((t for h in histories for t in h), np.int64, num_replays),
         ]
         self.pending_params.clear()
@@ -277,7 +293,8 @@ class PenaltyStatePool:
             tables.params.index_copy_(1, param_indices, values)
             tables.stop_token_ids[param_indices] = stop_token_ids.view(len(params), -1)
         if histories:
-            tables.counts.index_fill_(0, history_indices, 0)
+            if tables.counts.numel():
+                tables.counts.index_fill_(0, history_indices, 0)
             tables.lens.index_copy_(0, history_indices, lens.to(torch.int32))
         if num_replays:
             tables.counts.index_put_(
@@ -286,11 +303,11 @@ class PenaltyStatePool:
                 accumulate=True,
             )
 
-    def live_tables(self) -> Optional[PenaltyTables]:
+    def live_tables(self, *, require_counts: bool = False) -> Optional[PenaltyTables]:
         """The tables with queued writes applied, or None when no index is live."""
-        self._flush()
         if self.num_indices == 0:
             return None
+        self._flush(require_counts=require_counts)
         return self.tables
 
     def accumulate(
@@ -304,7 +321,7 @@ class PenaltyStatePool:
         tables = self.live_tables()
         if tables is None:
             return
-        if _is_cuda and token_ids.is_cuda:
+        if _is_cuda and token_ids.is_cuda and tables.counts.numel():
             from sglang.kernels.ops.sampling.penalty_counts import (
                 accumulate_penalty_counts,
             )
@@ -324,6 +341,9 @@ class PenaltyStatePool:
         if accept_mask is not None:
             counted &= accept_mask[rows]
         weights = counted.to(torch.int32)
+        tables.lens.index_add_(0, indices, weights.sum(dim=1, dtype=torch.int32))
+        if not tables.counts.numel():
+            return
         token_ids = token_ids.clamp(0, self.vocab_size - 1)
         if token_ids.shape[1] == 1:
             # Indices are distinct, so a plain add is exact.
@@ -337,7 +357,6 @@ class PenaltyStatePool:
                 weights.reshape(-1),
                 accumulate=True,
             )
-        tables.lens.index_add_(0, indices, weights.sum(dim=1, dtype=torch.int32))
 
 
 class _PenaltyParams(NamedTuple):
@@ -424,11 +443,26 @@ class PenaltyRows:
     def _build_logit_penalties(
         self,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-        tables = self.pool.live_tables()
+        tables = self.pool.live_tables(require_counts=self.kinds != _MIN_NEW_TOKENS)
         if tables is None:
             # Every request of the step has exited.
             return None, None
         params = self._params(tables).gather(self.penalty_indices)
+        if self.kinds == _MIN_NEW_TOKENS:
+            vocab_size = self.pool.vocab_size
+            lengths = tables.lens[self.penalty_indices, None]
+            # Route inactive stops to the same discarded column as padding.
+            stops = torch.where(
+                lengths < params.min_new_tokens, params.stop_token_ids, vocab_size
+            )
+            mask = torch.zeros(
+                (stops.shape[0], vocab_size + 1),
+                dtype=torch.float32,
+                device=stops.device,
+            )
+            mask.scatter_(1, stops, float("-inf"))
+            return self._to_batch(mask[:, :vocab_size], 0.0), None
+
         additive, scaling = _compute_logit_penalties(
             tables.counts[self.penalty_indices],
             (
@@ -463,7 +497,8 @@ class PenaltyRows:
         already counts it) to its node (inclusive), along the tree, or along the
         columns of a block.
         """
-        tables = self.pool.live_tables()
+        # Both verify implementations index the count table for every row.
+        tables = self.pool.live_tables(require_counts=True)
         if tables is None:
             # Every request of the step has exited.
             return

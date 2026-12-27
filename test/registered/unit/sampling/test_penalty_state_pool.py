@@ -62,6 +62,36 @@ def _stacked(additive, scaling, batch_size):
 
 
 class TestMinNewTokens(CustomTestCase):
+    def test_length_only_pool_can_admit_a_counted_request(self):
+        """Adding the first counted row preserves lengths and replays only its history."""
+        pool = _pool()
+        a = _req(1, output_ids=[4], min_new_tokens=3, stop_token_ids=[5])
+        b = _req(2, min_new_tokens=1, stop_token_ids=[6, 7])
+        for req in (a, b):
+            _admit(pool, req)
+
+        step = build_penalty_rows([b, a], pool)
+        step.commit(
+            torch.tensor([[6, 7], [3, 4]]), torch.tensor([[True, False], [False, True]])
+        )
+        self.assertEqual(pool.live_tables().counts.numel(), 0)
+        additive, _ = build_penalty_rows([a, b], pool).logit_penalties()
+        self.assertTrue(torch.isneginf(additive[0, 5]))
+        self.assertFalse(additive[1].any())
+
+        pool.free(b)
+        c = _req(3, output_ids=[7, 7], frequency_penalty=0.5)
+        _admit(pool, c)
+        mixed = build_penalty_rows([c, a], pool)
+        torch.testing.assert_close(
+            _stacked(*mixed.logit_penalties(), 2),
+            torch.stack(_expected_penalties([c, a], [[7, 7], [4, 4]])),
+        )
+        mixed.commit(torch.tensor([7, 4]))
+        additive, _ = build_penalty_rows([a, c], pool).logit_penalties()
+        self.assertFalse(additive[0].any())
+        self.assertEqual(additive[1, 7], -1.5)
+
     def test_ignores_stop_ids_outside_vocab(self):
         pool = _pool()
         reqs = [
