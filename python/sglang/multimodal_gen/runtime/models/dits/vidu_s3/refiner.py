@@ -833,12 +833,10 @@ class ViduS3DenseRefiner(nn.Module, LayerwiseOffloadableModuleMixin):
         )
         if use_cross_block:
             qkv0 = first.self_attention.x_qkv
-            xs0 = (
-                first.x_modulation[selector, 0]
-                if isinstance(selector, int)
-                else first.x_modulation[:, 0]
-            )
-            sel0 = None if isinstance(selector, int) else selector
+            if isinstance(selector, int):
+                xs0, sel0 = first.x_modulation[selector, 0], None
+            else:
+                xs0, sel0 = first.x_modulation[:, 0], selector
             v_q, v_s = vidu_refiner_norm_quantize(
                 video,
                 xs0,
