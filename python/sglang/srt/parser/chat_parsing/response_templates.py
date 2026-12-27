@@ -114,8 +114,11 @@ def _compile_anchor(scope: str, field: dict, literal_key: str, pattern_key: str)
         pattern = "|".join(re.escape(s) for s in ordered)
         return re.compile(pattern, re.DOTALL), literals, can_extend
     if pattern_key in field:
+        pattern = field[pattern_key]
+        if not isinstance(pattern, str):
+            raise ValueError(f"{scope}: '{pattern_key}' must be a string, got {type(pattern).__name__}")
         try:
-            return re.compile(field[pattern_key], re.DOTALL), None, False
+            return re.compile(pattern, re.DOTALL), None, False
         except re.error as e:
             raise ValueError(f"{scope}: invalid {pattern_key} regex: {e}") from e
     return None, None, False
@@ -161,14 +164,25 @@ def _build_field(name: str, field: dict) -> ResponseTemplateField:
     if unknown_field_keys := set(field) - _ALLOWED_FIELD_KEYS:
         raise ValueError(f"{scope}: unknown keys {sorted(unknown_field_keys)}")
     content = field.get("content", "text")
+    if not isinstance(content, str):
+        raise ValueError(f"{scope}: 'content' must be a string, got {type(content).__name__}")
     if content not in CONTENT_PARSERS:
         raise ValueError(f"{scope}: unknown content parser '{content}'. Available: {sorted(CONTENT_PARSERS)}")
+    content_args = field.get("content_args", {})
+    if not isinstance(content_args, dict):
+        raise ValueError(f"{scope}: 'content_args' must be a dict, got {type(content_args).__name__}")
     open_re, open_literals, open_literal_can_extend = _compile_anchor(scope, field, "open", "open_pattern")
     close_re, close_literals, close_literal_can_extend = _compile_anchor(scope, field, "close", "close_pattern")
+    repeats = field.get("repeats", False)
+    if not isinstance(repeats, bool):
+        raise ValueError(f"{scope}: 'repeats' must be a bool, got {type(repeats).__name__}")
+    optional = field.get("optional", True)
+    if not isinstance(optional, bool):
+        raise ValueError(f"{scope}: 'optional' must be a bool, got {type(optional).__name__}")
     join = field.get("join")
     if join is not None and not isinstance(join, str):
         raise ValueError(f"{scope}: 'join' must be a string, got {type(join).__name__}")
-    if join is not None and not field.get("repeats", False):
+    if join is not None and not repeats:
         raise ValueError(f"{scope}: 'join' requires 'repeats': true")
     transform = field.get("transform")
     transform_each = field.get("transform_each", False)
@@ -202,10 +216,10 @@ def _build_field(name: str, field: dict) -> ResponseTemplateField:
         close_literals=close_literals,
         close_literal_can_extend=close_literal_can_extend,
         content=content,
-        content_args=field.get("content_args", {}),
-        repeats=field.get("repeats", False),
+        content_args=content_args,
+        repeats=repeats,
         join=join,
-        optional=field.get("optional", True),
+        optional=optional,
         transform=transform,
         transform_each=transform_each,
     )
