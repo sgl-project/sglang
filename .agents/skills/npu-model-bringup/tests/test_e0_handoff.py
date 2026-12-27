@@ -40,6 +40,7 @@ class HandoffTest(unittest.TestCase):
             host=self.host,
             container=self.actual,
             benchmark=dict(cli_ok=True),
+            accuracy=E0["accuracy_contract"](self.root.resolve()),
             repos=self.repository_evidence(),
             kb={name: {"commit": "b" * 40} for name in E0["KNOWLEDGE"]},
         )
@@ -85,6 +86,41 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
         self.assertLess(len(proc.stdout), 1024)
         return json.loads(proc.stdout)
+
+    def test_accuracy_handoff_requires_the_pinned_full_dataset(self):
+        """A partial, substituted or missing GPQA installation cannot admit a run."""
+        self.assertIn("accuracy", E0["PHASES"])
+        for delta in (
+            {"samples": 197},
+            {"dataset": "gsm8k"},
+            {"version": "0"},
+            {"sha256": "0" * 64},
+        ):
+            with self.subTest(delta=delta), patch.dict(self.evidence["accuracy"], delta):
+                self.verify(self.save(), 1)
+        del self.evidence["accuracy"]
+        self.verify(self.save(), 1)
+
+    def test_accuracy_check_rejects_missing_or_changed_data_without_installing(self):
+        """Offline verification must not fetch, install or overwrite a bad dataset."""
+        root = self.root / "accuracy"
+        check = E0["accuracy"]
+        with self.assertRaisesRegex(ValueError, "Missing private EvalScope"):
+            check("check", self.root, self.root)
+        self.assertFalse(root.exists())
+        cli = root / "venv/bin/evalscope"
+        cli.parent.mkdir(parents=True)
+        cli.touch(mode=0o700)
+        (root / "venv/pyvenv.cfg").touch()
+        data = root / "gpqa_diamond/train.jsonl"
+        data.parent.mkdir()
+        with self.assertRaisesRegex(ValueError, "train.jsonl"):
+            check("check", self.root, self.root)
+        data.write_bytes(b"{}\n")
+        for mode in ("check", "apply"):
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                check(mode, self.root, self.root)
+            self.assertEqual(data.read_bytes(), b"{}\n")
 
     def test_handoff_requires_actual_aisbench_pins(self):
         """AISBench configuration aliases cannot replace the checked-out repository pins."""

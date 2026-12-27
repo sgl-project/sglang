@@ -17,7 +17,8 @@ For a continuation, [resume](#resume--failure-rules) the existing run. Otherwise
 - Full model name and precision, platform (A3/A5), SSH alias or `[user@]host:port`, dedicated target weights directory, existing container or trusted image. For missing weights require an approved source, revision and destination; never broaden the mount. Repository and image choices must not depend on private defaults.
 - New container: require explicit approval for that image, privileged mode, host network and IPC. Only the exact model directory is mounted read-only as user data by default; never bind a host home, workspace or parent weights directory. Existing container: verify its ID and approved mounts; do not recreate or restart it.
 - `static-only` by default: no model load, service, device compute, profiling or benchmark. With authorized `direct` access, independent probes may use a subset. Full-model loads, services and formal measurements default to all authorized logical devices. Idle is not authorization. Honor `stop_after`, inspection-only and narrower scope.
-- Fix workload, sampling, quality, percentile, concurrency policy and any user budget. Defaults below. Choose a unique run ID and private coordinator directory. Record the skill `VERSION` and commit or snapshot hash separately from the serving revision.
+- **Accuracy is [G2: EvalScope GPQA-Diamond](references/gates.md#g2-gpqa-diamond-accuracy) only**: all 198 questions, 0-shot, one run, native accuracy ≥70% by default. Freeze model-specific sampling, thinking, answer budget and any user-specified threshold before evaluation. Even at temperature zero, different tokens or logprobs alone are not a failed gate. Never require an independent engine as a prerequisite.
+- Fix workload, percentile, concurrency policy and any user budget. Choose a unique run ID and private coordinator directory. Record the skill `VERSION` and commit or snapshot hash separately from the serving revision.
 
 ## Dispatch and ownership
 
@@ -41,7 +42,7 @@ First dispatch **one environment worker** with [E0 instructions](references/envi
 python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config e0.json --handoff "$RECEIPT_SHA256" --json
 ```
 
-Require exit 0, `phase=all, status=ok`, matching authorized action, target, scope, container/image and weights. Verify the returned run path and `CONTEXT.md` digest when initialized. A plan, partial result or stale receipt cannot pass. On [handoff failure](references/e0-recovery.md) retain the original receipt and digest. Send only the failing check back to the owner. Never accept rewritten evidence. Stop for E0-only or inspection-only. Otherwise create [state and workload anchors](references/gates.md#state-file-templates) inside `$RUN` in the verified container.
+Require exit 0, `phase=all, status=ok`, matching authorized action, target, scope, container/image and weights, and a verified coordinator EvalScope installation with all 198 GPQA-Diamond questions loaded offline. Verify the returned run path and `CONTEXT.md` digest when initialized. A plan, partial result or stale receipt cannot pass. On [handoff failure](references/e0-recovery.md) retain the original receipt and digest. Send only the failing check back to the owner. Never accept rewritten evidence. Stop for E0-only or inspection-only. Otherwise create [state and workload anchors](references/gates.md#state-file-templates) inside `$RUN` in the verified container.
 
 ### S1 CONTRACT
 
@@ -55,11 +56,11 @@ Resolve `invalid`; follow up only on gaps for `partial`. To recover missing note
 
 Give **three specialist workers** the same summary, static contract and pinned paths. Run concurrently when possible. No device use or model edits. Each writes findings as they go. Stop when each baseline gap has evidence and a concrete S2 test. Skip duplicate surveys and defer tuning research.
 
-1. **Architecture** — [model contract](references/model-contract.md#follow-up-only-where-needed): text path, loader, quantization, driver and independent reference feasibility.
+1. **Architecture** — [model contract](references/model-contract.md#follow-up-only-where-needed): text path, loader, quantization including KV, driver and GPQA generation settings.
 2. **Knowledge** — [KB and history](references/model-contract.md#related-prs): actual KB and PR/commit searches, applicable fixes, gaps and boundary tests.
 3. **Operators** — [operator catalog](references/operator-catalog.md): required text operations vs installed ABI and compatible implementations. Flag assumptions pending architecture evidence.
 
-PM reconciles only disagreements and [integrates the handoff](references/model-contract.md#hand-off-decisions-not-raw-files). Assign a separate reference worker only for a substantial open question. Record one concrete S2 test per gap instead of prolonging the survey.
+PM reconciles only disagreements and [integrates the handoff](references/model-contract.md#hand-off-decisions-not-raw-files). Do not commission a second inference stack or golden logits for routine acceptance. Record one concrete S2 test per gap instead of prolonging the survey.
 
 ### S2 ADAPT
 
@@ -71,9 +72,9 @@ Reproduce, patch and retest. Verify the combined changes with a real text reques
 
 Keep the [service owner](references/adaptation.md#s3-acceptance-and-baseline) and reuse the verified S2 service and matching evidence. Launch only if needed. PM formally checks [G1–G4](references/gates.md#g1-loader--config), fills gaps and records an unprofiled baseline. A smoke test is not acceptance. Latency misses are tuning inputs, not correctness failures.
 
-**On numerical or repeatability failures in S2/S3:** assign one [precision debugging owner](references/precision-debugging.md) the smallest failing pair and the locked criteria. Require the first differing boundary and a replay, or the narrowest unverified interval and next test. Do not keep cycling service flags once the same-shape fresh case fails.
+Run the [GPQA example](assets/eval/eval_gpqa.sh) on the full, uninstrumented deployment before tuning. Only a valid low score, a concrete correctness defect or an explicit reproducibility request warrants [precision debugging](references/precision-debugging.md). Never block on a short generation, absence of golden logits or token drift alone.
 
-**S4/S5 entry check, including resume:** before delegating or starting any tuning probe, verify baseline G1, G3 and G4 pass, and G2 passes or is `unverifiable` with explicit user acceptance recorded for this run. Check `reports/gates.md` and the raw verdict, not just the stage label. Otherwise stay in S3. G2 `fail` means diagnose, repair and rerun the locked comparison. Never relabel a failed comparison as a missing reference, waive it or tune in parallel. Record the decision and evidence in `STATE.md`.
+**S4/S5 entry check, including resume:** before delegating or starting tuning, verify baseline G1–G4 pass against `reports/gates.md` and the raw evidence. A missing or invalid GPQA run is not a pass. Stay in S3, fix the issue and repeat the full gate. Record decisions in `STATE.md`. Recheck G2 on the actual final configuration before delivery; do not transfer a score across changed inference paths.
 
 ### Measurement contract (S3–S5)
 

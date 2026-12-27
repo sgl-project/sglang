@@ -1,8 +1,8 @@
 # Precision debugging: find the first difference
 
-Use on a numerical failure or unstable output, not as another bring-up stage. Start with the saved failing pair. The goal is a reproducible boundary where equivalent inputs first give different results, then a test of **why**. More launch flags, a better aggregate score or a different final sentence cannot establish that boundary.
+Use only after a valid low [GPQA score](gates.md#g2-gpqa-diamond-accuracy), a concrete correctness defect (e.g. invalid state or NaN), or an explicit determinism request. Different greedy continuations or logprobs alone are not an accuracy failure. Do not require golden logits, bitwise repeatability or a layer trace for routine acceptance. If triggered, start with the saved failing case and find where equivalent inputs first diverge, then test why.
 
-Keep one owner and the original [device scope and service locks](adaptation.md#device-ownership). Reuse a healthy service if it can answer the question. Under `static-only`, inspect saved evidence only. Keep probes and private data in a new trial. Never replace an original failure, tune for speed or change the [locked verdict](gates.md#g2-numerical-alignment).
+Keep one owner and the original [device scope and service locks](adaptation.md#device-ownership). Reuse a healthy service if it can answer the question. Under `static-only`, inspect saved evidence only. Keep probes and private data in a new trial. Never replace an original failure, tune for speed or change the [locked verdict](gates.md#g2-gpqa-diamond-accuracy).
 
 ## 1. Pick the smallest failing pair
 
@@ -43,4 +43,4 @@ First prove the failure survives instrumentation. Prefer existing `sglang.srt.de
 
 Replay the captured inputs and metadata with the smallest authorized device group that preserves the failure. Test repeatability first. Hold everything else fixed and change **one** factor, e.g. row placement, tie ordering, reduction split or implementation. Use a trusted equivalent reference where possible. Reintroduce the original condition to confirm the effect. Do not blame a kernel if its inputs, state or invocation were not equivalent.
 
-Return the reproduction counts, last matching and first differing boundaries, actual metrics, raw evidence paths and hashes, and one discriminating next test. Distinguish **reproduced**, **localized**, **mechanism verified** and **fixed**. If unresolved, name the narrowest unverified interval. After a minimal fix rerun operator, failing path, original workload and affected [G2/G3 checks](gates.md#g3-state-graph-speculation) without diagnostic changes. Self-consistency cannot pass G2; lack of a reference cannot waive G3.
+Return the reproduction counts, last matching and first differing boundaries, actual metrics, raw evidence paths and hashes, and one discriminating next test. Distinguish **reproduced**, **localized**, **mechanism verified** and **fixed**. If unresolved, name the narrowest unverified interval. After a minimal fix, rerun the failing path and affected [state checks](gates.md#g3-state-graph-speculation). An accuracy fix requires the full G2 on the repaired uninstrumented model. Keep explicit reproducibility tests separate from the accuracy verdict.

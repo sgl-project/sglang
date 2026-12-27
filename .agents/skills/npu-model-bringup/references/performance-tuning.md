@@ -2,6 +2,8 @@
 
 Before running any candidate, require the PM's [S3 entry evidence](../SKILL.md#s3-baseline). If a gate is missing, pending or failed, return the discrepancy without launching a probe. Do only the assigned direction, using the last PM-approved control and your own trial copy. Adapt missing code, verify active dispatch, rerun affected gates and compare one change at a time. Leave the S3 reference intact. Record the rollback and result; PM decides whether to stack the feature. For authorized trials, [schedule device work directly](adaptation.md#device-ownership). Follow the [service and measurement rules](adaptation.md#s3-acceptance-and-baseline); only the owner controls an existing service. A profiling analyst needs trace paths, not device access. `@generate-profile` and `@llm-torch-profiler-analysis` are optional.
 
+Keep [G2](gates.md#g2-gpqa-diamond-accuracy) separate from timing. Use the same EvalScope recipe for changed inference paths before accepting them. A short-output mismatch by itself is not an accuracy regression. Do not tune on GPQA answers or replace the dataset with AISBench results.
+
 ## Official sources
 
 Use the SGLang checkout that will actually serve the model. Start with `E0_RESULT.json` → `evidence.repos.sglang` (`path`, `commit`); reconcile any import or revision drift in `CONTEXT.md`. Paths below are relative to `docs/docs/hardware-platforms/ascend-npus/` in that checkout unless marked repo-root.

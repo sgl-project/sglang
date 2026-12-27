@@ -16,7 +16,11 @@ from pathlib import Path, PurePosixPath
 
 TASKS = Path(__file__).resolve().parent
 SCHEMA = "npu-bringup-e0/v1"
-PHASES = ("local", "host", "container", "repos", "benchmark", "kb")
+PHASES = ("local", "host", "container", "repos", "benchmark", "kb", "accuracy")
+EVALSCOPE_VERSION = "1.16.0"
+GPQA_REVISION = "a80d702519042a0dadaff048289cc008839a8e22"
+GPQA_SHA256 = "514eb956ff0f47448621996533cfd30882130cec57984e267846c0e1d58fc50f"
+GPQA_COUNT = 198
 PRODUCTS = {"A3": "Ascend910", "A5": "Ascend950"}
 RUNTIME = {
     "sglang": ("https://github.com/sgl-project/sglang.git", "main"),
@@ -703,6 +707,94 @@ def benchmark(cfg, c, route, action):
     )
 
 
+def accuracy_contract(directory):
+    root = directory / "accuracy"
+    return dict(
+        version=EVALSCOPE_VERSION,
+        cli=str(root / "venv/bin/evalscope"),
+        dataset="gpqa_diamond",
+        dataset_dir=str(root / "gpqa_diamond"),
+        revision=GPQA_REVISION,
+        sha256=GPQA_SHA256,
+        samples=GPQA_COUNT,
+    )
+
+
+def accuracy(action, directory, scratch):
+    """Prepare a coordinator-only client and exercise its real offline dataset loader."""
+    contract = accuracy_contract(directory)
+    cli = Path(contract["cli"])
+    venv = cli.parents[1]
+    python = cli.with_name("python")
+    data = Path(contract["dataset_dir"])
+    source = data / "train.jsonl"
+    for path in (venv.parent, venv, cli.parent, cli, data, source):
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlink in accuracy setup: {path}")
+    if action == "apply":
+        if not venv.exists():
+            run(sys.executable, "-I", "-m", "venv", venv)
+        if not (venv / "pyvenv.cfg").is_file():
+            raise ValueError("Expected a private EvalScope venv; preserve unrelated files")
+        if not cli.exists():
+            run(
+                python,
+                "-I",
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                f"evalscope=={EVALSCOPE_VERSION}",
+                timeout=1800,
+            )
+        if not source.exists():
+            data.mkdir(mode=0o700, exist_ok=True)
+            url = "https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond/resolve/"
+            with tempfile.NamedTemporaryFile(dir=data) as tmp:
+                run(
+                    "curl",
+                    "-qfsSL",
+                    "--proto",
+                    "=https",
+                    "--retry",
+                    "2",
+                    "--max-filesize",
+                    "4000000",
+                    "-o",
+                    tmp.name,
+                    f"{url}{GPQA_REVISION}/train.jsonl",
+                )
+                if hashlib.sha256(tmp.read()).hexdigest() != GPQA_SHA256:
+                    raise ValueError("GPQA-Diamond download digest mismatch")
+                os.link(tmp.name, source)
+    if not (venv / "pyvenv.cfg").is_file() or not os.access(cli, os.X_OK):
+        raise ValueError("Missing private EvalScope installation")
+    if not source.is_file() or source.stat().st_size > 4_000_000 or set(data.iterdir()) != {source}:
+        raise ValueError("Expected only gpqa_diamond/train.jsonl in the dataset directory")
+    if hashlib.sha256(source.read_bytes()).hexdigest() != GPQA_SHA256:
+        raise ValueError("GPQA-Diamond dataset digest mismatch")
+    probe = """
+import os, sys
+from importlib.metadata import version
+name, path, home = sys.argv[1:]
+os.environ.update(HOME=home, HF_HOME=home, HF_HUB_OFFLINE='1', HF_DATASETS_OFFLINE='1',
+                  HF_HUB_DISABLE_TELEMETRY='1', MODELSCOPE_CACHE=home)
+from evalscope.api.registry import get_benchmark
+from evalscope.config import TaskConfig
+config = TaskConfig(model='preflight', eval_type='openai_api', api_url='http://127.0.0.1:1/v1',
+                    datasets=[name], dataset_args={name: {'local_path': path, 'few_shot_num': 0}})
+adapter = get_benchmark(name, config)
+if adapter.dataset_id != path or adapter.eval_split != 'train' or adapter.metric_list != ['accuracy']:
+    sys.exit('Unexpected GPQA-Diamond adapter')
+datasets = adapter.load_dataset()
+print(version('evalscope'), sum(len(subset) for subset in datasets.values()))
+"""
+    loaded = run(python, "-I", "-B", "-c", probe, contract["dataset"], data, scratch)
+    if loaded.splitlines()[-1:] != [f"{EVALSCOPE_VERSION} {GPQA_COUNT}"]:
+        raise ValueError("EvalScope version or GPQA-Diamond sample count mismatch")
+    return contract
+
+
 def prepare(cfg, action, result, directory, scratch):
     t = cfg["target"]
     m = cfg["mindie"]
@@ -730,6 +822,8 @@ def prepare(cfg, action, result, directory, scratch):
             e[step] = benchmark(cfg, e["container"], route, action)
         elif step == "kb":
             e[step] = kb(cfg.get("kb", {}), action, directory)
+        elif step == "accuracy":
+            e[step] = accuracy(action, directory, scratch)
 
 
 def handoff(config_path, digest):
@@ -767,6 +861,7 @@ def handoff(config_path, digest):
     if (
         evidence["local"]["doctor_ok"] is not True
         or evidence["benchmark"]["cli_ok"] is not True
+        or evidence.get("accuracy") != accuracy_contract(path.parent)
         or not all(evidence["kb"][name]["commit"] for name in KNOWLEDGE)
         or host["alias"] != target["alias"]
         or host["machine_type"] != target["machine_type"]

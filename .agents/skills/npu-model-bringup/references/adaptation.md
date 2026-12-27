@@ -10,7 +10,7 @@ Choose the smallest test that answers the question. Under `direct` you can sched
 - Quantization, attention or MoE: exercise the actual installed operator at representative shapes, checking layout, scales, packing, activation and dispatch. Reuse compatible operators before implementing new ones.
 - Loader, distributed execution, memory or end-to-end behavior: go directly to the required load, collective or [minimal service](#minimal-service). Do not wait for unrelated CPU suites.
 
-For numerical drift or inconsistent outputs follow [precision debugging](precision-debugging.md). Save the reproducer first. Capture the first failing operation, stderr and producer exit (`pipefail` for pipelines). Distinguish harness failures from runtime defects. Check relevant KB and source evidence, make the smallest fix, rebuild as needed and rerun the failing case. Record the patch, SHA256, regression and rollback. Keep unexplained failures open. Verify the integrated text path when authorized; a CPU pass or smoke request alone is not G1–G4 acceptance.
+For a demonstrated defect or valid low GPQA score use [precision debugging](precision-debugging.md). Token drift alone is not a defect. Save the reproducer first. Capture the first failing operation, stderr and producer exit (`pipefail` for pipelines). Distinguish harness failures from runtime defects. Check relevant KB and source evidence, make the smallest fix, rebuild as needed and rerun the failing case. Record the patch, SHA256, regression and rollback. Keep unexplained failures open. Verify the integrated text path when authorized; a CPU pass or smoke request alone is not G1–G4 acceptance.
 
 ## Device ownership
 
@@ -40,6 +40,6 @@ Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log a
 
 ## S3 acceptance and baseline
 
-Reuse the S2 service if its ownership, running revision, patch, weights, topology and flags match, with no debug hooks. Recheck health and effective configuration. If a restart is necessary, drain only your own service and use the [same launch rules](#device-ownership). Reuse matching evidence, rerun affected checks and fill gaps in [G1–G4](gates.md#g1-loader--config). Use `sgl-eval` for benchmark accuracy. Return failures to the code owner for [triage and retest](gates.md#failure-triage-matrix).
+Reuse the S2 service if its ownership, running revision, patch, weights, topology and flags match, with no debug hooks. Recheck health and effective configuration. If a restart is necessary, drain only your own service and use the [same launch rules](#device-ownership). Reuse matching evidence, rerun affected checks and fill gaps in [G1–G4](gates.md#g1-loader--config). For accuracy only run [EvalScope GPQA-Diamond](gates.md#g2-gpqa-diamond-accuracy) with the [evaluation example](../assets/eval/eval_gpqa.sh) from the coordinator. Return failures to the code owner for [triage and retest](gates.md#failure-triage-matrix).
 
-Match `tools/config.py` to the service. Use official AISBench only. Freeze ordered inputs and hashes, exclude D warmup and report unprofiled formal P/D results separately under the [measurement rules](gates.md#tuning-checks-s3s5). Drain and verify cleanup or complete an explicit handoff.
+For performance, match `tools/config.py` to the service. Use official AISBench only. Freeze ordered inputs and hashes, exclude D warmup and report unprofiled formal P/D results separately under the [measurement rules](gates.md#tuning-checks-s3s5). Drain and verify cleanup or complete an explicit handoff.

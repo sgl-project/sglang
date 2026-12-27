@@ -8,6 +8,7 @@ Link the full `E0_RESULT.json` and its SHA256 in `CONTEXT.md` instead of copying
 
 - MindIE-Agent version/shim path and `mindie doctor --json` outcome (plus remediation if any, e.g. privacy `local-only` reset)
 - current client integration status (healthy or CLI fallback declared)
+- coordinator `evidence.accuracy`: EvalScope version and executable, GPQA-Diamond revision, directory, data digest and offline sample count (198)
 - target alias/IP, verified host key fingerprint, SSH/auth method (no secrets), native `npu-smi` health and occupancy, physical card count and matching logical device nodes
 - container name + image ID/labels + mounts (only user-authorized user-data mounts, weights dir read-only default; tool-managed compiler cache mounts allowed; no host home/work/evidence bind mounts), host/container NPU device count (`npu_devices` must show all host devices by default; subset only on explicit user request), weights path/file stats, repo remotes/refs/commits/dirty state for SGLang, kernel, CANN knowledge-base, SGLang knowledge-base, and `ops-transformer` (CANN-matched branch) repositories, `python3`/`torch_npu`/CANN versions, host Python version, execution scope, busy device IDs and port check before compute
 - any user-approved exception (e.g. missing container creation pending) in `STATE.md` `waivers`
@@ -16,7 +17,7 @@ On a failed E0 step, record `stage: blocked` with the command, error and remedia
 
 ## S1 contract evidence (before adaptation)
 
-Link the collector summary, `KNOWLEDGE_LOG.md` and the [S1 handoff](model-contract.md#hand-off-decisions-not-raw-files) in the run checkpoint. Check that S2 has actionable gaps, source evidence, operator constraints and an explicit reference verdict. Do not duplicate the scan or mark G1/G2 passed from metadata.
+Link the collector summary, `KNOWLEDGE_LOG.md` and the [S1 handoff](model-contract.md#hand-off-decisions-not-raw-files) in the run checkpoint. Check that S2 has actionable gaps, source evidence, operator constraints and an explicit GPQA generation plan. Do not duplicate the scan or mark G1/G2 passed from metadata.
 
 ## Tuning checks (S3–S5)
 
@@ -33,7 +34,7 @@ Use the formal AISBench total only. Keep the original reports, per-request detai
 
 - Every conclusion in `reports/gates.md` must point to a concrete artifact: path, script, command, exit code, and SHA256 (where applicable).
 - Store raw evidence under `trials/<trial-id>/`; never overwrite an earlier attempt. Re-runs create a new trial id.
-- Lock G2 thresholds and workload descriptor in `ENDSTATE.md` **before** running G2. Do not edit them after seeing results; any waiver needs explicit user confirmation recorded in `STATE.md` `waivers`.
+- Lock G2 settings and the workload descriptor in `ENDSTATE.md` **before** running G2. Do not lower the threshold after seeing results. Record any prospective user-approved changes as a new comparison, not a retroactive pass.
 - Check the actual command exit status, logs, gate results and cleanup. SSH disconnects and detached launches do not prove completion. Reconcile container ID, process group, device occupancy and port before retrying. Never stop another job.
 - Percentages/ratios must cite the exact workload (prompt/output lens, concurrency, prefix reuse, sampling) and its digest. Never compare across workloads. Freeze and verify actual inputs; a seed is not a digest. Exclude any arm with runtime compilation inside the formal window.
 
@@ -49,38 +50,25 @@ Check:
 
 Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.md` entry with verdict + path.
 
-## G2 Numerical alignment
+## G2 GPQA-Diamond accuracy
 
-Prerequisite: G2 thresholds in `ENDSTATE.md` (example fields):
+**Only EvalScope on the full served model decides accuracy.** Use the [GPQA script](../assets/eval/eval_gpqa.sh) and the exact tool and data prepared by E0. The named benchmark is `gpqa_diamond` (its evaluation split is named `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading, primary metric `accuracy` (the `acc` alias). No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
 
-```yaml
-reference: <fix prompt slice + reference source (trusted model output / CPU fp32 slice / golden logits)>
-metrics:
-  max_abs_err: <threshold>
-  rel_err: <threshold>
-  cosine_min: <threshold>
-  topk_match_min: <threshold>   # e.g. top-1 argmax match
-prompts: <fixed prompt set, seed, sampling=deterministic>
-```
+1. Before inference lock the served model, quantization, topology, template, sampling, thinking mode, maximum generation length and concurrency. Use documented model settings with enough room for reasoning **and a final answer**. Check the actual endpoint and `/server_info`. Use a normal prompt to confirm final answers reach the client, not just reasoning. Do not use a short token cap or a fixed-length performance request for accuracy.
+2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparseable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
+3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70% (including 50–60%). This default screens for obvious degradation, not parity with a published result. Only an explicit user decision before testing may replace the floor. For a low score inspect failed answers, template, quantization and actual dispatch; repair the cause and rerun all 198 under the locked criteria.
+4. **Invalid/blocked** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Fix the test and repeat it in a fresh trial, preserving both attempts. Do not infer a low score or grant a pass. No independent logits or second inference engine are required. Token, logprob and tensor comparisons are diagnostic only.
 
-Check:
-
-- Run identical prompts on target with deterministic decoding; record output tokens, logprobs/logits where available, or output text/scores if logits are unavailable (state which).
-- No NaN/Inf; check repeatability before reference parity. Compare the same token IDs at the same step, layer and TP shard or after reduction. Use separate dumps per rank/request/step. A deterministic repeat is not a G2 pass.
-- Compare against the declared reference; write raw comparison files and summary metrics; verdict pass/fail against pre-registered thresholds.
-- `fail`: keep S3 active. Reuse the failed inputs, check reference equivalence and the first divergent operation, fix one cause and rerun the original thresholds. If the reference itself is wrong, preserve the failed verdict and document the corrected reference before comparing again. A stable output or a completed performance run does not clear failure.
-- `unverifiable`: no independent reference is feasible. Continue basic adaptation and baseline work. Only this missing-reference case can proceed to tuning with explicit user acceptance; it is never a pass.
-
-Evidence: harness script, raw outputs/logits, metrics JSON/table, run parameters/seed.
+Evidence: E0 receipt digest, model and serving revision, client script, producer exit, `configs/`, `predictions/`, `reviews/`, `reports/*/gpqa_diamond.json`, hashes, count, accuracy and verdict in `reports/gates.md`. A changed inference path needs its own G2 before acceptance; reuse a verified unchanged run.
 
 ## G3 State, Graph, Speculation
 
-Pick cases for the enabled features and changed path. Rerun the affected cases after stacking features or switching backends. Keep G2 independent.
+Check the enabled paths for actual state corruption, not word-for-word repeatability. Fail on demonstrated wrong state, invalid positions, cross-request leakage, non-finite model values or incorrect commit/rollback. Different token IDs, scores or reasoning text alone, even at temperature zero, are not a failure. Do not start a determinism investigation unless explicitly requested or supported by a separate defect. Rerun affected checks when switching paths.
 
-- **State and prefix reuse**: compare deterministic continuations from fresh and cached prompts at two or more lengths. Exercise whole vs chunked prefill and lengths just below, at and above the relevant page, window or compression boundary. Check logical positions, physical slots and multi-turn recurrent state or checksums where applicable.
+- **State and prefix reuse**: verify the same consumed prefix, expected positions and cache accounting on fresh and cached prompts at two or more lengths. Exercise whole vs chunked prefill and lengths just below, at and above the relevant page, window or compression boundary. Check logical positions, physical slots and multi-turn recurrent state or checksums where applicable.
 - **Isolation**: compare sequential and concurrent requests with different lengths. Check state after cancellation, release and slot reuse when changing allocation or scheduling.
-- **Graph replay**: compare eager and replay within tolerance, including a partial batch and idle ranks where applicable. Record actual replay buckets, fallback and padding. Check that stale rows do not affect valid tokens.
-- **Speculation**: verify draft, target verification and draft extension against non-speculative output. For partial acceptance, rejection or EOS compare committed state and next token with token-by-token replay of the accepted prefix. Report acceptance rate and length. Recheck with graphs enabled and disabled if the interaction changed.
+- **Graph replay**: verify valid row mapping and state updates in eager and replay, including a partial batch and idle ranks where applicable. Record actual replay buckets, fallback and padding. Check that stale rows do not affect valid tokens.
+- **Speculation**: verify draft, target verification and draft extension against non-speculative output. For partial acceptance, rejection or EOS check the committed prefix length, KV positions and rollback against the same accepted history. Report acceptance rate and length. Recheck with graphs enabled and disabled if the interaction changed.
 
 Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate log, checksum files.
 
@@ -90,7 +78,7 @@ Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate lo
 - Real tokenizer requests (use actual tokenizer geometry; not synthetic token ids only) succeed.
 - Take `/metrics` snapshots before and after measurement windows. Record TTFT/TPOT p50/p95 and available tail metrics, throughput, preemption count (zero for stable acceptance unless explained), KV utilization and running/waiting counts. Use formal AISBench per-request results for the latency decision.
 - Separate server cold-boot/warmup from the measurement window; record warmup requests.
-- Accuracy: use `sgl-eval` from its own virtualenv (per `.claude/rules/prefer-sgl-eval.md`) for any benchmark accuracy; pass the model's recommended sampling/thinking settings explicitly; report harness/settings used. Never compare scores from different harness/settings.
+- Confirm a real completion reaches the final answer channel, not only a length-truncated reasoning trace. Link the [G2 report](#g2-gpqa-diamond-accuracy); do not run a second scorer.
 - Record trial `meta.json` with all identity fields.
 
 Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, probe script + output, metrics before/after snapshots, trial `meta.json`, accuracy report.
@@ -102,7 +90,7 @@ Evidence: `serve/startup.log`, `serve/start.argv`, `serve/server.pid`, probe scr
 | CANN/RTS error | First failing operation, installed version and error signature | Rank logs, CANN diagnostics and KBs |
 | Hang / HCCL timeout | Last collective per rank, device health, process group | Rank logs, `docker top`, `npu-smi info` |
 | Model load / missing keys | Exact unresolved projection and shard | G1, collector evidence, loader source |
-| NaN / precision divergence / inconsistent output | [Localize the first differing operation](precision-debugging.md) before attributing a cause | Fixed token history, aligned layer traces, isolated replay |
+| Low GPQA accuracy or proven numerical defect | Verify the harness and final answers, then [localize the defect](precision-debugging.md) if needed | Native report and reviews, fixed history, targeted replay |
 | Graph capture failure | Unsupported op, graph buckets, stream joins | Eager control, capture and replay logs |
 | OOM | Per-device HBM, KV pool and workspace | `npu-smi info`, allocation logs |
 | Server not ready | Startup errors, PID, port | `docker top`, `ss -ltnp`, health endpoint |
@@ -163,6 +151,7 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - host_inventory: <SSH verification, health, busy IDs, evidence>
 - npu_access_mode: <direct | static-only>
 - scripts: <path> sha256=<...>
+- accuracy: <coordinator EvalScope CLI/version, GPQA-Diamond directory/revision/SHA256, 198 samples>
 - kb_refs: [id@rev, ...] (conditions matched: apply|reference)
 - run_dir: <container-local work_root>/<run_id>
 - host_mounts: <only user-authorized mounts, e.g. weights ro>
@@ -176,8 +165,9 @@ For a repeated investigation, check live trial, PID, port and job state. If runn
 - slo: P TTFT p95 < 6000 ms; D TPOT p95 < 20 ms; maximize eligible P input / D output tokens per second
 - topology_candidate: tp=<...> dp=<...> ep=<...> pp=<...> quant=<...>
 - concurrency: <initial, fixed or sweep, requests per comparison group>
-- g2_thresholds: max_abs=<...> rel=<...> cosine_min=<...> topk_match_min=<...>
-- reference: <source/paths>
+- g2: EvalScope <version>, gpqa_diamond <revision/SHA256>, 198 questions, 0-shot, repeats=1, seed=42, rule, accuracy >= 0.70
+- generation: <served ID, template, thinking, sampling, output budget, client concurrency and source>
+- diagnostics: <optional, not an accuracy score>
 ```
 
 ### `BOTTLENECKS.md`
