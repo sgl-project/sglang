@@ -91,6 +91,7 @@ class TestStorageKvEventSync(CustomTestCase):
         cache.cache_controller = SimpleNamespace(
             ack_write_queue=[],
             ack_load_queue=[],
+            finish_load_submissions=lambda: None,
             prefetch_hit_queue=Queue(),
             ack_prefetch_queue=Queue(),
             ack_backup_queue=Queue(),
@@ -364,6 +365,7 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
                 )
                 for ready in load_ready
             ],
+            finish_load_submissions=lambda: None,
         )
         return cache
 
