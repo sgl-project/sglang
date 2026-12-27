@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for the HunyuanVideo-1.5 VAE NDHWC fused CUDA decoder fast path."""
 
 from __future__ import annotations
 
@@ -36,20 +35,20 @@ pytestmark = pytest.mark.skipif(
 
 def _make_tiny_hy15_vae(
     dtype: torch.dtype = torch.float16,
-    block_out_channels: tuple[int, ...] = (16, 32, 64, 128, 128),
-    latent_channels: int = 8,
-    layers_per_block: int = 1,
+    *,
+    upsample_match_channel=True,
+    seed=0,
 ) -> AutoencoderKLHunyuanVideo15:
     cfg = HunyuanVideo15VAEConfig()
     cfg.arch_config.in_channels = 3
     cfg.arch_config.out_channels = 3
-    cfg.arch_config.latent_channels = latent_channels
-    cfg.arch_config.block_out_channels = block_out_channels
-    cfg.arch_config.layers_per_block = layers_per_block
+    cfg.arch_config.latent_channels = 8
+    cfg.arch_config.block_out_channels = (16, 32, 64, 128, 128)
+    cfg.arch_config.layers_per_block = 1
+    cfg.arch_config.upsample_match_channel = upsample_match_channel
     cfg.load_encoder = False
-    torch.manual_seed(0)
-    vae = AutoencoderKLHunyuanVideo15(cfg).to(device="cuda", dtype=dtype).eval()
-    return vae
+    torch.manual_seed(seed)
+    return AutoencoderKLHunyuanVideo15(cfg).to(device="cuda", dtype=dtype).eval()
 
 
 def _psnr(a: torch.Tensor, b: torch.Tensor, peak: float = 2.0) -> float:
@@ -118,7 +117,6 @@ def test_norm_silu_causal_pad_kernel_fp64_oracle(has_res, has_norm_bias, dtype):
     cb = torch.randn(C, device="cuda", dtype=dtype) * 0.2
 
     with torch.inference_mode():
-        # FP64 oracle
         x64 = x.double()
         if has_res:
             h64 = h.double() + cb.double().view(1, C, 1, 1, 1)
@@ -132,7 +130,6 @@ def test_norm_silu_causal_pad_kernel_fp64_oracle(has_res, has_norm_bias, dtype):
         s64 = n64 * torch.sigmoid(n64)
         oracle = torch.nn.functional.pad(s64, (1, 1, 1, 1, 2, 0), mode="replicate")
 
-        # Fast Triton kernel
         x_cl = x.to(memory_format=torch.channels_last_3d)
         h_cl = h.to(memory_format=torch.channels_last_3d) if has_res else None
         res_out = (
@@ -190,7 +187,6 @@ def test_full_decoder_exact_bit_identical_and_lossless_high_psnr(dtype, shape):
         with use_vae_decode_quality(vae, "exact"):
             out_exact_after = vae.decoder(z).clone()
 
-    # quality="exact" must remain 100% bit-exact before and after lossless runs
     assert torch.equal(out_exact_before, ref_orig)
     assert torch.equal(out_exact_after, ref_orig)
     assert out_lossless.is_contiguous()
@@ -200,8 +196,7 @@ def test_full_decoder_exact_bit_identical_and_lossless_high_psnr(dtype, shape):
 
 
 def test_full_decoder_handles_non_3_out_channels_and_grad_fallback():
-    vae = _make_tiny_hy15_vae(dtype=torch.float16)
-    # Replace conv_out with 4-channel causal conv to exercise fallback branch
+    vae = _make_tiny_hy15_vae()
     vae.decoder.conv_out = HunyuanVideoCausalConv3d(16, 4, kernel_size=3).to(
         "cuda", dtype=torch.float16
     )
@@ -215,24 +210,14 @@ def test_full_decoder_handles_non_3_out_channels_and_grad_fallback():
     assert out.shape == ref.shape
     assert _psnr(out, ref) >= 65.0
 
-    # With grad enabled, must cleanly fall back to original path without error
     z_grad = z.clone().requires_grad_(True)
     with use_vae_decode_quality(vae, "lossless"):
         out_grad = vae.decoder(z_grad)
     assert out_grad.requires_grad
 
 
-def test_full_decoder_with_conv_shortcut_and_tiled_decode():
-    cfg = HunyuanVideo15VAEConfig()
-    cfg.arch_config.in_channels = 3
-    cfg.arch_config.out_channels = 3
-    cfg.arch_config.latent_channels = 8
-    cfg.arch_config.block_out_channels = (16, 32, 64, 128, 128)
-    cfg.arch_config.layers_per_block = 1
-    cfg.arch_config.upsample_match_channel = False
-    cfg.load_encoder = False
-    torch.manual_seed(3)
-    vae = AutoencoderKLHunyuanVideo15(cfg).to(device="cuda", dtype=torch.float16).eval()
+def test_decoder_with_conv_shortcut():
+    vae = _make_tiny_hy15_vae(upsample_match_channel=False, seed=3)
     z = torch.randn(1, 8, 3, 4, 4, device="cuda", dtype=torch.float16) * 0.2
     with torch.inference_mode():
         ref = vae.decoder(z).clone()
@@ -248,7 +233,7 @@ def test_full_decoder_with_conv_shortcut_and_tiled_decode():
 
 @pytest.mark.parametrize("z_dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_full_decoder_under_cuda_autocast_fp16(z_dtype):
-    vae = _make_tiny_hy15_vae(dtype=torch.float16)
+    vae = _make_tiny_hy15_vae()
     z = torch.randn(1, 8, 3, 4, 4, device="cuda", dtype=z_dtype) * 0.25
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         ref = vae.decoder(z).clone()
@@ -270,7 +255,7 @@ def test_full_decoder_under_cuda_autocast_fp16(z_dtype):
 
 
 def test_maybe_optimize_is_idempotent():
-    vae = _make_tiny_hy15_vae(dtype=torch.float16)
+    vae = _make_tiny_hy15_vae()
     z = torch.randn(1, 8, 2, 4, 4, device="cuda", dtype=torch.float16) * 0.25
     with torch.inference_mode():
         ref = vae.decoder(z).clone()
