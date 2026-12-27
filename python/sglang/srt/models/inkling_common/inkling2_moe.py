@@ -226,6 +226,7 @@ class Inkling2Experts(nn.Module):
         )
         self._nvfp4_scale_shapes: dict[str, tuple[int, ...]] = {}
         self.hip = get_platform().is_hip
+        self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         # The ROCm path (uses_hip_path) loads quantized experts in MFMA order, except
         # for AITER's fused MoE, which requantizes the checkpoint layout at load.
         hip_path = self.uses_hip_path()
@@ -345,7 +346,6 @@ class Inkling2Experts(nn.Module):
                             )
                         },
                     )
-        self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         platform = get_platform()
         # SM120 has no NVLink multicast.
         self.multicast_combine = not platform.is_sm120
@@ -431,7 +431,10 @@ class Inkling2Experts(nn.Module):
             hidden=hidden,
             intermediate=intermediate,
             moe_tp_size=self.tp_size,
+            ep_size=self.ep_size,
             num_local=num_local,
+            gate_cap=self.gate_cap,
+            up_cap=self.up_cap,
         )
 
     def _load_shard(
