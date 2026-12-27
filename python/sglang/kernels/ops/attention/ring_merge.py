@@ -52,19 +52,15 @@ def ring_merge(
 
     Keep the accumulator in FP32 until the final BF16 store.
     """
-    batch, seq_len, heads, dim = out.shape
-    if (
-        batch != 1
-        or dim != 128
-        or block_out.shape != out.shape
-        or lse.shape != (batch, heads, seq_len)
-        or block_lse.shape != lse.shape
-        or out.dtype not in (torch.bfloat16, torch.float32)
-        or block_out.dtype != torch.bfloat16
-        or lse.dtype != torch.float32
-        or block_lse.dtype != torch.float32
-        or not out.is_cuda
-        or not all(
+    _, seq_len, heads, dim = out.shape
+    if not (
+        out.shape == block_out.shape == (1, seq_len, heads, 128)
+        and lse.shape == block_lse.shape == (1, heads, seq_len)
+        and out.dtype in (torch.bfloat16, torch.float32)
+        and block_out.dtype == torch.bfloat16
+        and lse.dtype == block_lse.dtype == torch.float32
+        and out.is_cuda
+        and all(
             t.device == out.device and t.is_contiguous()
             for t in (out, lse, block_out, block_lse)
         )

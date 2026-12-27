@@ -1028,13 +1028,11 @@ def _try_fused_ring(query, key, value, impl, group):
         or torch.is_grad_enabled()
         or not query.is_cuda
         or torch.version.hip is not None
-        or query.ndim != 4
-        or query.shape[0] != 1
         or query.shape[2:] != (40, 128)
+        or query.shape[0] != 1
         # Wan A14B, 81 frames at 480p, split over four GPUs.
         or query.shape[1] < 8190
-        or query.shape != key.shape
-        or query.shape != value.shape
+        or not (query.shape == key.shape == value.shape)
         or not (query.dtype == key.dtype == value.dtype == torch.bfloat16)
         or torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3))
     ):
