@@ -357,6 +357,9 @@ def test_disk_reload_without_an_adapter_fails_and_rolls_back():
     updater = SimpleNamespace(
         get_model=lambda: model,
         get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
+        # No gfx942 group32-FP8 derived-cache rejection on this CPU draft model;
+        # this test exercises the adapter-missing rollback, not that verdict.
+        _derived_cache_rejection=lambda: None,
         weight_scope=contextlib.nullcontext,
         _assert_weight_cache_inactive=Mock(),
         device="cpu",
