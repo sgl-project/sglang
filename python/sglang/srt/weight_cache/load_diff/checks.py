@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import itertools
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set
 
 import torch
 from torch import nn
@@ -12,10 +12,8 @@ from torch import nn
 from sglang.srt.weight_cache.schema import StorageMeta
 
 from .format import (
-    MODULE_FIELDS,
     Manifest,
     ModuleLevel,
-    NewModule,
     SnapshotError,
     Structure,
     _has_dict,
@@ -26,6 +24,7 @@ from .format import (
     rebuildable_module,
     resolve_path,
     structure_digest,
+    vars_of,
 )
 from .guards import (
     _check_ntuples,
@@ -66,23 +65,6 @@ def _dry_run(
         raise SnapshotError("the storages are not the manifest's", problems)
     _check_structure(model, m.structure)
     modules = dict(model.named_modules(remove_duplicate=False))
-    paths = itertools.chain(
-        (e.home for e in m.tensors),
-        (place.path for place in m.places),
-        (op[1] for op in m.ops),
-        (path for e in m.local for path in e.places),
-    )
-    names = {registry.module for registry in m.registered}
-    names.update(decode_path(path)[0] for path in paths)
-    added_names, _ = _validate_new_modules(modules, m.new_modules)
-    missing = sorted(
-        name for name in names if name not in modules and name not in added_names
-    )
-    if missing:
-        raise SnapshotError(
-            "cannot install",
-            [f"{name or '<model>'}: no such module here" for name in missing[:20]],
-        )
     module_ids = {id(mod) for mod in modules.values()}
     module_level: Optional[ModuleLevel] = None
 
@@ -106,121 +88,107 @@ def _dry_run(
         return is_module_level_object(value, module_level, module_ids)
 
     protected = _protected_ids(modules)
-    _built_objects(model, m, is_global, protected)
-    unreachable = _unreachable(modules, m, is_global, protected, added_names)
+    _built_objects(modules, m, is_global, protected)
+    bindings = _prepare_modules(modules, m)
+    paths = itertools.chain(
+        (e.home for e in m.tensors),
+        (place.path for place in m.places),
+        (op[1] for op in m.ops),
+        (path for e in m.local for path in e.places),
+    )
+    names = {registry.module for registry in m.registered}
+    names.update(decode_path(path)[0] for path in paths)
+    missing = sorted(names - modules.keys())
+    if missing:
+        raise SnapshotError(
+            "cannot install",
+            [f"{name or '<model>'}: no such module here" for name in missing[:20]],
+        )
+    unreachable = _unreachable(modules, m, bindings, is_global, protected)
     if unreachable:
         raise SnapshotError("cannot install", unreachable[:20])
 
 
-def _validate_new_modules(
-    modules: Dict[str, nn.Module], new_modules: Sequence[NewModule]
-) -> Tuple[Set[str], List[Tuple[str, str, str, int]]]:
-    """Validate every ``NewModule`` before mutation: allowlisted class, no
-    collision with existing skeleton modules or duplicate names, and acyclic
-    parent-before-child attachment order across all aliases and module
-    identities. Returns ``(added_names, attach_order)``."""
-    added_names: Set[str] = set()
-    pending: List[Tuple[str, str, str, int]] = []
-    problems: List[str] = []
-    for idx, new in enumerate(new_modules):
-        try:
-            rebuildable_module(new.module, new.qualname)
-        except KeyError as e:
-            problems.append(f"{new.names[0]}: KeyError: {e}")
-            continue
+def _prepare_modules(
+    modules: dict[str, nn.Module], m: Manifest
+) -> list[tuple[nn.Module, str, nn.Module]]:
+    """Populate the local name map without attaching anything to the skeleton."""
+    if not m.new_modules:
+        return []
+    added = {}
+    for new in m.new_modules:
+        with _at((new.names[0],)):
+            cls = rebuildable_module(new.module, new.qualname)
+            child = object.__new__(cls)
+            nn.Module.__init__(child)
+            vars_of(child)["training"] = new.training
         for name in new.names:
             if name in modules:
-                problems.append(f"{name}: added module collides with existing module")
-            elif name in added_names:
-                problems.append(f"{name}: duplicate added module name")
-            else:
-                added_names.add(name)
-                parent, _, leaf = name.rpartition(".")
-                pending.append((parent, leaf, name, idx))
-    if problems:
-        raise SnapshotError("cannot install", problems[:20])
-    known = set(modules)
-    order: List[Tuple[str, str, str, int]] = []
-    while pending:
-        ready = [item for item in pending if item[0] in known]
-        if not ready:
-            stuck = [item[2] for item in pending[:20]]
+                raise SnapshotError(
+                    "cannot install",
+                    [f"{name}: added module collides with existing module"],
+                )
+            added[name] = child
+    # Resolve forward references and aliases before attaching any children.
+    modules.update(added)
+    removed = set(m.removed_modules)
+    slots = {}
+    bindings = []
+    for name, child in added.items():
+        parent_name, _, leaf = name.rpartition(".")
+        parent = modules.get(parent_name)
+        if parent is None or parent_name in removed or name in removed:
             raise SnapshotError(
-                "cannot install",
-                [
-                    f"{name}: missing parent or cyclic module hierarchy"
-                    for name in stuck
-                ],
+                "cannot install", [f"{name}: missing parent or removed module"]
             )
-        for item in ready:
-            order.append(item)
-            known.add(item[2])
-        ready_names = {item[2] for item in ready}
-        pending = [item for item in pending if item[2] not in ready_names]
-    # Also reject cycles across distinct added module identities.
-    name_to_idx = {name: idx for _, _, name, idx in order}
-    edges: Dict[int, Set[int]] = {}
-    for parent, _, _, child_idx in order:
-        parent_idx = name_to_idx.get(parent)
-        if parent_idx is not None:
-            edges.setdefault(parent_idx, set()).add(child_idx)
-    state: Dict[int, int] = {}
-
-    def _has_cycle(node: int) -> bool:
-        state[node] = 1
-        for nxt in edges.get(node, ()):
-            if state.get(nxt) == 1 or (state.get(nxt, 0) == 0 and _has_cycle(nxt)):
-                return True
-        state[node] = 2
-        return False
-
-    for idx in range(len(new_modules)):
-        if state.get(idx, 0) == 0 and _has_cycle(idx):
-            raise SnapshotError(
-                "cannot install",
-                [f"{new_modules[idx].names[0]}: cyclic added module graph"],
-            )
-    return added_names, order
+        slot = id(parent), leaf
+        if slot in slots:
+            if slots[slot] is not child:
+                raise SnapshotError(
+                    "cannot install",
+                    [f"{name}: conflicting children of aliased parent"],
+                )
+            continue
+        slots[slot] = child
+        bindings.append((parent, leaf, child))
+    for registry in m.registered:
+        parent = modules.get(registry.module)
+        for entry in registry.entries:
+            if (id(parent), entry.name) in slots:
+                raise SnapshotError(
+                    "cannot install",
+                    [
+                        f"{registry.module}.{entry.name}: added module conflicts with registration"
+                    ],
+                )
+    return bindings
 
 
 def _built_objects(
-    model: nn.Module,
+    modules: dict[str, nn.Module],
     m: Manifest,
-    is_global: Optional[Callable[[Any], bool]] = None,
-    protected: Optional[Set[int]] = None,
-    *,
-    module_level: Optional[ModuleLevel] = None,
-) -> List[Any]:
-    """The construction-time objects ``model`` holds at ``m.built`` paths: what
-    ``["built", n]`` values stand for. Resolved before anything is mutated,
-    rejecting protected/global paths, ``None``, and non-dict objects."""
+    is_global: Callable[[Any], bool],
+    protected: set[int],
+) -> list[Any]:
     if not m.built:
         return []
-    modules = dict(model.named_modules(remove_duplicate=False))
     boundaries = {decode_path(path) for path in m.boundaries}
-    if is_global is None or protected is None:
-        ml = ModuleLevel() if module_level is None else module_level
-        module_ids = {id(mod) for mod in modules.values()}
-
-        def _is_global(value: Any) -> bool:
-            return is_module_level_object(value, ml, module_ids)
-
-        is_global = _is_global
-        protected = _protected_ids(modules)
     out = []
-    for encoded in m.built:
+    for encoded, expected_type in m.built:
         path = decode_path(encoded)
         _valid_ref_path(modules, path, boundaries, is_global, protected)
         with _at(path):
             obj = resolve_path(modules, path)
         if (
-            obj is None
+            f"{type(obj).__module__}.{type(obj).__qualname__}" != expected_type
             or issubclass(type(obj), (torch.Tensor, nn.Module))
             or not _has_dict(obj)
         ):
             raise SnapshotError(
                 "cannot install",
-                [f"{path_str(path)}: not a construction-time object"],
+                [
+                    f"{path_str(path)}: not a construction-time object of type {expected_type}"
+                ],
             )
         out.append(obj)
     return out
@@ -229,21 +197,21 @@ def _built_objects(
 def _unreachable(
     modules: Dict[str, nn.Module],
     m: Manifest,
+    bindings: list[tuple[nn.Module, str, nn.Module]],
     is_global: Optional[Callable[[Any], bool]] = None,
     protected: Optional[Set[int]] = None,
-    added_names: Optional[Set[str]] = None,
 ) -> List[str]:
     """Check every place and operation before any byte moves: reachability,
     writability (rejecting ``MODULE_FIELDS`` / surviving registrations /
     boundaries / globals), every ``["ref", path]`` & ``["module", name]``, and
     every allowlisted ``["ntuple", mod, qual, items]`` class and field count."""
-    added = added_names or set()
     boundaries = {decode_path(path) for path in m.boundaries}
-    kept_regs = {
-        (registry.module, entry.name)
+    reserved = {
+        (id(modules[registry.module]), entry.name)
         for registry in m.registered
         for entry in registry.entries
     }
+    reserved.update((id(parent), leaf) for parent, leaf, _ in bindings)
     removed_mods = set(m.removed_modules)
     made = {
         (registry.module, ("p", entry.name))
@@ -252,12 +220,8 @@ def _unreachable(
     }
 
     def has(path: tuple) -> bool:
-        if len(path) == 1 and path[0] in added:
-            return True
         if any(path[:n] in made for n in range(1, len(path) + 1)):
             return True
-        if path[0] in added:
-            return False
         try:
             resolve_path(modules, path)
         except (KeyError, IndexError, TypeError):
@@ -267,18 +231,6 @@ def _unreachable(
     problems: List[str] = []
 
     def check_target(path: tuple, *, in_place: bool = False) -> None:
-        if path[0] in added:
-            steps = path[1:]
-            last = len(path) + 1 if in_place else len(path)
-            if (
-                not steps
-                or steps[-1][0] == "p"
-                or any(kind == "p" for kind, _ in steps[1:])
-                or any(path[:n] in boundaries for n in range(2, last))
-                or (steps[0][0] == "a" and steps[0][1] in MODULE_FIELDS)
-            ):
-                problems.append(f"{path_str(path)}: not a place to write")
-            return
         try:
             _writable(
                 modules,
@@ -288,7 +240,7 @@ def _unreachable(
                 in_place=in_place,
                 protected=protected,
                 dry_run=True,
-                kept_regs=kept_regs,
+                reserved=reserved,
                 removed_mods=removed_mods,
             )
         except SnapshotError as e:
@@ -312,7 +264,7 @@ def _unreachable(
             if op[0] != "del":
                 made.add(path)
                 for mod_name in _iter_modules(op[2]):
-                    if mod_name not in modules and mod_name not in added:
+                    if mod_name not in modules:
                         problems.append(
                             f"{path_str(path)}: unknown module {mod_name!r}"
                         )

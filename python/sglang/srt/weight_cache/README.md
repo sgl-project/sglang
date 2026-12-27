@@ -86,7 +86,8 @@ Owner (raw load)                                  Reader (snapshot hit)
    - pack unique storages (preserving aliases,       - leaves skeleton & process state untouched
      offsets, dtypes, shapes, strides)            3. transport.fetch() -> uint8 storages
    - compute per-storage BLAKE3 digests           4. install(skeleton, manifest, storages, spec)
-   - emit msgpack Manifest (FORMAT_VERSION)          - rebuild tensor views & swap_tensors() when possible
+   - emit msgpack Manifest (FORMAT_VERSION)          - resolve moved objects and attach new modules
+                                                     - rebuild tensor views & swap_tensors() when possible
                                                      - update parameter/buffer registries
                                                      - allocate zeroed reader-owned process-local tensors
                                                      - replay attribute ops (set / fill / del)
@@ -125,12 +126,30 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
 5. **Self-test vs. independent validation.**
    `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
 
-## Added Modules & Moved Built Objects (Part D1 Extension — `FORMAT_VERSION = 2`)
+### Helpers created during weight loading
 
-Some models construct allowlisted helper submodules (e.g. MiniMax-M3 `_FusedQKVIndexProj`, Muse-Spark `FusedPostExpertNormWeightedSumTRTLLM`) or relocate unchanged construction-time objects (e.g. a layer's `quant_method`) during weight loading/post-processing:
+MiniMax-M3 combines two projections after loading their weights. The resulting
+`_FusedQKVIndexProj` is both `fused_qkv_index_proj` and `_fused_qkv_index` on the
+attention layer. Its `_qm` is the original `qkv_proj.quant_method`, which loading
+then clears. A fresh reader has the method but no fused projection.
 
-- **Added modules (`NewModule`)**: Export records newly added allowlisted `nn.Module` instances (still refusing replaced, re-classed, or relocated built modules) with their alias names, class identity, and `training` flag. `validate_manifest()` and `_validate_new_modules()` reject duplicate names, reserved `MODULE_FIELDS` segments, collisions with existing skeleton modules, and cyclic parent/alias graphs across module identities before mutation. `_add_modules()` uses two-phase replay: instantiate each allowlisted `nn.Module` via `object.__new__` (never running `__init__`), then attach all alias names in topological parent-before-child order.
-- **Moved construction-time objects (`["built", n]`)**: `record_construction()` snapshots `object_state()` (including internal mutable-container aliasing) for plain objects on the skeleton. If loading moves an unchanged construction-time object to another attribute, export emits `["built", n]` pointing to its original skeleton path and `_moved_problems()` refuses any mutated object or leaked internal container. `_built_objects()` resolves these before mutation, rejecting `None`, tensors, modules, protected/global paths, and non-dict objects.
+The version 2 manifest records two changes so the reader can skip the fusion work.
+
+- `NewModule` identifies a helper by class, training mode and all its names.
+  The reader creates one empty module per entry and attaches every alias to it.
+  Only already imported, allowlisted classes qualify. These include the MiniMax-M3
+  projection and Muse-Spark's `FusedPostExpertNormWeightedSumTRTLLM`.
+  The reader initializes PyTorch's module bookkeeping without running the
+  helper's constructor. Normal replay restores its weights and attributes.
+- `["built", n]` refers to an original path and expected class in the `built`
+  table. The reader saves its own object at that path before applying changes,
+  so clearing the old field cannot lose the object. Export rejects a moved
+  object if its recorded state changed or an internal container would lose
+  its sharing.
+
+Preflight checks the planned names, parent links, registrations and object
+paths without attaching helpers to the reader. Cycles and conflicting children
+are checked across aliases, even when the names differ.
 
 ## Rebuildable NamedTuples & Shared Scratch Storage (Part D1 Extension)
 

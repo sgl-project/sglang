@@ -48,6 +48,7 @@ import struct
 import sys
 import types
 from collections import OrderedDict, defaultdict
+from graphlib import CycleError, TopologicalSorter
 from typing import (
     Annotated,
     Any,
@@ -401,7 +402,7 @@ def object_state(value: Any) -> Optional[tuple]:
     that of: too large or too deep, with ``__slots__``, or holding a value
     that is none of these."""
     budget = [_MAX_ITEMS]
-    seen_containers: Dict[int, int] = {}
+    seen_containers: set[int] = set()
 
     def state(v: Any, depth: int) -> tuple:
         budget[0] -= 1
@@ -414,15 +415,13 @@ def object_state(value: Any) -> Optional[tuple]:
             parts = (v.func, v.args, v.keywords)
             return ("partial", tuple(state(x, depth + 1) for x in parts))
         if issubclass(kind, (tuple, list, dict)):
-            if issubclass(kind, (list, dict)) or is_named_tuple(kind):
-                obj_id = id(v)
-                if obj_id in seen_containers:
-                    return ("alias", seen_containers[obj_id])
-                tag_id = len(seen_containers)
-                seen_containers[obj_id] = tag_id
+            # A same-valued replacement can create or break an external alias.
+            if id(v) in seen_containers:
+                return ("alias", id(v))
+            seen_containers.add(id(v))
             factory = id(v.default_factory) if issubclass(kind, defaultdict) else 0
             items = tuple((k, state(x, depth + 1)) for k, x in items_of(v))
-            return (kind, factory, items)
+            return (kind, id(v), factory, items)
         if issubclass(kind, (torch.Tensor, nn.Module) + _OPAQUE) or _has_dict(v):
             return ("x", kind, id(v))
         raise TypeError  # e.g. a bytearray: it may change in place, unseen
@@ -432,7 +431,7 @@ def object_state(value: Any) -> Optional[tuple]:
     ):
         return None  # state outside its __dict__
     try:
-        return tuple((k, state(x, 1)) for k, x in vars_of(value).items())
+        return type(value), tuple((k, state(x, 1)) for k, x in vars_of(value).items())
     except (TypeError, OverflowError):
         return None
 
@@ -1283,7 +1282,7 @@ class Manifest(msgspec.Struct, kw_only=True):
     ``boundaries`` are the paths of the module-level objects the walk did not
     enter; ``removed_modules`` the modules loading removed; ``local`` the
     process-local tensors; ``new_modules`` the allowlisted modules loading
-    added; ``built`` the paths where the model as built held unchanged objects
+    added; ``built`` the original paths and qualified types of objects
     that ``["built", n]`` values refer to (moved by loading)."""
 
     version: int
@@ -1297,7 +1296,7 @@ class Manifest(msgspec.Struct, kw_only=True):
     removed_modules: List[str]
     local: List[Local]
     new_modules: List[NewModule] = []
-    built: List[list] = []
+    built: list[tuple[list, str]] = []
 
 
 def encode_manifest(manifest: Manifest) -> bytes:
@@ -1402,28 +1401,41 @@ def validate_manifest(m: Manifest) -> None:
     for i, path in enumerate(m.boundaries):
         if not _valid_path(path):
             problems.append(f"boundaries[{i}]")
-    for i, path in enumerate(m.built):
+    for i, (path, _) in enumerate(m.built):
         if not _valid_path(path):
             problems.append(f"built[{i}]")
-    seen_new: Set[str] = set()
-    for i, new in enumerate(m.new_modules):
-        if not new.names or any(
-            not name or any(not seg or seg in MODULE_FIELDS for seg in name.split("."))
-            for name in new.names
-        ):
-            problems.append(f"new_modules[{i}]")
-            continue
-        for name in new.names:
-            if name in seen_new:
-                problems.append(f"new_modules[{i}]: duplicate name {name!r}")
-            seen_new.add(name)
-        for a in new.names:
-            prefix = a + "."
-            if any(b.startswith(prefix) for b in new.names):
-                problems.append(f"new_modules[{i}]: cyclic alias under {a!r}")
-                break
+    problems.extend(_module_name_problems(m.new_modules))
     if problems:
         raise SnapshotError("invalid load-diff manifest", problems[:20])
+
+
+def _module_name_problems(added: Sequence[NewModule]) -> list[str]:
+    if not added:
+        return []
+    owners = {}
+    for i, new in enumerate(added):
+        if not new.names:
+            return [f"new_modules[{i}]: missing name"]
+        for name in new.names:
+            if any(not seg or seg in MODULE_FIELDS for seg in name.split(".")):
+                return [f"new_modules[{i}]: invalid name {name!r}"]
+            if name in owners:
+                return [f"new_modules[{i}]: duplicate name {name!r}"]
+            owners[name] = i
+
+    # Different paths can name one module. Check cycles on identities, not paths.
+    graph = TopologicalSorter()
+    for name, child in owners.items():
+        parent = owners.get(name.rpartition(".")[0])
+        if child == parent:
+            return [f"new_modules[{child}]: cyclic alias {name!r}"]
+        if parent is not None:
+            graph.add(child, parent)
+    try:
+        graph.prepare()
+    except CycleError:
+        return ["cyclic added module graph"]
+    return []
 
 
 def _is_int(value: Any) -> bool:
@@ -1465,12 +1477,12 @@ def _valid_path(path: Any, depth: int = 0) -> bool:
     steps = path[1]
     if type(steps) is not list or len(steps) > MAX_DEPTH + 2 or depth > MAX_DEPTH:
         return False
-    for step in steps:
+    for i, step in enumerate(steps):
         if not (type(step) is list and len(step) == 2):
             return False
         kind, key = step
         if kind in ("p", "a"):
-            ok = type(key) is str
+            ok = type(key) is str and (kind != "p" or i == 0)
         elif kind == "i":
             ok = _is_int(key)
         elif kind == "k":

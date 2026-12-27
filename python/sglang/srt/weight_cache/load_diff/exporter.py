@@ -58,9 +58,8 @@ def export(
     one allocation (contiguous, offset 0) on the model's device or the CPU,
     named by first use; storages of no bytes are left out (the reader makes
     them). Raises SnapshotError listing everything a reader could not get: a
-    value that is not data, a module added or replaced, hooks added or
-    removed, a tensor on another device, a module-level object that loading
-    changed."""
+    value that is not data, an unsupported module or hook edit, a tensor on
+    another device, or a module-level object that loading changed."""
     if not isinstance(constructed, Baseline) or constructed.model() is not model:
         raise SnapshotError(
             "cannot hand the loaded model to a reader",
@@ -78,7 +77,7 @@ def export(
     problems += table.problems
     tensor_ids, tensors = _tensor_entries(after, table)
     ctx = _encode_context(constructed, after, table, tensor_ids, device)
-    ops = _diff(constructed, after, ctx, modules_now, new_modules, problems)
+    ops = _diff(constructed, after, ctx, modules_now, problems)
 
     problems += _moved_problems(constructed, after, ctx)
     problems += _address_keys(after, ctx)
@@ -105,7 +104,10 @@ def export(
         removed_modules=removed,
         local=_locals(after),
         new_modules=new_modules,
-        built=[encode_path(path) for path in ctx.moved],
+        built=[
+            (encode_path(path), _class_name(after.objects[new_path]))
+            for path, (_, new_path) in ctx.moved.items()
+        ],
     )
     payload = encode_manifest(manifest)
     decode_manifest(payload)  # what a reader gets passes a reader's checks
@@ -138,12 +140,12 @@ def _model_device(model: nn.Module) -> torch.device:
     return torch.device("cpu")
 
 
-def _class_name(tensor: torch.Tensor) -> str:
-    if type(tensor) is torch.Tensor:
+def _class_name(value: Any) -> str:
+    if type(value) is torch.Tensor:
         return "tensor"
-    if type(tensor) is nn.Parameter:
+    if type(value) is nn.Parameter:
         return "parameter"
-    return f"{type(tensor).__module__}.{type(tensor).__qualname__}"
+    return f"{type(value).__module__}.{type(value).__qualname__}"
 
 
 def _tensor_entries(

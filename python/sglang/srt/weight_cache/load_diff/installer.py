@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Set, Tuple
 
 import torch
 from torch import nn
@@ -16,12 +16,11 @@ from .checks import (
     _check_storages,
     _check_structure,
     _dry_run,
-    _validate_new_modules,
+    _prepare_modules,
 )
 from .format import (
     Manifest,
     ModuleLevel,
-    NewModule,
     Registry,
     SnapshotError,
     TensorEntry,
@@ -30,13 +29,12 @@ from .format import (
     is_module_level_object,
     make_view,
     path_str,
-    rebuildable_module,
     resolve_path,
     step_into,
     vars_of,
 )
 from .guards import _protected_ids
-from .replay import _apply_changes, _at, _dict_pop, _dict_set, _exact_dict
+from .replay import _apply_changes, _dict_pop, _dict_set, _exact_dict
 from .verify import _verify_install
 
 logger = logging.getLogger(__package__)
@@ -73,11 +71,7 @@ def install(
         _dry_run(skeleton, m, manifest.storages, storages)
         return skeleton
     device = _check_storages(m, manifest.storages, storages)
-    module_level = ModuleLevel()
-    built = _built_objects(skeleton, m, module_level=module_level)  # before mutation
-    tensors, swapped = _install(
-        skeleton, m, storages, device, built, module_level=module_level
-    )
+    tensors, swapped, built = _install(skeleton, m, storages, device)
     stats = _verify_install(skeleton, m, tensors, device, built)
     stats.update(
         tensors=len(tensors), swapped=swapped, ops=len(m.ops), local=len(m.local)
@@ -91,23 +85,26 @@ def _install(
     m: Manifest,
     given: Mapping[str, torch.Tensor],
     device: torch.device,
-    built: Sequence[Any] = (),
-    *,
-    module_level: Optional[ModuleLevel] = None,
-) -> Tuple[List[torch.Tensor], int]:
-    """Install ``m`` in ``model``: added modules, tensors (views of storages),
-    registries, removed modules, then places and operations. Returns the
-    tensors by tensor id, and how many kept the identity of the tensor the
-    reader built."""
+) -> tuple[list[torch.Tensor], int, list[Any]]:
     _check_structure(model, m.structure)
     modules = dict(model.named_modules(remove_duplicate=False))
-    _add_modules(modules, m.new_modules)
-    if module_level is None:
-        module_level = ModuleLevel()
+    module_level = ModuleLevel()
     module_ids = {id(mod) for mod in modules.values()}
 
     def is_global(value: Any) -> bool:
         return is_module_level_object(value, module_level, module_ids)
+
+    # The original path may disappear when an attribute becomes a child module.
+    built = (
+        _built_objects(modules, m, is_global, _protected_ids(modules))
+        if m.built
+        else []
+    )
+    for parent, leaf, child in _prepare_modules(modules, m):
+        _dict_pop(vars_of(parent), leaf)
+        # Replacing a None slot in place would keep its old iteration position.
+        _dict_pop(parent._modules, leaf)
+        _dict_set(parent._modules, leaf, child)
 
     storages = [
         given[str(sid)]
@@ -127,32 +124,7 @@ def _install(
             _dict_pop(modules[parent]._modules, leaf)
     protected = _protected_ids(modules)
     _apply_changes(modules, m, tensors, device, is_global, protected, built)
-    return tensors, swapped
-
-
-def _add_modules(
-    modules: Dict[str, nn.Module], new_modules: Sequence[NewModule]
-) -> None:
-    """Two-phase safe creation & topological attachment of allowlisted added
-    modules without running ``__init__``. Rejects collisions with existing
-    modules, duplicate names, and missing/cyclic parents before mutation."""
-    if not new_modules:
-        return
-    _, attach_order = _validate_new_modules(modules, new_modules)
-    instances: List[nn.Module] = []
-    for new in new_modules:
-        with _at((new.names[0],)):
-            cls = rebuildable_module(new.module, new.qualname)
-            module = object.__new__(cls)
-            nn.Module.__init__(module)
-            vars_of(module)["training"] = new.training
-            instances.append(module)
-    for parent, leaf, name, idx in attach_order:
-        module = instances[idx]
-        with _at((name,)):
-            _dict_pop(vars_of(modules[parent]), leaf)
-            _dict_set(modules[parent]._modules, leaf, module)
-            modules[name] = module
+    return tensors, swapped, built
 
 
 def _build_tensors(

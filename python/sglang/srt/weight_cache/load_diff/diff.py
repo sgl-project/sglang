@@ -6,7 +6,7 @@ from __future__ import annotations
 import sys
 import types
 from collections import OrderedDict, defaultdict
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Set
 
 import torch
 
@@ -14,7 +14,6 @@ from .construction import Baseline
 from .format import (
     MUTABLE_CONTAINERS,
     EncodeContext,
-    NewModule,
     StorageTable,
     Unencodable,
     Walk,
@@ -59,11 +58,11 @@ def _encode_context(
             and baseline.same(path, after.objects[path])
         ):
             paths[desc[2]] = path
-    built_paths: Dict[int, tuple] = {}
-    for path, desc in baseline.values.items():
-        ref = baseline.refs.get(path)
-        if desc[0] == "o" and ref is not None and ref() is not None:
-            built_paths.setdefault(id(ref()), path)
+    built_paths = {
+        baseline.values[path][2]: path
+        for path in baseline.states
+        if baseline.refs[path]() is not None
+    }
     return EncodeContext(
         built_paths=built_paths,
         moved={},
@@ -158,8 +157,7 @@ def _diff(
     baseline: Baseline,
     after: Walk,
     ctx: EncodeContext,
-    modules_now: Dict[str, int],
-    new_modules: Sequence[NewModule],
+    modules_now: set[str],
     problems: List[str],
 ) -> List[list]:
     """The operations that turn a model as built into ``after``: set a value
@@ -179,9 +177,6 @@ def _diff(
     registered = {
         (name, key) for name, registry in after.registries for key, *_ in registry
     }
-    registered.update(
-        tuple(name.rpartition(".")[::2]) for new in new_modules for name in new.names
-    )
 
     def shadowed(path):
         if path in apart:
@@ -225,10 +220,13 @@ def _diff(
             and tag in ("c", "o", "g", "x", "y")
             and baseline.same(path, after.objects[path])
         )
-        if tag in ("t", "l") or (
-            old == new and (same or tag not in ("c", "o", "g", "x", "y"))
-        ):
-            continue  # unchanged, or a tensor: every place of a tensor is installed
+        if tag in ("t", "l"):
+            continue  # Every tensor place is installed separately.
+        if tag == "r" and old == new:
+            # The target path can stay the same while its object changes.
+            same = baseline.same(new[1], after.objects[path])
+        if old == new and (same or tag not in ("c", "o", "g", "x", "y", "r")):
+            continue
         if same and tag == "g":
             problems.append(_global_change(path, old, new, after.objects[path]))
         elif same and tag == "c" and _refill(old, new, path, after):
@@ -242,8 +240,12 @@ def _diff(
             continue
         parent = path[:-1]
         if len(parent) == 1:
-            same_parent = parent[0] in modules_now and (
-                (parent[0], path[-1][1]) not in registered
+            name, key = parent[0], path[-1][1]
+            child = f"{name}.{key}" if name else key
+            same_parent = (
+                name in modules_now
+                and (name, key) not in registered
+                and child not in modules_now
             )
         else:
             now = after.values.get(parent)
@@ -272,46 +274,45 @@ def _keep_paths(encoded: Any, path: tuple, out: Set[tuple]) -> Set[tuple]:
 def _moved_problems(baseline: Baseline, after: Walk, ctx: EncodeContext) -> List[str]:
     """An object the model was built with that loading moved is the reader's
     own, as built: one that loading also changed is a problem."""
+    if not ctx.moved:
+        return []
     roots = {new: built for built, (_, new) in ctx.moved.items()}
     lengths = sorted({len(root) for root in roots})
-    changed: Dict[tuple, tuple] = {}
+    inside = {}
+    outside = []
+    problems = []
     for path, desc in after.values.items():
-        if desc[0] != "o":
+        tag = desc[0]
+        if tag not in ("o", "g", "c"):
             continue
-        for n in lengths:
-            root = path[:n]
-            if root in roots and root not in changed:
-                held = after.objects[path]
-                state = baseline.states.get(ctx.built_paths.get(id(held)))
-                if state is None or state != object_state(held):
-                    changed[root] = path
-    problems = [
-        f"{path_str(path)}: loading moved the object built at "
-        f"{path_str(roots[root])} to {path_str(root)} and changed it; a reader "
-        "cannot get it"
-        for root, path in changed.items()
-    ]
-
-    def moved_root(path: tuple) -> Optional[tuple]:
-        return next((path[:n] for n in lengths if path[:n] in roots), None)
-
-    inside: Dict[int, tuple] = {}
-    outside: List[tuple] = []
-    for path, desc in after.values.items():
-        if desc[0] != "c" or not (
-            desc[1] in MUTABLE_CONTAINERS or is_named_tuple(desc[1])
-        ):
+        root = next((path[:n] for n in lengths if path[:n] in roots), None)
+        held = after.objects[path]
+        if tag == "c":
+            if desc[1] in MUTABLE_CONTAINERS or is_named_tuple(desc[1]):
+                if root is not None:
+                    inside[id(held)] = path
+                elif not baseline.same(path, held):
+                    outside.append(path)
             continue
-        if moved_root(path) is not None:
-            inside.setdefault(desc[2], path)
-        elif not baseline.same(path, after.objects[path]):
-            outside.append(path)
+        if root is None:
+            continue
+        if tag == "g":
+            original = roots[root] + path[len(root) :]
+            if desc == baseline.values.get(original):
+                continue
+        else:
+            state = baseline.states.get(ctx.built_paths.get(id(held)))
+            if state is not None and state == object_state(held):
+                continue
+        problems.append(
+            f"{path_str(path)}: loading moved the object built at "
+            f"{path_str(roots[root])} to {path_str(root)} and changed it"
+        )
     for path in outside:
-        held = inside.get(after.values[path][2])
-        if held is not None:
+        source = inside.get(id(after.objects[path]))
+        if source is not None:
             problems.append(
-                f"{path_str(path)}: loading put here what the moved object at "
-                f"{path_str(moved_root(held))} holds at {path_str(held)}; a "
-                "reader cannot get it"
+                f"{path_str(path)}: loading put here what the moved object "
+                f"holds at {path_str(source)}"
             )
     return problems
