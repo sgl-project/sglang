@@ -13,7 +13,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 from sglang.srt.models.unlimited_ocr_v2_support.async_shm import AsyncShmMaterializer
 
 
-@dataclass(kw_only=True, slots=True, frozen=True)
+@dataclass(kw_only=True, slots=True)
 class UocrRequestReceiver(SchedulerRequestReceiver):
     async_shm_materializer: Optional[AsyncShmMaterializer]
     submit_crop_prefetch: Callable[[list], None]
@@ -50,13 +50,9 @@ class UocrRequestReceiver(SchedulerRequestReceiver):
         materializer = self.async_shm_materializer
         ready = materializer.pop_ready()
 
-        if self.scripted_scheduler_hook is not None:
-            self.scripted_scheduler_hook.step()
-
-        if (
-            self.recv_skipper is not None
-            and not self.recv_skipper.handle(self.get_last_batch())
-        ) or not materializer.reserve_receive(extra_items=len(local_reqs or ())):
+        if not self._advance_poll_gate() or not materializer.reserve_receive(
+            extra_items=len(local_reqs or ())
+        ):
             self._submit_crop_prefetch(ready)
             return ready
 
@@ -64,7 +60,11 @@ class UocrRequestReceiver(SchedulerRequestReceiver):
             recv_reqs = self._recv_and_broadcast(local_reqs)
             materializer.submit(
                 recv_reqs,
-                finalize=self._finalize_shm_features,
+                finalize=(
+                    self.mm_request_processor.prepare_features
+                    if self.mm_request_processor is not None
+                    else lambda _reqs: None
+                ),
                 has_shm=has_shm_features,
             )
             ready = ready + materializer.pop_ready()
