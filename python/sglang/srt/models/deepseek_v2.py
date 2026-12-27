@@ -193,6 +193,7 @@ from sglang.srt.models.deepseek_common.attention_backend_handler import (
     AttentionBackendRegistry,
     resolve_rocm_forward_method,
 )
+from sglang.srt.models.deepseek_common import h143_dfront as _h143_dfront
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     AttnForwardMethod,
     DeepseekMHAForwardMixin,
@@ -2771,6 +2772,8 @@ class DeepseekV2AttentionMLA(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
         assert self.q_lora_rank is not None
+        if getattr(self, "_h143_on", False):
+            return _h143_dfront.front_a(self, hidden_states)
         if hasattr(self, "q_a_proj"):
             return torch.cat(
                 (
@@ -3129,6 +3132,15 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        h143_on = (
+            _h143_dfront.ENABLED
+            and self.is_nextn
+            and isinstance(hidden_states, torch.Tensor)
+            and captured_last_layer_outputs is None
+            and _h143_dfront.decide(
+                self, hidden_states, forward_batch, prev_topk_indices
+            )
+        )
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -3151,6 +3163,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
                 prev_topk_indices=prev_topk_indices,
             )
+        if h143_on:
+            self.self_attn._h143_on = False
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:

@@ -548,7 +548,26 @@ class DeepseekMLAForwardMixin:
             # SGLANG_OPT_H26_PRELAUNCH: x-only indexer ops forked from the layer input, before fused_a
             h26_pre_idx = self.indexer
             h26_pre_idx.h26_prelaunch(hidden_states)
-        if self.q_lora_rank is not None:
+        if getattr(self, "_h143_on", False):
+            # SGLANG_OPT_H143_DFRONT: the draft decode front (q/kv norms, q_b, w_kc absorb, E4M3 q cast and KV
+            # write) in one PDL launch after FA; the same outputs as the H26 absorb-stream branch below.
+            from sglang.srt.models.deepseek_common import h143_dfront as _h143
+
+            (
+                q_nope,
+                q_pe,
+                k_pe,
+                k_nope,
+                q_nope_out_alt,
+                topk_indices,
+                latent_cache,
+            ) = _h143.qprep(
+                self,
+                get_attn_tp_context().fetch_qkv_latent(),
+                forward_batch,
+                prev_topk_indices,
+            )
+        elif self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
                 .fetch_qkv_latent()

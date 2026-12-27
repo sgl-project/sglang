@@ -32,6 +32,11 @@ from typing import Optional
 
 import torch
 
+# H143: early PDL trigger in the hop (after its griddepcontrol.wait) at rows == 1, so the H143 DFRONT front launches
+# under the hop and preloads its weights. Only with DFRONT on (its kernels wait on the hop before any read).
+_H143_HOP_TRIG = (os.environ.get("SGLANG_OPT_H143_DFRONT", "0") == "1"
+                  and os.environ.get("SGLANG_OPT_H143_HOP_TRIG", "1") == "1")
+
 logger = logging.getLogger(__name__)
 
 NT = 256
@@ -210,6 +215,11 @@ extern "C" __global__ void __launch_bounds__(NT, 1) draft_hop(const __grid_const
   // (its logits loads would queue behind its SM's prefetch)
   if (!reader && !producer) prefetch_rows(p, smem4, n0, tid);
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#if H143_TRIG
+  // H143: let the dependent (the H143 DFRONT front, which itself waits on this grid) launch now and preload its
+  // weights under the hop; it does not read anything before its own griddepcontrol.wait.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   TS(1);
   const u32 ehi = ((volatile u32*)p.epoch)[1];
   const u64 ebase = (u64)(ehi & 1u) * W * p.slot_bytes;
@@ -363,13 +373,14 @@ class _Params(ctypes.Structure):
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel(world: int):
+def _kernel(world: int, h143_trig: int = 0):
     from sgl_nvidia_mega.common import jit
 
     ks = 2 * HID // world
     major, minor = torch.cuda.get_device_capability()
-    cubin = jit.compile_source(SOURCE, f"h98_draft_hop_w{world}_s{os.environ.get('SGLANG_OPT_H98_SPINMAX', '0')}", f"sm_{major}{minor}a",
-                               ("-std=c++17", f"-DKS={ks}", f"-DW={world}",
+    cubin = jit.compile_source(SOURCE, f"h98_draft_hop_w{world}_s{os.environ.get('SGLANG_OPT_H98_SPINMAX', '0')}"
+                               + (f"_h143t" if h143_trig else ""), f"sm_{major}{minor}a",
+                               ("-std=c++17", f"-DKS={ks}", f"-DW={world}", f"-DH143_TRIG={int(h143_trig)}",
                                 f"-DSPINMAX={int(os.environ.get('SGLANG_OPT_H98_SPINMAX', '0'))}"))
     smem = (RPC * ks + MAXR * ks) * 2
     return jit.load(cubin, "draft_hop", (NT, 1, 1), smem)
@@ -395,6 +406,8 @@ class HopState:
         self.ctl = torch.zeros(64, dtype=torch.int32, device=eh_weight.device)
         assert AR_OFF + MAXR * HID * 4 <= plane.slot_bytes, plane.slot_bytes
         _kernel(world)
+        if _H143_HOP_TRIG:
+            _kernel(world, 1)
 
 
 def draft_hop(
@@ -448,5 +461,6 @@ def draft_hop(
     P.ts = ts.data_ptr() if ts is not None else 0
     P.rank, P.rows, P.pstride, P.ostride = state.rank, rows, prev_hidden.stride(0), out.stride(0)
     P.eps, P.slot_bytes = float(eps), state.plane.slot_bytes
-    jit.launch(_kernel(state.world), (GRID + 1, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
+    trig = int(_H143_HOP_TRIG and rows == 1)
+    jit.launch(_kernel(state.world, trig), (GRID + 1, 1, 1), [P], torch.cuda.current_stream().cuda_stream)
     return out
