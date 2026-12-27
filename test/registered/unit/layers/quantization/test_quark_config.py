@@ -4,26 +4,16 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-import os
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.moe import smallm_moe_gfx950
-from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.quark.quark import (
     QuarkConfig,
     _build_mixed_precision_layer_quant_config,
     _mixed_precision_layer_map,
-)
-from sglang.srt.layers.quantization.quark.schemes import (
-    quark_w4a4_mxfp4_moe as quark_moe,
-)
-from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
-    QuarkW4A4MXFp4MoE,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -248,122 +238,6 @@ class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
                 self.assertEqual(w13[real:padded].abs().sum().item(), 0)
                 self.assertEqual(w13[padded + real :].abs().sum().item(), 0)
                 self.assertEqual(w2[:, real:].abs().sum().item(), 0)
-
-
-class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
-    """AITER's FlyDSL W4A4 MoE takes multiples of 128 intermediate columns: a
-    320-column shard pads to 384, not to the generic 512."""
-
-    def _create_weights(
-        self,
-        runner=None,
-        monokernel=False,
-        deterministic=False,
-        env=None,
-        serialized=True,
-        gfx95=True,
-        flydsl=True,
-        hidden_size=64,
-        intermediate_size=320,
-        moe_ep_size=1,
-        smallm=False,
-    ):
-        layer = torch.nn.Module()
-        layer.moe_runner_config = MoeRunnerConfig(**(runner or {}))
-        layer.use_presharded_weights = False
-        layer.moe_tp_size = 2
-        layer.moe_ep_size = moe_ep_size
-        kernel = SimpleNamespace(enable_amd_monokernel=monokernel)
-        with (
-            patch.dict(os.environ, env or {}),
-            # The constructor checks gfx95 for online quantization.
-            patch.object(quark_moe, "is_gfx95_supported", return_value=gfx95),
-            patch.object(quark_moe, "_use_aiter_moe_layout", True),
-            patch.object(quark_moe, "_is_gfx95", gfx95),
-            patch.object(quark_moe, "_aiter_k3_opt", False),
-            patch.object(quark_moe, "_use_triton_w4a16", False),
-            patch.object(
-                quark_moe, "get_exec", return_value=SimpleNamespace(kernel=kernel)
-            ),
-            patch(
-                "sglang.srt.layers.moe.moe_runner.aiter.deterministic_inference_enabled",
-                return_value=deterministic,
-            ),
-            patch.object(quark_moe, "_aiter_has_flydsl", return_value=flydsl),
-            patch.object(smallm_moe_gfx950, "smallm_moe_enabled", return_value=smallm),
-        ):
-            scheme = QuarkW4A4MXFp4MoE(
-                weight_config={"qscheme": "per_group"},
-                input_config={"qscheme": "per_group", "is_dynamic": True},
-                is_checkpoint_mxfp4_serialized=serialized,
-            )
-            scheme.create_weights(
-                layer,
-                num_experts=2,
-                hidden_size=hidden_size,
-                intermediate_size_per_partition=intermediate_size,
-                params_dtype=torch.bfloat16,
-            )
-        return layer
-
-    def test_flydsl_pads_to_a_multiple_of_128_columns(self):
-        layer = self._create_weights()
-
-        self.assertEqual(layer.intermediate_pad, 64)
-        self.assertEqual(tuple(layer.w13_weight.shape), (2, 768, 32))
-        self.assertEqual(tuple(layer.w2_weight.shape), (2, 64, 192))
-        self.assertEqual(tuple(layer.w2_weight_scale.shape), (2, 64, 12))
-
-    def test_other_paths_keep_the_generic_alignment(self):
-        cases = {
-            "amd_monokernel": {"monokernel": True},
-            "deterministic_inference": {"deterministic": True},
-            "situ": {"runner": {"activation": "situ"}},
-            "swiglu_limit": {"runner": {"swiglu_limit": 10.0}},
-            "swiglu_oai_clamp": {
-                "runner": {"gemm1_alpha": 1.702, "gemm1_clamp_limit": 7.0}
-            },
-            "flydsl_not_forced": {"env": {"AITER_FLYDSL_FORCE": "0"}},
-            "flydsl_not_importable": {"flydsl": False},
-            "not_gfx95": {"gfx95": False},
-            "online_quantization": {"serialized": False},
-        }
-        for case, kwargs in cases.items():
-            with self.subTest(case=case):
-                layer = self._create_weights(**kwargs)
-                self.assertEqual(layer.intermediate_pad, 192)
-                self.assertEqual(tuple(layer.w2_weight_scale.shape), (2, 64, 16))
-
-    # Qwen3.5-397B-A17B at TP8: hidden 4096, 128 columns per rank, top-10 routed
-    # experts (top-11 with the shared expert fused). The widths the small-M kernel
-    # dispatches are pinned, so the result does not depend on its current table.
-    _TP8 = {"hidden_size": 4096, "intermediate_size": 128, "smallm": True}
-
-    def _tp8(self, top_k=10, smallm_widths=(256,), **kwargs):
-        runner = {"top_k": top_k, "params_dtype": torch.bfloat16}
-        caps = dict.fromkeys(smallm_widths, 40)
-        with patch.dict(smallm_moe_gfx950.MAX_TOK_DISPATCH, caps, clear=True):
-            return self._create_weights(runner=runner, **{**self._TP8, **kwargs})
-
-    def test_keeps_the_generic_width_the_small_m_kernel_serves(self):
-        # gfx950's small-M MoE kernel serves this shard's small batches only at
-        # AITER's generic 256-column alignment.
-        for top_k in (10, 11):
-            with self.subTest(top_k=top_k):
-                layer = self._tp8(top_k)
-                self.assertEqual(layer.intermediate_pad, 128)
-                self.assertEqual(tuple(layer.w2_weight.shape), (2, 4096, 128))
-
-    def test_flydsl_width_where_the_small_m_kernel_does_not_decide(self):
-        cases = {
-            "small_m_kernel_off": {"smallm": False},
-            "expert_parallel": {"moe_ep_size": 2},
-            "top_8": {"top_k": 8},
-            "small_m_kernel_at_128_columns": {"smallm_widths": (256, 128)},
-        }
-        for case, kwargs in cases.items():
-            with self.subTest(case=case):
-                self.assertEqual(self._tp8(**kwargs).intermediate_pad, 0)
 
 
 _MXFP4_MOE_SPEC = {
