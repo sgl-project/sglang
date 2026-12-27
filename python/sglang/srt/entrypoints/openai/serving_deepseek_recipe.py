@@ -63,6 +63,7 @@ NATIVE_EFFORT_FIELDS: dict[str, str] = {
 class DeepSeekRecipeChatEncodingAdapter:
     # recipe sorts tool results by call order, so images come from its render.
     collects_openai_media = False
+    renders_tool_results_in_call_order = True
     # recipe serializes object arguments itself.
     history_tool_call_arguments = "lenient"
     renders_response_format = False
