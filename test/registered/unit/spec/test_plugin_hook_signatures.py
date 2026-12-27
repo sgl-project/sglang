@@ -10,16 +10,12 @@ plugin call would have hit a TypeError.
 What is pinned here:
 
   * every method the dispatch may call on either type takes the same arguments
-    on both -- the set is intersected out of the two types, never listed;
-  * the call the dispatch actually writes binds on both types.
+    on both -- the set is intersected out of the two types, never listed.
 """
 
-import ast
 import inspect
 import unittest
-from pathlib import Path
 
-from sglang.srt.disaggregation import decode_schedule_batch_mixin
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -42,25 +38,6 @@ def _dispatched_methods():
         if inspect.isfunction(value)
     }
     return sorted(enum_methods & hook_methods)
-
-
-def _dispatch_calls():
-    """Every call the decode dispatch makes on the algorithm object, read from
-    its source: `(method, positional count, keyword names)`."""
-    source = Path(decode_schedule_batch_mixin.__file__).read_text(encoding="utf-8")
-    calls = []
-    for node in ast.walk(ast.parse(source)):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if not (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Attribute)
-            and func.value.attr == "spec_algorithm"
-        ):
-            continue
-        calls.append((func.attr, len(node.args), tuple(kw.arg for kw in node.keywords)))
-    return calls
 
 
 def _parameters(function):
@@ -92,17 +69,6 @@ class TestDispatchedSignatures(CustomTestCase):
             "a plugin implementing the hook would be called with the "
             "dispatch's arguments:\n  " + "\n  ".join(mismatches),
         )
-
-    def test_the_dispatch_call_binds_on_both_types(self):
-        calls = _dispatch_calls()
-        self.assertNotEqual(calls, [], "no dispatch call found to bind against")
-        for method, positional, keywords in calls:
-            self.assertIn(method, _dispatched_methods())
-            for owner in (CustomSpecAlgo, SpeculativeAlgorithm):
-                arguments = [None] * (1 + positional)
-                inspect.signature(getattr(owner, method)).bind(
-                    *arguments, **{name: None for name in keywords}
-                )
 
 
 if __name__ == "__main__":

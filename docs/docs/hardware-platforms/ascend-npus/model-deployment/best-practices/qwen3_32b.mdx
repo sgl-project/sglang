@@ -83,7 +83,7 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
-python3 -m sglang.launch_server \
+sglang serve \
     --enable-prefill-delayer \
     --prefill-delayer-max-delay-passes 200 \
     --model-path $MODEL_PATH \
@@ -181,7 +181,7 @@ export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_NPU_USE_DEEPGEMM=1
 
-python3 -m sglang.launch_server \
+sglang serve \
     --enable-prefill-delayer \
     --prefill-delayer-max-delay-passes 100 \
     --model-path $MODEL_PATH \
@@ -280,7 +280,7 @@ export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_NPU_USE_DEEPGEMM=1
 
-python3 -m sglang.launch_server \
+sglang serve \
     --enable-prefill-delayer \
     --prefill-delayer-max-delay-passes 100 \
     --model-path $MODEL_PATH \
