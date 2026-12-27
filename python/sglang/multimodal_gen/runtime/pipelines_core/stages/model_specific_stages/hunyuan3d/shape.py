@@ -21,6 +21,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    is_layerwise_offloaded_module,
+)
 from sglang.multimodal_gen.runtime.models.vaes.hunyuan3d_vae import (
     hunyuan3d_sm100_fast_path,
     is_sm100_or_sm103_device,
@@ -383,7 +386,7 @@ class Hunyuan3DShapeDenoisingStage(DenoisingStage):
             batch.sampling_params.quality in ("lossless", "high")
             and latent_input.is_cuda
             and is_sm100_or_sm103_device(latent_input.device)
-            and not getattr(current_model, "_sglang_layerwise_offloaded", False)
+            and not is_layerwise_offloaded_module(current_model)
         )
         with (
             hunyuan3d_sm100_fast_path(use_sm100_fast),

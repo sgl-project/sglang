@@ -236,9 +236,7 @@ def _run_flux_mlp(mlp: MLP, x: torch.Tensor) -> torch.Tensor:
         and x.is_cuda
         and x.dtype in (torch.float16, torch.bfloat16)
         and get_tp_world_size() == 1
-        and hasattr(mlp, "fc_in")
-        and hasattr(mlp, "fc_out")
-        and getattr(mlp.fc_in, "quant_config", None) is None
+        and mlp.fc_in.quant_config is None
     ):
         shape = x.shape
         h = fused_linear_gelu_tanh(
@@ -595,10 +593,8 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self._monolithic_graph_failed = False
 
     def release_cuda_graphs(self, reason: str = "weights released") -> None:
-        if hasattr(self, "_monolithic_graphs"):
-            self._monolithic_graphs.clear()
-        if hasattr(self, "_monolithic_graph_pool"):
-            self._monolithic_graph_pool = None
+        self._monolithic_graphs.clear()
+        self._monolithic_graph_pool = None
 
     def release_workspaces(self) -> None:
         self.release_cuda_graphs("workspaces released")
@@ -653,7 +649,6 @@ class Hunyuan3D2DiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     ) -> torch.Tensor | None:
         if (
             not is_hunyuan3d_sm100_fast_path_enabled()
-            or not hasattr(self, "_monolithic_graphs")
             or self._monolithic_graph_failed
             or not x.is_cuda
             or not is_sm100_or_sm103_device(x.device)
