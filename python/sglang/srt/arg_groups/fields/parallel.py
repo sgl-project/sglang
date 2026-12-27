@@ -78,7 +78,7 @@ class Parallel(msgspec.Struct):
     pp_transport_backend: A[
         str,
         Arg(
-            help="'auto' sends the tensors between pipeline stages with copy "
+            help="'auto' sends each stage's hidden states to the next with copy "
             "engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 "
             "when every pipeline rank reaches the others over NVLink, and with NCCL "
             "otherwise. The copy engine takes two staging slots per rank, each the "

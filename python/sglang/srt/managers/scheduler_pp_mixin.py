@@ -1402,11 +1402,10 @@ class SchedulerPPMixin:
             ),
         )
 
-    def _pp_send_dict_by_copy_engine(
+    def _pp_send_proxy_by_copy_engine(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
         *,
-        msg_type: str,
         ready_event: Optional[torch.Event],
     ) -> Optional[List[P2PWork]]:
         """Stage the dict's device tensors for the next rank and send the rest, with
@@ -1423,16 +1422,12 @@ class SchedulerPPMixin:
             ready_event = self.device_module.Event()
             ready_event.record(self.device_module.current_stream())
         staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
-        if msg_type == "proxy":
-            self._pp_copy_engine_proxy_staged = None if staged is None else staged[1]
         if staged is None:
             logger.warning_once(
-                "A PP %s message exceeds a copy-engine staging slot; sending it over "
-                "NCCL.",
-                msg_type,
+                "A PP proxy exceeds a copy-engine staging slot; sending it over NCCL."
             )
             return None
-        descriptor, _ = staged
+        descriptor, self._pp_copy_engine_proxy_staged = staged
         message = {
             key: value
             for key, value in tensor_dict.items()
@@ -1442,20 +1437,6 @@ class SchedulerPPMixin:
         return self.pp_group.send_tensor_dict(
             tensor_dict=message, all_gather_group=None, async_send=True
         )
-
-    def _pp_hold_pulled_outputs(self: Scheduler, tensor_dict) -> None:
-        """Pulled output tensors come from the receive stream's pool; the copy stream
-        reads them, a middle stage relays them from the send stream, and the batch
-        keeps some (speculation's next parents) for the schedule and forward streams."""
-        for value in tensor_dict.values():
-            if isinstance(value, torch.Tensor) and not value.is_cpu:
-                for stream in (
-                    self.copy_stream,
-                    self.pp_copy_engine.send_stream,
-                    self.schedule_stream,
-                    self.forward_stream,
-                ):
-                    value.record_stream(stream)
 
     def _pp_pull_copy_engine_message(
         self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
@@ -1706,9 +1687,9 @@ class SchedulerPPMixin:
                 "Consider adding msg_type='proxy' or 'output' to avoid recv conflicts."
             )
         tensor_dict["__msg_type__"] = msg_type
-        if self.pp_copy_engine is not None:
-            p2p_work = self._pp_send_dict_by_copy_engine(
-                tensor_dict, msg_type=msg_type, ready_event=ready_event
+        if self.pp_copy_engine is not None and msg_type == "proxy":
+            p2p_work = self._pp_send_proxy_by_copy_engine(
+                tensor_dict, ready_event=ready_event
             )
             if p2p_work is not None:
                 return p2p_work
@@ -2380,7 +2361,6 @@ class SchedulerPPMixin:
                         pp_outputs.tensors,
                         async_send=True,
                         msg_type="output",
-                        ready_event=pp_outputs.recv_event,
                     )
         return send_output_work
 
@@ -2468,10 +2448,6 @@ class SchedulerPPMixin:
                         )
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
-                if self.pp_copy_engine is not None:
-                    self._pp_hold_pulled_outputs(tensor_dict)
-                    # The relay of these outputs is staged on the copy-engine send stream.
-                    next_pp_outputs.recv_event = output_recv_event
             with self.copy_stream_ctx:
                 if self._pp_output_copy_waits_schedule_stream():
                     self.copy_stream.wait_stream(self.schedule_stream)

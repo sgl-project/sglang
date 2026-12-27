@@ -292,26 +292,31 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertIsInstance(sent[0]["hidden_states"], torch.Tensor)
         self.assertIsNone(scheduler._pp_copy_engine_proxy_staged)
 
-    def test_message_of_the_other_kind_is_pulled_when_received_and_stashed(self):
-        """Pulls must follow send order even when a message waits in the inbox for
-        its consumer; the stashed entry carries its own pull event."""
+    def test_proxies_are_pulled_when_received_while_outputs_stay_on_nccl(self):
+        """Pulls must follow send order even when a proxy waits in the inbox for its
+        consumer; the stashed proxy carries its own pull event."""
         transport = _Transport()
-        output = {
-            "__msg_type__": "output",
-            pp_mod._COPY_ENGINE_KEY: ce.CopyEngineDescriptor(1, 1, ()),
-        }
-        proxy = {
-            "__msg_type__": "proxy",
-            pp_mod._COPY_ENGINE_KEY: ce.CopyEngineDescriptor(2, 0, ()),
-        }
-        scheduler, _ = _scheduler(transport, inbound=[output, proxy])
-        got, event = scheduler._pp_recv_typed_dict("proxy")
-        self.assertEqual(transport.pulled, [1, 2])
-        self.assertEqual(event, "pulled2")
-        stashed, stashed_event = scheduler._pp_tensor_dict_inbox["output"][0]
+        inbound = [
+            {
+                "__msg_type__": "proxy",
+                pp_mod._COPY_ENGINE_KEY: ce.CopyEngineDescriptor(1, 1, ()),
+            },
+            {"__msg_type__": "output", "next_token_ids": torch.zeros(1)},
+        ]
+        scheduler, sent = _scheduler(transport, inbound=inbound)
+        got, _ = scheduler._pp_recv_typed_dict("output")
+        self.assertEqual(transport.pulled, [1])
+        self.assertIn("next_token_ids", got)
+        stashed, stashed_event = scheduler._pp_tensor_dict_inbox["proxy"][0]
         self.assertEqual(stashed_event, "pulled1")
-        self.assertNotIn(pp_mod._COPY_ENGINE_KEY, got)
         self.assertIn("hidden_states", stashed)
+        self.assertNotIn(pp_mod._COPY_ENGINE_KEY, stashed)
+
+        scheduler._pp_send_dict_to_next_stage(
+            {"next_token_ids": torch.ones(2, device="meta")}, msg_type="output"
+        )
+        self.assertEqual(transport.sent, [])
+        self.assertIsInstance(sent[0]["next_token_ids"], torch.Tensor)
 
 
 class TestCopyEngineSelection(CustomTestCase):

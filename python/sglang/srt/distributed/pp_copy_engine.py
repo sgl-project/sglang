@@ -1,8 +1,8 @@
-"""Pipeline-parallel tensor transport over copy engines, without SM or CPU waits.
+"""Pipeline-parallel proxy transport over copy engines, without SM or CPU waits.
 
 Each PP rank owns `NUM_SLOTS` staging slots and two flag words in symmetric memory,
-mapped by every rank of the PP group. Messages go from a rank to the next one
-around the ring (proxies forward, outputs back from the last stage to the first).
+mapped by every rank of the PP group, and sends its proxies to the next rank. The
+small sampled outputs stay on NCCL.
 
     sender, message n:   wait for its forward (event)
                          wait own empty >= n - NUM_SLOTS   (slot free again)
