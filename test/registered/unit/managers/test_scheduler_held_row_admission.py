@@ -76,14 +76,18 @@ class _Adder(PrefillAdder):
         self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
+        self.remaining_mm_patches = None
         self.rem_input_tokens = 0
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
+        self._chunked_hold = None
         self.kv_shard_granule = 0
         self.page_size = 1
         self.cuts = SimpleNamespace(exact_fill=False)
 
-    def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+    def add_chunked_req(
+        self, req, chunk_tokens, truncation_align_size=None, *, expandable=False
+    ):
         self._admit(req)
         return None
 
@@ -103,6 +107,7 @@ class _BatchBuilt(Exception):
 class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
         s = Scheduler.__new__(Scheduler)
+        s.device = "cpu"
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
@@ -117,7 +122,8 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.next_chunk_tokens.return_value = 8192
+        s.schedule_planner.plan_chunked_req.return_value = (8192, None)
+        s.schedule_planner.needs_consensus_clock = False
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
