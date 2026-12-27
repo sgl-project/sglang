@@ -9,6 +9,10 @@ with input scale before the route-weighted sum, which a combining MoE epilogue c
 * a4w4 (``SGLANG_ROCM_MUSE_A4W4_MOE``): prefill batches of at least ``A4W4_MIN_ROWS`` rows run aiter's FlyDSL
   stage-1 / stage-2 MXFP4 kernels on weights shuffled once at load into aiter's preshuffle layout (an extra copy
   beside the native one); stage 1 writes MXFP4 + sorted scales itself.
+
+gfx942 (MI300X / MI325X) has no FP4 matrix instructions and runs the experts with BF16 activations: batches of up
+to ``GFX942_W4A16_MAX_ROWS`` rows in the FlyDSL ``muse_w4a16_experts_gfx942`` on the checkpoint weights as
+stored, larger ones in Triton.
 """
 
 from __future__ import annotations
@@ -47,6 +51,9 @@ _HAS_FLYDSL = (
 COMPACT_A4_ENABLED = envs.SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY.get() and _HAS_FLYDSL
 A4W4_ENABLED = envs.SGLANG_ROCM_MUSE_A4W4_MOE.get() and _HAS_FLYDSL
 A4W4_MIN_ROWS = 256
+# Batches gfx942 runs in muse_w4a16_experts_gfx942: on MI325X it measured at least 1.1x faster than Triton
+# at EP4 and EP8 up to this many rows, even with it at 256 and slower from 384.
+GFX942_W4A16_MAX_ROWS = 192
 _USE_TLX_SORT_QUANT = envs.SGLANG_USE_TLX_MOE_SORT_QUANT.get()
 
 
@@ -88,9 +95,11 @@ __all__ = [
     "COMPACT_A4_ENABLED",
     "COMPACT_A4_MAX_ROWS",
     "prepare_a4w4_weights",
+    "prepare_gfx942_w4a16",
     "quantize_rows",
     "run_a4w4",
     "run_compact_a4",
+    "run_gfx942_w4a16",
 ]
 
 
@@ -183,6 +192,47 @@ def prepare_a4w4_weights(experts, *, keep_native: bool = True) -> None:
         for param in (w13, w2, s13, s2):
             param.data = param.data.new_empty(0)
         experts.native_dropped = True
+
+
+def prepare_gfx942_w4a16(experts) -> str | None:
+    """Turn on the gfx942 small-batch kernel for one layer's experts; returns why not, or None when it is on."""
+    from sglang.kernels.ops.moe import muse_w4a16_experts_gfx942 as kernel
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    # Its sums follow the batch's routing.
+    if batch_invariant_or_deterministic():
+        return "deterministic inference"
+    weights = (
+        experts.w13_weight.data,
+        experts.w13_weight_scale.data,
+        experts.w2_weight.data,
+        experts.w2_weight_scale.data,
+    )
+    reason = kernel.rejection(*weights)
+    if reason is None and not kernel.supported(weights[0].device):
+        reason = "the kernels cannot be built here"
+    experts.gfx942_w4a16 = reason is None
+    return reason
+
+
+def run_gfx942_w4a16(x, scores, ids, experts, local_start, norm_weight, eps, gain, has_norm):  # fmt: skip
+    """gfx942 experts of this rank for up to ``GFX942_W4A16_MAX_ROWS`` rows, finalized."""
+    from sglang.kernels.ops.moe.muse_w4a16_experts_gfx942 import (
+        muse_w4a16_experts_gfx942,
+    )
+    from sglang.srt.rocm_muse_spark.muse_moe_triton import finalize_norm_weighted_sum
+
+    ids = ids.to(torch.int32).contiguous()
+    y = muse_w4a16_experts_gfx942(
+        x, ids, local_start, experts.w13_weight, experts.w13_weight_scale,
+        experts.w2_weight, experts.w2_weight_scale,
+    )  # fmt: skip
+    return finalize_norm_weighted_sum(
+        y, scores.to(torch.float32).contiguous(), ids, local_start,
+        experts.num_local_experts, norm_weight, eps, gain, has_norm,
+    )  # fmt: skip
 
 
 def quantize_rows(x):

@@ -130,6 +130,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils.device import is_gfx942_supported
 
 logger = logging.getLogger(__name__)
 
@@ -1051,6 +1052,8 @@ class MuseSpark1xMxfp4Experts(nn.Module):
         # Set by mxfp4_moe.prepare_a4w4_weights; native_dropped means only the preshuffled copy is left.
         self.a4w4_weights = None
         self.native_dropped = False
+        # Set by mxfp4_moe.prepare_gfx942_w4a16.
+        self.gfx942_w4a16 = False
         self.w13_weight = nn.Parameter(
             torch.empty(
                 num_local_experts,
@@ -1101,6 +1104,22 @@ class MuseSpark1xMxfp4Experts(nn.Module):
         if not _want_fused_moe():
             raise RuntimeError(
                 "Quark MXFP4 experts require MUSE_MOE_BACKEND=triton, flydsl, or tlx"
+            )
+        if (
+            self.gfx942_w4a16
+            and hidden_states.shape[0] <= mxfp4_moe.GFX942_W4A16_MAX_ROWS
+        ):
+            norm_weight, gain, has_norm = _post_expert_norm_args(post_expert_norm)
+            return mxfp4_moe.run_gfx942_w4a16(
+                hidden_states,
+                topk_scores,
+                topk_ids,
+                self,
+                int(local_expert_start),
+                norm_weight,
+                float(post_expert_norm.eps) if has_norm else 0.0,
+                gain,
+                has_norm,
             )
         return _run_fused_moe(
             hidden_states,
@@ -2655,6 +2674,31 @@ class MuseSparkTextForCausalLM(nn.Module):
             )
         self.post_load_weights()
 
+    @staticmethod
+    def _prepare_gfx942_w4a16(moe_layers) -> None:
+        """gfx942's small-batch MXFP4 expert kernel, under the default MUSE_MOE_BACKEND alone."""
+        experts = [
+            moe.experts
+            for moe in moe_layers
+            if isinstance(moe.experts, MuseSpark1xMxfp4Experts)
+            and moe.top_k == 8
+            and moe.tp_size == moe.ep_size
+        ]
+        if (
+            not experts
+            or not is_gfx942_supported()
+            or os.environ.get("MUSE_MOE_BACKEND", "auto").lower() != "auto"
+        ):
+            return
+        reasons = [mxfp4_moe.prepare_gfx942_w4a16(module) for module in experts]
+        logger.info(
+            "Muse MXFP4 experts: gfx942 W4A16 kernel up to %d rows on %d of %d layers%s",
+            mxfp4_moe.GFX942_W4A16_MAX_ROWS,
+            reasons.count(None),
+            len(reasons),
+            "".join(f"; {reason}" for reason in sorted({r for r in reasons if r})),
+        )
+
     @torch.no_grad()
     def post_load_weights(self) -> None:
         moe_layers = [
@@ -2723,6 +2767,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                         "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
                         len(placed),
                     )
+        self._prepare_gfx942_w4a16(moe_layers)
         for moe in moe_layers:
             for proj in (moe.pre_expert_proj, moe.post_expert_proj):
                 if proj is not None:
