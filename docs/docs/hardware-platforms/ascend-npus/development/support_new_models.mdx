@@ -25,9 +25,11 @@ To support a new multimodal large language model (MLLM) in SGLang, there are sev
 standard LLM support:
 
 1. **Register your new model as multimodal**:
-   Extend `is_multimodal_model`
-   in [model_config.py](https://github.com/sgl-project/sglang/blob/0ab3f437aba729b348a683ab32b35b214456efc7/python/sglang/srt/configs/model_config.py#L561)
-   to return `True` for your model.
+   Add your model's architecture name to the `multimodal_model_archs` list in
+   [model_config.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/configs/model_config.py).
+   `is_multimodal_model` checks this list, so no change to the function itself is needed. If you are registering an
+   external model package, you can instead set `SGLANG_EXTERNAL_MM_MODEL_ARCH` (see
+   [Example: Multimodal Model](#example-multimodal-model)).
 
 2. **Register a new chat-template**:
    Only when your default chat-template is unable to accept images as input: Register a new chat template in [conversation.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/parser/conversation.py) and the corresponding matching function.
@@ -102,8 +104,12 @@ To port a model from vLLM to SGLang:
     patterns, such as replacing CUDA kernels with `torch_npu` equivalents. The NPU backend is at
     `sglang/srt/hardware_backend/npu/`.
 
-Note: make sure you add your new model to the supported models list in the
-[supported models documentation](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/ascend-npus/reference/support_models.mdx).
+<Note>
+Add your NPU-adapted model to the NPU [Supported Models](/docs/hardware-platforms/ascend-npus/reference/support_models) page.
+If you are also adding the model to SGLang for the first time, update the SGLang supported models list for
+[language models](/docs/supported-models/generative_models) or
+[multimodal language models](/docs/supported-models/multimodal_language_models) as well.
+</Note>
 
 ## Registering an External Model Implementation
 
@@ -517,12 +523,8 @@ sglang serve \
 
 ## Documentation
 
-Add to table of supported models in [generative_models.mdx](/docs/supported-models/generative_models) or [multimodal_language_models.mdx](/docs/supported-models/multimodal_language_models).
-
-<Tip>
-For NPU-adapted models, also add entries to the NPU support models table in
-[reference/support_models.mdx](../reference/support_models).
-</Tip>
+See the note under [Port a Model from vLLM to SGLang](#port-a-model-from-vllm-to-sglang) for updating the supported
+models lists.
 
 ---
 
