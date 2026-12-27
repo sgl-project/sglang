@@ -92,6 +92,7 @@ class TestAdapterProtocol(CustomTestCase):
             {**peer, "profile": "other"},
             {**peer, "page_size": 16},
             {**peer, "slots": [{**slot, "capacities": [4096, 127]}]},
+            {**peer, "slots": [{**slot, "ptrs": [0, 8192]}]},
         ):
             with self.subTest(peer=other), self.assertRaises(ValueError):
                 self.adapter.validate_peer(other)
@@ -146,13 +147,27 @@ class TestAdapterProtocol(CustomTestCase):
         self.adapter.runtime = standard
         self.adapter.drop_room(7)
         self.adapter.registered_ptrs = [4096, 8192]
-        self.adapter.manager.engine = SimpleNamespace(batch_deregister=Mock())
+        self.adapter.manager.engine = SimpleNamespace(
+            batch_deregister=Mock(return_value=0)
+        )
         self.adapter.close()
         self.assertTrue(self.adapter.notifier.closed)
         self.adapter.manager.engine.batch_deregister.assert_called_once_with(
             [4096, 8192]
         )
         standard.shutdown.assert_called_once()
+
+    def test_failed_deregistration_retains_codec_memory(self):
+        finished = threading.Event()
+        self.adapter.runtime = SimpleNamespace(shutdown=finished.set)
+        self.adapter.drop_room(7)
+        self.adapter.registered_ptrs = [4096, 8192]
+        self.adapter.manager.engine = SimpleNamespace(batch_deregister=lambda _: -1)
+
+        with self.assertRaises(RuntimeError):
+            self.adapter.close()
+        self.assertFalse(finished.is_set())
+        self.assertEqual(self.adapter.registered_ptrs, [4096, 8192])
 
     def test_duplicate_and_stale_ack_never_release_another_credit(self):
         self.adapter.epoch = "current"

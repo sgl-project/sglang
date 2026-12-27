@@ -2840,9 +2840,12 @@ class SchedulerDisaggregationPrefillMixin:
                 "Cannot restore grammar for optimistic prefill retry.",
                 status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             )
-            self.release_prefill_sender(req, abort_sender=True)
+            defer_release = self.release_prefill_sender(req, abort_sender=True)
             self.request_retirer.abort(
-                req, reason=reason, finished_reason=reason.to_json()
+                req,
+                reason=reason,
+                finished_reason=reason.to_json(),
+                defer_release=defer_release,
             )
             return
 

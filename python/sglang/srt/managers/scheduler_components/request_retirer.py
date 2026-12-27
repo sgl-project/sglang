@@ -82,7 +82,9 @@ class RequestRetirer:
         self.send_abort_output(
             make_abort_req(req, finished_reason=finished_reason), req
         )
-        if not defer_release:
+        if defer_release:
+            req._kvserve_abort_output_sent = True
+        else:
             self.release(req, checkpoint=checkpoint)
 
     def retire_unadmitted(self, req: Req) -> None:

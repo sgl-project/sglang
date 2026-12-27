@@ -5200,8 +5200,6 @@ class Scheduler(
             },
             defer_release=defer_release,
         )
-        if defer_release:
-            req._kvserve_abort_output_sent = True
         req.time_stats.trace_ctx.abort(abort_info={"reason": message})
 
     def _abort_uocr_doc_windows(
@@ -5489,8 +5487,6 @@ class Scheduler(
             finished_reason=sent_reason and reason.to_json(),
             defer_release=defer_source_release,
         )
-        if defer_source_release:
-            req._kvserve_abort_output_sent = True
 
         self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
@@ -6307,8 +6303,10 @@ class Scheduler(
 
         if uncovered_released_mm is not None:
             for req in uncovered_released_mm:
-                if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                    self.release_prefill_sender(req, abort_sender=True)
+                defer_source_release = (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and self.release_prefill_sender(req, abort_sender=True)
+                )
                 self._abort_unavailable(
                     req,
                     message=(
@@ -6316,6 +6314,7 @@ class Scheduler(
                         "prefix no longer covers historical media whose features "
                         "were released."
                     ),
+                    defer_release=defer_source_release,
                 )
 
     def _compatible_prefill_candidate(
@@ -8266,8 +8265,6 @@ class Scheduler(
                 checkpoint=is_decode,
                 defer_release=defer_source_release,
             )
-            if defer_source_release:
-                req._kvserve_abort_output_sent = True
             logger.debug(f"Abort queued request. {req.rid=}")
 
     def _abort_chunked(self, recv_req: AbortReq) -> None:

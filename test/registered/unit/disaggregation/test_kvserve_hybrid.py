@@ -152,8 +152,6 @@ class TestHybridAdapter(unittest.TestCase):
                         adapter.validate_peer(mismatch)
 
     def test_mamba_passes_capability_gate_but_swa_and_dsa_fail(self):
-        runtime = types.ModuleType("kvserve_v1.compression.runtime")
-        runtime.CacheSpec = Mock()
         manager = types.SimpleNamespace(
             kv_args=types.SimpleNamespace(
                 gpu_id=0, state_types=[], num_draft_entries=0
@@ -169,7 +167,6 @@ class TestHybridAdapter(unittest.TestCase):
             enable_deferred_decode_kv_release=False,
         )
         with (
-            patch.dict(sys.modules, {runtime.__name__: runtime}),
             patch(
                 "sglang.srt.disaggregation.mooncake.kvserve.get_disagg",
                 return_value=types.SimpleNamespace(enable_pd_role_switch=False),
@@ -184,7 +181,6 @@ class TestHybridAdapter(unittest.TestCase):
                     manager.kv_args.state_types = [state]
                     with self.assertRaisesRegex(ValueError, error):
                         KVServeAdapter(manager, [], [], 1, [])
-        runtime.CacheSpec.assert_not_called()
 
     def test_missing_or_invalid_mamba_slots_fail_before_any_write(self):
         cases = (

@@ -51,6 +51,7 @@ class KVServeSession:
         self.credit_pools = {}
         self.submit_lock = threading.Lock()
         self._receive_profile = None
+        self.registered_ptrs: list[int] = []
         self.notifier = InlineNotifications(
             manager._send_multipart_locked, self.control_failed, self.record
         )
@@ -202,7 +203,7 @@ class KVServeSession:
                 "KVServe peer is disabled or uses an incompatible compression profile"
             )
         peer = matches[0]
-        remote = peer.get("slots", [])
+        remote = peer.get("slots")
         if (
             not isinstance(peer, dict)
             or peer.get("version") != 3
@@ -211,12 +212,20 @@ class KVServeSession:
             or type(peer.get("has_mamba")) is not bool
             or peer["has_mamba"] != self.has_mamba
             or len(local) not in (1, 2, 4, 8)
+            or not isinstance(remote, list)
             or len(remote) not in (1, 2, 4, 8)
             or any(own["capacities"] != local[0]["capacities"] for own in local)
             or any(
                 not isinstance(slot, dict)
-                or len(slot.get("ptrs", [])) != 2
+                or not isinstance(slot.get("ptrs"), list)
+                or len(slot["ptrs"]) != 2
                 or slot.get("capacities") != local[0]["capacities"]
+                or any(
+                    type(ptr) is not int or ptr < 0 or (capacity > 0 and ptr == 0)
+                    for ptr, capacity in zip(
+                        slot["ptrs"], slot["capacities"], strict=True
+                    )
+                )
                 for slot in remote
             )
         ):
@@ -267,10 +276,13 @@ class KVServeSession:
         )
         self.token_ids(source_ids, self.page_size, num_tokens)
         with self.pending_lock:
-            pool = self.credit_pools.setdefault(
-                request.mooncake_session_id,
-                ReceiveCredits(len(peer["slots"])),
-            )
+            pool = self.credit_pools.get(request.mooncake_session_id)
+            if pool is None:
+                pool = self.credit_pools[request.mooncake_session_id] = ReceiveCredits(
+                    len(peer["slots"])
+                )
+            elif pool.count != len(peer["slots"]):
+                raise ValueError("KVServe receive bank changed during the session")
         return num_tokens, pool, peer
 
     def _frame_chunks(self, source_ids, destination_ids, num_tokens):
@@ -283,8 +295,9 @@ class KVServeSession:
 
     @staticmethod
     def _validate_lengths(lengths, capacities, error):
-        if any(
-            not 0 <= size <= capacity for size, capacity in zip(lengths, capacities)
+        if len(lengths) != len(capacities) or any(
+            not 0 <= size <= capacity
+            for size, capacity in zip(lengths, capacities, strict=True)
         ):
             raise ValueError(error)
 
@@ -391,14 +404,11 @@ class KVServeSession:
         self.notifier.put(endpoint(meta["reply_host"], meta["reply_port"]), ACK, result)
 
     def check_success(self, room, status):
-        expected = self.expected_rooms.get(room)
-        restored = self.restored_rooms.get(room)
-        if status == KVPoll.Success and (
-            expected is None
-            or restored is None
-            or restored[0] != expected
-            or restored[1] != expected
-        ):
+        with self.lock:
+            expected = self.expected_rooms.get(room)
+            restored = self.restored_rooms.get(room)
+            complete = expected is not None and restored == {0: expected, 1: expected}
+        if status == KVPoll.Success and not complete:
             # Reject an uncompressed sender, even if it ignored our registration.
             self.manager.record_failure(
                 room,
@@ -440,7 +450,11 @@ class KVServeSession:
                     "KVServe receive rooms still accept writes; registrations retained"
                 )
         self.notifier.close()
-        self.manager.engine.batch_deregister(self.registered_ptrs)
+        if self.registered_ptrs:
+            if self.manager.engine.batch_deregister(self.registered_ptrs) != 0:
+                self.poisoned = True
+                raise RuntimeError("Mooncake could not deregister KVServe buffers")
+            self.registered_ptrs = []
         self.runtime.shutdown()
 
 
@@ -448,9 +462,6 @@ class KVServeAdapter(KVServeSession):
     """Bind a reserved runtime to the registered device buffers."""
 
     def __init__(self, manager, k_buffers, v_buffers, page_size, layer_ids):
-        # Import the optional dependency only on explicitly enabled deployments.
-        from kvserve_v1.compression.runtime import CacheSpec
-
         self.device = torch.device("cuda", manager.kv_args.gpu_id)
         if (
             manager.is_mla_backend
@@ -490,25 +501,28 @@ class KVServeAdapter(KVServeSession):
             if list(layer_ids[: len(k_buffers)]) != list(layer_ids[len(k_buffers) :]):
                 raise ValueError("K/V staging metadata must reference identical layers")
             layer_ids = layer_ids[: len(k_buffers)]
-        if not (len(k_buffers) == len(v_buffers) == len(layer_ids)):
-            raise ValueError("Incomplete full-attention KV buffer list")
-        caches, specs = {}, {}
-        for layer, k, v in zip(layer_ids, k_buffers, v_buffers):
+        if not k_buffers or not (
+            len(k_buffers) == len(v_buffers) == len(set(layer_ids)) == len(layer_ids)
+        ):
+            raise ValueError("Incomplete or duplicate full-attention KV buffer list")
+        caches = {}
+        for layer, k, v in zip(layer_ids, k_buffers, v_buffers, strict=True):
             # NHD token pools become HND page views without a copy, page size 1.
             k = k.unsqueeze(2) if k.ndim == 3 else k
             v = v.unsqueeze(2) if v.ndim == 3 else v
-            if k.ndim != 4 or v.ndim != 4 or k.shape[2] != 1 or v.shape[2] != 1:
-                raise ValueError("KVServe requires NHD token or HND page-size-1 pools")
-            name = f"layer.{layer}"
-            caches[name] = (k, v)
-            specs[name] = CacheSpec(
-                layer_index=layer,
-                block_size=1,
-                num_kv_heads=k.shape[1],
-                head_size=k.shape[-1],
-                head_size_v=v.shape[-1],
-                dtype=k.dtype,
-            )
+            if (
+                k.ndim != 4
+                or v.ndim != 4
+                or k.shape[2] != 1
+                or v.shape[2] != 1
+                or k.shape[:2] != v.shape[:2]
+                or k.dtype != torch.bfloat16
+                or v.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "KVServe requires matching BF16 token or HND page-size-1 pools"
+                )
+            caches[f"layer.{layer}"] = (k, v)
         self.cache_blocks = min(x[0].shape[0] for x in caches.values())
         from sglang.srt.disaggregation.kvserve_runtime import take_runtime
 
@@ -524,11 +538,7 @@ class KVServeAdapter(KVServeSession):
         self.runtime.bind_kv_caches(caches, {name: 0 for name in caches})
         self.runtime.stream.synchronize()
         ptrs, sizes = self.runtime.registered_memory()
-        rc = manager.engine.batch_register(ptrs, sizes)
-        if rc not in (None, 0):
-            raise RuntimeError(f"Failed to register KVServe buffers: {rc}")
         super().__init__(manager, self.runtime, page_size, self.has_mamba)
-        self.registered_ptrs = ptrs
         self.raw_per_token = sum(
             k.shape[1] * k.shape[-1] * 2 + v.shape[1] * v.shape[-1] * 2
             for k, v in caches.values()
@@ -565,3 +575,5 @@ class KVServeAdapter(KVServeSession):
                 },
             }
         )
+        manager.engine.batch_register(ptrs, sizes)
+        self.registered_ptrs = ptrs

@@ -6,6 +6,7 @@ import time
 
 class ReceiveCredits:
     def __init__(self, count):
+        self.count = count
         self.available = list(range(count))
         self.condition = threading.Condition()
 
@@ -23,7 +24,7 @@ class ReceiveCredits:
 
     def release(self, slot):
         with self.condition:
-            if slot in self.available:
-                raise RuntimeError("Duplicate KVServe receive credit")
+            if not 0 <= slot < self.count or slot in self.available:
+                raise RuntimeError("Invalid or duplicate KVServe receive credit")
             self.available.append(slot)
             self.condition.notify_all()

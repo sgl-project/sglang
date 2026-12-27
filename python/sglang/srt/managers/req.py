@@ -407,6 +407,8 @@ class Req(ReqDllmMixin):
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
     eviction_request: Optional[Any] = None
+    # Deferred P/D abort has already been streamed while the sender drains.
+    _kvserve_abort_output_sent: bool = False
 
     def __init__(
         self,
