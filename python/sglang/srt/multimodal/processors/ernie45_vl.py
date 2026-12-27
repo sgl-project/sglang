@@ -1,4 +1,3 @@
-import math
 import os
 from typing import List, Union
 
@@ -9,6 +8,11 @@ from PIL import Image
 from torchvision.transforms import InterpolationMode
 from transformers import BaseImageProcessor
 
+from sglang.media_input.vision_geometry import (
+    floor_by_factor,
+    resize_to_pixel_budget,
+    round_by_factor,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -20,9 +24,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
-    ceil_by_factor,
-    floor_by_factor,
-    round_by_factor,
+    smart_nframes as qwen_smart_nframes,
 )
 from sglang.srt.utils import is_npu, logger
 
@@ -30,7 +32,6 @@ _is_npu = is_npu()
 
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
-# MAX_PIXELS = envs.SGLANG_IMAGE_MAX_PIXELS.get()
 MAX_PIXELS = 16384 * 28 * 28
 MAX_RATIO = 200
 RESIZE_RESAMPLE = getattr(Image, envs.SGLANG_RESIZE_RESAMPLE.get(), None)
@@ -46,7 +47,6 @@ VIDEO_TOTAL_PIXELS = int(
 VIDEO_MIN_PIXELS = 299 * 28 * 28
 VIDEO_MAX_PIXELS = 1196 * 28 * 28
 FRAME_FACTOR = 2
-FPS = 2.0
 FPS_MIN_FRAMES = 16
 FPS_MAX_FRAMES = 180
 
@@ -59,26 +59,11 @@ def smart_resize(
     max_pixels: int = MAX_PIXELS,
 ):
     if max(height, width) / min(height, width) > MAX_RATIO:
-        if height > width:
-            new_width = max(factor, round_by_factor(width, factor))
-            new_height = floor_by_factor(new_width * MAX_RATIO, factor)
-        else:
-            new_height = max(factor, round_by_factor(height, factor))
-            new_width = floor_by_factor(new_height * MAX_RATIO, factor)
+        short = max(factor, round_by_factor(min(height, width), factor))
+        long = floor_by_factor(short * MAX_RATIO, factor)
+        height, width = (long, short) if height > width else (short, long)
 
-        height = new_height
-        width = new_width
-
-    h_bar = max(factor, round_by_factor(height, factor))
-    w_bar = max(factor, round_by_factor(width, factor))
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((height * width) / max_pixels)
-        h_bar = floor_by_factor(height / beta, factor)
-        w_bar = floor_by_factor(width / beta, factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
-        h_bar = ceil_by_factor(height * beta, factor)
-        w_bar = ceil_by_factor(width * beta, factor)
+    h_bar, w_bar = resize_to_pixel_budget(height, width, factor, min_pixels, max_pixels)
 
     if min_pixels > h_bar * w_bar or h_bar * w_bar > max_pixels:
         raise ValueError(f"encounter invalid h_bar: {h_bar}, w_bar: {w_bar}")
@@ -93,8 +78,6 @@ def resize_image(
     size_factor: int = IMAGE_FACTOR,
 ) -> Image.Image:
     width, height = image.size
-    min_pixels = min_pixels
-    max_pixels = max_pixels
     resized_height, resized_width = smart_resize(
         height,
         width,
@@ -102,8 +85,7 @@ def resize_image(
         min_pixels=min_pixels,
         max_pixels=max_pixels,
     )
-    image = image.resize((resized_width, resized_height), resample=RESIZE_RESAMPLE)
-    return image
+    return image.resize((resized_width, resized_height), resample=RESIZE_RESAMPLE)
 
 
 def smart_nframes(
@@ -111,47 +93,16 @@ def smart_nframes(
     total_frames: int,
     video_fps: int | float,
 ) -> int:
-    """calculate the number of frames for video used for model inputs.
-
-    Args:
-        ele (dict): a dict contains the configuration of video.
-            support either `fps` or `nframes`:
-                - nframes: the number of frames to extract for model inputs.
-                - fps: the fps to extract frames for model inputs.
-                    - min_frames: the minimum number of frames of the video, only used when fps is provided.
-                    - max_frames: the maximum number of frames of the video, only used when fps is provided.
-        total_frames (int): the original total number of frames of the video.
-        video_fps (int | float): the original fps of the video.
-
-    Raises:
-        ValueError: nframes should in interval [FRAME_FACTOR, total_frames].
-
-    Returns:
-        int: the number of frames for video used for model inputs.
-    """
-    assert not ("fps" in ele and "nframes" in ele), (
-        "Only accept either `fps` or `nframes`"
+    """Use Qwen's sampling rule with ERNIE's frame limits unless overridden."""
+    return qwen_smart_nframes(
+        {
+            "min_frames": FPS_MIN_FRAMES,
+            "max_frames": min(FPS_MAX_FRAMES, total_frames),
+            **ele,
+        },
+        total_frames,
+        video_fps,
     )
-    if "nframes" in ele:
-        nframes = round_by_factor(ele["nframes"], FRAME_FACTOR)
-    else:
-        fps = ele.get("fps", FPS)
-        min_frames = ceil_by_factor(ele.get("min_frames", FPS_MIN_FRAMES), FRAME_FACTOR)
-        max_frames = floor_by_factor(
-            ele.get("max_frames", min(FPS_MAX_FRAMES, total_frames)), FRAME_FACTOR
-        )
-        nframes = total_frames / video_fps * fps
-        if nframes > total_frames:
-            logger.warning(
-                f"smart_nframes: nframes[{nframes}] > total_frames[{total_frames}]"
-            )
-        nframes = min(min(max(nframes, min_frames), max_frames), total_frames)
-        nframes = floor_by_factor(nframes, FRAME_FACTOR)
-    if not (FRAME_FACTOR <= nframes and nframes <= total_frames):
-        raise ValueError(
-            f"nframes should in interval [{FRAME_FACTOR}, {total_frames}], but got {nframes}."
-        )
-    return nframes
 
 
 # process video, qwen-specific
@@ -220,7 +171,6 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
     def _pixel_values_norm(
         self,
         pixel_values: torch.Tensor,
-        mm_kwargs: object,
     ) -> torch.Tensor:
         hf_config = self.hf_config
         vision_config = hf_config.vision_config
@@ -299,7 +249,7 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
         if result is not None:
             pixel_values = result["images"]
             if pixel_values is not None:
-                result["images"] = self._pixel_values_norm(pixel_values, kwargs)
+                result["images"] = self._pixel_values_norm(pixel_values)
             for key in list(result.keys()):
                 if result[key] is None:
                     del result[key]
