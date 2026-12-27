@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Hunyuan3D Paint UNet & TexGenStage acceleration."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.models.dits.stable_diffusion import (
     StableDiffusionUNetConfig,
     Transformer2DModel,
 )
+from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.paint import (
     Hunyuan3DPaintTexGenStage,
 )
@@ -143,9 +144,6 @@ def test_pil_views_to_tensor_matches_reference_exact(mode: str):
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     expected = _reference_pil_views_to_tensor(imgs, 64, device, dtype)
     actual = Hunyuan3DPaintTexGenStage._pil_views_to_tensor(imgs, 64, device, dtype)
-    assert actual.shape == expected.shape
-    assert actual.dtype == expected.dtype
-    assert actual.device == expected.device
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
 
@@ -196,65 +194,43 @@ def test_paint_unet_cfg_fast_path_kv_cache_and_offload_reload_parity():
         )
         cond_dict: dict[str, torch.Tensor] = {}
         outs = []
-        ctx = (
-            patch.object(hp, "_allow_fast_paint_attn", return_value=True)
+        offload = (
+            nullcontext()
             if use_fast
-            else patch.object(hp, "_allow_fast_paint_attn", return_value=False)
+            else patch.object(model, "_is_layerwise_offloaded", return_value=True)
         )
-        with torch.no_grad(), ctx:
+        with (
+            torch.no_grad(),
+            patch.object(hp, "_allow_fast_paint_attn", return_value=use_fast),
+            offload,
+        ):
             for ts in (500, 250):
-                if not use_fast:
-                    # Force standard slow path via grad-disabled CPU-like check? Compare directly
-                    with patch.object(
-                        Hunyuan3DPaintUNet, "_is_layerwise_offloaded", return_value=True
-                    ):
-                        out = model(
-                            sample,
-                            torch.tensor(ts, device=device),
-                            prompt,
-                            ref_latents=ref_lat,
-                            num_in_batch=3,
-                            condition_embed_dict=cond_dict,
-                            normal_imgs=norm_lat,
-                            position_imgs=pos_lat,
-                            camera_info_gen=cam_gen,
-                            camera_info_ref=cam_ref,
-                            ref_scale=ref_scale,
-                            return_dict=False,
-                        )[0]
-                else:
-                    out = model(
-                        sample,
-                        torch.tensor(ts, device=device),
-                        prompt,
-                        ref_latents=ref_lat,
-                        num_in_batch=3,
-                        condition_embed_dict=cond_dict,
-                        normal_imgs=norm_lat,
-                        position_imgs=pos_lat,
-                        camera_info_gen=cam_gen,
-                        camera_info_ref=cam_ref,
-                        ref_scale=ref_scale,
-                        return_dict=False,
-                    )[0]
+                out = model(
+                    sample,
+                    torch.tensor(ts, device=device),
+                    prompt,
+                    ref_latents=ref_lat,
+                    num_in_batch=3,
+                    condition_embed_dict=cond_dict,
+                    normal_imgs=norm_lat,
+                    position_imgs=pos_lat,
+                    camera_info_gen=cam_gen,
+                    camera_info_ref=cam_ref,
+                    ref_scale=ref_scale,
+                    return_dict=False,
+                )[0]
                 outs.append(out)
                 sample = sample + 0.05
         return outs, set(cond_dict.keys())
 
-    ref_outs1, ref_keys = _run_two_steps(model_ref, seed=42, use_fast=False)
-    opt_outs1, opt_keys = _run_two_steps(model_opt, seed=42, use_fast=True)
-    # condition_embed_dict must never be polluted with internal cache keys
-    assert opt_keys == ref_keys
-    for o_opt, o_ref in zip(opt_outs1, ref_outs1):
-        torch.testing.assert_close(o_opt, o_ref, rtol=5e-3, atol=5e-3)
-
-    # Simulate component CPU offload -> reload between requests and verify second request parity
-    model_opt.to("cpu")
-    model_opt.to(device)
-    ref_outs2, _ = _run_two_steps(model_ref, seed=99, use_fast=False)
-    opt_outs2, _ = _run_two_steps(model_opt, seed=99, use_fast=True)
-    for o_opt, o_ref in zip(opt_outs2, ref_outs2):
-        torch.testing.assert_close(o_opt, o_ref, rtol=5e-3, atol=5e-3)
+    for seed in (42, 99):
+        ref, ref_keys = _run_two_steps(model_ref, seed, use_fast=False)
+        fast, fast_keys = _run_two_steps(model_opt, seed, use_fast=True)
+        assert fast_keys == ref_keys
+        for actual, expected in zip(fast, ref, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=5e-3, atol=5e-3)
+        if seed == 42:
+            model_opt.to("cpu").to(device)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -265,19 +241,18 @@ def test_gpu_decode_postprocess_matches_vae_image_processor():
     )
     proc = VaeImageProcessor(vae_scale_factor=8)
     expected_pils = proc.postprocess(decoded, output_type="pil")
-    imgs_u8 = (
-        decoded.float()
-        .mul(0.5)
-        .add_(0.5)
-        .clamp_(0.0, 1.0)
-        .mul_(255.0)
-        .round_()
-        .to(torch.uint8)
-        .permute(0, 2, 3, 1)
-        .cpu()
-        .numpy()
+    vae = Mock(spec=AutoencoderKL)
+    vae.config = SimpleNamespace(
+        arch_config=SimpleNamespace(
+            scaling_factor=1.0, block_out_channels=(32, 32, 32, 32)
+        )
     )
-    actual_pils = [Image.fromarray(imgs_u8[i]) for i in range(imgs_u8.shape[0])]
-    for act, exp in zip(actual_pils, expected_pils):
+    vae.decode.return_value = decoded
+    stage = Hunyuan3DPaintTexGenStage(
+        config=None, transformer=None, scheduler=None, vae=vae
+    )
+    with patch.object(stage, "use_declared_component", return_value=nullcontext(vae)):
+        actual_pils = stage._decode(torch.zeros(4, 4, 8, 8, device="cuda"))
+    for act, exp in zip(actual_pils, expected_pils, strict=True):
         diff = np.abs(np.asarray(act, dtype=np.int16) - np.asarray(exp, dtype=np.int16))
         assert int(diff.max()) <= 1
