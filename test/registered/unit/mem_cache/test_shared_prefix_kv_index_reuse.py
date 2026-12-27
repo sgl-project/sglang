@@ -11,17 +11,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Batch-level reuse of read-only prefix KV indices in `alloc_for_extend`.
-
-Requests in the same extend batch sharing a locked radix node and prefix length
-reuse a single read-only prefix index tensor while writing completely separate
-`req_to_token_pool` rows. Held rows, unlocked/virtual nodes, session paths,
-private/host load-back paths, and multimodal/media/embedding paths are skipped.
-"""
-
 import unittest
 from array import array
 from contextlib import contextmanager
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -254,18 +247,46 @@ def _release_req(pool, cache, req):
 
 
 class TestSharedPrefixKvIndexReuse(CustomTestCase):
+    def _check_allocation(self, batch, prefixes, lookups=1):
+        pool, cache = batch.req_to_token_pool, batch.tree_cache
+        with patch.object(
+            cache, "prefix_device_indices", wraps=cache.prefix_device_indices
+        ) as lookup:
+            out, _, rows = alloc_for_extend(batch)
+        self.assertEqual(lookup.call_count, lookups)
+        self.assertEqual(len(set(rows.tolist())), len(batch.reqs))
+        offset = 0
+        for row, req, prefix, length in zip(
+            rows.tolist(), batch.reqs, prefixes, batch.extend_lens, strict=True
+        ):
+            slots = pool.req_to_token[row]
+            start = req.prefix_len
+            end = start + length
+            if prefix is not None:
+                self.assertTrue(torch.equal(slots[:start], prefix.int()))
+            else:
+                self.assertEqual(start, 0)
+            self.assertTrue(
+                torch.equal(slots[start:end], out[offset : offset + length].int())
+            )
+            self.assertEqual(slots[end].item(), _UNSET)
+            self.assertEqual(req.kv.kv_allocated_len, end)
+            offset += length
+        batch.token_to_kv_pool_allocator.free(out)
+        for req in batch.reqs:
+            _release_req(pool, cache, req)
+
     def test_shared_prefix_reuses_indices_and_writes_separate_rows(self):
-        for device, backend in _WRITERS:
-            for cache_kind in ("unified", "radix"):
-                for depth in (1, 4):
-                    with self.subTest(
-                        device=device,
-                        backend=backend,
-                        cache_kind=cache_kind,
-                        depth=depth,
-                    ):
-                        with _attention_backend(backend):
-                            self._check_shared_reuse(device, cache_kind, depth)
+        for (device, backend), cache_kind, depth in product(
+            _WRITERS, ("unified", "radix"), (1, 4)
+        ):
+            with (
+                self.subTest(
+                    device=device, backend=backend, cache_kind=cache_kind, depth=depth
+                ),
+                _attention_backend(backend),
+            ):
+                self._check_shared_reuse(device, cache_kind, depth)
 
     def _check_shared_reuse(self, device: str, cache_kind: str, depth: int):
         pool, allocator, cache = _make_cache_env(device, cache_kind)
@@ -273,8 +294,8 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
         shared = [100 + i for i in range(prefix_len)]
 
         if depth == 1:
-            _insert_seq(allocator, cache, shared + [500 + i for i in range(16)])
-            _insert_seq(allocator, cache, shared + [600 + i for i in range(16)])
+            _insert_seq(allocator, cache, shared + list(range(500, 516)))
+            _insert_seq(allocator, cache, shared + list(range(600, 616)))
         else:
             for idx, sp in enumerate((16, 32, 48, 64)):
                 _insert_seq(
@@ -282,7 +303,7 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
                     cache,
                     shared[:sp] + [1000 + idx * 100 + i for i in range(16)],
                 )
-            _insert_seq(allocator, cache, shared + [9000 + i for i in range(16)])
+            _insert_seq(allocator, cache, shared + list(range(9000, 9016)))
 
         reqs = [
             _make_matched_req(
@@ -295,21 +316,11 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
 
         batch = _make_batch(pool, allocator, cache, reqs, [19, 19, 19, 19])
 
-        # Verify _batch_prefix_kv_indices returns the exact same tensor object
-        # and avoids torch.cat for single-chunk paths (or calls it once for depth>1).
-        cat_calls = 0
-        orig_cat = torch.cat
-
-        def counting_cat(tensors, *args, **kwargs):
-            nonlocal cat_calls
-            cat_calls += 1
-            return orig_cat(tensors, *args, **kwargs)
-
         with (
             patch.object(
                 cache, "prefix_device_indices", wraps=cache.prefix_device_indices
             ) as spy_pdi,
-            patch.object(torch, "cat", side_effect=counting_cat),
+            patch.object(torch, "cat", wraps=torch.cat) as cat,
         ):
             tensors, in_place = _batch_prefix_kv_indices(batch)
 
@@ -317,38 +328,8 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
         self.assertEqual(in_place, [False, False, False, False])
         for t in tensors[1:]:
             self.assertIs(t, tensors[0])
-        self.assertEqual(cat_calls, 0 if depth == 1 else 1)
-
-        # Now run full alloc_for_extend and verify separate rows and exact values.
-        with patch.object(
-            cache, "prefix_device_indices", wraps=cache.prefix_device_indices
-        ) as spy_alloc_pdi:
-            out_cache_loc, _, rows_cpu = alloc_for_extend(batch)
-
-        self.assertEqual(spy_alloc_pdi.call_count, 1)
-        rows = rows_cpu.tolist()
-        self.assertEqual(len(set(rows)), 4)
-
-        offset = 0
-        for row, r in zip(rows, reqs):
-            self.assertTrue(
-                torch.equal(
-                    pool.req_to_token[row, :64], expected_prefix.to(torch.int32)
-                )
-            )
-            self.assertTrue(
-                torch.equal(
-                    pool.req_to_token[row, 64:83],
-                    out_cache_loc[offset : offset + 19].to(torch.int32),
-                )
-            )
-            self.assertEqual(int(pool.req_to_token[row, 83].item()), _UNSET)
-            self.assertEqual(r.kv.kv_allocated_len, 83)
-            offset += 19
-
-        allocator.free(out_cache_loc)
-        for r in reqs:
-            _release_req(pool, cache, r)
+        self.assertEqual(cat.call_count, 0 if depth == 1 else 1)
+        self._check_allocation(batch, [expected_prefix] * len(reqs))
 
     def test_page_boundaries_and_different_suffixes(self):
         for device, backend in _WRITERS:
@@ -393,292 +374,169 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
                         ].clone()
 
                         batch = _make_batch(pool, allocator, cache, reqs, extend_lens)
-                        with patch.object(
-                            cache,
-                            "prefix_device_indices",
-                            wraps=cache.prefix_device_indices,
-                        ) as spy_pdi:
-                            out, _, rows_cpu = alloc_for_extend(batch)
-
-                        self.assertEqual(spy_pdi.call_count, 1)
-                        offset = 0
-                        for row, r, ext in zip(rows_cpu.tolist(), reqs, extend_lens):
-                            self.assertTrue(
-                                torch.equal(
-                                    pool.req_to_token[row, :expected_aligned],
-                                    expected_prefix.to(torch.int32),
-                                )
-                            )
-                            self.assertTrue(
-                                torch.equal(
-                                    pool.req_to_token[
-                                        row, expected_aligned : expected_aligned + ext
-                                    ],
-                                    out[offset : offset + ext].to(torch.int32),
-                                )
-                            )
-                            self.assertEqual(
-                                r.kv.kv_allocated_len, expected_aligned + ext
-                            )
-                            offset += ext
-
-                        allocator.free(out)
-                        for r in reqs:
-                            _release_req(pool, cache, r)
+                        self._check_allocation(batch, [expected_prefix] * len(reqs))
 
     def test_mixed_hit_miss_and_distinct_prefix_keys(self):
         for device, backend in _WRITERS:
-            with self.subTest(device=device, backend=backend):
-                with _attention_backend(backend):
-                    pool, allocator, cache = _make_cache_env(device, "unified")
-                    seq_a = [100 + i for i in range(48)]
-                    seq_b = [900 + i for i in range(64)]
-                    _insert_seq(allocator, cache, seq_a + [1500 + i for i in range(16)])
-                    _insert_seq(allocator, cache, seq_a + [1600 + i for i in range(16)])
-                    _insert_seq(allocator, cache, seq_b + [2500 + i for i in range(16)])
-                    _insert_seq(allocator, cache, seq_b + [2600 + i for i in range(16)])
+            with (
+                self.subTest(device=device, backend=backend),
+                _attention_backend(backend),
+            ):
+                pool, allocator, cache = _make_cache_env(device, "unified")
+                seq_a = list(range(100, 148))
+                seq_b = list(range(900, 964))
+                _insert_seq(allocator, cache, seq_a + list(range(1500, 1516)))
+                _insert_seq(allocator, cache, seq_a + list(range(1600, 1616)))
+                _insert_seq(allocator, cache, seq_b + list(range(2500, 2516)))
+                _insert_seq(allocator, cache, seq_b + list(range(2600, 2616)))
 
-                    # 2 reqs share (node_A, len=48), 1 miss, 2 share (node_B, len=64),
-                    # 1 hits node_A with shorter prefix_len=32.
-                    reqs = [
-                        _make_matched_req(
-                            cache, "a0", seq_a + [3100 + i for i in range(10)]
-                        ),
-                        _make_matched_req(cache, "miss", [8000 + i for i in range(20)]),
-                        _make_matched_req(
-                            cache, "b0", seq_b + [3200 + i for i in range(12)]
-                        ),
-                        _make_matched_req(
-                            cache, "a1", seq_a + [3300 + i for i in range(14)]
-                        ),
-                        _make_matched_req(
-                            cache,
-                            "a_short",
-                            seq_a + [3400 + i for i in range(8)],
-                            override_prefix_len=32,
-                        ),
-                        _make_matched_req(
-                            cache, "b1", seq_b + [3500 + i for i in range(6)]
-                        ),
-                    ]
-                    extend_lens = [10, 20, 12, 14, 24, 6]
-                    exp_a = cache.path_device_indices(reqs[0].last_node)[:48].clone()
-                    exp_b = cache.path_device_indices(reqs[2].last_node)[:64].clone()
-
-                    batch = _make_batch(pool, allocator, cache, reqs, extend_lens)
-                    with patch.object(
+                # 2 reqs share (node_A, len=48), 1 miss, 2 share (node_B, len=64),
+                # 1 hits node_A with shorter prefix_len=32.
+                reqs = [
+                    _make_matched_req(cache, "a0", seq_a + list(range(3100, 3110))),
+                    _make_matched_req(cache, "miss", list(range(8000, 8020))),
+                    _make_matched_req(cache, "b0", seq_b + list(range(3200, 3212))),
+                    _make_matched_req(cache, "a1", seq_a + list(range(3300, 3314))),
+                    _make_matched_req(
                         cache,
-                        "prefix_device_indices",
-                        wraps=cache.prefix_device_indices,
-                    ) as spy_pdi:
-                        out, _, rows_cpu = alloc_for_extend(batch)
+                        "a_short",
+                        seq_a + list(range(3400, 3408)),
+                        override_prefix_len=32,
+                    ),
+                    _make_matched_req(cache, "b1", seq_b + list(range(3500, 3506))),
+                ]
+                extend_lens = [10, 20, 12, 14, 24, 6]
+                exp_a = cache.path_device_indices(reqs[0].last_node)[:48].clone()
+                exp_b = cache.path_device_indices(reqs[2].last_node)[:64].clone()
 
-                    # 3 unique non-empty keys: (node_A, 48), (node_B, 64), (node_A, 32).
-                    self.assertEqual(spy_pdi.call_count, 3)
-                    rows = rows_cpu.tolist()
-                    self.assertEqual(len(set(rows)), 6)
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[0], :48], exp_a.int())
-                    )
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[3], :48], exp_a.int())
-                    )
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[4], :32], exp_a[:32].int())
-                    )
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[2], :64], exp_b.int())
-                    )
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[5], :64], exp_b.int())
-                    )
+                batch = _make_batch(pool, allocator, cache, reqs, extend_lens)
+                # The same node with a shorter prefix needs a separate lookup.
+                self._check_allocation(
+                    batch, [exp_a, None, exp_b, exp_a, exp_a[:32], exp_b], lookups=3
+                )
 
-                    allocator.free(out)
-                    for r in reqs:
-                        _release_req(pool, cache, r)
-
-    def test_eviction_and_post_eviction_reuse(self):
+    def test_post_eviction_reuse(self):
         for device, backend in _WRITERS:
-            with self.subTest(device=device, backend=backend):
-                with _attention_backend(backend):
-                    pool, allocator, cache = _make_cache_env(device, "unified")
-                    shared = [400 + i for i in range(48)]
-                    old_slots_0 = _insert_seq(
-                        allocator, cache, shared + [1000 + i for i in range(16)]
+            with (
+                self.subTest(device=device, backend=backend),
+                _attention_backend(backend),
+            ):
+                pool, allocator, cache = _make_cache_env(device)
+                shared = list(range(400, 448))
+
+                def run_batch(base, count):
+                    slots = _insert_seq(
+                        allocator, cache, shared + list(range(base, base + 16))
                     )
                     _insert_seq(
-                        allocator, cache, shared + [2000 + i for i in range(16)]
+                        allocator, cache, shared + list(range(base + 100, base + 116))
                     )
-
-                    # First batch hits old slots.
-                    reqs1 = [
-                        _make_matched_req(
-                            cache,
-                            f"pre{i}",
-                            shared + [3000 + i * 50 + j for j in range(8)],
-                        )
-                        for i in range(2)
+                    reqs = [
+                        _make_matched_req(cache, f"r{i}", shared + [base + 200 + i] * 8)
+                        for i in range(count)
                     ]
-                    out1, _, rows1 = alloc_for_extend(
-                        _make_batch(pool, allocator, cache, reqs1, [8, 8])
-                    )
-                    for row in rows1.tolist():
-                        self.assertTrue(
-                            torch.equal(
-                                pool.req_to_token[row, :48], old_slots_0[:48].int()
-                            )
-                        )
-                    allocator.free(out1)
-                    for r in reqs1:
-                        _release_req(pool, cache, r)
+                    batch = _make_batch(pool, allocator, cache, reqs, [8] * count)
+                    self._check_allocation(batch, [slots[:48]] * count)
+                    return slots[:48]
 
-                    # Evict everything from the tree.
-                    cache.evict(EvictParams(num_tokens=cache.evictable_size()))
-                    self.assertEqual(cache.evictable_size(), 0)
-                    miss = cache.match_prefix(
-                        MatchPrefixParams(key=RadixKey(array("q", shared)))
-                    )
-                    self.assertEqual(miss.device_prefix_len, 0)
+                before = run_batch(1000, 2)
+                cache.evict(EvictParams(num_tokens=cache.evictable_size()))
+                self.assertEqual(cache.evictable_size(), 0)
+                miss = cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(array("q", shared)))
+                )
+                self.assertEqual(miss.device_prefix_len, 0)
 
-                    # Allocate decoy slots first so re-insertion lands on distinct slots.
-                    decoy = allocator.alloc(64)
-                    new_slots_0 = _insert_seq(
-                        allocator, cache, shared + [4000 + i for i in range(16)]
-                    )
-                    _insert_seq(
-                        allocator, cache, shared + [5000 + i for i in range(16)]
-                    )
-                    self.assertFalse(torch.equal(old_slots_0[:48], new_slots_0[:48]))
-
-                    reqs2 = [
-                        _make_matched_req(
-                            cache,
-                            f"post{i}",
-                            shared + [6000 + i * 50 + j for j in range(8)],
-                        )
-                        for i in range(3)
-                    ]
-                    with patch.object(
-                        cache,
-                        "prefix_device_indices",
-                        wraps=cache.prefix_device_indices,
-                    ) as spy_pdi:
-                        out2, _, rows2 = alloc_for_extend(
-                            _make_batch(pool, allocator, cache, reqs2, [8, 8, 8])
-                        )
-
-                    self.assertEqual(spy_pdi.call_count, 1)
-                    for row in rows2.tolist():
-                        self.assertTrue(
-                            torch.equal(
-                                pool.req_to_token[row, :48], new_slots_0[:48].int()
-                            )
-                        )
-
-                    allocator.free(out2)
-                    allocator.free(decoy)
-                    for r in reqs2:
-                        _release_req(pool, cache, r)
+                # Keep the old slots busy so stale indices cannot pass by coincidence.
+                decoy = allocator.alloc(64)
+                after = run_batch(4000, 3)
+                self.assertFalse(torch.equal(before, after))
+                allocator.free(decoy)
 
     def test_concurrent_request_completion_preserves_remaining_rows_and_locks(self):
         for device, backend in _WRITERS:
-            with self.subTest(device=device, backend=backend):
-                with _attention_backend(backend):
-                    pool, allocator, cache = _make_cache_env(device, "unified")
-                    shared = [700 + i for i in range(48)]
-                    _insert_seq(allocator, cache, shared + [100 + i for i in range(16)])
-                    _insert_seq(allocator, cache, shared + [200 + i for i in range(16)])
+            with (
+                self.subTest(device=device, backend=backend),
+                _attention_backend(backend),
+            ):
+                pool, allocator, cache = _make_cache_env(device, "unified")
+                shared = list(range(700, 748))
+                _insert_seq(allocator, cache, shared + list(range(100, 116)))
+                _insert_seq(allocator, cache, shared + list(range(200, 216)))
 
-                    reqs = [
-                        _make_matched_req(
-                            cache,
-                            f"c{i}",
-                            shared + [9000 + i * 50 + j for j in range(12)],
+                reqs = [
+                    _make_matched_req(
+                        cache,
+                        f"c{i}",
+                        shared + [9000 + i * 50 + j for j in range(12)],
+                    )
+                    for i in range(3)
+                ]
+                out, _, rows_cpu = alloc_for_extend(
+                    _make_batch(pool, allocator, cache, reqs, [12, 12, 12])
+                )
+                rows = rows_cpu.tolist()
+                saved = [pool.req_to_token[row, :60].clone() for row in rows]
+                for i, req in enumerate(reqs):
+                    _release_req(pool, cache, req)
+                    pool.req_to_token[rows[i], :60].fill_(_UNSET)
+                    cache.evict(EvictParams(num_tokens=1024))
+                    match = cache.match_prefix(
+                        MatchPrefixParams(key=RadixKey(array("q", shared)))
+                    )
+                    self.assertEqual(
+                        match.device_prefix_len, 48 if i < len(reqs) - 1 else 0
+                    )
+                    for j in range(i + 1, len(reqs)):
+                        self.assertTrue(
+                            torch.equal(pool.req_to_token[rows[j], :60], saved[j])
                         )
-                        for i in range(3)
-                    ]
-                    out, _, rows_cpu = alloc_for_extend(
-                        _make_batch(pool, allocator, cache, reqs, [12, 12, 12])
-                    )
-                    rows = rows_cpu.tolist()
-                    snap_r1 = pool.req_to_token[rows[1], :60].clone()
-                    snap_r2 = pool.req_to_token[rows[2], :60].clone()
-
-                    # Request 0 finishes first and its row is clobbered.
-                    _release_req(pool, cache, reqs[0])
-                    pool.req_to_token[rows[0], :60].fill_(_UNSET)
-
-                    # Remaining requests keep exact rows and still protect the shared prefix.
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[1], :60], snap_r1)
-                    )
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[2], :60], snap_r2)
-                    )
-                    cache.evict(EvictParams(num_tokens=1024))
-                    still_hit = cache.match_prefix(
-                        MatchPrefixParams(key=RadixKey(array("q", shared)))
-                    )
-                    self.assertEqual(still_hit.device_prefix_len, 48)
-
-                    # Request 1 finishes; request 2 still protects the prefix.
-                    _release_req(pool, cache, reqs[1])
-                    cache.evict(EvictParams(num_tokens=1024))
-                    still_hit2 = cache.match_prefix(
-                        MatchPrefixParams(key=RadixKey(array("q", shared)))
-                    )
-                    self.assertEqual(still_hit2.device_prefix_len, 48)
-                    self.assertTrue(
-                        torch.equal(pool.req_to_token[rows[2], :60], snap_r2)
-                    )
-
-                    # Once request 2 finishes, the shared prefix becomes evictable.
-                    _release_req(pool, cache, reqs[2])
-                    allocator.free(out)
-                    cache.evict(EvictParams(num_tokens=1024))
-                    self.assertEqual(cache.evictable_size(), 0)
+                allocator.free(out)
+                self.assertEqual(cache.evictable_size(), 0)
 
     def test_skipped_paths_do_not_reuse(self):
         device = _ACCEL or "cpu"
         pool, allocator, cache = _make_cache_env(device, "unified")
-        shared = [200 + i for i in range(48)]
-        _insert_seq(allocator, cache, shared + [1000 + i for i in range(16)])
-        _insert_seq(allocator, cache, shared + [2000 + i for i in range(16)])
+        shared = list(range(200, 248))
+        _insert_seq(allocator, cache, shared + list(range(1000, 1016)))
+        _insert_seq(allocator, cache, shared + list(range(2000, 2016)))
 
-        # 1. Held rows: read in-place from req_to_token without calling prefix_device_indices.
+        def lookup_pair(first, second, expected_calls=2):
+            batch = _make_batch(pool, allocator, cache, [first, second], [4, 4])
+            with patch.object(
+                cache, "prefix_device_indices", wraps=cache.prefix_device_indices
+            ) as lookup:
+                result = _batch_prefix_kv_indices(batch)
+            self.assertEqual(lookup.call_count, expected_calls)
+            return result
+
         held_row = pool.free_slots.pop(0)
         held_prefix = torch.arange(5000, 5048, dtype=torch.int32, device=device)
         pool.req_to_token[held_row, :48] = held_prefix
         r_held = _make_matched_req(
             cache,
             "held",
-            shared + [3000 + i for i in range(4)],
+            shared + list(range(3000, 3004)),
             kv=ReqKvInfo(
                 req_pool_idx=held_row, kv_committed_len=48, kv_allocated_len=48
             ),
         )
-        r_new = _make_matched_req(cache, "new", shared + [3100 + i for i in range(4)])
-        with patch.object(
-            cache, "prefix_device_indices", wraps=cache.prefix_device_indices
-        ) as spy_pdi:
-            tensors, in_place = _batch_prefix_kv_indices(
-                _make_batch(pool, allocator, cache, [r_held, r_new], [4, 4])
-            )
-        self.assertEqual(spy_pdi.call_count, 1)
+        r_new = _make_matched_req(cache, "new", shared + list(range(3100, 3104)))
+        tensors, in_place = lookup_pair(r_held, r_new, expected_calls=1)
         self.assertEqual(in_place, [True, False])
         self.assertTrue(torch.equal(tensors[0], held_prefix))
         _release_req(pool, cache, r_held)
         _release_req(pool, cache, r_new)
 
-        # 2. Unlocked / mismatched lock / virtual node / session / host load-back /
-        #    multimodal / media / input_embeds: each must bypass reuse and call
-        #    prefix_device_indices independently.
         media_id = MediaPrefixIdentity.from_spans(
             [MediaCacheSpan(start=0, end=16, identity=b"x" * 32)]
         )
         skip_cases = [
             ("unlocked", dict(lock_node=False)),
-            ("wrong_lock", dict(lock=TreeLock(node=-999, receipt=None))),
+            (
+                "wrong_lock",
+                dict(lock_node=False, lock=TreeLock(node=-999, receipt=None)),
+            ),
             ("session", dict(session=SimpleNamespace(streaming=False))),
             ("session_cut", dict(session_cut=SimpleNamespace())),
             ("host_loaded", dict(host_loaded_length=16)),
@@ -691,23 +549,16 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
         for label, extra in skip_cases:
             with self.subTest(skip_case=label):
                 r0 = _make_matched_req(
-                    cache, f"{label}_0", shared + [4000 + i for i in range(4)], **extra
+                    cache, f"{label}_0", shared + list(range(4000, 4004)), **extra
                 )
                 r1 = _make_matched_req(
-                    cache, f"{label}_1", shared + [4100 + i for i in range(4)], **extra
+                    cache, f"{label}_1", shared + list(range(4100, 4104)), **extra
                 )
-                with patch.object(
-                    cache, "prefix_device_indices", wraps=cache.prefix_device_indices
-                ) as spy_pdi:
-                    _batch_prefix_kv_indices(
-                        _make_batch(pool, allocator, cache, [r0, r1], [4, 4])
-                    )
-                self.assertEqual(spy_pdi.call_count, 2, msg=f"case={label}")
-                for r in (r0, r1):
-                    if extra.get("lock_node", True) and "lock" not in extra:
-                        _release_req(pool, cache, r)
+                lookup_pair(r0, r1)
+                if extra.get("lock_node", True):
+                    _release_req(pool, cache, r0)
+                    _release_req(pool, cache, r1)
 
-        # 3. Virtual node key returns None.
         vnode = _VirtualNode()
         r_virt = SimpleNamespace(
             rid="virt",
@@ -718,113 +569,57 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
         )
         self.assertIsNone(_shared_prefix_cache_key(id(cache), r_virt))
 
-        # 4. Private load-back via linker.private_load_indices must NOT reuse.
-        r_priv0 = _make_matched_req(
-            cache, "priv0", shared + [5000 + i for i in range(4)]
-        )
-        r_priv1 = _make_matched_req(
-            cache, "priv1", shared + [5100 + i for i in range(4)]
-        )
-        r_priv0.prefix_len = 64
-        r_priv1.prefix_len = 64
-        tail0 = torch.arange(8000, 8016, dtype=torch.int64, device=device)
-        tail1 = torch.arange(9000, 9016, dtype=torch.int64, device=device)
-        cache.linker = SimpleNamespace(
-            private_load_indices={"priv0": tail0, "priv1": tail1}
-        )
-        try:
-            with patch.object(
-                cache, "prefix_device_indices", wraps=cache.prefix_device_indices
-            ) as spy_pdi:
-                tensors, _ = _batch_prefix_kv_indices(
-                    _make_batch(pool, allocator, cache, [r_priv0, r_priv1], [4, 4])
-                )
-            self.assertEqual(spy_pdi.call_count, 2)
-            self.assertTrue(torch.equal(tensors[0][48:], tail0))
-            self.assertTrue(torch.equal(tensors[1][48:], tail1))
-        finally:
-            cache.linker = None
-            _release_req(pool, cache, r_priv0)
-            _release_req(pool, cache, r_priv1)
-
-        # 5. LMCache external_flows & UOCR doc_reuse & custom is_session_owned skip reuse.
-        r_ext0 = _make_matched_req(cache, "ext0", shared + [5200 + i for i in range(4)])
-        r_ext1 = _make_matched_req(cache, "ext1", shared + [5300 + i for i in range(4)])
-        cache._external_flows = {"ext0": object(), "ext1": object()}
-        try:
-            with patch.object(
-                cache, "prefix_device_indices", wraps=cache.prefix_device_indices
-            ) as spy_pdi:
-                _batch_prefix_kv_indices(
-                    _make_batch(pool, allocator, cache, [r_ext0, r_ext1], [4, 4])
-                )
-            self.assertEqual(spy_pdi.call_count, 2)
-        finally:
-            delattr(cache, "_external_flows")
-
-        cache.uocr_doc_reuse = SimpleNamespace(prefix_device_indices=lambda req: None)
-        try:
-            with patch.object(
-                cache, "prefix_device_indices", wraps=cache.prefix_device_indices
-            ) as spy_pdi:
-                _batch_prefix_kv_indices(
-                    _make_batch(pool, allocator, cache, [r_ext0, r_ext1], [4, 4])
-                )
-            self.assertEqual(spy_pdi.call_count, 2)
-        finally:
-            cache.uocr_doc_reuse = None
-
-        # 5b. Custom is_session_owned override skips reuse.
-        class _SessionOwnedCache(UnifiedRadixCache):
-            def is_session_owned(self, req):
-                return True
-
-        pool_s, alloc_s, _ = _make_cache_env(device, "unified")
-        params_s = CacheInitParams(
-            disable=False,
-            req_to_token_pool=pool_s,
-            token_to_kv_pool_allocator=alloc_s,
-            page_size=_PAGE_SIZE,
-            tree_core_backend="python",
-            tree_slots=tree_slots_of([ComponentType.FULL]),
-        )
-        cache_s = _SessionOwnedCache(params_s)
-        _insert_seq(alloc_s, cache_s, shared + [1000 + i for i in range(16)])
-        _insert_seq(alloc_s, cache_s, shared + [2000 + i for i in range(16)])
-        rs0 = _make_matched_req(cache_s, "so0", shared + [3000 + i for i in range(4)])
-        rs1 = _make_matched_req(cache_s, "so1", shared + [3100 + i for i in range(4)])
-        with patch.object(
-            cache_s, "prefix_device_indices", wraps=cache_s.prefix_device_indices
-        ) as spy_so:
-            _batch_prefix_kv_indices(
-                _make_batch(pool_s, alloc_s, cache_s, [rs0, rs1], [4, 4])
+        private = [
+            _make_matched_req(
+                cache, f"priv{i}", shared + [5000 + i] * 4, override_prefix_len=64
             )
-        self.assertEqual(spy_so.call_count, 2)
-        _release_req(pool_s, cache_s, rs0)
-        _release_req(pool_s, cache_s, rs1)
+            for i in range(2)
+        ]
+        tails = {
+            req.rid: torch.arange(start, start + 16, dtype=torch.int64, device=device)
+            for req, start in zip(private, (8000, 9000), strict=True)
+        }
+        with patch.object(cache, "linker", SimpleNamespace(private_load_indices=tails)):
+            tensors, _ = lookup_pair(*private)
+        for req, tensor in zip(private, tensors, strict=True):
+            self.assertTrue(torch.equal(tensor[48:], tails[req.rid]))
+            _release_req(pool, cache, req)
 
-        # 6. Distinct cache instances produce distinct keys even for identical NodeId.
-        _, _, cache2 = _make_cache_env(device, "unified")
-        k1 = _shared_prefix_cache_key(id(cache), r_ext0)
-        k2 = _shared_prefix_cache_key(id(cache2), r_ext0)
+        reqs = [
+            _make_matched_req(cache, f"ext{i}", shared + [5200 + i] * 4)
+            for i in range(2)
+        ]
+        flows = {req.rid: object() for req in reqs}
+        with patch.object(cache, "_external_flows", flows, create=True):
+            lookup_pair(*reqs)
+        reuse = SimpleNamespace(prefix_device_indices=lambda req: None)
+        with patch.object(cache, "uocr_doc_reuse", reuse, create=True):
+            lookup_pair(*reqs)
+        with patch.object(UnifiedRadixCache, "is_session_owned", return_value=True):
+            lookup_pair(*reqs)
+
+        _, _, cache2 = _make_cache_env(device)
+        k1 = _shared_prefix_cache_key(id(cache), reqs[0])
+        k2 = _shared_prefix_cache_key(id(cache2), reqs[0])
         self.assertIsNotNone(k1)
         self.assertIsNotNone(k2)
         self.assertNotEqual(k1, k2)
-
-        _release_req(pool, cache, r_ext0)
-        _release_req(pool, cache, r_ext1)
+        for req in reqs:
+            _release_req(pool, cache, req)
+        cache.evict(EvictParams(num_tokens=1024))
+        miss = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", shared))))
+        self.assertEqual(miss.device_prefix_len, 0)
 
     def test_single_chunk_non_contiguous_fallback(self):
         device = _ACCEL or "cpu"
         for cache_kind in ("unified", "radix"):
             with self.subTest(cache_kind=cache_kind):
                 _, allocator, cache = _make_cache_env(device, cache_kind)
-                seq = [100 + i for i in range(32)]
+                seq = list(range(100, 132))
                 _insert_seq(allocator, cache, seq)
                 mr = cache.match_prefix(
                     MatchPrefixParams(key=RadixKey(array("q", seq)))
                 )
-                # Force the single node value to be a non-contiguous strided view.
                 strided = torch.arange(64, dtype=torch.int64, device=device)[::2]
                 self.assertFalse(strided.is_contiguous())
                 if cache_kind == "unified":
