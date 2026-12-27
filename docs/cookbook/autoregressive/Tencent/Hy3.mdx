@@ -39,7 +39,7 @@ Run the **Python** output of the command panel below in that environment.
 
 ```bash Command
 # The image bundles the HYV3 model code and the suffix-aware `hunyuan` parser.
-docker pull lmsysorg/sglang:dev
+docker pull lmsysorg/sglang-nightly:dev
 ```
 
 For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker), substituting the inner `sglang serve ...` with what the command generator below produces.
@@ -108,13 +108,13 @@ import { benchmarks } from "/src/snippets/configs/tencent/hy3-benchmarks.jsx";
 
 <Deployment config={config} benchmarks={benchmarks} />
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> (top of the command box):</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li style={{marginBottom: "0.2rem"}}><strong>Python / Docker</strong> — <code>sglang serve …</code> for a prepared environment, or a Docker command for NVIDIA recipes. On A3, run the <strong>Python</strong> output inside the container prepared in <a href="#install">Install SGLang → Ascend A3</a>.</li>
-    <li style={{marginBottom: "0.2rem"}}><strong>⧉ Copy</strong> — copies the current command (with whichever framing is active) to your clipboard.</li>
-    <li style={{marginBottom: "0.2rem"}}><strong>$ cURL</strong> — a sample request against <code>localhost:30000</code> to confirm the server is up.</li>
-    <li style={{marginBottom: "0.2rem"}}><strong>⚙ Env</strong> — edits placeholder values for the current command panel, including the model path, bind address, port, and cURL endpoint. Use <strong>Env</strong> in each panel you work with. Values persist in browser storage for future visits.</li>
+    <li style={{marginBottom: "0.2rem"}}><strong>Copy</strong> — copies the current command (with whichever framing is active) to your clipboard.</li>
+    <li style={{marginBottom: "0.2rem"}}><strong>cURL</strong> — a sample request against <code>localhost:30000</code> to confirm the server is up.</li>
+    <li style={{marginBottom: "0.2rem"}}><strong>Env</strong> — edits placeholder values for the current command panel, including the model path, bind address, port, and cURL endpoint. Use <strong>Env</strong> in each panel you work with. Values persist in browser storage for future visits.</li>
     <li><strong>Verified / Not Verified</strong> badge — shows whether the <code>(hw, variant, quant, strategy, nodes)</code> combination has completed verification on real hardware.</li>
   </ul>
 </div>
@@ -147,8 +147,8 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
-  <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> reuse <strong>Python / Docker</strong> · <strong>⧉ Copy</strong> · <strong>$ cURL</strong> · <strong>⚙ Env</strong> from the Deploy panel, plus one extra:</p>
+<div className="sg-muted-note">
+  <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> reuse <strong>Python / Docker</strong> · <strong>Copy</strong> · <strong>cURL</strong> · <strong>Env</strong> from the Deploy panel, plus one extra:</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li><strong>Submit ↗</strong> — opens a pre-filled GitHub issue so you can land your override combo as a new verified cookbook cell. Shown only while the badge says <strong>Not Verified</strong>; click it once you've actually run the command on your hardware and confirmed it works.</li>
   </ul>

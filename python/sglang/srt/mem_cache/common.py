@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 import numpy as np
 import torch
@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
@@ -150,10 +151,14 @@ def _req_radix_key(
     req: Req,
     token_ids: array[int],
     max_prefix_len: Optional[int] = None,
+    *,
+    shared_only: bool = False,
 ) -> RadixKey:
     # A reused prefix may carry stale or unwritten SWA (the unified_kv ring, decoder
     # bounded replay); cap the match so the window is re-prefilled.
-    reprefill_tail = tree_cache.window_reprefill_tail_tokens(req)
+    reprefill_tail = tree_cache.window_reprefill_tail_tokens(
+        None if shared_only else req
+    )
     key_limit = max(0, len(token_ids) - reprefill_tail) if reprefill_tail else None
     if max_prefix_len is not None:
         key_limit = (
@@ -180,17 +185,17 @@ def storage_prefetch_end(
 ) -> int:
     """Raw-token end of the L3 prefetch span for ``req`` (before page alignment).
 
-    The span must stop where the match key stops. :func:`_req_radix_key` caps
-    the key at ``len - swa_reprefill_tail_tokens()``: a prefetch commits its
-    only SWA host window to the span's last page, so a span reaching past that
-    cap puts the window beyond the boundary the matcher may consume. The
-    boundary node then carries no SWA host value and admission drops the whole
-    transfer, after the L3 read has already been paid for.
+    Even when a private match can use a longer key, stop at the shared
+    replay limit so the last prefetched page carries the SWA window
+    that admission can consume.
 
     ``prefetch_from_storage`` still floors the result to ``page_size``.
     """
     token_ids = req.full_untruncated_fill_ids
-    return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
+    # Storage can only restore shared tree rows, even on a private miss.
+    return len(
+        _req_radix_key(tree_cache, req, token_ids, max_prefix_len, shared_only=True)
+    )
 
 
 def prefill_load_tokens(
@@ -210,7 +215,9 @@ def prefill_load_tokens(
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+        _req_radix_key(
+            tree_cache, req, req.origin_input_ids + req.output_ids, shared_only=True
+        )
     )
 
 
@@ -219,22 +226,26 @@ def match_kv_cache(
     tree_cache: BasePrefixCache,
     token_ids: Optional[array] = None,
     *,
-    cow_mamba: bool = False,
-    defer_cow_slot: bool = False,
+    match_mode: PrefixMatchMode = PrefixMatchMode.PROBE,
+    match_scope: MatchScope | None = None,
     max_prefix_len: Optional[int] = None,
     probe_external: bool = True,
 ) -> MatchResult:
-    """Match token_ids against tree_cache and adopt the hit as req's prefix."""
+    """Adopt the matched prefix. Only prefill modes stage a working copy."""
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    req.session_cut = None
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
-            cow_mamba=cow_mamba,
-            defer_cow_slot=defer_cow_slot,
+            cow_mamba=match_mode is not PrefixMatchMode.PROBE
+            and tree_cache.supports_mamba(),
+            defer_cow_slot=match_mode is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
             req=req,
             probe_external=probe_external,
+            is_probe=match_mode is PrefixMatchMode.PROBE,
+            match_scope=match_scope,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -281,6 +292,18 @@ def match_kv_cache(
     if match_result.cache_protected_len is not None:
         req.kv.protect_prefix(match_result.cache_protected_len)
     return match_result
+
+
+def has_unprotected_window_branch(req: Req) -> bool:
+    branch = req.swa_branching_seqlen
+    return branch is not None and branch > req.kv.cache_protected_len
+
+
+def checkpoint_prebuilt_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
+    """A prebuilt row has no locally materialized branching window."""
+    if req.swa_branching_seqlen is not None:
+        req.swa_branching_seqlen = None
+    checkpoint_kv_cache(req, tree_cache)
 
 
 def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
@@ -342,14 +365,105 @@ def _evict_until_allocatable(
 def retraction_needs_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
 ) -> bool:
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
-    # retracted request's KV, so the prefill recomputes it.
-    return isinstance(
-        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
-    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    if isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
+        return True
+    pool = token_to_kv_pool_allocator.get_kvcache()
+    # Ascend split KV stores main KV at the indexer's physical token IDs.
+    # Freeing those pages also releases the host KV for reuse.
+    return isinstance(pool, DeepSeekV4TokenToKVPool) or (
+        isinstance(pool, NPUMLATokenToKVPool) and pool.pd_host_pool is not None
+    )
+
+
+def decode_retraction_strategy(
+    allocator: BaseTokenToKVPoolAllocator, backend: str
+) -> Literal["abort", "rebootstrap", "snapshot"]:
+    """Select the pool's backup path before checking individual requests."""
+    state = allocator.state
+    if backend == "none" or (state is not None and not state.backs_up_state):
+        return "abort"
+    if retraction_needs_rebootstrap(allocator):
+        return "rebootstrap"
+    if backend not in ("cpu_tensor", "host_pool"):
+        raise ValueError(f"Unknown retraction backup backend: {backend}")
+    return "snapshot"
+
+
+def _mamba_pool_needing_backup(req_to_token_pool, allocator):
+    if allocator.cpu_copy_carries_mamba:
+        return None
+    if not req_to_token_pool.holds_state_slots:
+        return None
+    return allocator.state.pool
+
+
+def backup_to_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) -> None:
+    token_indices = req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : req.seqlen - 1
+    ]
+    mamba_pool = _mamba_pool_needing_backup(
+        req_to_token_pool, token_to_kv_pool_allocator
+    )
+    req.kv.retraction_backup = RetractionBackup(
+        cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
+            token_indices,
+            mamba_indices=req.kv.mamba_pool_idx,
+            req_pool_index=req.kv.req_pool_idx,
+            kv=req.kv,
+        ),
+        mamba_cpu=(
+            mamba_pool.get_cpu_copy(req.kv.mamba_pool_idx.unsqueeze(0))
+            if mamba_pool is not None and req.kv.holds_mamba
+            else None
+        ),
+        draft_cpu_tensors=tuple(
+            pool.get_cpu_copy(
+                token_indices,
+                mamba_indices=req.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=req.kv.req_pool_idx,
+            )
+            for pool, owns_state in zip(
+                token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                strict=True,
+            )
+        ),
+    )
+
+
+def restore_from_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) -> None:
+    assert req.kv.retraction_backup is not None
+    token_indices = req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : req.seqlen - 1
+    ]
+    mamba_cpu = req.kv.retraction_backup.mamba_cpu
+    if mamba_cpu is not None and req.kv.holds_mamba:
+        token_to_kv_pool_allocator.state.pool.load_cpu_copy(
+            mamba_cpu, req.kv.mamba_pool_idx.unsqueeze(0)
+        )
+    token_to_kv_pool_allocator.load_cpu_copy(
+        req.kv.retraction_backup.cpu_tensors,
+        token_indices,
+        mamba_indices=req.kv.mamba_pool_idx,
+        req_pool_index=req.kv.req_pool_idx,
+    )
+    for pool, owns_state, cpu_tensors in zip(
+        token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+        token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+        req.kv.retraction_backup.draft_cpu_tensors,
+        strict=True,
+    ):
+        pool.load_cpu_copy(
+            cpu_tensors,
+            token_indices,
+            mamba_indices=req.kv.mamba_pool_idx if owns_state else None,
+            req_pool_index=req.kv.req_pool_idx,
+        )
+    req.kv.retraction_backup = None
 
 
 def backup_kv_cache(
@@ -361,21 +475,22 @@ def backup_kv_cache(
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
-    state = token_to_kv_pool_allocator.state
-    if backend == "none" or (state is not None and not state.backs_up_state):
+    strategy = decode_retraction_strategy(
+        allocator=token_to_kv_pool_allocator, backend=backend
+    )
+    if strategy == "abort":
         return False
-    if retraction_needs_rebootstrap(token_to_kv_pool_allocator):
+    if strategy == "rebootstrap":
         if not req.resumable_by_rebootstrap:
             return False
         # Drain the in-flight forward before its slots can receive recomputed KV.
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
+    assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
-    if backend != "host_pool":
-        raise ValueError(f"Unknown retraction backup backend: {backend}")
     if req.seqlen <= 1:
         return True
 
@@ -440,12 +555,17 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.retraction_backup = None
 
 
+def holds_kv_resources(req: Req) -> bool:
+    """State can outlive the token row during partial allocation or release."""
+    return req.kv.holds_kv or req.kv.holds_mamba
+
+
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
-    assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
+        assert req.kv.is_kv_released
         assert tree_cache.supports_mamba(), (
             "Only a mamba-capable tree cache allows freeing before alloc"
         )
@@ -455,6 +575,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
                 tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
             ).release_state_slot(req)
         return
+    # A session can lend an empty row and be cancelled before its first write.
+    assert not req.kv.is_kv_released or tree_cache.is_session_owned(req)
     req_pool_idx = req.kv.req_pool_idx
     if tree_cache.claim_kv_row(req):
         # A streaming session can keep its logical row between decode turns.
@@ -472,6 +594,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    if trims_inflight_sampled_tail(tree_cache):
+        owned_kv_len = drop_inflight_sampled_tail(req, owned_kv_len)
     checkpoint = checkpoint and not req.skip_radix_cache_insert
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
@@ -509,6 +633,32 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     req.kv.mark_kv_released()
 
 
+def drop_inflight_sampled_tail(req: Req, kv_len: int) -> int:
+    """Under the overlap scheduler, a request that stops on its last sampled
+    token still runs one more decode row, which forwards that token; so does a
+    length finish in a loop that does not skip a finishing decode (PD decode).
+    Without overlap its KV is never computed and the next turn prefills it.
+    Leave it out of what the request keeps, so later turns read the same KV
+    under either scheduler. Spec decoding commits whole
+    verified runs and keeps its own. Callers check trims_inflight_sampled_tail."""
+    if (
+        not req.finished_len
+        or req.finished_len != len(req.output_ids)
+        or kv_len != len(req.origin_input_ids) + req.finished_len
+        or get_spec().speculative_algorithm is not None
+    ):
+        return kv_len
+    return kv_len - 1
+
+
+def trims_inflight_sampled_tail(tree_cache: BasePrefixCache) -> bool:
+    """Whether release may leave out (and free) the slot the in-flight decode row
+    still writes. Not for mamba trees, whose recurrent state cannot give back one
+    token, nor for caches whose loads into a freed slot are not ordered behind
+    the forward stream."""
+    return not tree_cache.supports_mamba() and tree_cache.fences_loads_behind_forward
+
+
 def _release_overallocated_kv_indices(
     req: Req, start_p: int, end_p: int, tree_cache: BasePrefixCache
 ) -> None:
@@ -525,10 +675,18 @@ def _release_overallocated_kv_indices(
         and not get_disagg().disaggregation_decode_radix_cache_prompt_only
     ):
         # A stop landing before the last committed token does the same, via
-        # effective_kv_committed_len().
-        assert start_p == end_p or (
-            req.finished_len is not None
-            and len(req.origin_input_ids) + req.finished_len < req.kv.kv_committed_len
+        # effective_kv_committed_len(), and so does a finish whose last token the
+        # overlap scheduler's next decode row forwarded (drop_inflight_sampled_tail
+        # then starts the free one token early).
+        finished_end = (
+            None
+            if req.finished_len is None
+            else len(req.origin_input_ids) + req.finished_len
+        )
+        assert (
+            start_p == end_p
+            or (finished_end is not None and finished_end < req.kv.kv_committed_len)
+            or (finished_end == req.kv.kv_committed_len and start_p == finished_end - 1)
         ), (
             f"Unexpected overallocated KV cache, {req.kv.kv_committed_len=}, {req.kv.kv_allocated_len=}"
         )

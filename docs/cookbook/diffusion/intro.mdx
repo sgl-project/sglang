@@ -1,5 +1,5 @@
 ---
-title: Deployment recipes
+title: Diffusion recipes
 sidebarTitle: Overview
 mode: wide
 description: Find SGLang Diffusion recipes for image, video, audio, 3D, and robot action generation.
@@ -7,6 +7,7 @@ description: Find SGLang Diffusion recipes for image, video, audio, 3D, and robo
 
 import { DiffusionLogo } from '/src/snippets/diffusion/logo.jsx';
 import { cookbookModelIndex } from "/src/snippets/cookbook/model-index.jsx";
+import { providerMarks } from "/src/snippets/cookbook/provider-marks.jsx"
 import { ModelDirectory } from "/src/snippets/_model_directory.jsx";
 
 <DiffusionLogo />
@@ -15,7 +16,7 @@ Choose a recipe for checkpoint IDs, launch commands, and hardware recommendation
 For models without a recipe, see [additional checkpoints](#additional-checkpoints).
 Robot policies use the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
 
-<ModelDirectory index={cookbookModelIndex} section="Diffusion Models" />
+<ModelDirectory index={cookbookModelIndex} section="Diffusion Models" marks={providerMarks} />
 
 ## Additional checkpoints
 
@@ -30,3 +31,4 @@ Check each model's requirements before enabling optimizations.
 | [GLM-Image](/docs/sglang-diffusion/models_with_ar) | `zai-org/GLM-Image` |
 | HunyuanVideo | `hunyuanvideo-community/HunyuanVideo`<br/>`FastVideo/FastHunyuan-diffusers` |
 | Helios | `BestWishYsh/Helios-Base`<br/>`BestWishYsh/Helios-Mid`<br/>`BestWishYsh/Helios-Distilled` |
+| [ABot-World Iris](/docs/sglang-diffusion/api/cli#offline-action-conditioned-video) | `acvlab/ABot-World-0-5-5B-Iris` (image and keyboard actions to video) |
