@@ -4,12 +4,12 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.mem_cache import kv_pool_runtime
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
-from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci

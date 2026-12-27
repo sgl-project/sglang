@@ -200,7 +200,7 @@ def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
 
 def _agreed_min(value: int) -> int:
     """The smallest ``value`` any rank chose."""
-    # Local import: model_runner imports this module.
+    # Local import: avoid importing model_runner from mem_cache at module load.
     from sglang.srt.model_executor.model_runner import _all_ranks
 
     (agreed,) = _all_ranks([value], op=dist.ReduceOp.MIN)

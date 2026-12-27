@@ -309,9 +309,7 @@ from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner_components.kv_pool_runtime import (
-        PostCaptureKVResize,
-    )
+    from sglang.srt.mem_cache.kv_pool_runtime import PostCaptureKVResize
 
 _is_npu = is_npu()
 
@@ -527,7 +525,7 @@ class ModelRunner:
         self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
-        # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
+        # Set with req_to_token_pool by bind_memory_pool; a draft runner's is the
         # target's.
         self.sampling_params_pool: Optional[SamplingParamsPool] = None
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -597,7 +595,7 @@ class ModelRunner:
             raise
 
         # Get available memory before model loading.
-        # Stored for later use by alloc_memory_pool().
+        # Stored for later use by allocate_runner_memory_pool().
         self.init_torch_distributed()
 
         self._announce_recover_join_width()
@@ -1179,7 +1177,6 @@ class ModelRunner:
         return self.max_decode_logits_rows()
 
     def bind_memory_pool(self, result: KVCacheConfigResult) -> None:
-        """Bind externally allocated KV cache pools and wire runner components."""
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool

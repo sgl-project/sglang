@@ -54,15 +54,13 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.kv_pool_runtime import allocate_runner_memory_pool
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import (
     summarize_graph_memory_usage,
     summarize_graph_time_usage,
-)
-from sglang.srt.model_executor.model_runner_components.kv_pool_runtime import (
-    allocate_runner_memory_pool,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import (
@@ -450,7 +448,7 @@ class TpModelWorker(BaseTpWorker):
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         if token_to_kv_pool is not None:
             self.model_runner.token_to_kv_pool = token_to_kv_pool
-        configurator = allocate_runner_memory_pool(
+        allocate_runner_memory_pool(
             self.model_runner,
             memory_pool_config,
             draft_parallel_layout=draft_parallel_layout,
@@ -467,10 +465,9 @@ class TpModelWorker(BaseTpWorker):
                 draft_parallel_layout=draft_parallel_layout,
             )
 
-        self._validate_memory_pool()
-        return configurator
+        self.validate_memory_pool()
 
-    def _validate_memory_pool(self):
+    def validate_memory_pool(self):
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
         assert (
             min(

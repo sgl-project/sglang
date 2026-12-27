@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
@@ -47,6 +48,10 @@ from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.kv_pool_runtime import (
+    allocate_runner_memory_pool,
+    compute_post_capture_kv_resize,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
     fixed_host_token_capacity,
@@ -81,6 +86,7 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -651,3 +657,130 @@ def build_kv_cache(
         disable_radix_cache=disable_radix_cache,
         tree_cache=tree_cache,
     )
+
+
+class KVCacheBuilder:
+    """Short-lived startup builder; discarded after Scheduler builds the tree cache."""
+
+    def __init__(self, *, tp_worker: BaseTpWorker, draft_worker=None) -> None:
+        self.tp_worker = tp_worker
+        self.draft_worker = draft_worker
+        self._post_capture_configurator: Optional[KVCacheConfigurator] = None
+
+    def allocate_pools(self) -> None:
+        runner = self.tp_worker.model_runner
+        if (
+            runner.memory_pool_config is not None
+            and runner.req_to_token_pool is not None
+            and runner.token_to_kv_pool_allocator is not None
+        ):
+            pass
+        elif (
+            runner.token_to_kv_pool is not None
+            and runner.req_to_token_pool is not None
+            and runner.token_to_kv_pool_allocator is not None
+        ):
+            self.tp_worker.validate_memory_pool()
+        else:
+            preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
+            if self.draft_worker is not None:
+                preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
+            runner.account_preloaded_weights(preloaded_weights_bytes)
+            configurator = allocate_runner_memory_pool(
+                runner,
+                draft_parallel_layout=(
+                    self.draft_worker.draft_parallel_layout
+                    if self.draft_worker is not None
+                    else None
+                ),
+            )
+            self.tp_worker.validate_memory_pool()
+            if configurator.post_capture_kv_active:
+                self._post_capture_configurator = configurator
+        # Lands the retraction backend on the disagg bag before the draft
+        # worker's HiCache plan and CPU-retraction registration read it.
+        resolve_decode_retraction_backup(tp_worker=self.tp_worker)
+        if self.draft_worker is not None:
+            pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
+            self.draft_worker.alloc_memory_pool(
+                memory_pool_config=self.tp_worker.model_runner.memory_pool_config,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                sampling_params_pool=sampling_params_pool,
+            )
+            self.draft_worker.init_hicache_draft_plan()
+            draft_kv_ring = self.draft_worker.draft_kv_ring
+            register_cpu_retraction_draft_pools(
+                allocator=allocator,
+                draft_runners=self.draft_worker.draft_model_runners(),
+                exclude_pools=(
+                    (draft_kv_ring.pool,) if draft_kv_ring is not None else ()
+                ),
+            )
+
+    def prepare_post_capture(self) -> None:
+        if self.tp_worker.model_runner.token_to_kv_pool.post_capture_active:
+            prepare_hicache_staging(
+                tp_worker=self.tp_worker,
+                draft_plan=(
+                    self.draft_worker.hicache_draft_plan
+                    if self.draft_worker is not None
+                    else None
+                ),
+            )
+
+    def finalize_post_capture(self) -> float:
+        model_runner = self.tp_worker.model_runner
+        resize_time = 0.0
+        if model_runner.token_to_kv_pool.post_capture_active:
+            tic = time.perf_counter()
+            resize = compute_post_capture_kv_resize(
+                model_runner,
+                kv_cache_configurator=self._post_capture_configurator,
+                draft_runners=(
+                    self.draft_worker.draft_model_runners()
+                    if self.draft_worker is not None
+                    else ()
+                ),
+            )
+            model_runner.apply_post_capture_kv_resize(resize)
+            self._post_capture_configurator = None
+            resize_time = time.perf_counter() - tic
+        agree_on_stage_request_capacity(tp_worker=self.tp_worker)
+        return resize_time
+
+    def build_kv_cache(
+        self,
+        *,
+        server_args: ServerArgs,
+        model_config: ModelConfig,
+        page_size: int,
+        spec_algorithm: SpeculativeAlgorithm,
+        enable_metrics: bool,
+        enable_kv_cache_events: bool,
+        enable_hierarchical_cache: bool,
+        dynamo_kv_event_format: bool = False,
+        kv_event_lora_names: Optional[KvEventLoraNames] = None,
+    ) -> KVCacheBuildResult:
+        return build_kv_cache(
+            server_args=server_args,
+            model_config=model_config,
+            tp_worker=self.tp_worker,
+            page_size=page_size,
+            spec_algorithm=spec_algorithm,
+            enable_metrics=enable_metrics,
+            enable_kv_cache_events=enable_kv_cache_events,
+            enable_hierarchical_cache=enable_hierarchical_cache,
+            hicache_draft_plan=(
+                self.draft_worker.hicache_draft_plan
+                if self.draft_worker is not None
+                else None
+            ),
+            dynamo_kv_event_format=dynamo_kv_event_format,
+            kv_event_lora_names=kv_event_lora_names,
+            draft_window_reaches=(
+                self.draft_worker.draft_window_reaches
+                if self.draft_worker is not None
+                else None
+            ),
+        )

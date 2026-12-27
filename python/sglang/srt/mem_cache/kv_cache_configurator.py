@@ -636,7 +636,6 @@ class KVCacheConfigurator:
             )
 
     def logical_token_capacity(self, *, max_total_num_tokens: int) -> int:
-        """Request tokens a pool of `max_total_num_tokens` per-rank rows holds."""
         return logical_token_capacity(
             max_total_num_tokens=max_total_num_tokens,
             is_hybrid_swa=self.is_hybrid_swa,

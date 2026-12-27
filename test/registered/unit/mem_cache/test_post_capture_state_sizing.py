@@ -4,9 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.mem_cache import state_vmm_backing
+from sglang.srt.mem_cache import kv_pool_runtime, state_vmm_backing
 from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
-from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 

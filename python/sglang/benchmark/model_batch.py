@@ -378,9 +378,7 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         model_runner = ModelRunner(**runner_kwargs)
         if get_model().is_startup_weight_load_overlap:
             model_runner.start_startup_weight_load()
-        from sglang.srt.model_executor.model_runner_components.kv_pool_runtime import (
-            allocate_runner_memory_pool,
-        )
+        from sglang.srt.mem_cache.kv_pool_runtime import allocate_runner_memory_pool
 
         allocate_runner_memory_pool(model_runner)
         model_runner.init_attention_backends()

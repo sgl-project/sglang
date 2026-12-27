@@ -123,8 +123,7 @@ class MlxTpModelWorker(TpModelWorker):
         self._mlx_pool_initialized = False
 
     def alloc_memory_pool(self, *args, **kwargs):
-        self._validate_memory_pool()
-        return None
+        self.validate_memory_pool()
 
     def get_pad_input_ids_func(self):
         """Override since the stub ModelRunner has no real model."""
