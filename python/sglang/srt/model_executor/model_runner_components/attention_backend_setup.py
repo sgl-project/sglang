@@ -255,7 +255,15 @@ def _build_resolved_backend(
                 init_new_workspace=init_new_workspace,
             ),
         )
-        _require_dcp_target_verify(model_runner, hybrid.target_verify_backend())
+        verify_backend = hybrid.target_verify_backend()
+        verify_backend_name = (
+            resolved.decode
+            if verify_backend is hybrid.decode_backend
+            else resolved.prefill
+        )
+        _require_dcp_target_verify(
+            model_runner, verify_backend, verify_backend_name=verify_backend_name
+        )
         attn_backend = attn_backend_wrapper(model_runner, hybrid)
         logger.info(
             f"Using hybrid attention backend for decode and prefill: "
@@ -272,24 +280,43 @@ def _build_resolved_backend(
             backend_str=resolved.prefill,
             init_new_workspace=init_new_workspace,
         )
-        _require_dcp_target_verify(model_runner, full)
+        _require_dcp_target_verify(
+            model_runner, full, verify_backend_name=resolved.prefill
+        )
         attn_backend = attn_backend_wrapper(model_runner, full)
     return attn_backend
 
 
 def _require_dcp_target_verify(
-    model_runner: ModelRunner, verify_backend: AttentionBackend
+    model_runner: ModelRunner,
+    verify_backend: AttentionBackend,
+    *,
+    verify_backend_name: str | None = None,
 ) -> None:
-    """Under decode context parallelism a unified pool's target verify reads
-    each rank's shard of DCP-widened pages and merges across ranks. The backend
-    that runs it, as speculative_attention_mode selects, must declare that it
-    can; one that cannot would fail at the first verify."""
+    """Reject unsupported target verify on the selected attention backend."""
     if (
         model_runner.is_draft_worker
         or model_runner.spec_algorithm.is_none()
         or not get_parallel().dcp_enabled
-        or not get_memory().enable_unified_memory
     ):
+        return
+    if not get_memory().enable_unified_memory:
+        if (
+            verify_backend_name == "triton"
+            and get_parallel().attn_dcp_size > 1
+            and not model_runner.use_mla_backend
+            and get_platform().is_cuda
+            and (
+                model_runner.spec_algorithm.is_ngram()
+                or model_runner.spec_algorithm.is_eagle()
+            )
+        ):
+            raise ValueError(
+                "Triton attention does not support decode context parallelism "
+                "with NGRAM or EAGLE-family speculative target verification "
+                "for non-MLA CUDA models. Disable --dcp-size / speculative "
+                "decoding, or select a compatible target verify backend."
+            )
         return
     if not verify_backend.supports_dcp_target_verify:
         raise ValueError(
