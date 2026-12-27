@@ -1428,7 +1428,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 info=sampling_info,
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
         else:
             accept = self._verify_executor.accept_and_finalize(
