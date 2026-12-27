@@ -9,7 +9,6 @@ _REQUIRED = (
     "concat_linear",
     "draft_block",
     "draft_commit",
-    "draft_qkv",
     "draft_verify",
     "draft_walk",
     "lm_head",

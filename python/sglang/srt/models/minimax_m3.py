@@ -1802,9 +1802,9 @@ class MiniMaxM3Attention(nn.Module):
     ):
         """NPU qkv projection + fused norm/RoPE/split; returns (None, fb, inner_state)."""
         if hidden_states.shape[0] == 0:
-            assert not self.o_proj.reduce_results, (
-                "short-circuiting allreduce will lead to hangs"
-            )
+            assert (
+                not self.o_proj.reduce_results
+            ), "short-circuiting allreduce will lead to hangs"
             return hidden_states, forward_batch, None
 
         qkv, _ = self.qkv_proj(hidden_states)
@@ -1921,40 +1921,21 @@ class MiniMaxM3Attention(nn.Module):
             qkv, _ = self.qkv_proj(hidden_states)
 
         if self._use_fused_qknorm_rope:
-            _fly_qknr = getattr(self, "_m31_fly_qknr_fn", None)
-            if (
-                _fly_qknr is not None
-                and qkv.dtype == torch.bfloat16
-                and qkv.stride(1) == 1
-                and positions.dtype == torch.int64
-                and positions.is_contiguous()
-            ):
-                _fly_qknr(
-                    qkv,
-                    positions,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self._m31_fly_qknr_cs,
-                    self.q_norm.variance_epsilon,
-                    self.num_heads,
-                    self.num_kv_heads,
-                )
-            else:
-                from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                    minimax_qknorm_rope,
-                )
+            from sglang.kernels.ops.attention.minimax_qknorm_rope import (
+                minimax_qknorm_rope,
+            )
 
-                minimax_qknorm_rope(
-                    qkv,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self.rotary_emb.cos_sin_cache,
-                    positions,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.num_kv_heads,
-                    self.q_norm.variance_epsilon,
-                )
+            minimax_qknorm_rope(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_kv_heads,
+                self.q_norm.variance_epsilon,
+            )
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             main_qk_already_normed = True
         else:
@@ -2725,9 +2706,9 @@ class MiniMaxM3SparseForCausalLM(MiniMaxDSparkProjection, nn.Module):
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
         """Shared experts fused as routed slots when fusion is on."""
-        assert hf_config.n_shared_experts == 1, (
-            "Only 1 fused shared expert is supported for MiniMax-M3"
-        )
+        assert (
+            hf_config.n_shared_experts == 1
+        ), "Only 1 fused shared expert is supported for MiniMax-M3"
         return hf_config.n_shared_experts
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[list[int]] = None):
