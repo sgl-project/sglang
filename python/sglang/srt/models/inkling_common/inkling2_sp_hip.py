@@ -12,16 +12,17 @@ runs replicated).
 
 It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (today
 TP8/EP8, where AITER's fused MoE is enabled) on one node with custom all-reduce enabled, to plain extend steps of
-MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). At a quantized level it changes the
-numerics: one quantization per sum instead of two per all-reduce, and the attention input passes through FP8; with
-ROCM_QUICK_REDUCE_QUANTIZATION unset or NONE the gathers are exact and the reduce-scatter is unquantized (fp16
-transport and sum).
+MIN_TOKENS up to the chunked-prefill size whose rows per rank give every part of the MoE gather a multiple of 16
+bytes (``wanted`` and ``applies``). At a quantized level it changes the numerics: one quantization per sum instead
+of two per all-reduce, and the attention input passes through FP8; with ROCM_QUICK_REDUCE_QUANTIZATION unset or
+NONE the gathers are exact and the reduce-scatter is unquantized (fp16 transport and sum).
 
 The layers' reduce-scatters and gathers run on AITER's FlyDSL row-block collectives (FlyDSLQuickRsAg) where AITER
 has them and they serve the group, else on QuickRsAg (``_Comms``).
 """
 
 import logging
+import math
 import os
 from contextlib import contextmanager
 
@@ -55,6 +56,16 @@ _GATHER_ROW_BYTES = 3 * 2
 _AITER_LEVELS = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
 
 
+def _moe_rows_multiple(hidden: int, top_k: int) -> int:
+    """The rows per rank a step's MoE gather needs: gather_rows moves each part in 16-byte atoms, so S rows of every
+    part must be a multiple of 16 bytes. Per row the parts (inkling2_hip.sp_moe) take hidden / 2 bytes (the MXFP4
+    input; MXFP8 takes hidden), hidden / 32 (its e8m0 scales) and 4 * top_k (the FP32 weights, the INT32 ids).
+    Inkling-2-Small (hidden 4608, top-8): any S; top-k 2: an even S."""
+    return max(
+        16 // math.gcd(16, row) for row in (hidden // 2, hidden // 32, 4 * top_k)
+    )
+
+
 _QUICK_REDUCE_LEVELS = {"INT4": INT4, "INT6": INT6, "INT8": INT8}
 
 
@@ -72,7 +83,7 @@ class _Comms:
     finds it, else on one QuickRsAg, whose calls must alternate. The gathers of the final hidden and of any
     captured hidden states (extra all-gathers per step) go through PyNccl, which has no alternation rule."""
 
-    def __init__(self, max_tokens: int, hidden: int):
+    def __init__(self, max_tokens: int, hidden: int, top_k: int):
         group = get_parallel().attn_tp_group
         self.world, self.rank = group.world_size, group.rank_in_group
         # PyNccl: exact collectives that CUDA graphs can capture (a torch.distributed collective inside a captured
@@ -83,6 +94,7 @@ class _Comms:
         layers = _aiter_layers(group.cpu_group, self.world, max_bytes, self.level)
         self.layers = layers or QuickRsAg(group.cpu_group, max_bytes, self.level)
         self.max_tokens = max_tokens
+        self.rows_multiple = _moe_rows_multiple(hidden, top_k)
 
 
 class _AiterRsAg:
@@ -171,12 +183,12 @@ def wanted(hidden: int, conv_width: int, aiter_experts: bool) -> bool:
     )
 
 
-def init(hidden: int) -> None:
+def init(hidden: int, top_k: int) -> None:
     """At model init, before the KV pool is sized: allocate the communication buffers."""
     global _COMMS
     if _COMMS is None:
         world = get_parallel().attn_tp_size
-        _COMMS = _Comms(_max_tokens(hidden, world), hidden)
+        _COMMS = _Comms(_max_tokens(hidden, world), hidden, top_k)
 
 
 def active() -> "SpStep | None":
@@ -393,11 +405,13 @@ def _build_step(comms, tokens, meta, track_dst, track_mask):
 
 
 def applies(forward_batch, tokens: int) -> bool:
-    # Plain extend only: no mixed decode rows, no speculative verify / draft or dLLM steps.
+    # Plain extend only: no mixed decode rows, no speculative verify / draft or dLLM steps. Rows per rank (the
+    # step's shard) a multiple of rows_multiple, or the MoE gather refuses the step; every rank decides the same.
     return (
         _COMMS is not None
         and forward_batch.forward_mode == ForwardMode.EXTEND
         and MIN_TOKENS <= tokens <= _COMMS.max_tokens
+        and -(-tokens // _COMMS.world) % _COMMS.rows_multiple == 0
     )
 
 
