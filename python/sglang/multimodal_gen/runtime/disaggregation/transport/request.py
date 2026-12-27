@@ -23,7 +23,7 @@ from sglang.multimodal_gen.configs.sample.wan import (
     _wan_1_3b_coefficients,
     _wan_14b_coefficients,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     RequestMetrics,

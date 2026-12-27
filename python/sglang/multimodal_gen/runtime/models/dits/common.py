@@ -10,7 +10,10 @@ from torch import nn
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
+    contiguous_strided_rows,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_shared_input,
     convrot_int8_shares_input,
 )
@@ -104,7 +107,9 @@ def get_qkv_projections(
         qkv, _ = attn.to_qkv(hidden_states)
         query, key, value = qkv.chunk(3, dim=-1)
         if make_contiguous:
-            query, key, value = [t.contiguous() for t in (query, key, value)]
+            query, key, value = [
+                contiguous_strided_rows(t) for t in (query, key, value)
+            ]
     else:
         query, key, value = _project_shared_input(
             x=hidden_states, layers=(attn.to_q, attn.to_k, attn.to_v)
@@ -117,7 +122,8 @@ def get_qkv_projections(
             encoder_query, encoder_key, encoder_value = added_qkv.chunk(3, dim=-1)
             if make_contiguous:
                 encoder_query, encoder_key, encoder_value = [
-                    t.contiguous() for t in (encoder_query, encoder_key, encoder_value)
+                    contiguous_strided_rows(t)
+                    for t in (encoder_query, encoder_key, encoder_value)
                 ]
         else:
             encoder_query, encoder_key, encoder_value = _project_shared_input(

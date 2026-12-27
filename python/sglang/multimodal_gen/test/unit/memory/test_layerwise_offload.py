@@ -14,14 +14,11 @@ import torch.multiprocessing as mp
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8Config,
 )
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _ModelOptFp8OffloadAdapter,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    layerwise_offload as layerwise_offload_mod,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
     host as host_memory_budget,
@@ -32,22 +29,37 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ResidencyState,
     build_component_residency_strategy,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadableModuleMixin,
-    LayerwiseOffloadManager,
-    LayerwiseUsageTracker,
-    compute_streamed_layers,
-    configure_layerwise_offload_modules,
-    get_layerwise_offload_component_names_for_pipeline,
-    is_layerwise_offloaded_module,
-    is_resident_layerwise_module,
-    iter_materialized_weights,
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    manager as layerwise_offload_mod,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    mapped as mapped_weights,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    mixin,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_PERMANENT,
     RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    LayerwiseOffloadManager,
+    compute_streamed_layers,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    LayerwiseOffloadableModuleMixin,
+    LayerwiseUsageTracker,
+    is_layerwise_offloaded_module,
+    is_resident_layerwise_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
+    configure_layerwise_offload_modules,
+    get_layerwise_offload_component_names_for_pipeline,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+    iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     strategies as component_residency_strategies_mod,
@@ -856,7 +868,7 @@ def test_failed_layerwise_allocation_refunds_only_unallocated_allowance(monkeypa
 def test_consolidated_host_copy_order_and_fallback(
     monkeypatch, source_device, fallback
 ):
-    numel = layerwise_offload_mod._REGISTER_MIN_BYTES // 4
+    numel = mapped_weights._REGISTER_MIN_BYTES // 4
     expected = torch.arange(numel, dtype=torch.float32)
     model = torch.nn.Module()
     block = torch.nn.Module()
@@ -865,7 +877,7 @@ def test_consolidated_host_copy_order_and_fallback(
     budget = host_memory_budget.HostPinBudget(
         available_bytes=host_memory_budget.MIN_HOST_RESERVE_BYTES + numel * 4
     )
-    register = layerwise_offload_mod._pin_in_place
+    register = mapped_weights._pin_in_place
     registrations = []
 
     def observe_registration(tensor):
@@ -878,9 +890,9 @@ def test_consolidated_host_copy_order_and_fallback(
         registrations.append(tensor.data_ptr())
         return False if fallback == "register" else register(tensor)
 
-    monkeypatch.setattr(layerwise_offload_mod, "_pin_in_place", observe_registration)
+    monkeypatch.setattr(mapped_weights, "_pin_in_place", observe_registration)
     if fallback == "shared_storage":
-        monkeypatch.setattr(layerwise_offload_mod, "_shared_storage", lambda _: None)
+        monkeypatch.setattr(mapped_weights, "_shared_storage", lambda _: None)
     manager = LayerwiseOffloadManager(
         model=model,
         layers_attr_str="blocks",
@@ -909,7 +921,7 @@ def test_consolidated_host_copy_order_and_fallback(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cpu_copy_failure_returns_unregistered_pin_allowance(monkeypatch):
-    numel = layerwise_offload_mod._REGISTER_MIN_BYTES // 4
+    numel = mapped_weights._REGISTER_MIN_BYTES // 4
     model = torch.nn.Module()
     block = torch.nn.Module()
     block.weight = torch.nn.Parameter(torch.ones(numel))
@@ -947,8 +959,8 @@ def test_cpu_copy_failure_returns_unregistered_pin_allowance(monkeypatch):
     "source_device,numel,registration_failure",
     [
         ("cpu", 4, False),
-        ("cuda", layerwise_offload_mod._REGISTER_MIN_BYTES // 4, False),
-        ("cpu", layerwise_offload_mod._REGISTER_MIN_BYTES // 4, True),
+        ("cuda", mapped_weights._REGISTER_MIN_BYTES // 4, False),
+        ("cpu", mapped_weights._REGISTER_MIN_BYTES // 4, True),
     ],
 )
 def test_pinned_copy_failure_retains_lease_for_live_alias(
@@ -972,7 +984,7 @@ def test_pinned_copy_failure_retains_lease_for_live_alias(
         pin_budget=budget,
     )
     if registration_failure:
-        monkeypatch.setattr(layerwise_offload_mod, "_pin_in_place", lambda _: False)
+        monkeypatch.setattr(mapped_weights, "_pin_in_place", lambda _: False)
     original_copy = torch.Tensor.copy_
     aliases = []
 
@@ -1476,7 +1488,7 @@ def _fake_pinned_host(monkeypatch):
             return torch.empty(*size, dtype=dtype)
         return torch.empty_strided(size[0], stride, dtype=dtype)
 
-    monkeypatch.setattr(layerwise_offload_mod, "_pinned_empty", pinned_empty)
+    monkeypatch.setattr(mapped_weights, "_pinned_empty", pinned_empty)
     monkeypatch.setattr(
         layerwise_offload_mod, "host_copies_are_redundant", lambda: False
     )
@@ -2130,12 +2142,12 @@ def test_configure_logs_component_start_and_completion(monkeypatch):
     logs = []
     timestamps = iter((10.0, 12.345))
     monkeypatch.setattr(
-        layerwise_offload_mod.logger,
+        mixin.logger,
         "info",
         lambda message, *args: logs.append(message % args),
     )
     monkeypatch.setattr(
-        layerwise_offload_mod,
+        mixin,
         "perf_counter",
         lambda: next(timestamps),
     )
@@ -3678,7 +3690,7 @@ def test_mapped_layers_read_directly_when_the_host_cannot_cache_them(
 ):
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
-    monkeypatch.setattr(layerwise_offload_mod, "MAPPED_DIRECT_READ_MIN_BYTES", 1)
+    monkeypatch.setattr(mapped_weights, "MAPPED_DIRECT_READ_MIN_BYTES", 1)
     monkeypatch.setattr(
         layerwise_offload_mod, "host_copies_are_redundant", lambda: False
     )
@@ -3699,15 +3711,13 @@ def test_mapped_layers_read_directly_when_the_host_cannot_cache_them(
     assert not manager._ensure_mapped_courier().direct_read
 
 
-@pytest.mark.skipif(layerwise_offload_mod._libc is None, reason="needs libc mincore")
+@pytest.mark.skipif(mapped_weights._libc is None, reason="needs libc mincore")
 def test_resident_fraction_sees_the_pages_the_cache_holds(tmp_path):
     path = tmp_path / "cached.bin"
     path.write_bytes(b"\x01" * (16 << 20))
     mapped = torch.from_file(str(path), shared=True, size=16 << 20, dtype=torch.uint8)
     mapped.sum()  # touch every page
-    fraction = layerwise_offload_mod._resident_fraction(
-        mapped.data_ptr(), mapped.numel()
-    )
+    fraction = mapped_weights._resident_fraction(mapped.data_ptr(), mapped.numel())
     assert fraction >= 0.9
 
 
@@ -3715,7 +3725,7 @@ def test_resident_fraction_sees_the_pages_the_cache_holds(tmp_path):
 def test_cached_mapped_layers_are_copied_rather_than_re_read(tmp_path, monkeypatch):
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
-    monkeypatch.setattr(layerwise_offload_mod, "MAPPED_DIRECT_READ_MIN_BYTES", 1)
+    monkeypatch.setattr(mapped_weights, "MAPPED_DIRECT_READ_MIN_BYTES", 1)
     monkeypatch.setattr(
         layerwise_offload_mod, "host_copies_are_redundant", lambda: False
     )
@@ -3726,9 +3736,7 @@ def test_cached_mapped_layers_are_copied_rather_than_re_read(tmp_path, monkeypat
         layerwise_offload_mod, "page_cache_cannot_hold", lambda _bytes: True
     )
     # the page cache holds the layer: shipping it is a memcpy, not a drive read
-    monkeypatch.setattr(
-        layerwise_offload_mod, "_resident_fraction", lambda *_a, **_k: 1.0
-    )
+    monkeypatch.setattr(mapped_weights, "_resident_fraction", lambda *_a, **_k: 1.0)
     manager = _mapped_manager(tmp_path, monkeypatch, available_gib=0.001)
     courier = manager._ensure_mapped_courier()
     assert courier.direct_read
@@ -3744,7 +3752,7 @@ def test_blocking_loads_of_cold_mapped_layers_go_through_the_courier(
 ):
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
-    monkeypatch.setattr(layerwise_offload_mod, "MAPPED_DIRECT_READ_MIN_BYTES", 1)
+    monkeypatch.setattr(mapped_weights, "MAPPED_DIRECT_READ_MIN_BYTES", 1)
     monkeypatch.setattr(
         layerwise_offload_mod, "host_copies_are_redundant", lambda: False
     )
@@ -3754,9 +3762,7 @@ def test_blocking_loads_of_cold_mapped_layers_go_through_the_courier(
     monkeypatch.setattr(
         layerwise_offload_mod, "page_cache_cannot_hold", lambda _bytes: True
     )
-    monkeypatch.setattr(
-        layerwise_offload_mod, "_resident_fraction", lambda *_a, **_k: 0.0
-    )
+    monkeypatch.setattr(mapped_weights, "_resident_fraction", lambda *_a, **_k: 0.0)
     manager = _mapped_manager(tmp_path, monkeypatch, available_gib=0.001)
     courier = manager._ensure_mapped_courier()
     assert courier.direct_read
@@ -3805,7 +3811,7 @@ def test_a_fully_resident_small_component_may_still_read_directly(
     assert manager._ensure_mapped_courier().direct_read
 
 
-@pytest.mark.skipif(layerwise_offload_mod._libc is None, reason="needs libc mincore")
+@pytest.mark.skipif(mapped_weights._libc is None, reason="needs libc mincore")
 def test_resident_fraction_samples_a_large_mapping_at_page_aligned_offsets(tmp_path):
     # large enough that the sampling stride exceeds one window: every window
     # must start on a page boundary or mincore rejects it and the answer is -1
@@ -3813,7 +3819,7 @@ def test_resident_fraction_samples_a_large_mapping_at_page_aligned_offsets(tmp_p
     path.write_bytes(b"\x01" * (96 << 20))
     mapped = torch.from_file(str(path), shared=True, size=96 << 20, dtype=torch.uint8)
     mapped.sum()
-    fraction = layerwise_offload_mod._resident_fraction(
+    fraction = mapped_weights._resident_fraction(
         mapped.data_ptr() + 1000, (96 << 20) - 1000
     )
     assert fraction >= 0.9
@@ -3830,8 +3836,8 @@ def test_large_pinned_stores_are_registered_in_place_at_exact_size(monkeypatch):
         return empty(*args, **kwargs)
 
     monkeypatch.setattr(torch, "empty", record_pool_use)
-    nbytes = layerwise_offload_mod._REGISTER_MIN_BYTES + 4096
-    tensor = layerwise_offload_mod._pinned_empty(nbytes, dtype=torch.uint8)
+    nbytes = mapped_weights._REGISTER_MIN_BYTES + 4096
+    tensor = mapped_weights._pinned_empty(nbytes, dtype=torch.uint8)
     # locked where it was allocated: pinned, no pool block, no rounding
     assert tensor.is_pinned()
     assert tensor.untyped_storage().nbytes() == nbytes
@@ -3851,7 +3857,7 @@ def test_small_pinned_stores_keep_using_the_pool(monkeypatch):
         return empty(*args, **kwargs)
 
     monkeypatch.setattr(torch, "empty", record_pool_use)
-    tensor = layerwise_offload_mod._pinned_empty(1024, dtype=torch.float32)
+    tensor = mapped_weights._pinned_empty(1024, dtype=torch.float32)
     assert tensor.is_pinned()
     assert len(pooled) == 1
 
@@ -4122,11 +4128,10 @@ def test_layerwise_tuning_rejects_unknown_lifetime():
 def test_configure_logs_a_permanent_lifetime(monkeypatch):
     _patch_fake_device(monkeypatch)
     logs = []
-    monkeypatch.setattr(
-        layerwise_offload_mod.logger,
-        "info",
-        lambda message, *args: logs.append(message % args),
-    )
+    for logger in (mixin.logger, layerwise_offload_mod.logger):
+        monkeypatch.setattr(
+            logger, "info", lambda message, *args: logs.append(message % args)
+        )
     comp = _ResidentComponent(8)
     comp.configure_layerwise_offload(
         _server_args(
@@ -4153,7 +4158,7 @@ class _LoRAWrap(torch.nn.Module):
 
 
 def test_offload_param_name_aliases_cover_lora_wrap():
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         offload_param_name_aliases,
     )
 
@@ -4173,7 +4178,7 @@ def test_parking_does_not_steal_lora_wrapped_layer_weights(monkeypatch):
     for i, block in enumerate(list(model.blocks)):
         model.blocks[i] = _LoRAWrap(block)
 
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
         refresh_layerwise_targets,
     )
 
@@ -4190,7 +4195,7 @@ def test_parking_does_not_steal_lora_wrapped_layer_weights(monkeypatch):
 
 
 def test_iter_materialized_weights_skips_wrapped_placeholders(monkeypatch):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
         iter_materialized_weights,
         refresh_layerwise_targets,
     )
@@ -4211,7 +4216,7 @@ def test_iter_materialized_weights_skips_wrapped_placeholders(monkeypatch):
 
 
 def test_write_dense_weight_keeps_manager_parameter(monkeypatch):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
         write_dense_weight,
     )
 
@@ -4233,7 +4238,7 @@ def test_write_dense_weight_keeps_manager_parameter(monkeypatch):
 
 
 def test_finish_offload_writeback_is_noop_when_idle():
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         finish_offload_writeback,
     )
 
