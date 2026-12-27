@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Hunyuan3D-2 SM100 fused ShapeVAE/DiT kernels and fast paths."""
 
 from __future__ import annotations
 
@@ -254,31 +253,17 @@ def test_mc_surface_extractor_tight_bbox_parity(sign: float) -> None:
     assert float(np.max(np.abs(v_ref - v_fast))) < 1e-5
 
 
-def test_hunyuan3d_dit_monolithic_cuda_graph_replay_and_cleanup() -> None:
+def test_hunyuan3d_dit_monolithic_cuda_graph_replay_and_cleanup(
+    single_process_model_parallel, monkeypatch
+) -> None:
     if torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("SM100+ monolithic DiT graph test")
 
     torch.manual_seed(6)
-    import socket
-
-    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-        maybe_init_distributed_environment_and_model_parallel,
-    )
-    from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
-        set_fa_ver,
-    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
     from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
-    set_fa_ver(4)
-
-    if not torch.distributed.is_initialized():
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        maybe_init_distributed_environment_and_model_parallel(
-            1, 1, distributed_init_method=f"tcp://127.0.0.1:{port}"
-        )
-
+    monkeypatch.setattr(flash_attn, "fa_ver", 4)
     cfg = Hunyuan3DDiTConfig()
     cfg.arch_config.in_channels = 16
     cfg.arch_config.context_in_dim = 64
@@ -310,22 +295,25 @@ def test_hunyuan3d_dit_monolithic_cuda_graph_replay_and_cleanup() -> None:
     cond = torch.randn((2, 16, 64), device="cuda", dtype=torch.float16)
     guidance = torch.tensor([6.0, 6.0], device="cuda", dtype=torch.float16)
 
+    def run(x, timestep):
+        # Replay writes into the same output buffer.
+        return dit(x, timestep, {"main": cond}, guidance=guidance).clone()
+
     with (
         torch.inference_mode(),
         set_forward_context(current_timestep=0, attn_metadata=None),
     ):
         with hunyuan3d_sm100_fast_path(False):
-            out_exact_a = dit(x1, t1, {"main": cond}, guidance=guidance).clone()
-            out_exact_b = dit(x1, t1, {"main": cond}, guidance=guidance).clone()
+            out_exact_a = run(x1, t1)
+            out_exact_b = run(x1, t1)
         assert torch.equal(out_exact_a, out_exact_b)
         assert len(dit._monolithic_graphs) == 0
 
         with hunyuan3d_sm100_fast_path(True):
-            # Call 1: warmup, Call 2: capture, Call 3: replay
-            y_warm = dit(x1, t1, {"main": cond}, guidance=guidance).clone()
-            y_cap = dit(x1, t1, {"main": cond}, guidance=guidance).clone()
-            y_rep1 = dit(x1, t1, {"main": cond}, guidance=guidance).clone()
-            y_rep2 = dit(x2, t2, {"main": cond}, guidance=guidance).clone()
+            y_warm = run(x1, t1)
+            y_cap = run(x1, t1)
+            y_rep1 = run(x1, t1)
+            y_rep2 = run(x2, t2)
 
         assert len(dit._monolithic_graphs) == 1
         assert torch.equal(y_cap, y_rep1)
