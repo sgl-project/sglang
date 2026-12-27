@@ -89,6 +89,8 @@ EMPTY_ENTRIES = (
     ("tp4", "w2", 8),
     ("tp4", "w2", 32),
     ("qwen4_tp1", "w13", 2048),
+    ("qwen4_tp4", "w13", 1),
+    ("qwen4_tp4", "w2", 1),
 )
 
 _needs_hip_triton_kernels = unittest.skipUnless(
