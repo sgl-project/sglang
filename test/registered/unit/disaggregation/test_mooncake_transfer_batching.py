@@ -279,6 +279,58 @@ class TestMooncakeTransferBatching(unittest.TestCase):
                 self.assertEqual(
                     _sync_batch_descriptor_bound(num_senders=num_senders), expected
                 )
+        self.assertEqual(
+            _sync_batch_descriptor_bound(num_senders=12, uses_tcp=False), 0
+        )
+
+    def test_rdma_keeps_single_submit_while_tcp_and_fallback_bound_batches(self):
+        import sys
+        import types
+
+        from sglang.srt.distributed.device_communicators import (
+            mooncake_transfer_engine as mte,
+        )
+
+        scattered = dict(
+            prefill_data_indices=(0, 2, 4, 6, 8), dst_data_indices=(10, 12, 14, 16, 18)
+        )
+        rdma_mgr = self._make_manager(
+            max_batch_descriptors=_sync_batch_descriptor_bound(
+                num_senders=12, uses_tcp=False
+            )
+        )
+        self.assertEqual(self._send(rdma_mgr, **scattered), 0)
+        self.assertEqual(rdma_mgr.engine.batch_transfer_sync.call_count, 1)
+
+        fake_pkg = types.ModuleType("mooncake")
+        fake_mod = types.ModuleType("mooncake.engine")
+        fake_mod.TransferEngine = lambda: SimpleNamespace(
+            initialize=lambda *_: 0, get_rpc_port=lambda: 15000
+        )
+        for env_over, ascend, usable_rdma, expected_tcp in (
+            ({"MOONCAKE_PROTOCOL": "rdma"}, False, True, False),
+            ({"MOONCAKE_PROTOCOL": "efa"}, False, False, False),
+            ({"MOONCAKE_PROTOCOL": "rdma"}, True, False, False),
+            ({"MOONCAKE_PROTOCOL": "tcp"}, False, True, True),
+            ({"MOONCAKE_PROTOCOL": "rdma", "MC_FORCE_TCP": "1"}, False, True, True),
+            ({"MOONCAKE_PROTOCOL": "rdma"}, False, False, True),
+        ):
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"mooncake": fake_pkg, "mooncake.engine": fake_mod},
+                ),
+                patch.dict(os.environ, env_over, clear=False),
+                envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.override(ascend),
+                patch.object(mte, "_has_usable_rdma_device", return_value=usable_rdma),
+                patch.object(mte, "get_free_port", return_value=12345),
+            ):
+                if "MC_FORCE_TCP" not in env_over:
+                    os.environ.pop("MC_FORCE_TCP", None)
+                engine = mte.MooncakeTransferEngine(
+                    hostname="127.0.0.1", gpu_id=0, ib_device="mlx5_0"
+                )
+                self.assertIs(engine.uses_tcp_transport(), expected_tcp)
 
     def test_pending_transport_result_is_not_success(self):
         manager = self._make_manager()

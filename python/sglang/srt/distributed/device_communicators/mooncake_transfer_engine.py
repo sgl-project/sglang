@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Set, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -48,6 +49,68 @@ def get_mooncake_tcp_queued_transfers_per_peer() -> int:
     ):
         return int(value)
     return _MOONCAKE_TCP_FALLBACK_ADMISSION_LIMIT
+
+
+_IB_SYSFS_PATH = "/sys/class/infiniband"
+
+
+def _ibverbs_openable_devices() -> Optional[Set[str]]:
+    try:
+        lib = ctypes.CDLL("libibverbs.so.1")
+    except OSError:
+        return None
+    lib.ibv_get_device_list.restype = ctypes.POINTER(ctypes.c_void_p)
+    lib.ibv_get_device_list.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    lib.ibv_get_device_name.restype = ctypes.c_char_p
+    lib.ibv_get_device_name.argtypes = [ctypes.c_void_p]
+    lib.ibv_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    num = ctypes.c_int(0)
+    devices = lib.ibv_get_device_list(ctypes.byref(num))
+    if not devices:
+        return set()
+    try:
+        return {lib.ibv_get_device_name(devices[i]).decode() for i in range(num.value)}
+    finally:
+        lib.ibv_free_device_list(devices)
+
+
+def _has_usable_rdma_device(device_name: Optional[str]) -> bool:
+    if not os.path.isdir(_IB_SYSFS_PATH):
+        return False
+    if device_name:
+        candidates = [d.strip() for d in device_name.split(",") if d.strip()]
+    else:
+        try:
+            candidates = os.listdir(_IB_SYSFS_PATH)
+        except OSError:
+            return False
+    if not candidates:
+        return False
+
+    active_candidates = []
+    for dev in candidates:
+        ports_dir = os.path.join(_IB_SYSFS_PATH, dev, "ports")
+        if not os.path.isdir(ports_dir):
+            continue
+        try:
+            ports = os.listdir(ports_dir)
+        except OSError:
+            continue
+        for port in ports:
+            try:
+                with open(
+                    os.path.join(ports_dir, port, "state"), encoding="utf-8"
+                ) as f:
+                    if "ACTIVE" in f.read().upper():
+                        active_candidates.append(dev)
+                        break
+            except OSError:
+                continue
+    if not active_candidates:
+        return False
+
+    openable = _ibverbs_openable_devices()
+    return bool(openable and any(dev in openable for dev in active_candidates))
 
 
 def parse_ib_device_config(
@@ -163,10 +226,13 @@ class MooncakeTransferEngine(KVTransferEngine):
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
         # in which case RDMA HCA selection is irrelevant; pass empty device.
-        if os.environ.get("MC_FORCE_TCP") == "1":
+        # not a knob: mirrors Mooncake C++ getenv() of MC_FORCE_TCP
+        force_tcp = os.environ.get("MC_FORCE_TCP") == "1"
+        if force_tcp:
             self.ib_device = ""
         else:
             self.ib_device = get_ib_devices_for_gpu(ib_device, self.gpu_id)
+        self._uses_tcp_transport = force_tcp
 
         self.initialize(
             hostname=self.hostname,
@@ -266,6 +332,16 @@ class MooncakeTransferEngine(KVTransferEngine):
             # MOONCAKE_PROTOCOL selects the transport (rdma | efa | tcp | ...).
             # Default is "rdma"; set MOONCAKE_PROTOCOL=efa on AWS EFA hardware.
             protocol = envs.MOONCAKE_PROTOCOL.get()
+        normalized_protocol = protocol.strip().lower()
+        # not a knob: mirrors Mooncake C++ getenv() of MC_FORCE_TCP
+        if os.environ.get("MC_FORCE_TCP") == "1" or normalized_protocol == "tcp":
+            self._uses_tcp_transport = True
+        elif normalized_protocol in ("ascend", "efa"):
+            self._uses_tcp_transport = False
+        elif normalized_protocol in ("", "rdma"):
+            self._uses_tcp_transport = not _has_usable_rdma_device(device_name)
+        else:
+            self._uses_tcp_transport = False
 
         def initialize_engine():
             # Ascend Direct reads the device context of the deadline thread.
@@ -359,6 +435,9 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def get_ib_device(self):
         return self.ib_device
+
+    def uses_tcp_transport(self) -> bool:
+        return self._uses_tcp_transport
 
 
 def init_mooncake_transfer_engine(

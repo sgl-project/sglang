@@ -203,6 +203,9 @@ class TentTransferEngine(KVTransferEngine):
         self.ib_device = ib_device
 
         config = _build_tent_config(hostname, ib_device, gpu_id)
+        self._uses_tcp_transport = bool(
+            config.get("transports", {}).get("tcp", {}).get("enable", False)
+        )
         with tempfile.NamedTemporaryFile(
             "w", prefix="sglang-tent-", suffix=".json", delete=False
         ) as f:
@@ -490,3 +493,6 @@ class TentTransferEngine(KVTransferEngine):
             polls += 1
             if polls > _SPIN_POLLS:
                 time.sleep(_POLL_SLEEP_S)
+
+    def uses_tcp_transport(self) -> bool:
+        return self._uses_tcp_transport

@@ -759,9 +759,12 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
         from types import SimpleNamespace
 
         from sglang.srt.disaggregation.kv_events import (
+            ZmqEventPublisher,
+            _bound_socket_hosts,
             gather_kv_events_dp_rank_hosts,
             resolve_kv_events_advertise_host,
         )
+        from sglang.srt.runtime_context import describe_kv_events_publisher
         from sglang.srt.server_args import ServerArgs
         from sglang.srt.utils.network import parse_peer_host_port
 
@@ -780,6 +783,43 @@ class TestMultiNodeKvEventsHostGather(CustomTestCase):
             self.assertIsNone(
                 resolve_kv_events_advertise_host("[fd00::1]:20000", endpoint_host="*")
             )
+            mixed_args = ServerArgs(
+                model_path="dummy",
+                attn_dp_size=2,
+                tp_size=4,
+                nnodes=2,
+                page_size=64,
+                kv_events_config=(
+                    '{"publisher": "zmq", "endpoint": "tcp://[::]:34720", '
+                    '"snapshot_endpoint": "tcp://*:34724"}'
+                ),
+                load_publish_endpoint="tcp://[::]:34724",
+            )
+            mixed_desc = describe_kv_events_publisher(mixed_args)
+            self.assertNotIn("load_endpoint_port_base", mixed_desc)
+            self.assertEqual(_bound_socket_hosts(mixed_args, mixed_desc), ("[::]", "*"))
+            self.assertIsNone(
+                resolve_kv_events_advertise_host(
+                    "[fd00::1]:20000",
+                    bound_hosts=_bound_socket_hosts(mixed_args, mixed_desc),
+                )
+            )
+            self.assertIsNone(
+                resolve_kv_events_advertise_host(
+                    "[fd00::1]:20000",
+                    bound_hosts=("[fd00::2]", "*"),
+                )
+            )
+
+        ipv6_pub = ZmqEventPublisher(
+            attn_dp_rank=0,
+            endpoint="inproc://kv-events-ipv6-snap-test",
+            snapshot_endpoint="tcp://[::1]:0",
+        )
+        try:
+            self.assertEqual(ipv6_pub._snapshot.getsockopt(zmq.IPV6), 1)
+        finally:
+            ipv6_pub.shutdown()
 
         args = ServerArgs(
             model_path="dummy",

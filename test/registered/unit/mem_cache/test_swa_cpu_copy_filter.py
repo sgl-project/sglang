@@ -43,6 +43,23 @@ class TestSWACpuCopyFilter(unittest.TestCase):
             expected = _rows(t)[row_mask]
             self.assertTrue(torch.equal(tensor, expected))
 
+    def test_filters_and_rechunks_single_tensor_mla_chunks(self):
+        chunks = [
+            [
+                torch.arange(6).reshape(3, 2),
+                torch.arange(6, 10).reshape(2, 2),
+            ]
+        ]
+        row_mask = torch.tensor([True, False, True, True, True])
+
+        filtered = filter_window_cpu_copy(
+            _window(chunk_size=3), swa_kv_cpu=chunks, row_mask=row_mask
+        )
+
+        self.assertEqual([len(c) for c in filtered[0]], [3, 1])
+        expected = torch.cat(chunks[0], dim=0)[row_mask]
+        self.assertTrue(torch.equal(torch.cat(filtered[0], dim=0), expected))
+
 
 class TestUnifiedSWATransfers(CustomTestCase):
     def test_offload_names_live_window_pages_by_owner_ids(self):

@@ -8,10 +8,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation.decode import CLIP_MAX_NEW_TOKEN, DecodePreallocQueue
+from sglang.srt.disaggregation.decode import (
+    CLIP_MAX_NEW_TOKEN,
+    DecodePreallocQueue,
+    _ReceiveScan,
+)
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocation_sizing import (
     decode_alloc_targets,
+    get_req_to_token_row_width,
     get_spec_decode_headroom,
 )
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
@@ -21,6 +26,10 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     decode_window_cap,
     decode_window_peak_tokens,
     window_retirement,
+)
+from sglang.srt.mem_cache.kv.sizing import (
+    DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES,
+    estimate_default_max_running_requests,
 )
 from sglang.srt.mem_cache.kv.storage import window_tail_len
 from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
@@ -82,7 +91,8 @@ def _queue(win_cap=4736, window=128, reserved=512, running=(), ev=0, ckpt=0, rep
     pkw = dict(bind_window_tails=True, tree_cache=tree, full_counters=True)
     pa = DecodePreallocator(rp, alloc, reserved, **pkw)
     sched = NS(running_batch=NS(reqs=list(running)), waiting_queue=[], last_batch=None)
-    sched.enable_hisparse, sched.tp_worker = False, NS(is_hybrid_swa=True)
+    sched.enable_hisparse, sched.enable_decode_hicache = False, False
+    sched.tp_worker = NS(is_hybrid_swa=True)
     q = _Q()
     q.token_to_kv_pool_allocator, q.req_to_token_pool, q.tree_cache = alloc, rp, tree
     q.num_reserved_decode_tokens, q.max_total_num_tokens = reserved, 200_000
@@ -195,6 +205,84 @@ def test_forward_cadence_retirement_matches_real_peak():
             req = _req("fwd", prompt=63)
             assert q.preallocator._window_admission_tokens(req, {})["swa"] >= peak
             assert not _admit(q, alloc, req)
+
+
+def test_short_requests_keep_bounded_peaks_and_scan_running_once():
+    with ExitStack() as s:
+        _ctx(s, algo=None, draft=0)
+        running = []
+        for i in range(16):
+            r = _req(f"run{i}", prompt=32, alloc=64)
+            r.sampling_params.max_new_tokens = 8
+            running.append(r)
+        q, alloc = _queue(win_cap=8192, window=4096, reserved=512, running=running)
+        alloc.adjust(-64 * len(running), -64 * len(running))
+
+        visits = 0
+        orig_state = q.preallocator._req_window_state
+
+        def counted_state(req, **kwargs):
+            nonlocal visits
+            if req.rid.startswith("run"):
+                visits += 1
+            return orig_state(req, **kwargs)
+
+        s.enter_context(
+            patch.object(q.preallocator, "_req_window_state", counted_state)
+        )
+        scan = _ReceiveScan(q)
+        assert visits == len(running)
+
+        for i in range(8):
+            inc = _req(f"short{i}", prompt=32)
+            inc.sampling_params.max_new_tokens = 8
+            assert scan.prepare(inc, will_match=False)
+            assert scan.admit(inc, 32, 0) is ReceiveStatus.READY
+            alloc.adjust(-64, -64)
+            inc.kv.kv_allocated_len, inc.kv.kv_committed_len = 64, 32
+            scan.record_take(0, req=inc)
+        assert visits == len(running)
+
+        long_req = _req("long_tail", prompt=32)
+        long_req.sampling_params.max_new_tokens = 32768
+        assert scan.admit(long_req, 32, 0) is ReceiveStatus.READY
+        alloc.adjust(-64, -64)
+        long_req.kv.kv_allocated_len, long_req.kv.kv_committed_len = 64, 32
+        scan.record_take(0, req=long_req)
+
+        second_long = _req("second_long", prompt=32)
+        second_long.sampling_params.max_new_tokens = 32768
+        assert scan.admit(second_long, 32, 0) is ReceiveStatus.NO_ROOM
+        assert visits == len(running)
+
+
+def test_long_context_request_table_budget_includes_padding_and_extra_slots():
+    with ExitStack() as s:
+        _ctx(s, algo=None, draft=0)
+        for ctx, extra_slots in (
+            (1_048_576, 0),
+            (1_048_576, 128),
+            (8_388_608, 0),
+            (8_388_608, 32),
+        ):
+            row_width = get_req_to_token_row_width(ctx)
+            running = estimate_default_max_running_requests(
+                token_capacity=16_777_216,
+                context_len=ctx,
+                req_to_token_row_width=row_width,
+                pre_alloc_rows=extra_slots,
+            )
+            physical_rows = running + extra_slots + 1
+            assert physical_rows * row_width * 4 <= DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES
+        assert (
+            estimate_default_max_running_requests(
+                token_capacity=1 << 30,
+                context_len=1 << 30,
+                req_to_token_row_width=(1 << 30) + 64,
+                pre_alloc_rows=128,
+            )
+            == 1
+        )
 
 
 if __name__ == "__main__":

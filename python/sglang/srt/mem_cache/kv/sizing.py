@@ -89,15 +89,33 @@ DEFAULT_MAX_RUNNING_REQUESTS_FLOOR = 2048
 DEFAULT_MAX_RUNNING_REQUESTS_CEIL = 4096
 DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES = 2 << 30
 DEFAULT_REQ_TO_TOKEN_CONTEXT_THRESHOLD = 262_144
-DEFAULT_MAX_RUNNING_REQUESTS_MIN_FLOOR = 128
 
 
-def estimate_default_max_running_requests(token_capacity: int, context_len: int) -> int:
+def _resolve_default_row_width(context_len: int, fallback_page_size: int = 1) -> int:
+    try:
+        from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
+
+        return max(context_len, get_req_to_token_row_width(context_len))
+    except (TypeError, ValueError, RuntimeError):
+        return context_len + max(1, fallback_page_size)
+
+
+def estimate_default_max_running_requests(
+    token_capacity: int,
+    context_len: int,
+    *,
+    req_to_token_row_width: Optional[int] = None,
+    pre_alloc_rows: int = 0,
+    rows_per_request: int = 1,
+    fallback_page_size: int = 1,
+) -> int:
     """Estimate default max_running_requests per DP worker.
 
-    Preserves the historic [2048, 4096] range up to 256K context (<= 2 GiB for
-    int32 req_to_token); above 256K, scales the default cap so req_to_token stays
-    within 2 GiB unless the user passes --max-running-requests explicitly.
+    Preserves the historic [2048, 4096] range up to 256K context; above 256K,
+    scales the default cap from the allocated int32 row width and physical row
+    count (including the index-0 padding row and PD extra slots) so req_to_token
+    stays within 2 GiB down to one running request unless --max-running-requests
+    is passed explicitly.
     """
     ctx = max(1, context_len)
     estimated = int(token_capacity / ctx * 512)
@@ -106,9 +124,14 @@ def estimate_default_max_running_requests(token_capacity: int, context_len: int)
             min(estimated, DEFAULT_MAX_RUNNING_REQUESTS_CEIL),
             DEFAULT_MAX_RUNNING_REQUESTS_FLOOR,
         )
+    if req_to_token_row_width is None:
+        row_width = _resolve_default_row_width(ctx, fallback_page_size)
+    else:
+        row_width = max(ctx, req_to_token_row_width)
+    max_physical_rows = DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES // (4 * row_width)
     budget_cap = max(
-        DEFAULT_MAX_RUNNING_REQUESTS_MIN_FLOOR,
-        DEFAULT_REQ_TO_TOKEN_BUDGET_BYTES // (4 * ctx),
+        1,
+        (max_physical_rows - max(0, pre_alloc_rows) - 1) // max(1, rows_per_request),
     )
     floor = min(DEFAULT_MAX_RUNNING_REQUESTS_FLOOR, budget_cap)
     ceil = min(DEFAULT_MAX_RUNNING_REQUESTS_CEIL, budget_cap)
@@ -123,7 +146,12 @@ def _request_estimate(plan, inp):
             tokens = inp.full_tokens
         else:
             tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
-        estimated = estimate_default_max_running_requests(tokens, inp.context_len or 1)
+        estimated = estimate_default_max_running_requests(
+            tokens,
+            inp.context_len or 1,
+            req_to_token_row_width=inp.req_to_token_row_width,
+            pre_alloc_rows=inp.pre_alloc_rows,
+        )
         running = max(1, min(tokens // 2, estimated))
     return running if inp.running_cap is None else min(running, inp.running_cap)
 

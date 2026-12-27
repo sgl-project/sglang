@@ -2235,7 +2235,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             return self.requested_max_running_requests_per_worker
 
         full_token = int(available_bytes / self.bytes_per_full_token)
-        estimated = estimate_default_max_running_requests(full_token, self.context_len)
+        pre_alloc_rows = (
+            self.disaggregation_decode_extra_slots
+            if self.disaggregation_mode == "decode"
+            else 0
+        )
+        estimated = estimate_default_max_running_requests(
+            full_token,
+            self.context_len,
+            pre_alloc_rows=pre_alloc_rows,
+            fallback_page_size=self.page_size,
+        )
         return min(estimated, full_token // 2)
 
     def _fixed_swa_bytes(self, max_running_requests: int) -> int:

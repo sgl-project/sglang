@@ -240,9 +240,11 @@ class _ReceiveScan:
     def __init__(self, queue: DecodePreallocQueue):
         self.queue = queue
         self.credit = queue.preallocator.running_credit(
-            queue.scheduler.running_batch.reqs
+            queue.scheduler.running_batch.reqs,
+            clip=CLIP_MAX_NEW_TOKEN,
         )
         self.restore_tokens = queue._hicache_pending_restore_tokens()
+        self._stats = _HostStagedAdmissionStats()
         self.device_count = 0
         self.remaining = float("inf")
         self._budget = None
@@ -253,6 +255,7 @@ class _ReceiveScan:
                 extra_reserved_reqs=self.device_count,
                 credit=self.credit,
                 restore_tokens=self.restore_tokens,
+                stats=self._stats,
             )
         return self._budget
 
@@ -278,10 +281,18 @@ class _ReceiveScan:
             clip=CLIP_MAX_NEW_TOKEN,
         )
 
-    def record_take(self, restore_tokens: int):
+    def record_take(self, restore_tokens: int, req: Optional[Req] = None):
         self.remaining -= 1
+        self.device_count += 1
         self._budget = None
         self.restore_tokens += restore_tokens
+        if self._stats.load is not None:
+            self.queue.preallocator.note_admitted(
+                self._stats.load,
+                req,
+                restore_tokens=restore_tokens,
+                clip=CLIP_MAX_NEW_TOKEN,
+            )
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -1266,7 +1277,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 break
 
             budget = self._admission_budget(
-                credit=None, extra_reserved_reqs=len(resumed_reqs)
+                credit=None,
+                extra_reserved_reqs=len(resumed_reqs),
+                extra_reqs=resumed_reqs,
             )
             if not self.preallocator.admit_resume(req, budget, clip=CLIP_MAX_NEW_TOKEN):
                 break
@@ -1698,7 +1711,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # No prefill sends this request's floors.
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
-            scan.record_take(total_prefix_len - prefix_len)
+            scan.record_take(total_prefix_len - prefix_len, req=decode_req.req)
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
             if self._defer_publish:
@@ -1744,7 +1757,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total_prefix_len=total_prefix_len,
                     fill_len=fill_len,
                 )
-            scan.device_count += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
@@ -2326,7 +2338,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return False
         req = decode_req.req
         if stats is None or stats.load is None:
-            credit = self.preallocator.running_credit(self.scheduler.running_batch.reqs)
+            credit = self.preallocator.running_credit(
+                self.scheduler.running_batch.reqs, clip=CLIP_MAX_NEW_TOKEN
+            )
             load = self._decode_load(credit=credit)
             if stats is not None:
                 stats.load = load
@@ -2336,7 +2350,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
-        load.active += 1
+        self.preallocator.note_admitted(load, req, clip=CLIP_MAX_NEW_TOKEN)
         return True
 
     def _host_destinations_quiescent(self) -> bool:
@@ -2400,17 +2414,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         *,
         credit: Optional[RunningCredit],
         extra_reserved_reqs: int = 0,
+        extra_reqs: Sequence[Req] = (),
         restore_tokens: int = 0,
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
-        transfers = sum(not r.host_staged for r in self.transfer_queue.queue.items())
+        transfers = [
+            r.req for r in self.transfer_queue.queue.items() if not r.host_staged
+        ]
+        waiting = tuple(self.scheduler.waiting_queue)
+        in_flight = (*transfers, *waiting, *extra_reqs)
+        prebuilt_reqs = self._prebuilt_reqs()
+        unattributed = max(0, extra_reserved_reqs - len(extra_reqs))
         return DecodeLoad(
-            active=len(running)
-            + transfers
-            + len(self.scheduler.waiting_queue)
-            + extra_reserved_reqs,
-            prebuilt=self._prebuilt_req_count(),
+            active=len(running) + len(in_flight) + unattributed,
+            prebuilt=len(prebuilt_reqs),
             running=running,
+            in_flight=in_flight,
+            prebuilt_reqs=prebuilt_reqs,
             retracted=self.retracted_queue if credit is not None else (),
             credit=credit,
             restore_tokens=restore_tokens,
@@ -2421,21 +2441,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         *,
         credit: Optional[RunningCredit],
         extra_reserved_reqs: int = 0,
+        extra_reqs: Sequence[Req] = (),
         restore_tokens: int = 0,
+        stats: Optional[_HostStagedAdmissionStats] = None,
     ) -> PreallocBudget:
-        load = self._decode_load(
-            credit=credit,
-            extra_reserved_reqs=extra_reserved_reqs,
-            restore_tokens=restore_tokens,
-        )
+        if stats is not None and stats.load is not None:
+            load = stats.load
+        else:
+            load = self._decode_load(
+                credit=credit,
+                extra_reserved_reqs=extra_reserved_reqs,
+                extra_reqs=extra_reqs,
+                restore_tokens=restore_tokens,
+            )
+            if stats is not None:
+                stats.load = load
         return self.preallocator.budget(load, clip=CLIP_MAX_NEW_TOKEN)
 
-    def _prebuilt_req_count(self) -> int:
+    def _prebuilt_reqs(self) -> Sequence[Req]:
         # A just-finished prebuilt batch is temporarily absent from every queue.
         last_batch = self.scheduler.last_batch
         if last_batch and last_batch.forward_mode.is_prebuilt():
-            return len(last_batch.reqs)
-        return 0
+            return last_batch.reqs
+        return ()
+
+    def _prebuilt_req_count(self) -> int:
+        return len(self._prebuilt_reqs())
 
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int

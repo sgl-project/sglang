@@ -1880,13 +1880,12 @@ def append_state_component(
 
 
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
-    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
-    # A pool wrapping the DSA pool beside recurrent state or a window sub-pool
-    # keeps the index cache in its full-attention sub-pool.
-    if not isinstance(pool, DSATokenToKVPool):
+    while isinstance(pool, (HybridLinearKVPool, BaseSWAKVPool)):
         pool = pool.full_kv_pool
-    if not pool.kpool_use_compress:
+    if not getattr(pool, "kpool_use_compress", False):
         return []
 
     pool_size = int(pool.index_kpool)

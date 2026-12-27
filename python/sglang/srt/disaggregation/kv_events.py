@@ -20,6 +20,7 @@ KV caching events
 import atexit
 import enum
 import hashlib
+import ipaddress
 import logging
 import os
 import queue
@@ -107,6 +108,50 @@ _IPV4_WILDCARD_HOSTS = frozenset({"*", "0.0.0.0"})
 _IPV6_WILDCARD_HOSTS = frozenset({"::", "[::]"})
 
 
+def _system_ipv6_v6only() -> bool:
+    try:
+        with open("/proc/sys/net/ipv6/bindv6only", encoding="utf-8") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def _parse_host_ip(
+    host: str,
+) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    raw = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    raw = raw.split("%", 1)[0].strip()
+    try:
+        return ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+
+
+def _socket_accepts_host(
+    bound_host: str,
+    addr: NetworkAddress,
+    *,
+    allow_loopback: bool,
+    ipv6_v6only: bool,
+) -> bool:
+    if bound_host in _IPV4_WILDCARD_HOSTS:
+        return not addr.is_ipv6
+    if bound_host in _IPV6_WILDCARD_HOSTS:
+        return addr.is_ipv6 or not ipv6_v6only
+    raw_bound = (
+        bound_host[1:-1]
+        if bound_host.startswith("[") and bound_host.endswith("]")
+        else bound_host
+    ).split("%", 1)[0]
+    if not allow_loopback and is_unreachable_host(raw_bound):
+        return False
+    bound_ip = _parse_host_ip(raw_bound)
+    addr_ip = _parse_host_ip(addr.host)
+    if bound_ip is not None and addr_ip is not None:
+        return bound_ip == addr_ip
+    return raw_bound == addr.host
+
+
 def _bound_socket_hosts(
     server_args: Any, descriptor: dict[str, Any]
 ) -> tuple[str, ...]:
@@ -125,10 +170,15 @@ def _bound_socket_hosts(
             replay = parse_advertisable_tcp(cfg.replay_endpoint)
             if replay is not None:
                 hosts.append(replay[0])
+        if "snapshot_endpoint_port_base" in descriptor:
+            snapshot = parse_advertisable_tcp(cfg.snapshot_endpoint)
+            if snapshot is not None:
+                hosts.append(snapshot[0])
         if "load_endpoint_port_base" in descriptor:
             load_range, _ = resolve_load_pub_range(
                 kv_endpoint=cfg.endpoint,
                 replay_endpoint=cfg.replay_endpoint,
+                snapshot_endpoint=cfg.snapshot_endpoint,
                 dp_size=descriptor["dp_size"],
                 load_publish_endpoint=resolved.load_publish_endpoint,
             )
@@ -151,11 +201,29 @@ def resolve_kv_events_advertise_host(
     can be determined.
     """
     active_hosts = bound_hosts or ((endpoint_host,) if endpoint_host else ())
-    requires_ipv4 = any(h in _IPV4_WILDCARD_HOSTS for h in active_hosts)
+    ipv6_v6only = _system_ipv6_v6only()
+    parsed_ips = [_parse_host_ip(h) for h in active_hosts]
+    requires_ipv4 = any(
+        h in _IPV4_WILDCARD_HOSTS
+        or (ip is not None and ip.version == 4 and h not in _IPV4_WILDCARD_HOSTS)
+        for h, ip in zip(active_hosts, parsed_ips)
+    )
+    requires_ipv6 = any(
+        (h in _IPV6_WILDCARD_HOSTS and ipv6_v6only)
+        or (ip is not None and ip.version == 6 and h not in _IPV6_WILDCARD_HOSTS)
+        for h, ip in zip(active_hosts, parsed_ips)
+    )
+    if requires_ipv4 and requires_ipv6:
+        logger.warning(
+            "kv-events: bound sockets %r mix incompatible IPv4 and IPv6 "
+            "endpoints; omitting shared advertise host",
+            active_hosts,
+        )
+        return None
     prefer_ipv6 = (
         bool(active_hosts)
         and not requires_ipv4
-        and all(h in _IPV6_WILDCARD_HOSTS for h in active_hosts)
+        and (requires_ipv6 or all(h in _IPV6_WILDCARD_HOSTS for h in active_hosts))
     )
     allow_loopback = False
     if dist_init_addr:
@@ -186,11 +254,16 @@ def resolve_kv_events_advertise_host(
     addr = NetworkAddress(raw, 0)
     if not allow_loopback and is_unreachable_host(addr.host):
         return None
-    if requires_ipv4 and addr.is_ipv6:
+    if not all(
+        _socket_accepts_host(
+            h, addr, allow_loopback=allow_loopback, ipv6_v6only=ipv6_v6only
+        )
+        for h in active_hosts
+    ):
         logger.warning(
-            "kv-events: resolved IPv6 host %r while bound sockets %r include "
-            "IPv4-only wildcard binds; set SGLANG_HOST_IP to an IPv4 address "
-            "or bind all ZMQ endpoints to tcp://[::]:<port>",
+            "kv-events: resolved host %r is incompatible with bound sockets "
+            "%r; set SGLANG_HOST_IP or bind all ZMQ endpoints to a shared "
+            "address family",
             addr.host,
             active_hosts,
         )
@@ -1421,6 +1494,8 @@ class ZmqEventPublisher(EventPublisher):
             return
         self._snapshot = self._ctx.socket(zmq.ROUTER)
         self._snapshot.setsockopt(zmq.ROUTER_MANDATORY, 1)
+        if is_zmq_endpoint_ipv6(self._snapshot_endpoint):
+            self._snapshot.setsockopt(zmq.IPV6, 1)
         # Few chunks wait in the socket per client: a client that does not
         # read keeps its snapshot pending (at most MAX_PENDING_SNAPSHOTS) until
         # the idle timeout, instead of parking all of it in zmq.

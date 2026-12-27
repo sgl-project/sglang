@@ -273,9 +273,11 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
-def _sync_batch_descriptor_bound(*, num_senders: int) -> int:
-    # Concurrent senders split one peer's Mooncake TCP queue; never 0, which
-    # max_transfer_batch_descriptors reads as unbounded.
+def _sync_batch_descriptor_bound(*, num_senders: int, uses_tcp: bool = True) -> int:
+    if not uses_tcp:
+        return 0
+    # Concurrent senders split one peer's Mooncake TCP queue; never 0 on TCP,
+    # which max_transfer_batch_descriptors reads as unbounded.
     return max(1, get_mooncake_tcp_queued_transfers_per_peer() // num_senders)
 
 
@@ -428,8 +430,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
             # At most this many threads send at once: the workers or their executors.
+            uses_tcp = bool(
+                self.engine is not None and self.engine.uses_tcp_transport() is True
+            )
             self.max_transfer_batch_descriptors = _sync_batch_descriptor_bound(
-                num_senders=transfer_thread_pool_size
+                num_senders=transfer_thread_pool_size,
+                uses_tcp=uses_tcp,
             )
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
             self.transfer_queues: List[FastQueue] = [
