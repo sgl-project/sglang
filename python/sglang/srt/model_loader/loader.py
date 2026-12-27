@@ -1377,11 +1377,18 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
-        is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
-        if is_mxfp8:
+        quant_name = quant_config.get_name() if quant_config is not None else None
+        if quant_name in ("mxfp8", "modelopt_mixed"):
             weights = (
                 (
-                    f"{name}_inv" if name.endswith(".weight_scale") else name,
+                    (
+                        f"{name}_inv"
+                        if name.endswith(".weight_scale")
+                        and (
+                            quant_name == "mxfp8" or loaded_weight.dtype == torch.uint8
+                        )
+                        else name
+                    ),
                     loaded_weight,
                 )
                 for name, loaded_weight in weights

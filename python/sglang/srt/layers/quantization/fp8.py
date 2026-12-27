@@ -2862,7 +2862,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.is_shuffled = True
                 layer.w2_weight.is_shuffled = True
                 layer._aiter_gate_up_interleaved = False
-            return
+            if not _is_cuda:
+                return
         elif self.use_mxfp8 and get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers.moe.mega_moe import build_mega_moe_experts_weights
 
@@ -4049,7 +4050,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         w2_weight = layer.w2_weight
 
         if self.block_quant:
-            block_shape = self.quant_config.weight_block_size
+            block_shape = self.weight_block_size
             w13_scale = layer.w13_weight_scale_inv
             w2_scale = layer.w2_weight_scale_inv
         else:

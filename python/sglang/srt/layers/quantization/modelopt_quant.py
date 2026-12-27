@@ -1026,13 +1026,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             packed_modules_mapping=packed_modules_mapping,
             use_mxfp8=True,
         )
-        # On CUDA GPUs other than Blackwell no dense GEMM takes 1x32 MXFP8 scales
-        # (DeepGEMM asserts on them on Hopper), so dense MXFP8 layers are
-        # converted to block-FP8 [128,128] at load. MoE keeps the MXFP8 config.
         mxfp8_linear_config = mxfp8_config
         if is_cuda() and not get_platform().is_blackwell:
             mxfp8_linear_config = copy.copy(mxfp8_config)
             mxfp8_linear_config.convert_mxfp8_to_block_fp8 = True
+        if is_cuda() and not get_platform().is_sm100:
+            mxfp8_config = copy.copy(mxfp8_config)
+            mxfp8_config.convert_mxfp8_to_block_fp8 = True
         # Block-FP8 (FP8_PB_WO / FP8_BLOCK_SCALES): fp8 weight with a per-block
         # weight_scale_inv; the block size comes from the checkpoint's
         # group_size (128 by default). One config serves Linear and FusedMoE.
