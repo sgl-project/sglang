@@ -500,6 +500,59 @@ async fn minimax_m31_count_tokens_matches_generation_effort() {
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_anthropic_error(&body, "invalid_request_error");
         }
+
+        for kwargs in [
+            None,
+            Some(json!({"thinking_mode": "adaptive"})),
+            Some(Value::Null),
+        ] {
+            for path in ["/v1/messages/count_tokens", "/v1/messages"] {
+                mock.captured.lock().unwrap().last_body = None;
+                let mut req = json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking": {"type": "disabled"},
+                });
+                if path == "/v1/messages" {
+                    req["max_tokens"] = 16.into();
+                }
+                if let Some(kwargs) = &kwargs {
+                    req["chat_template_kwargs"] = kwargs.clone();
+                }
+                let (status, _, body) = post(ctx.clone(), path, req).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{model} {path} kwargs={kwargs:?}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                assert_anthropic_error(&body, "invalid_request_error");
+                assert!(
+                    captured(&mock).is_none(),
+                    "{model} {path} must not reach the worker"
+                );
+            }
+        }
+    }
+
+    for kind in ["enabled", "adaptive"] {
+        let mut req = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": kind},
+        });
+        let (status, _, body) = post(ctx.clone(), "/v1/messages/count_tokens", req.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        mock.captured.lock().unwrap().last_body = None;
+        req["max_tokens"] = 16.into();
+        let (status, _, body) = post(ctx.clone(), "/v1/messages", req).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let sent = captured(&mock).unwrap();
+        assert!(sent.get("thinking").is_none(), "{kind}: {sent}");
+        assert!(
+            sent["chat_template_kwargs"].get("thinking_mode").is_none(),
+            "{kind}: {sent}"
+        );
     }
 }
 
