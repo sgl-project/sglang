@@ -8,7 +8,7 @@ from sglang.srt.hardware_backend.npu import disaggregation
 from sglang.srt.hardware_backend.npu.attention import dsa_index_k
 from sglang.srt.mem_cache import kv_cache_configurator
 from sglang.srt.model_executor import model_runner
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.pool_configurator_fixtures import make_model_runner
 
@@ -17,16 +17,27 @@ register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 class TestNpuDcpIndexK(unittest.TestCase):
     @patch.object(kv_cache_configurator, "_is_npu", True)
-    def _pool(self, dcp_size, *, rank=0, is_draft=False):
+    def _pool(
+        self, dcp_size, *, rank=0, is_draft=False, indexer_dtype=None, role="null"
+    ):
         runner = make_model_runner(
-            self, num_layers=2, page_size=128, use_mla_backend=True
+            self,
+            num_layers=2,
+            page_size=128,
+            use_mla_backend=True,
+            disaggregation_mode=role,
         )
         runner.pp_group.world_size = runner.pp_size
+        runner.device = "cpu"
+        runner.kv_cache_dtype = torch.bfloat16
         runner.is_draft_worker = is_draft
         hf_config = runner.model_config.hf_config
         hf_config.architectures = ["KimiK31ForConditionalGeneration"]
         hf_config.index_topk = 2048
+        hf_config.index_head_dim = 128
+        hf_config.indexer_types = ["full", "shared"]
         with (
+            get_model().override(indexer_kv_cache_dtype=indexer_dtype),
             get_parallel().override(
                 attn_dcp_size=dcp_size,
                 attn_dcp_rank=rank,
@@ -35,21 +46,46 @@ class TestNpuDcpIndexK(unittest.TestCase):
             patch.object(model_runner, "is_post_capture_kv_active", return_value=False),
         ):
             model_runner.ModelRunner.init_kv_cache_configurator(runner)
-            pool_class = runner.kv_cache_configurator._hybrid_full_attention_pool_class(
-                mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
-            )
-            return pool_class(
-                size=256,
-                page_size=128,
-                kv_lora_rank=512,
-                dtype=torch.bfloat16,
-                qk_rope_head_dim=64,
-                layer_num=2,
-                device="cpu",
-                index_head_dim=128,
-                enable_memory_saver=False,
-                skip_topk_layers=[False, True],
-            )
+            cfg = runner.kv_cache_configurator
+            cfg.mambaish_config = SimpleNamespace(full_attention_layer_ids=[0, 1])
+            return cfg._build_hybrid_linear_kv_pool(
+                max_total_num_tokens=256,
+                req_to_token_pool=None,
+                state_pool=None,
+                mha_pool_class=object,
+                mla_pool_class=object,
+                dsa_pool_class=object,
+            ).full_kv_pool
+
+    def test_hybrid_pool_indexer_dtype(self):
+        for recipe, dtype, width, scale_dtype, scales_per_token in (
+            (None, torch.bfloat16, 128, None, 0),
+            ("int8", torch.int8, 128, torch.float16, 1),
+            ("fp8_e4m3", torch.float8_e4m3fn, 128, torch.float32, 1),
+            ("mxfp8", torch.float8_e4m3fn, 128, torch.uint8, 4),
+            ("fp4_e2m1", torch.uint8, 64, torch.uint8, 4),
+        ):
+            with self.subTest(recipe=recipe):
+                if recipe == "fp4_e2m1" and not hasattr(torch, "float4_e2m1fn_x2"):
+                    self.skipTest("MXFP4 requires torch.float4_e2m1fn_x2")
+                pool = self._pool(1, indexer_dtype=recipe)
+                self.assertEqual(pool.k_buffer.dtype, torch.bfloat16)
+                self.assertEqual(pool.index_k_buffer.dtype, dtype)
+                self.assertEqual(pool.index_k_buffer.shape[-1], width)
+                if scale_dtype is None:
+                    self.assertIsNone(pool.index_k_scale_buffer)
+                else:
+                    scales = pool.index_k_scale_buffer[0, 0, 0]
+                    self.assertEqual(scales.dtype, scale_dtype)
+                    self.assertEqual(scales.numel(), scales_per_token)
+
+    def test_quantized_index_k_rejects_layouts_missing_scales(self):
+        for dcp, role in ((2, "null"), (1, "prefill"), (1, "decode")):
+            with (
+                self.subTest(dcp=dcp, role=role),
+                self.assertRaisesRegex(ValueError, "indexer scales"),
+            ):
+                self._pool(dcp, role=role, indexer_dtype="int8")
 
     def test_kimi_k31_target_pool_follows_mla_kv_layout(self):
         # P1 and D2 register the same buffers, but only D2 shards Index-K.

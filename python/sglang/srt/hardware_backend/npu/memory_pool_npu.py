@@ -2134,6 +2134,7 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         enable_index_k_sharding: bool = False,
+        indexer_quant_mode: Optional[int] = None,
     ):
         # Accepted for signature compatibility with the in-tree DSATokenToKVPool
         # contract; the NPU indexer kernels manage fp8 latent + fp32 per-tile
@@ -2151,6 +2152,14 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             enable_index_k_sharding and get_parallel().attn_dcp_size > 1
         )
         self.pd_index_k_with_kv = enable_index_k_sharding and unquantized_kv
+        if indexer_quant_mode is not None and (
+            self.shard_index_k
+            or (self.pd_index_k_with_kv and get_disagg().disaggregation_mode != "null")
+        ):
+            raise ValueError(
+                "Kimi K3.1 Index-K sharding and PD transfer do not carry "
+                "indexer scales. Disable --indexer-kv-cache-dtype for this layout."
+            )
         if skip_topk_layers is None:
             # Default (and draft-worker) pools index every full-attention layer.
             indexer_layer_ids = None
@@ -2172,6 +2181,7 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             index_head_dim=index_head_dim,
             index_page_size=page_size // index_kpool,
             indexer_layer_ids=indexer_layer_ids,
+            indexer_quant_mode=indexer_quant_mode,
             kv_cache_dim=kv_cache_dim,
             index_kpool=index_kpool,
             index_kpool_compress=index_kpool_compress,
