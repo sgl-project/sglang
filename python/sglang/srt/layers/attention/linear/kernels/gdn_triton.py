@@ -301,6 +301,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         self._opt_gdn_head_v = int(v.shape[-1])
         if (
             inplace_update
+            and kwargs.get("use_initial_state", True)
             and use_qk_l2norm_in_kernel
             and out is None
             and kwargs.get("chunk_indices") is None
