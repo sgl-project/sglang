@@ -34,7 +34,6 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     KimiK3DeferredPreprocessing,
-    materialize_kimi_k3_deferred_group,
 )
 from sglang.srt.multimodal.transport.host_copy import (
     MIN_STAGED_H2D_BYTES,
@@ -105,6 +104,10 @@ class DeferredTorchvisionResizeSpec:
     @property
     def output_shape(self) -> tuple[int, int]:
         return self.num_patches, self.patch_dim
+
+    def cache_size_items(self) -> tuple[Any, ...]:
+        """Expose owned LUT payload to ``estimate_cache_size_bytes``."""
+        return (self.lut_bytes, self.resample_filter, self.layout)
 
 
 @dataclass(frozen=True)
@@ -305,9 +308,9 @@ def materialize_deferred_torchvision_into(
 ) -> None:
     """Materialize one staged ``uint8`` RGB image directly into ``out`` on CUDA.
 
-    Allocates at most one single-image GPU raw buffer (and one single-image
-    float32 temporary only when ``out.dtype`` differs from ``mm.resize_rgb``'s
-    native output dtype), freeing both before returning.
+    Writes directly into ``out`` for contiguous ``float32`` / ``bfloat16`` /
+    ``float16`` (normalized) or ``uint8`` (unnormalized) targets, allocating at
+    most one single-image GPU raw buffer and freeing it before returning.
     """
     expected_shape = spec.output_shape
     if out.ndim != 2 or tuple(out.shape) != expected_shape:
@@ -326,11 +329,15 @@ def materialize_deferred_torchvision_into(
     gpu_raw = _copy_raw_pixels_to_device(raw_pixels, out.device)
     hwc = _as_hwc_uint8_rgb(gpu_raw, spec.layout)
     lut = _decode_lut_cpu(spec.lut_bytes)
-    kernel_dtype = torch.uint8 if lut is None else torch.float32
+    direct_dtypes = (
+        (torch.uint8,)
+        if lut is None
+        else (torch.float32, torch.bfloat16, torch.float16)
+    )
     patches = (spec.patch_size, spec.merge_size, spec.temporal_patch_size)
     resize_rgb = get_kernel("mm.resize_rgb")
 
-    if out.dtype == kernel_dtype and out.is_contiguous():
+    if out.dtype in direct_dtypes and out.is_contiguous():
         resize_rgb(
             hwc,
             spec.height,
@@ -343,6 +350,7 @@ def materialize_deferred_torchvision_into(
             out=out,
         )
     else:
+        kernel_dtype = torch.uint8 if lut is None else torch.float32
         tmp = torch.empty(expected_shape, dtype=kernel_dtype, device=out.device)
         resize_rgb(
             hwc,
@@ -366,8 +374,6 @@ def materialize_deferred_image_feature(
     feature: Optional[torch.Tensor] = None,
     device: torch.device,
     dtype: torch.dtype,
-    patch_size: Optional[int] = None,
-    encoder_image_processor: Any = None,
 ) -> torch.Tensor:
     """Materialize one deferred ``MultimodalDataItem`` onto ``device`` in ``dtype``."""
     spec = get_deferred_image_spec(item)
@@ -387,24 +393,5 @@ def materialize_deferred_image_feature(
         patches = materialize_image_gpu(gpu_raw, spec.to_plan())
         del gpu_raw
         return patches.to(dtype)
-
-    if isinstance(spec, KimiK3DeferredPreprocessing):
-        if patch_size is None:
-            raise ValueError(
-                "patch_size is required to materialize a Kimi-K3 deferred item"
-            )
-        grid = item.model_specific_data.get("image_grid_thw")
-        if grid is None:
-            grid = item.model_specific_data["grid_thws"]
-        expected_grids = torch.as_tensor(grid, dtype=torch.int64).cpu().reshape(-1, 3)
-        pixel_values = materialize_kimi_k3_deferred_group(
-            [item],
-            [spec],
-            expected_grids=expected_grids,
-            patch_size=patch_size,
-            device=device,
-            encoder_image_processor=encoder_image_processor,
-        )
-        return pixel_values.to(device=device, dtype=dtype)
 
     raise TypeError(f"Unsupported deferred image preprocessing spec: {type(spec)}")

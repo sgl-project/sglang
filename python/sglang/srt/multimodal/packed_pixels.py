@@ -30,7 +30,11 @@ from sglang.srt.multimodal.deferred_image_preprocess import (
     get_deferred_torchvision_spec,
     materialize_deferred_torchvision_into,
 )
-from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
+from sglang.srt.multimodal.mm_utils import (
+    materialize_multimodal_features,
+    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
+)
 from sglang.srt.multimodal.transport.host_copy import (
     MIN_STAGED_H2D_BYTES,
     copy_to_device,
@@ -562,3 +566,36 @@ def materialize_pixel_features(
             copy_to_device(dst=dst, src=feature)
         offset += length
     return output
+
+
+def run_dp_sharded_pixel_vision_model(
+    items: Sequence[Any],
+    vision_model: torch.nn.Module,
+    grid_thw: torch.Tensor,
+    *,
+    rope_type: str = "rope_3d",
+) -> torch.Tensor:
+    """Run DP-sharded M-RoPE vision encoding for item-per-grid or bundled plain inputs."""
+    grid_thw_list = grid_thw.tolist()
+    if len(items) == len(grid_thw_list):
+        return run_dp_sharded_vision_model_on_items(
+            items,
+            vision_model,
+            grid_thw_list,
+            rope_type=rope_type,
+            load_local_pixel_values=lambda indices: materialize_pixel_features(
+                [items[idx] for idx in indices],
+                device=vision_model.device,
+                dtype=vision_model.dtype,
+            ),
+            pixel_values_device=vision_model.device,
+            pixel_values_dtype=vision_model.dtype,
+        )
+    # Encoder-only disaggregation can bundle multiple grids' patches into one
+    # plain MultimodalDataItem; preserve patch-offset slicing for bundled inputs.
+    pixel_values = materialize_pixel_features(
+        items, device=vision_model.device, dtype=vision_model.dtype
+    )
+    return run_dp_sharded_mrope_vision_model(
+        vision_model, pixel_values, grid_thw_list, rope_type=rope_type
+    )

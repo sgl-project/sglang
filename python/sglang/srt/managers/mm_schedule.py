@@ -15,6 +15,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.cache.digest import structured_digest
+from sglang.srt.multimodal.deferred_image_preprocess import (
+    has_deferred_image_preprocess,
+)
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -294,10 +297,16 @@ def _move_items_to_device(
 ) -> None:
     """Wait for feature readiness and upload unless the encoder defers the move."""
     defer_move = _can_skip_pre_embed_feature_move(data_embedding_func)
+    has_deferred_cpu = any(
+        isinstance(item.feature, torch.Tensor)
+        and item.feature.is_cpu
+        and has_deferred_image_preprocess(item)
+        for item in items
+    )
     if host_offload_event is not None and any(
         isinstance(item.feature, torch.Tensor) and item.feature.is_cpu for item in items
     ):
-        if defer_move or device.type != "cuda":
+        if defer_move or has_deferred_cpu or device.type != "cuda":
             # Deferred encoders can read CPU subsets of a mixed-device batch.
             host_offload_event.synchronize()
         else:
@@ -305,7 +314,11 @@ def _move_items_to_device(
     if defer_move:
         return
     for item in items:
-        if isinstance(item.feature, torch.Tensor) and item.feature.device != device:
+        if (
+            isinstance(item.feature, torch.Tensor)
+            and item.feature.device != device
+            and not has_deferred_image_preprocess(item)
+        ):
             item.feature = item.feature.to(device, non_blocking=True)
 
 

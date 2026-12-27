@@ -156,9 +156,11 @@ from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
-    run_dp_sharded_vision_model_on_items,
 )
-from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
+from sglang.srt.multimodal.packed_pixels import (
+    materialize_pixel_features,
+    run_dp_sharded_pixel_vision_model,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
@@ -2156,18 +2158,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
         if self.use_data_parallel:
-            return run_dp_sharded_vision_model_on_items(
-                items,
-                self.visual,
-                image_grid_thw.tolist(),
-                rope_type="rope_3d",
-                load_local_pixel_values=lambda indices: materialize_pixel_features(
-                    [items[idx] for idx in indices],
-                    device=self.visual.device,
-                    dtype=self.visual.dtype,
-                ),
-                pixel_values_device=self.visual.device,
-                pixel_values_dtype=self.visual.dtype,
+            return run_dp_sharded_pixel_vision_model(
+                items, self.visual, image_grid_thw, rope_type="rope_3d"
             )
         pixel_values = materialize_pixel_features(
             items, device=self.visual.device, dtype=self.visual.dtype

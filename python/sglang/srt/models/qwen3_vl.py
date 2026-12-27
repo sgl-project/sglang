@@ -86,6 +86,7 @@ from sglang.srt.multimodal.deferred_image_preprocess import (
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
+    run_dp_sharded_mrope_vision_model,
     run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -1591,14 +1592,21 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
-            return run_dp_sharded_vision_model_on_items(
-                items,
-                self.visual,
-                grid_thw.tolist(),
-                rope_type="rope_3d",
-                load_local_pixel_values=partial(self._materialize_visual_items, items),
-                pixel_values_device=self.visual.device,
-                pixel_values_dtype=self.visual.dtype,
+            if len(items) == grid_thw.shape[0]:
+                return run_dp_sharded_vision_model_on_items(
+                    items,
+                    self.visual,
+                    grid_thw.tolist(),
+                    rope_type="rope_3d",
+                    load_local_pixel_values=partial(
+                        self._materialize_visual_items, items
+                    ),
+                    pixel_values_device=self.visual.device,
+                    pixel_values_dtype=self.visual.dtype,
+                )
+            pixel_values = self._materialize_visual_items(items, range(len(items)))
+            return run_dp_sharded_mrope_vision_model(
+                self.visual, pixel_values, grid_thw.tolist(), rope_type="rope_3d"
             )
         pixel_values, borrowed_items, packed_ready = self._materialize_visual_items(
             items, range(len(items)), preserve_for_reprefill=True

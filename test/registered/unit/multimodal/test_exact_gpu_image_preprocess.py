@@ -242,7 +242,7 @@ class TestExactGpuImagePreprocess(CustomTestCase):
         for name in _CONFIGS:
             exact = _exact_image_processor(name)
             for resample in (Image.Resampling.BICUBIC, Image.Resampling.BILINEAR):
-                for dtype in (torch.float32, torch.bfloat16):
+                for dtype in (torch.float32, torch.bfloat16, torch.float16):
                     options = dict(return_tensors="pt", resample=resample)
                     batch = list(images.values())
                     planned = plan_deferred_exact_gpu_images(
