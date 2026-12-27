@@ -226,10 +226,15 @@ pub(super) async fn chat(
     }
     // Failures before the first frame answer unary even for a stream: Python
     // awaits the first chunk before it starts the stream.
-    let (requests, is_batch) = match generate_requests(state, generate) {
+    let (mut requests, is_batch) = match generate_requests(state, generate) {
         Ok(requests) => requests,
         Err((code, message, _)) => return Some(error_response(code, &message)),
     };
+    if choices_per_prompt > 1 {
+        for (sample_index, request) in requests.iter_mut().enumerate() {
+            request.sampling_params = request.sampling_params.for_sample(sample_index);
+        }
+    }
     let timing = RequestTiming::new();
     let request_states: Vec<RequestState> = requests
         .iter()
@@ -1052,7 +1057,9 @@ mod tests {
             Some(tokenizer()),
             move |request| {
                 if let RequestKind::Generate(req) = &request.kind {
-                    seen.lock().unwrap().push(req.bootstrap_room);
+                    seen.lock()
+                        .unwrap()
+                        .push((req.bootstrap_room, req.sampling_params.sampling_seed));
                 }
                 chunk(request.rid.as_str(), "ok", true)
             },
@@ -1068,6 +1075,7 @@ mod tests {
                     "model": "model",
                     "messages": [{"role": "user", "content": "hi"}],
                     "n": 2,
+                    "seed": 42,
                     "bootstrap_host": "10.0.0.1",
                     "bootstrap_room": room_json,
                 }),
@@ -1076,7 +1084,10 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(
                 *rooms.lock().unwrap(),
-                vec![Some(100), Some(7826182628348269668)]
+                vec![
+                    (Some(100), Some(42)),
+                    (Some(7826182628348269668), Some(-7046029254386353089)),
+                ]
             );
         }
 

@@ -467,12 +467,17 @@ def needs_pd_kv_handshake(
 
 
 def validate_pd_parallel_sample_rooms(
-    obj: GenerateReqInput,
+    obj: Any,
     *,
     disaggregation_mode: DisaggregationMode,
 ) -> None:
-    if obj.parallel_sample_num <= 1 or not needs_pd_kv_handshake(
-        "", disaggregation_mode=disaggregation_mode
+    if disaggregation_mode == DisaggregationMode.NULL:
+        return
+    parallel_sample_num = getattr(obj, "parallel_sample_num", 1) or 1
+    if (
+        not isinstance(parallel_sample_num, int)
+        or parallel_sample_num <= 1
+        or not needs_pd_kv_handshake("", disaggregation_mode=disaggregation_mode)
     ):
         return
     parallel = get_parallel()
@@ -491,7 +496,7 @@ def validate_pd_parallel_sample_rooms(
             obj.bootstrap_host[prompt_index], disaggregation_mode=disaggregation_mode
         ):
             continue
-        for sample_index in range(obj.parallel_sample_num):
+        for sample_index in range(parallel_sample_num):
             room = obj.bootstrap_room[prompt_index + sample_index * obj.batch_size]
             if room is None:
                 continue

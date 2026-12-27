@@ -148,9 +148,7 @@ impl NormalizedPDRouting {
             == "follow_bootstrap_room";
         let force_query = std::env::var("SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK")
             .ok()
-            .is_some_and(|v| {
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            });
+            .is_some_and(|v| is_truthy_env_bool(&v));
         let pinned_dp_rank = (disagg_mode == DisaggregationMode::Prefill
             && dp_size > 1
             && follow_bootstrap_room
@@ -202,6 +200,14 @@ impl NormalizedPDRouting {
         }
         Ok(())
     }
+}
+
+/// Python `EnvBool.parse` truthy spellings (`python/sglang/srt/environ.py`).
+fn is_truthy_env_bool(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "y" | "on"
+    )
 }
 
 /// Python's router header override (`request_headers.py`), when enabled.
@@ -569,5 +575,12 @@ mod tests {
                 .unwrap_err()
                 .contains("bootstrap_room=0")
         );
+
+        for truthy in ["1", "true", "TRUE", "yes", "y", "Y", "on", "ON"] {
+            assert!(is_truthy_env_bool(truthy), "{truthy}");
+        }
+        for falsy in ["0", "false", "no", "n", "off", ""] {
+            assert!(!is_truthy_env_bool(falsy), "{falsy}");
+        }
     }
 }
