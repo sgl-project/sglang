@@ -9,6 +9,7 @@ import torch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -28,6 +29,7 @@ def make_configurator(*, is_hybrid_swa=False, is_draft_worker=False):
     configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
     configurator.is_hybrid_swa = is_hybrid_swa
     configurator.is_draft_worker = is_draft_worker
+    configurator.token_to_kv_pool = None
     configurator.use_mla_backend = False
     configurator.model_config = NS(hf_config=NS(architectures=["LlamaForCausalLM"]))
     return configurator
@@ -180,10 +182,13 @@ class TestDcpLogicalCapacity(CustomTestCase):
                 self.assertEqual(info[4:6], expected)
                 self.assertTrue(
                     budget.can_allocate_prefill(
-                        paged_input=budget.ceil_paged_tokens(info[5]) + page_size,
-                        extend_input_len=info[5],
-                        max_new_tokens=0,
-                        chunk_limit=None,
+                        budget.price(
+                            PrefillWrite(
+                                extend_input_len=info[5],
+                                max_new_tokens=0,
+                                chunk_limit=None,
+                            )
+                        )
                     )
                 )
 

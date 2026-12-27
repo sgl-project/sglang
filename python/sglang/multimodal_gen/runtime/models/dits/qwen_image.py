@@ -41,7 +41,7 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -82,14 +82,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
     is_nunchaku_available,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_gelu_input,
     apply_convrot_int8_shared_input,
     apply_convrot_int8_shared_input_out,
     convrot_int8_fuses_gelu_input,
     convrot_int8_shares_input,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
     apply_nvfp4_gemm_prequantized,
     shared_modelopt_fp8_scale,
@@ -98,7 +98,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -111,7 +111,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.utils import use_intel_amx_backend
+from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 _QWEN_NORM_OUT = BitExactFusionGate("Qwen-Image fused norm_out", per_signature=True)
@@ -155,7 +155,13 @@ def _qwen_norm_out(
         norm_out.norm.eps,
     )
     verified = sig in _QWEN_NORM_OUT_SIGS
-    if not verified and torch.cuda.is_current_stream_capturing():
+    if not verified and (
+        (
+            hidden_states.device.type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        )
+        or is_device_stream_capturing(hidden_states.device)
+    ):
         return (
             norm_out.norm(hidden_states) * (1 + scale)[:, None, :] + shift[:, None, :]
         )
@@ -316,6 +322,7 @@ def _qwen_modulation_cache_key(
         or torch.compiler.is_compiling()
         or is_in_breakable_cuda_graph()
         or (timestep.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(timestep.device)
     ):
         return None
 
@@ -1193,7 +1200,7 @@ class QwenImageCrossAttention(nn.Module):
         # The segmented pre-all-to-all emits Ulysses layout; K/V-gather takes
         # the join_seqs path and exchanges inside the attention instead.
         if sp_text_sharded and self.attn.sp_attention_mode == "ulysses":
-            from sglang.multimodal_gen.runtime.layers.usp import (
+            from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
                 _ipc_input_a2a_qkv_segmented,
             )
 

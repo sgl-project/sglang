@@ -97,6 +97,9 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.activation.softcap', "
         "'sglang.kernels.ops.activation.kimi_k3_situ_and_mul', "
         "'sglang.kernels.ops.quantization.sail_mxfp4', "
+        "'sglang.kernels.ops.mamba.mamba_state_scatter_triton', "
+        "'sglang.srt.hardware_backend.sail.kernels.kda', 'pla', "
+        "'sglang.srt.platforms', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
@@ -246,7 +249,6 @@ def test_reclassified_public_entry_points_are_inventoried():
         "attention.dllm_kv_pack",
         "attention.gemma_qkv_norm_rope",
         "attention.minicpm_sala.get_block_table",
-        "attention.fast_topk",
         "attention.dsa.kpool_topk_transform",
         "attention.dsa.indexer_k",
         "attention.dsv4.wo_a",
@@ -278,6 +280,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "activation.kimi_k3_situ_and_mul",
         "quantization.sail_mxfp4",
         "moe.gemma4_routing",
+        "moe.w4a16_expert_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",

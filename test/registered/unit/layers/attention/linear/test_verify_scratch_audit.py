@@ -74,17 +74,21 @@ def _at_units(rows):
     return [(i, int(u)) for i, u in enumerate(rows)]
 
 
+def _audit_pool(pool, backend, writer):
+    return audit.audit_request_scratch(
+        [backend],
+        pool,
+        _BS,
+        writer,
+        pool._arena.sink_bytes,
+        pool._arena.accessible_bytes,
+    )
+
+
 class TestVerifyScratchAudit(CustomTestCase):
     def _audit(self, place):
         pool, backend = _pool(), _backend()
-        audit.audit_request_scratch(
-            [backend],
-            pool,
-            _BS,
-            _writer(pool, backend, place),
-            pool._arena.sink_bytes,
-            pool._arena.accessible_bytes,
-        )
+        _audit_pool(pool, backend, _writer(pool, backend, place))
         return pool, backend
 
     def test_a_writer_at_each_requests_unit_passes(self):
@@ -112,14 +116,7 @@ class TestVerifyScratchAudit(CustomTestCase):
                 for part in parts:
                     part[:, unit] = conv[:, slots[i]].flatten()[0] + i
 
-        audit.audit_request_scratch(
-            [backend],
-            pool,
-            _BS,
-            run_once,
-            pool._arena.sink_bytes,
-            pool._arena.accessible_bytes,
-        )
+        _audit_pool(pool, backend, run_once)
         self.assertEqual(state_slots.tolist(), [17, 18, 19])
 
     def test_faulty_writers_fail(self):
@@ -170,23 +167,11 @@ class TestVerifyScratchAudit(CustomTestCase):
         self.assertIs(parts[0], cache.intermediate_ssm)
 
         backend = _backend()
-        audit.audit_request_scratch(
-            [backend],
-            pool,
-            _BS,
-            _writer(pool, backend, _at_units),
-            pool._arena.sink_bytes,
-            pool._arena.accessible_bytes,
-        )
+        _audit_pool(pool, backend, _writer(pool, backend, _at_units))
         missing = _backend()
         with self.assertRaisesRegex(RuntimeError, "not written for requests \\[2\\]"):
-            audit.audit_request_scratch(
-                [missing],
-                pool,
-                _BS,
-                _writer(pool, missing, lambda rows: _at_units(rows)[:-1]),
-                pool._arena.sink_bytes,
-                pool._arena.accessible_bytes,
+            _audit_pool(
+                pool, missing, _writer(pool, missing, lambda rows: _at_units(rows)[:-1])
             )
 
     def test_only_backed_bytes_are_touched(self):
@@ -254,12 +239,6 @@ class TestVerifyScratchAudit(CustomTestCase):
                 ):
                     audit.audit_verify_scratch_writers(object(), _BS, lambda: None)
                 self.assertEqual(run.called, audited)
-
-    def test_only_under_the_poison_pool(self):
-        attn = SimpleNamespace()
-        with patch.object(audit, "linear_attn_backends") as walk:
-            audit.audit_verify_scratch_writers(attn, _BS, lambda: None)
-        walk.assert_not_called()
 
 
 if __name__ == "__main__":

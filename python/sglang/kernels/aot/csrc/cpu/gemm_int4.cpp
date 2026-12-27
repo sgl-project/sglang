@@ -1,283 +1,413 @@
 #include <torch/all.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 #include "gemm.h"
 #include "vec.h"
+#include "workspace.h"
 
 namespace {
 
 constexpr int64_t BLOCK_M = block_size_m();
 constexpr int64_t BLOCK_N = block_size_n();
-// Symmetrically quantized int8 activations are shifted by +128 into uint8 for u8s8 VNNI/AMX.
-constexpr int32_t kActZp = 128;
+
+// Bit-exact scalar reference for VPMULHRSW((d << 8), m_g) saturated to int8.
+inline int8_t int4_fold_scalar(int32_t d, int16_t m_g) {
+  const int32_t a = d << 8;
+  const int32_t prod = a * static_cast<int32_t>(m_g);
+  const int32_t q = ((prod >> 14) + 1) >> 1;
+  return static_cast<int8_t>(std::clamp(q, -128, 127));
+}
 
 #if defined(CPU_CAPABILITY_AVX512)
-struct m256i_pair {
-  __m256i low;
-  __m256i high;
+#if defined(__AVX512VBMI__)
+alignas(64) constexpr uint8_t kZpExpandLo[64] = {
+    0,  0,  0,  0,  1,  1,  1,  1,  2,  2,  2,  2,  3,  3,  3,  3,  4,  4,  4,  4,  5,  5,
+    5,  5,  6,  6,  6,  6,  7,  7,  7,  7,  8,  8,  8,  8,  9,  9,  9,  9,  10, 10, 10, 10,
+    11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+};
+alignas(64) constexpr uint8_t kZpExpandHi[64] = {
+    16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 21, 21,
+    21, 21, 22, 22, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26,
+    27, 27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30, 31, 31, 31, 31,
+};
+#endif
+
+// Matches in-lane _mm512_unpacklo_epi8 / _mm512_unpackhi_epi8 + _mm512_packs_epi16 ordering.
+alignas(64) constexpr int16_t kMulIdxLo[32] = {
+    0, 0, 0, 0, 1, 1, 1, 1, 4, 4, 4, 4, 5, 5, 5, 5, 8, 8, 8, 8, 9, 9, 9, 9, 12, 12, 12, 12, 13, 13, 13, 13,
+};
+alignas(64) constexpr int16_t kMulIdxHi[32] = {
+    2, 2, 2, 2, 3, 3, 3, 3, 6, 6, 6, 6, 7, 7, 7, 7, 10, 10, 10, 10, 11, 11, 11, 11, 14, 14, 14, 14, 15, 15, 15, 15,
 };
 
-inline m256i_pair load_zps_4vnni(const int8_t* __restrict__ zps) {
-  __m256i vzps_low = _mm256_set1_epi64x(*reinterpret_cast<const long*>(zps));
-  __m256i vzps_high = _mm256_set1_epi64x(*reinterpret_cast<const long*>(zps + 8));
-  // Broadcast each byte 4x for VNNI4: [0..7]x4 -> [0,0,0,0, ..., 7,7,7,7]
-  __m256i shuffle_mask =
-      _mm256_set_epi8(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
-  return {_mm256_shuffle_epi8(vzps_low, shuffle_mask), _mm256_shuffle_epi8(vzps_high, shuffle_mask)};
-}
-
-inline m256i_pair load_uint4_as_int8(const uint8_t* __restrict__ qB) {
-  __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qB));
-  const __m256i low_mask = _mm256_set1_epi8(0x0f);
-  __m256i low = _mm256_and_si256(packed, low_mask);
-  __m256i high = _mm256_and_si256(_mm256_srli_epi16(packed, 4), low_mask);
-  return {low, high};
-}
-
-inline __m512i combine_m256i(m256i_pair pair) {
-  return _mm512_inserti64x4(_mm512_castsi256_si512(pair.low), pair.high, 1);
-}
-
-template <int64_t N, int64_t ldb>
-void _dequant_weight_zp_only(const uint8_t* __restrict__ B, int8_t* dqB, const int8_t* __restrict__ qzeros, int64_t K) {
-  // B layout: [K / 4, N / 2, 4] (2 int4 lanes per byte), dqB layout: [K / 4, N, 4]
-#pragma GCC unroll 2
-  for (int n = 0; n < N; n += 16) {
-    auto zps = load_zps_4vnni(&qzeros[n]);
-    for (int k = 0; k < K; k += 4) {
-      auto vb = load_uint4_as_int8(B + ldb * k + n / 2 * 4);
-      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dqB + N * k + n * 4), _mm256_sub_epi8(vb.low, zps.low));
-      _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dqB + N * k + (n + 8) * 4), _mm256_sub_epi8(vb.high, zps.high));
-    }
+template <bool is_sym>
+inline void load_int4_group_params_vnni4(
+    const int8_t* __restrict__ meta_g,
+    __m512i& vz0,
+    __m512i& vz1,
+    __m512i& vm0_lo,
+    __m512i& vm0_hi,
+    __m512i& vm1_lo,
+    __m512i& vm1_hi) {
+  if constexpr (!is_sym) {
+#if defined(__AVX512VBMI__)
+    __m512i z32 = _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(meta_g)));
+    vz0 = _mm512_permutexvar_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(kZpExpandLo)), z32);
+    vz1 = _mm512_permutexvar_epi8(_mm512_load_si512(reinterpret_cast<const __m512i*>(kZpExpandHi)), z32);
+#else
+    const __m512i bcast4_mask = _mm512_set4_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0x00000000);
+    __m128i z0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(meta_g));
+    __m128i z1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(meta_g + 16));
+    vz0 = _mm512_shuffle_epi8(_mm512_cvtepu8_epi32(z0), bcast4_mask);
+    vz1 = _mm512_shuffle_epi8(_mm512_cvtepu8_epi32(z1), bcast4_mask);
+#endif
   }
+  const __m512i idx_lo = _mm512_load_si512(reinterpret_cast<const __m512i*>(kMulIdxLo));
+  const __m512i idx_hi = _mm512_load_si512(reinterpret_cast<const __m512i*>(kMulIdxHi));
+  const int8_t* m_ptr = is_sym ? meta_g : (meta_g + BLOCK_N);
+  __m512i m0 = _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(m_ptr)));
+  __m512i m1 = _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(m_ptr + 32)));
+  vm0_lo = _mm512_permutexvar_epi16(idx_lo, m0);
+  vm0_hi = _mm512_permutexvar_epi16(idx_hi, m0);
+  vm1_lo = _mm512_permutexvar_epi16(idx_lo, m1);
+  vm1_hi = _mm512_permutexvar_epi16(idx_hi, m1);
 }
 
-template <int64_t N>
-void _dequant_and_accum(
-    float* __restrict__ output,
-    const int32_t* __restrict__ input,
-    const float* __restrict__ scale_a,
-    const float* __restrict__ scale_b,
-    const int32_t* __restrict__ comp_b,
-    int M,
-    int ldi,
-    int ldo) {
-  static_assert(N % 16 == 0, "_dequant_and_accum requires N to be a multiple of 16");
-  const __m512i va_zp = _mm512_set1_epi32(kActZp);
-  for (int m = 0; m < M; ++m) {
-    __m512 va_scale = _mm512_set1_ps(scale_a[m]);
-#pragma GCC unroll 2
-    for (int n = 0; n < N; n += 16) {
-      __m512i vc = _mm512_loadu_si512(input + m * ldi + n);
-      __m512i vb_comp = _mm512_loadu_si512(comp_b + n);
-      vc = _mm512_sub_epi32(vc, _mm512_mullo_epi32(vb_comp, va_zp));
-      __m512 vc_f = _mm512_mul_ps(_mm512_cvtepi32_ps(vc), va_scale);
-      vc_f = _mm512_mul_ps(vc_f, _mm512_loadu_ps(scale_b + n));
-      __m512 vo = _mm512_loadu_ps(output + m * ldo + n);
-      _mm512_storeu_ps(output + m * ldo + n, _mm512_add_ps(vo, vc_f));
-    }
-  }
+inline void cvt_int4_to_int8_vnni4(
+    __m512i packed,
+    __m512i vz0,
+    __m512i vz1,
+    __m512i vm0_lo,
+    __m512i vm0_hi,
+    __m512i vm1_lo,
+    __m512i vm1_hi,
+    __m512i mask_0f,
+    __m512i vzero,
+    __m512i& vb0,
+    __m512i& vb1) {
+  __m512i d0 = _mm512_sub_epi8(_mm512_and_si512(packed, mask_0f), vz0);
+  __m512i d1 = _mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(packed, 4), mask_0f), vz1);
+
+  __m512i r0_lo = _mm512_mulhrs_epi16(_mm512_unpacklo_epi8(vzero, d0), vm0_lo);
+  __m512i r0_hi = _mm512_mulhrs_epi16(_mm512_unpackhi_epi8(vzero, d0), vm0_hi);
+  vb0 = _mm512_packs_epi16(r0_lo, r0_hi);
+
+  __m512i r1_lo = _mm512_mulhrs_epi16(_mm512_unpacklo_epi8(vzero, d1), vm1_lo);
+  __m512i r1_hi = _mm512_mulhrs_epi16(_mm512_unpackhi_epi8(vzero, d1), vm1_hi);
+  vb1 = _mm512_packs_epi16(r1_lo, r1_hi);
 }
 
-template <int64_t M, int64_t N, int64_t ldb>
-void _dequant_gemm_accum_small_M(
-    float* __restrict__ C,
-    const uint8_t* A,
-    const float* scales_a,
-    const uint8_t* B,
-    const float* scales_b,
-    const int8_t* qzeros_b,
+template <bool is_sym>
+inline void unpack_int4_to_int8(
+    int8_t* __restrict__ Btmp,
+    const uint8_t* __restrict__ packed_B,
+    const int8_t* __restrict__ Bmeta,
     int64_t K,
+    int64_t group_size) {
+  static_assert(BLOCK_N == 32);
+  constexpr int64_t kMetaBytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
+  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+  const __m512i vzero = _mm512_setzero_si512();
+  __m512i vz0 = is_sym ? _mm512_set1_epi8(8) : vzero;
+  __m512i vz1 = vz0;
+  const int64_t num_groups = K / group_size;
+  const int64_t k4_per_group = group_size >> 2;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    __m512i vm0_lo, vm0_hi, vm1_lo, vm1_hi;
+    load_int4_group_params_vnni4<is_sym>(Bmeta + g * kMetaBytes, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi);
+
+    const uint8_t* b_group = packed_B + g * k4_per_group * 64;
+    int8_t* dst_group = Btmp + g * k4_per_group * 128;
+    const bool prefetch_next = (g + 1 < num_groups);
+
+    for (int64_t sub = 0; sub < k4_per_group; ++sub) {
+      __m512i packed = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b_group + sub * 64));
+      if (prefetch_next) {
+        _mm_prefetch(reinterpret_cast<const char*>(b_group + (sub + k4_per_group) * 64), _MM_HINT_T0);
+      }
+      __m512i vb0, vb1;
+      cvt_int4_to_int8_vnni4(packed, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi, mask_0f, vzero, vb0, vb1);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 0), vb0);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_group + sub * 128 + 64), vb1);
+    }
+  }
+}
+
+template <bool first_kb>
+inline void accum_int4_w4a8_C_row(
+    float* __restrict__ Ctmp,
+    const int32_t* __restrict__ C32,
+    const int32_t* __restrict__ Bcomp,
+    const float* __restrict__ Bs,
+    float As,
+    int32_t Azp) {
+  constexpr int COLS = BLOCK_N / 16;
+  static_assert(COLS % 2 == 0);
+
+  __m512 vd0 = _mm512_set1_ps(As);
+  __m512i vzp = _mm512_set1_epi32(Azp);
+
+  Unroll<COLS>{}([&](auto col) {
+    __m512i vcomp = _mm512_mullo_epi32(_mm512_loadu_si512(Bcomp + col * 16), vzp);
+    __m512i vc32 = _mm512_loadu_si512(C32 + col * 16);
+    __m512 c = _mm512_cvtepi32_ps(_mm512_sub_epi32(vc32, vcomp));
+    __m512 scale = _mm512_mul_ps(vd0, _mm512_loadu_ps(Bs + col * 16));
+    if constexpr (first_kb) {
+      _mm512_storeu_ps(Ctmp + col * 16, _mm512_mul_ps(c, scale));
+    } else {
+      __m512 prev = _mm512_loadu_ps(Ctmp + col * 16);
+      _mm512_storeu_ps(Ctmp + col * 16, _mm512_fmadd_ps(c, scale, prev));
+    }
+  });
+}
+
+template <typename out_t, bool has_bias>
+inline void
+finalize_int4_w4a8_C_row(out_t* __restrict__ C, const float* __restrict__ Ctmp, const float* __restrict__ bias) {
+  constexpr int COLS = BLOCK_N / 16;
+  static_assert(COLS % 2 == 0);
+
+  __m512 vc[COLS];
+  Unroll<COLS>{}([&](auto col) {
+    vc[col] = _mm512_loadu_ps(Ctmp + col * 16);
+    if constexpr (has_bias) {
+      vc[col] = _mm512_add_ps(vc[col], _mm512_loadu_ps(bias + col * 16));
+    }
+  });
+
+  if constexpr (std::is_same_v<out_t, float>) {
+    Unroll<COLS>{}([&](auto col) { _mm512_storeu_ps(C + col * 16, vc[col]); });
+  } else {
+    using bVec = at::vec::Vectorized<out_t>;
+    using fVec = at::vec::Vectorized<float>;
+    Unroll<COLS>{}([&](auto col) {
+      if constexpr (col % 2 == 0) {
+        bVec out_vec = convert_from_float_ext<out_t>(fVec(vc[col + 0]), fVec(vc[col + 1]));
+        out_vec.store(C + col * 16);
+      }
+    });
+  }
+}
+
+template <typename out_t, bool has_bias, bool is_sym, int ROWS>
+inline void tinygemm_kernel_int4_w4a8_small_m(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    out_t* __restrict__ C,
+    const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
+    const float* __restrict__ Bs,
+    const int32_t* __restrict__ Bcomp,
+    const int8_t* __restrict__ Bmeta,
+    const float* __restrict__ bias,
+    int64_t K,
+    int64_t group_size,
     int64_t lda,
     int64_t ldc) {
-  constexpr int COLS = N / 16;
-  // Computing compensation on the fly is faster than loading it for small M (memory-bound).
-  __m512i ones = _mm512_set1_epi8(1);
-  __m512i va_zp = _mm512_set1_epi32(kActZp);
+  static_assert(BLOCK_N == 32);
+  constexpr int COLS = BLOCK_N / 16;
+  constexpr int64_t kMetaBytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
+
+  const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+  const __m512i vzero = _mm512_setzero_si512();
+  __m512i vz0 = is_sym ? _mm512_set1_epi8(8) : vzero;
+  __m512i vz1 = vz0;
+
   __m512i va;
   __m512i vb[COLS];
-  __m512i vc[M * COLS];
-  __m512 vscales[COLS];
-  __m512i vzps[COLS];
-  __m512i vcompensate[COLS];
-
-  Unroll<COLS>{}([&](auto i) {
-    vscales[i] = _mm512_loadu_ps(scales_b + i * 16);
-    vzps[i] = combine_m256i(load_zps_4vnni(qzeros_b + i * 16));
-    vcompensate[i] = _mm512_setzero_epi32();
-  });
-  Unroll<M * COLS>{}([&](auto i) { vc[i] = _mm512_setzero_epi32(); });
-
-  auto compute = [&](auto i, int k) {
-    constexpr int row = i / COLS;
-    constexpr int col = i % COLS;
-
-    if constexpr (col == 0) {
-      va = _mm512_set1_epi32(*(const int32_t*)(A + row * lda + k));
-    }
-    if constexpr (row == 0) {
-      int B_offset = k * ldb + col * 16 * 2;
-      vb[col] = _mm512_sub_epi8(combine_m256i(load_uint4_as_int8(B + B_offset)), vzps[col]);
-      vcompensate[col] = _mm512_dpbusd_epi32(vcompensate[col], ones, vb[col]);
-      _mm_prefetch(B + B_offset + 128 * ldb, _MM_HINT_T0);
-    }
-    vc[i] = _mm512_dpbusd_epi32(vc[i], va, vb[col]);
-  };
-
-  constexpr int unroll = 4;
-  int k = 0;
-  for (; k < K / 4 / unroll; k++) {
-    Unroll<unroll>{}([&](auto i) { Unroll<M * COLS>{}(compute, 4 * (k * unroll + i)); });
-  }
-  k *= 4 * unroll;
-  for (; k < K; k += 4) {
-    Unroll<M * COLS>{}(compute, k);
+  __m512i vc[ROWS * COLS];
+  __m512 vf_acc[ROWS <= 4 ? ROWS * COLS : 1];
+  alignas(64) float Ctmp[ROWS > 4 ? ROWS * BLOCK_N : 1];
+  if constexpr (ROWS <= 4) {
+    Unroll<ROWS * COLS>{}([&](auto i) { vf_acc[i] = _mm512_setzero_ps(); });
   }
 
-  Unroll<M * COLS>{}([&](auto i) {
-    constexpr int row = i / COLS;
-    constexpr int col = i % COLS;
-    vc[i] = _mm512_sub_epi32(vc[i], _mm512_mullo_epi32(vcompensate[col], va_zp));
-    __m512 vc_float = _mm512_mul_ps(_mm512_cvtepi32_ps(vc[i]), _mm512_set1_ps(scales_a[row]));
-    vc_float = _mm512_mul_ps(vc_float, vscales[col]);
-    vc_float = _mm512_add_ps(vc_float, _mm512_loadu_ps(C + row * ldc + col * 16));
-    _mm512_storeu_ps(C + row * ldc + col * 16, vc_float);
-  });
+  const int64_t lda4 = lda >> 2;
+  const int32_t* a_ptr = reinterpret_cast<const int32_t*>(A);
+  const int64_t KB = int4_w4a8_num_k_blocks(K);
+
+  for (int64_t kb = 0; kb < KB; ++kb) {
+    Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_setzero_si512(); });
+    const int64_t k_start = kb * kInt4W4A8KBlock;
+    const int64_t k_end = std::min(K, k_start + kInt4W4A8KBlock);
+
+    for (int64_t k = k_start; k < k_end;) {
+      const int64_t g = k / group_size;
+      const int64_t seg_end = std::min(k_end, (g + 1) * group_size);
+      const int64_t k4_start = k >> 2;
+      const int64_t k4_end = seg_end >> 2;
+
+      __m512i vm0_lo, vm0_hi, vm1_lo, vm1_hi;
+      load_int4_group_params_vnni4<is_sym>(Bmeta + g * kMetaBytes, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi);
+      const bool prefetch_next = (seg_end < K);
+
+      auto step_k4 = [&](int64_t k4) {
+        __m512i packed = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(B + k4 * 64));
+        if (prefetch_next) {
+          _mm_prefetch(reinterpret_cast<const char*>(B + (k4 + 32) * 64), _MM_HINT_T0);
+        }
+        cvt_int4_to_int8_vnni4(packed, vz0, vz1, vm0_lo, vm0_hi, vm1_lo, vm1_hi, mask_0f, vzero, vb[0], vb[1]);
+        Unroll<ROWS * COLS>{}([&](auto i) {
+          constexpr int row = i / COLS;
+          constexpr int col = i % COLS;
+          if constexpr (col == 0) {
+            va = _mm512_set1_epi32(a_ptr[row * lda4 + k4]);
+          }
+          vc[i] = _mm512_dpbusd_epi32(vc[i], va, vb[col]);
+        });
+      };
+
+      if constexpr (ROWS <= 4) {
+        int64_t k4 = k4_start;
+        for (; k4 + 1 < k4_end; k4 += 2) {
+          step_k4(k4);
+          step_k4(k4 + 1);
+        }
+        for (; k4 < k4_end; ++k4) {
+          step_k4(k4);
+        }
+      } else {
+        for (int64_t k4 = k4_start; k4 < k4_end; ++k4) {
+          step_k4(k4);
+        }
+      }
+      k = seg_end;
+    }
+
+    __m512i vcomp[COLS];
+    __m512 vbs[COLS];
+    Unroll<COLS>{}([&](auto col) {
+      vcomp[col] = _mm512_loadu_si512(Bcomp + kb * BLOCK_N + col * 16);
+      vbs[col] = _mm512_loadu_ps(Bs + kb * BLOCK_N + col * 16);
+    });
+    Unroll<ROWS>{}([&](auto row) {
+      __m512 vd0 = _mm512_set1_ps(As[row * KB + kb]);
+      __m512i vzp = _mm512_set1_epi32(Azp[row * KB + kb]);
+      Unroll<COLS>{}([&](auto col) {
+        __m512i vc_adj = _mm512_sub_epi32(vc[row * COLS + col], _mm512_mullo_epi32(vcomp[col], vzp));
+        __m512 c = _mm512_cvtepi32_ps(vc_adj);
+        __m512 scale = _mm512_mul_ps(vd0, vbs[col]);
+        if constexpr (ROWS <= 4) {
+          vf_acc[row * COLS + col] = _mm512_fmadd_ps(c, scale, vf_acc[row * COLS + col]);
+        } else {
+          if (kb == 0) {
+            _mm512_store_ps(Ctmp + row * BLOCK_N + col * 16, _mm512_mul_ps(c, scale));
+          } else {
+            __m512 prev = _mm512_load_ps(Ctmp + row * BLOCK_N + col * 16);
+            _mm512_store_ps(Ctmp + row * BLOCK_N + col * 16, _mm512_fmadd_ps(c, scale, prev));
+          }
+        }
+      });
+    });
+  }
+
+  if constexpr (ROWS <= 4) {
+    __m512 vbias[COLS];
+    if constexpr (has_bias) {
+      Unroll<COLS>{}([&](auto col) { vbias[col] = _mm512_loadu_ps(bias + col * 16); });
+    }
+    Unroll<ROWS>{}([&](auto row) {
+      __m512 vf[COLS];
+      Unroll<COLS>{}([&](auto col) {
+        if constexpr (has_bias) {
+          vf[col] = _mm512_add_ps(vf_acc[row * COLS + col], vbias[col]);
+        } else {
+          vf[col] = vf_acc[row * COLS + col];
+        }
+      });
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_storeu_ps(C + row * ldc + 0, vf[0]);
+        _mm512_storeu_ps(C + row * ldc + 16, vf[1]);
+      } else {
+        using bVec = at::vec::Vectorized<out_t>;
+        using fVec = at::vec::Vectorized<float>;
+        bVec out_vec = convert_from_float_ext<out_t>(fVec(vf[0]), fVec(vf[1]));
+        out_vec.store(C + row * ldc);
+      }
+    });
+  } else {
+    Unroll<ROWS>{}(
+        [&](auto row) { finalize_int4_w4a8_C_row<out_t, has_bias>(C + row * ldc, Ctmp + row * BLOCK_N, bias); });
+  }
 }
 
-#define CALL_DEQUANT_GEMM_ACCUM_SMALL_M(M) \
-  _dequant_gemm_accum_small_M<M, N, ldb>(C, A, scales_a, B, scales_b, qzeros_b, K, lda, ldc);
+#define LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(MB_SIZE)                      \
+  tinygemm_kernel_int4_w4a8_small_m<out_t, has_bias, is_sym, MB_SIZE>( \
+      A + mb_start * lda,                                              \
+      B,                                                               \
+      C + mb_start * ldc,                                              \
+      As + mb_start * KB,                                              \
+      Azp + mb_start * KB,                                             \
+      Bs,                                                              \
+      Bcomp,                                                           \
+      Bmeta,                                                           \
+      Bbias,                                                           \
+      K,                                                               \
+      group_size,                                                      \
+      lda,                                                             \
+      ldc);
 #endif
 
-template <int64_t N, int64_t ldb>
-void _dequant_gemm_accum(
-    float* C,
-    const uint8_t* A,
-    const float* scales_a,
-    const uint8_t* B,
-    const float* scales_b,
-    const int8_t* qzeros_b,
-    const int32_t* compensation,
-    int8_t* dqB,
-    int64_t M,
-    int64_t K,
-    int64_t lda,
-    int64_t ldc,
-    bool use_brgemm,
-    bool do_dequant) {
-#if defined(CPU_CAPABILITY_AVX512)
-  if (!use_brgemm) {
-    switch (M) {
-      case 1:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(1);
-        break;
-      case 2:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(2);
-        break;
-      case 3:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(3);
-        break;
-      case 4:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(4);
-        break;
-      default:
-        TORCH_CHECK(false, "tinygemm_kernel: unexpected M for AVX path!");
-    }
-    return;
-  }
-
-  if (do_dequant) {
-    _dequant_weight_zp_only<N, ldb>(B, dqB, qzeros_b, K);
-  }
-  int32_t C_i32[M * N];
-  at::native::cpublas::brgemm(
-      M, N, K, lda, N /*ldb*/, N /*ldc*/, false /* add_C */, const_cast<uint8_t*>(A), dqB, C_i32, true /* is_vnni */);
-  _mm_prefetch(B + N * K / 2, _MM_HINT_T0);
-  _mm_prefetch(A + K, _MM_HINT_T0);
-  _dequant_and_accum<N>(C, C_i32, scales_a, scales_b, compensation, M, N /*ldi*/, ldc);
-#else
-  TORCH_CHECK(false, "tinygemm_kernel: scalar path not implemented!");
-#endif
-}
-
-template <int64_t N>
-inline void copy_bias(const float* bias_ptr, float* y_buf, int64_t m) {
-  using Vec = at::vec::Vectorized<float>;
-  constexpr int kVecSize = Vec::size();
-  static_assert(N % kVecSize == 0, "copy_bias requires N to be a multiple of Vectorized<float>::size()");
-  const bool has_bias = bias_ptr != nullptr;
-  const Vec zero_vec(0.f);
-  for (int64_t i = 0; i < m; ++i) {
-#pragma GCC unroll 2
-    for (int64_t j = 0; j < N; j += kVecSize) {
-      Vec vec = has_bias ? Vec::loadu(bias_ptr + j) : zero_vec;
-      vec.store(y_buf + i * N + j);
-    }
-  }
-}
-
-template <typename out_dtype>
+template <typename out_dtype, bool has_bias, bool is_sym>
 void _da8w4_linear_impl(
     const uint8_t* __restrict__ input,
     const float* __restrict__ input_scales,
+    const int32_t* __restrict__ input_zps,
     const uint8_t* __restrict__ weight,
     const float* __restrict__ weight_scales,
-    const int8_t* __restrict__ weight_qzeros,
+    const int8_t* __restrict__ weight_meta,
     const float* __restrict__ bias,
     out_dtype* __restrict__ output,
-    float* __restrict__ output_temp,
     int8_t* __restrict__ dequant_weight_temp,
     int64_t M,
     int64_t N,
     int64_t K,
     int64_t num_groups) {
-  // weight + compensation shape = [Nc, Kc, BLOCK_N * _block_k / 2 + BLOCK_N * sizeof(int32_t)]
-  // scales/qzeros shape = [Nc, G, BLOCK_N]
+  constexpr int64_t kMetaBytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
   const bool use_brgemm = can_use_brgemm<int8_t>(M);
   const int64_t MB = div_up(M, BLOCK_M);
   const int64_t NB = N / BLOCK_N;
-  const int64_t group_size = div_up(K, num_groups);
-  const int64_t _block_k = get_4bit_block_k_size(group_size);
-  const int64_t Kc = K / _block_k;
-  const int64_t block_per_group = group_size / _block_k;
-  const int64_t block_stride = BLOCK_N * (_block_k / 2 + sizeof(int32_t));
-  const bool cache_dqB = use_brgemm && (MB > 1);
-  const int64_t cache_blocks_nb = get_cache_blocks<int8_t>(BLOCK_N * K);
-  const int64_t dqB_size_per_thread = cache_dqB ? cache_blocks_nb * BLOCK_N * K : _block_k * BLOCK_N;
+  const int64_t group_size = K / num_groups;
+  const int64_t KB = int4_w4a8_num_k_blocks(K);
+  const int64_t packed_nc_bytes = (K >> 1) * BLOCK_N + KB * BLOCK_N * static_cast<int64_t>(sizeof(int32_t));
+  const int64_t cache_blocks_nb = use_brgemm ? (MB > 1 ? get_cache_blocks<int8_t>(BLOCK_N * K) : 1) : 0;
+  const int64_t dqB_size_per_thread = cache_blocks_nb * BLOCK_N * K;
 
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+  const int n_scale = use_brgemm ? 1 : 0;
+  parallel_2d(MB, NB, 0, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
-    float* C_tmp = output_temp + tid * BLOCK_M * BLOCK_N;
-    int8_t* dqB_thread = dequant_weight_temp + tid * dqB_size_per_thread;
+    int8_t* dqB_thread = use_brgemm ? (dequant_weight_temp + tid * dqB_size_per_thread) : nullptr;
+    alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t m_start = mb * BLOCK_M;
-      int64_t m_size = std::min(M - m_start, BLOCK_M);
-      copy_bias<BLOCK_N>(bias ? bias + nb * BLOCK_N : nullptr, C_tmp, m_size);
-      const bool do_dequant = !cache_dqB || (mb == mb0);
-      int8_t* dqB_nb = cache_dqB ? (dqB_thread + nb_offset * BLOCK_N * K) : dqB_thread;
-      for (int kci = 0; kci < Kc; ++kci) {
-        const uint8_t* B_ptr = weight + (nb * Kc + kci) * block_stride;
-        const int32_t* compensation_ptr = reinterpret_cast<const int32_t*>(B_ptr + _block_k * BLOCK_N / 2);
-        int8_t* dqB_tmp = cache_dqB ? (dqB_nb + kci * _block_k * BLOCK_N) : dqB_nb;
-        _dequant_gemm_accum<BLOCK_N, BLOCK_N / 2>(
-            /*C*/ C_tmp,
-            /*A*/ input + m_start * K + kci * _block_k,
-            /*scales_a*/ input_scales + m_start,
-            /*B*/ B_ptr,
-            /*scales_b*/ weight_scales + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
-            /*qzeros_b*/ weight_qzeros + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
-            /*Bcomp*/ compensation_ptr,
-            /*dqB_tmp*/ dqB_tmp,
-            /*M*/ m_size,
-            /*K*/ _block_k,
-            /*lda*/ K,
-            /*ldc*/ BLOCK_N,
-            /*use_brgemm*/ use_brgemm,
-            /*do_dequant*/ do_dequant);
-      }
-      for (int64_t m = 0; m < m_size; ++m) {
-        copy_stub<out_dtype>(output + (m_start + m) * N + nb * BLOCK_N, C_tmp + m * BLOCK_N, BLOCK_N);
-      }
+      const int64_t m_start = mb * BLOCK_M;
+      const int64_t m_size = std::min(M - m_start, BLOCK_M);
+      const bool do_unpack = use_brgemm && (mb == mb0);
+      int8_t* dqB_nb = use_brgemm ? (dqB_thread + (MB > 1 ? nb_offset * BLOCK_N * K : 0)) : nullptr;
+
+      tinygemm_kernel_int4_w4a8<out_dtype, has_bias, is_sym>(
+          input + m_start * K,
+          weight + nb * packed_nc_bytes,
+          output + m_start * N + nb * BLOCK_N,
+          dqB_nb,
+          C32,
+          input_scales + m_start * KB,
+          input_zps + m_start * KB,
+          weight_scales + nb * KB * BLOCK_N,
+          weight_meta + nb * num_groups * kMetaBytes,
+          has_bias ? (bias + nb * BLOCK_N) : nullptr,
+          m_size,
+          BLOCK_N,
+          K,
+          group_size,
+          K,
+          N,
+          use_brgemm,
+          do_unpack);
     });
 
     if (use_brgemm) {
@@ -288,95 +418,279 @@ void _da8w4_linear_impl(
 
 }  // anonymous namespace
 
-/*
-return: packed_weight, packed_scales, packed_qzeros
-*/
-std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_int4_weight_packed_with_compensation(
-    const at::Tensor& weight, const at::Tensor& scales, const at::Tensor& qzeros) {
-  // weight shape = [N, K]
-  // scales shape = [N, G]
-  // qzeros shape = [N, G]
-  TORCH_CHECK(weight.dim() == 2, "DA8W4 CPU: Weight should be a 2D tensor for packing");
-  TORCH_CHECK(weight.size(1) % 2 == 0, "DA8W4 CPU: Weight should have even number of columns for packing");
+template <typename out_t, bool has_bias, bool is_sym>
+void tinygemm_kernel_int4_w4a8(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    out_t* __restrict__ C,
+    int8_t* __restrict__ Btmp,
+    int32_t* __restrict__ C32,
+    const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
+    const float* __restrict__ Bs,
+    const int8_t* __restrict__ Bmeta,
+    const float* __restrict__ Bbias,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t group_size,
+    int64_t lda,
+    int64_t ldc,
+    bool brg,
+    bool do_unpack) {
+#if defined(CPU_CAPABILITY_AVX512)
+  static_assert(BLOCK_N == 32);
+  TORCH_CHECK(N == BLOCK_N, "tinygemm_kernel_int4_w4a8: expect N == 32, got ", N);
 
-  auto new_scales = scales;
-  auto new_qzeros = qzeros;
-  if (new_scales.dim() == 1) {
-    new_scales.unsqueeze_(1);
-  }
-  new_scales = new_scales.to(at::kFloat);
-  if (new_qzeros.dim() == 1) {
-    new_qzeros.unsqueeze_(1);
-  }
-  new_qzeros = new_qzeros.to(at::kChar);
-  int64_t N = weight.size(0);
-  int64_t K = weight.size(1);
-  int64_t G = scales.size(1);
-  int64_t group_size = K / G;
-  int64_t _block_k = get_4bit_block_k_size(group_size);
-  constexpr int block_n = block_size_n();
-  int64_t Nc = N / block_n;
-  int64_t Kc = K / _block_k;
+  const int64_t KB = int4_w4a8_num_k_blocks(K);
+  const int32_t* Bcomp = reinterpret_cast<const int32_t*>(B + (K >> 1) * BLOCK_N);
 
-  // Reorder weight to [N/block_n, K/_block_k, _block_k, block_n]
-  // Reorder scales/qzeros to [N/block_n, G, block_n]
-  // weight + compensation shape = [Nc, Kc, block_n * _block_k / 2 + block_n*sizeof(int32_t)]
-  // scales/qzeros shape = [Nc, G, block_n]
-  auto weight_view = weight.view({Nc, block_n, Kc, _block_k});
-  at::Tensor weight_reordered = weight_view.permute({0, 2, 3, 1}).contiguous();
-  at::Tensor blocked_weight;
-  at::Tensor blocked_scales = new_scales.view({Nc, block_n, G}).permute({0, 2, 1}).contiguous();
-  at::Tensor blocked_qzeros = new_qzeros.view({Nc, block_n, G}).permute({0, 2, 1}).contiguous();
-  // Compensation = Σ(k)(W[k][n] - ZP[n]) for each block.
-  auto weight_sub_qzero = weight.view({Nc, block_n, G, -1}).to(at::kInt) - new_qzeros.view({Nc, block_n, G, -1});
-  weight_sub_qzero = weight_sub_qzero.view({Nc, block_n, Kc, _block_k});
-  at::Tensor compensation = weight_sub_qzero.sum(-1);
-  compensation = compensation.permute({0, 2, 1}).contiguous().to(at::kInt);
-  int64_t buffer_size_nbytes = _block_k * block_n / 2 + block_n * sizeof(int32_t);
-  blocked_weight = at::empty({Nc, Kc, buffer_size_nbytes}, weight.options());
-
-  auto weight_ptr = weight_reordered.data_ptr<uint8_t>();
-  auto compensation_ptr = compensation.data_ptr<int32_t>();
-  auto blocked_weight_ptr = blocked_weight.data_ptr<uint8_t>();
-  int64_t num_blocks = Nc * Kc;
-  at::parallel_for(0, num_blocks, 1, [&](int64_t begin, int64_t end) {
-    for (const auto i : c10::irange(begin, end)) {
-      auto in_ptr = weight_ptr + i * _block_k * block_n;
-      auto out_ptr = blocked_weight_ptr + i * block_n * (_block_k / 2 + sizeof(int32_t));
-      int32_t* comp_in_prt = compensation_ptr + i * block_n;
-      int32_t* comp_out_prt = (int32_t*)(void*)(blocked_weight_ptr + i * block_n * (_block_k / 2 + sizeof(int32_t)) +
-                                                _block_k * block_n / 2);
-      // Reorder weight block to VNNI4 and pack two lanes along N
-      // N=16 viewed as two lanes: a0, ...a7, b0, ...b7
-      // pack two lanes: [a0, b0], ..., [a7, b7]
-      // plain shape = [_block_k, block_n]
-      // packed shape = [_block_k / 4, block_n / 2, 4] viewed as [_block_k, block_n / 2]
-      constexpr int n_group_size = 8;
-      constexpr int vnni_size = 4;
-      constexpr int n_group = block_n / n_group_size;  // 4
-      for (int nb = 0; nb < n_group; nb += 2) {
-        for (int k = 0; k < _block_k; k += vnni_size) {
-          for (int ni = 0; ni < n_group_size; ++ni) {
-            for (int ki = 0; ki < vnni_size; ++ki) {
-              int src_idx_1 = nb * n_group_size + ni + (k + ki) * block_n;
-              int src_idx_2 = (nb + 1) * n_group_size + ni + (k + ki) * block_n;
-              int dst_idx = (nb / 2 * n_group_size + ni) * vnni_size + k * block_n / 2 + ki;
-              uint8_t src_1 = *(in_ptr + src_idx_1);
-              uint8_t src_2 = *(in_ptr + src_idx_2);
-              uint8_t dst = (src_1 & 0x0f) | ((src_2 & 0x0f) << 4);
-              *(out_ptr + dst_idx) = dst;
-            }
-          }
+  if (brg) {
+    TORCH_CHECK(M <= BLOCK_M, "tinygemm_kernel_int4_w4a8: expect M <= ", BLOCK_M, ", got ", M);
+    if (do_unpack) {
+      unpack_int4_to_int8<is_sym>(Btmp, B, Bmeta, K, group_size);
+    }
+    alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
+    for (int64_t kb = 0; kb < KB; ++kb) {
+      const int64_t k0 = kb * kInt4W4A8KBlock;
+      const int64_t kb_size = std::min(kInt4W4A8KBlock, K - k0);
+      at::native::cpublas::brgemm(
+          M, N, kb_size, lda, BLOCK_N, BLOCK_N, /* add_C */ false, A + k0, Btmp + k0 * BLOCK_N, C32);
+      const int32_t* Bcomp_kb = Bcomp + kb * BLOCK_N;
+      const float* Bs_kb = Bs + kb * BLOCK_N;
+      if (kb == 0) {
+        for (int64_t m = 0; m < M; ++m) {
+          accum_int4_w4a8_C_row<true>(Ctmp + m * BLOCK_N, C32 + m * BLOCK_N, Bcomp_kb, Bs_kb, As[m * KB], Azp[m * KB]);
+        }
+      } else {
+        for (int64_t m = 0; m < M; ++m) {
+          accum_int4_w4a8_C_row<false>(
+              Ctmp + m * BLOCK_N, C32 + m * BLOCK_N, Bcomp_kb, Bs_kb, As[m * KB + kb], Azp[m * KB + kb]);
         }
       }
-      // compensation [block_n]
-      for (int nb = 0; nb < block_n; nb++) {
-        *(comp_out_prt + nb) = *(comp_in_prt + nb);
+    }
+    for (int64_t m = 0; m < M; ++m) {
+      finalize_int4_w4a8_C_row<out_t, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, Bbias);
+    }
+    return;
+  }
+
+  constexpr int64_t kSmallM = 8;
+  const int64_t MB = div_up(M, kSmallM);
+  for (int64_t mb = 0; mb < MB; ++mb) {
+    const int64_t mb_start = mb * kSmallM;
+    const int64_t mb_size = std::min(kSmallM, M - mb_start);
+    switch (mb_size) {
+      case 1:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(1);
+        break;
+      case 2:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(2);
+        break;
+      case 3:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(3);
+        break;
+      case 4:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(4);
+        break;
+      case 5:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(5);
+        break;
+      case 6:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(6);
+        break;
+      case 7:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(7);
+        break;
+      case 8:
+        LAUNCH_TINYGEMM_INT4_W4A8_KERNEL(8);
+        break;
+      default:
+        TORCH_CHECK(false, "tinygemm_kernel_int4_w4a8: unexpected mb_size ", mb_size);
+    }
+  }
+#else
+  TORCH_CHECK(false, "tinygemm_kernel_int4_w4a8: scalar path not implemented!");
+#endif
+}
+
+#define INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(TYPE, HAS_BIAS, IS_SYM) \
+  template void tinygemm_kernel_int4_w4a8<TYPE, HAS_BIAS, IS_SYM>(      \
+      const uint8_t* __restrict__ A,                                    \
+      const uint8_t* __restrict__ B,                                    \
+      TYPE* __restrict__ C,                                             \
+      int8_t* __restrict__ Btmp,                                        \
+      int32_t* __restrict__ C32,                                        \
+      const float* __restrict__ As,                                     \
+      const int32_t* __restrict__ Azp,                                  \
+      const float* __restrict__ Bs,                                     \
+      const int8_t* __restrict__ Bmeta,                                 \
+      const float* __restrict__ Bbias,                                  \
+      int64_t M,                                                        \
+      int64_t N,                                                        \
+      int64_t K,                                                        \
+      int64_t group_size,                                               \
+      int64_t lda,                                                      \
+      int64_t ldc,                                                      \
+      bool brg,                                                         \
+      bool do_unpack)
+
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::Half, true, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, false, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, false, true);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, true, false);
+INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(float, true, true);
+
+/*
+return: packed_weight, packed_scales, packed_meta (64B sym multipliers or 96B asym qzeros + multipliers)
+*/
+std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_int4_weight_packed_with_compensation(
+    const at::Tensor& weight, const at::Tensor& scales, const at::Tensor& qzeros, bool allow_sym = true) {
+  // weight shape = [N, K], scales/qzeros shape = [N, G]
+  TORCH_CHECK(weight.dim() == 2, "DA8W4 CPU: Weight should be a 2D tensor for packing");
+  TORCH_CHECK(weight.size(1) % 4 == 0, "DA8W4 CPU: K must be a multiple of 4 for VNNI4 packing");
+
+  auto new_scales = scales.dim() == 1 ? scales.unsqueeze(1) : scales;
+  auto new_qzeros = qzeros.dim() == 1 ? qzeros.unsqueeze(1) : qzeros;
+  new_scales = new_scales.to(at::kFloat).contiguous();
+  new_qzeros = new_qzeros.to(at::kByte).contiguous();
+  auto weight_contig = weight.contiguous();
+
+  const int64_t N = weight_contig.size(0);
+  const int64_t K = weight_contig.size(1);
+  const int64_t G = new_scales.size(1);
+  TORCH_CHECK(N % BLOCK_N == 0, "DA8W4 CPU: N must be a multiple of ", BLOCK_N, ", got ", N);
+  TORCH_CHECK(K % G == 0, "DA8W4 CPU: K must be divisible by num_groups, got K=", K, ", G=", G);
+  const int64_t group_size = K / G;
+  TORCH_CHECK(group_size % 4 == 0, "DA8W4 CPU: group_size must be a multiple of 4, got ", group_size);
+  TORCH_CHECK(
+      kInt4W4A8KBlock % group_size == 0 || group_size % kInt4W4A8KBlock == 0,
+      "DA8W4 CPU: group_size must divide or be a multiple of ",
+      kInt4W4A8KBlock,
+      ", got ",
+      group_size);
+
+  const uint8_t* w_ptr = weight_contig.data_ptr<uint8_t>();
+  const float* s_ptr = new_scales.data_ptr<float>();
+  const uint8_t* z_ptr = new_qzeros.data_ptr<uint8_t>();
+
+  bool is_sym = allow_sym;
+  if (is_sym) {
+    const int64_t total_z = N * G;
+    for (int64_t i = 0; i < total_z; ++i) {
+      if (z_ptr[i] != 8) {
+        is_sym = false;
+        break;
+      }
+    }
+  }
+
+  const int64_t Nc = N / BLOCK_N;
+  const int64_t KB = int4_w4a8_num_k_blocks(K);
+  const int64_t packed_nc_bytes = (K >> 1) * BLOCK_N + KB * BLOCK_N * static_cast<int64_t>(sizeof(int32_t));
+  const int64_t meta_bytes = is_sym ? kInt4GroupMetaSymBytes : kInt4GroupMetaAsymBytes;
+  const int64_t mul_offset = is_sym ? 0 : BLOCK_N;
+
+  auto blocked_weight = at::empty({Nc, packed_nc_bytes}, weight_contig.options());
+  auto blocked_scales = at::empty({Nc, KB, BLOCK_N}, new_scales.options());
+  auto blocked_meta = at::empty({Nc, G, meta_bytes}, weight_contig.options().dtype(at::kChar));
+
+  uint8_t* bw_ptr = blocked_weight.data_ptr<uint8_t>();
+  float* bs_ptr = blocked_scales.data_ptr<float>();
+  int8_t* bm_ptr = blocked_meta.data_ptr<int8_t>();
+
+  const int64_t scale_span = std::max<int64_t>(kInt4W4A8KBlock, group_size);
+
+  at::parallel_for(0, Nc, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t nc = begin; nc < end; ++nc) {
+      uint8_t* dst_w = bw_ptr + nc * packed_nc_bytes;
+      int32_t* dst_comp = reinterpret_cast<int32_t*>(dst_w + (K >> 1) * BLOCK_N);
+      float* dst_s = bs_ptr + nc * KB * BLOCK_N;
+      int8_t* dst_meta = bm_ptr + nc * G * meta_bytes;
+
+      // Pack 4-bit weights to VNNI4: [K/4, 16, 4], low nibble = n0..15, high nibble = n16..31.
+      const int64_t K4 = K >> 2;
+      for (int64_t k4 = 0; k4 < K4; ++k4) {
+        const int64_t k_base = k4 << 2;
+        uint8_t* out_k4 = dst_w + k4 * 64;
+        for (int64_t ni = 0; ni < 16; ++ni) {
+          const uint8_t* w_lo = w_ptr + (nc * BLOCK_N + ni) * K + k_base;
+          const uint8_t* w_hi = w_ptr + (nc * BLOCK_N + 16 + ni) * K + k_base;
+          out_k4[ni * 4 + 0] = (w_lo[0] & 0x0F) | ((w_hi[0] & 0x0F) << 4);
+          out_k4[ni * 4 + 1] = (w_lo[1] & 0x0F) | ((w_hi[1] & 0x0F) << 4);
+          out_k4[ni * 4 + 2] = (w_lo[2] & 0x0F) | ((w_hi[2] & 0x0F) << 4);
+          out_k4[ni * 4 + 3] = (w_lo[3] & 0x0F) | ((w_hi[3] & 0x0F) << 4);
+        }
+      }
+
+      // Compute block scales, per-group fixed-point multipliers, and exact int8 compensation.
+      for (int64_t n0 = 0; n0 < BLOCK_N; ++n0) {
+        const int64_t n = nc * BLOCK_N + n0;
+        const uint8_t* w_row = w_ptr + n * K;
+        const float* s_row = s_ptr + n * G;
+        const uint8_t* z_row = z_ptr + n * G;
+
+        for (int64_t span0 = 0; span0 < K; span0 += scale_span) {
+          const int64_t span1 = std::min(K, span0 + scale_span);
+          float max_abs = 0.0f;
+          int32_t max_abs_d = 1;
+          for (int64_t k = span0; k < span1; ++k) {
+            const int64_t g = k / group_size;
+            const int32_t d = static_cast<int32_t>(w_row[k]) - static_cast<int32_t>(z_row[g]);
+            const float val = std::fabs(s_row[g] * static_cast<float>(d));
+            if (val > max_abs) {
+              max_abs = val;
+              max_abs_d = std::abs(d);
+            }
+          }
+          // Pick largest multiple of max_abs_d <= 127 so the dominant group folds to exact integers without tie bias.
+          const int32_t target_max = (127 / std::max(max_abs_d, 1)) * std::max(max_abs_d, 1);
+          const float s_block = max_abs > 0.0f ? (max_abs / static_cast<float>(target_max)) : 0.0f;
+          const float inv_s_block = s_block > 0.0f ? (1.0f / s_block) : 0.0f;
+
+          const int64_t g0 = span0 / group_size;
+          const int64_t g1 = div_up(span1, group_size);
+          for (int64_t g = g0; g < g1; ++g) {
+            int8_t* meta_g = dst_meta + g * meta_bytes;
+            if (!is_sym) {
+              meta_g[n0] = static_cast<int8_t>(z_row[g]);
+            }
+            const float alpha = s_row[g] * inv_s_block;
+            const float m_f = std::clamp(std::nearbyint(alpha * 128.0f), -16383.0f, 16383.0f);
+            const int16_t m_g = static_cast<int16_t>(m_f);
+            std::memcpy(meta_g + mul_offset + n0 * sizeof(int16_t), &m_g, sizeof(int16_t));
+          }
+
+          const int64_t kb0 = span0 / kInt4W4A8KBlock;
+          const int64_t kb1 = div_up(span1, kInt4W4A8KBlock);
+          for (int64_t kb = kb0; kb < kb1; ++kb) {
+            dst_s[kb * BLOCK_N + n0] = s_block;
+            const int64_t k_start = kb * kInt4W4A8KBlock;
+            const int64_t k_end = std::min(K, k_start + kInt4W4A8KBlock);
+            int32_t sum = 0;
+            for (int64_t k = k_start; k < k_end; ++k) {
+              const int64_t g = k / group_size;
+              int8_t* meta_g = dst_meta + g * meta_bytes;
+              int16_t m_g = 0;
+              std::memcpy(&m_g, meta_g + mul_offset + n0 * sizeof(int16_t), sizeof(int16_t));
+              const int32_t d = static_cast<int32_t>(w_row[k]) - static_cast<int32_t>(z_row[g]);
+              sum += static_cast<int32_t>(int4_fold_scalar(d, m_g));
+            }
+            dst_comp[kb * BLOCK_N + n0] = sum;
+          }
+        }
       }
     }
   });
 
-  return std::make_tuple(std::move(blocked_weight), std::move(blocked_scales), std::move(blocked_qzeros));
+  return std::make_tuple(std::move(blocked_weight), std::move(blocked_scales), std::move(blocked_meta));
 }
 
 std::tuple<at::Tensor, at::Tensor>
@@ -420,52 +734,59 @@ int4pack(at::Tensor qweight, at::Tensor qzeros, int64_t quant_method_4bit, bool 
   }
 }
 
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp_2d(
+    at::Tensor qweight,
+    at::Tensor qzeros,
+    at::Tensor scales,
+    int64_t quant_method_4bit,
+    bool is_symmetric,
+    bool allow_sym) {
+  auto res = int4pack(qweight, qzeros, quant_method_4bit, is_symmetric);
+  auto _qweight = std::get<0>(res);
+  auto _qzeros = std::get<1>(res).transpose(-2, -1).contiguous();
+  auto _scales = scales.transpose(-2, -1).contiguous();
+  auto packed = convert_int4_weight_packed_with_compensation(_qweight, _scales, _qzeros, allow_sym);
+  return std::make_tuple(std::get<0>(packed), std::get<2>(packed), std::get<1>(packed));
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
     at::Tensor qweight,  // awq: (*, K, N / 8)  ||  gptq: (*, K / 8, N) , int32
     at::Tensor qzeros,   // awq: (*, K / group_size, N / 8) ||  gptq: (*, K / group_size, N / 8) , int32
     at::Tensor scales,   // awq: (*, K / group_size, N) ||  gptq: (*, K / group_size, N) , bfloat16
     int64_t quant_method_4bit,
     bool is_symmetric) {  // GPTQ only: true forces zero point 8; ignored for AWQ
-  at::Tensor _qweight;
-  at::Tensor _qzeros;
-
-  auto res = int4pack(qweight, qzeros, quant_method_4bit, is_symmetric);
-  _qweight = std::get<0>(res);
-  _qzeros = std::get<1>(res);
-
-  auto _scales = scales;
-  _qzeros = _qzeros.transpose(-2, -1).contiguous();  // .T
-  _scales = _scales.transpose(-2, -1).contiguous();
-  if (_qweight.dim() == 3) {  // Dim=3 for MOE packing, TODO: refine a unified loop
-    int64_t E = _qweight.size(0);
-    int64_t K = _qweight.size(2);
-    int64_t G = _scales.size(2);
-    int64_t group_size = K / G;
-    int64_t _block_k = get_4bit_block_k_size(group_size);
-    int64_t block_n = block_size_n();
-    int64_t Nc = _qweight.size(1) / block_n;
-    int64_t Kc = K / _block_k;
-    int64_t buffer_size_nbytes = _block_k * block_n / 2 + block_n * sizeof(int32_t);
-    auto blocked_weight = at::empty({E, Nc, Kc, buffer_size_nbytes}, _qweight.options());
-    auto blocked_scales = at::empty({E, Nc, G, block_n}, _scales.options()).to(at::kFloat);
-    auto blocked_qzeros = at::empty({E, Nc, G, block_n}, _qzeros.options()).to(at::kChar);
-    for (int i = 0; i < _qweight.size(0); i++) {
-      auto res_ = convert_int4_weight_packed_with_compensation(_qweight[i], _scales[i], _qzeros[i]);
-      blocked_weight[i] = std::get<0>(res_);
-      blocked_scales[i] = std::get<1>(res_);
-      blocked_qzeros[i] = std::get<2>(res_);
+  if (qweight.dim() == 3) {
+    // Pack one expert at a time so 3D MoE weights do not materialize multi-GB int32 intermediates at once.
+    const int64_t E = qweight.size(0);
+    TORCH_CHECK(E > 0, "convert_weight_packed_scale_zp: expected non-empty expert dimension");
+    // Ensure all experts use the same metadata width (64B symmetric vs 96B asymmetric).
+    const bool all_sym =
+        (quant_method_4bit == CPUQuantAlgo::GPTQ && is_symmetric) ||
+        (quant_method_4bit == CPUQuantAlgo::AWQ && qzeros.eq(static_cast<int32_t>(0x88888888)).all().item<bool>()) ||
+        (quant_method_4bit == CPUQuantAlgo::GPTQ && qzeros.eq(static_cast<int32_t>(0x77777777)).all().item<bool>());
+    auto first =
+        convert_weight_packed_scale_zp_2d(qweight[0], qzeros[0], scales[0], quant_method_4bit, is_symmetric, all_sym);
+    auto make_3d = [E](const at::Tensor& t) {
+      auto sizes = t.sizes().vec();
+      sizes.insert(sizes.begin(), E);
+      auto out = at::empty(sizes, t.options());
+      out[0].copy_(t);
+      return out;
+    };
+    auto blocked_weight = make_3d(std::get<0>(first));
+    auto blocked_qzeros = make_3d(std::get<1>(first));
+    auto blocked_scales = make_3d(std::get<2>(first));
+    for (int64_t i = 1; i < E; ++i) {
+      auto res =
+          convert_weight_packed_scale_zp_2d(qweight[i], qzeros[i], scales[i], quant_method_4bit, is_symmetric, all_sym);
+      blocked_weight[i].copy_(std::get<0>(res));
+      blocked_qzeros[i].copy_(std::get<1>(res));
+      blocked_scales[i].copy_(std::get<2>(res));
     }
-    _qweight = blocked_weight;
-    _scales = blocked_scales;
-    _qzeros = blocked_qzeros;
-  } else {
-    auto res_ = convert_int4_weight_packed_with_compensation(_qweight, _scales, _qzeros);
-    _qweight = std::get<0>(res_);
-    _scales = std::get<1>(res_);
-    _qzeros = std::get<2>(res_);
+    return std::make_tuple(std::move(blocked_weight), std::move(blocked_qzeros), std::move(blocked_scales));
   }
 
-  return std::make_tuple(_qweight, _qzeros, _scales);
+  return convert_weight_packed_scale_zp_2d(qweight, qzeros, scales, quant_method_4bit, is_symmetric, true);
 }
 
 at::Tensor int4_scaled_mm_cpu_with_quant(
@@ -483,115 +804,71 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   TORCH_CHECK(
       st == at::kBFloat16 || st == at::kHalf, "int4_scaled_mm_cpu_with_quant: expect A to be bfloat16 or half.");
 
-  int64_t act_buffer_size = /* act quant */ M_a * K_a + /* act scale */ M_a * sizeof(float);
-  auto act_buffer = at::empty({act_buffer_size}, input.options().dtype(at::kByte));
-  auto Aq_data = act_buffer.data_ptr<uint8_t>();
-  auto As_data = reinterpret_cast<float*>(Aq_data + M_a * K_a);
-
   auto out_sizes = input.sizes().vec();
   int64_t N = weight_scales.size(0) * weight_scales.size(-1);
   out_sizes.back() = N;
   auto output = at::empty(out_sizes, input.options());
 
-  int64_t Nc = weight.size(0);
-  int64_t Kc = weight.size(1);
-  int64_t _block_k = K_a / Kc;
+  const int64_t Nc = weight.size(0);
   TORCH_CHECK(N == Nc * BLOCK_N, "DA8W4: weight and input shapes mismatch");
-  int64_t num_groups = weight_scales.size(1);
+  const int64_t num_groups = weight_qzeros.size(1);
+  const bool is_sym = weight_qzeros.size(2) == kInt4GroupMetaSymBytes;
+  const int64_t KB = int4_w4a8_num_k_blocks(K_a);
 
   const uint8_t* b_ptr = weight.data_ptr<uint8_t>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
-  const int8_t* b_qzeros_ptr = weight_qzeros.data_ptr<int8_t>();
+  const int8_t* b_meta_ptr = weight_qzeros.data_ptr<int8_t>();
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
   int num_threads = at::get_num_threads();
   const bool use_brgemm = can_use_brgemm<int8_t>(M_a);
   const int64_t MB = div_up(M_a, BLOCK_M);
-  const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
-      cache_dqB ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K_a)) * BLOCK_N * K_a : _block_k * BLOCK_N;
-  int64_t temp_buffer_size = /* output temp */ num_threads * BLOCK_M * BLOCK_N * sizeof(float) +
-                             /* weight dequant temp */ num_threads * dqB_size_per_thread;
-  auto c_temp_buffer = at::empty({temp_buffer_size}, input.options().dtype(at::kChar));
-  float* c_temp_ptr = reinterpret_cast<float*>(c_temp_buffer.data_ptr<int8_t>());
-  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(c_temp_ptr + num_threads * BLOCK_M * BLOCK_N);
+      use_brgemm ? (MB > 1 ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K_a)) : 1) * BLOCK_N * K_a : 0;
+
+  cpu::Workspace ws;
+  const size_t off_dqB = dqB_size_per_thread > 0 ? ws.reserve<int8_t>(num_threads * dqB_size_per_thread) : 0;
+  const size_t off_aq = ws.reserve<uint8_t>(M_a * K_a);
+  const size_t off_as = ws.reserve<float>(M_a * KB);
+  const size_t off_azp = ws.reserve<int32_t>(M_a * KB);
+  ws.allocate();
+  int8_t* dqB_temp_ptr = dqB_size_per_thread > 0 ? ws.ptr<int8_t>(off_dqB) : nullptr;
+  uint8_t* Aq_data = ws.ptr<uint8_t>(off_aq);
+  float* As_data = ws.ptr<float>(off_as);
+  int32_t* Azp_data = ws.ptr<int32_t>(off_azp);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(output_dtype, "int4_scaled_mm_cpu_with_quant", [&] {
     const scalar_t* __restrict__ A_data = input.data_ptr<scalar_t>();
     scalar_t* __restrict__ c_ptr = output.data_ptr<scalar_t>();
-    at::parallel_for(0, M_a, 0, [&](int64_t begin, int64_t end) {
+    // Force serial execution when M_a * K_a <= kActQuantParallelThreshold to avoid OpenMP barrier overhead on small-M
+    // decode.
+    at::parallel_for(0, M_a, div_up<int64_t>(kActQuantParallelThreshold, K_a), [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
-        quantize_row_int8<scalar_t>(Aq_data + m * K_a, As_data[m], A_data + m * lda, K_a);
+        quantize_row_uint8_asym_grouped<scalar_t>(
+            Aq_data + m * K_a, As_data + m * KB, Azp_data + m * KB, A_data + m * lda, K_a, kInt4W4A8KBlock);
       }
     });
-    _da8w4_linear_impl<scalar_t>(
-        Aq_data,
-        As_data,
-        b_ptr,
-        b_scales_ptr,
-        b_qzeros_ptr,
-        bias_ptr,
-        c_ptr,
-        c_temp_ptr,
-        dqB_temp_ptr,
-        M_a,
-        N,
-        K_a,
-        num_groups);
+    AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
+      AT_DISPATCH_BOOL(is_sym, is_sym_val, [&] {
+        _da8w4_linear_impl<scalar_t, has_bias, is_sym_val>(
+            Aq_data,
+            As_data,
+            Azp_data,
+            b_ptr,
+            b_scales_ptr,
+            b_meta_ptr,
+            bias_ptr,
+            c_ptr,
+            dqB_temp_ptr,
+            M_a,
+            N,
+            K_a,
+            num_groups);
+      });
+    });
   });
 
   return output;
 }
-
-template <typename scalar_t>
-void tinygemm_kernel(
-    scalar_t* C,
-    float* C_temp,
-    const uint8_t* A,
-    const float* scales_a,
-    const uint8_t* B,
-    const float* scales_b,
-    const int8_t* qzeros_b,
-    const int32_t* compensation,
-    int8_t* dqB_tmp,
-    int64_t M,
-    int64_t K,
-    int64_t lda,
-    int64_t ldc_f,
-    int64_t ldc_s,
-    bool store_out,
-    bool use_brgemm,
-    bool do_dequant) {
-  _dequant_gemm_accum<BLOCK_N, BLOCK_N / 2>(
-      C_temp, A, scales_a, B, scales_b, qzeros_b, compensation, dqB_tmp, M, K, lda, ldc_f, use_brgemm, do_dequant);
-  if (store_out) {
-    for (int64_t m = 0; m < M; ++m) {
-      copy_stub<scalar_t>(C + m * ldc_s, C_temp + m * ldc_f, BLOCK_N);
-    }
-  }
-}
-
-#define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE) \
-  template void tinygemm_kernel<TYPE>(      \
-      TYPE * C,                             \
-      float* C_temp,                        \
-      const uint8_t* A,                     \
-      const float* scales_a,                \
-      const uint8_t* B,                     \
-      const float* scales_b,                \
-      const int8_t* qzeros_b,               \
-      const int32_t* compensation,          \
-      int8_t* dqB_tmp,                      \
-      int64_t M,                            \
-      int64_t K,                            \
-      int64_t lda,                          \
-      int64_t ldc_f,                        \
-      int64_t ldc_s,                        \
-      bool store_out,                       \
-      bool use_brgemm,                      \
-      bool do_dequant)
-
-INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16);
-INSTANTIATE_TINYGEMM_TEMPLATE(at::Half);
 
 // int4 gemm dispatch api register
 at::Tensor int4_scaled_mm_cpu(
